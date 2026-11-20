@@ -140,6 +140,7 @@ module ActiveRecord
     def saved_changes?: () -> bool
     def _wrote_on_update?: () -> bool
     def _attributes_snapshot: () -> Hash[String, untyped]
+    def _baseline_copy: (Hash[String, untyped] baseline) -> Hash[String, untyped]
     def attribute_in_database: (Symbol | String name) -> untyped
     def self.schema_column_types: () -> Hash[Symbol, Symbol]
     def self.schema_integer_query_limits: () -> Hash[Symbol, Integer]

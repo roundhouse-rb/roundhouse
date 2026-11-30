@@ -163,6 +163,8 @@ mod discard;
 mod callback_abort;
 #[path = "emit_and_run/dirty_clear_restore.rs"]
 mod dirty_clear_restore;
+#[path = "emit_and_run/previously_was_unchanged_column.rs"]
+mod previously_was_unchanged_column;
 #[path = "emit_and_run/partial_writes.rs"]
 mod partial_writes;
 #[path = "emit_and_run/will_save_change_to_attribute.rs"]
@@ -23377,5 +23379,7 @@ mod nested_record_form;
 mod command_argument_parens_app;
 #[path = "emit_and_run/command_argument_parens.rs"]
 mod command_argument_parens;
-#[path = "emit_and_run/previously_was_unchanged_column.rs"]
-mod previously_was_unchanged_column;
+#[path = "support/serialize_coder_where.rs"]
+mod serialize_coder_where_contract;
+#[path = "emit_and_run/serialize_coder_where.rs"]
+mod serialize_coder_where;

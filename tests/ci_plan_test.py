@@ -1445,6 +1445,7 @@ class Routing(unittest.TestCase):
             "tests/spinel_db_lease.rb": ["spinel_db_lease"],
             "tests/spinel_stmt_cache_lru.rb": ["spinel_stmt_cache_lru"],
             "tests/support/db_concurrency_spinel.rb": ["db_sqlite_concurrency"],
+            "tests/support/serialize_coder_where.rs": ["serialize_coder_where_spinel"],
             "runtime/spinel/db.rb": [
                 "spinel_db_lease", *ci.PARAM_BIND_TESTS, "spinel_stmt_cache_lru", "stmt_stats",
                 "db_sqlite_concurrency", "spinel_db_contract",

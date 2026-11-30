@@ -426,6 +426,27 @@ fn unattributable_calls_and_tableless_models_keep_the_proc() {
     let retry = plan(&app, "RetryJob");
     let fallback = retry.fallback.as_ref().expect("self.class.perform_later is unattributable");
     assert!(fallback.reason.contains("doesn't name the job class"), "{fallback:?}");
+    assert!(fallback.wildcard_spans.is_empty(), "per-job unattributed has no wildcard spans: {fallback:?}");
+}
+
+#[test]
+fn unknown_receivers_record_each_distinct_wildcard_span_and_keep_every_job_fail_closed() {
+    let mut app = ingest_app_from_tree(tree(&[
+        ("db/schema.rb", SCHEMA),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n"),
+        ("app/models/enqueues.rb", "class Enqueues\n  def self.run(a, b)\n    GreetingJob.perform_later(\"hi\")\n    CountJob.perform_later(7)\n    a.perform_later(1)\n    b.perform_later(2)\n  end\nend\n"),
+        ("app/jobs/application_job.rb", "class ApplicationJob < ActiveJob::Base\nend\n"),
+        ("app/jobs/greeting_job.rb", "class GreetingJob < ApplicationJob\n  def perform(name)\n    nil\n  end\nend\n"),
+        ("app/jobs/count_job.rb", "class CountJob < ApplicationJob\n  def perform(n)\n    nil\n  end\nend\n"),
+    ]))
+    .expect("ingest wildcard app");
+    roundhouse::session::analyze_and_lower(&mut app);
+    for job in ["GreetingJob", "CountJob"] {
+        let p = plan(&app, job);
+        let fb = p.fallback.as_ref().expect("unknown receiver keeps every job fail-closed");
+        assert!(fb.reason.contains("doesn't name the job class"), "{job}: {fb:?}");
+        assert_eq!(fb.wildcard_spans.len(), 2, "{job}: {fb:?}");
+    }
 }
 
 /// The list reader a rest of records gets calls only readers the

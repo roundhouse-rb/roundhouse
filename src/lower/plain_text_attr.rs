@@ -152,6 +152,7 @@ pub fn synthesize_record_model(app: &mut App) {
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
+        refused_class_macros: Vec::new(),
         i18n: Default::default(),
         name: class,
         parent: Some(ClassId(Symbol::from("ApplicationRecord"))),
@@ -165,6 +166,7 @@ pub fn synthesize_record_model(app: &mut App) {
         enum_defaults: indexmap::IndexMap::new(),
         class_attr_defaults: indexmap::IndexMap::new(),
         lexical_json_shadow: false,
+        singleton_coders: Vec::new(),
     });
 }
 

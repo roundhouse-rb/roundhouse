@@ -117,7 +117,43 @@ pub(crate) fn token_for_decls(model: &Model) -> Vec<TokenForDecl> {
 /// `report_unclaimed_unknowns` asks.
 pub(crate) fn claims(model: &Model, span: Span) -> bool {
     model_decls(model).is_some()
-        && parse_decls(&model.body).iter().any(|d| matches!(d, Ok(decl) if decl.span == span))
+        && (parse_decls(&model.body).iter().any(|d| matches!(d, Ok(decl) if decl.span == span))
+            || superseded(&model.body, span))
+}
+
+/// A declaration a later one of the same purpose replaces, as Rails' `token_definitions` keeps only the last.
+fn superseded(body: &[ModelBodyItem], span: Span) -> bool {
+    let purposes: Vec<(Span, &Symbol)> = body
+        .iter()
+        .filter_map(|item| {
+            let ModelBodyItem::Unknown { expr, .. } = item else { return None };
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return None };
+            if method.as_str() != "generates_token_for" || args.is_empty() {
+                return None;
+            }
+            // Not one whose arguments compute: Rails evaluates them as the class loads, before the later one
+            // replaces it (`expires_in: ENV.fetch("TTL").to_i` raises there).
+            let literal = args[1..].iter().all(|a| match &*a.node {
+                // Not any key: Rails' `generates_token_for(purpose, expires_in: nil, &block)` raises ArgumentError for
+                // another (`expires_at:`) as the class loads. Any literal duration loads, `0.minutes` among them.
+                ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| {
+                    matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "expires_in")
+                        && (matches!(&*v.node, ExprNode::Lit { .. }) || literal_seconds(v).is_some())
+                }),
+                _ => false,
+            });
+            match args.first().map(|a| &*a.node) {
+                Some(ExprNode::Lit { value: Literal::Sym { value } }) if literal => Some((expr.span, value)),
+                // A later declaration still replaces it, so it stays in the list to be found as one.
+                Some(ExprNode::Lit { value: Literal::Sym { value } }) => Some((Span::synthetic(), value)),
+                _ => None,
+            }
+        })
+        .collect();
+    purposes
+        .iter()
+        .position(|(s, _)| *s == span)
+        .is_some_and(|at| purposes[at + 1..].iter().any(|(_, p)| *p == purposes[at].1))
 }
 
 /// The last declaration of each purpose, or `None` when the model is

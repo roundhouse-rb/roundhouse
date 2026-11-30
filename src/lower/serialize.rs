@@ -2,9 +2,13 @@
 //! column (text/string/json), decoded at the public accessor boundary
 //! through [`RoundhouseJsonColumn`](crate) the same way a schema `t.json` column is.
 //!
+//! `store :attr, coder: JSON` (no accessors) is the same column through
+//! Rails' indifferent coder: `load_store` / `dump_store`.
+//!
 //! Claimed spellings: `coder: JSON`, positional `JSON`, and toplevel
 //! `::JSON` (Const path `["", "JSON"]`). Bare YAML `serialize :prefs`,
-//! custom coders, and Array/Hash positional classes stay unclaimed.
+//! Array/Hash positional classes stay unclaimed. A custom coder class (`coder: Arguments`) is
+//! [`coded_serialize_decls`]'s, through the same held value with the class's `load` and `dump`.
 
 use crate::det::HashSet;
 
@@ -18,6 +22,92 @@ use crate::span::Span;
 pub struct SerializeDecl {
     pub span: Span,
     pub column: Symbol,
+    /// `store :col, coder: JSON`: Rails' `IndifferentCoder` over the JSON coder, a Hash read by a String or a
+    /// Symbol, `{}` for nil.
+    pub store: bool,
+}
+
+/// `serialize :col, coder: Coder` (with `default:` or not), a coder class of the program's or a gem's: the column's
+/// text read through `Coder.load` and written through `Coder.dump`, as Rails' `ColumnSerializer` does. Not JSON (that
+/// is [`serialize_decls`]'s), YAML (no YAML coder here) or a coder written any other way.
+#[derive(Clone, Debug)]
+pub struct CodedSerializeDecl {
+    pub span: Span,
+    pub column: Symbol,
+    pub coder: Vec<Symbol>,
+    pub default: Option<crate::expr::Expr>,
+}
+
+pub fn coded_serialize_decls(model: &Model) -> Vec<CodedSerializeDecl> {
+    let json_shadowed = model.lexical_json_shadow || body_defines_json_const(&model.body, model.name.0.as_str());
+    let mut out = Vec::new();
+    for item in &model.body {
+        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
+        if method.as_str() != "serialize" {
+            continue;
+        }
+        let Some((first, rest)) = args.split_first() else { continue };
+        let (Some(column), [options]) = (sym_lit(first), rest) else { continue };
+        let ExprNode::Hash { entries, .. } = &*options.node else { continue };
+        let mut coder = None;
+        let mut default = None;
+        let mut other = false;
+        for (key, value) in entries {
+            match &*key.node {
+                ExprNode::Lit { value: Literal::Sym { value: k } } if k.as_str() == "coder" => match &*value.node {
+                    ExprNode::Const { path } if !is_json_const(value, json_shadowed) => coder = Some(path.clone()),
+                    _ => other = true,
+                },
+                ExprNode::Lit { value: Literal::Sym { value: k } } if k.as_str() == "default" => default = Some(value.clone()),
+                _ => other = true,
+            }
+        }
+        let Some(coder) = coder.filter(|_| !other) else { continue };
+        // (the stdlib's YAML or Psych, bare or from the top; an app's own `MyCoders::YAML` is a coder class)
+        let top: Vec<&str> = coder.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+        if matches!(top.as_slice(), ["YAML" | "Psych" | "JSON"]) && !(top == ["JSON"] && json_shadowed) {
+            continue;
+        }
+        // Not a Proc default that reads its self: Rails calls it with the class as self, the reader here has the record.
+        if default.as_ref().is_some_and(|d| proc_reads_self(d)) {
+            continue;
+        }
+        // Not any other expression (a constant, a call): Rails evaluates it once, at the declaration, and the reader
+        // here would evaluate it on every read, or pass a constant's Proc to the coder uncalled.
+        if default.as_ref().is_some_and(|d| proc_lambda(d).is_none() && !is_literal_value(d)) {
+            continue;
+        }
+        // Only a coder class whose own `load` and `dump` the program defines: one without them Rails builds with
+        // `new(attr_name, type)`, and a gem's is not seen here.
+        if !model.singleton_coders.contains(&coder) {
+            continue;
+        }
+        out.push(CodedSerializeDecl { span: expr.span, column, coder, default });
+    }
+    out
+}
+
+/// A coded `serialize` on a target whose runtime has no `RoundhouseJsonColumn` (every one but the ruby family): the
+/// column would read its stored text, so each declaration is an error there.
+pub(crate) fn refuse_coded(app: &crate::App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    app.models
+        .iter()
+        .flat_map(|model| {
+            coded_serialize_decls(model).into_iter().map(move |decl| {
+                crate::diagnostic::Diagnostic::unsupported(
+                    decl.span,
+                    Some(Symbol::from(target)),
+                    "serialize",
+                    format!(
+                        "`serialize :{}` through a coder class in the body of `{}` is read and written through the coder only on the Ruby family",
+                        decl.column.as_str(),
+                        model.name.0.as_str()
+                    ),
+                )
+            })
+        })
+        .collect()
 }
 
 /// Every claimed JSON `serialize` in a model body.
@@ -30,16 +120,21 @@ pub fn serialize_decls(model: &Model) -> Vec<SerializeDecl> {
         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
             continue;
         };
-        if method.as_str() != "serialize" {
-            continue;
-        }
+        let store = match method.as_str() {
+            "serialize" => false,
+            // Not the positional coder: `store :col, JSON` is not one of its signatures. Accessors define readers this does not.
+            "store" => true,
+            _ => continue,
+        };
         let Some(column) = args.first().and_then(sym_lit) else { continue };
-        if !is_json_coder_args(&args[1..], json_shadowed) {
+        let coder = if store { matches!(&args[1..], [hash] if is_coder_json_hash(hash, json_shadowed)) } else { is_json_coder_args(&args[1..], json_shadowed) };
+        if !coder {
             continue;
         }
         out.push(SerializeDecl {
             span: expr.span,
             column,
+            store,
         });
     }
     out
@@ -48,6 +143,11 @@ pub fn serialize_decls(model: &Model) -> Vec<SerializeDecl> {
 /// Column names claimed by [`serialize_decls`].
 pub fn json_serialize_columns(model: &Model) -> HashSet<Symbol> {
     serialize_decls(model).into_iter().map(|d| d.column).collect()
+}
+
+/// The ones of them a `store` declares.
+pub fn json_store_columns(model: &Model) -> HashSet<Symbol> {
+    serialize_decls(model).into_iter().filter(|d| d.store).map(|d| d.column).collect()
 }
 
 /// Whether a constant path written in `owner`'s body shadows bare `JSON`.
@@ -135,4 +235,118 @@ fn sym_lit(expr: &crate::expr::Expr) -> Option<Symbol> {
         ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
         _ => None,
     }
+}
+
+/// A literal, or an Array or Hash of them: a value evaluated anew is the same value.
+fn is_literal_value(e: &crate::expr::Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { .. } => true,
+        ExprNode::Array { elements, .. } => elements.iter().all(is_literal_value),
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| is_literal_value(k) && is_literal_value(v)),
+        _ => false,
+    }
+}
+
+/// Stamps each model's [`crate::dialect::Model::singleton_coders`]: the `serialize … coder:` paths that name, as Ruby
+/// resolves them from the model's namespace, exactly one class or module of the program with its own `load` and
+/// `dump`.
+pub fn stamp_singleton_coders(app: &mut crate::App) {
+    let has_own = |name: &str| {
+        app.library_classes.iter().filter(|c| c.name.0.as_str() == name).any(|c| {
+            ["load", "dump"].iter().all(|m| {
+                c.methods.iter().any(|d| d.name.as_str() == *m && matches!(d.receiver, crate::dialect::MethodReceiver::Class))
+            })
+        })
+    };
+    let known = |name: &str| {
+        app.library_classes.iter().any(|c| c.name.0.as_str() == name) || app.models.iter().any(|m| m.name.0.as_str() == name)
+    };
+    let stamps: Vec<Vec<Vec<Symbol>>> = app
+        .models
+        .iter()
+        .map(|model| {
+            let mut found = Vec::new();
+            for coder in coder_paths(model) {
+                let written: Vec<&str> = coder.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+                let rooted = coder.first().is_some_and(|s| s.as_str().is_empty());
+                let nesting: Vec<&str> = model.name.0.as_str().split("::").collect();
+                let candidates: Vec<String> = if rooted {
+                    vec![written.join("::")]
+                } else {
+                    (0..=nesting.len()).rev().map(|k| nesting[..k].iter().chain(written.iter()).copied().collect::<Vec<_>>().join("::")).collect()
+                };
+                let present: Vec<&String> = candidates.iter().filter(|c| known(c)).collect();
+                if let [only] = present.as_slice()
+                    && has_own(only)
+                {
+                    // (and as later passes may write it, qualified from the model's namespace)
+                    let resolved: Vec<Symbol> = only.split("::").map(Symbol::from).collect();
+                    if resolved != coder {
+                        found.push(resolved);
+                    }
+                    found.push(coder);
+                }
+            }
+            found
+        })
+        .collect();
+    for (model, found) in app.models.iter_mut().zip(stamps) {
+        model.singleton_coders = found;
+    }
+}
+
+/// The constant path of each `serialize :col, coder: Const` in the body.
+fn coder_paths(model: &Model) -> Vec<Vec<Symbol>> {
+    let mut out = Vec::new();
+    for item in &model.body {
+        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+        if method.as_str() != "serialize" {
+            continue;
+        }
+        for arg in args {
+            let ExprNode::Hash { entries, .. } = &*arg.node else { continue };
+            for (key, value) in entries {
+                if let (ExprNode::Lit { value: Literal::Sym { value: k } }, ExprNode::Const { path }) = (&*key.node, &*value.node)
+                    && k.as_str() == "coder"
+                {
+                    out.push(path.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The Lambda of a Proc default: `-> { … }`, `proc { … }` or `lambda { … }`.
+pub(crate) fn proc_lambda(e: &crate::expr::Expr) -> Option<&crate::expr::Expr> {
+    match &*e.node {
+        ExprNode::Lambda { .. } => Some(e),
+        ExprNode::Send { recv: None, method, args, block: Some(block), .. }
+            if args.is_empty() && matches!(method.as_str(), "proc" | "lambda") && matches!(&*block.node, ExprNode::Lambda { .. }) =>
+        {
+            Some(block)
+        }
+        _ => None,
+    }
+}
+
+/// Does a Proc default read its self, in its body or a parameter's default?
+fn proc_reads_self(e: &crate::expr::Expr) -> bool {
+    let Some(lambda) = proc_lambda(e) else { return false };
+    let ExprNode::Lambda { body, extra_params, .. } = &*lambda.node else { return false };
+    reads_self(body) || extra_params.iter().filter_map(|p| p.default.as_ref()).any(reads_self)
+}
+
+/// Does the expression call a method without a receiver, or read or write `self`'s state (`self`, an ivar)?
+fn reads_self(e: &crate::expr::Expr) -> bool {
+    let writes_ivar = |target: &LValue| matches!(target, LValue::Ivar { .. });
+    let here = match &*e.node {
+        ExprNode::Send { recv: None, .. } | ExprNode::MethodRef { recv: None, .. } | ExprNode::SelfRef | ExprNode::Ivar { .. } => true,
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => writes_ivar(target),
+        _ => false,
+    };
+    let mut found = here;
+    e.node.for_each_child(&mut |c| found = found || reads_self(c));
+    found
 }

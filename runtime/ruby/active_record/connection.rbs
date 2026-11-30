@@ -153,7 +153,8 @@ module ActiveRecord
     def self._cast_primary_key: (Integer | Float | String | nil id) -> (Integer | String | nil)
     def self.connection: () -> Connection
     def self.lease_connection: () -> Connection
-    def self.with_connection: () { (Connection) -> untyped } -> untyped
+    def self.connection_handler: () -> ConnectionAdapters::ConnectionHandler
+    def self.with_connection: (?prevent_permanent_checkout: bool) { (Connection) -> untyped } -> untyped
     def self.sanitize_sql: (Array[untyped] statement) -> String
     def self.sanitize_sql_array: (Array[untyped] statement) -> String
     def self.sanitize_sql_for_order: (String condition) -> String
@@ -275,6 +276,7 @@ module ActiveRecord
     def self.paginate: (?(Integer | String | nil) num, ?page: (Integer | String | nil), ?per_page: (Integer | String | nil)) -> Relation
     def self.any?: () -> bool
     def self.none?: () -> bool
+    def _settle_held_columns: () -> nil
     def _note_hydrated: () -> void
     def _note_unloaded: (Hash[String, untyped] row) -> nil
     def has_attribute?: (Symbol name) -> bool
@@ -331,7 +333,18 @@ module ActiveRecord
     def _columns_to_write: () -> Array[String]
     def attribute_was: (String name) -> untyped
     def clear_attribute_change: (String name) -> nil
+    def clear_attribute_changes: (Array[String | Symbol] names) -> nil
     def restore_attribute!: (String name) -> nil
     def restore_attributes: () -> Array[String]
+  end
+end
+
+module ActiveRecord
+  module ConnectionAdapters
+    class ConnectionHandler
+      self.@shared: ConnectionHandler?
+      def self.shared: () -> ConnectionHandler
+      def clear_active_connections!: (?Symbol? role) -> nil
+    end
   end
 end

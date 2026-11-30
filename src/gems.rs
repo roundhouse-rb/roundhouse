@@ -100,6 +100,7 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "faraday/retry",
     "retryable",
     "jwt",
+    "webauthn",
     // Not the gem's entry file: it loads the Railtie whenever `Rails::VERSION` is defined, which this tree's is, with no `Rails::Railtie` under it.
     "mini_profiler",
     "rest-client",
@@ -130,7 +131,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 27] = [
+    const RUNTIME_GEMS: [(Marker, &str); 29] = [
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -219,6 +220,8 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // installed, which the app's own Gemfile (image_processing →
         // ruby-vips) already asked of the machine.
         (Marker::AnyText(&[VARIATION_MARKER]), "ruby-vips"),
+        // Not only the variant marker: an app's own `Vips::Image` (lobsters' StoryImage) needs the gem too.
+        (Marker::Constant("Vips"), "ruby-vips"),
         // The HTTP client an app calls. The real gem runs on this lane;
         // the strict targets refuse it (`lower::ruby_family_gems`). `Constant`
         // matches `Faraday.new` / `Faraday::…` / `rescue Faraday`; the
@@ -250,6 +253,11 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // refused on the strict targets (`lower::ruby_family_gems`).
         (Marker::Constant("Retryable"), "retryable"),
         (Marker::Constant("JWT"), "jwt"),
+        // Passkey registration and sign-in. The real gem on this lane; the
+        // spinel tree swaps its façade for the spinel-webauthn spin package
+        // (`project::spin_shape`), and the strict targets refuse it
+        // (`lower::ruby_family_gems`).
+        (Marker::Constant("WebAuthn"), "webauthn"),
         // lobsters' `Rack::MiniProfiler.authorize_request` for every
         // moderator: the real gem on this lane, its package
         // (`GEM_PACKAGES`) on spinel.
@@ -654,6 +662,15 @@ impl GemCensus {
         GemCensus { gems, transitive, resolved: lock.specs.iter().map(|(n, _)| n.clone()).collect() }
     }
 
+    /// The census as the app was built: a gem whose source ingest compiled into the app (`ingest::auto_source_gems`,
+    /// an unknown gem the app's code names) counts as source, not unknown. Not for attribution, which asks the table.
+    pub fn with_auto_sourced(mut self, sourced: &[String]) -> GemCensus {
+        for gem in self.gems.iter_mut().filter(|g| g.fate == GemFate::Unknown && sourced.contains(&g.name)) {
+            gem.fate = GemFate::Source;
+        }
+        self
+    }
+
     pub fn count(&self, fate: GemFate) -> usize {
         self.gems.iter().filter(|g| g.fate == fate).count()
     }
@@ -812,6 +829,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("web-push", GemFate::Modeled),    // WebPush pool (runtime/ruby)
     ("webpush", GemFate::Modeled),     // the gem's former name; same surface
     ("webmock", GemFate::Modeled),     // webmock double (runtime/ruby)
+    ("webauthn", GemFate::Modeled),    // catalog/gems: WebAuthn; the real gem on ruby and jruby, the spinel-webauthn spin package on spinel, lower/ruby_family_gems refuses every other target
     ("will_paginate", GemFate::Modeled), // catalog: paginate; registry/view: will_paginate, page_entries_info
     // ── Infrastructure ───────────────────────────────────────────
     ("active_record_doctor", GemFate::Infrastructure),
@@ -826,7 +844,6 @@ const FATES: &[(&str, GemFate)] = &[
     ("bundler-audit", GemFate::Infrastructure),
     ("capybara", GemFate::Infrastructure),
     ("climate_control", GemFate::Infrastructure),
-    ("connection_pool", GemFate::Infrastructure),
     ("database_consistency", GemFate::Infrastructure),
     ("debug", GemFate::Infrastructure),
     ("dockerfile-rails", GemFate::Infrastructure),
@@ -880,6 +897,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("sassc-embedded", GemFate::Infrastructure),
     ("selenium-webdriver", GemFate::Infrastructure),
     ("shoulda-matchers", GemFate::Infrastructure),
+    ("silencer", GemFate::Infrastructure), // filters Rails::Rack::Logger's request lines, which the compiled app does not write
     ("simplecov", GemFate::Infrastructure),
     ("skylight", GemFate::Infrastructure),
     ("spring", GemFate::Infrastructure),
@@ -1020,6 +1038,10 @@ pub(crate) fn is_core_constant(written: &[&str]) -> bool {
 /// no such file is on its load path.
 pub(crate) fn is_framework_feature(feature: &str) -> bool {
     let root = feature.split('/').next().unwrap_or(feature);
+    // Not required as written: the runtime ports a Framework-fate `-rails` gem's engine (MC's importmap-rails); i18n is the real gem.
+    if feature == root && root.ends_with("-rails") && !compiler_tree_loads_gem(root) && FATES.iter().any(|(name, fate)| *name == root && *fate == GemFate::Framework) {
+        return true;
+    }
     matches!(
         root,
         "rails" | "railties" | "active_support" | "activesupport" | "active_record" | "activerecord" | "arel"
@@ -1029,6 +1051,12 @@ pub(crate) fn is_framework_feature(feature: &str) -> bool {
             | "active_storage" | "activestorage" | "action_mailbox" | "actionmailbox"
     )
 }
+
+/// Modeled gems whose `Mod.configure do |config| … end` in an initializer
+/// the boot program runs as written (`ingest::boot_program`): every target
+/// that ships the gem ships its real configuration — webauthn is the gem
+/// itself on ruby and jruby and the spinel-webauthn package on spinel.
+pub const BOOT_CONFIGURED: &[(&str, &str)] = &[("webauthn", "WebAuthn")];
 
 pub fn fate_of(name: &str) -> GemFate {
     if PRELOADED.iter().any(|(feature, _, _)| *feature == name) {
@@ -1149,6 +1177,7 @@ pub fn namespace_of(gem: &str) -> String {
         ("sqlite3", "SQLite3"),
         ("twilio-ruby", "Twilio"),
         ("web-push", "WebPush"),
+        ("webauthn", "WebAuthn"),
         ("zip_kit", "ZipKit"),
     ];
     if let Some((_, ns)) = IRREGULAR.iter().find(|(g, _)| *g == gem) {
@@ -1161,18 +1190,19 @@ pub fn namespace_of(gem: &str) -> String {
 /// once the emitted program names that gem's namespace.
 ///
 /// A normal gem's entry file is `lib/<gem>.rb`, and the constant lowercases
-/// to that name (`duckdb` → `DuckDB`). The same file exists for three
-/// irregular constants: `caxlsx` (`lib/caxlsx.rb`), `polars-df`
-/// (`lib/polars-df.rb`), and `ruby_llm` (`lib/ruby_llm.rb`). Requiring the
-/// lowercased constant (`axlsx`, `polars`, `rubyllm`) is not that entry.
+/// to that name, its underscores aside (`duckdb` → `DuckDB`, `message_bus`
+/// → `MessageBus`, `ruby_llm` → `RubyLLM`): Bundler requires the gem by
+/// that name. The same file exists for two irregular constants: `caxlsx`
+/// (`lib/caxlsx.rb`) and `polars-df` (`lib/polars-df.rb`). Requiring the
+/// lowercased constant (`axlsx`, `polars`) is not that entry.
 ///
 /// `rubyzip` is not in this set. `require "rubyzip"` is not a file; the gem
 /// loads as `zip`.
 pub fn loads_by_gem_name(gem: &str) -> bool {
-    if namespace_of(gem).eq_ignore_ascii_case(gem) {
+    if namespace_of(gem).eq_ignore_ascii_case(&gem.replace('_', "")) {
         return true;
     }
-    matches!(gem, "caxlsx" | "polars-df" | "ruby_llm")
+    matches!(gem, "caxlsx" | "polars-df")
 }
 
 /// The top-level constants a gem might define, best guess first: the
@@ -1954,6 +1984,24 @@ mod tests {
         assert!(!stubs.contains("WebPush"), "{stubs:?}");
     }
 
+    /// mission_control-jobs' engine requires importmap-rails, turbo-rails and stimulus-rails, which the runtime ports;
+    /// a gem the app ships stays a require.
+    #[test]
+    fn a_framework_fate_gem_is_a_framework_feature() {
+        for feature in ["importmap-rails", "turbo-rails", "stimulus-rails", "rails/engine"] {
+            assert!(is_framework_feature(feature), "{feature}");
+        }
+        assert!(!is_framework_feature("rotp"));
+        assert!(!is_framework_feature("i18n/backend/simple"));
+        assert!(!is_framework_feature("i18n"));
+    }
+
+    /// lobsters' own `Vips::Image` needs ruby-vips loaded, not only an Active Storage variant.
+    #[test]
+    fn an_app_s_vips_constant_needs_ruby_vips() {
+        assert!(compiler_runtime_gems().iter().any(|(marker, gem)| *gem == "ruby-vips" && matches!(marker, Marker::Constant("Vips"))));
+    }
+
     #[test]
     fn gemfile_requires_reads_each_spelling() {
         let found = gemfile_requires(
@@ -2101,6 +2149,14 @@ BUNDLED WITH
         assert_eq!(lock.version_of("nokogiri"), Some("1.18.3-arm64-darwin"));
         assert!(lock.has("actionpack"), "transitive specs are resolved too");
         assert!(!lock.has("activesupport"), "a spec's own dependency lines are not specs");
+    }
+
+    #[test]
+    fn an_auto_sourced_unknown_gem_counts_as_source() {
+        let lock = Lockfile::parse("GEM\n  remote: https://rubygems.org/\n  specs:\n    acme-core (1.0.0)\n    acme-other (1.0.0)\n\nDEPENDENCIES\n  acme-core\n  acme-other\n");
+        let census = GemCensus::of(&lock).with_auto_sourced(&["acme-core".to_string()]);
+        assert_eq!(census.count(GemFate::Source), 1);
+        assert_eq!(census.unknown().map(|g| g.name.as_str()).collect::<Vec<_>>(), vec!["acme-other"]);
     }
 
     #[test]
@@ -2277,6 +2333,7 @@ end
             "rubyzip has no rubyzip.rb entry; boot must not require that name:\n{boot}"
         );
         assert!(loads_by_gem_name("duckdb") && loads_by_gem_name("mcp"));
+        assert!(loads_by_gem_name("message_bus") && loads_by_gem_name("ruby_llm"));
         assert!(!loads_by_gem_name("rubyzip"));
     }
 

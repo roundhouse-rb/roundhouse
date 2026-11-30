@@ -110,21 +110,99 @@ The supported subset:
   or both, and `type: :model`, `:lib` or `:request` metadata;
 - `let`, `let!`, `subject`, `subject(:name)`, `described_class`, and the
   implicit `subject` (`described_class.new`);
-- `before`, `before(:each)`, `before(:example)`;
+- `before` and `after`, bare or `(:each)` / `(:example)`; `after` hooks
+  run inner group first, after the example whether it passed or not;
 - `it`, `specify`, `example`; an example without a block, and `xit`,
   are pending in RSpec and are not tests here;
 - `expect(x)` and `is_expected` with `to`, `not_to` and `to_not`, and the
   matchers `eq`, `eql`, `equal`, `be(x)`, `be_nil`, `be_truthy`,
   `be_falsey`, `be_a`, `be_an`, `be_kind_of`, `be_a_kind_of`,
   `be_instance_of`, `be_an_instance_of`, `be_<predicate>`,
-  `have_<predicate>`, and `include` of plain values.
+  `have_<predicate>`, and `include` of plain values;
+- `expect { }.to raise_error` with no argument (any `Exception`), a
+  class, a literal message (equal to the error's message, or matched by a
+  Regexp), or both; `expect { }.not_to raise_error`;
+- `expect { }.to change { value }` and `change(receiver, :message)`, bare
+  or with `by`, `by_at_least`, `by_at_most`, `from` and `to`. As in
+  RSpec, the value is not copied: it and its `hash` are compared before
+  and after the block, so a value changed in place reads as a change (the
+  `by` forms compare the delta instead), and `from` is matched before the
+  block runs. An Array or Hash `from`/`to` must hold plain literals.
+- in a request spec (`type: :request`, or `spec/requests` with
+  `infer_spec_type_from_file_location!`), the integration session's
+  `get`, `post` and the other verbs, and on its `response`:
+  `have_http_status` (an Integer, a status Symbol, or the generic
+  `:success` / `:successful`, `:redirect`, `:missing` / `:not_found`,
+  `:error` / `:server_error`, as rspec-rails reads them: `:redirect` is
+  the five redirect codes Rack's `redirect?` names, not every 3xx),
+  `redirect_to`, and the status predicates of `Rack::Response::Helpers`
+  (`be_successful`, `be_ok`, `be_not_found`, `be_redirect`, ...).
+- rspec-mocks, read as the Mocha chains Roundhouse serves for Minitest
+  suites: `allow(x).to receive(:m)` is `x.stubs(:m)`, `expect(x).to
+  receive(:m)` is `x.expects(:m)` (once, as in RSpec), `not_to receive`
+  is `.never`; `with`, `and_return`, `and_raise`, `and_yield`, `once`,
+  `twice`, `thrice`, `exactly` / `at_least` / `at_most(n).times`,
+  `receive_messages`, `allow_any_instance_of` / `expect_any_instance_of`
+  (`any_instance`), and `double` / `instance_double` / `class_double` as
+  Mocha's `stub` (the check that the class defines the doubled methods
+  is dropped). In `with`, `anything`, `instance_of`, `kind_of`,
+  `any_args`, `no_args` and `hash_including` keep their meaning; other
+  argument matchers, and a constant, Regexp or Range argument (RSpec
+  matches it with `===`, Mocha with `==`), are refused, as are spies
+  (`have_received`), `and_call_original` and block implementations.
+  What Roundhouse serves of Mocha on each target is what these chains
+  get. An app method (a model's or a plain class's, instance or class
+  side) answers from a typed slot on every target, Spinel included, when
+  the analysis has its signature (from its body, or from the app's
+  `sig/*.rbs`) and it takes only required positional parameters (no
+  default, keyword, rest or block parameter). For such a method, `stubs`,
+  `expects`, counts, `raises`, `returns` and `with` of plain values and
+  `anything` are one ordered list: the newest matching stub answers, as
+  in Mocha, and a call no stub admits fails as Mocha's unexpected
+  invocation. The stub's answer has to have the method's own type there,
+  and Roundhouse does not check that yet. An instance method of an app
+  model that does not qualify keeps a narrower slot on every target: a
+  bare `stubs` and an `expects`, with no count or with `never`, `once`,
+  `twice` or `times(n)` (not a Range), record the call and answer nil, as
+  Mocha's stub does, and one `raises` of a named exception class (or its
+  `.new(...)`) records it and raises that class: the `.new(...)` form's
+  arguments are not kept, so the exception carries the class's default
+  message, not the one the test built. A chain neither slot takes (a `returns`, a `with`, a `stubs`
+  with a count, a second `raises`) on an object stays as written, which
+  the mocha gem answers on the Ruby family and nothing answers on
+  Spinel. One on a class or `any_instance` goes to the bridge: the mocha
+  gem on the Ruby family, and on Spinel a bridge that raises where it
+  runs. On the Ruby family such a model method's `returns` stub takes
+  precedence over a bare `stubs` of it, whatever order they were filed
+  in, because the gem replaces the method the slot guards.
+
+Roundhouse reads `spec/spec_helper.rb` and `spec/rails_helper.rb`, and
+the `spec/support/` files they load with the generated
+`Dir[...support...].each { |f| require f }` line:
+
+- in `RSpec.configure`: `before` and `after` hooks (also `prepend_` and
+  `append_`), `include` of a module a support file defines,
+  `infer_spec_type_from_file_location!`, and settings that change no
+  verdict (fixture paths, ordering, backtraces, formatters, the
+  transaction mode);
+- a hook or `include` filtered by `type:` applies to that type; one
+  filtered by other metadata applies to no supported example, because
+  such examples are refused themselves;
+- methods the helper files define at the top level, for the examples
+  that call them;
+- `RSpec::Matchers.define`, so a spec that uses the custom matcher is
+  refused rather than misread.
+
+Every example starts from an emptied database with `test/fixtures`
+loaded, whatever the transaction mode. A `spec/fixtures` folder is not
+read.
 
 Anything else is refused by name: `roundhouse check` reports it, and
 `--continue` lists every refused construct and leaves out the examples
-that need it. Roundhouse does not read `spec/rails_helper.rb` or
-`spec/spec_helper.rb` yet, so configuration there (included modules,
-global hooks) does not reach the examples, and neither do test doubles,
-`expect { }` block expectations, shared examples or `after` hooks.
+that need it. Not read yet: `spy`, `instance_spy`, `class_spy` and
+`object_double`, shared examples and contexts,
+`around` hooks, `before(:all)` and `before(:suite)`, and modules from
+gems (`config.include FactoryBot::Syntax::Methods`).
 
 ## `extensions`
 

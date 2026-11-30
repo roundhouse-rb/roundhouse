@@ -45,6 +45,11 @@ pub fn analyze_and_lower(app: &mut App) -> Vec<Diagnostic> {
 }
 
 fn analyze_and_lower_with_target(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
+    // The translate fold reads the plans typing made over the same catalog.
+    crate::lower::i18n_translate::with_session_plans(|| analyze_and_lower_in_session(app, target))
+}
+
+fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
     if target == crate::build_target::BuildTarget::Spinel {
         crate::ingest::source_gem_autoload::answer_nil(app);
     }
@@ -67,7 +72,7 @@ fn analyze_and_lower_with_target(app: &mut App, target: crate::build_target::Bui
     #[cfg(feature = "memory-census")]
     crate::memory_census::census("after analyze", app);
     app.helper_diagnostics = Some(crate::analyze::diagnose_helper_modules(app));
-    // Only the registry outlives the analysis.
+    // Only the registry outlives the analysis (and the session's translate plans, until the fold has read them).
     #[cfg(feature = "memory-census")]
     let registry = if crate::memory_census::enabled() { analyzer.census_drop() } else { analyzer.into_class_registry() };
     #[cfg(not(feature = "memory-census"))]
@@ -119,6 +124,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     let mut refused = if target.lowers_validates_with() {
         let mut found = crate::ingest::validates_with::expand(app);
+        found.extend(crate::ingest::validate_block::expand(app));
         crate::ingest::mailer_defaults::expand(app);
         crate::ingest::has_many_hold::expand(app);
         crate::ingest::has_one_write::expand(app);
@@ -129,6 +135,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found
     } else {
         let mut found = crate::ingest::each_validator::refuse(app, target.as_str());
+        found.extend(crate::lower::serialize::refuse_coded(app, target.as_str()));
         found.extend(crate::ingest::mailer_callbacks::refuse(app, target.as_str()));
         found.extend(crate::ingest::has_one_write::refuse(app, false));
         found

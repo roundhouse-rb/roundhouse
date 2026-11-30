@@ -1103,6 +1103,9 @@ fn synth_adapter_reload(model: &Model, table: &Table, param: bool) -> MethodDef 
                 value: read_call,
             },
         ));
+        if let Some(reset) = crate::lower::column_slot::ColumnSlot::classify(col, model).json_held_reset() {
+            if_body.push(reset);
+        }
     }
     if_body.push(Expr::new(
         Span::synthetic(),

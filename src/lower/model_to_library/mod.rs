@@ -26,12 +26,13 @@ pub(crate) mod primary_key_guard;
 pub(crate) mod accessor_surface;
 pub(crate) mod schema;
 pub use schema::col_storage_name;
-pub use schema::shakeable_synthesized_names;
+pub use schema::{own_column_predicate, shakeable_synthesized_names};
 pub(crate) mod validations;
 mod associations;
 pub(crate) use associations::polymorphic_type_switch;
 pub(crate) mod broadcasts;
 pub(crate) mod markers;
+pub mod unclaimed;
 pub(crate) mod select_aliases;
 pub mod row;
 
@@ -805,6 +806,7 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         // real span (`analyze/mod.rs`'s model loop uses it directly,
         // not this projection), so this envelope needs none.
         include_spans: Vec::new(),
+        include_statements: Vec::new(),
         methods,
         nullable_columns: nullable_column_names(table),
         origin: None,
@@ -949,7 +951,7 @@ pub(crate) fn collect_model_constants(model: &Model) -> Vec<(Symbol, Expr)> {
 /// dynamic targets often run fine without it. The skip-list below must
 /// stay in sync with the claiming passes — each entry names the pass
 /// that consumes the shape.
-fn defines_methods_in_block(expr: &crate::expr::Expr) -> bool {
+pub(super) fn defines_methods_in_block(expr: &crate::expr::Expr) -> bool {
     unrolled_block_call(expr).is_some()
 }
 
@@ -1030,9 +1032,64 @@ pub(crate) fn encrypts_diagnostics(app: &crate::App) -> Vec<crate::diagnostic::D
         return out;
     }
     let mut seen = HashSet::default();
+    let resolver = app.const_resolver.for_sources(&app.sources);
+    let methods = crate::analyze::SourceMethodIndex::new(app);
+    // A module defined more than once may gain or lose its class methods
+    // after the model's include, so it admits nothing.
+    let mut openings = HashMap::<Box<str>, usize>::default();
+    for (name, _) in resolver.class_bodies() {
+        *openings.entry(name).or_default() += 1;
+    }
     for model in &app.models {
+        let refuse = |span: crate::span::Span| crate::diagnostic::Diagnostic::unsupported(
+            span, None, "encrypts",
+            format!(
+                "`encrypts` in the body of `{}` is not modelled, so its effect would be dropped from the output",
+                model.name.0.as_str()
+            ),
+        );
+        // The app's own `encrypts` admits a statement only where Ruby has
+        // already defined it: the parent's, or a `def self.encrypts` or an
+        // `include` of the concern that defines it earlier in the same file.
+        // Another file's opening may load before or after it. A concern's own
+        // dependencies are not followed: `extend ActiveSupport::Concern` run
+        // again, or another opening, can change them.
+        let spliced = app.concern_spliced_class_methods.get(&model.name);
+        let parent_defines = model.parent.as_ref().is_some_and(|p| methods.class_method(p, "encrypts"));
+        let app_defined = |at: crate::span::Span| {
+            let before = |span: crate::span::Span| span.file == at.file && span.start < at.start;
+            let includes = |owner: &crate::ident::ClassId| model.body.iter().any(|item| matches!(item,
+                crate::dialect::ModelBodyItem::Unknown { expr, .. } if before(expr.span)
+                    && matches!(&*expr.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "include"
+                        && args.iter().any(|a| matches!(&*a.node, ExprNode::Const { path } if resolver.namespace(a.span, path) == Some(owner))))));
+            parent_defines
+                || model.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class
+                    && m.name.as_str() == "encrypts"
+                    && !spliced.is_some_and(|names| names.contains_key(&m.name))
+                    && before(m.name_span))
+                || spliced
+                    .and_then(|names| names.get(&crate::ident::Symbol::from("encrypts")))
+                    .is_some_and(|owner| openings.get(owner.0.as_str()).is_none_or(|&n| n == 1) && includes(owner))
+        };
         for item in &model.body {
             let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            // A body-level `if`, `unless` or `case` runs its condition and a
+            // branch as the class loads, so `encrypts` there declares encryption too.
+            if matches!(&*expr.node, ExprNode::If { .. } | ExprNode::Case { .. } | ExprNode::CaseMatch { .. })
+                && expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) == 0
+                && expr.diagnostic().is_none()
+                && !app_defined(expr.span)
+            {
+                let on_model = |recv: &crate::expr::Expr| match &*recv.node {
+                    ExprNode::SelfRef => true,
+                    ExprNode::Const { path } => resolver.namespace(recv.span, path) == Some(&model.name),
+                    _ => false,
+                };
+                let mut calls = Vec::new();
+                conditional_encrypts(expr, &on_model, &mut calls);
+                out.extend(calls.into_iter().filter(|span| seen.insert(*span)).map(&refuse));
+                continue;
+            }
             let ExprNode::Send { recv: None, method, .. } = &*expr.node else { continue };
             if method.as_str() != "encrypts"
                 || expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
@@ -1040,16 +1097,29 @@ pub(crate) fn encrypts_diagnostics(app: &crate::App) -> Vec<crate::diagnostic::D
             {
                 continue;
             }
-            out.push(crate::diagnostic::Diagnostic::unsupported(
-                expr.span, None, "encrypts",
-                format!(
-                    "`encrypts` in the body of `{}` is not modelled, so its effect would be dropped from the output",
-                    model.name.0.as_str()
-                ),
-            ));
+            out.push(refuse(expr.span));
         }
     }
     out
+}
+
+/// The `encrypts` calls on the model that a conditional makes as the class
+/// loads: in its condition, scrutinee, `when` values, guards and branches,
+/// directly or nested. A block or lambda body runs later, if at all.
+fn conditional_encrypts(
+    expr: &crate::expr::Expr,
+    on_model: &dyn Fn(&crate::expr::Expr) -> bool,
+    out: &mut Vec<crate::span::Span>,
+) {
+    match &*expr.node {
+        ExprNode::Lambda { .. } => {}
+        ExprNode::Send { recv, method, .. }
+            if method.as_str() == "encrypts" && recv.as_ref().is_none_or(|r| on_model(r)) =>
+        {
+            out.push(expr.span);
+        }
+        _ => expr.node.for_each_child(&mut |child| conditional_encrypts(child, on_model, out)),
+    }
 }
 
 /// A model-body block that runs `define_method`, `define_singleton_method`
@@ -1086,324 +1156,9 @@ pub(crate) fn unrolled_loop_diagnostics(app: &crate::App) -> Vec<crate::diagnost
     out
 }
 
-fn report_unclaimed_unknowns(model: &Model, schema: &Schema) {
-    use crate::diagnostic::{Diagnostic, Severity};
-    use crate::expr::LValue;
-
-    for item in &model.body {
-        let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        // Replayed where the source has it (`ingest::app_extension_calls`).
-        if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 {
-            continue;
-        }
-        // `prepend Concern`: the concern splice carried the module's
-        // `prepended do` items here and the Ruby emit writes the line.
-        if expr.decisions & crate::expr::CONCERN_PREPEND != 0 {
-            continue;
-        }
-        // `connects_to` / `establish_connection`: the model's database,
-        // decided (or refused) by `ingest::database_ownership`.
-        if crate::ingest::database_ownership::claims_model_statement(expr) {
-            continue;
-        }
-        // Claimed by `apply_inherited_visibility` and `analyze::private_calls`.
-        if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 {
-            continue;
-        }
-        // Class-scope constants — claimed by analyze::extract_const_assignments.
-        if matches!(&*expr.node, ExprNode::Assign { target: LValue::Const { .. }, .. }) {
-            continue;
-        }
-        let ExprNode::Send { recv, method, args, .. } = &*expr.node else {
-            continue;
-        };
-        let name = method.as_str();
-        // `KINDS.each { |k| define_method(…) }` that `define_method_loop` could not unroll: `check`'s error (`unrolled_loop_diagnostics`).
-        if defines_methods_in_block(expr) {
-            continue;
-        }
-        if let Some(recv) = recv {
-            // Class-body writes are sends too, and dropping an unclaimed
-            // setting must report just like dropping a receiver-less DSL.
-            if !matches!(&*recv.node, ExprNode::SelfRef)
-                || !name.ends_with('=')
-                || matches!(name, "==" | "!=" | "<=" | ">=" | "===")
-            {
-                continue;
-            }
-            // `inheritance_column = nil` / `false` turns STI off, which
-            // `lower::sti_scope` models. A column name stays unsupported.
-            if crate::lower::sti_scope::turns_sti_off(expr).is_some() {
-                continue;
-            }
-            // Literal table settings are consumed by ingest::model's
-            // explicit_class_setting; dynamic values remain unsupported.
-            if matches!(name, "table_name=" | "table_name_prefix=")
-                && args.len() == 1
-                && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })
-            {
-                continue;
-            }
-        }
-        // A bare visibility keyword is a marker for the `def`s after
-        // it (the method walk reads it as one); it is not a DSL call.
-        if matches!(name, "private" | "protected" | "public") {
-            continue;
-        }
-        // `attr_accessor`/`attr_reader`/`attr_writer` — claimed by
-        // markers::push_attribute_api_methods, which synthesizes the
-        // virtual attributes the permit filter counts as writers.
-        if matches!(name, "attr_accessor" | "attr_reader" | "attr_writer") {
-            continue;
-        }
-        // `has_one_attached` / `has_many_attached :name` (with or
-        // without a variants block) — claimed by lower::attached on
-        // exactly that shape. Campfire's three (`avatar`, `attachment`,
-        // `logo`) were reported as not lowered on every emit while the
-        // attachment lowering ran on each.
-        if name == "has_one_attached" || name == "has_many_attached" {
-            if let ExprNode::Send { args, .. } = &*expr.node {
-                if !args.is_empty() {
-                    continue;
-                }
-            }
-        }
-        // `broadcasts_to` — claimed by lower::broadcasts.
-        if name == "broadcasts_to" {
-            continue;
-        }
-        // `typed_store` — claimed by lower::typed_store's shared
-        // method synthesis (all targets).
-        if name == "typed_store" {
-            continue;
-        }
-        // `has_secure_password` — claimed by lower::secure_password's
-        // shared method synthesis (all targets).
-        if name == "has_secure_password" {
-            continue;
-        }
-        // `has_secure_token` — claimed by lower::secure_token, which
-        // expands the bare/`length:`/`on:` forms it can honor. Asked
-        // by span rather than re-derived, same as has_json/
-        // has_rich_text below: an option it declines to expand keeps
-        // warning.
-        if name == "has_secure_token"
-            && crate::lower::secure_token::secure_token_decls(&model.body)
-                .iter()
-                .any(|d| d.span == expr.span)
-        {
-            continue;
-        }
-        // `extend FriendlyId` / `friendly_id :col, use: [...]` — claimed
-        // by lower::friendly_id on the configurations it honors. The
-        // slug-generation gap that remains is reported once, below the
-        // claim, as its own warning.
-        if (name == "friendly_id" || name == "extend")
-            && crate::lower::friendly_id::claims(model, expr.span)
-        {
-            if name == "friendly_id" {
-                if let Some((span, message)) = crate::lower::friendly_id::write_gap(model) {
-                    let kind = crate::diagnostic::DiagnosticKind::LowerResidue {
-                        pass: crate::ident::Symbol::from("friendly_id"),
-                        construct: crate::ident::Symbol::from("friendly_id"),
-                        reason: crate::ident::Symbol::from("slug generation on save"),
-                    };
-                    crate::emit::diagnostics::push(Diagnostic {
-                        span,
-                        severity: Severity::Warning,
-                        kind,
-                        message,
-                    });
-                }
-            }
-            continue;
-        }
-        // `generates_token_for :purpose, expires_in: D do … end` —
-        // claimed by lower::generates_token_for for the forms it
-        // expands; asked by span for the same reason.
-        if name == "generates_token_for" && crate::lower::generates_token_for::claims(model, expr.span) {
-            continue;
-        }
-        // `has_json :col, key: <literal>, …` — claimed by
-        // lower::has_json's shared method synthesis. A declaration
-        // carrying a schema entry that pass cannot expand (a
-        // symbol-declared type, whose Rails default is nil) is NOT
-        // claimed and keeps warning: half an expansion is worse than
-        // none. `has_json_decls` is the one place that decides which
-        // declarations are claimed; this test asks it rather than
-        // re-deriving the shape (same dance as `has_rich_text`).
-        if name == "has_json"
-            && crate::lower::has_json::has_json_decls(&model.body)
-                .iter()
-                .any(|d| d.span == expr.span)
-        {
-            continue;
-        }
-        // `serialize :col, coder: JSON` (and legacy positional `JSON`) —
-        // claimed by lower::serialize; accessors go through RoundhouseJsonColumn.
-        if name == "serialize"
-            && crate::lower::serialize::serialize_decls(model)
-                .iter()
-                .any(|d| d.span == expr.span)
-        {
-            continue;
-        }
-        // `default_scope { where(…) }`, static or read at build time —
-        // claimed by lower::default_scope (the runtime Relation applies
-        // it; a target without one reports it per target). Other shapes
-        // keep warning.
-        if name == "default_scope" && crate::lower::default_scope::default_scope(model).is_some() {
-            continue;
-        }
-        // Bare `has_rich_text :body` — claimed by lower::rich_text.
-        // The option-carrying forms (`encrypted:`, `store_if_blank:`)
-        // are NOT claimed: each changes the expansion and none is
-        // implemented, so they keep warning. `rich_text_attrs` is the
-        // one place that decides which shape is claimed; this test
-        // asks it rather than re-deriving the arity.
-        if name == "has_rich_text"
-            && crate::lower::rich_text::rich_text_attrs(model)
-                .iter()
-                .any(|(span, _)| *span == expr.span)
-        {
-            continue;
-        }
-        // Bare `has_markdown :body` — claimed by lower::plain_text_attr
-        // (named plain-text association+storage) only when the
-        // `action_text_markdowns` table is present. Option-carrying
-        // forms and missing-table apps stay unclaimed.
-        if name == "has_markdown"
-            && crate::lower::plain_text_attr::record_table_present(schema)
-            && crate::lower::plain_text_attr::plain_text_attrs(model)
-                .iter()
-                .any(|(span, _)| *span == expr.span)
-        {
-            continue;
-        }
-        // `normalizes :attr, with: ->(v) { … }` over columns — claimed by
-        // `lower::normalizes` (the `_normalize_<attr>` class method the
-        // column writer and finders call). Another `with:`, or an
-        // attribute that isn't a column, stays unclaimed and warns.
-        if name == "normalizes"
-            && crate::lower::normalizes::lowers_call(expr, |attr| {
-                schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *attr))
-            })
-        {
-            continue;
-        }
-        // `attribute :name` — claimed by
-        // markers::push_attribute_api_methods (virtual attributes),
-        // with an optional type and a supported `default:`. A
-        // default over an existing column (Rails makes it the column's
-        // default; the column's reader is kept here, so it would be
-        // dropped) or beside the model's own writer
-        // (`markers::default_beside_source_writer`) stays unclaimed and
-        // warns, as other arities do.
-        if name == "attribute" {
-            if let ExprNode::Send { args, .. } = &*expr.node {
-                if let Some(decl) = self::markers::attribute_api_decl(args)
-                    && !(decl.options.is_some()
-                        && schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name)))
-                    && !self::markers::default_beside_source_writer(&model.body, args)
-                {
-                    // Over a column of another type, the column's cast,
-                    // reader and storage are kept
-                    // (`markers::attribute_matches_column`): reported.
-                    let attr = decl.name;
-                    if let Some(ty) = decl.ty
-                        && !model.enums.contains_key(attr)
-                        && let Some(col) = schema
-                            .tables
-                            .get(&model.table.0)
-                            .and_then(|t| t.columns.iter().find(|c| c.name == *attr))
-                        && !self::markers::attribute_matches_column(ty.as_str(), col)
-                    {
-                        let mut d = Diagnostic::unsupported(
-                            expr.span,
-                            None,
-                            name,
-                            format!(
-                                "`attribute :{attr}, :{ty}` over a {}{} column on `{}`: the column's type is kept (its reader and storage don't follow the declared type)",
-                                column_type_word(&col.col_type),
-                                if col.array { " array" } else { "" },
-                                model.name.0.as_str()
-                            ),
-                        );
-                        d.severity = Severity::Warning;
-                        crate::emit::diagnostics::push(d);
-                    }
-                    continue;
-                }
-            }
-        }
-        // `primary_abstract_class` — claimed by markers.rs.
-        if name == "primary_abstract_class" {
-            continue;
-        }
-        // `self.abstract_class = true|false` — the older spelling of the
-        // same marker, read in order by `markers::is_abstract_class`.
-        if name == "abstract_class=" && self::markers::is_literal_abstract_class_write(expr) {
-            continue;
-        }
-        // `include Notifications` — a model concern, spliced by the
-        // analyzer (`model_includes` + `concern_model_items`) into the
-        // includer's registry and lowered with its methods; nothing is
-        // left for an emitter to lower. Framework marker includes are
-        // dropped by `model_includes` for the same reason.
-        if name == "include" {
-            continue;
-        }
-        // Block-form and lambda-argument lifecycle hooks
-        // (`before_create -> { … }`) — both claimed by
-        // markers::push_block_callback, on the shape it reads: a block,
-        // or a parameterless lambda as the first argument.
-        // Exactly the shapes `markers::push_block_callback` lowers
-        // (`block_callback_shape`); a declined one reports below.
-        if self::markers::block_callback_shape(expr).is_some() {
-            continue;
-        }
-        // sorbet's pure ANNOTATIONS. The library-class walk drops
-        // these at ingest; a model never saw them until an abstract
-        // base outside `app/models` started being classified as one,
-        // and then every such base reported its `abstract!` as
-        // unlowered DSL. They carry types and nothing else, and the
-        // emitted tree has no sorbet-runtime to read them.
-        if matches!(
-            name,
-            "abstract!" | "interface!" | "final!" | "sealed!" | "sig" | "type_parameters"
-        ) {
-            continue;
-        }
-        // The mixin spelling of the same thing: `extend T::Helpers`.
-        // (`include` is already skipped above, whatever its argument.)
-        if name == "extend" {
-            if let ExprNode::Send { args, .. } = &*expr.node {
-                if let Some(ExprNode::Const { path }) = args.first().map(|a| &*a.node) {
-                    let written =
-                        path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
-                    if matches!(written.as_str(), "T::Sig" | "T::Helpers" | "T::Generic") {
-                        continue;
-                    }
-                }
-            }
-        }
-        // Reported once by the shared analysis diagnostic, on every target.
-        if name == "encrypts" {
-            continue;
-        }
-        let mut d = Diagnostic::unsupported(
-            expr.span,
-            None,
-            name,
-            format!("model DSL call on `{}` not lowered", model.name.0.as_str()),
-        );
-        d.severity = Severity::Warning;
-        crate::emit::diagnostics::push(d);
-    }
-}
 
 /// The schema word for a column type, for a diagnostic.
-fn column_type_word(t: &crate::schema::ColumnType) -> String {
+pub(super) fn column_type_word(t: &crate::schema::ColumnType) -> String {
     use crate::schema::ColumnType;
     match t {
         ColumnType::String { .. } => "string".into(),
@@ -1693,7 +1448,8 @@ fn build_methods_with_finder_inputs(
 ) -> Vec<MethodDef> {
     // No-op outside an emit diagnostics scope, so the many direct
     // test callers of the lowering entries are unaffected.
-    report_unclaimed_unknowns(model, schema);
+    // The report itself is `check`'s (`unclaimed::diagnostics`); this pass keeps only the warnings it pushes on the way.
+    let _ = unclaimed::unclaimed_calls(model, schema);
 
     let through_joins = ThroughJoins::decide(model, models);
     let mut methods: Vec<MethodDef> = Vec::new();
@@ -2048,7 +1804,16 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
             // body writes after it, as a later definition replaces it in Ruby.
             let incoming_replaces_macro_method = !method.name_span.is_synthetic()
                 && macro_methods.contains(&(existing.name.clone(), existing.receiver));
-            if incoming_is_real && (existing_is_attr_half || incoming_is_later_delegate || incoming_replaces_macro_method) {
+            // A second `def` of a name the body already defined: Ruby's later definition replaces the earlier one.
+            // A `(...)` def on either side stays with the forwarding survey, which refuses the collision.
+            let forwards = |m: &MethodDef| m.params.iter().any(|p| p.forwarding);
+            let incoming_is_later_def = !method.name_span.is_synthetic()
+                && selected_source_methods.contains(&existing.name_span)
+                && existing.name_span.file == method.name_span.file
+                && method.name_span.start > existing.name_span.start
+                && !forwards(existing)
+                && !forwards(method);
+            if incoming_is_real && (existing_is_attr_half || incoming_is_later_delegate || incoming_replaces_macro_method || incoming_is_later_def) {
                 selected_source_methods.remove(&existing.name_span);
                 methods[idx] = method.clone();
                 selected_source_methods.insert(method.name_span);

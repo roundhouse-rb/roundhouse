@@ -170,7 +170,8 @@ pub(super) fn mark(app: &mut App) {
             model.methods().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.as_str().to_string()).collect();
         let direct = own.clone();
         let mixed_body = model.body.iter().any(|item| matches!(item, ModelBodyItem::Unknown { expr, .. } if mixin_statement(expr)));
-        if let Some(methods) = parents.get(&owner).and_then(|p| inherited.get(p)) {
+        let parent_methods = parents.get(&owner).and_then(|p| inherited.get(p));
+        if let Some(methods) = parent_methods {
             own.extend(methods.iter().cloned());
         }
         let unplaced: Vec<_> = model.body.iter().filter_map(|item| match item {
@@ -178,6 +179,16 @@ pub(super) fn mark(app: &mut App) {
                 && !matches!(&*expr.node, ExprNode::Send { recv, method, .. } if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) && own.contains(method.as_str())) => Some(expr.span),
             _ => None,
         }).collect();
+        // A method copied from a concern is installed by its include. Only
+        // the model's own source definitions use their local definition order.
+        let spliced = app.concern_spliced_class_methods.get(&model.name);
+        let mut first_def = crate::det::HashMap::default();
+        for m in model.methods().filter(|m| m.receiver == MethodReceiver::Class && !m.name_span.is_synthetic()) {
+            if !spliced.is_some_and(|methods| methods.contains_key(&m.name)) {
+                let first = first_def.entry((m.name_span.file, m.name.clone())).or_insert(m.name_span.start);
+                *first = (*first).min(m.name_span.start);
+            }
+        }
         for item in &mut model.body {
             let ModelBodyItem::Unknown { expr, .. } = item else { continue };
             // A call of its own class method (`custom_strategy :title, with: …`)
@@ -189,6 +200,18 @@ pub(super) fn mark(app: &mut App) {
                 && !expr.span.is_synthetic()
                 && block.as_ref().is_none_or(|b| direct.contains(method.as_str()) && reads_no_local(b) && args.iter().all(reads_no_local))
             {
+                // The later definition is replayed in source order. Keep the
+                // earlier call there only if Ruby can already dispatch it.
+                if !method.as_str().ends_with('=')
+                    && first_def.get(&(expr.span.file, method.clone())).is_some_and(|start| expr.span.start < *start)
+                    && !extended.iter().any(|&i| modules[i].1.contains(method.as_str()))
+                {
+                    if !parent_methods.is_some_and(|methods| methods.contains(method.as_str())) || redefined.contains(&owner) {
+                        continue;
+                    }
+                    // Targets without ordered class-body replay must still refuse an inherited call.
+                    expr.decisions |= crate::expr::INHERITED_CLASS_BODY;
+                }
                 if direct.contains(method.as_str())
                     || (!mixed_body && !redefined.contains(&owner)
                         && parents.get(&owner).and_then(|p| dispatching.get(p)).is_none_or(|m| !m.contains(method.as_str())) && args.iter().all(literal_argument)
@@ -204,7 +227,12 @@ pub(super) fn mark(app: &mut App) {
                 expr.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                 continue;
             }
-            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            let ExprNode::Send { recv, method, args, block, .. } = &*expr.node else { continue };
+            if let Some(recv) = recv
+                && !(method.as_str() == "extend" && block.is_none() && matches!(&*recv.node, ExprNode::SelfRef))
+            {
+                continue;
+            }
             if method.as_str() == "extend" {
                 let found: Option<Vec<usize>> = args
                     .iter()

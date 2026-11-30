@@ -31,6 +31,8 @@ mod guarded_include;
 mod lock_versions;
 mod ruby_conditions;
 pub(crate) mod validates_with;
+pub(crate) mod enumerable_many;
+pub(crate) mod validate_block;
 pub(crate) mod each_validator;
 pub(crate) mod mailer_callbacks;
 pub(crate) mod mailer_defaults;
@@ -47,6 +49,7 @@ mod multi_json;
 mod oj;
 pub(crate) mod source_gems;
 mod auto_source_gems;
+mod extension_gem_surface;
 mod aliased_includes;
 mod forwardable;
 mod railtie_middleware;
@@ -80,6 +83,9 @@ mod boot_program;
 mod engine_config;
 mod engine_helpers;
 mod interpolated_renders;
+mod controller_csp;
+mod simple_format_sanitize;
+mod render_layout_choice;
 mod container_specialize;
 mod controller_class_methods;
 mod controller_delegates;
@@ -108,6 +114,8 @@ pub mod invisible_captcha;
 pub mod generated_helpers;
 pub mod jbuilder;
 pub mod library_class;
+mod top_level_mixins;
+mod platform_guards;
 mod file_program;
 pub(crate) use file_program::{normalize_source, resolve_gem_require};
 pub(crate) fn source_gems_mount() -> &'static str {
@@ -268,6 +276,7 @@ pub(crate) fn rails_application_class() -> crate::dialect::LibraryClass {
         parent_span: Default::default(),
         includes: Vec::new(),
         include_spans: Vec::new(),
+        include_statements: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
         origin: None,

@@ -840,11 +840,18 @@ module ActiveRecord
       connection
     end
 
+    # Rails' `connection_handler`, for the call a request's end makes of it (message_bus's `close_db_connection!`).
+    def self.connection_handler
+      ActiveRecord::ConnectionAdapters::ConnectionHandler.shared
+    end
+
     # Rails' `with_connection` holds one connection for its block: the
     # handle's slot, leased once, so each statement through it is on that
     # connection (a raw BEGIN carries to the next one). The block's value
     # is bound before the slot is left, so the Spinel binary keeps it.
-    def self.with_connection
+    # `prevent_permanent_checkout:` is taken and not read: it keeps a connection a block leases from staying the
+    # thread's after it, and this runtime's handle holds one slot only for the block.
+    def self.with_connection(prevent_permanent_checkout: false)
       handle = connection
       handle._hold_slot
       result = nil
@@ -2318,6 +2325,7 @@ module ActiveRecord
           return false
         end
         fill_timestamps(true) if stamps_timestamps?
+        _settle_held_columns
         @__id_before_insert = @id
         inserted_key = _adapter_insert
         self.id = inserted_key unless self.class.primary_key.nil?
@@ -2760,6 +2768,11 @@ module ActiveRecord
       snap
     end
 
+    # A model with a JSON column defines its own; an update reaches it through `attributes`, which Dirty reads.
+    def _settle_held_columns
+      nil
+    end
+
     def _note_hydrated
       @__last_saved_attributes = _attributes_snapshot
       @__touched_updated_at = nil
@@ -2931,6 +2944,12 @@ module ActiveRecord
       nil
     end
 
+    # ActiveModel's `clear_attribute_changes`: each named column's pending change forgotten, as `clear_<col>_change` forgets one.
+    def clear_attribute_changes(names)
+      names.each { |name| clear_attribute_change(name.to_s) }
+      nil
+    end
+
     # Rails' `restore_<col>!`: a pending change is written back to its
     # original value and cleared.
     def restore_attribute!(name)
@@ -3083,6 +3102,28 @@ module ActiveRecord
     def cache_key_with_version
       version = cache_version
       version.nil? ? cache_key : "#{cache_key}-#{version}"
+    end
+  end
+end
+
+module ActiveRecord
+  module ConnectionAdapters
+    # Rails' connection handler, with the one call a request's end makes of it. This runtime leases a connection only
+    # for a request or a `with_connection` block and gives it back itself, so there is none to return here; the query
+    # cache goes off for the rest of the request, as each pool's `disable_query_cache!` turns it off in Rails.
+    class ConnectionHandler
+      def self.shared
+        @shared ||= ConnectionHandler.new
+      end
+
+      # nil, not the pools Rails' `each` hands back: this runtime has no pool objects to answer with.
+      def clear_active_connections!(role = nil)
+        # Not before the databases open (`connection_slot` -2): the Spinel Db keeps its replay cache on a connection,
+        # which it has none of yet; the CRuby one keeps it on the fiber, which this turns off with or without a lease.
+        return nil if Db.connection_slot(true) == -2
+        Db.query_cache_end if Db.query_cache_enabled?
+        nil
+      end
     end
   end
 end

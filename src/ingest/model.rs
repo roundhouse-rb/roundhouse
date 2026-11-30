@@ -333,7 +333,7 @@ pub(super) fn ingest_model_with_enum_constants(
             // the assignment verbatim would call a writer no target's
             // runtime defines. Comments above it fall through to the
             // next statement.
-            if let Some(pk) = parse_primary_key_decl(&stmt) {
+            if let Some(pk) = parse_primary_key_decl(stmt, enum_constants, if spliced { &[] } else { &enum_owners }) {
                 primary_key = Some(pk);
                 note_end(&mut prev_end, spliced, stmt);
                 continue;
@@ -670,6 +670,7 @@ pub(super) fn ingest_model_with_enum_constants(
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
+        refused_class_macros: Vec::new(),
         i18n: Default::default(),
         table: TableRef(Symbol::from(table_name)),
         primary_key,
@@ -679,6 +680,7 @@ pub(super) fn ingest_model_with_enum_constants(
         enum_defaults,
         class_attr_defaults,
         lexical_json_shadow: enum_constants.shadows_bare_json(&enum_owners) || body_json_shadow,
+        singleton_coders: Vec::new(),
         span: Span {
             file: super::sources::file_id(file),
             start: class_loc.start_offset() as u32,
@@ -911,6 +913,18 @@ pub(super) fn ingest_model_body_items(
         start: stmt.location().start_offset() as u32,
         end: stmt.location().end_offset() as u32,
     };
+    // `alias new old` in an `included do` block, as the model body walk records it.
+    if let Some(alias) = stmt.as_alias_method_node()
+        && let Some((to, from)) = super::library_class::alias_keyword_name(&alias.new_name()).zip(super::library_class::alias_keyword_name(&alias.old_name()))
+    {
+        return Ok(vec![ModelBodyItem::Alias {
+            new: crate::ident::Symbol::from(to.as_str()),
+            old: crate::ident::Symbol::from(from.as_str()),
+            leading_comments,
+            leading_blank_line: false,
+            span,
+        }]);
+    }
     // Only `serialize` and `scope` beside the `define_method`s: the other macros are read from the statement, not from a rewritten Expr.
     enum Unrolled {
         Serialize(Expr),
@@ -4882,14 +4896,14 @@ fn parse_association(
     }
 }
 
-/// `self.primary_key = "key"` / `self.primary_key = :key` — Rails'
-/// per-model override of the `id` default. Prism parses it as a call to
-/// `primary_key=` on an explicit `self` receiver, which would otherwise
-/// land in `ModelBodyItem::Unknown` and be dropped.
-fn parse_primary_key_decl(stmt: &Node<'_>) -> Option<Symbol> {
+/// A literal primary key written on the model, before schema binding.
+fn parse_primary_key_decl(stmt: &Node<'_>, constants: &EnumConstants, owners: &[String]) -> Option<Symbol> {
     let call = stmt.as_call_node()?;
-    call.receiver()?.as_self_node()?;
-    if constant_id_str(&call.name()) != "primary_key=" {
+    if call.name().as_slice() != b"primary_key=" {
+        return None;
+    }
+    let recv = call.receiver()?;
+    if recv.as_self_node().is_none() && !EnumConstants::path(&recv).is_some_and(|p| constants.names_own_class(&p, owners)) {
         return None;
     }
     let args = call.arguments()?;

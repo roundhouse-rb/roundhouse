@@ -74,6 +74,10 @@ pub struct JobParam {
 pub struct JobFallback {
     pub param: Option<Symbol>,
     pub reason: String,
+    /// Distinct spans of app-wide unknown `perform_later` receivers (`"*"`),
+    /// reported once each at their own site instead of repeated per job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wildcard_spans: Vec<crate::span::Span>,
 }
 
 /// How long `retry_on` waits before the next try.
@@ -169,7 +173,8 @@ fn suffix(class_name: &str) -> String {
 /// synthesized `perform_later`), in name order.
 pub fn plan_jobs(app: &App, jobs: &BTreeSet<String>, wrapped: &BTreeSet<String>) -> Vec<JobPlan> {
     let sites = call_site_types(app, jobs);
-    let unattributed = unattributed_jobs(app, jobs);
+    let recurring_with_args: BTreeSet<String> = recurring_task_classes(app, true).into_iter().collect();
+    let (unattributed, wildcard_spans) = unattributed_jobs(app, jobs);
     let sti = crate::lower::sti_scope::sti_bases(app);
     let sidekiq = app.queue_adapter.as_deref() == Some("sidekiq");
     let mut plans = Vec::new();
@@ -187,14 +192,16 @@ pub fn plan_jobs(app: &App, jobs: &BTreeSet<String>, wrapped: &BTreeSet<String>)
         let discards = discards_deserialization_error(app, lc);
         let empty = Vec::new();
         let job_sites = sites.get(name).unwrap_or(&empty);
+        let recurring_args = recurring_with_args.contains(name);
         let planned = if unattributed.contains(name) || unattributed.contains("*") {
             Err(JobFallback {
                 param: None,
                 reason: "a `perform_later` call doesn't name the job class, so its argument types are unknown"
                     .to_string(),
+                wildcard_spans: wildcard_spans.clone(),
             })
         } else {
-            plan_params(app, &sti, &perform.params, job_sites)
+            plan_params(app, &sti, &perform.params, job_sites, recurring_args)
         };
         let (params, fallback) = match planned {
             Ok(params) => (params, None),
@@ -229,6 +236,34 @@ fn call_site_types(app: &App, jobs: &BTreeSet<String>) -> BTreeMap<String, Vec<S
     crate::lower::for_each_hook_body_ref(app, &mut |body| {
         collect_sites(body, jobs, &mut out);
     });
+    for job in recurring_task_classes(app, false) {
+        if jobs.contains(&job) {
+            out.entry(job).or_default().push(Site::default());
+        }
+    }
+    out
+}
+
+/// The `class:` tasks of `config/recurring.yml` that give `args:` or not: solid_queue's `RecurringTask` enqueues
+/// each with `perform_later(*arguments)`, so one without is a call site with no arguments; one with is a site whose
+/// argument types are not read.
+fn recurring_task_classes(app: &App, with_args: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for source in app.sources.iter().filter(|s| s.path.ends_with("config/recurring.yml")) {
+        let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&source.text) else { continue };
+        let Some(envs) = doc.as_mapping() else { continue };
+        for tasks in envs.values().filter_map(|v| v.as_mapping()) {
+            for task in tasks.values().filter_map(|v| v.as_mapping()) {
+                let get = |k: &str| task.get(serde_yaml_ng::Value::String(k.to_string()));
+                if get("args").is_some() != with_args {
+                    continue;
+                }
+                if let Some(class) = get("class").and_then(|c| c.as_str()) {
+                    out.push(class.trim_start_matches("::").to_string());
+                }
+            }
+        }
+    }
     out
 }
 
@@ -237,8 +272,9 @@ fn call_site_types(app: &App, jobs: &BTreeSet<String>) -> BTreeMap<String, Vec<S
 /// `self.class.perform_later`, or a class held in a variable. Such a
 /// call can pass any type, so the job keeps its Proc rather than risk a
 /// codec that doesn't fit. `"*"` means a call that could be any job.
-fn unattributed_jobs(app: &App, jobs: &BTreeSet<String>) -> BTreeSet<String> {
+fn unattributed_jobs(app: &App, jobs: &BTreeSet<String>) -> (BTreeSet<String>, Vec<crate::span::Span>) {
     let mut out = BTreeSet::new();
+    let mut wildcard_spans = Vec::new();
     // In a job's own methods, an implicit or `self` receiver is the job
     // (or a subclass of it).
     for lc in &app.library_classes {
@@ -254,7 +290,7 @@ fn unattributed_jobs(app: &App, jobs: &BTreeSet<String>) -> BTreeSet<String> {
         }
     }
     crate::lower::for_each_hook_body_ref(app, &mut |body| {
-        find_dynamic_enqueues(body, app, jobs, &mut out);
+        find_dynamic_enqueues(body, app, jobs, &mut out, &mut wildcard_spans);
     });
     // A subclass inherits whatever reaches its parent through `self`.
     let named: Vec<String> = out.iter().cloned().collect();
@@ -265,7 +301,9 @@ fn unattributed_jobs(app: &App, jobs: &BTreeSet<String>) -> BTreeSet<String> {
             out.insert(lc.name.0.as_str().to_string());
         }
     }
-    out
+    wildcard_spans.sort_by_key(|s| (s.file.0, s.start, s.end));
+    wildcard_spans.dedup();
+    (out, wildcard_spans)
 }
 
 fn is_enqueue(method: &Symbol) -> bool {
@@ -281,7 +319,13 @@ fn find_self_enqueues(e: &Expr, hit: &mut bool) {
     e.node.for_each_child(&mut |c| find_self_enqueues(c, hit));
 }
 
-fn find_dynamic_enqueues(e: &Expr, app: &App, jobs: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+fn find_dynamic_enqueues(
+    e: &Expr,
+    app: &App,
+    jobs: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+    wildcard_spans: &mut Vec<crate::span::Span>,
+) {
     if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node {
         if is_enqueue(method) {
             match &*r.node {
@@ -296,18 +340,20 @@ fn find_dynamic_enqueues(e: &Expr, app: &App, jobs: &BTreeSet<String>, out: &mut
                         _ if matches!(&*x.node, ExprNode::SelfRef) => {}
                         _ => {
                             out.insert("*".to_string());
+                            wildcard_spans.push(e.span);
                         }
                     }
                 }
                 // A class in a variable, or any other computed receiver.
                 _ => {
                     out.insert("*".to_string());
+                    wildcard_spans.push(e.span);
                 }
             }
         }
     }
     let _ = app;
-    e.node.for_each_child(&mut |c| find_dynamic_enqueues(c, app, jobs, out));
+    e.node.for_each_child(&mut |c| find_dynamic_enqueues(c, app, jobs, out, wildcard_spans));
 }
 
 fn collect_sites(e: &Expr, jobs: &BTreeSet<String>, out: &mut BTreeMap<String, Vec<Site>>) {
@@ -355,8 +401,9 @@ fn plan_params(
     sti: &crate::det::HashMap<ClassId, ClassId>,
     params: &[crate::dialect::Param],
     sites: &[Site],
+    recurring_args: bool,
 ) -> Result<Vec<JobParam>, JobFallback> {
-    let gap = |param: Option<&Symbol>, reason: String| JobFallback { param: param.cloned(), reason };
+    let gap = |param: Option<&Symbol>, reason: String| JobFallback { param: param.cloned(), reason, wildcard_spans: Vec::new() };
     if params.is_empty() {
         return Ok(Vec::new());
     }
@@ -409,8 +456,13 @@ fn plan_params(
                 codec = join_codec(p, codec, ty)?;
             }
         }
-        let Some(codec) = codec else {
-            return Err(gap(Some(&p.name), "no call site passes it".to_string()));
+        // A rest no call site passes anything to is always empty: no element is ever written or read back, so any
+        // element codec reads it alike (a recurring `class:` task with no `args:`). Not when a task gives `args:`,
+        // whose values would go through that codec.
+        let codec = match codec {
+            Some(codec) => codec,
+            None if p.rest && !recurring_args => Codec::Str,
+            None => return Err(gap(Some(&p.name), "no call site passes it".to_string())),
         };
         if p.rest && matches!(codec, Codec::NullableRecord { .. }) {
             return Err(gap(Some(&p.name), "a rest parameter of nullable records".to_string()));
@@ -1005,6 +1057,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
     for d in handler_diagnostics(app) {
         crate::emit::diagnostics::push(d);
     }
+    let mut emitted_wildcard = false;
     for lc in lcs.iter_mut() {
         let own_name = lc.name.0.as_str().to_string();
         if matches!(job_adapter(app, &own_name).as_deref(), Some("inline" | "test")) { continue; }
@@ -1017,11 +1070,12 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
                 let (lead, args) = wrapper_vars(with, 2);
                 if !rewrite_enqueue(&mut with.body, plan, args, sidekiq.then_some(lead)) {
                     crate::emit::diagnostics::push(fallback_diagnostic(
-                        plan,
+                        Some(plan),
                         &JobFallback {
                             param: None,
                             reason: "the generated perform_later_with is not the shape this pass rewrites"
                                 .to_string(),
+                            wildcard_spans: Vec::new(),
                         },
                         span,
                         durable,
@@ -1036,12 +1090,21 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
         };
         let span = wrapper.name_span;
         if let Some(f) = &plan.fallback {
+            if !f.wildcard_spans.is_empty() {
+                if !emitted_wildcard {
+                    emitted_wildcard = true;
+                    for &span in &f.wildcard_spans {
+                        crate::emit::diagnostics::push(fallback_diagnostic(None, f, span, durable));
+                    }
+                }
+                continue;
+            }
             let mut spans = if durable.is_some() { fallback_spans(app, plan) } else { vec![span] };
             // An unused wrapper (including a perform_now-only job) needs no payload.
             let durable = durable.filter(|_| sidekiq || !spans.is_empty());
             if spans.is_empty() { spans.push(span); }
             for span in spans {
-                crate::emit::diagnostics::push(fallback_diagnostic(plan, f, span, durable));
+                crate::emit::diagnostics::push(fallback_diagnostic(Some(plan), f, span, durable));
             }
             continue;
         }
@@ -1056,10 +1119,11 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
         });
         if !rewrite_enqueue(&mut wrapper.body, plan, args, sidekiq_lead) {
             crate::emit::diagnostics::push(fallback_diagnostic(
-                plan,
+                Some(plan),
                 &JobFallback {
                     param: None,
                     reason: "the generated perform_later is not the shape this pass rewrites".to_string(),
+                    wildcard_spans: Vec::new(),
                 },
                 span,
                 durable,
@@ -1175,18 +1239,20 @@ fn wrapper_vars(wrapper: &crate::dialect::MethodDef, lead: usize) -> (Vec<Expr>,
     (vars, args)
 }
 
-/// The ledger line for a job that keeps its Proc. Under `queue_adapter
-/// :sidekiq` or the SQL-backed Solid Queue runner it is an error: a Proc
-/// cannot reach the durable store that drains the app's jobs.
+/// The ledger line for a job that keeps its Proc (or `plan: None` for an
+/// app-wide unknown `perform_later` receiver reported once at its own span).
+/// Under `queue_adapter :sidekiq` or the SQL-backed Solid Queue runner it is an
+/// error: a Proc cannot reach the durable store that drains the app's jobs.
 fn fallback_diagnostic(
-    plan: &JobPlan,
+    plan: Option<&JobPlan>,
     f: &JobFallback,
     span: crate::span::Span,
     durable: Option<&str>,
 ) -> crate::diagnostic::Diagnostic {
-    let what = match &f.param {
-        Some(p) => format!("`{}`'s parameter `{}`: {}", plan.job, p.as_str(), f.reason),
-        None => format!("`{}`: {}", plan.job, f.reason),
+    let what = match (plan, &f.param) {
+        (Some(plan), Some(p)) => format!("`{}`'s parameter `{}`: {}", plan.job, p.as_str(), f.reason),
+        (Some(plan), None) => format!("`{}`: {}", plan.job, f.reason),
+        (None, _) => f.reason.clone(),
     };
     if let Some(adapter) = durable {
         let store = if adapter == "sidekiq" { "Redis" } else { "solid_queue_jobs" };
@@ -1772,15 +1838,14 @@ fn read_rest(codec: &Codec, from: usize) -> String {
 /// The one warning a target that doesn't honor `queue_adapter :sidekiq`
 /// files for an app on it: the strict targets have no Sidekiq push, so
 /// the app's jobs run in process there. Only for an app with ActiveJob
-/// jobs; one whose background work is all native Sidekiq workers has
-/// nothing to say it about. Decided by the host, which knows the target
-/// (`src/bin/roundhouse.rs`), as `elevate_nested_params_for_target` is.
+/// jobs or native Sidekiq workers. Decided by the host, which knows the
+/// target (`src/bin/roundhouse.rs`), as `elevate_nested_params_for_target` is.
 pub fn sidekiq_adapter_target_warning(
     app: &App,
     target: crate::build_target::BuildTarget,
 ) -> Option<crate::diagnostic::Diagnostic> {
     use crate::build_target::BuildTarget;
-    if app.queue_adapter.as_deref() != Some("sidekiq") || app.job_plans.is_empty() {
+    if app.queue_adapter.as_deref() != Some("sidekiq") || (app.job_plans.is_empty() && app.native_plans.is_empty()) {
         return None;
     }
     if matches!(target, BuildTarget::Spinel | BuildTarget::Ruby | BuildTarget::Jruby) {
@@ -1797,4 +1862,21 @@ pub fn sidekiq_adapter_target_warning(
             target.as_str()
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every environment's `class:` task without `args:` (lobsters' `ResticJob`, `WalCheckpointJob`), and none with them.
+    #[test]
+    fn a_recurring_class_task_without_args_is_an_argless_call_site() {
+        let yaml = "production:\n  restic:\n    class: ResticJob\n    schedule: every day at 1 am\n  pinged:\n    class: PingJob\n    args: [1]\n    schedule: every minute\n  cleanup:\n    command: SolidQueue::Job.clear_finished_in_batches\n    schedule: every day\ndevelopment:\n  wal:\n    class: \"::WalCheckpointJob\"\n    schedule: every minute\n";
+        let app = App {
+            sources: vec![crate::span::SourceFile { path: "/app/config/recurring.yml".to_string(), text: yaml.to_string() }],
+            ..App::default()
+        };
+        assert_eq!(recurring_task_classes(&app, false), ["ResticJob", "WalCheckpointJob"]);
+        assert_eq!(recurring_task_classes(&app, true), ["PingJob"]);
+    }
 }

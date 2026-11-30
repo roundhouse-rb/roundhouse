@@ -406,7 +406,7 @@ fn literal_bool(node: &ruby_prism::Node<'_>) -> Option<bool> {
 }
 
 /// A reader the generated method can call as `self.<attr>`.
-fn plain_reader(attr: &str) -> bool {
+pub(super) fn plain_reader(attr: &str) -> bool {
     let mut chars = attr.chars();
     chars.next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')

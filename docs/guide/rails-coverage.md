@@ -244,9 +244,9 @@ promise in the API prose.
 | Action Text | Campfire tier: `has_rich_text`, the safe-list sanitizer, attachment rendering. |
 | Action Mailer | Ruby tier: mailer classes, `mail(...)`, `deliver_now`/`deliver_later` — delivery appends to `ActionMailer::Base.deliveries`, one log every mailer's `deliveries` answers (Rails' `:test` method, which the emitted tests assert against); `default_params` and `_prefixes` as Rails derives them. No SMTP. |
 | Routing | `resources`/`resource` (nested, `only:`/`except:`, `member`/`collection`), `namespace`/`scope`, `root`, `get`/`post`/…, `constraints` (on path segments; a request constraint — a lambda, a guard object's `matches?`, or a `host:`/`subdomain:`/`protocol:`/`domain:`/`port:` key — is asked with the request by the CRuby/JRuby/Spinel router, which goes on to the next route when it refuses, and refuses the routes it guards on the other targets, which keep their URL helpers), format suffixes, Active Storage's mounted engine, Devise's `devise_for` (drawn from the installed Devise source, so the model's modules, `controllers:`, `path:`, `path_names:`, `skip:`/`only:` and gem-added modules are Devise's own; OmniAuth callbacks whose providers are not known are left out and reported), `devise_scope` as a path-transparent wrapper, and `with_options` (its options deep-merged into each block-free route call inside, the call's own keys winning; a child with its own block, a block parameter, or two hash values under one key is declined). Not: Devise `authenticate`/`authenticated`/`unauthenticated` route guards (unsupported because Warden constraints are not enforced; strict ingest fails, while survey mode records a gap and omits their route blocks), `concern`, `direct` (a custom URL helper with an arbitrary body — dropped), `mount` of any other engine, Doorkeeper's DSL. |
-| Configuration | `config.x.*`, initializers that define constants or mix modules into models (an in-tree engine's initializers define top-level constants too), `Rails.application.config` reads, the app's inflections. An autoloaded file that holds only constants (`LegacyName = CurrentName`) defines them on the CRuby and JRuby trees; other targets refuse it. `Rails.application.credentials` answers as an unconfigured store (every key nil, `fetch` of a missing key raises), since the master key is not in the tree; `ActiveSupport::KeyGenerator` / `CachingKeyGenerator` derive by PBKDF2-SHA256 (a `load_defaults 7.0` app's digest; SHA1 is not available). A source gem's `Mod.setup do |config| … end`, where `setup` is `yield self`, runs at boot. |
+| Configuration | `config.x.*`, initializers that define constants or mix modules into models (an in-tree engine's initializers define top-level constants too), `Rails.application.config` reads, the app's inflections. An autoloaded file that holds only constants (`LegacyName = CurrentName`) defines them on the CRuby, JRuby and Spinel trees; other targets refuse it. Spinel refuses such a constant used as a namespace, a superclass or a mixin, read as `Object::X` at load, or holding a computed app class. `Rails.application.credentials` answers as an unconfigured store (every key nil, `fetch` of a missing key raises), since the master key is not in the tree; `ActiveSupport::KeyGenerator` / `CachingKeyGenerator` derive by PBKDF2-SHA256 (a `load_defaults 7.0` app's digest; SHA1 is not available). A source gem's `Mod.setup do |config| … end`, where `setup` is `yield self`, runs at boot. |
 | Caching | Fragment caching (`cache` in views, keyed by record) and `Rails.cache.fetch`, in-process. |
-| Gems | The census names what is modeled. Modeled today: bcrypt, image_processing/ruby-vips (Spinel), inertia_rails (`render inertia:` with a literal component and props, `inertia_share`, optional and deferred props written inline as `InertiaRails.optional { }` or `InertiaRails.defer { }`, partial reloads, the version check, `inertia: { errors: }` redirects; no SSR, no merge/scroll/once props, no dot-path partial keys, no optional or deferred wrapper returned from a helper method), invisible_captcha, pretender, representable (`Representable::Decorator` with `include Representable::JSON`: `property` / `collection`, rendered as JSON; Roar is not), rqrcode, useragent, web-push, net-http-persistent, concurrent-ruby's thread pool, importmap-rails, turbo-rails, stimulus-rails, tailwindcss-rails, jbuilder, propshaft. devise is compiled from its installed source (warden, orm_adapter and responders with it) for its routes; its controller helpers are typed but no target ships Devise or Warden at run time. addressable (URI parsing and its errors, query values, IDNA, Template) runs as the installed gem on the Ruby-family lanes and is compiled from its installed source, with public_suffix, for Spinel. Everything else in a Gemfile is either infrastructure (never enters the analysis) or unknown. |
+| Gems | The census names what is modeled. Modeled today: bcrypt, image_processing/ruby-vips (Spinel), inertia_rails (`render inertia:` with a literal component and props, `inertia_share`, optional and deferred props written inline as `InertiaRails.optional { }` or `InertiaRails.defer { }`, partial reloads, the version check, `inertia: { errors: }` redirects; no SSR, no merge/scroll/once props, no dot-path partial keys, no optional or deferred wrapper returned from a helper method), invisible_captcha, pretender, representable (`Representable::Decorator` with `include Representable::JSON`: `property` / `collection`, rendered as JSON; Roar is not), rqrcode, useragent, web-push, net-http-persistent, concurrent-ruby's thread pool, importmap-rails, turbo-rails, stimulus-rails, tailwindcss-rails, jbuilder, webauthn (the gem on Ruby and JRuby, the spinel-webauthn spin package on Spinel, refused elsewhere), propshaft. devise is compiled from its installed source (warden, orm_adapter and responders with it) for its routes; its controller helpers are typed but no target ships Devise or Warden at run time. addressable (URI parsing and its errors, query values, IDNA, Template) runs as the installed gem on the Ruby-family lanes and is compiled from its installed source, with public_suffix, for Spinel. Everything else in a Gemfile is either infrastructure (never enters the analysis) or unknown. |
 
 ## What is not lowered, anywhere
 
@@ -318,23 +318,17 @@ What differs from Rails, and why:
   `request.base_url`. The ruby family now reads `X-Forwarded-Proto`
   (absolute URLs behind a TLS proxy are https, as in Rails), but
   `assume_ssl` is not modeled, so the check still compares hosts only.
-- **The session and flash cookies are signed, not encrypted.** Rails'
-  cookie store encrypts the session and keeps the flash inside it; the
-  ruby family signs the session and gives each flash message
-  (`flash_notice`, `flash_alert`) a signed cookie of its own — the same
-  HMAC `cookies.signed` uses, keyed from `SECRET_KEY_BASE`. A client can
-  read them but not forge them: a cookie that does not verify reads as
-  an empty session or no message. The session payload is not Rails'
-  JSON either, so a migration from Rails starts every session afresh;
-  Campfire's login rides its own signed cookie and carries over.
-  On Ruby and Spinel, non-String flash values are JSON-encoded and
-  signed with a separate `flash.json.<cookie name>` purpose. String
-  flash values keep the existing cookie format. Strict targets keep
-  String notice/alert values.
-  `cookies.encrypted` is Rails' jar (AES-256-GCM, the "authenticated
-  encrypted cookie" key from `SECRET_KEY_BASE`, JSON values), so a value
-  either side encrypted reads on the other; the session store does not
-  use it yet. An `expires:` given with a signed or encrypted write is
+- **The session cookie is Rails' `CookieStore`.** The ruby family
+  encrypts the session as Rails 8.1 does (AES-256-GCM, the
+  "authenticated encrypted cookie" key from `SECRET_KEY_BASE`), as JSON
+  with the flash inside it, so a session minted by Rails restores in
+  the emitted app and the other way round, value types included.
+  `cookies.encrypted` reads and writes the same way; an Action Cable
+  connection can authorize from `cookies.encrypted[session_key]`. Not
+  modeled: key rotation, the legacy AES-CBC cookies, and overridden
+  cookie salts, cipher or serializer; a session gets its `session_id`
+  when it is first written, and `reset_session` deletes the cookie
+  where Rails keeps one holding a fresh `session_id`. An `expires:` given with a signed or encrypted write is
   dropped: no `Expires` is sent and the value carries no expiry, so it
   reads for as long as the browser keeps it.
 - **An unset `SECRET_KEY_BASE` is generated, not fatal.** Rails

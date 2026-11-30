@@ -49,6 +49,8 @@ fn a_postgresql_primary_ships_the_spinel_pg_tree() {
     // The server opens the database DATABASE_URL names, and says so.
     let main = read(&emitted, "main.rb");
     assert!(main.contains("    path = ENV.fetch(\"DATABASE_URL\", \"\")\n"), "{main}");
+    // Through Db.configure: SqliteAdapter.configure would make a directory named after the URL (#867's SQLite step).
+    assert!(main.contains("    Db.configure(path)\n") && !main.contains("SqliteAdapter.configure(path)"), "{main}");
     assert!(!main.contains("    path = Main.default_db_path\n"), "the server still opens the SQLite file");
     assert!(main.contains("PostgreSQL: DATABASE_URL"), "--help still names the SQLite file");
 

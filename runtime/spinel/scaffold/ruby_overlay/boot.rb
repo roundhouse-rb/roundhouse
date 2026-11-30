@@ -49,6 +49,7 @@ require_relative "runtime/db"
 # the stdlib equivalents with semantically-identical implementations
 # for the surface framework Ruby actually uses.
 require_relative "runtime/base64"
+require_relative "runtime/securerandom_active_support"
 # stdlib Shellwords, including String#shellescape. The Spinel port is
 # runtime/shellwords_spinel.rb and must not be named shellwords.rb:
 # runtime/ is on $LOAD_PATH, so the library's own name would answer a
@@ -138,6 +139,7 @@ require_relative "runtime/active_record_serialization"
 require_relative "runtime/active_record_relation_ext"
 require_relative "runtime/arel_predicates"
 require_relative "config/schema"
+require_relative "config/migrations"
 require_relative "runtime/action_dispatch"
 require_relative "runtime/action_controller"
 # Replace the portable character walk only after loading the shared policy.
@@ -161,9 +163,9 @@ require_relative "runtime/request_forgery_protection"
 # Rails' HTTP Token and Basic auth helpers — another reopen of
 # ActionController::Base, ruby-family only (see the file).
 require_relative "runtime/http_authentication"
-# The signatures on the session and flash cookies — the helpers the two
-# dispatchers restore and persist those cookies through (see the file).
-require_relative "runtime/signed_cookies"
+# Rails' encrypted session cookie, and the flash inside it: what the two
+# dispatchers restore and persist the session through (see the file).
+require_relative "runtime/cookie_store"
 # The mocha slot `lower::mocha` prepends to an app method a test stubs
 # (`User#reset_remote_connections`): the guard is in the APP's code, so it
 # runs in production too, where it asks the registry, finds nothing and

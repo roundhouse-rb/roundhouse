@@ -710,7 +710,8 @@ def native_coverage(path):
     if path.startswith("tests/spinel_chunked_body") or path in {
         "tests/spinel_toolchain/chunked_body.rs",
         "tests/support/server_check_io.rb",
-        "tests/tep_server_harness.rb", "runtime/spinel/tep/chunked_body.rb",
+        "tests/tep_server_harness.rb", "tests/spinel_body_pause.rs", "tests/spinel_body_pause.rb",
+        "runtime/spinel/tep/tep_core.rb", "runtime/spinel/tep/chunked_body.rb",
         "runtime/spinel/tep/request.rb", "runtime/spinel/tep/parser.rb",
         "runtime/spinel/tep/net.rb", "runtime/spinel/tep/tep.rb",
         "runtime/spinel/tep/server.rb", "runtime/spinel/tep/server_threaded.rb",
@@ -1028,6 +1029,10 @@ def select(
             jobs_selected.update(CORE)
         if path in {"tests/emit_and_run/class_body_calls.rs", "tests/support/class_body_calls.rs"}:
             reasons.append(f"{path}: unit (emit_and_run), spinel-toolchain (ordinary class-body calls)")
+            spinel = True
+            jobs_selected.update(CORE)
+        if path in {"tests/constant_only_files_run.rs", "tests/support/constant_only_files.rs"}:
+            reasons.append(f"{path}: unit and spinel-toolchain (files of constants alone)")
             spinel = True
             jobs_selected.update(CORE)
         if path in AFTER_INITIALIZE_BOOT_INPUTS:

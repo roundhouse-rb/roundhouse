@@ -154,9 +154,44 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
             .find(|candidate| candidate != name && parents.contains_key(candidate))
             .or(Some(parent))
     };
+    // (and those of the modules each includes, which its instances answer ahead of a parent's `method_missing`)
+    let module_methods = |lc: &crate::dialect::LibraryClass| -> Vec<String> {
+        let mut out = Vec::new();
+        // An include's name as written, resolved from the includer's namespace outward (`Roots` in `NS::Child` is
+        // `NS::Roots` when that is declared), a leading `::` from the top.
+        let resolve = |name: &str, from: &str| -> Option<&crate::dialect::LibraryClass> {
+            let modules = || app.library_classes.iter().filter(|c| c.is_module);
+            if let Some(top) = name.strip_prefix("::") {
+                return modules().find(|c| c.name.0.as_str() == top);
+            }
+            let scope: Vec<&str> = from.split("::").collect();
+            (0..=scope.len())
+                .rev()
+                .map(|depth| if depth == 0 { name.to_string() } else { format!("{}::{name}", scope[..depth].join("::")) })
+                .find_map(|candidate| modules().find(|c| c.name.0.as_str() == candidate))
+        };
+        let mut pending: Vec<(String, String)> =
+            lc.includes.iter().map(|m| (m.0.as_str().to_string(), lc.name.0.as_str().to_string())).collect();
+        let mut seen = crate::det::HashSet::default();
+        while let Some((m, from)) = pending.pop() {
+            let Some(module) = resolve(&m, &from) else { continue };
+            if !seen.insert(module.name.clone()) {
+                continue;
+            }
+            out.extend(module.methods.iter().filter(|d| d.receiver == crate::dialect::MethodReceiver::Instance).map(|d| d.name.as_str().to_string()));
+            pending.extend(module.includes.iter().map(|i| (i.0.as_str().to_string(), module.name.0.as_str().to_string())));
+        }
+        out
+    };
     let mut below: HashMap<String, crate::det::HashSet<String>> = HashMap::default();
     for lc in app.library_classes.iter().filter(|c| !c.is_module) {
-        let names: Vec<String> = lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance).map(|m| m.name.as_str().to_string()).collect();
+        let names: Vec<String> = lc
+            .methods
+            .iter()
+            .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance)
+            .map(|m| m.name.as_str().to_string())
+            .chain(module_methods(lc))
+            .collect();
         let mut current = qualified_parent(lc.name.0.as_str());
         for _ in 0..32 {
             let Some(name) = current else { break };
@@ -220,8 +255,37 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
         }
     }
     // Every other body reaches such a class through a receiver (`auth.provider` on OmniAuth's AuthHash in a model).
+    // A direct call on the model in its class body is class-side. Preserve its
+    // selector for the pass that claims the declaration (including writers).
+    // The children can still contain ordinary instance dispatch.
+    let resolver = app.const_resolver.for_sources(&app.sources);
+    let mut model_statements = crate::det::HashSet::default();
+    for model in &app.models {
+        for item in &model.body {
+            if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item
+                && !expr.span.is_synthetic()
+                && let ExprNode::Send { recv: Some(r), .. } = &*expr.node
+                && match &*r.node {
+                    ExprNode::SelfRef => true,
+                    ExprNode::Const { path } => resolver.namespace(r.span, path) == Some(&model.name),
+                    _ => false,
+                }
+            {
+                model_statements.insert(expr.span);
+            }
+        }
+    }
     let nobody = ClassId(Symbol::from(""));
-    crate::lower::for_each_emit_body(app, &mut |body| rewrite(body, &nobody, false, &[], &[], true, registry, &answers_missing, &core_of, &module_answers, &private_missing));
+    let mut instance_calls = |body: &mut Expr| {
+        rewrite(body, &nobody, false, &[], &[], true, registry, &answers_missing, &core_of, &module_answers, &private_missing)
+    };
+    crate::lower::for_each_emit_body(app, &mut |body| {
+        if model_statements.contains(&body.span) {
+            body.node.for_each_child_mut(&mut instance_calls);
+        } else {
+            instance_calls(body);
+        }
+    });
 }
 
 fn rewrite(

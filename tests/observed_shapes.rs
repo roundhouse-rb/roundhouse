@@ -195,3 +195,33 @@ fn an_app_whose_gems_shape_no_held_class_boots_nothing() {
     assert!(!log.contains("(ruby)"), "{log}");
     assert!(!app.join(roundhouse::observed_shapes::CACHE).exists());
 }
+
+/// A mixed-in module that answers its own `name` (REXML::Functions, which svg-graph loads, defines
+/// `Functions.name` as an XPath function) is named by `Module#name`, so the observed boot runs on.
+#[test]
+fn a_module_that_defines_its_own_name_does_not_stop_the_observed_boot() {
+    if !Command::new("ruby").args(["-e", "require 'prism'; require 'json'"]).output().is_ok_and(|o| o.status.success()) {
+        prerequisite::missing("ruby with prism");
+        return;
+    }
+    let root = Scratch::new("own-name");
+    let script = root.path().join("boot.rb");
+    std::fs::write(
+        &script,
+        "module Functions\n  def self.name(node_set = nil) = raise(\"Functions.name called\")\nend\n\
+         class Holder\n  include Functions\nend\nputs \"booted\"\n",
+    )
+    .unwrap();
+    let observer = root.path().join("shape_observer.rb");
+    std::fs::write(&observer, roundhouse::observed_shapes::OBSERVER).unwrap();
+    let out = Command::new("ruby")
+        .arg("-r")
+        .arg(&observer)
+        .arg(&script)
+        .env("RH_SHAPE_OUT", root.path().join("out.json"))
+        .env("RH_SHAPE_APP", root.path())
+        .output()
+        .expect("spawn ruby");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && stdout.contains("booted"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+}

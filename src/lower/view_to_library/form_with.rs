@@ -15,7 +15,7 @@
 
 use crate::expr::{Expr, ExprNode, InterpPart, LValue, Literal};
 use crate::ident::{Symbol, VarId};
-use crate::naming::{singularize, snake_case};
+use crate::naming::{last_segment, singularize, snake_case};
 use crate::span::Span;
 
 use super::attr_parts::append_attr_parts;
@@ -1123,17 +1123,45 @@ fn classify_form_with_components(
     // `form_with model: @mod_note` posts to `mod_notes_path` in Rails,
     // and the directory's `user_path` exists too.
     // Then the analyzer's model for the view ivar (`@users` recorded as User where the binding's own type is a collection).
-    let typed_class = match model.ty.as_ref().map(crate::ty::Ty::peel_nilable) {
-        Some(crate::ty::Ty::Class { id, .. }) => Some(id.0.as_str().rsplit("::").next().unwrap_or_default().to_string()),
+    let typed_full = match model.ty.as_ref().map(crate::ty::Ty::peel_nilable) {
+        Some(crate::ty::Ty::Class { id, .. }) => Some(id.0.as_str().to_string()),
         _ => None,
     }
     .or_else(|| record_local_name(&model).and_then(|name| ctx.ivar_models.get(&name).cloned()));
-    if let Some(name) = typed_class.clone().or_else(|| record_local_name(&model)) {
+    let typed_class = typed_full.as_deref().map(|full| last_segment(full).to_string());
+    // The record's local's name is the fallback route. A typed record
+    // takes it only when the directory names no route and its class IS
+    // that local's model: campfire's `rooms/layouts/_form` is handed a
+    // `Rooms::Open < Room` as `room`, and neither `opens_path` nor
+    // `rooms_layouts_path` is a route where `rooms_path` is, while
+    // `rooms/directs/new`'s `Rooms::Direct` keeps its directory's
+    // `rooms_directs_path`. A `Post` handed as `user` posting to
+    // `users_path` would be silently wrong where the unrouted `posts_path`
+    // fails loudly. An untyped record has only its name to go by, and it
+    // wins over the directory as it always has (`posts/_form` handed a
+    // `user` posts to `users_path`); the partial's own emission, which
+    // serves every render, types campfire's `room` as nothing.
+    let known = |n: &str| ctx.route_helper_names.contains(&format!("{n}_path"));
+    let directory_known = known(&plural_owned) || known(&singularize(&plural_owned));
+    let by_local = record_local_name(&model).filter(|local| match typed_full.as_deref() {
+        None => true,
+        Some(full) => !directory_known && {
+            let local = singularize(&snake_case(local));
+            ctx.model_lineage.get(full).is_some_and(|lineage| lineage.contains(&local))
+        },
+    });
+    for name in typed_class.clone().into_iter().chain(by_local) {
         let rec_singular = singularize(&snake_case(&name));
         let rec_plural = crate::naming::pluralize_snake(&rec_singular);
-        let known = |n: &str| ctx.route_helper_names.contains(&format!("{n}_path"));
-        if rec_plural != plural_owned && (known(&rec_plural) || known(&rec_singular)) {
+        // The class naming the directory proves nothing when the directory
+        // is no route (`opens/_form` handed a `Rooms::Open` `room`): the
+        // local still gets its look.
+        if rec_plural == plural_owned {
+            continue;
+        }
+        if known(&rec_plural) || known(&rec_singular) {
             plural_owned = rec_plural;
+            break;
         }
     }
     let plural = plural_owned.as_str();
@@ -1143,16 +1171,30 @@ fn classify_form_with_components(
     // `url:` beside `model:` overrides the resource-convention action
     // (Rails consults url first; lobsters' settings form has no
     // `setting_path` route for the convention to name). Fields still
-    // name under the model. Method: an explicit `method:` opt wins,
-    // else form_with's POST default.
+    // name under the model. Method: an explicit `method:` opt wins;
+    // else, for a record the view knows is a model, Rails' own
+    // `persisted? ? :patch : :post` (url: does not change the verb, so
+    // campfire's message edit form PATCHes); else form_with's POST.
     if let Some(url) = url_expr {
-        // `method:` steers the form verb (captured out of opts above);
-        // default POST like the url-only branch.
+        let method = method_expr.clone().unwrap_or_else(|| {
+            if is_known_model_record(&model, ctx) {
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond: send(Some(model.clone()), "persisted?", Vec::new(), None, false),
+                        then_branch: lit_sym(Symbol::from("patch")),
+                        else_branch: lit_sym(Symbol::from("post")),
+                    },
+                )
+            } else {
+                default_post()
+            }
+        });
         return Some(FormWithComponents {
             model_name: scope.clone().unwrap_or_else(|| record_model_name(&model, ctx, &singular)),
             model,
             action: route_helperize(url, &route_helpers, ctx),
-            method: method_expr.clone().unwrap_or_else(default_post),
+            method,
             opts_entries,
             id_prefix: namespace.clone().unwrap_or_default(),
         });
@@ -1190,7 +1232,7 @@ fn classify_form_with_components(
         send(Some(model.clone()), "id", Vec::new(), None, false)
     };
     let member_path =
-        super::member_path_call(ctx, &format!("{singular}_path"), member_arg);
+        super::member_path_call(ctx, &format!("{singular}_path"), member_arg.clone());
     let collection_helper = format!("{}_path", crate::lower::routes::collection_name(&singular, plural));
     let collection_path = send(
         Some(route_helpers()),
@@ -1221,6 +1263,7 @@ fn classify_form_with_components(
             },
         ),
     };
+    let action = sti_action(ctx, &model, &singular, &persisted, &member_arg, action);
     // An explicit `method:` wins (Rails honors it verbatim); otherwise
     // the resource convention — PATCH for a persisted record, POST for a
     // new one. Feeds both the `<form>`'s `_method` override and
@@ -1244,6 +1287,41 @@ fn classify_form_with_components(
         opts_entries,
         id_prefix: namespace.unwrap_or_default(),
     })
+}
+
+/// Rails routes `form_with model: record` through the record's CLASS
+/// (`polymorphic_path`): a new `Rooms::Open` posts to `rooms_opens_path`,
+/// a persisted one to `rooms_open_path(id)`. A record typed as the
+/// subclass takes its routes directly; one typed as an STI base asks
+/// `dom_prefix` at run time, one arm per subclass the routes declare,
+/// the base action last (as `tag_builder` does for `link_to [:edit, @room]`).
+fn sti_action(ctx: &ViewCtx, record: &Expr, singular: &str, persisted: &Expr, member_arg: &Expr, base: Expr) -> Expr {
+    let has = |n: &str| ctx.route_helper_names.contains(n);
+    let arm = |stem: &str| {
+        let member_name = format!("{stem}_path");
+        let collection_name = format!("{}_path", crate::lower::routes::collection_name(stem, &crate::naming::pluralize_snake(stem)));
+        let member = has(&member_name).then(|| super::member_path_call(ctx, &member_name, member_arg.clone()));
+        let collection = has(&collection_name).then(|| super::route_helpers_call(&collection_name, Vec::new()));
+        match (member, collection) {
+            (Some(m), Some(c)) => Some(Expr::new(Span::synthetic(), ExprNode::If { cond: persisted.clone(), then_branch: m, else_branch: c })),
+            (m, c) => m.or(c),
+        }
+    };
+    if let Some(crate::ty::Ty::Class { id, .. }) = record.ty.as_ref().map(crate::ty::Ty::peel_nilable) {
+        let stem = crate::lower::tag_builder::class_route_stem(id.0.as_str());
+        if stem != singular && ctx.sti_route_stems.values().any(|stems| stems.contains(&stem)) {
+            return arm(&stem).unwrap_or(base);
+        }
+    }
+    let Some(stems) = ctx.sti_route_stems.get(singular) else { return base };
+    let mut dispatch = base;
+    for stem in stems.iter().rev() {
+        let Some(arm) = arm(stem) else { continue };
+        let prefix = send(Some(record.clone()), "dom_prefix", Vec::new(), None, true);
+        let cond = send(Some(prefix), "==", vec![lit_str(stem.clone())], None, false);
+        dispatch = Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch: arm, else_branch: dispatch });
+    }
+    dispatch
 }
 
 /// The typed record class used for metadata, independent of its field prefix.
@@ -1275,6 +1353,29 @@ pub(super) fn form_model_class(model: &Expr, parameter: &str, ctx: &ViewCtx) -> 
 /// falls back to the directory singular when the record's type isn't a
 /// known model — that fallback is the whole pre-existing behavior, so an
 /// untyped record is no worse off than before.
+/// The model expression is a record of a model the view's ivar-type map
+/// knows (an ivar, local or bare reader), so `persisted?` is defined on
+/// it. A constructed `X.new` is never persisted and form objects aren't
+/// known models, so both keep the POST default.
+fn is_known_model_record(model: &Expr, ctx: &ViewCtx) -> bool {
+    let name = match &*model.node {
+        ExprNode::Var { name, .. } | ExprNode::Ivar { name } => name.as_str(),
+        ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+            method.as_str()
+        }
+        _ => return false,
+    };
+    // The expression's own type first: a local can share a name with a model ivar and hold a form object.
+    if let Some(crate::ty::Ty::Class { id, .. }) = model.ty.as_ref().map(crate::ty::Ty::peel_nilable) {
+        // An STI subclass is a library class, so its own key is not among the models'.
+        let stem = crate::lower::tag_builder::class_route_stem(id.0.as_str());
+        return ctx.model_param_keys.get(id.0.as_str()).is_some_and(|key| ctx.model_singulars.contains(key))
+            || ctx.sti_route_stems.values().any(|stems| stems.contains(&stem));
+    }
+    // Not every typed ivar: a form object (`SearchForm`) has no `persisted?`, and keeps POST as in Rails.
+    ctx.ivar_models.get(name).is_some_and(|key| ctx.model_singulars.contains(key))
+}
+
 fn record_model_name(model: &Expr, ctx: &ViewCtx, fallback: &str) -> String {
     // `model: Message.new` — a record CONSTRUCTED in the form call,
     // which is what a form for a not-yet-persisted resource looks like
@@ -1375,19 +1476,34 @@ fn nested_resource_form(
     if elements.len() < 2 {
         return None;
     }
-    let parent = elements.first()?;
-    let child = elements.last()?;
-
-    // Parent local name: only support a Var receiver (e.g. `article`)
-    // for now. An ivar would have been pre-rewritten to a local.
-    let parent_local = match &*parent.node {
-        ExprNode::Var { name, .. } => name.as_str().to_string(),
-        ExprNode::Send {
-            recv: None, method, args, block: None, ..
-        } if args.is_empty() => method.as_str().to_string(),
-        _ => return None,
-    };
-    let parent_singular = singularize(&snake_case(&parent_local));
+    let (child, prefix) = elements.split_last()?;
+    // Rails' `polymorphic_path` reads every element ahead of the record: a scope symbol (`:admin`) names a route
+    // segment and takes no argument, a parent record (`article`) names one and takes its key. Not the first element
+    // alone: `[:admin, article, comment]` and `[project, task, note]` route through all of them.
+    let mut parts: Vec<String> = Vec::new();
+    let mut parents: Vec<(Expr, String)> = Vec::new();
+    for element in prefix {
+        match &*element.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => parts.push(value.as_str().to_string()),
+            // An ivar would have been pre-rewritten to a local.
+            ExprNode::Var { name, .. } => {
+                let singular = parent_model_key(element, name.as_str(), ctx);
+                parts.push(singular.clone());
+                parents.push((element.clone(), singular));
+            }
+            ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+                let singular = parent_model_key(element, method.as_str(), ctx);
+                parts.push(singular.clone());
+                parents.push((element.clone(), singular));
+            }
+            _ => return None,
+        }
+    }
+    // Scope symbols alone are `scoped_record_form`'s.
+    if parents.is_empty() {
+        return None;
+    }
+    let prefix_name = parts.join("_");
 
     // `Class.new(...)`, by definition not persisted: the nested collection path with method :post.
     let constructed = match &*child.node {
@@ -1410,15 +1526,11 @@ fn nested_resource_form(
     let child_plural = crate::naming::pluralize_snake(&child_singular);
     let child_collection = crate::lower::routes::collection_name(&child_singular, &child_plural);
 
-    // RouteHelpers.<parent_singular>_<child collection>_path(parent.id)
-    let parent_id = send(Some(parent.clone()), if ctx.slug_models.contains(&parent_singular) { "to_param" } else { "id" }, Vec::new(), None, false);
-    let action = send(
-        Some(route_helpers()),
-        &format!("{parent_singular}_{child_collection}_path"),
-        vec![parent_id],
-        None,
-        true,
-    );
+    let key = |e: Expr, singular: &str| send(Some(e), if ctx.slug_models.contains(singular) { "to_param" } else { "id" }, Vec::new(), None, false);
+    let parent_keys: Vec<Expr> = parents.iter().map(|(e, singular)| key(e.clone(), singular)).collect();
+    // RouteHelpers.<prefix>_<child collection>_path(parent.id, ...)
+    let collection_name = format!("{prefix_name}_{child_collection}_path");
+    let action = send(Some(route_helpers()), &collection_name, parent_keys.clone(), None, true);
 
     if constructed.is_some() {
         return Some((child.clone(), child_singular, action, None));
@@ -1426,25 +1538,37 @@ fn nested_resource_form(
     // Not the child again: the form binds it to `record` first, and a `comments.build` read three times builds three.
     let read = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(record) });
     let persisted = send(Some(read.clone()), "persisted?", Vec::new(), None, false);
-    let key = |e: Expr, singular: &str| send(Some(e), if ctx.slug_models.contains(singular) { "to_param" } else { "id" }, Vec::new(), None, false);
-    let member_name = format!("{parent_singular}_{child_singular}_path");
-    let member = send(
-        Some(route_helpers()),
-        &member_name,
-        vec![key(parent.clone(), &parent_singular), key(read, &child_singular)],
-        None,
-        true,
-    );
+    let member_name = format!("{prefix_name}_{child_singular}_path");
+    let mut member_args = parent_keys;
+    member_args.push(key(read, &child_singular));
+    let member = send(Some(route_helpers()), &member_name, member_args, None, true);
     // Only the arms the route table defines, as the plain record's form does.
     let has_member = ctx.route_helper_names.is_empty() || ctx.route_helper_names.contains(&member_name);
-    let has_collection = ctx.route_helper_names.is_empty()
-        || ctx.route_helper_names.contains(&format!("{parent_singular}_{child_collection}_path"));
+    let has_collection = ctx.route_helper_names.is_empty() || ctx.route_helper_names.contains(&collection_name);
     let action = match (has_member, has_collection) {
         (true, false) => member,
         (false, true) => action,
         _ => Expr::new(Span::synthetic(), ExprNode::If { cond: persisted.clone(), then_branch: member, else_branch: action }),
     };
     Some((child.clone(), child_singular, action, Some(persisted)))
+}
+
+/// A parent record's route segment and `slug_models` key: its model's, not its local's spelling (`parent_article`
+/// holding an Article routes as `article`). The analyzer's model for the binding first, then the element's type, then
+/// the name, which matches the model only by convention.
+fn parent_model_key(element: &Expr, name: &str, ctx: &ViewCtx) -> String {
+    if let Some(model) = ctx.ivar_models.get(name) {
+        return model.clone();
+    }
+    // Not the class's last segment: a namespaced model keeps its namespace (`Billing::Article` is `billing_article`).
+    match element.ty.as_ref().map(|t| t.peel_nilable()) {
+        Some(crate::ty::Ty::Class { id, .. }) => ctx
+            .model_param_keys
+            .get(id.0.as_str())
+            .cloned()
+            .unwrap_or_else(|| crate::naming::model_param_key(id.0.as_str())),
+        _ => singularize(&snake_case(name)),
+    }
 }
 
 /// True when the receiver is a `<x>.errors` Send — i.e. the iterable
@@ -1803,7 +1927,9 @@ mod tests {
             model_singulars: Rc::new(
                 model_singulars.iter().map(|s| s.to_string()).collect::<HashSet<_>>(),
             ),
+            model_lineage: Default::default(),
             slug_models: Default::default(),
+            sti_route_stems: Default::default(),
             bool_readers: Default::default(),
             time_columns: Default::default(),
             store_readers: Default::default(),

@@ -35,7 +35,7 @@ use std::rc::Rc;
 use crate::App;
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{AccessorKind, LibraryClass, MethodReceiver};
-use crate::expr::{Expr, ExprNode, Literal};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::span::FileId;
 use crate::ty::Ty;
 
@@ -391,7 +391,18 @@ struct Gems<'a> {
     model_copies: HashMap<(String, bool, String), Vec<&'a crate::dialect::MethodDef>>,
 }
 
+/// `super` from `owner`'s method: the definition after `owner` in a lookup order (for a module a class prepends, the
+/// class's own).
+fn next_definition(lineage: &[String], module: &str, defines: impl Fn(&str) -> bool) -> Option<String> {
+    let at = lineage.iter().position(|a| a == module)?;
+    lineage[at + 1..].iter().find(|a| defines(a)).cloned()
+}
+
 impl<'a> Gems<'a> {
+    fn is_module(&self, name: &str) -> bool {
+        self.entries.get(name).is_some_and(|e| e.iter().any(|c| c.is_module))
+    }
+
     fn of(app: &'a App) -> Option<Self> {
         if app.auto_source_gems.is_empty() {
             return None;
@@ -542,6 +553,105 @@ impl<'a> Gems<'a> {
         self.names.contains(c.name.0.as_str())
     }
 
+    /// The values `@name` is assigned in class `c`'s methods.
+    fn ivar_writes<'s>(&'s self, c: Option<&str>, name: &str) -> Vec<(&'s str, bool, &'a Expr)> {
+        fn walk<'e>(e: &'e Expr, name: &str, out: &mut Vec<&'e Expr>) {
+            match &*e.node {
+                ExprNode::Assign { target: crate::expr::LValue::Ivar { name: n }, value }
+                | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name: n }, value, .. } if n.as_str() == name => out.push(value),
+                _ => {}
+            }
+            e.node.for_each_child(&mut |child| walk(child, name, out));
+        }
+        let mut out = Vec::new();
+        // (an instance of `c` runs its ancestors' writes, and one of a subclass the subclass's too)
+        let entries: Vec<(&'s str, &&'a LibraryClass)> = match c {
+            Some(c) => {
+                let up = self.ancestors(c);
+                self.entries.iter().filter(|(k, _)| up.contains(k) || self.ancestors(k).iter().any(|a| a == c))
+                    .flat_map(|(k, v)| v.iter().map(move |e| (k.as_str(), e))).collect()
+            }
+            None => self.entries.iter().flat_map(|(k, v)| v.iter().map(move |e| (k.as_str(), e))).collect(),
+        };
+        // Each write with the class and side it is written in: its value's constants are that class's.
+        // (a parameter default runs ahead of the body; a class-body write is the class side's)
+        for (owner, entry) in entries {
+            for m in &entry.methods {
+                let mut found = Vec::new();
+                walk(&m.body, name, &mut found);
+                for d in m.params.iter().filter_map(|p| p.default.as_ref()) {
+                    walk(d, name, &mut found);
+                }
+                out.extend(found.into_iter().map(|v| (owner, m.receiver == MethodReceiver::Class, v)));
+            }
+            let mut found = Vec::new();
+            for init in &entry.class_ivar_initializers {
+                walk(init, name, &mut found);
+            }
+            out.extend(found.into_iter().map(|v| (owner, true, v)));
+        }
+        out
+    }
+
+    /// Does a gem's code call a method that changes it on a constant of this name (`NAMES << :secret`)? Its
+    /// written value is then not all it holds.
+    fn const_mutated(&self, leaf: &str) -> bool {
+        // A local or an ivar a body assigns the constant to is the same object: a mutation through it counts too
+        // (`list = NAMES; list << :secret`).
+        fn aliases(e: &Expr, leaf: &str, out: &mut Vec<String>) {
+            if let ExprNode::Assign { target, value } = &*e.node
+                && let ExprNode::Const { path } = &*value.node
+                && path.last().is_some_and(|p| p.as_str() == leaf)
+            {
+                match target {
+                    LValue::Var { name, .. } => out.push(name.as_str().to_string()),
+                    LValue::Ivar { name } => out.push(format!("@{}", name.as_str().trim_start_matches('@'))),
+                    _ => {}
+                }
+            }
+            e.node.for_each_child(&mut |child| aliases(child, leaf, out));
+        }
+        fn walk(e: &Expr, leaf: &str, names: &[String]) -> bool {
+            if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+                && (method.as_str().ends_with('!') || matches!(method.as_str(), "<<" | "push" | "append" | "concat" | "replace" | "unshift" | "prepend" | "insert" | "clear" | "delete" | "delete_at" | "delete_if" | "keep_if" | "pop" | "shift" | "fill" | "[]="))
+                && match &*r.node {
+                    ExprNode::Const { path } => path.last().is_some_and(|p| p.as_str() == leaf),
+                    ExprNode::Var { name, .. } => names.iter().any(|n| n == name.as_str()),
+                    ExprNode::Ivar { name } => names.iter().any(|n| *n == format!("@{}", name.as_str().trim_start_matches('@'))),
+                    _ => false,
+                }
+            {
+                return true;
+            }
+            let mut found = false;
+            e.node.for_each_child(&mut |child| found = found || walk(child, leaf, names));
+            found
+        }
+        // (an ivar alias any gem class sets: a superclass's, a subclass's or another reopening's method may mutate it,
+        // and counting one too many only keeps the constant's value unknown)
+        let mut ivars = Vec::new();
+        for c in self.entries.values().flatten() {
+            for m in &c.methods {
+                aliases(&m.body, leaf, &mut ivars);
+            }
+            for e in &c.class_ivar_initializers {
+                aliases(e, leaf, &mut ivars);
+            }
+        }
+        ivars.retain(|n| n.starts_with('@'));
+        self.entries.values().flatten().any(|c| {
+            let scoped = |e: &Expr| {
+                let mut names = ivars.clone();
+                aliases(e, leaf, &mut names);
+                walk(e, leaf, &names)
+            };
+            c.methods.iter().any(|m| scoped(&m.body))
+                || c.unknown_calls.iter().any(|e| scoped(e))
+                || c.class_ivar_initializers.iter().any(|e| scoped(e))
+                || c.constants.iter().any(|(_, v)| scoped(v))
+        })
+    }
+
     fn known(&self, name: &str) -> bool {
         self.entries.contains_key(name)
     }
@@ -595,19 +705,33 @@ impl<'a> Gems<'a> {
 
     /// The modules a class body `extend`s: their instance methods are the class's own class methods.
     fn extends_of(&self, name: &str) -> Vec<String> {
+        self.body_mixins_of(name, "extend").into_iter().flatten().collect()
+    }
+
+    /// The modules a class body `prepend`s (redis's `RedisClient::Config.prepend(Redis::LibIdentity)`, read as an
+    /// opening), in the order Ruby looks a method up in them ahead of the class: a later `prepend` first, and the
+    /// arguments of one in the order written.
+    fn prepends_of(&self, name: &str) -> Vec<String> {
+        self.body_mixins_of(name, "prepend").into_iter().rev().flatten().collect()
+    }
+
+    /// Each `verb` call's modules, one list per call in source order.
+    fn body_mixins_of(&self, name: &str, verb: &str) -> Vec<Vec<String>> {
         let mut out = Vec::new();
         for c in self.entries.get(name).into_iter().flatten() {
             for call in &c.unknown_calls {
                 let ExprNode::Send { recv, method, args, .. } = &*call.node else { continue };
-                if method.as_str() != "extend" || !recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) {
+                if method.as_str() != verb || !recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) {
                     continue;
                 }
+                let mut modules = Vec::new();
                 for a in args {
                     if let ExprNode::Const { path } = &*a.node {
                         let written = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
-                        out.extend(self.resolve(Some(name), &written));
+                        modules.extend(self.resolve(Some(name), &written));
                     }
                 }
+                out.push(modules);
             }
         }
         out
@@ -628,7 +752,7 @@ impl<'a> Gems<'a> {
 
     /// The definition a call of `method` on `c`'s `side` runs: a class method may be an instance method of a module the class extends.
     fn lookup(&self, c: &str, side: bool, method: &str) -> Option<MethodKey> {
-        let ancestors = self.ancestors(c);
+        let ancestors = self.ancestors_on(c, side);
         if let Some(owner) = ancestors.iter().find(|a| self.defined.contains(&(a.as_str(), side, method))) {
             return Some((owner.clone(), side, method.to_string()));
         }
@@ -664,6 +788,12 @@ impl<'a> Gems<'a> {
 
     /// Method resolution order, as Ruby looks a method up: the class, its modules, then its parent's.
     fn ancestors(&self, name: &str) -> Vec<String> {
+        self.ancestors_on(name, false)
+    }
+
+    /// The lookup order of `name`'s instance methods, or of its class methods (`class_side`), which a module it
+    /// prepends does not answer: `C.prepend(M)` gives `C` none of `M`'s singleton methods.
+    fn ancestors_on(&self, name: &str, class_side: bool) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut current = Some(name.to_string());
         let mut guard = 0;
@@ -671,6 +801,11 @@ impl<'a> Gems<'a> {
             guard += 1;
             if guard > 64 || out.contains(&c) {
                 break;
+            }
+            if !class_side {
+                for m in self.prepends_of(&c) {
+                    self.module_lineage(&m, &mut out, 0);
+                }
             }
             out.push(c.clone());
             let mut stack = self.includes_of(&c);
@@ -688,11 +823,26 @@ impl<'a> Gems<'a> {
         out
     }
 
+    /// A mixed-in module's place in a lookup order: what it prepends, itself, then what it includes.
+    fn module_lineage(&self, m: &str, out: &mut Vec<String>, depth: usize) {
+        if depth > 16 || out.iter().any(|a| a == m) {
+            return;
+        }
+        for p in self.prepends_of(m) {
+            self.module_lineage(&p, out, depth + 1);
+        }
+        out.push(m.to_string());
+        for i in self.includes_of(m) {
+            self.module_lineage(&i, out, depth + 1);
+        }
+    }
+
     /// What loads with a reached class: its parent, its modules and the namespaces enclosing it.
     fn loads_with(&self, c: &str) -> Vec<String> {
         let mut more: Vec<String> = Vec::new();
         more.extend(self.parent_of(c));
         more.extend(self.includes_of(c));
+        more.extend(self.prepends_of(c));
         more.extend(self.extends_of(c));
         let mut outer = c;
         while let Some((o, _)) = outer.rsplit_once("::") {
@@ -787,7 +937,7 @@ impl<'a> Gems<'a> {
             consts.push((None, "ActionView::Base".to_string()));
         }
         // Not only the app's code: the stack builds each middleware (`Warden::Manager.new(app) { … }`) and calls it.
-        for class in &app.gem_middlewares {
+        for class in app.gem_middlewares.iter().chain(&app.app_outermost_middlewares) {
             consts.push((None, class.clone()));
         }
         // Then Rails finalizes the routes (`ActionDispatch::Routing::RouteSet.finalize_app!`), which a gem prepends to.
@@ -1063,17 +1213,22 @@ impl Walk<'_, '_> {
     }
 
     fn ancestors(&mut self, name: &str) -> Rc<[String]> {
-        if let Some(found) = self.ancestors.get(name) {
+        self.ancestors_on(name, false)
+    }
+
+    fn ancestors_on(&mut self, name: &str, class_side: bool) -> Rc<[String]> {
+        let key = if class_side { format!("{name}\u{1}") } else { name.to_string() };
+        if let Some(found) = self.ancestors.get(&key) {
             return found.clone();
         }
-        let found: Rc<[String]> = self.gems.ancestors(name).into();
-        self.ancestors.insert(name.to_string(), found.clone());
+        let found: Rc<[String]> = self.gems.ancestors_on(name, class_side).into();
+        self.ancestors.insert(key, found.clone());
         found
     }
 
     /// The ancestor of `c` whose method of this name and side a call on `c` runs.
     fn owner(&mut self, c: &str, side: bool, method: &str) -> Option<String> {
-        self.ancestors(c).iter().find(|a| self.gems.defined.contains(&(a.as_str(), side, method))).cloned()
+        self.ancestors_on(c, side).iter().find(|a| self.gems.defined.contains(&(a.as_str(), side, method))).cloned()
     }
 
     fn answer(&mut self, c: &str, side: bool, method: &str) {
@@ -1200,9 +1355,19 @@ impl Walk<'_, '_> {
                 }
             }
             Target::Super(c, side) => {
-                let owner = self.ancestors(&c).iter().skip(1).find(|a| gems.defined.contains(&(a.as_str(), side, method.as_str()))).cloned();
+                let owner = next_definition(&self.ancestors_on(&c, side), &c, |a| gems.defined.contains(&(a, side, method.as_str())));
                 if let Some(owner) = owner {
                     self.method((owner, side, method));
+                } else if !side && gems.is_module(&c) {
+                    let hosts: Vec<String> = gems.entries.keys().filter(|h| **h != c).cloned().collect();
+                    let mut owners = Vec::new();
+                    for host in hosts {
+                        let lineage = self.ancestors(&host);
+                        owners.extend(next_definition(&lineage, &c, |a| gems.defined.contains(&(a, false, method.as_str()))));
+                    }
+                    for owner in owners {
+                        self.method((owner, false, method.clone()));
+                    }
                 }
             }
             Target::Virtual(c, side) => {
@@ -1433,6 +1598,169 @@ fn names_of(e: &Expr, locals: &HashMap<String, Option<Vec<Name>>>, gems: Option<
     }
 }
 
+/// The names the elements of `e` may be: an Array literal's, a gem constant's that holds one, what `select` and its kin
+/// keep of them, and what a method of self's answers (`@filters ||= FILTERS.select { … }`); `None` when any.
+fn elems_names(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &str)>, depth: u8) -> Option<Vec<Name>> {
+    match &*e.node {
+        // (a nil holds no names: iterating it raises)
+        ExprNode::Lit { value: Literal::Nil } => Some(Vec::new()),
+        ExprNode::Array { elements, .. } => elements.iter().try_fold(Vec::new(), |mut all, el| {
+            all.extend(names_of(el, &HashMap::default(), gems, context, depth)?);
+            Some(all)
+        }),
+        ExprNode::Send { recv: Some(r), method, .. }
+            if matches!(method.as_str(), "select" | "filter" | "reject" | "sort" | "uniq" | "compact" | "to_a" | "freeze" | "dup" | "reverse") =>
+        {
+            // Not the builtin's elements where a gem reopens Array with its own of the name.
+            if gems.is_some_and(|g| g.entries.get("Array").into_iter().flatten().any(|c| c.methods.iter().any(|m| m.name == *method))) {
+                return None;
+            }
+            elems_names(r, gems, context, depth)
+        }
+        ExprNode::Const { path } => {
+            let gems = gems?;
+            let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+            let (owner, leaf) = match name.rsplit_once("::") {
+                Some((o, l)) => (Some(gems.resolve(context.map(|c| c.0), o)?), l.to_string()),
+                None => (context.map(|c| c.0.to_string()), name.clone()),
+            };
+            let held = |o: &str| -> Vec<&Expr> {
+                gems.entries.get(o).into_iter().flatten().flat_map(|c| c.constants.iter()).filter(|(n, _)| n.as_str() == leaf).map(|(_, v)| v).collect()
+            };
+            // Not one owner when the body's class is not known (a root's walk): every gem class's constant of the name.
+            let mut owner_name: Option<String> = None;
+            let values: Vec<&Expr> = match owner {
+                Some(owner) => {
+                    let (o, v) = std::iter::once(owner.clone()).chain(gems.ancestors(&owner)).map(|o| { let v = held(&o); (o, v) }).find(|(_, v)| !v.is_empty())?;
+                    owner_name = Some(o);
+                    v
+                }
+                None => gems.entries.keys().flat_map(|o| held(o)).collect(),
+            };
+            if values.is_empty() || gems.const_mutated(&leaf) {
+                return None;
+            }
+            // (in the defining class body's context: a constant its value names is that class's, a call its class method)
+            let defining = owner_name.as_deref().map(|o| (o, true, ""));
+            // (a level spent per initializer followed: `NAMES = NAMES.freeze` names itself)
+            let depth = depth.checked_sub(1)?;
+            values.into_iter().try_fold(Vec::new(), |mut all, v| {
+                all.extend(elems_names(v, Some(gems), defining.or(context), depth)?);
+                Some(all)
+            })
+        }
+        ExprNode::Seq { exprs } => elems_names(exprs.last()?, gems, context, depth),
+        // `@filters ||= …` keeps what another write stored: those writes' values too.
+        ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name }, value, .. } => {
+            let mut names = elems_names(value, gems, context, depth)?;
+            let gems = gems?;
+            // (every gem class's writes of the name where the body's class is not known, a root's walk)
+            for (owner, side, other) in gems.ivar_writes(context.map(|c| c.0), name.as_str()) {
+                if !std::ptr::eq(other, value) {
+                    // (one level spent per write followed: two memos that store each other cycle)
+                    names.extend(elems_names(other, Some(gems), Some((owner, side, "")), depth.checked_sub(1)?)?);
+                }
+            }
+            Some(names)
+        }
+        ExprNode::OpAssign { value, .. } | ExprNode::Assign { value, .. } => elems_names(value, gems, context, depth),
+        // `@filters || (@filters = …)`: what the memo holds is what its write stores.
+        ExprNode::BoolOp { left, right, .. } if matches!(&*left.node, ExprNode::Ivar { .. }) => elems_names(right, gems, context, depth),
+        ExprNode::Send { recv, method, args, block: None, .. }
+            if depth > 0 && args.is_empty() && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) =>
+        {
+            let gems = gems?;
+            let Some((c, side, _)) = context else {
+                // Not one class's when the body's class is not known (a root's walk): every gem method of the name.
+                // Nor gems' alone where an app model defines it: that body's names are not read here.
+                if gems.model_copies.keys().any(|(_, _, n)| n == method.as_str()) {
+                    return None;
+                }
+                let bodies: Vec<(&str, bool, &Expr)> = gems.entries.iter()
+                    .flat_map(|(o, entries)| entries.iter().flat_map(|entry| entry.methods.iter()).map(move |m| (o.as_str(), m)))
+                    .filter(|(_, m)| m.name == *method && m.params.is_empty())
+                    .map(|(o, m)| (o, m.receiver == MethodReceiver::Class, &m.body))
+                    .collect();
+                if bodies.is_empty() {
+                    return None;
+                }
+                return bodies.into_iter().try_fold(Vec::new(), |mut all, (o, side, body)| {
+                    all.extend(elems_names_returned(body, Some(gems), Some((o, side, "")), depth - 1)?);
+                    Some(all)
+                });
+            };
+            let (owner, body) = gems.ancestors(c).into_iter().find_map(|a| {
+                gems.entries.get(a.as_str()).into_iter().flatten().flat_map(|entry| entry.methods.iter())
+                    .find(|m| m.name == *method && (m.receiver == MethodReceiver::Class) == side)
+                    .map(|m| (a.clone(), &m.body))
+            })?;
+            // Not an inherited body that calls on self: a subclass's override would answer there.
+            if owner != c && calls_on_self(body) {
+                return None;
+            }
+            // Nor a method a subclass of the body's class overrides: self there may be that subclass's instance.
+            let overridden = gems.entries.iter().any(|(k, entries)| {
+                k != c && gems.ancestors_on(k, side).iter().any(|a| a == c)
+                    && entries.iter().any(|e| e.methods.iter().any(|m| m.name == *method && (m.receiver == MethodReceiver::Class) == side))
+            });
+            if overridden {
+                return None;
+            }
+            // In the defining class's context (a constant it names is its own), and every value it may return.
+            elems_names_returned(body, Some(gems), Some((owner.as_str(), side, "")), depth - 1)
+        }
+        _ => None,
+    }
+}
+
+/// Does `e` call a method on self (receiverless, or on `self`)?
+fn calls_on_self(e: &Expr) -> bool {
+    if let ExprNode::Send { recv, .. } = &*e.node
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |child| found = found || calls_on_self(child));
+    found
+}
+
+/// The names the elements of what method body `body` returns may be: its tail's and every `return`'s.
+fn elems_names_returned(body: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &str)>, depth: u8) -> Option<Vec<Name>> {
+    let mut returned = Vec::new();
+    collect_returns(body, &mut returned);
+    let mut names = elems_names(body, gems, context, depth)?;
+    for value in returned {
+        names.extend(elems_names(value, gems, context, depth)?);
+    }
+    Some(names)
+}
+
+/// The builtin classes a union of builtin values is of; `None` when a member may be any other object.
+fn builtin_targets(variants: &[Ty]) -> Option<Vec<Target>> {
+    let mut out: Vec<Target> = Vec::new();
+    for v in variants {
+        let names: &[&str] = match v {
+            Ty::Int => &["Integer"],
+            Ty::Float => &["Float"],
+            Ty::Str => &["String"],
+            Ty::Sym => &["Symbol"],
+            Ty::Nil => &["NilClass"],
+            Ty::Bool => &["TrueClass", "FalseClass"],
+            Ty::Array { .. } | Ty::Tuple { .. } => &["Array"],
+            Ty::Hash { .. } | Ty::Record { .. } => &["Hash"],
+            _ => return None,
+        };
+        for n in names {
+            let t = Target::Virtual(n.to_string(), false);
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn collect_returns<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     if let ExprNode::Return { value } = &*e.node {
         out.push(value);
@@ -1464,6 +1792,33 @@ fn bind_locals(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &
                     bind(name.as_str(), None);
                 }
             }
+        }
+        // `[:title, :body].map { |c| record.public_send(c) }` (lobsters' FullTextSearch, its columns spelled in at the
+        // include), `FILTERS.select { … }`, `filters.all? { |property| … }` (mission_control's JobsRelation): the block's
+        // first parameter holds each element's name.
+        ExprNode::Send { recv: Some(r), method, block: Some(b), .. }
+            if matches!(method.as_str(), "each" | "map" | "collect" | "flat_map" | "filter_map" | "select" | "filter" | "reject"
+                | "any?" | "all?" | "none?" | "find" | "detect" | "each_with_index" | "each_with_object" | "sum" | "count")
+                && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param, body, .. } = &*b.node
+                && let Some(first) = params.first()
+                // (not with a parameter default, which runs in the block and may write a local the body reads)
+                && extra_params.iter().all(|p| p.default.is_none()) =>
+        {
+            // Not the receiver's elements where a gem reopens Array with its own iterator of the name.
+            let reopened = gems.is_some_and(|g| g.entries.get("Array").into_iter().flatten().any(|c| c.methods.iter().any(|m| m.name == *method)));
+            let names = if reopened { None } else { elems_names(r, gems, context, 2) };
+            bind(first.as_str(), names);
+            for p in params.iter().skip(1).chain(extra_params.iter().map(|p| &p.name)).chain(block_param.iter()) {
+                bind(p.as_str(), None);
+            }
+            bind_locals(r, gems, context, locals);
+            if let ExprNode::Send { args, .. } = &*e.node {
+                for a in args {
+                    bind_locals(a, gems, context, locals);
+                }
+            }
+            bind_locals(body, gems, context, locals);
+            return;
         }
         ExprNode::Lambda { params, rest_param, extra_params, block_param, .. } => {
             for p in params.iter().chain(rest_param.iter()).chain(extra_params.iter().map(|p| &p.name)).chain(block_param.iter()) {
@@ -1504,6 +1859,8 @@ fn scan(e: &Expr, s: &mut Scan<'_>) {
             }
         }
         ExprNode::Send { recv, method, args, block, .. } => {
+            // The other builtin classes a union receiver may be of (`length[:dur]` of an Integer, String or bool).
+            let mut also: Vec<Target> = Vec::new();
             let target = match recv {
                 None => s.context.map_or(Target::Any, |(c, side, _)| Target::Virtual(c.to_string(), side)),
                 Some(r) => match &*r.node {
@@ -1531,32 +1888,46 @@ fn scan(e: &Expr, s: &mut Scan<'_>) {
                         Some(Ty::Str) => Target::Virtual("String".to_string(), false),
                         Some(Ty::Sym) => Target::Virtual("Symbol".to_string(), false),
                         Some(Ty::Int) => Target::Virtual("Integer".to_string(), false),
+                        Some(Ty::Union { variants }) => match builtin_targets(variants) {
+                            Some(mut all) => {
+                                let first = all.remove(0);
+                                also = all;
+                                first
+                            }
+                            None => Target::Any,
+                        },
                         _ => Target::Any,
                     },
                 },
             };
             let by_name = matches!(method.as_str(), "send" | "public_send" | "__send__" | "method" | "public_method" | "respond_to?" | "instance_method");
             s.calls.push((target.clone(), method.as_str().to_string()));
+            for t in &also {
+                s.calls.push((t.clone(), method.as_str().to_string()));
+            }
             if block.is_some() {
-                let on = match &target {
-                    Target::Virtual(c, _) if !c.starts_with('\u{0}') => Some(c.clone()),
-                    _ => None,
-                };
                 let named: Vec<String> = match args.first().map(|a| &*a.node) {
                     _ if !matches!(method.as_str(), "send" | "public_send" | "__send__") => vec![method.as_str().to_string()],
                     Some(ExprNode::Lit { value: Literal::Sym { value } }) => vec![value.as_str().to_string()],
                     // Not every method's when the receiver's class is known: one of its lineage's (`Class\u{1}*`).
                     _ => vec!["*".to_string()],
                 };
-                let named: Vec<String> = match &on {
-                    Some(c) => named.into_iter().map(|n| format!("{c}\u{1}{n}")).collect(),
-                    None => named,
-                };
                 let forwarder = block.as_ref().and_then(|b| s.forwarder(b));
-                s.calls.extend(named.into_iter().map(|n| match &forwarder {
-                    Some(from) => (Target::Any, format!("{FORWARD}{from}\u{2}{n}")),
-                    None => (Target::Any, format!("{BLOCK}{n}")),
-                }));
+                // For each class a union receiver may be of, as its call is.
+                for t in std::iter::once(&target).chain(also.iter()) {
+                    let on = match t {
+                        Target::Virtual(c, _) if !c.starts_with('\u{0}') => Some(c.clone()),
+                        _ => None,
+                    };
+                    let named: Vec<String> = match &on {
+                        Some(c) => named.iter().map(|n| format!("{c}\u{1}{n}")).collect(),
+                        None => named.clone(),
+                    };
+                    s.calls.extend(named.into_iter().map(|n| match &forwarder {
+                        Some(from) => (Target::Any, format!("{FORWARD}{from}\u{2}{n}")),
+                        None => (Target::Any, format!("{BLOCK}{n}")),
+                    }));
+                }
             }
             s.pass(method.as_str(), Some(args));
             // `after_update :send_email_changed_notification, if: :send_email_changed_notification?` in a class body
@@ -1597,13 +1968,18 @@ fn scan(e: &Expr, s: &mut Scan<'_>) {
                     let own = s.context.is_none() && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef));
                     let rest = if matches!(method.as_str(), "method" | "public_method") { None } else { Some(&args[1..]) };
                     s.send_by(if own { &Target::AppSelf } else { &target }, &args[0], rest);
+                    for t in also.iter().filter(|_| !own) {
+                        s.send_by(t, &args[0], rest);
+                    }
                     // The Method is called later, maybe with a block (`method(name).call { … }`), as a `method(:name)` is.
                     if matches!(method.as_str(), "method" | "public_method") {
-                        let every = match &target {
-                            Target::Virtual(c, _) if !c.starts_with('\u{0}') => format!("{c}\u{1}*"),
-                            _ => "*".to_string(),
-                        };
-                        s.calls.push((Target::Any, format!("{BLOCK}{every}")));
+                        for t in std::iter::once(&target).chain(also.iter()) {
+                            let every = match t {
+                                Target::Virtual(c, _) if !c.starts_with('\u{0}') => format!("{c}\u{1}*"),
+                                _ => "*".to_string(),
+                            };
+                            s.calls.push((Target::Any, format!("{BLOCK}{every}")));
+                        }
                     }
                 }
                 _ => {}
@@ -1753,8 +2129,12 @@ mod tests {
                         continue;
                     }
                     Target::Super(c, side) => {
-                        if let Some(owner) = ancestors(c).into_iter().skip(1).find(|a| defines(a, *side, method)) {
+                        if let Some(owner) = next_definition(&gems.ancestors_on(c, *side), c, |a| defines(a, *side, method)) {
                             reached.push((owner, *side, method.clone()));
+                        } else if !*side && gems.is_module(c) {
+                            for host in gems.entries.keys().filter(|h| *h != c) {
+                                reached.extend(next_definition(&ancestors(host), c, |a| defines(a, false, method)).map(|o| (o, false, method.clone())));
+                            }
                         }
                         continue;
                     }
@@ -1878,6 +2258,97 @@ mod tests {
         reached
     }
 
+    /// A send whose name a block takes from a list (a gem constant's, `select`ed; an app's literal) and one on a value
+    /// of builtin classes only: neither reaches every method of every reached class (lobsters' FullTextSearch, its
+    /// FlaggedCommenters' `length[:dur].send(…)`, mission_control's JobsRelation), which kept parslet's `Parslet.exp`
+    /// and through it the `Transform` whose `Context` Spinel refuses.
+    #[test]
+    fn a_name_a_list_holds_reaches_only_the_list_s_methods() {
+        let app = spinel_app(
+            &[("kit (1.0)", &[])],
+            &[
+                ("kit-1.0/lib/kit.rb", "require \"kit/table\"\nrequire \"kit/hidden\"\nrequire \"kit/deep\"\n"),
+                (
+                    "kit-1.0/lib/kit/table.rb",
+                    "module Kit\n  class Table\n    FILTERS = %i[size label]\n\n    def filters\n      @filters ||= FILTERS.select { |f| f }\n    end\n\n    def same?(other)\n      filters.all? { |property| other.public_send(property) }\n    end\n  end\nend\n",
+                ),
+                ("kit-1.0/lib/kit/hidden.rb", "module Kit\n  class Hidden\n    def secret\n      Kit::Deep.new\n    end\n  end\nend\n"),
+                ("kit-1.0/lib/kit/deep.rb", "module Kit\n  class Deep\n  end\nend\n"),
+            ],
+            &[(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n",
+                "class Article < ApplicationRecord\n  def checked(other)\n    Kit::Hidden\n    Kit::Table.new.same?(other)\n  end\n\n  def columns\n    [:title, :body].map { |c| public_send(c) }\n  end\n\n",
+            )],
+        );
+        let reached = reached(&app);
+        assert!(reached.methods.contains(&("Kit::Table".to_string(), false, "same?".to_string())));
+        assert!(reached.classes.contains("Kit::Hidden"));
+        assert!(!reached.methods.contains(&("Kit::Hidden".to_string(), false, "secret".to_string())), "a name the list does not hold: {:?}", reached.methods);
+    }
+
+    /// A constant's initializer runs in its class body, where a receiverless call is the class method; two memos that
+    /// store each other are read to a bound, not until the stack runs out.
+    #[test]
+    fn a_constant_initializer_reads_class_side_and_cyclic_memos_stop() {
+        let reach_from = |table: &str, made: &str| {
+            let app = spinel_app(
+                &[("kit (1.0)", &[])],
+                &[
+                    ("kit-1.0/lib/kit.rb", "require \"kit/table\"\nrequire \"kit/hidden\"\n"),
+                    ("kit-1.0/lib/kit/table.rb", table),
+                    ("kit-1.0/lib/kit/hidden.rb", "module Kit\n  class Hidden\n    def secret\n      1\n    end\n  end\nend\n"),
+                ],
+                &[(
+                    "app/models/article.rb",
+                    "class Article < ApplicationRecord\n",
+                    &format!("class Article < ApplicationRecord\n  def checked(other)\n    Kit::Hidden\n    {made}.new.same?(other)\n  end\n\n"),
+                )],
+            );
+            reached(&app).methods.contains(&method("Kit::Hidden", false, "secret"))
+        };
+        let reach = |table: &str| reach_from(table, "Kit::Table");
+        assert!(reach(
+            "module Kit\n  class Table\n    def self.names = [:secret]\n    def names = [:size]\n    NAMES = names\n\n    def same?(other)\n      NAMES.all? { |n| other.public_send(n) }\n    end\n  end\nend\n",
+        ));
+        // A class-side memo a class-body write already set.
+        assert!(reach_from(
+            "module Kit\n  class Table\n    @filters = [:secret]\n\n    def self.filters\n      @filters ||= [:size]\n    end\n\n    def self.check(other)\n      filters.all? { |n| other.public_send(n) }\n    end\n\n    def same?(other) = true\n  end\nend\n",
+            "Kit::Table.check(other) && Kit::Table",
+        ));
+        // A constant whose later initializer names itself is read to a bound.
+        assert!(reach(
+            "module Kit\n  class Table\n    NAMES = [:secret]\n    NAMES = NAMES.freeze\n\n    def same?(other)\n      NAMES.all? { |n| other.public_send(n) }\n    end\n  end\nend\n",
+        ));
+        // A constant changed through a local holding it is not its written value alone.
+        assert!(reach(
+            "module Kit\n  class Table\n    NAMES = [:size]\n\n    def self.add\n      list = NAMES\n      list << :secret\n    end\n\n    def same?(other)\n      NAMES.all? { |n| other.public_send(n) }\n    end\n  end\nend\n",
+        ));
+        // ...or through an ivar a parent's method set to it.
+        assert!(reach(
+            "module Kit\n  class Base\n    def initialize\n      @names = Table::NAMES\n    end\n  end\n\n  class Table < Base\n    NAMES = [:size]\n\n    def add\n      @names.push(:secret)\n    end\n\n    def same?(other)\n      NAMES.all? { |n| other.public_send(n) }\n    end\n  end\nend\n",
+        ));
+        // ...or through an ivar another method set to it.
+        assert!(reach(
+            "module Kit\n  class Table\n    NAMES = [:size]\n\n    def initialize\n      @names = NAMES\n    end\n\n    def add\n      @names.push(:secret)\n    end\n\n    def same?(other)\n      NAMES.all? { |n| other.public_send(n) }\n    end\n  end\nend\n",
+        ));
+        // A parent's write of the memo reads its constant in the parent.
+        assert!(reach(
+            "module Kit\n  class Base\n    FILTERS = [:secret]\n\n    def initialize\n      @filters = FILTERS\n    end\n  end\n\n  class Table < Base\n    FILTERS = [:size]\n\n    def filters\n      @filters ||= [:size]\n    end\n\n    def same?(other)\n      filters.all? { |n| other.public_send(n) }\n    end\n  end\nend\n",
+        ));
+        // A memo's existing value a parent's write stored, and a list a subclass's override answers.
+        assert!(reach(
+            "module Kit\n  class Base\n    def initialize\n      @filters = [:secret]\n    end\n  end\n\n  class Table < Base\n    def filters\n      @filters ||= [:size]\n    end\n\n    def same?(other)\n      filters.all? { |n| other.public_send(n) }\n    end\n  end\nend\n",
+        ));
+        assert!(reach_from(
+            "module Kit\n  class Table\n    def filters = picked\n    def picked = [:size]\n\n    def same?(other)\n      filters.all? { |n| other.public_send(n) }\n    end\n  end\n\n  class Wide < Table\n    def picked = [:secret]\n  end\nend\n",
+            "Kit::Wide",
+        ));
+        assert!(reach(
+            "module Kit\n  class Table\n    def filters\n      @filters ||= (@fallback ||= [:size])\n    end\n\n    def fallback\n      @fallback ||= (@filters ||= [:secret])\n    end\n\n    def same?(other)\n      filters.all? { |n| other.public_send(n) }\n    end\n  end\nend\n",
+        ));
+    }
+
     fn method(owner: &str, class_side: bool, name: &str) -> MethodKey {
         (owner.to_string(), class_side, name.to_string())
     }
@@ -1996,6 +2467,38 @@ mod tests {
         // Not reached from `[1, 2].count_down(1)`: an Array's methods are its own.
         assert!(!reached.methods.contains(&method("Tally::Counting", false, "count_down")), "{reached:#?}");
         assert!(!reached.classes.contains("Tally::Spare"), "{reached:#?}");
+    }
+
+    /// A class's prepended modules answer its instance methods ahead of it, the first argument of one `prepend`
+    /// first and each module's own includes after it; they answer none of its class methods; and `super` from the
+    /// class's own method goes on to its parent, past the class.
+    #[test]
+    fn prepended_modules_answer_in_ruby_s_lookup_order() {
+        let app = spinel_app(
+            &[("chime (1.0)", &[])],
+            &[
+                ("chime-1.0/lib/chime.rb", "require \"chime/bell\"\n"),
+                ("chime-1.0/lib/chime/bell.rb", "module Chime\n  class Root\n    def greet\n      \"root\"\n    end\n  end\n\n  module Hush\n    def hum\n      \"hm\"\n    end\n  end\n\n  module Loud\n    include Hush\n\n    def tone\n      \"loud\"\n    end\n\n    def self.setting\n      \"loud\"\n    end\n  end\n\n  module Soft\n    def tone\n      \"soft\"\n    end\n  end\n\n  class Bell < Root\n    def greet\n      super + \"bell\"\n    end\n\n    def self.setting\n      \"bell\"\n    end\n  end\nend\n\nChime::Bell.prepend(Chime::Loud, Chime::Soft)\n"),
+            ],
+            &[(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n",
+                "class Article < ApplicationRecord\n  def chime\n    bell = Chime::Bell.new\n    [bell.tone, bell.hum, bell.greet, Chime::Bell.setting]\n  end\n\n",
+            )],
+        );
+        let reached = reached(&app);
+        for (owner, class_side, name) in [
+            ("Chime::Loud", false, "tone"),
+            ("Chime::Hush", false, "hum"),
+            ("Chime::Bell", false, "greet"),
+            ("Chime::Root", false, "greet"),
+            ("Chime::Bell", true, "setting"),
+        ] {
+            assert!(reached.methods.contains(&method(owner, class_side, name)), "{owner} {name}: {reached:#?}");
+        }
+        for (owner, class_side, name) in [("Chime::Soft", false, "tone"), ("Chime::Loud", true, "setting")] {
+            assert!(!reached.methods.contains(&method(owner, class_side, name)), "{owner} {name}: {reached:#?}");
+        }
     }
 
     /// A call by a name built at run time reaches only the methods that name can be: one its

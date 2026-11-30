@@ -52,6 +52,11 @@ fn declarations(model: &Model) -> impl Iterator<Item = &Expr> {
     })
 }
 
+/// A claim belongs to the declaration the relation actually uses.
+pub(crate) fn claims(model: &Model, expr: &Expr) -> bool {
+    declarations(model).any(|decl| std::ptr::eq(decl, expr)) && default_scope(model).is_some()
+}
+
 /// A model's one `default_scope` in a shape the runtime Relation applies.
 #[derive(Debug, Clone)]
 pub enum DefaultScope {

@@ -101,7 +101,10 @@ pub fn apply_route_url_options_lowering(app: &mut App) {
     for view in &mut app.views {
         position_path_params(&mut view.body, &params);
     }
-    super::for_each_hook_body(app, &mut |e| rewrite(e, &helpers));
+    let own_options = classes_with_own_url_options(app);
+    super::for_each_owned_hook_body(app, &mut |owner, e| {
+        rewrite_owned(e, &helpers, owner.is_some_and(|o| own_options.contains(o)))
+    });
     for view in &mut app.views {
         rewrite(&mut view.body, &helpers);
     }
@@ -480,13 +483,70 @@ fn spread_options_local(arg: &Expr, index: usize, names: &[String]) -> Option<Ve
 }
 
 fn rewrite(expr: &mut Expr, helpers: &crate::det::HashSet<String>) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, helpers));
-    rewrite_node(expr, helpers);
+    rewrite_owned(expr, helpers, false);
+}
+
+/// The classes that define `default_url_options` themselves: their bare `_url` calls take that host
+/// (`emit::ruby::library::url_for_own_options`).
+pub(crate) fn classes_with_own_url_options(app: &App) -> crate::det::HashSet<crate::ident::ClassId> {
+    // Not either side for every call: a `class << self` that includes the url helpers (lobsters' Routes) defines its
+    // own there, and an instance method's call would then read a `default_url_options` its side lacks.
+    let index = crate::analyze::SourceMethodIndex::new(app);
+    let owns = |name: &crate::ident::ClassId, methods: &[&crate::dialect::MethodDef]| -> bool {
+        use crate::dialect::MethodReceiver;
+        let side = |receiver: &MethodReceiver| match receiver {
+            MethodReceiver::Instance => index.instance_method(name, "default_url_options"),
+            MethodReceiver::Class => index.class_method(name, "default_url_options"),
+        };
+        // A class side's (an ancestor's too) covers the instance side (Rails' class_attribute reader), not the
+        // other way round.
+        let covered = |receiver: &MethodReceiver| side(receiver) || side(&MethodReceiver::Class);
+        let defines = methods.iter().any(|m| m.name.as_str() == "default_url_options") || side(&MethodReceiver::Class);
+        defines && methods.iter().all(|m| covered(&m.receiver) || !calls_url_with_options(&m.body))
+    };
+    let mut out = crate::det::HashSet::default();
+    for lc in &app.library_classes {
+        if owns(&lc.name, &lc.methods.iter().collect::<Vec<_>>()) {
+            out.insert(lc.name.clone());
+        }
+    }
+    for m in &app.models {
+        if owns(&m.name, &m.methods().collect::<Vec<_>>()) {
+            out.insert(m.name.clone());
+        }
+    }
+    for c in &app.controllers {
+        if c.actions().any(|a| a.name.as_str() == "default_url_options") {
+            out.insert(c.name.clone());
+        }
+    }
+    out
+}
+
+fn calls_url_with_options(e: &Expr) -> bool {
+    if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
+        && method.as_str().ends_with("_url")
+        && args.last().is_some_and(|a| matches!(&*a.node, ExprNode::Hash { kwargs: true, .. }))
+    {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || calls_url_with_options(c));
+    found
+}
+
+fn rewrite_owned(expr: &mut Expr, helpers: &crate::det::HashSet<String>, own_url_options: bool) {
+    expr.node.for_each_child_mut(&mut |c| rewrite_owned(c, helpers, own_url_options));
+    rewrite_owned_node(expr, helpers, own_url_options);
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr, helpers: &crate::det::HashSet<String>) {
+    rewrite_owned_node(expr, helpers, false);
+}
+
+pub(crate) fn rewrite_owned_node(expr: &mut Expr, helpers: &crate::det::HashSet<String>, own_url_options: bool) {
     ground_symbol_query_values(expr, helpers);
-    let Some((stem, host, protocol)) = strip_host_options(expr, helpers) else {
+    let Some((stem, host, protocol)) = strip_host_options(expr, helpers, own_url_options) else {
         return;
     };
     let span = expr.span;
@@ -532,6 +592,13 @@ pub(crate) fn rewrite_node(expr: &mut Expr, helpers: &crate::det::HashSet<String
                 ),
             ),
         }),
+        // Not `"https://://"`: Rails' `normalize_protocol` drops a written `://` or `:`.
+        Some(p) if matches!(&*p.node, ExprNode::Lit { value: Literal::Str { .. } }) => {
+            let ExprNode::Lit { value: Literal::Str { value } } = &*p.node else { unreachable!() };
+            let scheme = value.trim_end_matches("//").trim_end_matches(':');
+            // Not `://host`: Rails writes `"//"` as a protocol-relative URL.
+            parts.push(InterpPart::Text { value: if scheme.is_empty() { "//".to_string() } else { format!("{scheme}://") } });
+        }
         Some(p) => {
             parts.push(InterpPart::Expr { expr: p });
             parts.push(InterpPart::Text { value: "://".to_string() });
@@ -540,10 +607,10 @@ pub(crate) fn rewrite_node(expr: &mut Expr, helpers: &crate::det::HashSet<String
             expr: crate::lower::view_to_library::rails_application_call("protocol"),
         }),
     }
-    let host = if hash_read(&host) {
-        nil_or(host.clone(), crate::lower::view_to_library::rails_application_call("domain"), host)
-    } else {
-        host
+    let host = match host {
+        Some(h) if hash_read(&h) => nil_or(h.clone(), crate::lower::view_to_library::rails_application_call("domain"), h),
+        Some(h) => h,
+        None => crate::lower::view_to_library::rails_application_call("domain"),
     };
     parts.push(InterpPart::Expr { expr: host });
     parts.push(InterpPart::Expr { expr: path_call });
@@ -609,7 +676,8 @@ fn ground_symbol_query_values(expr: &mut Expr, helpers: &crate::det::HashSet<Str
 fn strip_host_options(
     expr: &mut Expr,
     helpers: &crate::det::HashSet<String>,
-) -> Option<(String, Expr, Option<Expr>)> {
+    own_url_options: bool,
+) -> Option<(String, Option<Expr>, Option<Expr>)> {
     let ExprNode::Send { recv, method, args, block: None, .. } = &mut *expr.node else {
         return None;
     };
@@ -659,6 +727,28 @@ fn strip_host_options(
             _ => {}
         }
     }
+    // Not stripped in a class with its own `default_url_options`: a call naming no host takes the class's, and the
+    // emitter's `url_for_own_options` reads the protocol off the call.
+    // Only a protocol and a port: `url_from_path` and `url_for_own_options` take those two, and any other host option
+    // left on the call reached the path helper as an argument.
+    let path_off = |k: &Expr, v: &Expr| {
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "only_path")
+            && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } })
+    };
+    let only_protocol = entries.iter().all(|(k, v)| {
+        path_off(k, v)
+            || !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
+                if HOST_ONLY_OPTIONS.contains(&value.as_str()) && value.as_str() != "protocol" && value.as_str() != "port")
+    });
+    if own_url_options && !chained && host.is_none() && !only_path && only_protocol && method.as_str().ends_with("_url") {
+        // Not left on the call: `url_for_own_options` takes only the protocol and port off it, and an
+        // `only_path: false` reached the path helper as an argument.
+        entries.retain(|(k, v)| !path_off(k, v));
+        if entries.is_empty() {
+            args.pop();
+        }
+        return None;
+    }
     entries.retain(|(k, _)| {
         !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
             if HOST_ONLY_OPTIONS.contains(&value.as_str()))
@@ -691,5 +781,10 @@ fn strip_host_options(
     // what `emit::ruby::library::rewrite_url_helpers_absolute` builds
     // for the explicit `…routes.url_helpers.x_url(…, host:)` chain.
     // Two spellings, one rendering.
-    Some((stem.to_string(), host?, protocol))
+    // Not any protocol alone: only a literal one, normalized below; a run-time value (nil, `false`, "https://") stays as it was.
+    let literal_protocol = protocol.as_ref().is_some_and(|p| matches!(&*p.node, ExprNode::Lit { value: Literal::Str { .. } }));
+    if host.is_none() && !literal_protocol {
+        return None;
+    }
+    Some((stem.to_string(), host, protocol))
 }

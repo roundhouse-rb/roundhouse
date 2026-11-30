@@ -21,13 +21,26 @@
 # the test helper also clears the registry in setup and verifies every
 # filed expectation in teardown — the same moment, and the same failure,
 # as `mocha_verify`.
+# What a guard raises for a call no live stub admits. Not a StandardError: like Mocha's own expectation error, an app's
+# `rescue StandardError` must not swallow it and let the test pass.
+class MochaUnexpectedInvocation < Exception
+end
+
 class MochaStub
   def initialize(name, expected)
     @name = name
     @expected = expected
     @seen = 0
     @raises = ""
+    @generation = GENERATION[0]
     PENDING.push(self) if expected >= 0
+  end
+
+  # Filed in THIS test: `clear!` starts a new generation between tests,
+  # so an answer slot (`MochaSlots`) skips what earlier tests filed
+  # without each slot needing a clear of its own.
+  def live?
+    @generation == GENERATION[0]
   end
 
   # `stubs(:m)` — no count to meet.
@@ -40,6 +53,14 @@ class MochaStub
     MochaStub.new(name, expected)
   end
 
+  # A count link after `stubs`/`expects` (`.times(n)`, `.never`): the entry Mocha filed at `stubs`/`expects` takes
+  # it, and a stub with a count becomes an expectation to verify.
+  def expecting(expected)
+    PENDING.push(self) if @expected < 0 && expected >= 0
+    @expected = expected
+    self
+  end
+
   # `.raises(E)` — by class NAME; the lowered guard re-raises the
   # constant itself, one arm per class the chains named for that
   # method, so no name-to-class lookup happens here.
@@ -50,6 +71,17 @@ class MochaStub
 
   def raises
     @raises
+  end
+
+  # Whether one more invocation is within the count: a stub has none, `.once` allows one. A guard passes over an
+  # entry that does not, as mocha does, to an older one or to its unexpected invocation.
+  def allows?
+    @expected < 0 || @seen < @expected
+  end
+
+  # `.never`: mocha rejects a call it matches, whatever older stub would answer.
+  def never?
+    @expected == 0
   end
 
   # The guard's first call: one more invocation seen.
@@ -70,6 +102,7 @@ class MochaStub
   # on spinel, while a constant is typed by every use it has.
   ANY_INSTANCE = {}
   PENDING = []
+  GENERATION = [0]
 
   def self.file_any_instance(name, stub)
     ANY_INSTANCE[name] = stub
@@ -87,6 +120,7 @@ class MochaStub
   def self.clear!
     PENDING.clear
     ANY_INSTANCE.clear
+    GENERATION[0] = GENERATION[0] + 1
     nil
   end
 

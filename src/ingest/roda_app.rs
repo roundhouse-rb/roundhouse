@@ -136,9 +136,11 @@ pub fn ingest_roda_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestR
         enum_defaults: indexmap::IndexMap::new(),
         class_attr_defaults: indexmap::IndexMap::new(),
         lexical_json_shadow: false,
+        singleton_coders: Vec::new(),
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
+        refused_class_macros: Vec::new(),
         i18n: Default::default(),
     });
     let models_dir = dir.join("models");
@@ -358,6 +360,7 @@ fn ingest_roda_class(source: &[u8], file: &str, app: &mut App) -> IngestResult<S
             parent_span: Default::default(),
             includes: Vec::new(),
             include_spans: Vec::new(),
+            include_statements: Vec::new(),
             methods: helper_methods,
             nullable_columns: Vec::new(),
             origin: None,
@@ -407,6 +410,7 @@ fn ingest_roda_class(source: &[u8], file: &str, app: &mut App) -> IngestResult<S
         }],
         layout: LayoutDecl::Inherit,
         sibling_classes: Vec::new(),
+        csp_header: false,
     });
 
     let Some(route_call) = route_call else {
@@ -871,7 +875,7 @@ impl<'f> RouteWalker<'f> {
                 action_symbol: false,
             });
         }
-        app.routes = RouteTable { entries, direct_helpers: Vec::new(), redirects: Vec::new(), diagnostics: Vec::new() };
+        app.routes = RouteTable { entries, direct_helpers: Vec::new(), redirects: Vec::new(), diagnostics: Vec::new(), url_protocols: Vec::new() };
 
         // Controllers — group leaves by controller stem, first-seen
         // order.
@@ -973,6 +977,7 @@ impl<'f> RouteWalker<'f> {
                 body,
                 layout: LayoutDecl::Inherit,
                 sibling_classes: Vec::new(),
+                csp_header: false,
             });
         }
     }

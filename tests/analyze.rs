@@ -447,6 +447,7 @@ fn actions_without_db_calls_stay_pure() {
             }],
             layout: Default::default(),
             sibling_classes: Vec::new(),
+            csp_header: false,
         });
         analyzer.analyze(&mut app);
         app.controllers[0].actions().next().unwrap().effects.clone()
@@ -780,6 +781,7 @@ fn analyze_action_body(body: roundhouse::expr::Expr) -> roundhouse::expr::Expr {
         }],
         layout: Default::default(),
         sibling_classes: Vec::new(),
+        csp_header: false,
     });
     let mut analyzer = Analyzer::new(&app);
     analyzer.analyze(&mut app);
@@ -4700,7 +4702,15 @@ fn a_token_purpose_the_lowering_cannot_expand_declines_the_model() {
         ),
         (
             "app/models/superseded.rb",
-            "class Superseded < ApplicationRecord\n  generates_token_for :share, expires_at: Time.now\n  generates_token_for :share\nend\n",
+            "class Superseded < ApplicationRecord\n  generates_token_for :share, expires_in: 0.minutes\n  generates_token_for :share\nend\n",
+        ),
+        (
+            "app/models/misnamed.rb",
+            "class Misnamed < ApplicationRecord\n  generates_token_for :share, expires_at: 60\n  generates_token_for :share\nend\n",
+        ),
+        (
+            "app/models/computed.rb",
+            "class Computed < ApplicationRecord\n  generates_token_for :share, expires_in: ENV.fetch(\"TTL\").to_i.minutes\n  generates_token_for :share\nend\n",
         ),
         (
             "db/schema.rb",
@@ -4714,14 +4724,28 @@ fn a_token_purpose_the_lowering_cannot_expand_declines_the_model() {
   create_table "supersededs", force: :cascade do |t|
     t.string "name"
   end
+  create_table "misnameds", force: :cascade do |t|
+    t.string "name"
+  end
+  create_table "computeds", force: :cascade do |t|
+    t.string "name"
+  end
 end
 "#,
         ),
     ]);
     let errors = errors_of(&app);
-    assert_eq!(errors.len(), 2, "the two declined models' finders error; got {errors:?}");
-    assert!(errors.iter().any(|e| e.contains("Redeclared")), "got {errors:?}");
-    assert!(errors.iter().any(|e| e.contains("Quoted")), "got {errors:?}");
+    let declarations: Vec<_> = errors.iter().filter(|e| e.contains("`generates_token_for` in the body of")).collect();
+    assert_eq!(errors.len() - declarations.len(), 2, "the two declined models' finders error; got {errors:?}");
+    assert!(errors.iter().any(|e| e.contains("Redeclared") && !declarations.contains(&e)), "got {errors:?}");
+    assert!(errors.iter().any(|e| e.contains("Quoted") && !declarations.contains(&e)), "got {errors:?}");
+    // Each declaration of a declined model is dropped. Superseded's first is replaced, as in Rails; Computed's is
+    // replaced too, but Rails evaluates its expiry as the class loads, and the output does not. Misnamed's first
+    // raises ArgumentError there (`expires_at:` is no keyword of it), so its replacement does not claim it.
+    assert_eq!(declarations.len(), 6, "got {errors:?}");
+    assert!(!declarations.iter().any(|e| e.contains("Superseded")), "got {errors:?}");
+    assert!(declarations.iter().any(|e| e.contains("Computed")), "got {errors:?}");
+    assert!(declarations.iter().any(|e| e.contains("Misnamed")), "got {errors:?}");
 }
 
 /// `ProductMailer.with(product:, subscriber:)` makes `params[:subscriber]`
@@ -5028,6 +5052,44 @@ end
             !failures.iter().any(|f| f == name),
             "`{name}` is implemented by BOTH lanes' net/http and must dispatch; \
              failures = {failures:?}",
+        );
+    }
+}
+
+#[test]
+fn kernel_uri_answers_a_uri_whose_readers_dispatch() {
+    // CRuby's Kernel#URI parses a String to a URI (RBS: `URI::Generic`),
+    // so `URI(url)` is a known receiver: the uri library's readers
+    // dispatch, and a name it does not define is reported. Untyped,
+    // neither would be checked.
+    let app = app_from_files(&[
+        (
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\nend\n",
+        ),
+        (
+            "app/models/hook.rb",
+            r#"class Hook < ApplicationRecord
+  def origin(url)
+    uri = URI(url)
+    URI(url).bogus_never_registered
+    [uri.scheme, uri.host, uri.port, uri.path]
+  end
+end
+"#,
+        ),
+    ]);
+
+    let failures = send_dispatch_failures(&app);
+
+    assert!(
+        failures.iter().any(|f| f == "bogus_never_registered"),
+        "`URI(url)` is not typed as a URI; failures = {failures:?}",
+    );
+    for name in ["scheme", "host", "port", "path"] {
+        assert!(
+            !failures.iter().any(|f| f == name),
+            "`{name}` is a URI::Generic reader and must dispatch; failures = {failures:?}",
         );
     }
 }

@@ -217,14 +217,15 @@ fn enqueue_overrides_on_any_reopening_keep_their_dispatch() {
 #[test]
 fn equivalent_enqueue_spellings_keep_their_call_site() {
     let cases = [
-        ("class PayloadJob < ApplicationJob\n  def self.submit\n    self.perform_later(7)\n  end\n  def perform(value)\n    nil\n  end\nend\n", "PayloadJob.submit", "app/jobs/payload_job.rb", 3),
-        ("class PayloadJob < ApplicationJob\n  def self.submit\n    perform_later(7)\n  end\n  def perform(value)\n    nil\n  end\nend\n", "PayloadJob.submit", "app/jobs/payload_job.rb", 3),
-        (TRACKED_JOB, "PayloadJob.send(:perform_later, { value: 1 })", "app/models/enqueues.rb", 3),
-        (TRACKED_JOB, "klass = PayloadJob\n    klass.perform_later(7)", "app/models/enqueues.rb", 4),
+        ("class PayloadJob < ApplicationJob\n  def self.submit\n    self.perform_later(7)\n  end\n  def perform(value)\n    nil\n  end\nend\n", "PayloadJob.submit", "app/jobs/payload_job.rb", 3, "PayloadJob"),
+        ("class PayloadJob < ApplicationJob\n  def self.submit\n    perform_later(7)\n  end\n  def perform(value)\n    nil\n  end\nend\n", "PayloadJob.submit", "app/jobs/payload_job.rb", 3, "PayloadJob"),
+        (TRACKED_JOB, "PayloadJob.send(:perform_later, { value: 1 })", "app/models/enqueues.rb", 3, "PayloadJob"),
+        (TRACKED_JOB, "klass = PayloadJob\n    klass.perform_later(7)", "app/models/enqueues.rb", 4, "doesn't name the job class"),
     ];
-    for (job, call, path, line) in cases {
+    for (job, call, path, line, needle) in cases {
         let (_, app, errors) = tracked(call).write("app/jobs/payload_job.rb", job).emit_with_app(BuildTarget::Ruby);
-        let d = errors.iter().find(|d| d.message.contains("PayloadJob") && d.message.contains("payload")).expect("payload refusal");
+        let d = errors.iter().find(|d| d.message.contains(needle) && d.message.contains("payload"))
+            .unwrap_or_else(|| panic!("missing payload refusal for {call}: {errors:#?}"));
         let source = &app.sources[d.span.file.0 as usize - 1];
         assert!(source.path.ends_with(path), "{call}: {source:?}: {d:?}");
         assert_eq!(source.line_col(d.span.start).0, line, "{call}: {d:?}");
@@ -290,8 +291,12 @@ fn r2_configuring_a_job_does_not_enqueue_it() {
     ] {
         tracked(call).run_ruby("ActiveJob.register_drain\nEnqueues.submit(nil)\nraise 'not synchronous' unless ProbeSink::VALUES == [\"ran\"]\nraise 'queued' unless SolidQueue::Job.count == 0 && ActiveJob::PENDING.empty? && ActiveJob::HELD.empty?\n").assert_passes();
     }
-    let (_, _, errors) = tracked("configured = PayloadJob.set(queue: :slow)\n    configured.perform_later({ value: 1 })").emit_with_app(BuildTarget::Ruby);
-    assert!(errors.iter().any(|d| d.message.contains("PayloadJob") && d.message.contains("payload")), "{errors:?}");
+    let (_, app, errors) = tracked("configured = PayloadJob.set(queue: :slow)\n    configured.perform_later({ value: 1 })").emit_with_app(BuildTarget::Ruby);
+    let payload_errs: Vec<_> = errors.iter().filter(|d| d.severity == Severity::Error && d.message.contains("payload")).collect();
+    assert_eq!(payload_errs.len(), 1, "{errors:?}");
+    assert!(payload_errs[0].message.contains("doesn't name the job class"), "{payload_errs:?}");
+    let src = &app.sources[payload_errs[0].span.file.0 as usize - 1];
+    assert!(src.path.ends_with("app/models/enqueues.rb") && src.line_col(payload_errs[0].span.start).0 == 4, "{payload_errs:?}");
 }
 
 #[test]
@@ -351,4 +356,41 @@ fn a_compact_jobs_bare_setter_does_not_exempt_the_job() {
         let (_, _, errors) = overlay.emit_with_app(BuildTarget::Ruby);
         assert!(errors.iter().any(|d| d.message.contains("`Admin::NotifyJob`") && d.message.contains("payload")), "top={top}: {errors:#?}");
     }
+}
+
+#[test]
+fn unknown_receiver_reports_once_at_its_own_site_and_keeps_all_jobs_fail_closed() {
+    let overlay = || solid_queue_worker::app()
+        .write("app/jobs/retry_job.rb", "class RetryJob < ApplicationJob\n  def perform(id)\n    self.class.set(wait: 5.minutes).perform_later(id - 1) if id > 1\n  end\nend\n")
+        .write("app/jobs/greeting_job.rb", "class GreetingJob < ApplicationJob\n  def perform(name)\n    Rails.logger.info(name)\n  end\nend\n")
+        .write("app/jobs/count_job.rb", "class CountJob < ApplicationJob\n  def perform(n)\n    Rails.logger.info(n.to_s)\n  end\nend\n")
+        .write("app/models/enqueues.rb", "class Enqueues\n  def self.submit\n    RetryJob.perform_later(2)\n    GreetingJob.perform_later(\"world\")\n    CountJob.perform_later(7)\n  end\nend\n");
+    for target in [BuildTarget::Ruby, BuildTarget::Spinel] {
+        let (_, app, diags) = overlay().emit_with_app(target);
+        let errs: Vec<_> = diags.iter().filter(|d| d.severity == Severity::Error && d.message.contains("job_payload")).collect();
+        assert_eq!(errs.len(), 1, "{target:?}: expected 1 wildcard refusal, got {errs:#?}");
+        assert!(errs[0].message.contains("doesn't name the job class"), "{errs:#?}");
+        let src = &app.sources[errs[0].span.file.0 as usize - 1];
+        assert!(src.path.ends_with("app/jobs/retry_job.rb") && src.line_col(errs[0].span.start).0 == 3, "{errs:#?}");
+        assert!(app.job_plans.iter().all(|p| !p.is_payload()), "{target:?}: every job must stay fail-closed: {:#?}", app.job_plans);
+    }
+}
+
+#[test]
+fn distinct_unknown_receivers_each_report_once_at_their_own_line() {
+    let (_, app, diags) = solid_queue_worker::app()
+        .write("app/jobs/greeting_job.rb", "class GreetingJob < ApplicationJob\n  def perform(name)\n    Rails.logger.info(name)\n  end\nend\n")
+        .write("app/jobs/count_job.rb", "class CountJob < ApplicationJob\n  def perform(n)\n    Rails.logger.info(n.to_s)\n  end\nend\n")
+        .write("app/models/enqueues.rb", "class Enqueues\n  def self.submit(a, b)\n    GreetingJob.perform_later(\"world\")\n    CountJob.perform_later(7)\n    a.perform_later(1)\n    b.perform_later(2)\n  end\nend\n")
+        .emit_with_app(BuildTarget::Ruby);
+    let errs: Vec<_> = diags.iter().filter(|d| d.severity == Severity::Error && d.message.contains("job_payload")).collect();
+    let mut lines: Vec<(String, u32)> = errs.iter().map(|d| {
+        let src = &app.sources[d.span.file.0 as usize - 1];
+        (src.path.clone(), src.line_col(d.span.start).0)
+    }).collect();
+    lines.sort();
+    assert_eq!(lines.len(), 2, "expected 2 distinct unknown-receiver refusals, got {errs:#?}");
+    assert!(lines[0].0.ends_with("app/models/enqueues.rb") && lines[0].1 == 5, "{lines:?}");
+    assert!(lines[1].0.ends_with("app/models/enqueues.rb") && lines[1].1 == 6, "{lines:?}");
+    assert!(app.job_plans.iter().all(|p| !p.is_payload()), "every job must stay fail-closed: {:#?}", app.job_plans);
 }

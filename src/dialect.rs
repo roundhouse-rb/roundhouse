@@ -117,6 +117,11 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lexical_json_shadow: bool,
 
+    /// `serialize … coder: Const` paths that resolve to a program class with its own `load` and `dump` (stamped by
+    /// `lower::serialize::stamp_singleton_coders` at the end of ingest). Only these are claimed as coder classes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub singleton_coders: Vec<Vec<Symbol>>,
+
     /// STI subclass class-ids whose rows live in THIS model's table
     /// (stamped by `lower::sti_scope`, which already derives the
     /// subclass->base map for scoping and `becomes!`). Non-empty turns
@@ -133,6 +138,10 @@ pub struct Model {
     // Stamped at ingest, not derived per model: the `select` naming them may sit on another model or class.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub select_aliases: Vec<SelectAlias>,
+
+    /// Spans of the class-body calls `ingest::class_macros` refused and reported itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_class_macros: Vec<crate::span::Span>,
 
     /// The catalog entries this model's messages can reach, its i18n
     /// scope and lookup keys; stamped by `i18n::stamp_models`. Default
@@ -1206,6 +1215,13 @@ pub struct LibraryClass {
     /// vec, same as a missing `parent_span`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include_spans: Vec<Span>,
+    /// The `include` statement each of `includes` came from, same length and order, where spans can't tell them
+    /// apart: every statement a `class_eval` loop's strings run is placed at the loop (#2278). Neighbouring includes
+    /// of one id and span are one statement (`include A, B`). Empty, or of another length, means none is recorded:
+    /// the include statements are read from the spans alone, as for a class without such a loop. See
+    /// `include_statements`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_statements: Vec<u32>,
     /// All instance + class methods in the class. `attr_reader` /
     /// `attr_writer` / `attr_accessor` are lowered to synthetic
     /// `MethodDef`s at ingest time (not preserved as attr declarations
@@ -1472,8 +1488,8 @@ pub enum LibraryClassOrigin {
     /// source order, and a read of any of them requires the file. The
     /// analyzer gives it no class entry (an alias of a class resolves to
     /// that class through the source index) and types each
-    /// value as a top-level constant; the CRuby and JRuby trees write the
-    /// constants at the top level of the file, and every other target
+    /// value as a top-level constant; the CRuby, JRuby and Spinel trees
+    /// write the constants at the top level of the file, and every other target
     /// refuses it (`project::refuse_file_constants`).
     FileConstants,
 }
@@ -1617,6 +1633,10 @@ pub struct Controller {
     /// emit path re-declares these ahead of the controller class.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sibling_classes: Vec<SiblingClass>,
+    /// Rails' Content-Security-Policy middleware answers this controller's responses: the app has a policy, or the
+    /// controller sets one (`ingest::controller_csp`). `process_action` then writes the header after the chain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub csp_header: bool,
 }
 
 /// An empty-bodied class beside a controller (`class X < Parent; end`).
@@ -2114,6 +2134,10 @@ pub struct RouteTable {
     /// so callers can inspect supported siblings without claiming full support.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<crate::diagnostic::Diagnostic>,
+    /// `root to: …, protocol: …`: the helper stem whose route sets the protocol its `_url` builds, and the option's
+    /// span. Not modeled: a `_url` call that leaves the protocol to the route is reported (`analyze::diagnostics`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub url_protocols: Vec<(String, crate::span::Span)>,
 }
 
 /// One `to: redirect(...)` route, as the action synthesized for it.
@@ -2828,5 +2852,90 @@ impl ConditionalDefinitions {
     /// one, defines `method`.
     pub fn contains(&self, method: &MethodDef) -> bool {
         self.arms.iter().any(|arm| arm.methods.iter().any(|m| m.is(method)) || arm.nested.iter().any(|n| n.contains(method)))
+    }
+}
+
+/// Keeping `LibraryClass::include_statements` (or a body's) in step with `includes` where an include is added,
+/// dropped or moved. A record out of step is never read (the spans alone are), so each helper either keeps it in
+/// step or clears it: a class falls back to the span-only reading, never to a wrong order.
+pub mod include_statements {
+    use crate::span::Span;
+
+    /// One id per include from its span alone: a new statement wherever the span changes or is synthetic.
+    pub fn of_spans(spans: &[Span]) -> Vec<u32> {
+        let mut ids = Vec::with_capacity(spans.len());
+        let mut id = 0u32;
+        for (i, span) in spans.iter().enumerate() {
+            if i > 0 && (span.is_synthetic() || *span != spans[i - 1]) {
+                id += 1;
+            }
+            ids.push(id);
+        }
+        ids
+    }
+
+    /// An id no include has yet.
+    pub fn fresh(ids: &[u32]) -> u32 {
+        ids.iter().max().map_or(0, |max| max + 1)
+    }
+
+    /// An include inserted at `at` among `len_before`, as a statement of its own.
+    pub fn added(ids: &mut Vec<u32>, len_before: usize, at: usize) {
+        if ids.is_empty() {
+            return;
+        }
+        if ids.len() != len_before || at > ids.len() {
+            ids.clear();
+            return;
+        }
+        let id = fresh(ids);
+        ids.insert(at, id);
+    }
+
+    /// An include appended with `span`, after `spans`: part of the last statement when it shares that statement's
+    /// (non-synthetic) span, as the span-only reading would take it, else a statement of its own.
+    pub fn appended(ids: &mut Vec<u32>, spans: &[Span], len_before: usize, span: Span) {
+        if ids.is_empty() {
+            return;
+        }
+        if ids.len() != len_before {
+            ids.clear();
+            return;
+        }
+        let id = match (ids.last(), spans.last()) {
+            (Some(&last), Some(prev)) if spans.len() == len_before && *prev == span && !span.is_synthetic() => last,
+            _ => fresh(ids),
+        };
+        ids.push(id);
+    }
+
+    /// The includes kept by `keep`, one flag per include before the filter.
+    pub fn retained(ids: &mut Vec<u32>, keep: &[bool]) {
+        if ids.is_empty() {
+            return;
+        }
+        if ids.len() != keep.len() {
+            ids.clear();
+            return;
+        }
+        let mut k = keep.iter();
+        ids.retain(|_| *k.next().unwrap());
+    }
+
+    /// `other`'s includes appended after `spans`' (both with their spans, in step with their includes): a record on
+    /// either side is kept, the other side's statements read from its spans; another body's ids never meet this one's.
+    pub fn extended(ids: &mut Vec<u32>, spans: &[Span], len: usize, other: Vec<u32>, other_spans: &[Span], other_len: usize) {
+        if ids.is_empty() && other.is_empty() {
+            return;
+        }
+        let mine = if ids.len() == len { std::mem::take(ids) } else if ids.is_empty() && spans.len() == len { of_spans(spans) } else { Vec::new() };
+        let theirs = if other.len() == other_len { other } else if other.is_empty() && other_spans.len() == other_len { of_spans(other_spans) } else { Vec::new() };
+        if mine.len() != len || theirs.len() != other_len {
+            ids.clear();
+            return;
+        }
+        let offset = fresh(&mine);
+        *ids = mine;
+        ids.extend(theirs.into_iter().map(|id| id + offset));
     }
 }

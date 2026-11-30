@@ -286,7 +286,7 @@ pub fn check(args: &[String], default_app: &str) -> ExitCode {
     // census below names the gems, this labels the diagnostics.
     crate::analyze::attribution::attribute_initializer_constants(&mut diags, &app);
     crate::analyze::attribution::attribute_unknown_gems(&mut diags, &app);
-    let census = app.gem_lock.as_ref().map(crate::gems::GemCensus::of);
+    let census = app.gem_lock.as_ref().map(|lock| crate::gems::GemCensus::of(lock).with_auto_sourced(&app.auto_source_gems));
 
     let errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
     let warnings = diags.iter().filter(|d| d.severity == Severity::Warning).count();

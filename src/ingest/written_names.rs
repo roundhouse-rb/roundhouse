@@ -32,6 +32,39 @@ use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 use crate::span::{SourceFile, Span};
 
+/// The abstract and STI markers read explicit `self` writers from the
+/// completed model body. Resolve their constant spelling at its written
+/// span. Other calls retain the receiver their own pass must recognize;
+/// in particular a constant cannot call a private method as `self` can.
+pub(super) fn model_setting_receivers(
+    models: &mut [crate::dialect::Model],
+    resolver: &ConstResolver,
+    bases: &super::library_class::ModelBases,
+) {
+    for model in models {
+        for item in &mut model.body {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *expr.node else { continue };
+            if !matches!(method.as_str(), "abstract_class=" | "inheritance_column=") {
+                continue;
+            }
+            // An abstract base must already have been classified as such:
+            // its children's bodies were parsed according to that decision.
+            if method.as_str() == "abstract_class=" && !bases.contains(model.name.0.as_str())
+                && matches!(args.as_slice(), [arg] if matches!(&*arg.node,
+                    ExprNode::Lit { value: crate::expr::Literal::Bool { value: true } }))
+            {
+                continue;
+            }
+            if let ExprNode::Const { path } = &*recv.node
+                && resolver.namespace(recv.span, path) == Some(&model.name)
+            {
+                *recv.node = ExprNode::SelfRef;
+            }
+        }
+    }
+}
+
 /// Rewrite every source-written superclass and mixin in `app` to the
 /// declaration Rubydex resolved it to.
 pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstResolver) {

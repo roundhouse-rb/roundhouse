@@ -293,7 +293,10 @@ module RoundhouseShapeObserver
         site = RoundhouseShapeObserver.gem_site
         RoundhouseShapeObserver.note_site(site, self)
         # Last first, as Ruby mixes them in: `include A, B` gives A the higher place.
-        mods.reverse_each { |m| RoundhouseShapeObserver.record(self, "#{kind} ::#{m.name}", "#{kind} ::#{m.name}", site) if m.name }
+        mods.reverse_each do |m|
+          mod_name = Module.instance_method(:name).bind_call(m)
+          RoundhouseShapeObserver.record(self, "#{kind} ::#{mod_name}", "#{kind} ::#{mod_name}", site) if mod_name
+        end
         super(*mods)
       end
     end

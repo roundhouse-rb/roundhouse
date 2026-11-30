@@ -1333,6 +1333,14 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     }));
     out.extend(overridden_synthesized_accessors(app));
     out.extend(runtime_defined_surfaces(app));
+    // Model class-body statements no pass lowers: their effect would be
+    // dropped from the output, so each is an error, not an emit warning.
+    let mut reported: crate::det::HashSet<crate::span::Span> =
+        out.iter().filter(|d| d.severity == crate::diagnostic::Severity::Error).map(|d| d.span).collect();
+    // Not by a synthetic span: unrelated calls share it.
+    out.extend(
+        crate::lower::model_to_library::unclaimed::diagnostics(app).into_iter().filter(|d| d.span.is_synthetic() || reported.insert(d.span)),
+    );
     // A filter's return value is Rails' to discard (`around_action
     // :switch_locale` → `I18n.with_locale(locale, &action)`): nothing
     // escapes from its tail, so an `untyped` there is not a gradual
@@ -1397,6 +1405,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(app.gem_middleware_refusals.iter().cloned());
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());
+    out.extend(app.current_attribute_refusals.iter().cloned());
     out.extend(app.gem_route_gaps.iter().cloned());
     // after_initialize bodies are the app's own code run at boot
     // (`ingest::after_initialize`): checked like a model method, not under
@@ -1650,6 +1659,38 @@ pub fn diagnose_helper_modules(app: &App) -> Vec<Diagnostic> {
     helper_out
 }
 
+/// A `<stem>_url` call that names no `protocol:` of its own, for a route whose `protocol:` would pick it
+/// (`root to: …, protocol: …`): the emitted helper builds the request's protocol instead. A call naming its own
+/// protocol, and every `_path`, take nothing from the option. Run at ingest (`ingest::app`), before the lowering
+/// rewrites a `_url(host:)` call into a string.
+pub(crate) fn route_protocol_urls(app: &App) -> Vec<Diagnostic> {
+    if app.routes.url_protocols.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    crate::lower::for_each_emit_body_ref(app, &mut |body| {
+        fn visit(e: &Expr, protocols: &[(String, crate::span::Span)], out: &mut Vec<Diagnostic>) {
+            if let ExprNode::Send { recv, method, args, .. } = &*e.node
+                && recv.as_ref().is_none_or(crate::lower::controller_to_library::rewrites::is_rails_url_helpers_chain)
+                && let Some((stem, _)) = protocols.iter().find(|(stem, _)| method.as_str().strip_suffix("_url") == Some(stem.as_str()))
+                && !args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { entries, .. }
+                    if entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "protocol"))))
+                && !e.span.is_synthetic()
+            {
+                out.push(Diagnostic::unsupported(
+                    e.span,
+                    None,
+                    "route protocol",
+                    format!("`{}` takes its protocol from the `{stem}` route's `protocol:`, which is not modeled; pass `protocol:` here", method.as_str()),
+                ));
+            }
+            e.node.for_each_child(&mut |c| visit(c, protocols, out));
+        }
+        visit(body, &app.routes.url_protocols, &mut out);
+    });
+    out
+}
+
 /// A call in an `after_initialize` body that nothing checks: its receiver
 /// is the gradual escape or untyped, or an implicit-self call is
 /// unresolved. In a model method such a call is a warning; a carried
@@ -1660,23 +1701,29 @@ fn unchecked_callback_calls(expr: &Expr, out: &mut Vec<Diagnostic>) {
     fn unchecked(expr: &Expr) -> bool {
         match &*expr.node {
             ExprNode::Send { recv: Some(r), .. } => {
-                matches!(r.ty, Some(Ty::Untyped)) || is_unknown_ty(r.ty.as_ref())
+                matches!(r.ty, Some(Ty::Untyped)) || is_unknown_ty(r.ty.as_ref()) || open_framework_miss(r, expr)
             }
             ExprNode::Send { recv: None, .. } => is_unknown_ty(expr.ty.as_ref()),
             _ => false,
         }
     }
+    // Typed on the receiver, yet unchecked: the open class answers a name it does not model untyped, and nothing runs it.
+    fn open_framework_miss(recv: &Expr, call: &Expr) -> bool {
+        matches!(&recv.ty, Some(Ty::Class { id, .. }) if crate::analyze::registry::stdlib::OPEN_FRAMEWORK_RECEIVERS.contains(&id.0.as_str()))
+            && matches!(call.ty, Some(Ty::Untyped))
+    }
     if let ExprNode::Send { recv, method, .. } = &*expr.node {
         let link_of_reported_chain = recv.as_ref().is_some_and(|r| unchecked(r));
         if unchecked(expr) && !link_of_reported_chain && expr.diagnostic().is_none() && !expr.span.is_synthetic() {
+            let why = match recv.as_ref().map(|r| (r, &r.ty)) {
+                Some((r, Some(Ty::Class { id, .. }))) if open_framework_miss(r, expr) => format!("`{}` does not model it", id.0.as_str()),
+                _ => "it has no typed receiver".to_string(),
+            };
             out.push(Diagnostic::unsupported(
                 expr.span,
                 None,
                 "after_initialize callback call",
-                format!(
-                    "`{}` has no typed receiver, so nothing checks that the emitted program answers it at boot",
-                    method.as_str()
-                ),
+                format!("`{}`: {why}, so nothing checks that the emitted program answers it at boot", method.as_str()),
             ));
         }
     }
@@ -1899,6 +1946,20 @@ fn diagnose_expr(expr: &Expr, out: &mut Vec<Diagnostic>) {
 /// same `I18n.with_locale` twice (the call, then the body `Seq` that
 /// takes its tail's type) and once more for nothing. Every other
 /// diagnostic is position-independent and reported regardless.
+fn core_value_lacks(ty: &Ty, method: &str) -> bool {
+    let class = match ty {
+        Ty::Str => "String",
+        Ty::Int => "Integer",
+        Ty::Float => "Float",
+        Ty::Sym => "Symbol",
+        Ty::Array { .. } => "Array",
+        Ty::Hash { .. } => "Hash",
+        _ => return false,
+    };
+    !crate::lower::core_method_names::defined_by_every_object(method)
+        && !crate::lower::core_method_names::core_value_definers(method).contains(&class)
+}
+
 fn diagnose_expr_in(expr: &Expr, out: &mut Vec<Diagnostic>, value_used: bool) {
     // Diagnostic annotations set by the body-typer during analyze.
     // These are the IR-carried path: detection happens once at the
@@ -2061,7 +2122,14 @@ fn diagnose_expr_in(expr: &Expr, out: &mut Vec<Diagnostic>, value_used: bool) {
             let unresolved_assignment = method.as_str() == "content_type="
                 && matches!(expr.diagnostic(), Some(DiagnosticKind::UnresolvedType { expr_kind, .. })
                     if expr_kind.as_str() == "assignment result");
-            if !is_unknown_ty(r.ty.as_ref()) && is_unknown_ty(expr.ty.as_ref()) && !unresolved_assignment {
+            // Not every untyped send: one a lowering built after analysis carries no type at all (`None`), and reading that
+            // as a failed dispatch reported `String#to_s` at emit, never at check; only a core value missing the method is.
+            let failed = match &expr.ty {
+                Some(Ty::Var { .. }) => true,
+                None => r.ty.as_ref().is_some_and(|t| core_value_lacks(t, method.as_str())),
+                _ => false,
+            };
+            if !is_unknown_ty(r.ty.as_ref()) && failed && !unresolved_assignment {
                 let recv_ty = r.ty.clone().unwrap_or_else(|| Ty::Var { var: crate::ident::TyVar(0) });
                 let kind = DiagnosticKind::SendDispatchFailed {
                     method: method.clone(),

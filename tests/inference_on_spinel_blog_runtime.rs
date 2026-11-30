@@ -716,7 +716,21 @@ fn untyped_subexpressions_baseline() {
     // active_record/relation.rb), so the record is the list's nil arm.
     // MEASURED 1471 on merging main 2d9d16d0c (1465) with the uuid casts'
     // +6 (1470 less 1464), which add up.
-    const CEILING: usize = 1471;
+    // MEASURED 1474 on the connection handler (1471):
+    // `ConnectionHandler#clear_active_connections!` asks
+    // `Db.connection_slot(true) == -2` and `Db.query_cache_enabled?`
+    // (+3 in active_record/connection.rb), which read as untyped on this
+    // RBS-less probe, as the other `Db` results do.
+    // MEASURED 1482 on carrying `references` through `or!`, `and!` and
+    // `merge!` (1473): each hands its untyped `other` to
+    // `merge_reference_names!`, whose body reads that `other`, as the rest
+    // of those methods already do (+9 in active_record/relation.rb).
+    // `ActiveRecord::Migrator` (db:migrate / db:prepare over the adapter seam) adds 36 RBS-less vars,
+    // measured on its own as 1471 -> 1507; on top of 1482 that is 1518.
+    // MEASURED 1521 on `clear_attribute_changes` (1518): its untyped `names`
+    // and each name's `to_s` (+3 in active_record/connection.rb) read as
+    // untyped on this RBS-less probe; connection.rbs types them.
+    const CEILING: usize = 1521;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

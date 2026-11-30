@@ -342,6 +342,23 @@ impl EnumConstants {
         }
     }
 
+    /// Whether a path in a class body names that class. The schema and
+    /// abstract-base prepasses run before the app's Rubydex index exists.
+    pub(in crate::ingest) fn names_own_class(&self, path: &str, owners: &[String]) -> bool {
+        let Some(owner) = owners.first() else { return false };
+        let Some(name) = self.resolve_name(path, owners) else { return false };
+        if &name != owner || !matches!(self.values.get(&name), Some(EnumConstant::Namespace))
+            || !self.namespace_chain_valid(&name)
+        {
+            return false;
+        }
+        // Before a top-level fallback Ruby searches constants supplied by
+        // ancestors, including modules mixed into a parent.
+        let first = path.split("::").next().unwrap_or_default();
+        path.starts_with("::") || owners.iter().any(|o| self.values.contains_key(&Self::qualify(o, first)))
+            || !self.ancestor_names(owner).contains(first)
+    }
+
     fn resolve_name(&self, path: &str, owners: &[String]) -> Option<String> {
         self.resolve_name_in(path, owners, &mut crate::det::HashSet::default())
     }

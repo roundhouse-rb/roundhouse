@@ -1,109 +1,21 @@
 //! App files that hold constants and no class or module declaration,
 //! on the CRuby tree, against the same files run natively.
 //!
-//! Two shapes Rails apps keep in app/models: a class alias kept for old
-//! references (`RemoteThing = Thing`) and a computed value
-//! (`Labels = LabelFactory.build(...)`). Rails' autoloader maps each file
-//! to its constant by name, so a reader anywhere in the app finds it.
-//! Neither file was carried before: every read of the constant was
-//! refused as an unsupported constant.
+//! The files are in `support/constant_only_files.rs`. Neither file was
+//! carried before: every read of the constant was refused as an
+//! unsupported constant.
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
+#[path = "support/constant_only_files.rs"]
+mod constant_only_files;
+#[path = "support/scratch.rs"]
+mod scratch;
 
+use constant_only_files::{
+    app, ACCEPTED, ACCEPTED_EXPECTED, ACCEPTED_SCRIPT, EXPECTED, FILES, REFUSED_ON_SPINEL, REMOTE_THING, SCRIPT, THING,
+};
 use roundhouse::project::BuildTarget;
 use std::process::Command;
-
-const THING: &str = r##"class Thing
-  def self.kind
-    "thing"
-  end
-
-  def initialize(name = "t")
-    @name = name
-  end
-
-  def name
-    @name
-  end
-end
-"##;
-
-const NAMED: &str = r##"module Named
-  class Widget
-    def self.kind
-      "widget"
-    end
-  end
-end
-"##;
-
-const LABEL_FACTORY: &str = r##"class LabelFactory
-  def self.build(names)
-    names.map(&:upcase).freeze
-  end
-end
-"##;
-
-/// A class alias of an app class.
-const REMOTE_THING: &str = "# frozen_string_literal: true\n\nRemoteThing = Thing\n";
-
-/// A class alias of a namespaced app class.
-const OLD_WIDGET: &str = "OldWidget = Named::Widget\n";
-
-/// A value computed from another app class.
-const LABELS: &str = "Labels = LabelFactory.build(%w[a b])\n";
-
-/// Another file, reading every one of them.
-const READER: &str = r##"class Reader
-  def self.read
-    [
-      RemoteThing.kind,
-      RemoteThing.new("r").name,
-      OldWidget.kind,
-      Labels.join(","),
-      Labels.size,
-      RemoteThing.name,
-    ]
-  end
-end
-"##;
-
-const FILES: [(&str, &str); 7] = [
-    ("app/models/thing.rb", THING),
-    ("app/models/named.rb", NAMED),
-    ("app/models/label_factory.rb", LABEL_FACTORY),
-    ("app/models/remote_thing.rb", REMOTE_THING),
-    ("app/models/old_widget.rb", OLD_WIDGET),
-    ("app/models/labels.rb", LABELS),
-    ("app/models/reader.rb", READER),
-];
-
-const SCRIPT: &str = r##"def seen(label)
-  value = begin
-    yield
-  rescue StandardError => e
-    [e.class.name, e.message]
-  end
-  puts "#{label}: #{value.inspect}"
-end
-seen("reader") { Reader.read }
-seen("alias") { [RemoteThing.equal?(Thing), RemoteThing.name, OldWidget.name, Labels.frozen?] }
-"##;
-
-const EXPECTED: [&str; 2] = [
-    "reader: [\"thing\", \"r\", \"widget\", \"A,B\", 2, \"Thing\"]",
-    "alias: [true, \"Thing\", \"Named::Widget\", true]",
-];
-
-fn app() -> emit_and_run::Overlay {
-    let mut app = emit_and_run::empty_app()
-        .write("roundhouse.yml", "test_paths:\n  - test\n")
-        .write("test/test_helper.rb", "require \"active_support/test_case\"\n");
-    for (path, source) in FILES {
-        app = app.write(path, source);
-    }
-    app
-}
 
 /// The same files on plain Ruby, required in order.
 fn native() -> String {
@@ -140,8 +52,8 @@ fn constant_only_files_run_like_the_native_run() {
     assert_eq!(emitted.stdout.lines().collect::<Vec<_>>(), EXPECTED, "emitted:\n{}", emitted.stdout);
 }
 
-/// Only the CRuby and JRuby trees write a file of bare top-level constants;
-/// another target would have to invent a class for it.
+/// Only the CRuby, JRuby and Spinel trees write a file of bare top-level
+/// constants; another target would have to invent a class for it.
 #[test]
 fn other_targets_refuse_a_file_of_constants() {
     let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
@@ -174,13 +86,7 @@ fn an_alias_of_a_missing_class_is_reported() {
 
 /// A file of constants alone, run on the CRuby tree with `script`.
 fn run_files(files: &[(&str, &str)], script: &str) -> emit_and_run::Run {
-    let mut app = emit_and_run::empty_app()
-        .write("roundhouse.yml", "test_paths:\n  - test\n")
-        .write("test/test_helper.rb", "require \"active_support/test_case\"\n");
-    for (path, source) in files {
-        app = app.write(path, source);
-    }
-    app.run_ruby(script)
+    constant_only_files::files(files).run_ruby(script)
 }
 
 /// What a value names loads just before its constant, after the ones
@@ -343,4 +249,76 @@ fn the_rbs_sidecar_declares_the_constants() {
     // An alias of an alias, which analysis types as the class it names.
     assert_eq!(sig("second_thing"), "class SecondThing = ::RemoteThing\n");
     assert_eq!(sig("labels"), "Labels: Array[String]\n");
+}
+
+/// `roundhouse --target <target>` on an app of `files` alone: whether it
+/// succeeded, and what it printed to stderr.
+fn transpile(files: &[(&str, &str)], target: &str) -> (bool, String) {
+    // A fresh, exclusively created root (#1734), removed at exit even if a write below panics.
+    let dir = scratch::dir("rh-constant-only-cli");
+    let app = dir.join("app");
+    let sources = [("roundhouse.yml", "test_paths:\n  - test\n"), ("test/test_helper.rb", "require \"active_support/test_case\"\n")];
+    for (path, source) in sources.iter().chain(files) {
+        let path = app.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_roundhouse"))
+        .args(["--target", target])
+        .arg(&app)
+        .arg("-o")
+        .arg(dir.join("out"))
+        .output()
+        .expect("spawn roundhouse");
+    std::fs::remove_dir_all(&dir).unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// Each use of a file constant the Spinel tree does not carry is refused
+/// on Spinel at the line that writes it; the Ruby tree is left as it was.
+#[test]
+fn the_spinel_tree_refuses_the_uses_it_does_not_carry() {
+    for (case, files, at, says) in REFUSED_ON_SPINEL {
+        let (ok, stderr) = transpile(files, "spinel");
+        assert!(!ok, "{case}: the Spinel tree was written:\n{stderr}");
+        let refusals: Vec<&str> = stderr.lines().filter(|line| line.contains(says)).collect();
+        // Once: an `include` is in both the include list and the unclaimed calls.
+        assert!(refusals.len() <= 1, "{case}: reported {} times:\n{stderr}", refusals.len());
+        let refusal = refusals.first().unwrap_or_else(|| panic!("{case}: no refusal saying {says:?}:\n{stderr}"));
+        assert!(refusal.contains(at) && refusal.contains("error[unsupported]"), "{case}: {refusal}");
+        assert!(refusal.contains("not supported (spinel)"), "{case}: {refusal}");
+        let (_, ruby) = transpile(files, "ruby");
+        assert!(!ruby.contains("file constant"), "{case}: the Ruby tree refuses it:\n{ruby}");
+    }
+}
+
+/// Each `Object::` read is refused at its own line, though the two say the
+/// same thing.
+#[test]
+fn each_object_read_is_refused_at_its_own_line() {
+    let files = [
+        ("app/models/alpha.rb", "class Alpha\n  A = Object::Zeta\n  B = Object::Zeta\nend\n"),
+        ("app/models/zeta.rb", "Zeta = 99\n"),
+    ];
+    let (_, stderr) = transpile(&files, "spinel");
+    let lines: Vec<&str> = stderr.lines().filter(|line| line.contains("`Alpha` reads `Object::Zeta` as it loads")).collect();
+    assert_eq!(lines.len(), 2, "{stderr}");
+    for at in ["app/models/alpha.rb:2:", "app/models/alpha.rb:3:"] {
+        assert!(lines.iter().any(|line| line.contains(at)), "no refusal at {at}:\n{stderr}");
+    }
+    assert!(lines.iter().all(|line| line.contains("write `::Zeta`")), "{stderr}");
+}
+
+/// Aliases read and called are carried on Spinel with no error, and run
+/// on the CRuby tree; `spinel_toolchain/constant_only_files.rs` runs the
+/// same files natively.
+#[test]
+fn aliases_read_and_called_are_carried_on_spinel() {
+    for (case, files) in [("the read files", &FILES[..]), ("aliases called", &ACCEPTED[..])] {
+        let (ok, stderr) = transpile(files, "spinel");
+        assert!(ok && !stderr.contains("not supported"), "{case}:\n{stderr}");
+    }
+    let run = constant_only_files::files(&ACCEPTED).run_ruby(ACCEPTED_SCRIPT);
+    run.assert_passes();
+    assert_eq!(run.stdout.lines().last(), Some(ACCEPTED_EXPECTED), "{}", run.stdout);
 }

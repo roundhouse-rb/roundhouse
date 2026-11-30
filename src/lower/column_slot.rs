@@ -14,7 +14,7 @@
 //! schema is not this codec.
 
 use crate::dialect::Model;
-use crate::expr::{Expr, ExprNode};
+use crate::expr::{Expr, ExprNode, LValue};
 use crate::ident::{ClassId, Symbol};
 use crate::schema::{Column, ColumnType};
 use crate::span::Span;
@@ -96,18 +96,38 @@ impl Logical {
 pub struct ColumnSlot<'a> {
     col: &'a Column,
     codec: Option<Codec>,
+    /// A JSON column a `store` declares, read and written through Rails' indifferent coder.
+    store: bool,
+    /// A JSON column `serialize` or `store` declares, whose change in place Rails finds by its dump, where a json
+    /// column's type compares the decoded value.
+    serialized: bool,
+    /// `serialize :col, coder: Coder, default: …`: the coder class and the default a new record reads.
+    coded: Option<super::serialize::CodedSerializeDecl>,
 }
 
 impl<'a> ColumnSlot<'a> {
     /// Classify `col` on `model`. A `has_json` column keeps its keyed
     /// accessors, so a `json`/`jsonb` type there is not this codec.
     pub fn classify(col: &'a Column, model: &Model) -> Self {
-        let codec = codec_for(&col.col_type, is_generic_json(col, model));
-        Self { col, codec }
+        let coded = super::serialize::coded_serialize_decls(model).into_iter().find(|d| d.column == col.name);
+        let codec = if coded.is_some() { Some(Codec::Json) } else { codec_for(&col.col_type, is_generic_json(col, model)) };
+        let store = matches!(codec, Some(Codec::Json)) && super::serialize::json_store_columns(model).contains(&col.name);
+        let serialized = matches!(codec, Some(Codec::Json)) && super::serialize::json_serialize_columns(model).contains(&col.name);
+        Self { col, codec, store, serialized, coded }
     }
 
     pub fn is_temporal(&self) -> bool {
         matches!(self.codec, Some(Codec::Temporal { .. }))
+    }
+
+    /// A `serialize` column through a coder class ([`super::serialize::coded_serialize_decls`]).
+    pub fn is_coded(&self) -> bool {
+        self.coded.is_some()
+    }
+
+    /// A coded column whose declaration gives its own `default:`, which stands over the schema's.
+    pub fn coded_default(&self) -> bool {
+        self.coded.as_ref().is_some_and(|c| c.default.is_some())
     }
 
     pub fn is_json(&self) -> bool {
@@ -154,7 +174,8 @@ impl<'a> ColumnSlot<'a> {
     /// text. An interval entry is the duration Rails casts into the hash.
     pub fn attributes_read(&self) -> Option<Expr> {
         match self.codec? {
-            Codec::Json => Some(self.json_load()),
+            // Not the record's held value: `attributes` is the baseline dirty tracking compares against.
+            Codec::Json => Some(self.json_load_detached()),
             Codec::Temporal { logical } if logical.attributes_read_logical() => {
                 Some(self.temporal_reader(logical))
             }
@@ -209,7 +230,35 @@ impl<'a> ColumnSlot<'a> {
         if !self.is_json() {
             return None;
         }
-        Some(json_column(value.span, "dump", vec![value], super::model_to_library::ty_of_column_slot(self.col)))
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        if let Some(coded) = &self.coded {
+            // `dump_coded(…).tap { @__<col>_assigned = true; @__<col>_held = nil }`: once the coder has written the
+            // value (a raise leaves the record as it was), a new record given one, nil too, no longer takes its
+            // `default:`, and the next read loads what was written, whatever the held value was
+            let mark = with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: assigned_name(self.col) }, value: with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Bool { value: true } }), Ty::Bool) }),
+                Ty::Bool,
+            );
+            let drop = self.json_held_reset().expect("a coded column is JSON-held");
+            let block = Expr::new(
+                Span::synthetic(),
+                ExprNode::Lambda {
+                    extra_params: Vec::new(),
+                    rest_param: None,
+                    params: Vec::new(),
+                    block_param: None,
+                    body: with_ty(Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![mark, drop] }), Ty::Nil),
+                    block_style: crate::expr::BlockStyle::Brace,
+                },
+            );
+            let dump = json_column(value.span, "dump_coded", vec![coder_ref(coded), value], slot_ty.clone());
+            return Some(with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(dump), method: Symbol::from("tap"), args: Vec::new(), block: Some(block), parenthesized: false }),
+                slot_ty,
+            ));
+        }
+        let dump = if self.store { "dump_store" } else { "dump" };
+        Some(json_column(value.span, dump, vec![value], slot_ty))
     }
 
     /// Method hydration calls. JSON skips `dump`. A temporal column
@@ -237,13 +286,105 @@ impl<'a> ColumnSlot<'a> {
         active_support(Span::synthetic(), logical.parse(), vec![ivar], ret)
     }
 
-    fn json_load(&self) -> Expr {
-        let stored = with_ty(
+    fn stored(&self) -> Expr {
+        with_ty(
             Expr::new(Span::synthetic(), ExprNode::Ivar { name: self.storage_name() }),
             super::model_to_library::ty_of_column_slot(self.col),
-        );
-        json_column(Span::synthetic(), "load", vec![stored], Ty::Untyped)
+        )
     }
+
+    fn held(&self) -> Expr {
+        with_ty(Expr::new(Span::synthetic(), ExprNode::Ivar { name: held_name(self.col) }), Ty::Union { variants: vec![held_ty(), Ty::Nil].into() })
+    }
+
+    fn json_load_detached(&self) -> Expr {
+        if let Some(coded) = &self.coded {
+            return json_column(Span::synthetic(), "load_coded", vec![coder_ref(coded), self.stored()], Ty::Untyped);
+        }
+        let load = if self.store { "load_store" } else { "load" };
+        json_column(Span::synthetic(), load, vec![self.stored()], Ty::Untyped)
+    }
+
+    /// The record's held value: `(@__<col>_held = RoundhouseJsonColumn.hold(@<col>, @__<col>_held)).value`, so each read
+    /// answers the object an earlier one did while the stored text stays the one it was decoded from.
+    fn json_load(&self) -> Expr {
+        let held = match &self.coded {
+            Some(coded) => {
+                let mut args = vec![coder_ref(coded), self.stored(), self.held()];
+                args.extend(coded_default_args(coded, self.col));
+                json_column(Span::synthetic(), "hold_coded", args, held_ty())
+            }
+            None => {
+                let hold = if self.store { "hold_store" } else { "hold" };
+                json_column(Span::synthetic(), hold, vec![self.stored(), self.held()], held_ty())
+            }
+        };
+        let assign = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: held_name(self.col) }, value: held }),
+            held_ty(),
+        );
+        let read = with_ty(Expr::new(Span::synthetic(), ExprNode::Ivar { name: held_name(self.col) }), held_ty());
+        let value = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(read), method: Symbol::from("value"), args: Vec::new(), block: None, parenthesized: false }),
+            Ty::Untyped,
+        );
+        with_ty(Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![assign, value] }), Ty::Untyped)
+    }
+
+    /// `@__<col>_held = nil`, for a reload: the row's NULL is the same `nil` the held value was decoded from, so the
+    /// text alone does not tell a reloaded column from one a change in place was made over. `None` for a column not JSON.
+    pub fn json_held_reset(&self) -> Option<Expr> {
+        if !self.is_json() {
+            return None;
+        }
+        let nil = with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Nil }), Ty::Nil);
+        Some(with_ty(Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: held_name(self.col) }, value: nil }), Ty::Nil))
+    }
+
+    /// `@<col> = RoundhouseJsonColumn.settle(@<col>, @__<col>_held)`: a change made in place on the held value becomes
+    /// the stored text, as Rails' `changed_in_place?` makes it the attribute's change. `None` for a column not JSON.
+    pub fn json_settle(&self) -> Option<Expr> {
+        if !self.is_json() {
+            return None;
+        }
+        if let Some(coded) = &self.coded {
+            let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+            let mut args = vec![coder_ref(coded), self.stored(), self.held()];
+            args.extend(coded_default_args(coded, self.col));
+            let settled = json_column(Span::synthetic(), "settle_coded", args, slot_ty.clone());
+            return Some(with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: self.storage_name() }, value: settled }),
+                slot_ty,
+            ));
+        }
+        let settle = if self.store {
+            "settle_store"
+        } else if self.serialized {
+            "settle_serialized"
+        } else {
+            "settle"
+        };
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        let settled = json_column(Span::synthetic(), settle, vec![self.stored(), self.held()], slot_ty.clone());
+        Some(with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: self.storage_name() }, value: settled }),
+            slot_ty,
+        ))
+    }
+}
+
+/// Set by a coded column's writer: a new record given a value no longer takes its `default:`.
+fn assigned_name(col: &Column) -> Symbol {
+    Symbol::from(format!("__{}_assigned", col.name.as_str()))
+}
+
+/// Not an attribute of the record's: a name no column or method takes.
+fn held_name(col: &Column) -> Symbol {
+    Symbol::from(format!("__{}_held", col.name.as_str()))
+}
+
+fn held_ty() -> Ty {
+    Ty::Class { id: ClassId(Symbol::from("RoundhouseJsonColumn::Held")), args: vec![].into() }
 }
 
 /// Hydration writer for a JSON column: stored text, no `RoundhouseJsonColumn.dump`.
@@ -339,7 +480,9 @@ fn temporal_codec(col_type: &ColumnType) -> Option<Codec> {
 }
 
 fn is_generic_json(col: &Column, model: &Model) -> bool {
-    if super::serialize::json_serialize_columns(model).contains(&col.name) {
+    if super::serialize::json_serialize_columns(model).contains(&col.name)
+        || super::serialize::coded_serialize_decls(model).iter().any(|d| d.column == col.name)
+    {
         return true;
     }
     matches!(col.col_type, ColumnType::Json | ColumnType::Jsonb)
@@ -360,6 +503,37 @@ fn active_support(span: Span, method: &str, args: Vec<Expr>, ty: Ty) -> Expr {
         ),
         ty,
     )
+}
+
+/// `new_record? && !@__<col>_assigned, <default>, <has default>`: a new record's NULL, unless something was assigned,
+/// is the declaration's `default:` (a Proc's, called),
+/// which the runtime casts through the coder; a loaded record's is the coder's own.
+fn coded_default_args(coded: &super::serialize::CodedSerializeDecl, col: &Column) -> Vec<Expr> {
+    let new_record = with_ty(
+        Expr::new(Span::synthetic(), ExprNode::Send { recv: None, method: Symbol::from("new_record?"), args: Vec::new(), block: None, parenthesized: false }),
+        Ty::Bool,
+    );
+    let assigned = with_ty(Expr::new(Span::synthetic(), ExprNode::Ivar { name: assigned_name(col) }), Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() });
+    let unassigned = with_ty(
+        Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(assigned), method: Symbol::from("!"), args: Vec::new(), block: None, parenthesized: false }),
+        Ty::Bool,
+    );
+    let fresh = with_ty(
+        Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: Default::default(), left: new_record, right: unassigned }),
+        Ty::Bool,
+    );
+    let lit = |value: crate::expr::Literal, ty: Ty| with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value }), ty);
+    // (a Proc goes as it is, called by the runtime only where the default is taken)
+    let is_proc = coded.default.as_ref().is_some_and(|d| super::serialize::proc_lambda(d).is_some());
+    let default = coded.default.clone().unwrap_or_else(|| lit(crate::expr::Literal::Nil, Ty::Nil));
+    let has_default = lit(crate::expr::Literal::Bool { value: coded.default.is_some() }, Ty::Bool);
+    let is_proc = lit(crate::expr::Literal::Bool { value: is_proc }, Ty::Bool);
+    vec![fresh, default, has_default, is_proc]
+}
+
+/// The coder class a coded `serialize` names, as written.
+fn coder_ref(coded: &super::serialize::CodedSerializeDecl) -> Expr {
+    Expr::new(Span::synthetic(), ExprNode::Const { path: coded.coder.clone() })
 }
 
 fn json_column(span: Span, method: &str, args: Vec<Expr>, ty: Ty) -> Expr {

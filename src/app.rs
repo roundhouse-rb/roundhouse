@@ -92,6 +92,12 @@ pub struct EachValidatorCall {
 pub struct App {
     pub schema_version: u32,
     pub schema: Schema,
+    /// `db/migrate/*.rb` in version order, each with the schema changes it
+    /// makes, read whatever the schema source is (schema.rb stays
+    /// canonical for the schema itself): what an emitted app's `db:migrate`
+    /// applies to a database an earlier build created.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub migrations: Vec<crate::schema::Migration>,
     pub models: Vec<Model>,
     /// Non-model classes living under `app/models/` (e.g. specialized
     /// has_many proxies). Classified at ingest time by superclass:
@@ -171,6 +177,12 @@ pub struct App {
     /// The Rack env keys a stacked middleware writes, and the class there (`"warden"` → `Warden::Proxy`).
     #[serde(default, skip_serializing_if = "crate::det::HashMap::is_empty")]
     pub rack_env_writes: crate::det::HashMap<String, String>,
+    /// The Rack middleware `config/application.rb` inserts at position 0,
+    /// outermost first (`ingest::railtie_middleware`): stacked in front of
+    /// the static file server, RequestId and Runtime, where Rails puts them.
+    /// Their blocks are in [`App::gem_middleware_blocks`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_outermost_middlewares: Vec<String>,
     /// The insertions it could not read, reported by analyze.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gem_middleware_refusals: Vec<crate::diagnostic::Diagnostic>,
@@ -180,6 +192,9 @@ pub struct App {
     /// A superclass expression read off a configured object that did not fold to a constant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superclass_refusals: Vec<crate::diagnostic::Diagnostic>,
+    /// A CurrentAttributes `attribute` option the lowering cannot reproduce (`ingest::current_attributes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub current_attribute_refusals: Vec<crate::diagnostic::Diagnostic>,
     /// Routes a gem's routing method draws that are left out (`ingest::gem_hooks::omits_on_failure`), at the call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gem_route_gaps: Vec<crate::diagnostic::Diagnostic>,
@@ -387,6 +402,13 @@ pub struct App {
     /// `project::apply_job_registry`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub job_plans: Vec<crate::lower::job_payload::JobPlan>,
+    /// Under `queue_adapter :sidekiq`, how each native Sidekiq worker's
+    /// arguments are written to its envelope, and the envelope's head
+    /// from its `sidekiq_options`, or why it can't be pushed. Worked out
+    /// by [`crate::lower::sidekiq_native::plan_workers`]; read by the
+    /// Ruby emitter's enqueue rewrite and by `project::apply_job_registry`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_plans: Vec<crate::lower::sidekiq_native::NativePlan>,
     /// The ActiveJob queue adapter the app configures, as a name
     /// (`config.active_job.queue_adapter = :sidekiq` gives `"sidekiq"`).
     /// Read at ingest from `config/application.rb`, then
@@ -588,6 +610,10 @@ pub struct App {
     /// gem instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_source_gems: Vec<String>,
+    /// Installed gems with a C extension the app's code needs, as `auto_source_gems` finds them, that the Spinel tree
+    /// carries unchanged as spin path packages: Spinel's C extension layer builds their `ext/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extension_gems: Vec<String>,
     /// `X.after_action(only: …) { response.set_header(k, v) }` from a
     /// `config/initializers/` file, bare or inside `ActiveSupport.on_load`:
     /// campfire marks the disk service's file responses cacheable this
@@ -1170,6 +1196,27 @@ pub struct ImportmapPin {
 }
 
 impl App {
+    /// Each of the app's classes and its superclass, a leading `::`
+    /// dropped. A subclass of a model with no table of its own is a
+    /// library class (chatwoot's `SuperAdmin < User`, campfire's
+    /// `Rooms::Open < Room`), so both lists are walked.
+    pub fn class_parents(&self) -> HashMap<&str, Option<&str>> {
+        fn parent(p: &Option<ClassId>) -> Option<&str> {
+            p.as_ref().map(|p| p.0.as_str().trim_start_matches("::"))
+        }
+        let mut parents = HashMap::default();
+        for (name, superclass) in self.models
+            .iter()
+            .map(|m| (m.name.0.as_str(), parent(&m.parent)))
+            .chain(self.library_classes.iter().map(|c| (c.name.0.as_str(), parent(&c.parent))))
+        {
+            // A reopening without a superclass keeps the original inheritance.
+            let known = parents.entry(name).or_insert(None);
+            *known = superclass.or(*known);
+        }
+        parents
+    }
+
     /// Drop the spare capacity ingest leaves in the unit collections.
     ///
     /// Building a tree by pushing leaves every `Vec` and `String` in it
@@ -1381,6 +1428,7 @@ impl App {
     pub fn new() -> Self {
         Self {
             schema_version: Self::SCHEMA_VERSION,
+            migrations: Vec::new(),
             schema: Schema::default(),
             binary_assets: Vec::new(),
             i18n: Default::default(),
@@ -1407,9 +1455,11 @@ impl App {
             gem_middleware_blocks: Default::default(),
             gem_middleware_args: Default::default(),
             rack_env_writes: Default::default(),
+            app_outermost_middlewares: Vec::new(),
             gem_middleware_refusals: Vec::new(),
             included_hoist_conflicts: Vec::new(),
             superclass_refusals: Vec::new(),
+            current_attribute_refusals: Vec::new(),
             gem_route_gaps: Vec::new(),
             generated_route_helpers: Vec::new(),
             importmap: None,
@@ -1436,6 +1486,7 @@ impl App {
             global_id_locate_models: BTreeSet::new(),
             global_id_locate_signed_models: BTreeSet::new(),
             job_plans: Vec::new(),
+            native_plans: Vec::new(),
             queue_adapter: None,
             sidekiq_redis: SidekiqRedisConfig::default(),
             sidekiq_worker: SidekiqWorkerDefaults::default(),
@@ -1462,6 +1513,7 @@ impl App {
             initializer_defs: Vec::new(),
             gem_package_settings: Vec::new(),
             auto_source_gems: Vec::new(),
+            extension_gems: Vec::new(),
             initializer_response_headers: Vec::new(),
             runs_after_initialize: false,
             collection_cache_store: None,
@@ -1856,7 +1908,7 @@ pub(crate) fn model_include_ancestors(
 
 /// Whether a module runs `extend ActiveSupport::Concern` (or
 /// `self.extend`), which the ingest keeps as one of its unmodelled calls.
-fn extends_active_support_concern(lc: &crate::dialect::LibraryClass) -> bool {
+pub(crate) fn extends_active_support_concern(lc: &crate::dialect::LibraryClass) -> bool {
     lc.unknown_calls.iter().any(|call| {
         let crate::expr::ExprNode::Send { recv, method, args, block: None, .. } = &*call.node else { return false };
         if !recv.as_ref().is_none_or(|r| matches!(&*r.node, crate::expr::ExprNode::SelfRef)) {
@@ -1867,5 +1919,19 @@ fn extends_active_support_concern(lc: &crate::dialect::LibraryClass) -> bool {
                 matches!(&*arg.node, crate::expr::ExprNode::Const { path }
                     if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>() == ["ActiveSupport", "Concern"])
             })
+    })
+}
+
+/// A class's superclasses in [`App::class_parents`], nearest first. The
+/// first parent that is no app class (`ApplicationRecord`'s
+/// `ActiveRecord::Base`) is the last one yielded, and a cycle ends the
+/// walk instead of looping.
+pub fn class_ancestors<'a>(parents: &'a HashMap<&'a str, Option<&'a str>>, class: &str) -> impl Iterator<Item = &'a str> {
+    let mut seen: crate::det::HashSet<&str> = crate::det::HashSet::default();
+    let mut current = parents.get(class).copied().flatten();
+    std::iter::from_fn(move || {
+        let name = current.filter(|name| seen.insert(name))?;
+        current = parents.get(name).copied().flatten();
+        Some(name)
     })
 }

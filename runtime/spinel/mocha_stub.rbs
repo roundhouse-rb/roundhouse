@@ -1,14 +1,22 @@
 # Typing contract for runtime/spinel/mocha_stub.rb — see its header.
+class MochaUnexpectedInvocation < Exception
+end
+
 class MochaStub
   def initialize: (String name, Integer expected) -> void
   def self.stub: (String name) -> MochaStub
   def self.expect: (String name, Integer expected) -> MochaStub
   def raising: (String class_name) -> MochaStub
+  def expecting: (Integer expected) -> MochaStub
   def raises: () -> String
+  def allows?: () -> bool
+  def never?: () -> bool
   def record!: () -> nil
   def verify!: () -> nil
+  def live?: () -> bool
   ANY_INSTANCE: Hash[String, MochaStub]
   PENDING: Array[MochaStub]
+  GENERATION: Array[Integer]
   def self.file_any_instance: (String name, MochaStub stub) -> MochaStub
   def self.any_instance_for: (String name) -> MochaStub?
   def self.pending_expectations: () -> Array[MochaStub]

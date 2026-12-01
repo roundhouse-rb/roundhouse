@@ -127,7 +127,7 @@ fn a_tree_on_sidekiq_gets_the_worker_role() {
     assert!(worker.contains("module SidekiqHeartbeat") && worker.contains("SidekiqHeartbeat.start"), "the worker heartbeats");
     assert!(read(&emitted, "runtime/sidekiq_redis.rb").contains("def self.beat(conn, identity, fields)"));
     assert!(!emitted.join("runtime/sidekiq_worker.rbs").exists(), "the façade's sidecar must drop");
-    assert!(read(&emitted, "main.rb").contains("SidekiqWorker.cli(ARGV)"));
+    assert!(read(&emitted, "main.rb").contains("SidekiqWorker.cli(argv)"));
     assert!(read(&emitted, "runtime/sidekiq_envelope.rbs").contains("def self.with_error"));
 
     for target in [BuildTarget::Ruby, BuildTarget::Jruby] {

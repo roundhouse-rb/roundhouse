@@ -14,7 +14,17 @@ use crate::det::{HashMap, HashSet};
 pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
     let (plans, constructors) = keyword_calls_and_constructor_contracts(app);
     let names = constructor_names(app, &constructors);
-    apply_with_plans(app, &plans, &names)
+    let mut diagnostics = Vec::new();
+    for (span, policy) in &plans {
+        if matches!(
+            policy,
+            KeywordPolicy::Refuse | KeywordPolicy::RefuseOrdinarySuper
+        ) {
+            diagnostics.push(keyword_refusal(*span, *policy));
+        }
+    }
+    project_with_plans(app, &plans, &names);
+    diagnostics
 }
 
 pub(super) struct ConstructorNames {
@@ -131,20 +141,11 @@ fn unqualified_constructor_names<'a>(
     (unqualified_class_ids, ambiguous_names)
 }
 
-pub(super) fn apply_with_plans(
+pub(super) fn project_with_plans(
     app: &mut App,
     plans: &HashMap<crate::span::Span, KeywordPolicy>,
     names: &ConstructorNames,
-) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-    for (span, policy) in plans {
-        if matches!(
-            policy,
-            KeywordPolicy::Refuse | KeywordPolicy::RefuseOrdinarySuper
-        ) {
-            diagnostics.push(keyword_refusal(*span, *policy));
-        }
-    }
+) {
     fn project(
         e: &mut Expr,
         plans: &crate::det::HashMap<crate::span::Span, KeywordPolicy>,
@@ -217,7 +218,6 @@ pub(super) fn apply_with_plans(
         e.node.for_each_child_mut(&mut |c| project(c, plans, names));
     }
     super::for_each_forwarding_body(app, &mut |e| project(e, plans, names));
-    diagnostics
 }
 
 #[cfg(test)]

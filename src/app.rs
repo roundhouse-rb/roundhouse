@@ -114,6 +114,11 @@ pub struct App {
     /// preservation requires a source library declaration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_library_keywords: bool,
+    /// `Data.define` subclass `initialize` `super(..., **rest)` rejects unknown
+    /// keywords at runtime (Ruby/JRuby). False on Spinel until Spinel enforces
+    /// unknown keywords through `super` into `Data#initialize`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_data_super_keywords: bool,
     /// Each gem-source file whose top level runs more than declarations
     /// when Ruby loads it (`ingest::library_class::file_program`): its
     /// declarations, statements and requires, in source order. The Ruby
@@ -198,6 +203,9 @@ pub struct App {
     /// Routes a gem's routing method draws that are left out (`ingest::gem_hooks::omits_on_failure`), at the call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gem_route_gaps: Vec<crate::diagnostic::Diagnostic>,
+    /// What `config/sitemap.rb` asks of sitemap_generator that the compiled config does not carry (`ingest::sitemap_config`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sitemap_gaps: Vec<crate::diagnostic::Diagnostic>,
     /// `RouteHelpers` methods a gem's load generates from its route tables (Devise's `new_session_path(resource_or_scope)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generated_route_helpers: Vec<crate::dialect::MethodDef>,
@@ -1439,6 +1447,7 @@ impl App {
             library_classes: Vec::new(),
             pins_unresolved_params: false,
             native_library_keywords: false,
+            native_data_super_keywords: false,
             file_programs: Vec::new(),
             boot_gem_entries: Vec::new(),
             controllers: Vec::new(),
@@ -1461,6 +1470,7 @@ impl App {
             superclass_refusals: Vec::new(),
             current_attribute_refusals: Vec::new(),
             gem_route_gaps: Vec::new(),
+            sitemap_gaps: Vec::new(),
             generated_route_helpers: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),

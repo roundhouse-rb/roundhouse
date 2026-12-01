@@ -5220,7 +5220,7 @@ fn forget_class_object_writes(expr: &Expr, ctx: &mut Ctx) {
 
 /// The locals one node binds: assignments, parameters, `let`, pattern
 /// and rescue bindings.
-fn rebound_names(expr: &Expr, names: &mut Vec<Symbol>) {
+pub(crate) fn rebound_names(expr: &Expr, names: &mut Vec<Symbol>) {
     match &*expr.node {
         ExprNode::Assign { target: LValue::Var { name, .. }, .. }
         | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => names.push(name.clone()),

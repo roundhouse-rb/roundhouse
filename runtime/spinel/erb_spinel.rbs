@@ -1,5 +1,6 @@
 class ERB
   module Util
     def self.html_escape: (untyped s) -> String
+    def self.json_escape: (untyped s) -> String
   end
 end

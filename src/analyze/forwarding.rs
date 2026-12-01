@@ -252,6 +252,15 @@ fn walk(
             || !contracts.verified(owner)
         {
             Some("anonymous keyword forwarding source declaration cannot be verified")
+        } else if app.native_library_keywords
+            && resolved.is_none()
+            && matches!(
+                &*e.node,
+                ExprNode::Send { recv: Some(_), method, .. }
+                    if contracts.selector_safe_for_native_keywords(method)
+            )
+        {
+            None
         } else {
             keyword_contract_error(Some((owner, enclosing)), e, resolved, contracts)
         };
@@ -596,6 +605,24 @@ pub(crate) fn keyword_refusal(span: Span, policy: KeywordPolicy) -> Diagnostic {
     )
 }
 
+/// Collapse identical `keyword_refusal` diagnostics produced by both
+/// `lower::forwarding::apply` (before post-analyze rewrites) and
+/// `analyze::forwarding::diagnose`.
+pub fn dedup_keyword_refusals(diags: &mut Vec<Diagnostic>) {
+    let mut seen = HashSet::default();
+    diags.retain(|d| {
+        let is_kw_refusal = matches!(
+            &d.kind,
+            crate::diagnostic::DiagnosticKind::Unsupported { target: None, construct, .. }
+                if matches!(
+                    construct.as_str(),
+                    "keyword splat into full argument forwarding" | "keyword splat in ordinary super"
+                )
+        );
+        !is_kw_refusal || seen.insert((d.span, d.message.clone()))
+    });
+}
+
 /// Classify before projection. Source copies sharing a span must agree:
 /// a cloned concern body can have different contracts in two includers.
 pub(crate) fn keyword_calls(app: &App) -> HashMap<Span, KeywordPolicy> {
@@ -645,13 +672,14 @@ fn keyword_calls_with_index(
             a.iter()
                 .any(|a| matches!(&*a.node, ExprNode::KeywordSplat { .. }))
         });
-        let native = possible_native_keyword_destination(contracts, context, e)
-            && verified_native_library_call(app, contracts, context, e, helper_fallback);
+        let native = (possible_native_keyword_destination(contracts, context, e)
+            && verified_native_library_call(app, contracts, context, e, helper_fallback))
+            || data_define_super_initialize(app, contracts, context, e, has_splat);
         if (has_splat || native) && !(fallback && plans.contains_key(&e.span))
         {
             let policy = if native {
                 KeywordPolicy::NativeLibrary
-            } else if !possible_full_destination(contracts, context, e) {
+            } else if !possible_full_destination(app, contracts, context, e) {
                 // Unrelated selectors cannot reach a full contract. Avoid
                 // scanning receiver provenance and hierarchies for each of
                 // their keyword calls in a large application.
@@ -683,9 +711,25 @@ fn keyword_calls_with_index(
                             .any(|(_, (m, _))| m.params.iter().any(|p| p.forwarding))
                     })
                 {
-                    // Ordinary lexical method, full virtual override: neither
-                    // legacy expansion nor native-only admission proves both.
-                    KeywordPolicy::Refuse
+                    // On native-keyword targets (Ruby/JRuby/Spinel), a `Send`
+                    // with `**kw` keeps native `**` when every in-app callee
+                    // for this selector keeps its native keyword contract.
+                    // `super` stays refused because external parents such as
+                    // `StandardError` fail on Spinel with `super(**{})`.
+                    if app.native_library_keywords
+                        && resolved.is_none()
+                        && matches!(
+                            &*e.node,
+                            ExprNode::Send { method, .. }
+                                if contracts.selector_safe_for_native_keywords(method)
+                        )
+                    {
+                        KeywordPolicy::Native
+                    } else {
+                        // Ordinary lexical method, full virtual override: neither
+                        // legacy expansion nor native-only admission proves both.
+                        KeywordPolicy::Refuse
+                    }
                 } else {
                     // Deliberately preserve the old ordinary-callee lowering;
                     // this prerequisite does not fix its missing/extra-key paths.
@@ -749,28 +793,77 @@ fn keyword_calls_with_index(
     plans
 }
 
+fn data_define_super_initialize(
+    app: &App,
+    contracts: &SourceContractIndex<'_>,
+    context: Option<(&ClassId, &MethodDef)>,
+    call: &Expr,
+    has_splat: bool,
+) -> bool {
+    if !app.native_data_super_keywords || !has_splat || contracts.app_defines_data {
+        return false;
+    }
+    let (Some((owner, enclosing)), ExprNode::Super { args: Some(_) }) = (context, &*call.node)
+    else {
+        return false;
+    };
+    enclosing.name.as_str() == "initialize"
+        && enclosing.receiver == MethodReceiver::Instance
+        && destination(app, contracts, context, call, None).is_none()
+        && contracts.inherits_data_initialize(owner)
+}
+
 fn possible_full_destination(
+    app: &App,
     contracts: &SourceContractIndex<'_>,
     context: Option<(&ClassId, &MethodDef)>,
     call: &Expr,
 ) -> bool {
-    let method = match &*call.node {
-        ExprNode::Send { method, .. } => method,
+    let (recv, method) = match &*call.node {
+        ExprNode::Send { recv, method, .. } => (recv.as_ref(), method),
         // Super uses the enclosing selector, not every full selector in the
         // app. Unrelated framework parents keep their ordinary keyword ABI.
         ExprNode::Super { .. } => match context {
-            Some((_, enclosing)) => &enclosing.name,
+            Some((_, enclosing)) => {
+                return contracts.full_selectors.contains(&enclosing.name);
+            }
             None => return true,
         },
         _ => return true,
     };
-    // No declaration proof: refuse if this selector can name a source
-    // full forwarder. Unrelated catalog/framework calls keep legacy lowering.
-    contracts.full_selectors.contains(method)
+    // No declaration proof: check whether this selector can name a source
+    // full forwarder at all before inspecting the receiver's class hierarchy.
+    let selector_in_app = contracts.full_selectors.contains(method)
         || (method.as_str() == "new"
             && contracts
                 .full_selectors
-                .contains(&Symbol::from("initialize")))
+                .contains(&Symbol::from("initialize")));
+    if !selector_in_app {
+        return false;
+    }
+    if !app.native_library_keywords {
+        return true;
+    }
+    match recv {
+        None => context.is_none_or(|(owner, enclosing)| {
+            contracts.class_can_reach_full(owner, method, Some(enclosing.receiver))
+        }),
+        Some(r) if matches!(&*r.node, ExprNode::SelfRef) => {
+            context.is_none_or(|(owner, enclosing)| {
+                contracts.class_can_reach_full(owner, method, Some(enclosing.receiver))
+            })
+        }
+        Some(r) if matches!(&*r.node, ExprNode::Const { .. }) => match r.ty.as_ref() {
+            Some(Ty::Class { id, .. }) if constant_names_class(r, id) => {
+                contracts.class_can_reach_full(id, method, Some(MethodReceiver::Class))
+            }
+            _ => true,
+        },
+        Some(r) => r
+            .ty
+            .as_ref()
+            .is_none_or(|ty| contracts.ty_can_reach_full(ty, context, method)),
+    }
 }
 
 fn possible_native_keyword_destination(
@@ -960,7 +1053,11 @@ struct SourceContractIndex<'a> {
     parents: HashMap<ClassId, &'a ClassId>,
     includes: HashMap<ClassId, Vec<ClassId>>,
     modules: HashSet<ClassId>,
+    known_classes: HashSet<ClassId>,
     data_factories: HashSet<ClassId>,
+    data_classes: HashSet<ClassId>,
+    app_defines_data: bool,
+    unsafe_native_selectors: HashSet<Symbol>,
     unmodeled_constructor_lookup: HashSet<ClassId>,
     /// The owners whose class-side `new` itself may be replaced: the part
     /// of `unmodeled_constructor_lookup` an own `initialize` cannot
@@ -1021,7 +1118,11 @@ impl<'a> SourceContractIndex<'a> {
             parents: HashMap::default(),
             includes: HashMap::default(),
             modules: HashSet::default(),
+            known_classes: HashSet::default(),
             data_factories: HashSet::default(),
+            data_classes: HashSet::default(),
+            app_defines_data: false,
+            unsafe_native_selectors: HashSet::default(),
             unmodeled_constructor_lookup: HashSet::default(),
             unmodeled_new_lookup: HashSet::default(),
             shadowing_initializers: HashSet::default(),
@@ -1058,9 +1159,17 @@ impl<'a> SourceContractIndex<'a> {
             class_owners.insert(class.name.clone());
             if class.is_module {
                 index.modules.insert(class.name.clone());
+            } else {
+                index.known_classes.insert(class.name.clone());
+            }
+            if class.name.0.as_str() == "Data" {
+                index.app_defines_data = true;
             }
             if matches!(class.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. })) {
                 index.data_factories.insert(class.name.clone());
+                index.data_classes.insert(class.name.clone());
+            } else if class.data_define().is_some() {
+                index.data_classes.insert(class.name.clone());
             }
             index.add_fragment(
                 &class.name,
@@ -1080,6 +1189,10 @@ impl<'a> SourceContractIndex<'a> {
             *kinds.entry(name.clone()).or_default() += 1;
         }
         for model in &app.models {
+            index.known_classes.insert(model.name.clone());
+            if model.name.0.as_str() == "Data" {
+                index.app_defines_data = true;
+            }
             *kinds.entry(model.name.clone()).or_default() += 1;
             index.add_fragment(
                 &model.name,
@@ -1107,6 +1220,7 @@ impl<'a> SourceContractIndex<'a> {
         // Controllers' spliced concern methods are already among their
         // actions, so the includes add nothing a lookup could find.
         for controller in &app.controllers {
+            index.known_classes.insert(controller.name.clone());
             *kinds.entry(controller.name.clone()).or_default() += 1;
             index.add_fragment(&controller.name, controller.parent.as_ref(), std::iter::empty());
         }
@@ -1192,7 +1306,95 @@ impl<'a> SourceContractIndex<'a> {
                 .map(|(span, _)| *span)
                 .collect();
         }
+        for (_, method) in methods(app).chain(actions.iter().map(|(c, m)| (c, m))) {
+            if method.params.iter().any(|p| p.from_keyword || p.from_kwrest)
+                || method.unsupported_formals.is_some()
+                || index.unretained.contains(&method.name_span)
+            {
+                index.unsafe_native_selectors.insert(method.name.clone());
+            }
+        }
         index
+    }
+
+    fn selector_safe_for_native_keywords(&self, method: &Symbol) -> bool {
+        !matches!(method.as_str(), "reverse_merge" | "exists?")
+            && !self.unsafe_native_selectors.contains(method)
+            && (method.as_str() != "new"
+                || !self.unsafe_native_selectors.contains(&Symbol::from("initialize")))
+    }
+
+    /// Whether `super` from `owner#initialize` reaches Ruby's built-in `Data#initialize`
+    /// without passing through an in-app `initialize` or reopened class hierarchy.
+    fn inherits_data_initialize(&self, owner: &ClassId) -> bool {
+        if !self.verified(owner) {
+            return false;
+        }
+        let init = Symbol::from("initialize");
+        let (mut seen, mut current) = (HashSet::default(), Some(owner));
+        while let Some(class) = current {
+            if !seen.insert(class.clone())
+                || (class != owner && self.instance.contains_key(&(class.clone(), init.clone())))
+                || self.includes(class).iter().any(|m| {
+                    self.declaration(m, &init, MethodReceiver::Instance, &mut HashSet::default()).is_some()
+                })
+            {
+                return false;
+            }
+            if self.data_classes.contains(class) {
+                return true;
+            }
+            current = self.parent(class);
+        }
+        false
+    }
+
+    fn ty_can_reach_full(&self, ty: &Ty, context: Option<(&ClassId, &MethodDef)>, method: &Symbol) -> bool {
+        match ty {
+            Ty::Class { id, .. } => self.class_can_reach_full(id, method, None),
+            Ty::SelfInstance => context.is_none_or(|(owner, _)| {
+                self.class_can_reach_full(owner, method, Some(MethodReceiver::Instance))
+            }),
+            Ty::Union { variants } => {
+                variants.is_empty() || variants.iter().any(|a| self.ty_can_reach_full(a, context, method))
+            }
+            Ty::Fn(_) => {
+                let proc_id = ClassId(Symbol::from("Proc"));
+                (self.known_classes.contains(&proc_id) || self.modules.contains(&proc_id))
+                    && self.class_can_reach_full(&proc_id, method, Some(MethodReceiver::Instance))
+            }
+            _ => true,
+        }
+    }
+
+    fn class_can_reach_full(&self, owner: &ClassId, method: &Symbol, side: Option<MethodReceiver>) -> bool {
+        if !self.known_classes.contains(owner) || self.modules.contains(owner) || !self.verified(owner) {
+            return true;
+        }
+        let init = Symbol::from("initialize");
+        let has_fwd = |class: &ClassId, recv: MethodReceiver| {
+            self.effective_call(class, method, recv).is_some_and(|(m, _)| m.params.iter().any(|p| p.forwarding))
+                || (method.as_str() == "new"
+                    && recv == MethodReceiver::Class
+                    && self.declaration(class, &init, MethodReceiver::Instance, &mut HashSet::default())
+                        .is_some_and(|(m, _)| m.params.iter().any(|p| p.forwarding)))
+        };
+        let (mut seen, mut pending) = (HashSet::default(), vec![owner]);
+        while let Some(class) = pending.pop() {
+            if !seen.insert(class) {
+                continue;
+            }
+            if !self.verified(class)
+                || match side {
+                    Some(r) => has_fwd(class, r),
+                    None => has_fwd(class, MethodReceiver::Instance) || has_fwd(class, MethodReceiver::Class),
+                }
+            {
+                return true;
+            }
+            pending.extend(self.children.get(class).into_iter().flatten());
+        }
+        false
     }
 
     fn add_fragment(

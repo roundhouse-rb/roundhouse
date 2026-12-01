@@ -142,20 +142,31 @@ pub(crate) fn bare_url_helper_receivers(app: &mut App, helpers: &crate::det::Has
     if classes.is_empty() {
         return;
     }
-    let strip = &mut |e: &mut Expr| strip_receivers(e, &classes, helpers);
+    // Not a `_url` on a class with its own `default_url_options` (lobsters' `Routes`): those name its host, which the
+    // bare call would take from the request instead. The Ruby emit grounds it on the class's options.
+    let own_options: crate::det::HashSet<Symbol> = app
+        .library_classes
+        .iter()
+        .filter(|lc| classes.contains(&lc.name.0))
+        .filter(|lc| {
+            lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "default_url_options")
+        })
+        .map(|lc| lc.name.0.clone())
+        .collect();
+    let strip = &mut |e: &mut Expr| strip_receivers(e, &classes, &own_options, helpers);
     super::for_each_hook_body(app, strip);
     for view in &mut app.views {
-        strip_receivers(&mut view.body, &classes, helpers);
+        strip_receivers(&mut view.body, &classes, &own_options, helpers);
     }
     for tm in &mut app.test_modules {
         if let Some(setup) = &mut tm.setup {
-            strip_receivers(setup, &classes, helpers);
+            strip_receivers(setup, &classes, &own_options, helpers);
         }
         for t in &mut tm.tests {
-            strip_receivers(&mut t.body, &classes, helpers);
+            strip_receivers(&mut t.body, &classes, &own_options, helpers);
         }
         for m in &mut tm.helpers {
-            strip_receivers(&mut m.body, &classes, helpers);
+            strip_receivers(&mut m.body, &classes, &own_options, helpers);
         }
     }
 }
@@ -163,13 +174,18 @@ pub(crate) fn bare_url_helper_receivers(app: &mut App, helpers: &crate::det::Has
 fn strip_receivers(
     expr: &mut Expr,
     classes: &crate::det::HashSet<Symbol>,
+    own_options: &crate::det::HashSet<Symbol>,
     helpers: &crate::det::HashSet<String>,
 ) {
-    expr.node.for_each_child_mut(&mut |c| strip_receivers(c, classes, helpers));
+    expr.node.for_each_child_mut(&mut |c| strip_receivers(c, classes, own_options, helpers));
     let ExprNode::Send { recv, method, .. } = &mut *expr.node else { return };
     let Some(r) = recv else { return };
     let ExprNode::Const { path } = &*r.node else { return };
-    if path.len() == 1 && classes.contains(&path[0]) && helpers.contains(method.as_str()) {
+    if path.len() == 1
+        && classes.contains(&path[0])
+        && helpers.contains(method.as_str())
+        && !(own_options.contains(&path[0]) && method.as_str().ends_with("_url"))
+    {
         *recv = None;
     }
 }

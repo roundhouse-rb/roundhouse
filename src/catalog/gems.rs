@@ -408,6 +408,57 @@ pub const GEM_CATALOG: &[GemClass] = &[
         class_methods: &[("authorize_request", GemTy::Untyped)],
         instance_methods: &[],
     },
+    // sitemap_generator — what the compiled `config/sitemap.rb` (`ingest::sitemap_config`) calls: the
+    // `SitemapGenerator::Sitemap` LinkSet's settings and `create`, the yielded LinkSet's `add`, and the Interpreter
+    // whose `run` the app reopens. The real gem on ruby/jruby, `runtime/gems/sitemap_generator` on spinel.
+    GemClass {
+        name: "SitemapGenerator",
+        class_methods: &[],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "SitemapGenerator::Sitemap",
+        class_methods: &[
+            ("create", GemTy::Instance("SitemapGenerator::LinkSet")),
+            ("add", GemTy::Int),
+            ("default_host=", GemTy::Untyped),
+            ("sitemaps_host=", GemTy::Untyped),
+            ("public_path=", GemTy::Untyped),
+            ("sitemaps_path=", GemTy::Untyped),
+            ("filename=", GemTy::Untyped),
+            ("search_engines=", GemTy::Untyped),
+            ("create_index=", GemTy::Untyped),
+            ("compress=", GemTy::Untyped),
+            ("include_root=", GemTy::Untyped),
+            ("max_sitemap_links=", GemTy::Untyped),
+            ("verbose=", GemTy::Untyped),
+            ("yield_sitemap=", GemTy::Untyped),
+            ("default_host", GemTy::Str),
+            ("sitemap_index_url", GemTy::Str),
+            ("link_count", GemTy::Int),
+        ],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "SitemapGenerator::LinkSet",
+        class_methods: &[],
+        instance_methods: &[
+            ("add", GemTy::Int),
+            ("default_host", GemTy::Str),
+            ("sitemap_index_url", GemTy::Str),
+            ("link_count", GemTy::Int),
+        ],
+    },
+    GemClass {
+        name: "SitemapGenerator::Interpreter",
+        class_methods: &[],
+        instance_methods: &[("add", GemTy::Int), ("sitemap", GemTy::Instance("SitemapGenerator::LinkSet"))],
+    },
+    GemClass {
+        name: "SitemapGenerator::SitemapError",
+        class_methods: &[],
+        instance_methods: &[("message", GemTy::Str), ("to_s", GemTy::Str)],
+    },
     // pay — Stripe/Braintree/Paddle billing (Jumpstart Pro). First slice:
     // exception classes for `rescue Pay::Error` / `Pay::ActionRequired`,
     // and the model class constants for `is_a?(Pay::Charge)` /

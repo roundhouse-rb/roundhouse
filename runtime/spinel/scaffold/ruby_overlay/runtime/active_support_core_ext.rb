@@ -742,3 +742,16 @@ class Class
     end
   end
 end
+
+# ActiveSupport's `ERB::Util.json_escape` (core_ext/erb/util.rb), which the stdlib ERB the boot requires does not
+# define. The Spinel tree's is in erb_spinel.rb.
+# Not over ActiveSupport itself where a framework test loads it beside this file: its `json_escape` is the one.
+# `require "erb"` as Rails' file has it: a process that loads this file without the boot has no ERB yet.
+require "erb"
+unless ERB::Util.respond_to?(:json_escape)
+  module ERB::Util
+    def self.json_escape(s)
+      ActiveSupport.json_escape(s.to_s)
+    end
+  end
+end

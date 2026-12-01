@@ -59,7 +59,7 @@ fn routing_redirects_allow_other_hosts_and_controllers_still_refuse_them() {
 [
   ["/outside", 301, "https://other.test/landing"],
   ["/moved/7", 302, "http://other.test/items/7"],
-  ["/relative", 301, "/articles"]
+  ["/relative", 301, "http://app.test/articles"]
 ].each do |path, expected_status, expected_location|
   status, headers, body = Main.run_rack(
     "REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => "",

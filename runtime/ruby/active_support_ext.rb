@@ -591,9 +591,10 @@ module ActiveSupport
     end
   end
 
-  # A namespace with no verifier in it, because ours is
-  # `ActionController::MessageVerifier` (it serves the cookie jar first).
-  # The error keeps Rails' path so app code that names it resolves.
+  # The error keeps Rails' path so app code that names it resolves. The
+  # verifier's methods are in action_controller/application_message_verifier.rb,
+  # not here: they call Base64 and MessageDigest, which a program that
+  # loads only this file does not have.
   class MessageVerifier
     class InvalidSignature < StandardError
       def initialize(message = "ActiveSupport::MessageVerifier::InvalidSignature")
@@ -700,6 +701,15 @@ module ActiveSupport
     h = {}
     list.each { |x| h[yield x] = x }
     h
+  end
+
+  # ActiveSupport's `ERB::Util.json_escape` (core_ext/erb/util.rb), which
+  # the `ERB::Util` of the Spinel and CRuby trees calls: the HTML entities
+  # as `JsonBuilder.escape_html_entities` escapes them, and the line
+  # separators U+2028/U+2029 as `\u2028`/`\u2029`, which Rails escapes
+  # here even where `ActiveSupport::JSON.encode` leaves them.
+  def self.json_escape(s)
+    JsonBuilder.escape_html_entities(s).gsub("\u2028", "\\u2028").gsub("\u2029", "\\u2029")
   end
 
   # Rails' `Array#excluding` (`Array#without` is its alias): Array#-

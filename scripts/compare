@@ -439,13 +439,12 @@ case "$TARGET" in
         (cd "$BUILD_DIR" && BUNDLE_GEMFILE="$BUILD_DIR/Gemfile" jruby -S bundle install >/dev/null)
         ;;
     spinel)
-        # Assets (same scaffold Makefile as ruby) + AOT-compile main.rb.
-        # `make build` invokes `spinel main.rb -o build/blog`; sphttp.o
-        # and the @TEP_SPHTTP_O@ substitution were already done in the
-        # spinel-transpile step above.
+        # Assets (same scaffold Makefile as ruby) + AOT-compile the app.
+        # `make build` runs `spin build` on bin/blog.rb, which requires
+        # main.rb and calls Main.start; main.rb alone starts no server.
         step "building spinel assets (tailwind + turbo.min.js)"
         (cd "$BUILD_DIR" && BUNDLE_GEMFILE="$REPO_ROOT/runtime/spinel/scaffold/Gemfile" make assets >/dev/null)
-        step "AOT-compiling main.rb → build/blog (spinel)"
+        step "AOT-compiling bin/blog.rb → build/blog (spinel)"
         spinel_link_path
         (cd "$BUILD_DIR" && make build >/dev/null)
         ;;

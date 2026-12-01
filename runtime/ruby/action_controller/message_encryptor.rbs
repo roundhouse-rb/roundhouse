@@ -19,6 +19,5 @@ module ActionController
     def self.purposed_json: (String plain, String purpose) -> String
     def self.unpurposed_json: (String plain) -> String
     def self.decrypt: (String key, String value) -> String
-    def self.strict_decode: (String text) -> String
   end
 end

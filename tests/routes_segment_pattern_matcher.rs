@@ -424,7 +424,7 @@ end
 require "stringio"
 
 def req(path, query = "")
-  result = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => query, "rack.input" => StringIO.new(""))
+  result = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => query, "HTTP_HOST" => "app.test", "rack.input" => StringIO.new(""))
   status = result[0]
   location = result[1]["location"].to_s
   body = result[2].join
@@ -448,14 +448,14 @@ got = req("/units/ABR123456789012")
 raise "ABR is not SEE: #{got}" unless got.start_with?("404")
 
 got = req("/old/15")
-raise "digit redirect: #{got}" unless got.start_with?("301|/units/15|")
+raise "digit redirect: #{got}" unless got.start_with?("301|http://app.test/units/15|")
 got = req("/old/abc")
 raise "non-digit redirect must not be served: #{got}" unless got.start_with?("404")
 
 got = req("/moved/9")
-raise "block redirect: #{got}" unless got.start_with?("302|/widgets/9|")
+raise "block redirect: #{got}" unless got.start_with?("302|http://app.test/widgets/9|")
 got = req("/moved/9", "page=2")
-raise "block redirect keeps the query: #{got}" unless got.start_with?("302|/widgets/9?page=2|")
+raise "block redirect keeps the query: #{got}" unless got.start_with?("302|http://app.test/widgets/9?page=2|")
 
 puts "PASS alternation and redirects"
 "#,

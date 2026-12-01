@@ -341,11 +341,27 @@ fn ground_index_with(expr: &mut Expr) -> bool {
             let bound = bind_once_as(span, v, "__index_with_value", false);
             (lambda(vec![key.clone()], pair(key_read(&key), bound.read), Default::default()), Some(bound.assign))
         }
+        // A block that ignores the element (`RULES.keys.index_with { nil }`) still gets one to key by.
         ([], Some(ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, block_style }))
-            if params.len() == 1 && extra_params.is_empty() =>
+            if params.len() <= 1 && extra_params.is_empty() =>
         {
-            let p = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: params[0].clone() });
-            (lambda(params.clone(), pair(p, body.clone()), *block_style), None)
+            let fresh = || super::each_with_index::unused_local("__index_with_key", |name| super::uses_name(body, name));
+            let param = params.first().cloned().unwrap_or_else(fresh);
+            let mut body = body.clone();
+            tail_next_as_value(&mut body);
+            // Not always a saved copy: it can overwrite a method local of the same name,
+            // and only a `next` reads the parameter after the body has run.
+            let key = if has_own_next(&body) && rebinds(&body, param.as_str()) { fresh() } else { param.clone() };
+            next_as_pair(&mut body, &key_read(&key));
+            let mut block_body = pair(key_read(&key), body);
+            if key != param {
+                let save = Expr::new(span, ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: key.clone() },
+                    value: key_read(&param),
+                });
+                block_body = Expr::new(span, ExprNode::Seq { exprs: vec![save, block_body] });
+            }
+            (lambda(vec![param], block_body, *block_style), None)
         }
         ([], Some(ExprNode::Var { .. })) => {
             let blk = block.as_ref().expect("matched Some");
@@ -373,6 +389,81 @@ fn ground_index_with(expr: &mut Expr) -> bool {
         None => to_h,
     };
     true
+}
+
+/// Whether `expr` binds `name` anywhere in it: an assignment, a parameter, or a
+/// pattern or rescue binding.
+fn rebinds(expr: &Expr, name: &str) -> bool {
+    let mut bound = Vec::new();
+    crate::analyze::rebound_names(expr, &mut bound);
+    let mut found = bound.iter().any(|n| n.as_str() == name);
+    expr.node.for_each_child(&mut |c| found |= rebinds(c, name));
+    found
+}
+
+/// A `next v` the body ends with, also at the end of an `if` or `case`
+/// branch, becomes `v`, and a bare one `nil`. The block answers the same, and
+/// a `next` there would make `[key, body]` a void value, which Ruby does not parse.
+fn tail_next_as_value(e: &mut Expr) {
+    let span = e.span;
+    match &mut *e.node {
+        ExprNode::Next { value } => {
+            let v = value
+                .take()
+                .unwrap_or_else(|| Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }));
+            *e = v;
+        }
+        ExprNode::Seq { exprs } => {
+            if let Some(last) = exprs.last_mut() {
+                tail_next_as_value(last);
+            }
+        }
+        ExprNode::If { then_branch, else_branch, .. } => {
+            tail_next_as_value(then_branch);
+            tail_next_as_value(else_branch);
+        }
+        ExprNode::Case { arms, .. } => arms.iter_mut().for_each(|arm| tail_next_as_value(&mut arm.body)),
+        ExprNode::CaseMatch { arms, else_body, .. } => {
+            arms.iter_mut().for_each(|arm| tail_next_as_value(&mut arm.body));
+            if let Some(body) = else_body {
+                tail_next_as_value(body);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the block's own body has a `next`, as `next_as_pair` finds them.
+fn has_own_next(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => false,
+        ExprNode::Next { .. } => true,
+        _ => {
+            let mut found = false;
+            e.node.for_each_child(&mut |c| found |= has_own_next(c));
+            found
+        }
+    }
+}
+
+/// `next v` → `next [key, v]` in the block's own body, outside any block or
+/// loop nested in it: the body now runs inside `to_h`'s block, which takes a
+/// pair. A bare `next` yields `[key, nil]`. A `next` inside `v` is rewritten too.
+fn next_as_pair(e: &mut Expr, key: &Expr) {
+    let span = e.span;
+    match &mut *e.node {
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => return,
+        ExprNode::Next { value } => {
+            let mut v = value
+                .take()
+                .unwrap_or_else(|| Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }));
+            next_as_pair(&mut v, key);
+            *value = Some(Expr::new(span, ExprNode::Array { elements: vec![key.clone(), v], style: Default::default() }));
+            return;
+        }
+        _ => {}
+    }
+    e.node.for_each_child_mut(&mut |c| next_as_pair(c, key));
 }
 
 /// Not a reader call per key, as `lower::assoc_pluck` writes for records:
@@ -977,6 +1068,125 @@ mod tests {
         }
     }
 
+    /// `list.index_with { |params| body }` after lowering: the `to_h` block's parameters and body.
+    fn lowered_block(params: &[&str], body: Expr) -> (Vec<Symbol>, Expr) {
+        let block = Expr::new(Span::synthetic(), ExprNode::Lambda {
+            params: params.iter().map(|p| Symbol::from(*p)).collect(), rest_param: None, extra_params: Vec::new(),
+            block_param: None, body, block_style: Default::default(),
+        });
+        let mut e = index_with_on(strs(), int(0));
+        let ExprNode::Send { args, block: slot, .. } = &mut *e.node else { panic!("send") };
+        args.clear();
+        *slot = Some(block);
+        assert!(rewrite_node(&mut e));
+        assert_eq!(method_of(&e), "to_h");
+        let ExprNode::Send { block: Some(b), .. } = &*e.node else { panic!("to_h") };
+        let ExprNode::Lambda { params, body, .. } = &*b.node else { panic!("lambda") };
+        (params.clone(), body.clone())
+    }
+
+    #[test]
+    fn index_with_block_next_yields_the_pair() {
+        let next = |value: Option<Expr>| Expr::new(Span::synthetic(), ExprNode::Next { value });
+        for (params, key) in [(&["n"][..], "n"), (&[][..], "__index_with_key")] {
+            let nested = Expr::new(Span::synthetic(), ExprNode::Lambda {
+                params: Vec::new(), rest_param: None, extra_params: Vec::new(), block_param: None,
+                body: next(Some(int(3))), block_style: Default::default(),
+            });
+            let body = Expr::new(Span::synthetic(), ExprNode::Seq {
+                exprs: vec![next(Some(int(1))), next(None), nested],
+            });
+            let (_, body) = lowered_block(params, body);
+            let ExprNode::Array { elements, .. } = &*body.node else { panic!("pair") };
+            let ExprNode::Seq { exprs } = &*elements[1].node else { panic!("seq") };
+            let paired = |e: &Expr| {
+                let ExprNode::Next { value: Some(v) } = &*e.node else { panic!("next") };
+                let ExprNode::Array { elements, .. } = &*v.node else { panic!("pair") };
+                assert!(matches!(&*elements[0].node, ExprNode::Var { name, .. } if name.as_str() == key));
+                elements[1].node.clone()
+            };
+            assert!(matches!(*paired(&exprs[0]), ExprNode::Lit { value: crate::expr::Literal::Int { value: 1 } }));
+            assert!(matches!(*paired(&exprs[1]), ExprNode::Lit { value: crate::expr::Literal::Nil }));
+            let ExprNode::Lambda { body: inner, .. } = &*exprs[2].node else { panic!("nested lambda") };
+            let ExprNode::Next { value: Some(v) } = &*inner.node else { panic!("nested next") };
+            assert!(matches!(&*v.node, ExprNode::Lit { value: crate::expr::Literal::Int { value: 3 } }));
+        }
+    }
+
+    #[test]
+    fn index_with_keys_by_a_saved_element_when_the_block_assigns_its_parameter() {
+        let assign_n = Expr::new(Span::synthetic(), ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("n") }, value: int(2),
+        });
+        let next = Expr::new(Span::synthetic(), ExprNode::Next { value: Some(var("__index_with_key")) });
+        let body = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![assign_n, next, int(0)] });
+        let (params, body) = lowered_block(&["n"], body);
+        assert_eq!(params.iter().map(|p| p.as_str()).collect::<Vec<_>>(), ["n"]);
+        let ExprNode::Seq { exprs } = &*body.node else { panic!("saved key, then the pair") };
+        let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } = &*exprs[0].node else {
+            panic!("save")
+        };
+        assert_eq!(name.as_str(), "__index_with_key1");
+        assert!(matches!(&*value.node, ExprNode::Var { name, .. } if name.as_str() == "n"));
+        let saved = |e: &Expr| matches!(&*e.node, ExprNode::Var { name, .. } if name.as_str() == "__index_with_key1");
+        let ExprNode::Array { elements, .. } = &*exprs[1].node else { panic!("pair") };
+        assert!(saved(&elements[0]));
+        let ExprNode::Seq { exprs: statements } = &*elements[1].node else { panic!("body") };
+        let ExprNode::Next { value: Some(v) } = &*statements[1].node else { panic!("next") };
+        let ExprNode::Array { elements: next_pair, .. } = &*v.node else { panic!("next pair") };
+        assert!(saved(&next_pair[0]));
+    }
+
+    #[test]
+    fn index_with_keys_by_the_parameter_when_no_next_follows_its_assignment() {
+        let assign_n = || Expr::new(Span::synthetic(), ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("n") }, value: int(2),
+        });
+        let trailing_next = Expr::new(Span::synthetic(), ExprNode::Next { value: Some(int(1)) });
+        for last in [int(1), trailing_next] {
+            let body = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![assign_n(), last] });
+            let (_, body) = lowered_block(&["n"], body);
+            let ExprNode::Array { elements, .. } = &*body.node else { panic!("the pair, with no saved key") };
+            assert!(matches!(&*elements[0].node, ExprNode::Var { name, .. } if name.as_str() == "n"));
+        }
+    }
+
+    #[test]
+    fn index_with_rewrites_a_next_inside_a_next_value() {
+        let next = |value: Expr| Expr::new(Span::synthetic(), ExprNode::Next { value: Some(value) });
+        let value = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![next(int(1)), int(2)] });
+        let body = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![next(value), int(0)] });
+        let (_, body) = lowered_block(&["n"], body);
+        let pair_of = |e: &Expr| -> Vec<Expr> {
+            let ExprNode::Next { value: Some(v) } = &*e.node else { panic!("next") };
+            let ExprNode::Array { elements, .. } = &*v.node else { panic!("pair") };
+            assert!(matches!(&*elements[0].node, ExprNode::Var { name, .. } if name.as_str() == "n"));
+            elements.clone()
+        };
+        let ExprNode::Array { elements, .. } = &*body.node else { panic!("pair") };
+        let ExprNode::Seq { exprs } = &*elements[1].node else { panic!("body") };
+        let outer = pair_of(&exprs[0]);
+        let ExprNode::Seq { exprs: value } = &*outer[1].node else { panic!("value") };
+        let inner = pair_of(&value[0]);
+        assert!(matches!(&*inner[1].node, ExprNode::Lit { value: crate::expr::Literal::Int { value: 1 } }));
+    }
+
+    #[test]
+    fn index_with_ends_a_block_with_the_value_of_its_last_next() {
+        let next = |value: Option<Expr>| Expr::new(Span::synthetic(), ExprNode::Next { value });
+        let branches = Expr::new(Span::synthetic(), ExprNode::If {
+            cond: var("c"), then_branch: next(Some(int(1))), else_branch: next(None),
+        });
+        let body = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![next(Some(int(0))), branches] });
+        let (_, body) = lowered_block(&["n"], body);
+        let ExprNode::Array { elements, .. } = &*body.node else { panic!("pair") };
+        let ExprNode::Seq { exprs } = &*elements[1].node else { panic!("body") };
+        assert!(matches!(&*exprs[0].node, ExprNode::Next { value: Some(_) }));
+        let ExprNode::If { then_branch, else_branch, .. } = &*exprs[1].node else { panic!("if") };
+        assert!(matches!(&*then_branch.node, ExprNode::Lit { value: crate::expr::Literal::Int { value: 1 } }));
+        assert!(matches!(&*else_branch.node, ExprNode::Lit { value: crate::expr::Literal::Nil }));
+    }
+
     #[test]
     fn index_with_renames_the_key_when_the_value_would_shadow() {
         let mut e = index_with_on(strs(), var("__index_with_key"));
@@ -993,6 +1203,58 @@ mod tests {
         assert!(rewrite_node(&mut e));
         assert!(matches!(&*e.node, ExprNode::Seq { exprs } if exprs.len() == 2));
         assert_eq!(method_of(grounded_to_h(&e)), "to_h");
+    }
+
+    #[test]
+    fn index_with_keys_a_block_that_ignores_the_element() {
+        let both = Expr::new(Span::synthetic(), ExprNode::Array {
+            elements: vec![var("__index_with_key"), var("__index_with_key1")], style: Default::default(),
+        });
+        let key_target = || crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("__index_with_key") };
+        let or_assigned = Expr::new(Span::synthetic(), ExprNode::OpAssign {
+            target: key_target(), op: crate::expr::OpAssignOp::OrOr, value: int(1),
+        });
+        let multi_assigned = Expr::new(Span::synthetic(), ExprNode::MultiAssign {
+            targets: vec![key_target()], value: int(1),
+        });
+        let called = Expr::new(Span::synthetic(), ExprNode::Send {
+            recv: None, method: Symbol::from("__index_with_key"), args: Vec::new(), block: None, parenthesized: false,
+        });
+        let pattern_bound = Expr::new(Span::synthetic(), ExprNode::MatchRequired {
+            value: int(1), pattern: crate::expr::MatchPattern::Bind { name: Symbol::from("__index_with_key") },
+        });
+        let queried = Expr::new(Span::synthetic(), ExprNode::Defined {
+            operand: Expr::new(Span::synthetic(), ExprNode::Send {
+                recv: Some(var("__index_with_key")), method: Symbol::from("even?"), args: Vec::new(), block: None,
+                parenthesized: false,
+            }),
+        });
+        for (body, key) in [
+            (int(0), "__index_with_key"),
+            (var("__index_with_key"), "__index_with_key1"),
+            (both, "__index_with_key2"),
+            (or_assigned, "__index_with_key1"),
+            (multi_assigned, "__index_with_key1"),
+            (called, "__index_with_key1"),
+            (pattern_bound, "__index_with_key1"),
+            (queried, "__index_with_key1"),
+        ] {
+            let block = Expr::new(Span::synthetic(), ExprNode::Lambda {
+                params: Vec::new(), rest_param: None, extra_params: Vec::new(), block_param: None,
+                body, block_style: Default::default(),
+            });
+            let mut e = index_with_on(strs(), int(0));
+            let ExprNode::Send { args, block: slot, .. } = &mut *e.node else { panic!("send") };
+            args.clear();
+            *slot = Some(block);
+            assert!(rewrite_node(&mut e));
+            assert_eq!(method_of(&e), "to_h");
+            let ExprNode::Send { block: Some(b), .. } = &*e.node else { panic!("to_h") };
+            let ExprNode::Lambda { params, body, .. } = &*b.node else { panic!("lambda") };
+            assert_eq!(params.iter().map(|p| p.as_str()).collect::<Vec<_>>(), [key]);
+            let ExprNode::Array { elements, .. } = &*body.node else { panic!("pair") };
+            assert!(matches!(&*elements[0].node, ExprNode::Var { name, .. } if name.as_str() == key));
+        }
     }
 
     fn many_on(ty: Ty) -> Expr {

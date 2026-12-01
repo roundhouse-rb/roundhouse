@@ -2309,12 +2309,14 @@ module ActiveRecord
       h
     end
 
-    # `find_each` — Rails batches; corpus sizes make one load the same
-    # answer. Loop duplicated from `each`: a nested `{ |x| yield x }`
-    # left `x` as TyVar under Bar A.
-    def find_each
+    # `find_each` — Rails batches in primary-key order, the scope's own
+    # order ignored (8.1 `batches.rb`, `order:` :asc or :desc); one load
+    # in that order walks the same rows. Loop duplicated from `each`: a
+    # nested `{ |x| yield x }` left `x` as TyVar under Bar A.
+    def find_each(order: :asc)
       return self unless block_given?
-      records = loaded_records
+      ensure_batch_order!(order)
+      records = batch_records(order)
       i = 0
       n = records.length
       while i < n
@@ -2324,14 +2326,61 @@ module ActiveRecord
       self
     end
 
-    # `find_in_batches` — Rails yields successive Arrays of rows.
-    # Corpus sizes make one load the same answer as find_each; yield
-    # the whole page as a single batch. Campfire's unread fanout /
-    # push paths call this on memberships.
-    def find_in_batches
-      records = loaded_records
-      yield records
+    # `find_in_batches` — Rails yields successive Arrays of `batch_size`
+    # rows in primary-key order, as `find_each` walks them. Campfire's
+    # unread fanout / push paths call this on memberships.
+    def find_in_batches(batch_size: 1000, order: :asc)
+      ensure_batch_order!(order)
+      # (Rails' `LIMIT 0` reads no batch, and SQLite's `LIMIT -1` all of them in one)
+      return self if batch_size == 0
+      records = batch_records(order)
+      size = batch_size < 0 ? records.length : batch_size
+      i = 0
+      n = records.length
+      while i < n
+        batch = []
+        j = i
+        while j < n && j < i + size
+          batch << records[j]
+          j += 1
+        end
+        yield batch
+        i = j
+      end
       self
+    end
+
+    # The relation Rails' batches walk: its rows by primary key, whatever order the scope gave (it logs that it
+    # ignores it), within the scope's limit.
+    # The rows Rails' batches walk: by primary key, whatever order the scope gave (it logs that it ignores it), within
+    # the scope's limit; a loaded relation's own records, sorted so, with what was changed on them.
+    # (an Array of directions, one per cursor column, is not taken: the cursor here is the primary key alone)
+    def ensure_batch_order!(order)
+      return if order == :asc || order == :desc
+      raise ArgumentError, ":order must be :asc or :desc or an array consisting of :asc or :desc, got #{order.inspect}"
+    end
+
+    def batch_records(order)
+      # (the query's term quotes the key, as `order(id: :asc)` does: a key named after an SQL keyword reads bare as syntax)
+      term = @model.primary_key.to_s + (order == :desc ? " DESC" : " ASC")
+      query = format_order_hash({ @model.primary_key.to_s.to_sym => (order == :desc ? :desc : :asc) })
+      loaded = @records
+      return batch_query(query) if loaded.nil?
+      # (copied as `order_parts!` copies its loaded cache: built by pushes, the copy has the records' own type)
+      sorted = []
+      i = 0
+      while i < loaded.length
+        sorted << loaded[i]
+        i += 1
+      end
+      sort_in_place!(sorted, [term]) ? sorted : batch_query(query)
+    end
+
+    def batch_query(term)
+      rel = spawn
+      rel.clear_ordering
+      rel.reordered!
+      rel.order_sql!(term).loaded_records
     end
 
     # Not split into `of:`-row relations: one batch is the same answer at corpus sizes (as `find_in_batches`), so the block and the enumerator are this relation.
@@ -2452,6 +2501,9 @@ module ActiveRecord
     end
 
     def first
+      # (a loaded relation answers its own first record, as Rails' `find_nth_with_limit` does: a query would drop its edits)
+      loaded = @records
+      return row_at(loaded, 0) unless loaded.nil?
       prior = @limit
       @limit = 1
       rows = to_a

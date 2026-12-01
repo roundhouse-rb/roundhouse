@@ -85,6 +85,7 @@ mod engine_helpers;
 mod interpolated_renders;
 mod controller_csp;
 mod simple_format_sanitize;
+pub(crate) mod sitemap_config;
 mod render_layout_choice;
 mod container_specialize;
 mod controller_class_methods;

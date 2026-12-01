@@ -671,6 +671,22 @@ module Rails
       key.nil? ? "" : key
     end
 
+    # `Rails.application.message_verifier(name)`: one verifier per name,
+    # kept for the process. Its key is the application key generator's
+    # (`key_generator(secret_key_base).generate_key(name)`: PBKDF2-SHA256,
+    # 1,000 iterations, 64 bytes), which `derive_key` computes and caches.
+    # A constant rather than an ivar, because `Rails.application` answers a
+    # fresh Application each call.
+    MESSAGE_VERIFIERS = {}
+
+    def message_verifier(verifier_name)
+      salt = verifier_name.to_s
+      return MESSAGE_VERIFIERS[salt] if MESSAGE_VERIFIERS.key?(salt)
+      verifier = ActiveSupport::MessageVerifier.new(ActionController::MessageVerifier.derive_key(secret_key_base, salt))
+      MESSAGE_VERIFIERS[salt] = verifier
+      verifier
+    end
+
     # Host for the absolute (`_url`) route helpers, which the view
     # lowerer grounds as `"http://#{Rails.application.domain}#{…_path}"`.
     #

@@ -1012,19 +1012,26 @@ fn a_concern_with_only_its_extend_is_still_not_a_library_class() {
     assert_eq!(classes.iter().map(|c| c.name.0.as_str()).collect::<Vec<_>>(), ["LoopOnly"]);
 }
 
-/// An `alias` a concern's `class_eval` loop string writes names the body's
-/// own `def`, which the wrapped string doesn't define: it is not answered
-/// with an empty method of the name. `alias_method` stays unread and the
-/// keyword `alias` is refused, as before the string ran in the concern (#2278).
+/// A concern's `class_eval` loop string with the body's `value` in it.
+fn loop_aliased(file: &str, module: &str, string: &str) -> (String, String) {
+    (file.to_string(), format!("module {module}\n  extend ActiveSupport::Concern\n\n  def value\n    \"real\"\n  end\n\n  %w[x].each {{ |m| class_eval \"{string}\" }}\nend\n"))
+}
+
+/// `alias_method` in a concern's `class_eval` loop string copies the body's
+/// own `def`, written before the loop: the includer's `label` is `value`'s
+/// (#2278). The wrapped string doesn't define `value`, so it is not answered
+/// with an empty method of the name either.
 #[test]
-fn a_loops_alias_of_the_concerns_def_copies_no_empty_method() {
-    let aliased = |file: &str, module: &str, string: &str| {
-        (file.to_string(), format!("module {module}\n  extend ActiveSupport::Concern\n\n  def value\n    \"real\"\n  end\n\n  %w[x].each {{ |m| class_eval \"{string}\" }}\nend\n"))
-    };
-    let (file, source) = aliased("alias_method_host", "AliasMethodHost", "alias_method :label, :value");
-    let controller = emitted_controller(&[(file.as_str(), source.as_str())], "  include AliasMethodHost\n", BuildTarget::Ruby);
-    assert!(!controller.contains("def label"), "{controller}");
-    let (file, source) = aliased("alias_keyword_host", "AliasKeywordHost", "alias label value");
+fn a_loops_alias_method_of_the_concerns_def_copies_it() {
+    let (file, source) = loop_aliased("alias_method_host", "AliasMethodHost", "alias_method :label, :value");
+    single_case(&[(file.as_str(), source.as_str())], "  include AliasMethodHost\n", "label", "real");
+}
+
+/// The keyword `alias` in a loop string is still refused, as before the
+/// string ran in the concern (#2278).
+#[test]
+fn a_loops_keyword_alias_of_the_concerns_def_is_refused() {
+    let (file, source) = loop_aliased("alias_keyword_host", "AliasKeywordHost", "alias label value");
     let mut tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = std::collections::HashMap::new();
     tree.insert(format!("app/controllers/concerns/{file}.rb").into(), source.into_bytes());
     let refused = roundhouse::ingest::ingest_app_from_tree(tree).map(|_| ()).expect_err("the keyword alias is refused");
@@ -1123,4 +1130,150 @@ fn a_loop_hosts_include_filtered_alone_falls_back_to_the_span_reading() {
     let includes: Vec<&str> = host_class.includes.iter().map(|i| i.0.as_str()).collect();
     assert_eq!(includes, ["LoopFilterX", "LoopFilterY"], "the hook's include is filtered out");
     single_case(&files, "  include LoopFilterHost\n", "label", "filter y");
+}
+
+
+/// An `alias_method` in a loop string naming a `def` the body writes after
+/// the loop gives the includer no `label`, as before. Ruby raises NameError
+/// at the loop, since `later` isn't defined yet (#2278).
+#[test]
+fn a_loops_alias_method_of_a_later_def_copies_nothing() {
+    let source = "module AliasLaterHost\n  extend ActiveSupport::Concern\n\n  %w[x].each { |m| class_eval \"alias_method :label, :later\" }\n\n  def later\n    \"late\"\n  end\nend\n";
+    let controller = emitted_controller(&[("alias_later_host", source)], "  include AliasLaterHost\n", BuildTarget::Ruby);
+    assert!(!controller.contains("def label"), "{controller}");
+}
+
+/// The same `alias_method` in a plain module's loop string copies its `def`
+/// (#2278).
+#[test]
+fn a_plain_modules_loop_alias_method_copies_its_def() {
+    let source = "module AliasPlainHost\n  def value\n    \"plain real\"\n  end\n\n  %w[x].each { |m| class_eval \"alias_method :label, :value\" }\nend\n";
+    single_case(&[("alias_plain_host", source)], "  include AliasPlainHost\n", "label", "plain real");
+}
+
+/// A concern's loop string aliasing a `def` only its `included do` writes
+/// copies nothing: that `def` is the includer's, not the concern's, and Ruby
+/// raises NameError at the loop (#2278).
+#[test]
+fn a_loops_alias_method_of_a_hook_def_copies_nothing() {
+    let source = "module AliasHookOnlyHost\n  extend ActiveSupport::Concern\n\n  included do\n    def hooked\n      \"hook\"\n    end\n  end\n\n  %w[x].each { |m| class_eval \"alias_method :label, :hooked\" }\nend\n";
+    let controller = emitted_controller(&[("alias_hook_only_host", source)], "  include AliasHookOnlyHost\n", BuildTarget::Ruby);
+    assert!(!controller.contains("def label"), "{controller}");
+}
+
+/// An `alias_method` in a loop string's `class << self` is the module's own
+/// singleton alias: the includer gets no `label` (#2278).
+#[test]
+fn a_loops_singleton_alias_method_gives_the_includer_nothing() {
+    let source = "module AliasSingletonHost\n  extend ActiveSupport::Concern\n\n  def value\n    \"instance\"\n  end\n\n  def self.value\n    \"module\"\n  end\n\n  %w[x].each { |m| class_eval \"class << self\\n  alias_method :label, :value\\nend\" }\nend\n";
+    let controller = emitted_controller(&[("alias_singleton_host", source)], "  include AliasSingletonHost\n", BuildTarget::Ruby);
+    assert!(!controller.contains("def label"), "{controller}");
+}
+
+/// A second loop's `alias_method` copies the body's `def value` written
+/// after the first loop, not a copy the first loop made of that name
+/// (#2278).
+#[test]
+fn a_second_loops_alias_method_copies_the_bodys_later_def() {
+    let source = "module AliasTwoLoopsHost\n  extend ActiveSupport::Concern\n\n  def seed\n    \"first\"\n  end\n\n  %w[x].each { |m| class_eval \"alias_method :value, :seed\" }\n\n  def value\n    \"second\"\n  end\n\n  %w[y].each { |m| class_eval \"alias_method :label, :value\" }\nend\n";
+    single_case(&[("alias_two_loops_host", source)], "  include AliasTwoLoopsHost\n", "label", "second");
+}
+
+/// A `def` the loop string writes after its `alias_method` replaces the
+/// alias, as Ruby runs them in order (#2278).
+#[test]
+fn a_loop_strings_def_after_its_alias_method_replaces_it() {
+    let source = "module AliasThenDefHost\n  extend ActiveSupport::Concern\n\n  def value\n    \"old\"\n  end\n\n  %w[x].each { |m| class_eval \"alias_method :label, :value\\ndef label\\n  \\\"new\\\"\\nend\" }\nend\n";
+    single_case(&[("alias_then_def_host", source)], "  include AliasThenDefHost\n", "label", "new");
+}
+
+/// A body `def label` written before the loop: the loop's `alias_method
+/// :label, :value` replaces it, as Ruby runs the alias later (#2278).
+#[test]
+fn a_loops_alias_method_replaces_a_bodys_earlier_def() {
+    let source = "module AliasTakenHost\n  extend ActiveSupport::Concern\n\n  def label\n    \"body\"\n  end\n\n  def value\n    \"real\"\n  end\n\n  %w[x].each { |m| class_eval \"alias_method :label, :value\" }\nend\n";
+    single_case(&[("alias_taken_host", source)], "  include AliasTakenHost\n", "label", "real");
+}
+
+/// A body `def label` written after the loop replaces the loop's
+/// `alias_method :label, :value` in Ruby, so it stands (#2278).
+#[test]
+fn a_bodys_def_after_the_loop_replaces_its_alias_method() {
+    let source = "module AliasLaterDefHost\n  extend ActiveSupport::Concern\n\n  def value\n    \"real\"\n  end\n\n  %w[x].each { |m| class_eval \"alias_method :label, :value\" }\n\n  def label\n    \"later\"\n  end\nend\n";
+    single_case(&[("alias_later_def_host", source)], "  include AliasLaterDefHost\n", "label", "later");
+}
+
+/// An `alias_method` in a loop string's `class_methods do` is the class
+/// side's, not the concern's: it doesn't copy the concern's instance
+/// `value`, so the includer's instances get no `label` (#2278). Ruby raises
+/// NameError at the loop, as the class side has no `value`; the includer
+/// has no `label` as before.
+#[test]
+fn a_loops_class_methods_alias_method_gives_the_includers_instances_nothing() {
+    let source = "module AliasClassMethodsHost\n  extend ActiveSupport::Concern\n\n  def value\n    \"instance\"\n  end\n\n  %w[x].each { |m| class_eval \"class_methods do\\n  alias_method :label, :value\\nend\" }\nend\n";
+    let controller = emitted_controller(&[("alias_class_methods_host", source)], "  include AliasClassMethodsHost\n", BuildTarget::Ruby);
+    assert!(!controller.contains("def label"), "{controller}");
+}
+
+/// The same `alias_method` in a module the loop string nests is that
+/// module's (#2278).
+#[test]
+fn a_loops_nested_module_alias_method_gives_the_includers_instances_nothing() {
+    let source = "module AliasNestedModuleHost\n  extend ActiveSupport::Concern\n\n  def value\n    \"instance\"\n  end\n\n  %w[x].each { |m| class_eval \"module Helpers\\n  alias_method :label, :value\\nend\" }\nend\n";
+    let controller = emitted_controller(&[("alias_nested_module_host", source)], "  include AliasNestedModuleHost\n", BuildTarget::Ruby);
+    assert!(!controller.contains("def label"), "{controller}");
+}
+
+/// One loop's elements alias `label` in turn: the second element's copy
+/// replaces the first's, as Ruby runs them in order (#2278).
+#[test]
+fn a_loops_second_element_alias_method_replaces_the_firsts() {
+    let source = "module AliasTwoElementsHost\n  extend ActiveSupport::Concern\n\n  def first\n    \"first\"\n  end\n\n  def second\n    \"second\"\n  end\n\n  %w[first second].each { |m| class_eval \"alias_method :label, :#{m}\" }\nend\n";
+    single_case(&[("alias_two_elements_host", source)], "  include AliasTwoElementsHost\n", "label", "second");
+}
+
+/// The same in a plain module (#2278).
+#[test]
+fn a_plain_modules_second_element_alias_method_replaces_the_firsts() {
+    let source = "module AliasTwoElementsPlainHost\n  def first\n    \"plain first\"\n  end\n\n  def second\n    \"plain second\"\n  end\n\n  %w[first second].each { |m| class_eval \"alias_method :label, :#{m}\" }\nend\n";
+    single_case(&[("alias_two_elements_plain_host", source)], "  include AliasTwoElementsPlainHost\n", "label", "plain second");
+}
+
+/// A loop's string that runs its own `class_eval` loop: the inner loop's
+/// `include` statements run in order, so NestPlainB is nearest (#2278).
+#[test]
+fn a_nested_class_eval_loops_include_statements_run_in_order() {
+    let host = (
+        "nest_plain_host",
+        "module NestPlainHost\n  def nest_plain_host_own\n    \"own\"\n  end\n\n  [:once].each { |u| class_eval '%w[NestPlainA NestPlainB].each { |name| class_eval \"include #{name}\" }' }\nend\n",
+    );
+    let a = labelled("nest_plain_a", "NestPlainA", "nest a");
+    let b = labelled("nest_plain_b", "NestPlainB", "nest b");
+    single_case(&[(a.0.as_str(), a.1.as_str()), (b.0.as_str(), b.1.as_str()), host], "  include NestPlainHost\n", "label", "nest b");
+}
+
+/// The same nested loop in a concern's body, whose strings are walked with
+/// the concern's own names (#2278).
+#[test]
+fn a_concerns_nested_class_eval_loops_include_statements_run_in_order() {
+    let host = (
+        "nest_concern_host",
+        "module NestConcernHost\n  extend ActiveSupport::Concern\n\n  def nest_concern_host_own\n    \"own\"\n  end\n\n  [:once].each { |u| class_eval '%w[NestConcernA NestConcernB].each { |name| class_eval \"include #{name}\" }' }\nend\n",
+    );
+    let a = labelled("nest_concern_a", "NestConcernA", "concern a");
+    let b = labelled("nest_concern_b", "NestConcernB", "concern b");
+    single_case(&[(a.0.as_str(), a.1.as_str()), (b.0.as_str(), b.1.as_str()), host], "  include NestConcernHost\n", "label", "concern b");
+}
+
+/// A nested loop's `include A, B` stays one statement: Ruby includes its
+/// arguments last first, so NestCommaA is nearest (#2278).
+#[test]
+fn a_nested_class_eval_loops_include_of_two_modules_stays_one_statement() {
+    let host = (
+        "nest_comma_host",
+        "module NestCommaHost\n  def nest_comma_host_own\n    \"own\"\n  end\n\n  [:once].each { |u| class_eval '%w[x].each { |m| class_eval \"include NestCommaA, NestCommaB\" }' }\nend\n",
+    );
+    let a = labelled("nest_comma_a", "NestCommaA", "comma a");
+    let b = labelled("nest_comma_b", "NestCommaB", "comma b");
+    single_case(&[(a.0.as_str(), a.1.as_str()), (b.0.as_str(), b.1.as_str()), host], "  include NestCommaHost\n", "label", "comma a");
 }

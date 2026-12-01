@@ -552,6 +552,7 @@ fn transpile(
         _ => diagnose(&app),
     };
     analyze_diags.extend(lower_diags);
+    roundhouse::analyze::dedup_keyword_refusals(&mut analyze_diags);
 
     roundhouse::session::drop_answered_by_target(&app, target, &mut analyze_diags);
 

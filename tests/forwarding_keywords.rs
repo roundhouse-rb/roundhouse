@@ -1,5 +1,7 @@
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
+#[path = "support/forwarding_spinel_native.rs"]
+mod forwarding_spinel_native;
 
 use std::process::Command;
 
@@ -298,4 +300,251 @@ fn keyword_producer_modifier_keeps_operand_grouping() {
         .run_ruby("puts Probe.run");
     run.assert_passes();
     assert_eq!(run.stdout, "11\n");
+}
+
+#[test]
+fn native_forwarding_shapes_match_cruby_and_stay_refused_on_flattening_targets() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use roundhouse::analyze::diagnose;
+    use roundhouse::diagnostic::Severity;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use roundhouse::project::{BuildTarget, target_files};
+
+    // 1. CRuby oracle vs emitted Ruby and Spinel emission (0 errors).
+    let native = Command::new("ruby")
+        .args([
+            "-e",
+            &format!(
+                "{}\n{}",
+                forwarding_spinel_native::SOURCE,
+                forwarding_spinel_native::ASSERTIONS
+            ),
+        ])
+        .output()
+        .expect("CRuby control");
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let expected = String::from_utf8_lossy(&native.stdout).into_owned();
+
+    let run = emit_and_run::real_blog()
+        .write("app/lib/forwarding_shapes.rb", forwarding_spinel_native::SOURCE)
+        .run_ruby(forwarding_spinel_native::ASSERTIONS);
+    run.assert_passes();
+    assert_eq!(run.stdout, expected, "stderr={}", run.stderr);
+
+    let (_, spinel_errors) = emit_and_run::real_blog()
+        .write("app/lib/forwarding_shapes.rb", forwarding_spinel_native::SOURCE)
+        .emit(BuildTarget::Spinel);
+    assert!(spinel_errors.is_empty(), "Spinel emit errors: {spinel_errors:?}");
+
+    // 1b. Data.define `super(..., **rest)` / `super(**kw)` stays admitted on
+    //     Ruby and JRuby (matching CRuby including unknown-keyword ArgumentError),
+    //     and stays refused on Spinel.
+    let data_native = Command::new("ruby")
+        .args([
+            "-e",
+            &format!(
+                "{}\n{}",
+                forwarding_spinel_native::DATA_SUPER_SOURCE,
+                forwarding_spinel_native::DATA_SUPER_ASSERTIONS
+            ),
+        ])
+        .output()
+        .expect("CRuby Data.define control");
+    assert!(
+        data_native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&data_native.stderr)
+    );
+    let data_expected = String::from_utf8_lossy(&data_native.stdout).into_owned();
+    let data_ruby = emit_and_run::real_blog()
+        .write("app/lib/data_super.rb", forwarding_spinel_native::DATA_SUPER_SOURCE)
+        .run_ruby(forwarding_spinel_native::DATA_SUPER_ASSERTIONS);
+    data_ruby.assert_passes();
+    assert_eq!(data_ruby.stdout, data_expected, "stderr={}", data_ruby.stderr);
+
+    let mut jruby_data_app = ingest_app_from_tree(HashMap::from([(
+        PathBuf::from("app/lib/data_super.rb"),
+        forwarding_spinel_native::DATA_SUPER_SOURCE.as_bytes().to_vec(),
+    )]))
+    .expect("ingest Data.define for JRuby");
+    let jruby_lower = roundhouse::session::analyze_and_lower_for(&mut jruby_data_app, BuildTarget::Jruby);
+    let mut jruby_diags = diagnose(&jruby_data_app);
+    jruby_diags.extend(jruby_lower);
+    roundhouse::analyze::dedup_keyword_refusals(&mut jruby_diags);
+    let jruby_kw: Vec<_> = jruby_diags
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error && d.message.contains("keyword splat"))
+        .collect();
+    assert!(
+        jruby_kw.is_empty(),
+        "JRuby analyzer/lowering must admit Data.define super(**rest): {jruby_kw:?}"
+    );
+
+    let (_, spinel_data_errors) = emit_and_run::real_blog()
+        .write("app/lib/data_super.rb", forwarding_spinel_native::DATA_SUPER_SOURCE)
+        .emit(BuildTarget::Spinel);
+    assert_eq!(
+        spinel_data_errors
+            .iter()
+            .filter(|e| e.contains("keyword splat in ordinary super"))
+            .count(),
+        3,
+        "Spinel must refuse all three Data.define super(**rest) sites: {spinel_data_errors:?}"
+    );
+
+    // 2. Class-scoped `possible_full_destination` applies on targets with
+    //    native library keywords (Ruby/JRuby/Spinel).
+    let scoped_src = r#"
+class Unrelated
+  def call(...); :unrelated; end
+end
+class Scoped
+  def self.call(**kw); new.call(**kw); end
+  def call(a:, b: 2); [a, b]; end
+end
+"#;
+    for target in [BuildTarget::Ruby, BuildTarget::Jruby, BuildTarget::Spinel] {
+        let mut scoped_app = ingest_app_from_tree(HashMap::from([(
+            PathBuf::from("app/lib/scoped.rb"),
+            scoped_src.as_bytes().to_vec(),
+        )]))
+        .expect("ingest scoped");
+        let lower = roundhouse::session::analyze_and_lower_for(&mut scoped_app, target);
+        let mut scoped_diags = diagnose(&scoped_app);
+        scoped_diags.extend(lower);
+        roundhouse::analyze::dedup_keyword_refusals(&mut scoped_diags);
+        let kw_diags: Vec<_> = scoped_diags
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error && d.message.contains("keyword splat"))
+            .collect();
+        assert!(
+            kw_diags.is_empty(),
+            "{target:?}: resolved receiver must not be poisoned by unrelated def call(...): {kw_diags:?}"
+        );
+    }
+
+    // 3. Flattening targets keep refusing every shape that needs native `**` / `...`.
+    for (label, source, needle) in [
+        (
+            "untyped fn.call(**opts) beside def call(...)",
+            "class Other; def call(...); 1; end; end; class Probe; def run(fn, opts); fn.call(**opts); end; end",
+            "keyword splat into full argument forwarding",
+        ),
+        (
+            "def fwd(...) = target(...) called with **kw",
+            "class Probe; def target(a:); a; end; def fwd(...); target(...); end; def go(kw); fwd(**kw); end; end",
+            "keyword splat into full argument forwarding",
+        ),
+        (
+            "def outer(**) = inner(**)",
+            "class Probe; def inner(a:); a; end; def outer(**); inner(**); end; end",
+            "anonymous keyword forwarding",
+        ),
+        (
+            "Data.define subclass initialize calling super(a:, b:, **rest)",
+            "BaseRec = Data.define(:a, :b, :c)\nclass SubRec < BaseRec; def initialize(a:, b: 1, **rest); super(a:, b:, **rest); end; end",
+            "keyword splat in ordinary super",
+        ),
+    ] {
+        for target in [
+            BuildTarget::Go,
+            BuildTarget::Rust,
+            BuildTarget::Kotlin,
+            BuildTarget::Swift,
+            BuildTarget::Elixir,
+        ] {
+            let mut app = ingest_app_from_tree(HashMap::from([(
+                PathBuf::from("app/lib/probe.rb"),
+                source.as_bytes().to_vec(),
+            )]))
+            .expect("ingest");
+            let lower = roundhouse::session::analyze_and_lower_for(&mut app, target);
+            let mut diags = diagnose(&app);
+            diags.extend(lower);
+            roundhouse::analyze::dedup_keyword_refusals(&mut diags);
+            let (_, emit_diags) = roundhouse::emit::diagnostics::scope(|| {
+                target_files(&app, roundhouse::fixtures::real_blog(), target)
+            });
+            diags.extend(emit_diags);
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.severity == Severity::Error && d.message.contains(needle)),
+                "{target:?} must keep refusing {label} with `{needle}`, got: {diags:?}"
+            );
+        }
+    }
+
+    // 4. Shapes Spinel gets wrong stay refused on Spinel.
+    for (source, needle) in [
+        (
+            forwarding_spinel_native::SPINEL_WRONG_ORDINARY_SUPER,
+            "keyword splat in ordinary super",
+        ),
+        (
+            forwarding_spinel_native::SPINEL_WRONG_FULL_SUPER,
+            "full argument forwarding",
+        ),
+    ] {
+        let (_, errors) = emit_and_run::real_blog()
+            .write("app/lib/external_super_error.rb", source)
+            .emit(BuildTarget::Spinel);
+        assert!(
+            errors.iter().any(|e| e.contains(needle)),
+            "expected Spinel to keep refusing `{source}` with `{needle}`, got: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn flattening_targets_keep_base_refusals_for_scoped_receivers() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use roundhouse::analyze::diagnose;
+    use roundhouse::diagnostic::Severity;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use roundhouse::project::{BuildTarget, target_files};
+
+    for (label, source) in [
+        (
+            "scope_typed (new.call(**kw) beside def call(...))",
+            "class UnrelatedCall; def call(...); :unrelated; end; end\nclass ScopedService; def self.call(**kw); new.call(**kw); end; def call(a:, b: 2); [:svc, a, b]; end; end\n",
+        ),
+        (
+            "scope_proc (lambda fn.call(**opts) beside def call(...))",
+            "class UnrelatedCallTwo; def call(...); :unrelated; end; end\nclass ProcRunner; def self.run(opts); fn = ->(a:, b: 2) { [:proc, a, b] }; fn.call(**opts); end; end\n",
+        ),
+        (
+            "scope_extend (PlainHost.new.extend(ForwardingGo); obj.go(**kw) beside def go(...))",
+            "module ForwardingGo; def go(...); target(...); end; def target(a:, b: 2); [:ext, a, b]; end; end\nclass OtherGo; def go(...); :other; end; end\nclass PlainHost; def label; :plain; end; end\nclass ExtendRunner; def self.run(kw); obj = PlainHost.new; obj.extend(ForwardingGo); obj.go(**kw); end; end\n",
+        ),
+    ] {
+        for target in [BuildTarget::Go, BuildTarget::Rust] {
+            let mut app = ingest_app_from_tree(HashMap::from([(
+                PathBuf::from("app/lib/scope_probe.rb"),
+                source.as_bytes().to_vec(),
+            )]))
+            .expect("ingest scope probe");
+            let lower = roundhouse::session::analyze_and_lower_for(&mut app, target);
+            let mut diags = diagnose(&app);
+            diags.extend(lower);
+            roundhouse::analyze::dedup_keyword_refusals(&mut diags);
+            let (_, emit_diags) = roundhouse::emit::diagnostics::scope(|| {
+                target_files(&app, roundhouse::fixtures::real_blog(), target)
+            });
+            diags.extend(emit_diags);
+            assert!(
+                diags.iter().any(|d| {
+                    d.severity == Severity::Error
+                        && d.message.contains("keyword splat into full argument forwarding")
+                }),
+                "{target:?} must keep site-level keyword refusal for {label}, got: {diags:?}"
+            );
+        }
+    }
 }

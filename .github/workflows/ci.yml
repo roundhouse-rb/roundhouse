@@ -610,6 +610,8 @@ jobs:
           gem install --no-document sequel -v 5.99.0
           # solid_queue's record models, at the fixture's locked version (tests/support/solid_queue_worker.rs).
           gem install --no-document --ignore-dependencies solid_queue -v "$(sed -n 's/^    solid_queue (\(.*\))$/\1/p' fixtures/real-blog/Gemfile.lock)"
+          # sitemap_generator, which the compiled config/sitemap.rb drives on this lane (tests/emit_and_run/sitemap_generator.rs).
+          gem install --no-document sitemap_generator -v 6.3.0
           # rack-attack, compiled from its source (tests/emit_and_run/rack_attack.rs).
           gem install --no-document --ignore-dependencies rack-attack -v 6.7.0
           # addressable and its public_suffix, compiled from source (tests/emit_and_run/addressable.rs).
@@ -3043,10 +3045,8 @@ jobs:
         run: scripts/compare jruby
 
   # spinel-compare: DOM-diff against a live AOT-compiled binary served
-  # over Tep::Server (FFI HTTP/1.1). The spinel-transpile Makefile
-  # target vendors the Tep transport (precompiles sphttp.o + sed-
-  # substitutes @TEP_SPHTTP_O@ in net.rb) before AOT-compile; the
-  # scaffold's `make build` then drives `spinel main.rb -o build/blog`.
+  # over Tep::Server. The emitted tree's `make build` runs `spin build`
+  # on bin/blog.rb, which requires main.rb and calls Main.start.
   # 7/7 paths match against Rails as of matz/spinel#1017 (PR #1018)
   # + #1020 (commit 23d9a18). `continue-on-error` is still on because
   # spinel master can churn faster than this job rebuilds against it;

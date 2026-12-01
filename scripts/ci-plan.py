@@ -121,6 +121,10 @@ SPINEL_TESTS = [
     "routes_segment_pattern_spinel",
     "open_telemetry_stub_spinel",
     "spinel_mini_profiler",
+    "typed_store_rails_spinel",
+    "sitemap_generator_spinel",
+    "batches_order_spinel",
+    "loaded_first_spinel",
     "serialize_coder_where_spinel",
     "spinel_active_support_instrumentation",
     "around_block_filter_spinel",
@@ -627,6 +631,11 @@ def native_coverage(path):
         or path in {f"tests/{name}.rs" for name in SPINEL_TESTS}
         or path == "tests/support/db_concurrency_spinel.rb"
         or path == "tests/support/full_forwarding.rs"
+        or path in {
+            "src/analyze/forwarding.rs",
+            "tests/spinel_toolchain/forwarding_spinel_native.rs",
+            "tests/support/forwarding_spinel_native.rs",
+        }
     ) and not interpreter_only
     suites = set()
     # Owning a suite also selects CORE, so these run the native HTTP half

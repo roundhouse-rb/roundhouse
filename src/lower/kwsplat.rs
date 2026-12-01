@@ -150,7 +150,8 @@ struct Signatures {
 
 pub fn apply_kwsplat_expansion(app: &mut App) -> Vec<Diagnostic> {
     // This public pass is also used outside the complete hook pipeline.
-    // Project ordinary producers through the same source contract first.
+    // Project ordinary producers through the same source contract first;
+    // `apply_post_analyze_lowerings_for` deduplicates across passes.
     let mut diags = super::forwarding::apply(app);
     let sigs = collect_signatures(app);
     super::for_each_hook_body(app, &mut |body| rewrite(body, &sigs, &mut diags));

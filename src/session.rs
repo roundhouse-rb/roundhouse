@@ -97,6 +97,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     if matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel) {
         app.native_library_keywords = true;
+        app.native_data_super_keywords = matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby);
         app.pins_unresolved_params = true;
         for class in &mut app.library_classes {
             for method in &mut class.methods {
@@ -135,6 +136,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found
     } else {
         let mut found = crate::ingest::each_validator::refuse(app, target.as_str());
+        found.extend(crate::ingest::sitemap_config::refuse(app, target.as_str()));
         found.extend(crate::lower::serialize::refuse_coded(app, target.as_str()));
         found.extend(crate::ingest::mailer_callbacks::refuse(app, target.as_str()));
         found.extend(crate::ingest::has_one_write::refuse(app, false));

@@ -89,13 +89,13 @@ unless src.include?("BenchDriver")
   # unknown flags, so --bench has to be accepted there AND acted on after
   # the adapter is configured — teaching only one of the two yields
   # "unknown option: --bench".
-  flag_anchor = %(  elsif (arg == "--port" || arg == "-p") && i + 1 < ARGV.length)
+  flag_anchor = %(      elsif (arg == "--port" || arg == "-p") && i + 1 < argv.length)
   die("stage", "main.rb ARGV anchor not found") unless src.include?(flag_anchor)
   # --bench swallows the REST of argv (the driver's six positional args),
   # so the generated loop must stop rather than try to parse them.
   src = src.sub(flag_anchor, <<~RB.chomp + "\n" + flag_anchor)
       elsif arg == "--bench"
-        i = ARGV.length
+        i = argv.length
   RB
 
   # The require must be TOP LEVEL and unconditional: spinel resolves
@@ -111,17 +111,18 @@ unless src.include?("BenchDriver")
   die("stage", "main.rb require anchor not found") unless src.include?(req_anchor)
   src = src.sub(req_anchor, req_anchor + %(\nrequire_relative "bench_driver"))
 
-  boot_anchor = "Main.configure_default_adapter!"
+  # The worker role configures the adapter at a deeper indentation first.
+  boot_anchor = "\n    Main.configure_default_adapter!\n"
   die("stage", "main.rb boot anchor not found") unless src.include?(boot_anchor)
-  src = src.sub(boot_anchor, <<~RB.chomp)
+  src = src.sub(boot_anchor, "\n" + <<~RB)
     Main.configure_default_adapter!
 
-    # Injected by scripts/lobsters-spinel-replay. The server start below is
-    # unconditional, so the bench entry has to run BEFORE it and exit.
-    if ARGV.length > 1 && ARGV[0] == "--bench"
-      BenchDriver.run(ARGV[1].to_s, ARGV[2].to_s, ARGV[3].to_s,
-                      ARGV[4].to_i, ARGV[5].to_i, ARGV[6].to_i,
-                      ARGV.length > 7 ? ARGV[7].to_s : "")
+    # Injected by scripts/lobsters-spinel-replay. The server start below
+    # follows in Main.start, so the bench entry has to run BEFORE it and exit.
+    if argv.length > 1 && argv[0] == "--bench"
+      BenchDriver.run(argv[1].to_s, argv[2].to_s, argv[3].to_s,
+                      argv[4].to_i, argv[5].to_i, argv[6].to_i,
+                      argv.length > 7 ? argv[7].to_s : "")
       exit(0)
     end
   RB

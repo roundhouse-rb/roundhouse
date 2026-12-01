@@ -98,7 +98,8 @@ fn routing_redirects_override_only_the_controller_host_policy() {
     let app = app_with("  get \"/outside\", to: redirect(\"https://other.test/landing\")\n");
     let emitted = redirect_controller(&app);
     assert!(emitted.contains("def same_host_location(location)"), "{emitted}");
-    assert!(emitted.contains("def absolute_redirect_location(location)"), "{emitted}");
+    // Not the Location's scheme and host: Rails' routing Redirect fills them in from the request.
+    assert!(!emitted.contains("def absolute_redirect_location(location)"), "{emitted}");
     assert!(emitted.contains("redirect_to(\"https://other.test/landing\", status: :moved_permanently)"), "{emitted}");
 }
 
@@ -113,7 +114,7 @@ fn routing_redirect_host_policy_keeps_the_base_string_signature() {
         .iter()
         .find(|class| class.name.0.as_str() == "RoundhouseRedirectsController")
         .expect("redirect controller");
-    for name in ["same_host_location", "absolute_redirect_location"] {
+    for name in ["same_host_location"] {
         let method = redirect
             .methods
             .iter()
@@ -147,7 +148,7 @@ fn routing_redirect_host_policy_keeps_the_base_string_signature() {
         kotlin.content
     );
     assert!(
-        kotlin.content.contains("override fun absoluteRedirectLocation(location: String): String"),
+        !kotlin.content.contains("override fun absoluteRedirectLocation(location: String): String"),
         "{}",
         kotlin.content
     );
@@ -158,7 +159,7 @@ fn routing_redirect_host_policy_keeps_the_base_string_signature() {
         csharp.content
     );
     assert!(
-        csharp.content.contains("override string AbsoluteRedirectLocation(string location)"),
+        !csharp.content.contains("override string AbsoluteRedirectLocation(string location)"),
         "{}",
         csharp.content
     );
@@ -170,7 +171,7 @@ fn routing_redirect_host_policy_keeps_the_base_string_signature() {
         swift.content
     );
     assert!(
-        swift.content.contains("override func absoluteRedirectLocation(_ location: String) -> String"),
+        !swift.content.contains("override func absoluteRedirectLocation(_ location: String) -> String"),
         "{}",
         swift.content
     );

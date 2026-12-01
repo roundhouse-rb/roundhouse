@@ -34,7 +34,8 @@ use crate::ty::Ty;
 /// source shape, with the reason.
 pub fn apply_create_block_inline(app: &mut App) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
-    super::for_each_hook_body(app, &mut |body| rewrite_create_block(body, &mut diags));
+    let models: crate::det::HashSet<crate::ident::ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
+    super::for_each_hook_body(app, &mut |body| rewrite_create_block(body, &models, &mut diags));
     diags
 }
 
@@ -51,15 +52,20 @@ fn residue(expr: &Expr, reason: &str) -> Diagnostic {
     )
 }
 
-fn rewrite_create_block(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
+fn rewrite_create_block(expr: &mut Expr, models: &crate::det::HashSet<crate::ident::ClassId>, diags: &mut Vec<Diagnostic>) {
     expr.node
-        .for_each_child_mut(&mut |c| rewrite_create_block(c, diags));
+        .for_each_child_mut(&mut |c| rewrite_create_block(c, models, diags));
     let recognized = matches!(
         &*expr.node,
         ExprNode::Send { method, block: Some(_), .. }
             if matches!(method.as_str(), "create" | "create!")
     );
     if !recognized {
+        return;
+    }
+    // Not a `create` analysis typed as another class than a model's (sitemap_generator's LinkSet#create, which
+    // yields itself): it is no record factory, and its own block runs where it is.
+    if matches!(&expr.ty, Some(Ty::Class { id, .. }) if !models.contains(id)) {
         return;
     }
     let matches = matches!(

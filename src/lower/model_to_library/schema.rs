@@ -2750,6 +2750,7 @@ pub(crate) fn is_pending_change_spelling(name: &str) -> bool {
         || name.ends_with("_was")
         || (name.starts_with("clear_") && name.ends_with("_change"))
         || (name.starts_with("restore_") && name.ends_with('!'))
+        || name.ends_with("_will_change!")
 }
 
 fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
@@ -2763,6 +2764,9 @@ fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
         // the original value back.
         (Symbol::from(format!("clear_{n}_change")), "clear_attribute_change", Ty::Untyped),
         (Symbol::from(format!("restore_{n}!")), "restore_attribute!", Ty::Untyped),
+        // `<col>_will_change!`: marks the column pending, so the next
+        // save writes it even when its value is unchanged.
+        (Symbol::from(format!("{n}_will_change!")), "attribute_will_change!", Ty::Untyped),
     ]
 }
 
@@ -2832,7 +2836,8 @@ fn demanded_names(models: &[Model]) -> std::rc::Rc<crate::det::HashSet<Symbol>> 
 /// the models — the demand set for the pending-change synthesis. The
 /// callers in practice are the models' own validations and callbacks
 /// (lobsters' User `username_changed?`, campfire's Room `type_was`),
-/// sometimes on another model's record. A controller or view calling
+/// sometimes on another model's record. A library class's sends reach
+/// it through `mixin_sends`. A controller or view calling
 /// `<col>_changed?` is not seen; that is a runtime NoMethodError, the
 /// state every such call was in before this synthesis existed.
 fn model_body_names(models: &[Model]) -> crate::det::HashSet<Symbol> {
@@ -4023,7 +4028,9 @@ fn synth_attributes(owner: &ClassId, table: &Table, model: &Model) -> MethodDef 
 }
 
 fn settled_columns(table: &Table, model: &Model) -> Vec<Expr> {
-    table.columns.iter().filter_map(|c| ColumnSlot::classify(c, model).json_settle()).collect()
+    let mut stmts: Vec<Expr> = table.columns.iter().filter_map(|c| ColumnSlot::classify(c, model).json_settle()).collect();
+    stmts.extend(crate::lower::typed_store::settle_statements(model));
+    stmts
 }
 
 /// `def _settle_held_columns`: each JSON column's held value written to its stored text when changed in place, ahead
@@ -6025,6 +6032,9 @@ fn synth_update_hash(
     .map(|(_s, a)| a)
     .collect();
     let secure_password = crate::lower::secure_password::secure_password_attr(&model.body);
+    let typed_store: std::collections::BTreeSet<Symbol> =
+        crate::lower::typed_store::typed_store_decls(&model.body).into_iter().flat_map(|(_, attrs)| attrs.into_iter().map(|a| a.name)).collect();
+    let mut typed_store_arms: Vec<crate::expr::Arm> = Vec::new();
     for field in virtual_writer_fields(model, table) {
         if assoc_names.contains(&field) {
             continue;
@@ -6056,11 +6066,30 @@ fn synth_update_hash(
         let password_field = secure_password.as_ref().is_some_and(|attr| {
             &field == attr || field.as_str() == format!("{}_confirmation", attr.as_str())
         });
+        // A typed_store attribute is assigned whatever its value (nil included), in the order the attributes come:
+        // its writer adds a key to the TypedHash, whose order is the stored YAML's.
+        if typed_store.contains(&field) {
+            typed_store_arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: field.clone() } }, guard: None, body: assign });
+            continue;
+        }
         stmts.push(if password_field {
             when_present(&field, assign)
         } else {
             guard_unless_nil(lookup(&field), assign)
         });
+    }
+    if !typed_store_arms.is_empty() {
+        let key = Symbol::from("__rh_key");
+        let key_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: key.clone() });
+        let case = Expr::new(Span::synthetic(), ExprNode::Case { scrutinee: key_ref, arms: typed_store_arms });
+        let block = Expr::new(
+            Span::synthetic(),
+            ExprNode::Lambda { params: vec![key], rest_param: None, extra_params: Vec::new(), block_param: None, body: case, block_style: Default::default() },
+        );
+        stmts.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("each_key"), args: Vec::new(), block: Some(block), parenthesized: false },
+        ));
     }
 
     stmts.push(Expr::new(

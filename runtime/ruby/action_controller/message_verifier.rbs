@@ -32,6 +32,7 @@ module ActionController
     def self.unpurposed_json: (String plain) -> String
     def self.envelope_message: (String env, String purpose) -> String
     def self.secure_compare: (String a, String b) -> bool
+    def self.strict_decode: (String text) -> String
     def self.digest_for: (String secret, String salt, String payload, bool sha1) -> String
     def self.digest_by_key: (String key, String payload, bool sha1) -> String
     def self.extract: (String envelope, String prefix) -> String

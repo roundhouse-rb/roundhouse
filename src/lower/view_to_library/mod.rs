@@ -3808,6 +3808,18 @@ fn view_key_of(v: &View, stems: &PartialStems) -> Option<ViewKey> {
 /// Whether a template in `dir` is a layout: anything in `layouts/`, and a
 /// template (not a partial) further down, which `layout "admin/narrow"`
 /// or a namespaced controller's `layouts/admin/reports` names.
+/// Whether an html layout reads `action_name` (passed it by `layout_wrap_expr_with`), so the dispatcher must set it.
+pub(crate) fn layout_reads_action_name(views: &[View]) -> bool {
+    let request_context = request_context_views(views);
+    views.iter().any(|v| {
+        let (dir, base) = split_view_name(v.name.as_str());
+        v.format.as_str() == "html"
+            && is_layout_dir(dir, base.starts_with('_'))
+            && !base.starts_with('_')
+            && (view_uses_bare_name(&v.body, "action_name") || request_context.contains(v.name.as_str()))
+    })
+}
+
 pub(crate) fn is_layout_dir(dir: &str, is_partial: bool) -> bool {
     dir == "layouts" || (!is_partial && dir.starts_with("layouts/"))
 }
@@ -3871,6 +3883,30 @@ pub(crate) fn layout_wrap_expr_with(
     }
     args.push(flash_slot("notice"));
     args.push(flash_slot("alert"));
+    // The extras `collect_extra_params` gives the layout's def, in its order. Not the action's literal names, as an
+    // action's own view gets them: a layout also wraps a render from a filter or an inherited action.
+    let request_context = request_context_views(&app.views).contains(layout.name.as_str());
+    let controller_send = |name: &str| {
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::SelfRef)),
+                method: Symbol::from(name),
+                args: vec![],
+                block: None,
+                parenthesized: true,
+            },
+        )
+    };
+    if request_context || view_uses_bare_name(&layout.body, "action_name") {
+        args.push(controller_send("action_name"));
+    }
+    if request_context || view_uses_bare_name(&layout.body, "controller_name") {
+        args.push(controller_send("controller_name"));
+    }
+    if request_context || view_uses_url_options_hash(&layout.body) {
+        args.push(ivar(&Symbol::from("path_parameters")));
+    }
     let path = std::iter::once("Views").chain(key.0.split("::")).map(Symbol::from).collect();
     Some(Expr::new(
         span,

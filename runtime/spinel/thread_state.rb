@@ -286,59 +286,18 @@ end
 module TypedStore
   # The one-entry parse memo, per thread: the same row's ~24 attribute
   # reads still parse once, and two requests parsing different rows no
-  # longer evict each other -- or hand each other the wrong hash.
+  # longer evict each other -- or hand each other the wrong hash. The
+  # parse itself is typed_store.rb's (YAML), and so are `write` and
+  # `settle`, which read through this one.
   def self.parse(serialized)
     s = serialized.to_s
     cached_key = Thread.current[:typed_store_key]
     cached = Thread.current[:typed_store_val]
     return cached if !cached_key.nil? && s == cached_key && !cached.nil?
-    h = {}
-    lines = s.split("\n")
-    i = 0
-    while i < lines.length
-      line = lines[i].to_s
-      i += 1
-      next if line == "---" || line == ""
-      c0 = line[0, 1].to_s
-      next if c0 == " " || c0 == "-" || c0 == "#"
-      sep = line.index(": ")
-      if sep.nil?
-        if line.end_with?(":")
-          h[line[0, line.length - 1].to_s] = nil
-        end
-        next
-      end
-      key = line[0, sep].to_s
-      raw = line[sep + 2, line.length].to_s
-      h[key] = if raw == "true"
-        true
-      elsif raw == "false"
-        false
-      elsif raw == raw.to_i.to_s
-        raw.to_i
-      elsif raw.length >= 2 && ((raw[0, 1] == "\"" && raw[raw.length - 1, 1] == "\"") ||
-                                (raw[0, 1] == "'" && raw[raw.length - 1, 1] == "'"))
-        raw[1, raw.length - 2].to_s
-      else
-        raw
-      end
-    end
+    h = s.empty? ? {} : YAML.safe_load(s)
+    h = {} unless h.is_a?(Hash)
     Thread.current[:typed_store_key] = s
     Thread.current[:typed_store_val] = h
     h
-  end
-
-  def self.write(serialized, key, value)
-    h = {}
-    parse(serialized).each do |k, v|
-      h[k] = v
-    end
-    h[key] = value
-    Thread.current[:typed_store_key] = nil
-    out = "---\n"
-    h.each do |k, v|
-      out += k.to_s + ": " + (v.nil? ? "" : v.to_s) + "\n"
-    end
-    out
   end
 end

@@ -251,7 +251,8 @@ pub(super) const FRAMEWORK_ROOTS: &[&str] = &[
 ];
 
 /// A module or class an initializer defines at the top level, kept
-/// when the app's own code names it and nothing else defines it.
+/// when the app's own code names it and nothing else defines it, and
+/// the classes nested in it (`SiteSettings::Hosts`) with it.
 ///
 /// Rails runs every initializer at boot, so a constant defined there
 /// is as live as one in `app/`. Lobsters' `telebugs.rb` is the shape:
@@ -301,7 +302,7 @@ fn keep_initializer_defined(
         // A carried after_initialize body runs at boot, so what it names is live.
         callback_constants.contains(name) || sources.iter().any(|f| {
             let rel = f.path.strip_prefix(root).unwrap_or(&f.path).trim_start_matches('/');
-            if !(rel.starts_with("app/") || rel.starts_with("lib/") || rel == "config/puma.rb") {
+            if !(rel.starts_with("app/") || rel.starts_with("lib/") || rel == "config/puma.rb" || rel == "config/sitemap.rb") {
                 return false;
             }
             // In Ruby, a comment or a string naming it is not a reference.
@@ -413,16 +414,25 @@ fn keep_initializer_defined(
     // goes first, in its order: the sort is stable.
     gem_reopens.sort_by(|(a, _), (b, _)| a.cmp(b));
     app.library_classes.extend(gem_reopens.into_iter().map(|(_, lc)| lc));
+    let initializer_roots = initializer_declared_roots(sources, root);
     let eligible: Vec<LibraryClass> = rest
         .into_iter()
         .filter(|lc| {
             let name = lc.name.0.as_str();
-            !(name.contains("::")
-                || FRAMEWORK_ROOTS.contains(&name)
-                || CORE.contains(&name)
-                || app.library_classes.iter().any(|c| c.name == lc.name)
-                || app.models.iter().any(|m| m.name == lc.name)
-                || app.controllers.iter().any(|c| c.name == lc.name))
+            let owned = |n: &str| {
+                app.library_classes.iter().any(|c| c.name.0.as_str() == n)
+                    || app.models.iter().any(|m| m.name.0.as_str() == n)
+                    || app.controllers.iter().any(|c| c.name.0.as_str() == n)
+            };
+            if FRAMEWORK_ROOTS.contains(&name) || CORE.contains(&name) || owned(name) {
+                return false;
+            }
+            // A nested name is the initializer's only under a root it opens itself (`module SiteSettings`): under a
+            // gem's (`module WebPush::PersistentRequest`) or the app's own namespace it is a reopen of theirs.
+            let prefixes: Vec<&str> = name.match_indices("::").map(|(at, _)| &name[..at]).collect();
+            prefixes.first().is_none_or(|root| {
+                initializer_roots.contains(*root) && !CORE.contains(root) && !FRAMEWORK_ROOTS.contains(root)
+            }) && !prefixes.iter().any(|p| owned(p))
         })
         .collect();
     // A kept definition's methods can call another the initializer
@@ -433,12 +443,17 @@ fn keep_initializer_defined(
         let mut grew = false;
         for (at, lc) in eligible.iter().enumerate() {
             let name = lc.name.0.as_str();
-            if kept[at] || !(referenced(name) || read_by_kept.contains(name)) {
+            // A nested class loads with its root namespace's initializer, so it is live when the root is.
+            let live = |n: &str| referenced(n) || read_by_kept.contains(n);
+            let root = name.split("::").next().unwrap_or(name);
+            if kept[at] || !(live(name) || (root != name && live(root))) {
                 continue;
             }
             kept[at] = true;
             grew = true;
             read_by_kept.extend(opening_constant_reads(lc, sources));
+            // A kept nested class needs the namespaces it sits in, whose constants its bare reads find.
+            read_by_kept.extend(name.match_indices("::").map(|(at, _)| name[..at].to_string()));
         }
         if !grew {
             break;
@@ -446,6 +461,38 @@ fn keep_initializer_defined(
     }
     app.library_classes.extend(eligible.into_iter().zip(kept).filter(|(_, kept)| *kept).map(|(lc, _)| lc));
     taken
+}
+
+/// The top-level modules and classes an initializer opens by a bare or rooted name (`module SiteSettings`,
+/// `module ::SiteSettings`), not through a path
+/// (`module WebPush::PersistentRequest` opens `WebPush`'s, which something else defines).
+fn initializer_declared_roots(sources: &[crate::span::SourceFile], root: &str) -> crate::det::HashSet<String> {
+    let mut out = crate::det::HashSet::default();
+    for f in sources {
+        let rel = f.path.strip_prefix(root).unwrap_or(&f.path).trim_start_matches('/');
+        if !(rel.starts_with("config/initializers/") && rel.ends_with(".rb")) {
+            continue;
+        }
+        let parsed = super::prism::parse_silent(f.text.as_bytes());
+        let Some(program) = parsed.node().as_program_node() else { continue };
+        for stmt in program.statements().body().iter() {
+            let path = if let Some(m) = stmt.as_module_node() {
+                m.constant_path()
+            } else if let Some(c) = stmt.as_class_node() {
+                c.constant_path()
+            } else {
+                continue;
+            };
+            if let Some(read) = path.as_constant_read_node() {
+                out.insert(super::util::constant_id_str(&read.name()).to_string());
+            } else if let Some(rooted) = path.as_constant_path_node().filter(|p| p.parent().is_none())
+                && let Some(name) = rooted.name()
+            {
+                out.insert(super::util::constant_id_str(&name).to_string());
+            }
+        }
+    }
+    out
 }
 
 /// The constants an opening reads, bare or rooted: its superclass and the
@@ -2744,7 +2791,7 @@ end
                 app.controllers.push(synthesize_redirect_controller(&routes.redirects));
                 // The inherited runtime calls this helper, outside app call-site inference.
                 let signatures = crate::rbs::parse_app_signatures(
-                    "class RoundhouseRedirectsController\n  def same_host_location: (String location) -> String\n  def absolute_redirect_location: (String location) -> String\nend\n",
+                    "class RoundhouseRedirectsController\n  def same_host_location: (String location) -> String\nend\n",
                 ).expect("routing redirect policy signature parses");
                 for (owner, methods) in signatures {
                     app.rbs_signatures.entry(owner).or_default().extend(methods);
@@ -3120,6 +3167,14 @@ end
             {
                 app.seeds = Some(expr);
             }
+        }
+    }
+
+    // `config/sitemap.rb`, which sitemap_generator evaluates as text: compiled into its Interpreter.
+    let sitemap_path = dir.join(super::sitemap_config::CONFIG);
+    if app.gem_lock.as_ref().is_some_and(|l| l.has("sitemap_generator")) && vfs.exists(&sitemap_path) {
+        if let Some(source) = read_to_string_or_ledger(vfs, &sitemap_path)? {
+            super::sitemap_config::ingest(&mut app, &source, &sitemap_path.display().to_string());
         }
     }
 
@@ -4501,7 +4556,8 @@ fn drop_discarded_permits(body: &mut crate::expr::Expr) {
 }
 
 /// Each model's [`crate::dialect::Model::mixin_sends`]: the Dirty spellings the instance methods of the modules it
-/// includes send, through the modules those include.
+/// includes send, through the modules those include, and the ones a library class sends that name one of its
+/// columns (a service object's `run.answered_at_will_change!`).
 fn record_mixin_sends(app: &mut App) {
     use crate::dialect::MethodReceiver;
     use crate::expr::{Expr, ExprNode};
@@ -4523,6 +4579,12 @@ fn record_mixin_sends(app: &mut App) {
             by.entry(&c.name).or_default().push(c);
             by
         });
+    let mut library_sends = crate::det::HashSet::default();
+    for class in &app.library_classes {
+        for method in &class.methods {
+            walk(&method.body, &mut library_sends);
+        }
+    }
     let mut found: Vec<Vec<crate::ident::Symbol>> = Vec::new();
     for model in &app.models {
         let mut pending = crate::analyze::model_includes(model);
@@ -4539,6 +4601,7 @@ fn record_mixin_sends(app: &mut App) {
                 pending.extend(module.includes.iter().cloned());
             }
         }
+        sends.extend(library_sends.iter().filter(|s| names_a_column_of(model, s.as_str())).cloned());
         // Only the names the model's demand reads: the per-column Dirty spellings it synthesizes on demand.
         let mut sends: Vec<_> = sends.into_iter().filter(|s| crate::lower::model_to_library::schema::is_pending_change_spelling(s.as_str())).collect();
         sends.sort_by(|a, b| a.as_str().cmp(b.as_str()));
@@ -4547,6 +4610,15 @@ fn record_mixin_sends(app: &mut App) {
     for (model, sends) in app.models.iter_mut().zip(found) {
         model.mixin_sends = sends;
     }
+}
+
+/// Whether `name` is a per-column Dirty spelling of one of `model`'s columns.
+fn names_a_column_of(model: &crate::dialect::Model, name: &str) -> bool {
+    model.attributes.fields.keys().any(|column| {
+        super::built_send::DIRTY_AFFIXES
+            .iter()
+            .any(|(prefix, suffix)| name.strip_prefix(prefix).and_then(|n| n.strip_suffix(suffix)) == Some(column.as_str()))
+    })
 }
 
 /// Drop every Validation item of each refused `validates` call, as an
@@ -13496,8 +13568,9 @@ fn synthesize_redirect_controller(
 
     // Routing redirects do not use ActionController's open-redirect policy.
     // Keep the exception on this controller instead of weakening redirect_to.
+    // (Not the absolute Location as well: Rails' routing Redirect fills in the request's scheme and host too.)
     let policy = super::controller::ingest_controller(
-        b"class RoundhouseRedirectsController < ActionController::Base\nprivate\ndef same_host_location(location)\n  location\nend\ndef absolute_redirect_location(location)\n  location\nend\nend\n",
+        b"class RoundhouseRedirectsController < ActionController::Base\nprivate\ndef same_host_location(location)\n  location\nend\nend\n",
         "<routing-redirect>",
     )
     .expect("routing redirect policy parses")

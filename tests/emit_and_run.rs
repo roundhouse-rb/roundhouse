@@ -83,6 +83,14 @@ mod form_builder_fields;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]
 mod time_zone_tzinfo;
 
+#[path = "support/singleton_url_options_app.rs"]
+mod singleton_url_options_app;
+#[path = "emit_and_run/singleton_url_options.rs"]
+mod singleton_url_options;
+#[path = "support/layout_controller_name_app.rs"]
+mod layout_controller_name_app;
+#[path = "emit_and_run/layout_controller_name.rs"]
+mod layout_controller_name;
 #[path = "emit_and_run/current_page.rs"]
 mod current_page;
 #[path = "emit_and_run/strict_json_render_escape.rs"]
@@ -165,6 +173,10 @@ mod callback_abort;
 mod dirty_clear_restore;
 #[path = "emit_and_run/previously_was_unchanged_column.rs"]
 mod previously_was_unchanged_column;
+#[path = "support/dirty_will_change.rs"]
+mod dirty_will_change_contract;
+#[path = "emit_and_run/dirty_will_change.rs"]
+mod dirty_will_change;
 #[path = "emit_and_run/partial_writes.rs"]
 mod partial_writes;
 #[path = "emit_and_run/will_save_change_to_attribute.rs"]
@@ -542,6 +554,10 @@ mod render_to_string_partial_ivar;
 mod active_support_extensions;
 #[path = "emit_and_run/array_pluck_union.rs"]
 mod array_pluck_union;
+#[path = "support/route_redirect_location_app.rs"]
+mod route_redirect_location_app;
+#[path = "emit_and_run/route_redirect_location.rs"]
+mod route_redirect_location;
 #[path = "emit_and_run/routing_redirect_host.rs"]
 mod routing_redirect_host;
 #[path = "emit_and_run/time_find_zone.rs"]
@@ -21201,8 +21217,12 @@ mod jbuilder_dynamic_partial_test;
 mod nil_operand;
 #[path = "emit_and_run/descendant_ivar.rs"]
 mod descendant_ivar;
+#[path = "emit_and_run/spin_test_missing_file.rs"]
+mod spin_test_missing_file;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
+#[path = "emit_and_run/initializer_nested_class.rs"]
+mod initializer_nested_class;
 #[path = "emit_and_run/unknown_gem_namespace.rs"]
 mod unknown_gem_namespace;
 #[path = "emit_and_run/record_rebinding.rs"]
@@ -21564,6 +21584,10 @@ fn an_html_safe_method_is_trusted_by_its_owner_on_spinel() {
     html_safe_method_owner::app().run_spinel(&html_safe_method_owner::render_script()).assert_passes();
 }
 
+#[path = "support/scopeless_form_fields_app.rs"]
+mod scopeless_form_fields_app;
+#[path = "emit_and_run/scopeless_form_fields.rs"]
+mod scopeless_form_fields;
 #[path = "support/content_tag_options.rs"]
 mod content_tag_options;
 
@@ -22619,6 +22643,10 @@ mod view_statement_helper_call;
 mod helper_view_context;
 #[path = "emit_and_run/view_keyword_splat.rs"]
 mod view_keyword_splat;
+#[path = "support/keyword_splat_beside_keywords.rs"]
+mod keyword_splat_beside_keywords_contract;
+#[path = "emit_and_run/keyword_splat_beside_keywords.rs"]
+mod keyword_splat_beside_keywords;
 #[path = "emit_and_run/link_to_app_helper_path.rs"]
 mod link_to_app_helper_path;
 #[path = "emit_and_run/partial_object_as.rs"]
@@ -23375,10 +23403,34 @@ mod serialize_coder;
 mod nested_record_form_app;
 #[path = "emit_and_run/nested_record_form.rs"]
 mod nested_record_form;
+#[path = "support/erb_util_json_escape.rs"]
+mod erb_util_json_escape;
+#[path = "emit_and_run/erb_util_json_escape.rs"]
+mod erb_util_json_escape_runs;
+#[path = "support/sitemap_generator.rs"]
+mod sitemap_generator_contract;
+#[path = "emit_and_run/sitemap_generator.rs"]
+mod sitemap_generator;
+#[path = "support/loaded_first.rs"]
+mod loaded_first_contract;
+#[path = "emit_and_run/loaded_first.rs"]
+mod loaded_first;
+#[path = "support/batches_order.rs"]
+mod batches_order_contract;
+#[path = "emit_and_run/batches_order.rs"]
+mod batches_order;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "emit_and_run/command_argument_parens.rs"]
 mod command_argument_parens;
+#[path = "support/application_message_verifier.rs"]
+mod application_message_verifier;
+#[path = "emit_and_run/application_message_verifier.rs"]
+mod application_message_verifier_runs;
+#[path = "support/typed_store_rails.rs"]
+mod typed_store_rails_contract;
+#[path = "emit_and_run/typed_store_rails.rs"]
+mod typed_store_rails;
 #[path = "support/serialize_coder_where.rs"]
 mod serialize_coder_where_contract;
 #[path = "emit_and_run/serialize_coder_where.rs"]

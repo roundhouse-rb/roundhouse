@@ -14,7 +14,7 @@ use crate::expr::{Arm, Expr, ExprNode, InterpPart, Literal, Pattern};
 use crate::ident::{ClassId, Symbol};
 
 /// The Dirty affixes the model lowering synthesizes a method of for each column but `id`.
-const DIRTY_AFFIXES: &[(&str, &str)] = &[
+pub(super) const DIRTY_AFFIXES: &[(&str, &str)] = &[
     ("saved_change_to_", "?"),
     ("", "_previously_changed?"),
     ("", "_previously_was"),
@@ -23,6 +23,7 @@ const DIRTY_AFFIXES: &[(&str, &str)] = &[
     ("", "_was"),
     ("clear_", "_change"),
     ("restore_", "!"),
+    ("", "_will_change!"),
 ];
 
 /// The attribute methods every column has (`email`, `email=`, `email?`), which the model lowering synthesizes.

@@ -482,17 +482,33 @@ fn keyword_target_gates_distinguish_ordinary_super_from_full_forwarding() {
     use roundhouse::diagnostic::DiagnosticKind;
     use roundhouse::project::{BuildTarget, target_files};
 
-    for (source, expected) in [
+    for (source, expected, target_specific) in [
         ("class Probe < StandardError; def initialize; options={}; super(**options); end; end",
-         "keyword splat in ordinary super"),
+         "keyword splat in ordinary super",
+         false),
         ("class Probe; def self.call(...); 11; end; def self.run; options={}; call(**options); end; end",
-         "keyword splat into full argument forwarding"),
+         "keyword splat into full argument forwarding",
+         true),
     ] {
-        let app = analyzed(source);
         for target in [BuildTarget::Rust, BuildTarget::Typescript, BuildTarget::Spinel, BuildTarget::Roda] {
-            let (_, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
+            let mut app = ingest_app_from_tree(HashMap::from([(
+                PathBuf::from("app/lib/probe.rb"),
+                source.as_bytes().to_vec(),
+            )]))
+            .expect("ingest synthetic forwarding source");
+            let mut diagnostics = if target == BuildTarget::Roda {
+                Vec::new()
+            } else {
+                let lower = roundhouse::session::analyze_and_lower_for(&mut app, target);
+                let mut analyzed_diags = diagnose(&app);
+                analyzed_diags.extend(lower);
+                roundhouse::analyze::dedup_keyword_refusals(&mut analyzed_diags);
+                analyzed_diags
+            };
+            let (_, emit_diags) = roundhouse::emit::diagnostics::scope(|| {
                 target_files(&app, roundhouse::fixtures::real_blog(), target)
             });
+            diagnostics.extend(emit_diags);
             let gates: Vec<_> = diagnostics.iter().filter(|d| {
                 matches!(&d.kind, DiagnosticKind::Unsupported { construct, .. }
                     if construct.as_str() == "keyword splat in ordinary super"
@@ -508,13 +524,202 @@ fn keyword_target_gates_distinguish_ordinary_super_from_full_forwarding() {
             let gate = gates[0];
             assert_eq!(gate.severity, Severity::Error);
             assert!(!gate.span.is_synthetic());
-            assert!(matches!(&gate.kind, DiagnosticKind::Unsupported { construct, target: Some(name), .. }
-                if construct.as_str() == expected && name.as_str() == target.as_str()), "{gate:?}");
+            let want_target = (target_specific || target == BuildTarget::Roda).then_some(target.as_str());
+            assert!(matches!(&gate.kind, DiagnosticKind::Unsupported { construct, target: got, .. }
+                if construct.as_str() == expected && got.as_ref().map(|s| s.as_str()) == want_target), "{gate:?}");
             if expected == "keyword splat in ordinary super" {
                 assert!(gate.message.contains("argument ABI"), "{gate:?}");
             }
         }
     }
+}
+
+#[test]
+fn forwarding_refusal_is_reported_once_per_site_and_target() {
+    use roundhouse::diagnostic::DiagnosticKind;
+    use roundhouse::project::{BuildTarget, target_files};
+
+    for (source, expected) in [
+        (
+            "class Other; def initialize(...); 1; end; end; class Probe < StandardError; def initialize; opts = {}; super(**opts); end; end",
+            "keyword splat into full argument forwarding",
+        ),
+        (
+            "class Probe < StandardError; def initialize; opts = {}; super(**opts); end; end",
+            "keyword splat in ordinary super",
+        ),
+    ] {
+        for target in [
+            BuildTarget::Ruby,
+            BuildTarget::Jruby,
+            BuildTarget::Spinel,
+            BuildTarget::Rust,
+            BuildTarget::Typescript,
+            BuildTarget::Go,
+            BuildTarget::Kotlin,
+            BuildTarget::Swift,
+            BuildTarget::Elixir,
+            BuildTarget::Roda,
+        ] {
+            let mut app = ingest_app_from_tree(HashMap::from([(
+                PathBuf::from("app/lib/probe.rb"),
+                source.as_bytes().to_vec(),
+            )]))
+            .expect("ingest");
+            let mut diagnostics = if target == BuildTarget::Roda {
+                Vec::new()
+            } else {
+                let lower = roundhouse::session::analyze_and_lower_for(&mut app, target);
+                let mut analyzed_diags = diagnose(&app);
+                analyzed_diags.extend(lower);
+                roundhouse::analyze::dedup_keyword_refusals(&mut analyzed_diags);
+                analyzed_diags
+            };
+            let (_, emit_diags) = roundhouse::emit::diagnostics::scope(|| {
+                target_files(&app, roundhouse::fixtures::real_blog(), target)
+            });
+            diagnostics.extend(emit_diags);
+            let refusals: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| {
+                    matches!(
+                        &d.kind,
+                        DiagnosticKind::Unsupported { construct, .. }
+                            if construct.as_str() == "keyword splat into full argument forwarding"
+                                || construct.as_str() == "keyword splat in ordinary super"
+                    )
+                })
+                .collect();
+            assert_eq!(
+                refusals.len(),
+                1,
+                "{target:?}: expected 1 refusal, got {}: {refusals:?}",
+                refusals.len()
+            );
+            assert!(
+                matches!(&refusals[0].kind, DiagnosticKind::Unsupported { construct, .. } if construct.as_str() == expected),
+                "{target:?}: {:?}",
+                refusals[0]
+            );
+        }
+
+        // Also check the full emit_and_run path on Ruby and Spinel.
+        for target in [BuildTarget::Ruby, BuildTarget::Spinel] {
+            let (_, errors) = emit_and_run::real_blog()
+                .write("app/lib/probe.rb", source)
+                .emit(target);
+            let matching: Vec<_> = errors.iter().filter(|e| e.contains(expected)).collect();
+            assert_eq!(matching.len(), 1, "{target:?}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn chained_keyword_splat_calls_report_one_refusal_per_site() {
+    use roundhouse::diagnostic::DiagnosticKind;
+    use roundhouse::project::{BuildTarget, target_files};
+
+    let source = concat!(
+        "class ChainForwarder\n",
+        "  def foo(...)\n",
+        "    self\n",
+        "  end\n",
+        "\n",
+        "  def bar(...)\n",
+        "    :bar\n",
+        "  end\n",
+        "end\n",
+        "\n",
+        "class ChainRunner\n",
+        "  def self.run(x, h)\n",
+        "    x.foo(**h).bar(**h)\n",
+        "  end\n",
+        "end\n",
+    );
+
+    // On flattening targets, `x.foo(**h).bar(**h)` refuses both sites; on
+    // native-keyword targets (Ruby/Spinel), the same chained dedup check applies
+    // when the selectors have an unsafe in-app callee (unrepresented formals).
+    let unsafe_chain = concat!(
+        "class UnsafeFormals\n",
+        "  def foo((a, b)); self; end\n",
+        "  def bar((a, b)); :bar; end\n",
+        "end\n",
+    );
+    for (target, src) in [
+        (BuildTarget::Go, source.to_string()),
+        (BuildTarget::Rust, source.to_string()),
+        (BuildTarget::Ruby, format!("{source}{unsafe_chain}")),
+        (BuildTarget::Spinel, format!("{source}{unsafe_chain}")),
+    ] {
+        let mut app = ingest_app_from_tree(HashMap::from([(
+            PathBuf::from("app/lib/a_chain.rb"),
+            src.as_bytes().to_vec(),
+        )]))
+        .expect("ingest");
+        let lower = roundhouse::session::analyze_and_lower_for(&mut app, target);
+        // Check lowering alone (the path `build_archives` relies on without `analyze::diagnose`).
+        let lower_kw: Vec<_> = lower
+            .iter()
+            .filter(|d| {
+                matches!(
+                    &d.kind,
+                    DiagnosticKind::Unsupported { construct, .. }
+                        if construct.as_str() == "keyword splat into full argument forwarding"
+                )
+            })
+            .collect();
+        assert_eq!(lower_kw.len(), 2, "{target:?} lowering-only expected 2 chained refusals: {lower_kw:?}");
+        assert_ne!(lower_kw[0].span.end, lower_kw[1].span.end, "{target:?} spans must differ in end: {lower_kw:?}");
+
+        let mut diags = diagnose(&app);
+        diags.extend(lower);
+        roundhouse::analyze::dedup_keyword_refusals(&mut diags);
+        let (_, emit_diags) = roundhouse::emit::diagnostics::scope(|| {
+            target_files(&app, roundhouse::fixtures::real_blog(), target)
+        });
+        diags.extend(emit_diags);
+        let refusals: Vec<_> = diags
+            .iter()
+            .filter(|d| {
+                matches!(
+                    &d.kind,
+                    DiagnosticKind::Unsupported { construct, .. }
+                        if construct.as_str() == "keyword splat into full argument forwarding"
+                )
+            })
+            .collect();
+        assert_eq!(
+            refusals.len(),
+            2,
+            "{target:?}: expected 2 refusals for chained calls (one per site), got {}: {refusals:?}",
+            refusals.len()
+        );
+        assert_ne!(refusals[0].span.end, refusals[1].span.end, "{target:?}: {refusals:?}");
+    }
+
+    // Roda skips post-analyze lowering and `analyze::diagnose`, so
+    // `target_files` must still report both chained sites.
+    let roda_app = ingest_app_from_tree(HashMap::from([(
+        PathBuf::from("app/lib/a_chain.rb"),
+        source.as_bytes().to_vec(),
+    )]))
+    .expect("ingest");
+    let (_, roda_diags) = roundhouse::emit::diagnostics::scope(|| {
+        target_files(&roda_app, roundhouse::fixtures::real_blog(), BuildTarget::Roda)
+    });
+    let roda_kw: Vec<_> = roda_diags
+        .iter()
+        .filter(|d| {
+            matches!(
+                &d.kind,
+                DiagnosticKind::Unsupported { construct, .. }
+                    if construct.as_str() == "keyword splat into full argument forwarding"
+            )
+        })
+        .collect();
+    assert_eq!(roda_kw.len(), 2, "Roda must keep both chained refusals: {roda_kw:?}");
+    assert_ne!(roda_kw[0].span.end, roda_kw[1].span.end, "Roda spans must differ: {roda_kw:?}");
 }
 
 #[test]

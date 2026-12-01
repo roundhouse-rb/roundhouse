@@ -131,7 +131,8 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sti_subclass_names: Vec<ClassId>,
     /// The per-column Dirty methods a module the model includes sends (Devise's `DirtyTrackingNewMethods`'
-    /// `will_save_change_to_email?`): run on the model, they are its own demand.
+    /// `will_save_change_to_email?`): run on the model, they are its own demand. Also the ones a library class
+    /// sends that name one of the model's columns, as on a record it was handed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mixin_sends: Vec<Symbol>,
 

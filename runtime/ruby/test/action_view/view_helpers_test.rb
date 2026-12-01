@@ -787,4 +787,11 @@ class ViewHelpersTest < Minitest::Test
     assert_equal %(g <&">), merged
     assert_equal %( class="g &lt;&amp;&quot;&gt;"), ViewHelpers.render_attrs({ class: merged })
   end
+
+  # Builder 3.3 replaces a character XML cannot carry with U+FFFD before escaping (`XChar.encode`).
+  def test_builder_escapes_replace_characters_xml_cannot_carry
+    assert_equal "t\uFFFDx\ty\n", ViewHelpers.builder_text("t\u0001x\ty\n")
+    assert_equal "v\uFFFD&quot;&lt;", ViewHelpers.builder_attr("v\u0002\"<")
+    assert_equal "plain", ViewHelpers.builder_text("plain")
+  end
 end

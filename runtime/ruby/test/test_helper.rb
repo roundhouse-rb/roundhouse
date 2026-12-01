@@ -116,6 +116,7 @@ require "action_controller/conditional_get"
 # touches it, which is exactly how far the coverage went until campfire
 # needed a session cookie.
 require "action_controller/message_verifier"
+require "action_controller/application_message_verifier"
 # …and what it keys off: `Rails.application.secret_key_base`.
 require "rails"
 # `rate_limit`'s counter (rate_limiter_test.rb): over `Rails.cache`,

@@ -4456,6 +4456,15 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
         .filter(|lc| lc.includes.iter().any(|i| i.0.as_str() == "RouteHelpers"))
         .map(|lc| lc.name.0.clone())
         .collect();
+    URL_OPTION_CLASSES.with(|c| {
+        *c.borrow_mut() = app
+            .library_classes
+            .iter()
+            .filter(|lc| url_helper_classes.contains(&lc.name.0))
+            .filter(|lc| lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "default_url_options"))
+            .map(|lc| lc.name.0.clone())
+            .collect()
+    });
     let helper_ivars = helper_read_ivars(app);
     let view_ivars = view_assigned_ivars(app);
     // Instance-method names the app defines anywhere that collide with a
@@ -5254,6 +5263,11 @@ fn strip_to_s(e: &Expr) -> &Expr {
 }
 
 thread_local! {
+    /// The classes that singleton-include the route helpers and define their own `default_url_options`.
+    static URL_OPTION_CLASSES: std::cell::RefCell<crate::det::HashSet<Symbol>> = Default::default();
+}
+
+thread_local! {
     /// What each app helper `(module, method)` returns, when the walk can
     /// read it (`plain_text_helpers`), set per `apply_helper_lowering` run.
     static PLAIN_HELPERS: std::cell::RefCell<HashMap<(String, String), HelperReturn>> = Default::default();
@@ -5740,6 +5754,14 @@ fn rewrite_helper_calls(
                         expr.span,
                         ExprNode::Const { path: vec![Symbol::from("RouteHelpers")] },
                     ));
+                } else if named_url && URL_OPTION_CLASSES.with(|c| c.borrow().contains(&path[0])) {
+                    // Not the bare `_url` the request's origin grounds: the class's own `default_url_options` name the
+                    // host (lobsters' `Routes.user_url` is the configured domain, whatever host was asked).
+                    let ExprNode::Send { method, args, .. } = &*expr.node else { unreachable!() };
+                    let stem = method.as_str().strip_suffix("_url").expect("named_url").to_string();
+                    let owner = Expr::new(expr.span, ExprNode::Const { path: path.clone() });
+                    *expr = url_for_options_of(&stem, args.clone(), Some(owner));
+                    return;
                 } else if named_url {
                     let ExprNode::Send { recv, .. } = &mut *expr.node else { unreachable!() };
                     *recv = None;
@@ -6539,7 +6561,13 @@ fn calls_bare_url(e: &Expr, route_helpers: &crate::det::HashSet<Symbol>) -> bool
     found
 }
 
-fn url_for_own_options(stem: &str, mut args: Vec<Expr>) -> Expr {
+fn url_for_own_options(stem: &str, args: Vec<Expr>) -> Expr {
+    url_for_options_of(stem, args, None)
+}
+
+/// `url_for_options(RouteHelpers.<stem>_path(…), <owner>.default_url_options)`, the owner the enclosing class when
+/// `None`.
+fn url_for_options_of(stem: &str, mut args: Vec<Expr>, owner: Option<Expr>) -> Expr {
     let synth = |node: ExprNode| Expr::new(crate::span::Span::synthetic(), node);
     // The call's own `protocol:` over the class's (Rails merges the call's options over `default_url_options`); the
     // path helper renders no scheme.
@@ -6563,7 +6591,7 @@ fn url_for_own_options(stem: &str, mut args: Vec<Expr>) -> Expr {
         block: None,
         parenthesized: true,
     });
-    let mut options = synth(ExprNode::Send { recv: None, method: Symbol::from("default_url_options"), args: vec![], block: None, parenthesized: false });
+    let mut options = synth(ExprNode::Send { recv: owner, method: Symbol::from("default_url_options"), args: vec![], block: None, parenthesized: false });
     if !taken.is_empty() {
         options = synth(ExprNode::Send {
             recv: Some(options),

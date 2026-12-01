@@ -221,8 +221,8 @@ module ActiveRecord
     def self.optimizer_hints: (*String hints) -> Relation
     def self.eager_load: (*(Symbol | Hash[Symbol, Symbol | EagerFilter]) names) -> Relation
     def self.excluding: (*untyped records) -> Relation
-    def self.find_each: () { (Base) -> void } -> Relation
-    def self.find_in_batches: () { (Array[Base]) -> void } -> Relation
+    def self.find_each: (?order: Symbol) { (Base) -> void } -> Relation
+    def self.find_in_batches: (?batch_size: Integer, ?order: Symbol) { (Array[Base]) -> void } -> Relation
     def self.first_or_initialize: () -> Base
     def self.first!: () -> Base
     def self.second!: () -> Base
@@ -276,6 +276,7 @@ module ActiveRecord
     def self.paginate: (?(Integer | String | nil) num, ?page: (Integer | String | nil), ?per_page: (Integer | String | nil)) -> Relation
     def self.any?: () -> bool
     def self.none?: () -> bool
+    def _typed_store_stored: () -> Hash[String, String?]
     def _settle_held_columns: () -> nil
     def _note_hydrated: () -> void
     def _note_unloaded: (Hash[String, untyped] row) -> nil
@@ -332,6 +333,7 @@ module ActiveRecord
     def _take_unchanged_attributes: (Base row) -> Base
     def _columns_to_write: () -> Array[String]
     def attribute_was: (String name) -> untyped
+    def attribute_will_change!: (Symbol | String name) -> nil
     def clear_attribute_change: (String name) -> nil
     def clear_attribute_changes: (Array[String | Symbol] names) -> nil
     def restore_attribute!: (String name) -> nil

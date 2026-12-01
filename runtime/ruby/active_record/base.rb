@@ -611,8 +611,7 @@ module ActiveRecord
     # A `where` value on coded column `col` as the coder dumps it. Only a column `schema_coded_columns` names reaches
     # it, and a model with one overrides both, so this default never dumps.
     def self._coded_where_value(_col, _value)
-      dumped = nil
-      dumped
+      nil
     end
 
     # A `where` value on enum column `col` as its stored value. Only a
@@ -1261,11 +1260,15 @@ module ActiveRecord
       changes[name]
     end
 
-    # `clear_<col>_change` and `restore_<col>!`: nothing is ever pending
-    # here (see `changes_to_save`), so there is nothing to forget or
-    # write back. The ruby family's connection.rb reopen holds the real
-    # ones.
+    # `clear_<col>_change`, `restore_<col>!` and `<col>_will_change!`:
+    # nothing is ever pending here (see `changes_to_save`), so there is
+    # nothing to forget, write back or mark. The ruby family's
+    # connection.rb reopen holds the real ones.
     def clear_attribute_change(name)
+      nil
+    end
+
+    def attribute_will_change!(name)
       nil
     end
 

@@ -164,12 +164,17 @@ impl Server {
     /// making the server useless on any app larger than the demo fixture.
     /// Returns the recovered gaps so `diagnostics` can report the coverage
     /// hole rather than implying a clean bill of health.
-    fn analyze(&self) -> Result<(App, Vec<Diagnostic>, Vec<IngestError>, Analyzer), String> {
+    fn ingest(&self) -> Result<(App, Vec<Diagnostic>, Vec<IngestError>), String> {
         survey::activate();
         let (result, parse_diags) =
             crate::ingest::prism::scope(|| ingest_app(&self.root));
         let gaps = survey::drain();
-        let mut app = result.map_err(|e| format!("ingest failed: {e}"))?;
+        let app = result.map_err(|e| format!("ingest failed: {e}"))?;
+        Ok((app, parse_diags, gaps))
+    }
+
+    fn analyze(&self) -> Result<(App, Vec<Diagnostic>, Vec<IngestError>, Analyzer), String> {
+        let (mut app, parse_diags, gaps) = self.ingest()?;
         let mut analyzer = Analyzer::new(&app);
         analyzer.analyze(&mut app);
         Ok((app, parse_diags, gaps, analyzer))
@@ -489,27 +494,38 @@ impl Server {
             .ok_or_else(|| {
                 format!("unknown transpile target `{target_str}`; valid: {}", transpile_target_names())
             })?;
-        let (mut app, _, _, analyzer) = self.analyze()?;
-        // The wont-lower ledger reports gaps in what emitters actually
-        // consume, so mirror the transpile driver's post-analyze shared
-        // lowerings (this tool's App is its own copy; the source-shaped
-        // query tools each analyze afresh).
-        let _ = crate::lower::apply_post_analyze_lowerings(&mut app, analyzer.class_registry());
+        let (mut app, _, _) = self.ingest()?;
+        // Mirror `build_archives` and the CLI transpile driver: apply the
+        // target's pre-analysis settings (`native_library_keywords`, etc.)
+        // before analyzing and lowering. Roda works from ingest-shape IR and
+        // reports its keyword refusals in `project::target_files`; Futamura
+        // analyzes without post-analyze lowerings.
+        let lower_diags = match target {
+            BuildTarget::Roda => Vec::new(),
+            BuildTarget::Futamura => {
+                Analyzer::new(&app).analyze(&mut app);
+                Vec::new()
+            }
+            _ => crate::session::analyze_and_lower_for(&mut app, target),
+        };
 
         // Run lower+emit for the target inside the emit-diagnostic scope so
         // every unsupported-construct gap is collected (issue #28's sink).
-        let (_files, diags) =
+        let (_files, mut diags) =
             crate::emit::diagnostics::scope(|| project::target_files(&app, &self.root, target));
+        diags.extend(lower_diags);
+        crate::analyze::dedup_keyword_refusals(&mut diags);
         // A ruby-family target composes several emits over the same
         // models, so one unlowered declaration was reported once per
         // composition (five times for the guide's store). One line per
-        // construct, first occurrence's order.
+        // construct, keyed on full `(span, message)` so distinct chained
+        // calls sharing a start offset stay separate, first occurrence's order.
         let mut seen = crate::det::HashSet::default();
         let gaps: Vec<String> = diags
             .iter()
             .filter(|d| matches!(d.kind, DiagnosticKind::Unsupported { .. }))
+            .filter(|d| seen.insert((d.span, d.message.clone())))
             .map(|d| d.render(&app.sources))
-            .filter(|line| seen.insert(line.clone()))
             .collect();
 
         if gaps.is_empty() {
@@ -1108,5 +1124,208 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
         assert_eq!(rust.matches("validates :at, uniqueness:").count(), 1, "{rust}");
         assert!(!ruby.contains("uniqueness:"), "{ruby}");
+    }
+
+    #[test]
+    fn wont_lower_restores_library_keywords_like_the_cli() {
+        // A library-class method's optional keyword is flattened at ingest
+        // and restored for the Ruby family before lowering; `wont_lower`
+        // must lower the same app state the CLI does, so a `**` splat into
+        // it isn't reported as a gap on those targets.
+        let root = std::env::temp_dir().join(format!("roundhouse-mcp-kw-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let source = concat!(
+            "class Probe\n",
+            "  def self.accept(value: nil)\n",
+            "    value\n",
+            "  end\n",
+            "end\n",
+            "\n",
+            "class ProbeCaller\n",
+            "  def self.run(options)\n",
+            "    Probe.accept(**options)\n",
+            "  end\n",
+            "end\n",
+        );
+        for (path, body) in [
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+            ("app/lib/probe.rb", source),
+            ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
+        }
+        let server = Server { root: root.clone() };
+        let texts: Vec<(&str, String)> = ["ruby", "jruby", "spinel"]
+            .into_iter()
+            .map(|t| (t, text_of(&call(&server, "wont_lower", json!({ "target": t })))))
+            .collect();
+        std::fs::remove_dir_all(&root).ok();
+        for (label, text) in &texts {
+            assert!(
+                !text.lines().any(|l| l.contains("probe.rb:9:")),
+                "{label} reports the splat into a restored keyword as a gap: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn wont_lower_lists_keyword_forwarding_refusals_for_spinel_and_go() {
+        let root = std::env::temp_dir().join(format!("roundhouse-mcp-kw-fwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let source = concat!(
+            "class OtherInit\n",
+            "  def initialize(...)\n",
+            "    @x = 1\n",
+            "  end\n",
+            "end\n",
+            "\n",
+            "class ProbeError < StandardError\n",
+            "  def initialize\n",
+            "    opts = {}\n",
+            "    super(**opts)\n",
+            "  end\n",
+            "end\n",
+            "\n",
+            "class KwCaller\n",
+            "  def self.run(fn, opts)\n",
+            "    fn.call(**opts)\n",
+            "  end\n",
+            "end\n",
+            "\n",
+            "class CallFwd\n",
+            "  def call(...)\n",
+            "    :fwd\n",
+            "  end\n",
+            "end\n",
+        );
+        for (path, body) in [
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+            ("app/lib/a_super.rb", source),
+            ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
+        }
+        let server = Server { root: root.clone() };
+        let spinel = text_of(&call(&server, "wont_lower", json!({ "target": "spinel" })));
+        let ruby = text_of(&call(&server, "wont_lower", json!({ "target": "ruby" })));
+        let go = text_of(&call(&server, "wont_lower", json!({ "target": "go" })));
+        let roda = text_of(&call(&server, "wont_lower", json!({ "target": "roda" })));
+        let futamura = text_of(&call(&server, "wont_lower", json!({ "target": "futamura" })));
+        std::fs::remove_dir_all(&root).ok();
+
+        assert!(
+            futamura.contains("lowers cleanly"),
+            "futamura skips post-analyze lowerings and must not emit keyword refusals: {futamura}"
+        );
+        for (label, text) in [("spinel", &spinel), ("ruby", &ruby)] {
+            assert!(
+                !text.contains("lowers cleanly"),
+                "{label} must still refuse super(**opts): {text}"
+            );
+            assert_eq!(
+                text.lines().filter(|l| l.contains("a_super.rb:10:5:") && l.contains("keyword splat into full argument forwarding")).count(),
+                1,
+                "{label} missing or duplicated super refusal at 10:5: {text}"
+            );
+            assert_eq!(
+                text.lines().filter(|l| l.contains("a_super.rb:16:5:")).count(),
+                0,
+                "{label} must admit fn.call(**opts) at 16:5: {text}"
+            );
+        }
+        for (label, text) in [("go", &go), ("roda", &roda)] {
+            assert!(
+                !text.contains("lowers cleanly"),
+                "{label} must not report clean lowering: {text}"
+            );
+            assert_eq!(
+                text.lines().filter(|l| l.contains("a_super.rb:10:5:") && l.contains("keyword splat into full argument forwarding")).count(),
+                1,
+                "{label} missing or duplicated super refusal at 10:5: {text}"
+            );
+            assert_eq!(
+                text.lines().filter(|l| l.contains("a_super.rb:16:5:") && l.contains("keyword splat into full argument forwarding")).count(),
+                1,
+                "{label} missing or duplicated call refusal at 16:5: {text}"
+            );
+        }
+        assert_eq!(
+            go.lines().filter(|l| l.contains("a_super.rb:2:7:") && l.contains("full argument forwarding")).count(),
+            1,
+            "go missing OtherInit full forwarding refusal: {go}"
+        );
+        assert_eq!(
+            go.lines().filter(|l| l.contains("a_super.rb:21:7:") && l.contains("full argument forwarding")).count(),
+            1,
+            "go missing CallFwd full forwarding refusal: {go}"
+        );
+    }
+
+    #[test]
+    fn wont_lower_keeps_both_sites_of_chained_keyword_splat_calls() {
+        let root = std::env::temp_dir().join(format!("roundhouse-mcp-kw-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let source = concat!(
+            "class ChainForwarder\n",
+            "  def foo(...)\n",
+            "    self\n",
+            "  end\n",
+            "\n",
+            "  def bar(...)\n",
+            "    :bar\n",
+            "  end\n",
+            "end\n",
+            "\n",
+            "class ChainRunner\n",
+            "  def self.run(x, h)\n",
+            "    x.foo(**h).bar(**h)\n",
+            "  end\n",
+            "end\n",
+        );
+        for (path, body) in [
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+            ("app/lib/a_chain.rb", source),
+            ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
+        }
+        let server = Server { root: root.clone() };
+        for target in ["go", "roda"] {
+            let text = text_of(&call(&server, "wont_lower", json!({ "target": target })));
+            let count = text
+                .lines()
+                .filter(|l| l.contains("a_chain.rb:13:5:") && l.contains("keyword splat into full argument forwarding"))
+                .count();
+            assert_eq!(count, 2, "{target} must keep both chained sites (distinct span.end): {text}");
+        }
+        for target in ["ruby", "spinel", "futamura"] {
+            let text = text_of(&call(&server, "wont_lower", json!({ "target": target })));
+            assert!(
+                text.contains("lowers cleanly"),
+                "{target} must not emit keyword refusals for native-safe chained calls: {text}"
+            );
+        }
+        // When the chained selectors also have an unsafe in-app callee, Ruby
+        // and Spinel keep both chained refusals separate as well.
+        std::fs::write(
+            root.join("app/lib/a_chain.rb"),
+            format!("{source}class UnsafeFormals\n  def foo((a, b)); self; end\n  def bar((a, b)); :bar; end\nend\n"),
+        )
+        .unwrap();
+        for target in ["ruby", "spinel"] {
+            let text = text_of(&call(&server, "wont_lower", json!({ "target": target })));
+            let count = text
+                .lines()
+                .filter(|l| l.contains("a_chain.rb:13:5:") && l.contains("keyword splat into full argument forwarding"))
+                .count();
+            assert_eq!(count, 2, "{target} must keep both unsafe chained sites: {text}");
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 }

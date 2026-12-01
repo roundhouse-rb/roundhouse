@@ -334,9 +334,12 @@ module ActiveRecord
     def include?: (Base? record) -> bool
     def each: () { (Base) -> void } -> Relation
     def index_by: () { (Base) -> untyped } -> Hash[untyped, Base]
-    def find_each: () ?{ (Base) -> void } -> Relation
+    def find_each: (?order: Symbol) ?{ (Base) -> void } -> Relation
     def each_with_index: () ?{ (Base, Integer) -> void } -> (Relation | Enumerator[[Base, Integer], Array[Base]])
-    def find_in_batches: () { (Array[Base]) -> void } -> Relation
+    def find_in_batches: (?batch_size: Integer, ?order: Symbol) { (Array[Base]) -> void } -> Relation
+    def ensure_batch_order!: (Symbol) -> void
+    def batch_records: (Symbol) -> Array[Base]
+    def batch_query: (String) -> Array[Base]
     def in_batches: (?of: Integer, ?order: Symbol?) ?{ (Relation) -> void } -> Relation
     # `map`/`collect` return `untyped`, NOT `Array[untyped]`: the result's
     # element type is whatever the BLOCK returns, which this RBS has no

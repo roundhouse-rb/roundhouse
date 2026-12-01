@@ -113,7 +113,7 @@ fn typed_store_accessors_render_on_the_ruby_tree() {
     );
     assert!(
         user_src
-            .contains(r#"@settings = TypedStore.write(@settings, "prefers_color_scheme", value)"#),
+            .contains(r#"@settings = TypedStore.write(@settings, "prefers_color_scheme", value, { "prefers_color_scheme" => "system", "email_notifications" => false }, [])"#),
         "writer body must render the assign-back form: {user_src}",
     );
     // A BOOLEAN attr's writer is the coercion boundary: the settings
@@ -122,7 +122,7 @@ fn typed_store_accessors_render_on_the_ruby_tree() {
     // a lie — Rails casts here, and so do we.
     assert!(
         user_src.contains(
-            r#"TypedStore.write(@settings, "email_notifications", value.to_s != "0" && value.to_s != "" && value.to_s != "false")"#
+            r#"TypedStore.write(@settings, "email_notifications", value.to_s != "0" && value.to_s != "" && value.to_s != "false", { "prefers_color_scheme" => "system", "email_notifications" => false }, [])"#
         ),
         "boolean writer must cast rather than store the form value verbatim: {user_src}",
     );
@@ -158,6 +158,8 @@ fn the_store_column_reads_and_writes_as_a_hash() {
     s.string :timezone, blank: false, default: DEFAULT_TIMEZONE
     s.string :plan_name
     s.boolean :gift_cards_activated, default: false
+    s.integer :seats
+    s.integer :quota, default: "3"
   end
 
   def plan_name
@@ -182,10 +184,17 @@ shop.settings["plan_name"] = "plus"
 raise "write through #{shop.plan_name.inspect}" unless shop.plan_name == "plus"
 raise "cast bool" unless shop.gift_cards_activated == true
 raise "indifferent" unless shop.settings.fetch("gift_cards_activated") == true
+raise "default int #{shop.settings[:quota].inspect}" unless shop.settings[:quota] == 3
+shop.settings[:seats] = ""
+raise "blank int #{shop.settings[:seats].inspect}" unless shop.settings[:seats].nil?
+shop.settings[:seats] = "7"
+raise "cast int #{shop.settings[:seats].inspect}" unless shop.settings[:seats] == 7
 shop.save!
 again = Shop.find(shop.id)
 raise "persisted #{again.settings.to_h.inspect}" unless again.plan_name == "plus" && again.gift_cards_activated
 raise "to_h" unless again.settings.to_h["timezone"] == "Eastern Time (US & Canada)"
+ActiveRecord::Base.connection.execute("update shops set settings = '---\nseats: \"5\"\n' where id = #{shop.id}")
+raise "stored int #{Shop.find(shop.id).settings[:seats].inspect}" unless Shop.find(shop.id).settings[:seats] == 5
 puts "PASS"
 "#,
         )

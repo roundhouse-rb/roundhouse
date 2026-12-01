@@ -119,24 +119,11 @@ module ActionController
       return "" if value[tag_at - 2, 2] != "--"
       iv_at = tag_at - 2 - ENCODED_IV_LENGTH
       return "" if value[iv_at - 2, 2] != "--"
-      ct = strict_decode(value[0, iv_at - 2].to_s)
-      iv = strict_decode(value[iv_at, ENCODED_IV_LENGTH].to_s)
-      tag = strict_decode(value[tag_at, ENCODED_TAG_LENGTH].to_s)
+      ct = ActionController::MessageVerifier.strict_decode(value[0, iv_at - 2].to_s)
+      iv = ActionController::MessageVerifier.strict_decode(value[iv_at, ENCODED_IV_LENGTH].to_s)
+      tag = ActionController::MessageVerifier.strict_decode(value[tag_at, ENCODED_TAG_LENGTH].to_s)
       return "" if ct == "" || iv.bytesize != IV_SIZE || tag.bytesize != TAG_SIZE
       MessageDigest.aes_256_gcm_decrypt(key, iv, ct, tag)
-    end
-
-    # `Base64.strict_decode64`, which raises on anything but canonical
-    # base64; "" where it would raise. The runtime's own decoder skips
-    # what it does not recognize, so the decoded bytes are re-encoded and
-    # compared: only canonical text survives that. (The rescue is for the
-    # stdlib's decoder, which a CRuby tree may have loaded over it.)
-    def self.strict_decode(text)
-      bytes = Base64.strict_decode64(text)
-      return "" if Base64.strict_encode64(bytes) != text
-      bytes
-    rescue ArgumentError
-      ""
     end
   end
 end

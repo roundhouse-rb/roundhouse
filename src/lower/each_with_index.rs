@@ -125,7 +125,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
 /// `index = __with_index_i + offset` so the block body keeps reading
 /// the caller's name at the offset-adjusted value.
 fn inject_offset_binding(block: &mut Expr, offset: Expr, span: crate::span::Span) {
-    let ExprNode::Lambda { extra_params, params, body, .. } = &mut *block.node else {
+    let ExprNode::Lambda { extra_params, params, .. } = &*block.node else {
         return;
     };
     if !extra_params.is_empty() {
@@ -135,7 +135,10 @@ fn inject_offset_binding(block: &mut Expr, offset: Expr, span: crate::span::Span
         return;
     }
     let index_name = params[1].clone();
-    let tmp = unique_index_temp(params, body);
+    let tmp = unique_index_temp(block, &index_name);
+    let ExprNode::Lambda { params, body, .. } = &mut *block.node else {
+        return;
+    };
     params[1] = tmp.clone();
 
     let mut tmp_var = Expr::new(
@@ -194,53 +197,23 @@ fn inject_offset_binding(block: &mut Expr, offset: Expr, span: crate::span::Span
     }
 }
 
-/// Prefer `__with_index_i`. If the block already binds or reads that
-/// name, bump the suffix so the injected param does not shadow it.
-fn unique_index_temp(params: &[Symbol], body: &Expr) -> Symbol {
+/// Prefer `__with_index_i`. If the block uses that name anywhere, its own
+/// parameters included, bump the suffix so the injected param does not
+/// shadow it. The index parameter may keep its own name: the injected
+/// assignment then rebinds it inside the block.
+fn unique_index_temp(block: &Expr, index_name: &Symbol) -> Symbol {
+    unused_local("__with_index_i", |name| name != index_name.as_str() && super::uses_name(block, name))
+}
+
+/// `base`, then `base1`, `base2`, … until `taken` rejects none.
+pub(super) fn unused_local(base: &str, taken: impl Fn(&str) -> bool) -> Symbol {
     let mut n = 0usize;
     loop {
-        let name = if n == 0 {
-            "__with_index_i".to_string()
-        } else {
-            format!("__with_index_i{n}")
-        };
-        let taken = params
-            .iter()
-            .enumerate()
-            .any(|(i, p)| i != 1 && p.as_str() == name)
-            || mentions_local(body, &name);
-        if !taken {
+        let name = if n == 0 { base.to_string() } else { format!("{base}{n}") };
+        if !taken(&name) {
             return Symbol::from(name);
         }
         n += 1;
-    }
-}
-
-fn mentions_local(expr: &Expr, name: &str) -> bool {
-    fn walk_lvalue(lv: &LValue, name: &str) -> bool {
-        match lv {
-            LValue::Var { name: n, .. } => n.as_str() == name,
-            LValue::Ivar { .. } | LValue::Const { .. } => false,
-            LValue::Attr { recv, .. } => mentions_local(recv, name),
-            LValue::Index { recv, index } => {
-                mentions_local(recv, name) || mentions_local(index, name)
-            }
-        }
-    }
-    match &*expr.node {
-        ExprNode::Var { name: n, .. } => n.as_str() == name,
-        ExprNode::Assign { target, value } => {
-            walk_lvalue(target, name) || mentions_local(value, name)
-        }
-        _ => {
-            let mut found = false;
-            expr.node.for_each_child(&mut |child| {
-                if !found && mentions_local(child, name) {
-                    found = true;
-                }
-            });
-            found
-        }
     }
 }
 
@@ -431,5 +404,98 @@ mod tests {
             panic!("expected Lambda")
         }
         assert_eq!(params[1].as_str(), "__with_index_i1");
+    }
+
+    #[test]
+    fn offset_temp_avoids_a_local_the_block_assigns() {
+        let target = || LValue::Var { id: VarId(0), name: Symbol::from("__with_index_i") };
+        let op_assigned = Expr::new(
+            Span::synthetic(),
+            ExprNode::OpAssign { target: target(), op: crate::expr::OpAssignOp::Add, value: var("index") },
+        );
+        let multi_assigned = Expr::new(
+            Span::synthetic(),
+            ExprNode::MultiAssign { targets: vec![target()], value: var("index") },
+        );
+        for body in [op_assigned, multi_assigned] {
+            let each = send(Some(var("items")), "each", vec![], None);
+            let mut expr = send(Some(each), "with_index", vec![lit_int(1)], Some(lambda(&["item", "index"], body)));
+            rewrite(&mut expr);
+            let ExprNode::Send { method, block, .. } = &*expr.node else {
+                panic!("expected Send");
+            };
+            assert_eq!(method.as_str(), "each_with_index");
+            let ExprNode::Lambda { params, .. } = &*block.as_ref().unwrap().node else {
+                panic!("expected Lambda");
+            };
+            assert_eq!(params[1].as_str(), "__with_index_i1");
+        }
+    }
+
+    #[test]
+    fn offset_temp_avoids_a_method_the_block_calls_bare() {
+        let each = send(Some(var("items")), "each", vec![], None);
+        let called = send(None, "__with_index_i", vec![], None);
+        let mut expr = send(Some(each), "with_index", vec![lit_int(1)], Some(lambda(&["item", "index"], called)));
+        rewrite(&mut expr);
+        let ExprNode::Send { block, .. } = &*expr.node else {
+            panic!("expected Send");
+        };
+        let ExprNode::Lambda { params, .. } = &*block.as_ref().unwrap().node else {
+            panic!("expected Lambda");
+        };
+        assert_eq!(params[1].as_str(), "__with_index_i1");
+    }
+
+    fn index_param_after_offset(block: Expr) -> String {
+        let each = send(Some(var("items")), "each", vec![], None);
+        let mut expr = send(Some(each), "with_index", vec![lit_int(1)], Some(block));
+        rewrite(&mut expr);
+        let ExprNode::Send { block, .. } = &*expr.node else {
+            panic!("expected Send");
+        };
+        let ExprNode::Lambda { params, .. } = &*block.as_ref().unwrap().node else {
+            panic!("expected Lambda");
+        };
+        params[1].as_str().to_string()
+    }
+
+    #[test]
+    fn offset_temp_keeps_an_index_parameter_named_like_it() {
+        let target = LValue::Var { id: VarId(0), name: Symbol::from("__with_index_i") };
+        let op_assigned = Expr::new(
+            Span::synthetic(),
+            ExprNode::OpAssign { target, op: crate::expr::OpAssignOp::Add, value: var("item") },
+        );
+        for body in [op_assigned, var("__with_index_i")] {
+            assert_eq!(index_param_after_offset(lambda(&["item", "__with_index_i"], body)), "__with_index_i");
+        }
+    }
+
+    #[test]
+    fn offset_temp_avoids_the_block_parameter_pattern_bindings_and_defined_operands() {
+        let target = LValue::Var { id: VarId(0), name: Symbol::from("__with_index_i") };
+        let assigned = Expr::new(Span::synthetic(), ExprNode::Assign { target, value: var("item") });
+        let mut with_block_param = lambda(&["item", "index"], assigned);
+        let ExprNode::Lambda { block_param, .. } = &mut *with_block_param.node else {
+            panic!("expected Lambda");
+        };
+        *block_param = Some(Symbol::from("__with_index_i1"));
+        assert_eq!(index_param_after_offset(with_block_param), "__with_index_i2");
+
+        let pattern_bound = Expr::new(
+            Span::synthetic(),
+            ExprNode::MatchRequired {
+                value: var("item"),
+                pattern: crate::expr::MatchPattern::Bind { name: Symbol::from("__with_index_i") },
+            },
+        );
+        assert_eq!(index_param_after_offset(lambda(&["item", "index"], pattern_bound)), "__with_index_i1");
+
+        let queried = Expr::new(
+            Span::synthetic(),
+            ExprNode::Defined { operand: send(Some(var("__with_index_i")), "even?", vec![], None) },
+        );
+        assert_eq!(index_param_after_offset(lambda(&["item", "index"], queried)), "__with_index_i1");
     }
 }

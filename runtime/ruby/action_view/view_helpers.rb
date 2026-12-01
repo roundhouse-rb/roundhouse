@@ -147,9 +147,22 @@ module ActionView
 
     BUILDER_TEXT_PATTERN = /[&<>]/.freeze
 
-    def self.builder_text(s)
+    def self.builder_text(raw)
+      s = builder_xml_chars(raw)
       return s + "" unless s.include?("&") || s.include?("<") || s.include?(">")
       s.gsub(BUILDER_TEXT_PATTERN, BUILDER_TEXT_ESCAPES)
+    end
+
+    # Builder 3.3's `XChar.encode` ahead of either escape: a control
+    # character XML cannot carry (all but tab, newline and carriage return)
+    # is U+FFFD. No `match?` probe first (no portable match? emit, as in
+    # html_escape). Not the noncharacters U+FFFE and U+FFFF, which XChar
+    # replaces too: a `\u` class is no regex in every target's engine, and
+    # a String `gsub` does not transpile.
+    BUILDER_CONTROL_PATTERN = /[\x00-\x08\x0B\x0C\x0E-\x1F]/.freeze
+
+    def self.builder_xml_chars(s)
+      s.gsub(BUILDER_CONTROL_PATTERN, "\uFFFD")
     end
 
     # Builder's attribute escape (`_escape_attribute`): the text escape
@@ -165,7 +178,8 @@ module ActionView
 
     BUILDER_ATTR_PATTERN = /[&<>"\n\r]/.freeze
 
-    def self.builder_attr(s)
+    def self.builder_attr(raw)
+      s = builder_xml_chars(raw)
       return s + "" unless s.include?("&") || s.include?("<") || s.include?(">") || s.include?("\"") || s.include?("\n") || s.include?("\r")
       s.gsub(BUILDER_ATTR_PATTERN, BUILDER_ATTR_ESCAPES)
     end

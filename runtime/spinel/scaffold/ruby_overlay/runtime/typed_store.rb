@@ -30,17 +30,59 @@ module TypedStore
 
   # The stored value for `key`, or `default` when the hash carries no
   # entry (matching typed_store: an explicit stored nil stays nil).
+  # (an Array or Hash copied: the parse memo is shared by every record holding the same text, and the gem's TypedHash
+  # is each record's own)
   def self.read(serialized, key, default)
     h = parse(serialized)
-    h.key?(key) ? h[key] : default
+    return default unless h.key?(key)
+    value = h[key]
+    value.is_a?(Array) || value.is_a?(Hash) ? value.dup : value
+  end
+
+  # ActiveModel's Integer cast, as an `s.integer` writer takes a value: blank is nil, true and false 1 and 0.
+  def self.cast_integer(value)
+    return nil if value.nil?
+    return 1 if value == true
+    return 0 if value == false
+    return nil if value.is_a?(String) && value.strip.empty?
+    value.respond_to?(:to_i) ? value.to_i : nil
+  rescue StandardError
+    nil
+  end
+
+  # The gem's TypedHash over the stored text: the declared defaults in
+  # declaration order, then what is stored (a stored key keeps a
+  # default's place, another follows in stored order).
+  def self.normalized(serialized, defaults, integers = [])
+    h = {}
+    defaults.each { |k, v| h[k] = v }
+    parse(serialized).each do |k, v|
+      h[k] = if integers.include?(k)
+        cast_integer(v)
+      elsif v.is_a?(Array) || v.is_a?(Hash)
+        v.dup
+      else
+        v
+      end
+    end
+    h
   end
 
   # Returns the re-serialized store with `key` set — the caller
   # assigns it back to the column ivar.
-  def self.write(serialized, key, value)
-    h = parse(serialized).dup
+  def self.write(serialized, key, value, defaults = {}, integers = [])
+    h = normalized(serialized, defaults, integers)
     h[key] = value
     @cache_key = nil
+    YAML.dump(h)
+  end
+
+  # What the record saves: the TypedHash dumped, as the gem's attribute
+  # type serializes it on every save. An empty one over no text stays NULL (the gem's empty default), and over text
+  # (`--- {}`) is dumped as that text is.
+  def self.settle(serialized, defaults, integers = [])
+    h = normalized(serialized, defaults, integers)
+    return nil if h.empty? && serialized.to_s.strip.empty?
     YAML.dump(h)
   end
 
@@ -69,7 +111,12 @@ module TypedStore
     def []=(key, value)
       k = key.to_s
       cast = @record.__send__(:"__rh_#{@column}_cast", k, value)
-      @record.instance_variable_set(@ivar, TypedStore.write(serialized, k, cast))
+      defaults = {}
+      declared.each do |dk|
+        dv = @record.__send__(:"__rh_#{@column}_default", dk)
+        defaults[dk] = dv unless dv.nil?
+      end
+      @record.instance_variable_set(@ivar, TypedStore.write(serialized, k, cast, defaults))
       value
     end
 

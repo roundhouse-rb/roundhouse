@@ -953,6 +953,17 @@ class Routing(unittest.TestCase):
         # This is a toolchain test, not a framework-suite binary.
         self.assertNotIn("data_record_siblings", ci.SPINEL_TESTS)
 
+    def test_forwarding_native_paths_select_spinel_toolchain(self):
+        for path in [
+            "src/analyze/forwarding.rs",
+            "tests/support/forwarding_spinel_native.rs",
+            "tests/spinel_toolchain/forwarding_spinel_native.rs",
+        ]:
+            with self.subTest(path=path):
+                plan = ci.select([path])
+                self.assertIn("unit", plan["jobs"])
+                self.assertIn("spinel-toolchain", plan["jobs"])
+
     def test_role_and_shard_routes_select_the_native_toolchain_lane(self):
         for path in [
             "src/database.rs",

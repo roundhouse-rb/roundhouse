@@ -317,6 +317,18 @@ fn ac_message_verifier_test_passes_under_cruby() {
     );
 }
 
+/// `Rails.application.message_verifier(name)` and the
+/// `ActiveSupport::MessageVerifier` it answers, against tokens Rails
+/// minted. Ruby-family lanes only, like the cookie jar's verifier.
+#[test]
+#[ignore]
+fn as_message_verifier_test_passes_under_cruby() {
+    build_and_run(
+        Path::new("runtime/ruby/test/active_support/message_verifier_test.rb"),
+        "as_message_verifier",
+    );
+}
+
 /// `rate_limit`'s counter (`ActionController::RateLimiter` over
 /// `Rails::Cache#increment`). Ruby-family lanes only: the store is
 /// the shared runtime's, which the strict-target runtimes do not stage.
@@ -417,5 +429,14 @@ fn active_support_number_helper_test_passes_under_cruby() {
     build_and_run(
         Path::new("runtime/ruby/test/active_support/number_helper_test.rb"),
         "active_support_number_helper",
+    );
+}
+
+#[test]
+#[ignore]
+fn active_support_json_escape_test_passes_under_cruby() {
+    build_and_run(
+        Path::new("runtime/ruby/test/active_support/json_escape_test.rb"),
+        "active_support_json_escape",
     );
 }

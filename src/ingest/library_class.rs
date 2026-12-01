@@ -5041,7 +5041,7 @@ fn walk_decl_body_hosted<'pr>(
         // concern's hook (#2278): the wrapper extends it as well, and its body is walked with this body's own `def`
         // names (`walk_decl_body_hosted`), so the hoist keeps a colliding hook def in the block, as it does for
         // this body's own `included do`. The wrapper's `extend` is not the string's.
-        let (includes, string_include_spans, unknown_calls, methods) = match &concern_direct_defs {
+        let (wrapped, (includes, string_include_spans, string_statements, unknown_calls, methods)) = match &concern_direct_defs {
             Some(direct) => {
                 let prefix = "class RoundhouseClassEval\nextend ActiveSupport::Concern\n";
                 let wrapped = format!("{prefix}{source}\nend\n");
@@ -5059,14 +5059,14 @@ fn walk_decl_body_hosted<'pr>(
                 // As a class body's are: its `@x = …` statements are not class-body calls.
                 take_class_ivar_initializers(&mut walked.unknown_calls);
                 walked.unknown_calls.retain(|call| call.span.is_synthetic() || call.span.start >= prefix.len() as u32);
-                (walked.includes, walked.include_spans, walked.unknown_calls, walked.methods)
+                (wrapped, (walked.includes, walked.include_spans, walked.include_statements, walked.unknown_calls, walked.methods))
             }
             None => {
                 let wrapped = format!("class RoundhouseClassEval\n{source}\nend\n");
                 let (parsed, _) = super::prism::scope(|| super::ingest_library_classes(wrapped.as_bytes(), file));
                 let mut classes = parsed?;
                 let Some(class) = classes.pop() else { continue };
-                (class.includes, class.include_spans, class.unknown_calls, class.methods)
+                (wrapped, (class.includes, class.include_spans, class.include_statements, class.unknown_calls, class.methods))
             }
         };
         // The string's `included` blocks, at their offsets in it, and a span inside the loop's own for them and the
@@ -5103,8 +5103,13 @@ fn walk_decl_body_hosted<'pr>(
             out.include_statements = crate::dialect::include_statements::of_spans(&out.include_spans);
         }
         let mut id = crate::dialect::include_statements::fresh(&out.include_statements);
-        let string_ids = (string_include_spans.len() == includes.len())
-            .then(|| crate::dialect::include_statements::of_spans(&string_include_spans));
+        // The string's own statements: its record when it has one in step (a loop the string runs itself, whose
+        // statements all have that inner loop's span), else read from its spans.
+        let string_ids = if !string_statements.is_empty() && string_statements.len() == includes.len() {
+            Some(string_statements)
+        } else {
+            (string_include_spans.len() == includes.len()).then(|| crate::dialect::include_statements::of_spans(&string_include_spans))
+        };
         for (i, include) in includes.iter().enumerate() {
             if i > 0 && string_ids.as_ref().is_none_or(|ids| ids[i] != ids[i - 1]) {
                 id += 1;
@@ -5129,6 +5134,65 @@ fn walk_decl_body_hosted<'pr>(
             }
             e.node.for_each_child_mut(&mut mark_constants);
         }
+        // `alias_method :to, :from` at the string's top level naming a `def` the body wrote before the loop (#2278):
+        // the walked string doesn't have that `def`, so its walk left the call unread. Ruby copies the method as it
+        // stands at the loop, as `alias_method` in the body would; a `def` written after the loop isn't one yet. In a
+        // concern, only the body's own `def`s: a hook's are the includer's. The keyword `alias` is refused in the walk.
+        // Left unread as before: one not a statement of the string's own (in its `class << self`, the module's own
+        // singleton side, or its `class_methods do` or another nested body, not the includer's instances), one whose `from` could be a copy a loop made (loop copies sit after the body's `def`s, so
+        // which is latest isn't known here), and one naming a method the body defines after the loop, which replaces
+        // the alias in Ruby. One the body defined before the loop is replaced by the copy.
+        let receiver = if mode.is_class_side() { MethodReceiver::Class } else { MethodReceiver::Instance };
+        let top_level = string_top_level_starts(&wrapped);
+        let mut unknown_calls = unknown_calls;
+        unknown_calls.retain(|call| {
+            if in_hook(call.span) || call.decisions & crate::expr::SINGLETON_BODY != 0 || !top_level.contains(&call.span.start) {
+                return true;
+            }
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { return true };
+            if method.as_str() != "alias_method" {
+                return true;
+            }
+            let [to, from] = args.as_slice() else { return true };
+            let (ExprNode::Lit { value: crate::expr::Literal::Sym { value: to } }, ExprNode::Lit { value: crate::expr::Literal::Sym { value: from } }) =
+                (&*to.node, &*from.node)
+            else {
+                return true;
+            };
+            let own = |name: &str| concern_direct_defs.as_ref().is_none_or(|direct| direct.contains(name));
+            let eligible = |m: &MethodDef| {
+                m.name.as_str() == from.as_str() && m.receiver == receiver && !m.name_span.is_synthetic() && m.name_span.start < start
+            };
+            let Some(source) = out.methods.iter().rposition(eligible) else {
+                return true;
+            };
+            let loop_made = out.methods.iter().enumerate().any(|(at, m)| eligible(m) && from_eval.contains(&at));
+            let existing = out.methods.iter().position(|m| m.name.as_str() == to.as_str() && m.receiver == receiver);
+            // (not one this loop made: an earlier element's copy or `def` ran before this element's alias)
+            let replaced_later = existing.is_some_and(|at| {
+                let span = out.methods[at].name_span;
+                !from_eval.contains(&at) && (span.is_synthetic() || span.start >= start)
+            });
+            if !own(from.as_str()) || loop_made || replaced_later {
+                return true;
+            }
+            let mut copy = copy_aliased_method(&out.methods[source], to.as_str());
+            copy.name_span = at_loop;
+            // A loop's copy, as its `def`s are: a `def` of the name the string writes after it replaces it.
+            match existing {
+                Some(at) => {
+                    out.methods[at] = copy;
+                    if !from_eval.contains(&at) {
+                        from_eval.push(at);
+                    }
+                }
+                None => {
+                    from_eval.push(out.methods.len());
+                    out.methods.push(copy);
+                }
+            }
+            false
+        });
         out.unknown_calls.extend(unknown_calls.iter().map(|call| {
             let mut call = call.clone();
             call.span = if in_hook(call.span) { at_hook } else { at_loop };
@@ -5182,6 +5246,21 @@ fn unroll_class_eval_loops<'pr>(statements: Vec<ruby_prism::Node<'pr>>) -> (Vec<
         }
     }
     (kept, evaled)
+}
+
+/// The offsets of the statements a wrapped `class_eval` string runs at its own top level, in the wrapped text: a
+/// call the walk flattened out of a `class_methods do` or a nested module or class body is not one of them.
+fn string_top_level_starts(wrapped: &str) -> Vec<u32> {
+    super::prism::scope(|| {
+        let parsed = super::prism::parse_silent(wrapped.as_bytes());
+        let root = parsed.node();
+        let Some(class) = root.as_program_node().and_then(|p| p.statements().body().iter().find_map(|s| s.as_class_node())) else {
+            return Vec::new();
+        };
+        let Some(body) = class.body().and_then(|b| b.as_statements_node()) else { return Vec::new() };
+        body.body().iter().map(|stmt| stmt.location().start_offset() as u32).collect()
+    })
+    .0
 }
 
 /// Whether a module body extends ActiveSupport::Concern and runs a `class_eval` loop `unroll_class_eval_loops`

@@ -42,7 +42,23 @@ pub(super) fn emit_form_builder_inline(
     args: &[Expr],
     ctx: &ViewCtx,
 ) -> Vec<Expr> {
-    let (positional, opts) = split_args(args);
+    // Only where every option is an attribute: `select`'s `multiple:` / `include_blank:` take a literal `true`, so a
+    // merged conditional one would be dropped silently there.
+    let flatten = matches!(
+        kind,
+        FormBuilderMethod::TextField
+            | FormBuilderMethod::TextArea
+            | FormBuilderMethod::PasswordField
+            | FormBuilderMethod::HiddenField
+            | FormBuilderMethod::EmailField
+            | FormBuilderMethod::UrlField
+            | FormBuilderMethod::NumberField
+            | FormBuilderMethod::RangeField
+            | FormBuilderMethod::SearchField
+            | FormBuilderMethod::TelephoneField
+    );
+    let (positional, opts) = split_args(args, flatten);
+    let opts: Vec<(Expr, Expr)> = opts.into_iter().map(|(k, v)| (k, ground_merged(v, ctx))).collect();
     let out = match kind {
         FormBuilderMethod::Label => emit_label(
             positional.first().copied(),
@@ -365,11 +381,9 @@ fn emit_radio_button(
     });
     // Rails suffixes a radio's id with its VALUE (one input per choice,
     // ids must differ): `edit_user_user_prefers_color_scheme_dark`.
+    let name = if model_name.is_empty() { field_str.to_string() } else { format!("{model_name}[{field_str}]") };
     parts.push(InterpPart::Text {
-        value: format!(
-            " name=\"{model_name}[{field_str}]\" id=\"{}_",
-            super::field_id(&binding.id_prefix, model_name, field_str)
-        ),
+        value: format!(" name=\"{name}\" id=\"{}_", super::field_id(&binding.id_prefix, model_name, field_str)),
     });
     parts.push(InterpPart::Expr {
         expr: view_helpers_call("html_escape", vec![to_s(value.clone())]),
@@ -934,7 +948,7 @@ fn str_or_sym_lit(e: &Expr) -> Option<String> {
 /// story-form "Fetch Title" button). Blockless form only; no corpus
 /// site passes a block.
 pub(super) fn emit_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
-    let (positional, opts) = split_args(args);
+    let (positional, opts) = split_args(args, false);
     emit_button(positional.first().copied(), opts.as_slice(), ctx)
 }
 
@@ -971,7 +985,7 @@ pub(super) fn emit_button_tag_block(
     if !extra_params.is_empty() {
         return None;
     }
-    let (_positional, opts) = split_args(args);
+    let (_positional, opts) = split_args(args, false);
     let mut out =
         vec![accumulator_append_call(string_interp(button_open_parts(opts.as_slice())), ctx)];
     let inner = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
@@ -989,7 +1003,7 @@ pub(super) fn emit_button_tag_block(
 /// (messages' delete_all). The third positional is the checked
 /// EXPRESSION (`@filtered_tags.include?(tag.id)`) — a plain ternary.
 pub(super) fn emit_check_box_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
-    let (positional, opts) = split_args(args);
+    let (positional, opts) = split_args(args, false);
     let Some(name) = positional.first() else {
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     };
@@ -1085,7 +1099,7 @@ pub(super) fn emit_label_tag(
     block: Option<&Expr>,
     ctx: &ViewCtx,
 ) -> Option<Vec<Expr>> {
-    let (positional, opts) = split_args(args);
+    let (positional, opts) = split_args(args, false);
     let name = positional.first()?;
     let name_lit = match &*name.node {
         ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
@@ -1222,7 +1236,7 @@ pub(super) fn emit_form_builder_block_inline(
     if !extra_params.is_empty() {
         return None;
     }
-    let (positional, opts) = split_args(args);
+    let (positional, opts) = split_args(args, false);
     match kind {
         FormBuilderMethod::Button => {
             let mut out =
@@ -1823,7 +1837,7 @@ fn emit_hidden_field(
 /// the caller can pass them around without cloning. The trailing
 /// Hash, if present, is consumed for opts; everything before it is
 /// positional.
-fn split_args(args: &[Expr]) -> (Vec<&Expr>, Vec<(Expr, Expr)>) {
+fn split_args(args: &[Expr], flatten: bool) -> (Vec<&Expr>, Vec<(Expr, Expr)>) {
     let mut positional: Vec<&Expr> = Vec::new();
     let mut opts: Vec<(Expr, Expr)> = Vec::new();
     for a in args {
@@ -1833,10 +1847,96 @@ fn split_args(args: &[Expr]) -> (Vec<&Expr>, Vec<(Expr, Expr)>) {
                     opts.push((k.clone(), v.clone()));
                 }
             }
-            _ => positional.push(a),
+            _ => match merged_opts(a).filter(|_| flatten) {
+                Some(entries) => opts.extend(entries),
+                None => positional.push(a),
+            },
         }
     }
     (positional, opts)
+}
+
+/// A `merge`d branch's condition, at every depth a chained merge nests it, is a template condition, grounded as an
+/// `if`'s is (`q.present?`).
+fn ground_merged(v: Expr, ctx: &ViewCtx) -> Expr {
+    let ExprNode::If { cond, then_branch, else_branch } = &*v.node else { return v };
+    if !v.span.is_synthetic() {
+        return v;
+    }
+    let cond = super::predicates::rewrite_predicates(
+        &super::walker::rewrite_helpers_in_expr(cond, ctx),
+        &ctx.nullable_locals,
+        &ctx.reference_reads,
+        &ctx.nilable_scalar_reads,
+    );
+    let then_branch = ground_merged(then_branch.clone(), ctx);
+    let else_branch = ground_merged(else_branch.clone(), ctx);
+    Expr::new(v.span, ExprNode::If { cond, then_branch, else_branch })
+}
+
+/// `{ size: 40 }.merge(q.present? ? {} : { autofocus: "autofocus" })` (lobsters' search field) as one entry per key:
+/// a key the merged Hash sets on one branch only is that branch's value or the base's (nil when neither has it, which
+/// drops the attribute as Rails drops a nil option).
+/// The options a field reads as more than an attribute, which a conditional merge may not set.
+const CONDITIONAL_UNSAFE_KEYS: &[&str] = &[
+    "name", "id", "value", "type", "size", "maxlength", "index", "namespace", "multiple", "include_blank", "prompt",
+    "include_hidden", "checked", "data", "aria", "class", "skip_default_ids", "allow_method_names_outside_object",
+];
+
+fn merged_opts(e: &Expr) -> Option<Vec<(Expr, Expr)>> {
+    let ExprNode::Send { recv: Some(base), method, args, block: None, .. } = &*e.node else { return None };
+    if method.as_str() != "merge" || args.len() != 1 {
+        return None;
+    }
+    let mut entries: Vec<(Expr, Expr)> = match &*base.node {
+        ExprNode::Hash { entries, .. } => entries.clone(),
+        _ => merged_opts(base)?,
+    };
+    let sym = |k: &Expr| match &*k.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+        _ => None,
+    };
+    let hash = |h: &Expr| match &*h.node {
+        ExprNode::Hash { entries, .. } => entries.iter().map(|(k, v)| Some((sym(k)?, v.clone()))).collect::<Option<Vec<_>>>(),
+        _ => None,
+    };
+    let nil = || Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
+    let set = |entries: &mut Vec<(Expr, Expr)>, key: &Symbol, value: Expr| {
+        match entries.iter_mut().find(|(k, _)| sym(k).as_ref() == Some(key)) {
+            Some(entry) => entry.1 = value,
+            None => entries.push((lit_sym(key.clone()), value)),
+        }
+    };
+    let arg = &args[0];
+    if let Some(merged) = hash(arg) {
+        for (k, v) in merged {
+            set(&mut entries, &k, v);
+        }
+        return Some(entries);
+    }
+    let ExprNode::If { cond, then_branch, else_branch } = &*arg.node else { return None };
+    let (then_hash, else_hash) = (hash(then_branch)?, hash(else_branch)?);
+    let mut keys: Vec<Symbol> = Vec::new();
+    for (k, _) in then_hash.iter().chain(else_hash.iter()) {
+        if !keys.contains(k) {
+            keys.push(k.clone());
+        }
+    }
+    // Not a key the field reads as more than an attribute (a `name:` override, `size:` → cols/rows): absent and nil
+    // differ there, and a branch value cannot say which.
+    if keys.iter().any(|k| CONDITIONAL_UNSAFE_KEYS.contains(&k.as_str())) {
+        return None;
+    }
+    for key in keys {
+        let base_value = entries.iter().find(|(k, _)| sym(k).as_ref() == Some(&key)).map(|(_, v)| v.clone());
+        let side = |h: &[(Symbol, Expr)]| h.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).or_else(|| base_value.clone()).unwrap_or_else(nil);
+        let value = Expr::new(
+            Span::synthetic(),
+            ExprNode::If { cond: cond.clone(), then_branch: side(&then_hash), else_branch: side(&else_hash) },
+        );
+        set(&mut entries, &key, value);
+    }
+    Some(entries)
 }
 
 /// The ` name="..." id="..."` fragment for a form field. A resource form
@@ -2531,7 +2631,7 @@ fn rich_text_markup_read(binding: &FormBuilderBinding, field: Symbol) -> Expr {
 /// runtime refuses. Args split like a builder call: first non-Hash
 /// positional = label, first Hash = opts.
 pub(super) fn emit_submit_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
-    let (positional, opts) = split_args(args);
+    let (positional, opts) = split_args(args, false);
     let label_expr = positional
         .first()
         .copied()

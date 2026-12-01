@@ -75,7 +75,7 @@ pub fn apply_helper_kwarg_positional_lowering(app: &mut App) -> Vec<crate::diagn
     let instance_params = InstanceCallParams::new(app, constructors, &constructor_names);
     let class_params = library_class_call_params(app);
     owned::rewrite_library_classes(app, &mut diagnostics);
-    let _ = super::forwarding::apply_with_plans(app, &plans, &constructor_names);
+    super::forwarding::project_with_plans(app, &plans, &constructor_names);
     super::for_each_hook_body(app, &mut |expr| {
         constructor::refuse_keyword_splats(expr, &instance_params, &mut diagnostics);
     });

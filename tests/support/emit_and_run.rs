@@ -208,9 +208,21 @@ impl Overlay {
     /// `test/x_test.rb`, so `test_path` is the emitted path.
     pub fn run_spin_test(self, test_path: &str) -> Run {
         let (emitted, errors) = self.emit_tree(BuildTarget::Spinel);
-        let output =
-            Command::new("spin").args(["test", test_path]).current_dir(&emitted).output().expect("spawn spin");
-        Run::new(format!("spin test {test_path}"), emitted, errors, output)
+        // `spin test` answers success for a path it finds no file at, so a test the emit dropped would pass unrun.
+        let flat = Path::new("test").join(Path::new(test_path).file_name().expect("a test file path"));
+        let path = if emitted.join(test_path).is_file() {
+            test_path.to_string()
+        } else {
+            assert!(
+                emitted.join(&flat).is_file(),
+                "`{test_path}` is not in the emitted Spinel tree (nor `{}`), so `spin test` would run nothing: {}",
+                flat.display(),
+                emitted.display()
+            );
+            flat.display().to_string()
+        };
+        let output = Command::new("spin").args(["test", &path]).current_dir(&emitted).output().expect("spawn spin");
+        Run::new(format!("spin test {path}"), emitted, errors, output)
     }
 
     /// Emit, then run `script` against the booted app: `main.rb` is
@@ -608,6 +620,7 @@ impl Overlay {
             roundhouse::session::analyze_and_lower(&mut app)
         };
         let mut found: Vec<_> = ingest_diags.into_iter().chain(diagnose(&app)).chain(lower_diags).collect();
+        roundhouse::analyze::dedup_keyword_refusals(&mut found);
         // As the CLI does: a gem's code the app does not reach is no error of the emitted program.
         roundhouse::source_gem_shake::demote_unreached_gem_errors(&app, &mut found);
         // As the CLI does: what the target's runtime answers is no error of its tree.

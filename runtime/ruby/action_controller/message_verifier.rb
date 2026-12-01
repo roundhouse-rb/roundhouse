@@ -352,6 +352,19 @@ module ActionController
       MessageDigest.secure_compare(a, b)
     end
 
+    # `Base64.strict_decode64`, which raises on anything but canonical
+    # base64; "" where it would raise. The runtime's own decoder skips
+    # what it does not recognize, so the decoded bytes are re-encoded and
+    # compared: only canonical text survives that. (The rescue is for the
+    # stdlib's decoder, which a CRuby tree may have loaded over it.)
+    def self.strict_decode(text)
+      bytes = Base64.strict_decode64(text)
+      return "" if Base64.strict_encode64(bytes) != text
+      bytes
+    rescue ArgumentError
+      ""
+    end
+
     def self.digest_for(secret, salt, payload, sha1)
       digest_by_key(derive_key(secret, salt), payload, sha1)
     end

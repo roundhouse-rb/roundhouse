@@ -51,8 +51,13 @@ module RoundhouseJsonColumn
     Held.new(serialized, load(serialized))
   end
 
+  def self.hold_store(serialized, held)
+    return held if held && held.from.equal?(serialized)
+    Held.new(serialized, load_store(serialized))
+  end
+
   # The stored text a save writes. Each is the type's `changed_in_place?`: a json column compares the decoded value
-  # (a row's own spelling of the same JSON is no change), `serialize` compares the dump.
+  # (a row's own spelling of the same JSON is no change), `serialize` and `store` compare the dump.
   def self.settle(serialized, held)
     return serialized unless held && held.from.equal?(serialized)
     return serialized if load(serialized) == held.value
@@ -63,6 +68,16 @@ module RoundhouseJsonColumn
     return serialized unless held && held.from.equal?(serialized)
     return serialized if held.value.nil? || dump(held.value) == serialized
     held.from = dump(held.value)
+  end
+
+  # Not Rails' NULL for an empty Hash: the store's writer here writes `{}`, and an empty store over NULL is no change.
+  def self.settle_store(serialized, held)
+    return serialized unless held && held.from.equal?(serialized)
+    value = held.value
+    return serialized if serialized.nil? && value.empty?
+    dumped = dump_store(value)
+    return serialized if dumped == serialized
+    held.from = dumped
   end
 
   # `serialize :col, coder: Coder`: Rails' ColumnSerializer over the app's coder. A NULL reads `Coder.load(nil)` (a new

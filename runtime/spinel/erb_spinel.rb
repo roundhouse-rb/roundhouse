@@ -36,5 +36,10 @@ class ERB
     def self.html_escape(s)
       ActionView::ViewHelpers.html_escape(s.to_s)
     end
+
+    # ActiveSupport adds this one (core_ext/erb/util.rb); `to_s` as Rails' does.
+    def self.json_escape(s)
+      ActiveSupport.json_escape(s.to_s)
+    end
   end
 end

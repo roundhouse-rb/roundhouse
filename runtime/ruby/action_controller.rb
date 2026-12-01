@@ -28,6 +28,9 @@ require_relative "action_controller/current"
 # lives in the entry point instead leaves those lists to guess.
 require_relative "message_digest"
 require_relative "action_controller/message_verifier"
+# `Rails.application.message_verifier(name)`: ActiveSupport::MessageVerifier
+# over the primitives above.
+require_relative "action_controller/application_message_verifier"
 # `cookies.encrypted` and the session store: the verifier's envelope
 # under AES-256-GCM rather than an HMAC.
 require_relative "action_controller/message_encryptor"

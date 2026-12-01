@@ -1,0 +1,14 @@
+# Typing contract for application_message_verifier.rb beside this file.
+module ActiveSupport
+  class MessageVerifier
+    SHA1_HEX_LENGTH: Integer
+    @secret: String
+    def initialize: (String secret) -> void
+    def generate: (untyped value, ?purpose: (String | Symbol)?) -> String
+    def verified: (String? message, ?purpose: (String | Symbol)?) -> untyped
+    def verify: (String? message, ?purpose: (String | Symbol)?) -> untyped
+    def decode: (String encoded) -> String
+    def url_safe_as_strict: (String encoded) -> String
+    def inspect: () -> String
+  end
+end

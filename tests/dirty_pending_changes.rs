@@ -21,7 +21,12 @@ use roundhouse::emit::ruby;
 use roundhouse::ingest::ingest_app_from_tree;
 
 fn emit_user(model_src: &str) -> String {
-    let files: HashMap<PathBuf, Vec<u8>> = [
+    emit_user_beside(model_src, &[])
+}
+
+/// [`emit_user`] with more app files beside the model.
+fn emit_user_beside(model_src: &str, others: &[(&str, &str)]) -> String {
+    let mut files: HashMap<PathBuf, Vec<u8>> = [
         (
             PathBuf::from("db/schema.rb"),
             b"ActiveRecord::Schema.define do\n  create_table \"users\", force: :cascade do |t|\n    t.string \"username\", null: false\n    t.string \"email\", null: false\n    t.string \"about\"\n  end\nend\n".to_vec(),
@@ -30,6 +35,7 @@ fn emit_user(model_src: &str) -> String {
     ]
     .into_iter()
     .collect();
+    files.extend(others.iter().map(|(path, src)| (PathBuf::from(path), src.as_bytes().to_vec())));
     let mut app = ingest_app_from_tree(files).expect("ingest");
     roundhouse::session::analyze_and_lower(&mut app);
     ruby::emit_lowered_models(&app)
@@ -102,4 +108,26 @@ fn clear_change_and_restore_bang_are_synthesized_on_demand() {
     assert!(src.contains("def restore_email!"), "{src}");
     assert!(src.contains(r#"restore_attribute!("email")"#), "{src}");
     assert!(!src.contains("def clear_username_change"), "{src}");
+}
+
+/// `<col>_will_change!` is synthesized on demand and delegates to the
+/// runtime's name-taking `attribute_will_change!`.
+#[test]
+fn will_change_bang_is_synthesized_on_demand() {
+    let src = emit_user("class User < ApplicationRecord\n  def force\n    email_will_change!\n  end\nend\n");
+    assert!(src.contains("def email_will_change!"), "{src}");
+    assert!(src.contains(r#"attribute_will_change!("email")"#), "{src}");
+    assert!(!src.contains("def about_will_change!"), "{src}");
+}
+
+/// A plain class's send on a record it was handed is demand too, for the
+/// models that have the column it names.
+#[test]
+fn a_library_class_send_is_demand() {
+    let launcher = "class Launcher\n  def self.relaunch(user)\n    user.about_will_change!\n    user.title_changed?\n    user.save!\n  end\nend\n";
+    let src = emit_user_beside("class User < ApplicationRecord\nend\n", &[("app/models/launcher.rb", launcher)]);
+    assert!(src.contains("def about_will_change!"), "{src}");
+    assert!(src.contains(r#"attribute_will_change!("about")"#), "{src}");
+    assert!(!src.contains("def title_changed?"), "{src}");
+    assert!(!src.contains("def email_will_change!"), "{src}");
 }

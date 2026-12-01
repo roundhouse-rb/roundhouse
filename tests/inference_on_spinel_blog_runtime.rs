@@ -752,6 +752,13 @@ fn untyped_subexpressions_baseline() {
     // comments (1555): its helpers' `sql`, `start`, `quote` and `c`
     // parameters read as untyped on this RBS-less probe (+7, in
     // active_record/connection.rb); connection.rbs types them (#2443).
+    // MEASURED 1532 on `<col>_previously_was` for a column the last save
+    // did not change (1528): `_restore_after_rollback` reads its `kind`
+    // parameter two more times (+2), and `attribute_previously_was`
+    // indexes the replaced baseline with its `name` parameter, the read
+    // and its argument (+2), vars on this RBS-less probe (all in
+    // active_record/connection.rb); with connection.rbs the RBS-paired
+    // gate stays fully typed.
     const CEILING: usize = 1562;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,

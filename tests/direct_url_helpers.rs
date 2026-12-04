@@ -164,6 +164,42 @@ fn each_value_is_evaluated_exactly_once() {
 }
 
 #[test]
+fn a_single_query_key_is_written_without_a_list_of_pieces() {
+    // One key: the value tested once, then one interpolation after
+    // `?v=`. The list of pieces (an Array, its push, its join, and three
+    // concatenations) made nine objects a call on CRuby, where this makes
+    // two; campfire's sidebar calls `fresh_user_avatar_path` twenty times.
+    let src = helper_src(
+        &format!(
+            "{AVATAR_ROUTES}\n  direct :fresh_user_avatar do |user, options|\n    route_for :user_avatar, user.avatar_token, v: user.updated_at\n  end\n"
+        ),
+        "fresh_user_avatar_path",
+    );
+    for list_step in ["\"push\"", "\"join\"", "\"empty?\"", "Array"] {
+        assert!(!src.contains(list_step), "one key still builds a list ({list_step}):\n{src}");
+    }
+    assert!(src.contains("StringInterp"), "{src}");
+    assert!(src.contains("\"?v=\""), "the `?` and the key are one piece:\n{src}");
+    assert_eq!(src.matches("\"nil?\"").count(), 1, "{src}");
+    // The key is form-encoded as `Hash#to_query` encodes it.
+    let spaced = helper_src(
+        &format!(
+            "{AVATAR_ROUTES}\n  direct :fresh_user_avatar do |user, options|\n    route_for :user_avatar, user.avatar_token, \"a b&c\" => user.updated_at\n  end\n"
+        ),
+        "fresh_user_avatar_path",
+    );
+    assert!(spaced.contains("\"?a+b%26c=\""), "{spaced}");
+    // Two keys keep the list: each may be dropped on its own.
+    let two = helper_src(
+        &format!(
+            "{AVATAR_ROUTES}\n  direct :fresh_user_avatar do |user, options|\n    route_for :user_avatar, user.avatar_token, v: user.updated_at, size: options[:size]\n  end\n"
+        ),
+        "fresh_user_avatar_path",
+    );
+    assert!(two.contains("\"join\""), "{two}");
+}
+
+#[test]
 fn route_for_naming_an_unknown_route_is_left_alone() {
     // Emitting a call to a helper nobody defines would surface as a
     // mystery NameError; leaving it names the missing route instead.

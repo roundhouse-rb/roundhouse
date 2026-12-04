@@ -23659,6 +23659,8 @@ mod typed_store_rails;
 mod image_tag_split;
 #[path = "emit_and_run/relation_list_copies.rs"]
 mod relation_list_copies;
+#[path = "emit_and_run/route_query_one_key.rs"]
+mod route_query_one_key;
 #[path = "support/serialize_coder_where.rs"]
 mod serialize_coder_where_contract;
 #[path = "emit_and_run/serialize_coder_where.rs"]

@@ -218,6 +218,8 @@ require_relative "runtime/active_storage_previewer"
 require_relative "runtime/action_view_safe_buffer"
 # Set lookup, one regexp scan and appends for the attribute helpers.
 require_relative "runtime/action_view_helpers_cruby"
+# A control's id in one `tr` (the shared sanitize_to_id walks the name).
+require_relative "runtime/action_view_sanitize_to_id_cruby"
 # `sanitize` / `strip_tags` / `auto_link` on the REAL rails-html-sanitizer
 # (guarded — an app that never sanitizes boots without the gem, and the
 # shared runtime's scanner stands). AFTER the safe buffer: these return

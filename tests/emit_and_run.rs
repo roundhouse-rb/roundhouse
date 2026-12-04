@@ -173,6 +173,8 @@ mod callback_abort;
 mod dirty_clear_restore;
 #[path = "emit_and_run/job_argument_string_cruby.rs"]
 mod job_argument_string_cruby;
+#[path = "emit_and_run/sanitize_to_id_cruby.rs"]
+mod sanitize_to_id_cruby;
 #[path = "emit_and_run/attachment_preload_objects.rs"]
 mod attachment_preload_objects;
 #[path = "emit_and_run/sanitize_sql_cruby.rs"]

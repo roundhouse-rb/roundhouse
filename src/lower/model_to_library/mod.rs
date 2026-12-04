@@ -132,6 +132,27 @@ pub(crate) enum RuntimeRelation {
     Present,
 }
 
+/// The models a `prepend` reaches: in the model's body (a Concern the
+/// splice claimed, which the emit writes back, `analyze::model_prepends`)
+/// or from an initializer (`Article.prepend(Mod)`, `App::module_mixins`,
+/// which `lower::module_mixins` keeps only when its target is a model's
+/// exact name). The module answers ahead of the model's own methods, so a
+/// synthesized method that calls one of them may not reach the synthesized
+/// one.
+pub(crate) fn prepended_models(app: &crate::App) -> HashSet<ClassId> {
+    app.models
+        .iter()
+        .filter(|model| {
+            !crate::analyze::model_prepends(model).is_empty()
+                || app.module_mixins.iter().any(|mixin| {
+                    mixin.kind == crate::app::MixinKind::Prepend
+                        && mixin.target.as_str() == model.name.0.as_str()
+                })
+        })
+        .map(|model| model.name.clone())
+        .collect()
+}
+
 /// Probe bodies expose framework ownership hidden by source overrides,
 /// but register the ordinary production definitions for faithful typing.
 /// Selection bounds retained bodies, never registry or demand inputs.
@@ -209,6 +230,7 @@ pub fn lower_models_with_registry_params_and_views(
         models, schema, extra_class_infos, params_specs, &Default::default(), Materialization::Emit,
         FinderInputs::Scalar, false, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent,
         &crate::lower::view_to_library::PartialStems::of(views),
+        &Default::default(),
     )
 }
 
@@ -407,6 +429,7 @@ pub(crate) fn lower_models_inner(
         models, schema, extra_class_infos, params_specs, unfolded, materialization,
         finder_inputs, false, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent,
         &Default::default(),
+        &Default::default(),
     )
 }
 
@@ -423,6 +446,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     errors_readers: ErrorsReaders,
     runtime_relation: RuntimeRelation,
     partial_stems: &crate::lower::view_to_library::PartialStems,
+    prepended: &HashSet<ClassId>,
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
     // Every target's lowering holds a NOT NULL integer that `presence:`
     // checks unset until assigned, as Rails reads it nil until then.
@@ -433,7 +457,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     let mut classes: HashMap<ClassId, crate::analyze::ClassInfo> = HashMap::default();
     let _body_names = schema::share_model_body_names(models, &Default::default());
     for model in models {
-        let methods = build_methods_with_finder_inputs(model, models, schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems);
+        let methods = build_methods_with_finder_inputs(model, models, schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, prepended);
         let table = schema.tables.get(&model.table.0);
         // Register actual production definitions, even for unselected
         // models and when source overrides hide framework ownership.
@@ -452,7 +476,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                             if matches!(method.as_str(), "attr_accessor" | "attr_reader" | "attr_writer")),
                     _ => true,
                 });
-                let mut methods = build_methods_with_finder_inputs(&definitions, models, schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems);
+                let mut methods = build_methods_with_finder_inputs(&definitions, models, schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, prepended);
                 // Preserve original source inputs for late derivations
                 // (e.g. raw helpers) without treating them as framework
                 // claims. Both kinds traverse the canonical Arel/typer.
@@ -1420,7 +1444,7 @@ pub(crate) fn build_methods(
     schema: &Schema,
     params_specs: &crate::lower::controller_to_library::params::ParamsSpecs,
 ) -> Vec<MethodDef> {
-    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default())
+    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default(), &Default::default())
 }
 
 /// Return the instance method surface synthesized for a model, for ingest
@@ -1449,6 +1473,7 @@ fn build_methods_with_finder_inputs(
     errors_readers: ErrorsReaders,
     runtime_relation: RuntimeRelation,
     partial_stems: &crate::lower::view_to_library::PartialStems,
+    prepended: &HashSet<ClassId>,
 ) -> Vec<MethodDef> {
     // No-op outside an emit diagnostics scope, so the many direct
     // test callers of the lowering entries are unaffected.
@@ -1476,7 +1501,7 @@ fn build_methods_with_finder_inputs(
         let writable_fields =
             permitted_fields.map(|fields| writable_permit_fields(model, Some(table), fields));
         let permitted_fields = writable_fields.as_deref();
-        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect);
+        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, prepended.contains(&model.name));
         // Per-model Level-3 adapter primitives (`_adapter_find_by_id`, etc.)
         // — typed methods that go directly from SQL composition to typed
         // model instances over the `Sqlite` primitive surface. See

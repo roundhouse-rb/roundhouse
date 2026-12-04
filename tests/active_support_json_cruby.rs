@@ -108,7 +108,10 @@ escaped.each do |v|
   count += 1
 end
 # Fewer objects per call when there is nothing to escape (the copy, and what `gsub` allocates to make
-# it: two on Ruby 3.4 and 4.0); as many as before when there is.
+# it: two on Ruby 3.4 and 4.0). When there is, the split's own: for each character the document holds,
+# its pieces, their Array and the joined String, and nothing for a character it does not hold. That is
+# not always fewer than the shared `gsub` makes (on Ruby 4.0 one fewer for `{"k":"x & y"}`, two more for
+# `"<b>"`, five more for `"<b>&</b>"`): the split and join are kept for their time, a fifth of the gsub's.
 per_call = lambda do |encoder, v|
   200.times { encoder.(v) }
   before = GC.stat(:total_allocated_objects)
@@ -116,14 +119,17 @@ per_call = lambda do |encoder, v|
   (GC.stat(:total_allocated_objects) - before).fdiv(1000)
 end
 now = ->(v) { J.encode(v) }
+generated = ->(v) { J.encode_without_escape(v) }
 [{ "id" => 7, "name" => "Ada" }, "plain", [1, 2, 3]].each do |v|
   saved = per_call.(reference, v) - per_call.(now, v)
   raise "FAILED: #{v.inspect} saves #{saved} objects per call, want at least 1" unless saved > 0.8
   count += 1
 end
-[{ "k" => "x & y" }, "<b>"].each do |v|
-  saved = per_call.(reference, v) - per_call.(now, v)
-  raise "FAILED: #{v.inspect}, which has something to escape, differs by #{saved} objects per call" unless saved.abs < 0.2
+[{ "k" => "x & y" }, "<b>", "<b>&</b>", "<<<"].each do |v|
+  doc = J.encode_without_escape(v)
+  want = ["<", ">", "&"].sum { |c| doc.include?(c) ? doc.count(c) + 1 + 2 : 0 }
+  extra = per_call.(now, v) - per_call.(generated, v)
+  raise "FAILED: escaping #{v.inspect} costs #{extra} objects per call, want #{want}" unless (extra - want).abs < 0.2
   count += 1
 end
 puts "ALL OK #{count}"
@@ -133,7 +139,7 @@ puts "ALL OK #{count}"
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
-    assert!(stdout.contains("ALL OK 46"), "{stdout}");
+    assert!(stdout.contains("ALL OK 48"), "{stdout}");
 }
 
 /// The overlay looks for `<`, `>` and `&` without a regexp. The shared
@@ -192,4 +198,61 @@ puts "ALL OK #{count}"
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
     assert!(stdout.contains("ALL OK 23"), "{stdout}");
+}
+
+/// A document with `<`, `>` or `&` in it is cut at each of the three it
+/// holds and joined back with that character's escape: one `split` per
+/// character present, no `gsub`. The shared pass is a `gsub` with a Hash,
+/// which builds and looks up a String at every match: the nine fragment-key
+/// documents a campfire room page escapes (about 570 bytes, four tags each)
+/// took 27-34 us that way and 6 split and joined (Ruby 4.0.9). The answer is
+/// still the escaping pass's, for each character alone, all three, repeated,
+/// at either end of a String, beside non-ASCII text, in keys and in values,
+/// and at the very end of the document, where a String subclass's own
+/// `to_json` can leave one (a split that drops trailing empty pieces would
+/// lose it there).
+#[test]
+fn a_document_to_escape_is_split_at_each_character_it_holds() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+require "json"
+require_relative "runtime/ruby/json_builder"
+require_relative "runtime/ruby/active_support_ext"
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/active_support_json_cruby"
+J = ActiveSupport::JSON
+reference = ->(v) { JsonBuilder.escape_html_entities(J.encode_without_escape(v)) }
+count = 0
+values = ["<", ">", "&", "<<", ">>", "&&", "<>&", "&><", "a<b", "a>b", "a&b", "<b>&</b>", "x & y", "é<ü>日&本",
+          { "<k>" => "&" }, { "k" => "<div>x &amp; y</div>", "id" => 7 }, [1, ["<x>"], { "&" => [">"] }],
+          "<p>Zoë & co</p>", "plain", "é", ""]
+values += ["<", ">", "&"].map { |c| Class.new(String) { define_method(:to_json) { |*| "\"t\"#{c}" } }.new("t") }
+values.each do |v|
+  want = reference.(v)
+  got = J.encode(v)
+  raise "FAILED: #{v.inspect} encodes as #{got.inspect}, was #{want.inspect}" unless got == want
+  raise "FAILED: #{v.inspect} comes back in #{got.encoding}, was #{want.encoding}" unless got.encoding == want.encoding
+  raise "FAILED: #{v.inspect} comes back frozen" if got.frozen?
+  raise "FAILED: #{v.inspect} comes back as the same object twice" if got.equal?(J.encode(v))
+  count += 1
+end
+calls = Hash.new(0)
+tp = TracePoint.new(:c_call) { |t| calls[t.method_id] += 1 }
+# [value, the characters its document holds]
+[["a<b", 1], [{ "k" => "x & y" }, 1], ["<b>", 2], ["<<<", 1], ["<b>&</b>", 3], [{ "<k>" => "&" }, 3], ["plain", 0]].each do |v, held|
+  calls.clear
+  tp.enable { J.encode(v) }
+  gsubs = calls[:gsub] + calls[:gsub!] + calls[:sub] + calls[:sub!]
+  raise "FAILED: #{v.inspect} ran gsub/sub #{gsubs} times, want 0" unless gsubs.zero?
+  raise "FAILED: #{v.inspect} was split #{calls[:split]} times, want #{held}" unless calls[:split] == held
+  raise "FAILED: #{v.inspect} was joined #{calls[:join]} times, want #{held}" unless calls[:join] == held
+  count += 1
+end
+puts "ALL OK #{count}"
+"##;
+    let Some(output) = prerequisite::output_of(Command::new("ruby").args(["-e", script]).current_dir(root)) else {
+        return;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(stdout.contains("ALL OK 31"), "{stdout}");
 }

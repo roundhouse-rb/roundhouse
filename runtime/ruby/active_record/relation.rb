@@ -217,7 +217,17 @@ module ActiveRecord
       # `lock`'s clause (`FOR UPDATE`), after the LIMIT/OFFSET; "" for
       # none, and on SQLite, which takes none (connection.rb's `lock`).
       @lock_clause = ""
-      @shared_lists = false
+      # Which of the lists below `spawn` left shared with another relation
+      # (see `spawn`): the where clauses (with their columns and null
+      # flags), joins, orders, groups, havings, CTEs, includes, references.
+      @shared_wheres = false
+      @shared_joins = false
+      @shared_orders = false
+      @shared_groups = false
+      @shared_havings = false
+      @shared_ctes = false
+      @shared_includes = false
+      @shared_references = false
       @friendly = false
       # The record whose has_many this relation was built off, and the
       # association's name (`_inversed_from`); nil for any other relation.
@@ -405,15 +415,32 @@ module ActiveRecord
     # `visible.with_ordered_room.without_direct_rooms`) does not let
     # one branch's joins/orders/wheres pollute the other.
     #
-    # Copy-on-write: `clone` already shares the list objects. Mark both
-    # sides shared and copy the lists on the first mutating chain method
-    # instead of copying eight arrays on every scope entry. Accumulators
-    # are copied element-wise (no `Array#dup` — keep the element type
-    # the typer already knows); `@records` is shared until a chain
-    # method clears it, matching Rails' loaded-spawn contract.
+    # Copy-on-write, per list: `clone` already shares the list objects.
+    # Both sides mark every list shared, and a list is copied by the side
+    # that writes to it, just before the write (`own_wheres`, `own_orders`,
+    # …): every in-place write of a list goes through its owner, so no
+    # relation sees another's. A chain method copies only what it writes:
+    # `order` the orders, `where` the where clauses, `limit` nothing, where
+    # copying all ten lists on the first write made ten Arrays per step
+    # (campfire's sidebar takes 32 steps a request). Accumulators are
+    # copied element-wise (no `Array#dup` — keep the element type the
+    # typer already knows); `@records` is shared until a chain method
+    # clears it, matching Rails' loaded-spawn contract.
     def spawn
-      @shared_lists = true
+      share_lists
       clone
+    end
+
+    def share_lists
+      @shared_wheres = true
+      @shared_joins = true
+      @shared_orders = true
+      @shared_groups = true
+      @shared_havings = true
+      @shared_ctes = true
+      @shared_includes = true
+      @shared_references = true
+      nil
     end
 
     # A fork that queries again, as every Rails query method's is
@@ -426,9 +453,13 @@ module ActiveRecord
       fork
     end
 
+    # Every list copied, when any is still shared: for the chain methods
+    # that rework several lists at once (`merge!`, `or!`, `unscope`, …).
+    # Through `take_query_lists`, the copy every list's type is checked on
+    # (called here with this relation's own lists, it keeps their types).
     def own_lists
-      if @shared_lists
-        @shared_lists = false
+      if @shared_wheres || @shared_joins || @shared_orders || @shared_groups ||
+         @shared_havings || @shared_ctes || @shared_includes || @shared_references
         take_query_lists(
           @wheres,
           @where_cols,
@@ -442,6 +473,74 @@ module ActiveRecord
           @references,
           @scope_attributes
         )
+      end
+      self
+    end
+
+    # The where clauses, their columns and null flags are one list each but
+    # are written together (`push_where_cols`, `pop_where`).
+    def own_wheres
+      if @shared_wheres
+        @shared_wheres = false
+        @wheres = copy_string_list(@wheres)
+        @where_cols = copy_cols_list(@where_cols)
+        @where_null = copy_bool_list(@where_null)
+      end
+      self
+    end
+
+    def own_joins
+      if @shared_joins
+        @shared_joins = false
+        @joins = copy_string_list(@joins)
+      end
+      self
+    end
+
+    def own_orders
+      if @shared_orders
+        @shared_orders = false
+        @orders = copy_string_list(@orders)
+      end
+      self
+    end
+
+    def own_groups
+      if @shared_groups
+        @shared_groups = false
+        @groups = copy_string_list(@groups)
+      end
+      self
+    end
+
+    def own_havings
+      if @shared_havings
+        @shared_havings = false
+        @havings = copy_string_list(@havings)
+      end
+      self
+    end
+
+    def own_ctes
+      if @shared_ctes
+        @shared_ctes = false
+        @ctes = copy_string_list(@ctes)
+      end
+      self
+    end
+
+    def own_includes
+      if @shared_includes
+        @shared_includes = false
+        @includes = copy_symbol_list(@includes)
+      end
+      self
+    end
+
+    def own_references
+      if @shared_references
+        @shared_references = false
+        @references = copy_string_list(@references)
       end
       self
     end
@@ -460,6 +559,15 @@ module ActiveRecord
       @includes = copy_symbol_list(includes)
       @references = copy_string_list(references)
       @scope_attributes = copy_scope_attributes(attrs)
+      # Every list is this relation's own now.
+      @shared_wheres = false
+      @shared_joins = false
+      @shared_orders = false
+      @shared_groups = false
+      @shared_havings = false
+      @shared_ctes = false
+      @shared_includes = false
+      @shared_references = false
       self
     end
 
@@ -506,7 +614,6 @@ module ActiveRecord
     end
 
     def with_recursive!(ctes)
-      own_lists
       unload_records
       ctes.each do |name, parts|
         # Build the UNION list with pushes rather than `map.join`: the
@@ -514,6 +621,7 @@ module ActiveRecord
         # terminal would stay Ty::Var under RBS-seeded typing.
         sql_parts = []
         parts.each { |p| sql_parts << p.bound_sql }
+        own_ctes
         @ctes << "#{name} AS (#{sql_parts.join(" UNION ALL ")})"
       end
       self
@@ -574,8 +682,8 @@ module ActiveRecord
     # Equality predicates from `where(hash)` that a new record can carry.
     # Later keys win. Arrays / ranges / nested hashes / relations and
     # qualified `table.col` keys are filters only.
+    # No list is written: `@scope_attributes` is replaced, never changed.
     def merge_seedable_scope(hash)
-      own_lists
       hash.each do |key, val|
         next if val.is_a?(Hash) || val.is_a?(Array) || val.is_a?(Relation) || val.is_a?(Range)
         name = key.is_a?(Symbol) ? key.to_s : key.to_s
@@ -611,7 +719,6 @@ module ActiveRecord
     end
 
     def excluding_value!(val)
-      own_lists
       unload_records
       # Empty exclusion is a no-op (Rails). Never mark_null!: `NOT (1=0)`
       # is always true — sticky null would invert the relation.
@@ -678,7 +785,12 @@ module ActiveRecord
           @opaque_wheres = true
         end
       end
-      other.having_clauses.each { |h| @havings << h unless @havings.include?(h) }
+      other.having_clauses.each do |h|
+        unless @havings.include?(h)
+          own_havings
+          @havings << h
+        end
+      end
       merge_reference_names!(other)
       mark_null! if other.null_relation?
       @none = true if other.explicit_none?
@@ -724,7 +836,6 @@ module ActiveRecord
     # answer: it borrows a predicate and gives it back, so it has to
     # know whether there is one to pop. The chain methods ignore it.
     def add_condition(condition, args, negate)
-      own_lists
       unload_records
       return false if condition.nil?
       @hash_columns = []
@@ -753,6 +864,7 @@ module ActiveRecord
     end
 
     def push_where_cols(sql, cols, null_clause = false)
+      own_wheres
       @wheres << sql
       @where_cols << cols.map { |c| c }
       @where_null << null_clause
@@ -760,6 +872,7 @@ module ActiveRecord
     end
 
     def pop_where
+      own_wheres
       @where_null.pop
       @where_cols.pop
       @wheres.pop
@@ -993,9 +1106,9 @@ module ActiveRecord
     # cache is sorted into a new array, so the receiver of `order` keeps
     # its own rows and order.
     def order_parts!(parts)
-      own_lists
       # Rails drops a blank part: ancestry's `reorder(column, order)` passes a nil `order`.
       terms = parts.compact.map { |p| order_term(p) }
+      own_orders
       terms.each { |t| @orders << t }
       # `@orders` just changed `to_sql`, so any `cache_key`/`cache_version`
       # memo taken before this call is for the OLD ordering (roundhouse
@@ -1040,7 +1153,7 @@ module ActiveRecord
     end
 
     def order_sql!(fragment)
-      own_lists
+      own_orders
       @orders << fragment
       unload_records
       self
@@ -1082,8 +1195,9 @@ module ActiveRecord
 
     # Keeps a loaded cache for the in-memory resort, as `order` does.
     def reorder_parts!(parts)
-      own_lists
+      # A new list, this relation's own: no other list is written.
       @orders = []
+      @shared_orders = false
       @reordering = true
       order_parts!(parts)
     end
@@ -1372,13 +1486,13 @@ module ActiveRecord
     end
 
     def group_parts!(parts)
-      own_lists
       unload_records
       # Symbols qualify against this relation's table (Rails renders
       # `GROUP BY "tags"."id"`), so a grouped column stays unambiguous
       # once a join brings in a second table carrying the same column
       # name. Raw strings (expressions, pre-qualified columns) ride
       # verbatim.
+      own_groups
       parts.each do |p|
         @groups << (p.is_a?(Symbol) ? "#{@table}.#{p}" : p.to_s)
       end
@@ -1390,9 +1504,10 @@ module ActiveRecord
     end
 
     def having_args!(condition, args)
-      own_lists
       unload_records
-      @havings << substitute_binds(condition.to_s, args)
+      having = substitute_binds(condition.to_s, args)
+      own_havings
+      @havings << having
       self
     end
 
@@ -1429,10 +1544,12 @@ module ActiveRecord
     end
 
     def joins!(spec)
-      own_lists
       unload_records
       frag = join_fragment(spec)
-      @joins << frag unless @joins.include?(frag)
+      unless @joins.include?(frag)
+        own_joins
+        @joins << frag
+      end
       self
     end
 
@@ -1593,8 +1710,8 @@ module ActiveRecord
     end
 
     def include_names!(names)
-      own_lists
       unload_records
+      own_includes
       names.each { |n| @includes << n }
       self
     end
@@ -1628,8 +1745,8 @@ module ActiveRecord
     end
 
     def reference_names!(names)
-      own_lists
       unload_records
+      own_references
       names.each { |n| @references << n.to_s }
       self
     end
@@ -1640,7 +1757,12 @@ module ActiveRecord
 
     # Rails' `references_values |= other.references_values`, for `or`, `and` and `merge`.
     def merge_reference_names!(other)
-      other.reference_names.each { |n| @references << n unless @references.include?(n) }
+      other.reference_names.each do |n|
+        unless @references.include?(n)
+          own_references
+          @references << n
+        end
+      end
       nil
     end
 
@@ -1651,7 +1773,6 @@ module ActiveRecord
     end
 
     def merge!(other)
-      own_lists
       unload_records
       other.where_clauses.each do |w|
         push_where(w)
@@ -1681,7 +1802,12 @@ module ActiveRecord
       unless other.table_sql == @table
         raise NotImplementedError, "merge: the ordering of a relation on #{other.table_sql} cannot be applied to one on #{@table}"
       end
-      theirs.each { |o| @orders << o unless @orders.include?(o) }
+      theirs.each do |o|
+        unless @orders.include?(o)
+          own_orders
+          @orders << o
+        end
+      end
       nil
     end
 
@@ -1708,7 +1834,6 @@ module ActiveRecord
     # query with `unscope` (`beds.fallow`) is not carried onto this one.
     def merge_through_scope(other)
       return self if other.nil?
-      own_lists
       unload_records
       other.where_clauses.each do |w|
         push_where(w)
@@ -1720,7 +1845,10 @@ module ActiveRecord
         clauses = o.include?("(") || o.include?("'") ? [o] : o.split(",")
         clauses.each do |clause|
           term = qualify_order_term(clause.strip, other.table_sql)
-          @orders << term unless @orders.include?(term)
+          unless @orders.include?(term)
+            own_orders
+            @orders << term
+          end
         end
       end
       self
@@ -2714,6 +2842,7 @@ module ActiveRecord
         i += 1
       end
       if @orders.empty?
+        own_orders
         @orders << "#{@table}.#{@model.primary_key} DESC"
       else
         reversed = []
@@ -3607,14 +3736,18 @@ module ActiveRecord
       prior_limit = @limit
       @select_sql = nil
       @limit = 1
+      own_joins
       @joins << "INNER JOIN friendly_id_slugs ON friendly_id_slugs.sluggable_id = #{@table}.#{@model.primary_key}"
       push_where("friendly_id_slugs.sluggable_type = #{ActiveRecord.adapter.escape_value(@model.name)} AND friendly_id_slugs.slug = #{ActiveRecord.adapter.escape_value(id)}")
+      own_orders
       @orders << "friendly_id_slugs.id DESC"
       begin
         rows = load_records
       ensure
+        own_orders
         @orders.pop
         pop_where
+        own_joins
         @joins.pop
         @select_sql = prior_select
         @limit = prior_limit

@@ -23653,6 +23653,8 @@ mod typed_store_rails_contract;
 mod typed_store_rails;
 #[path = "emit_and_run/image_tag_split.rs"]
 mod image_tag_split;
+#[path = "emit_and_run/relation_list_copies.rs"]
+mod relation_list_copies;
 #[path = "support/serialize_coder_where.rs"]
 mod serialize_coder_where_contract;
 #[path = "emit_and_run/serialize_coder_where.rs"]

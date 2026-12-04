@@ -23651,6 +23651,8 @@ mod application_message_verifier_runs;
 mod typed_store_rails_contract;
 #[path = "emit_and_run/typed_store_rails.rs"]
 mod typed_store_rails;
+#[path = "emit_and_run/image_tag_split.rs"]
+mod image_tag_split;
 #[path = "support/serialize_coder_where.rs"]
 mod serialize_coder_where_contract;
 #[path = "emit_and_run/serialize_coder_where.rs"]

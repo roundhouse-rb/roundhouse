@@ -1,5 +1,6 @@
 # frozen_string_literal: true
-# CRuby-only ActiveRecord::Base extensions: `find_by!`, record equality, `sanitize_sql` in pieces.
+# CRuby-only ActiveRecord::Base extensions: `find_by!`, record equality, `sanitize_sql` in pieces,
+# error lists made on first read.
 #
 # Lives on the CRuby overlay, not shared runtime/ruby/active_record/base.rb:
 # the shared Base transpiles method-by-method into every target's model
@@ -109,9 +110,30 @@ module ActiveRecord
       end
     end
 
+    # Base's constructor without the two error lists: a record makes them when one is first read,
+    # as Rails' `errors` does (`@errors ||= Errors.new(self)`). A page builds many records it never
+    # validates, Campfire's room page about 130, and each made two empty Arrays. The shared body
+    # (base.rb) keeps them for the strict targets, whose `@errors` holds no nil; it stays reachable
+    # as `_shared_initialize`, so a test can hold the two to the same ivars.
+    alias_method :_shared_initialize, :initialize
+
+    def initialize(_attrs = {})
+      @id_previously_changed = false
+      @persisted = false
+      @destroyed = false
+    end
+
+    NO_ERROR_MESSAGES = [].freeze
+
     def errors
-      @errors = ErrorMessages.new(self, @errors) if @errors.instance_of?(Array)
+      e = @errors
+      return @errors = ErrorMessages.new(self, NO_ERROR_MESSAGES) if e.nil?
+      @errors = ErrorMessages.new(self, e) if e.instance_of?(Array)
       @errors
+    end
+
+    def error_details
+      @error_details ||= []
     end
   end
 end

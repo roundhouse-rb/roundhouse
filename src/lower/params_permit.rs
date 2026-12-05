@@ -6,10 +6,146 @@ use crate::ty::Ty;
 
 pub fn apply_params_permit_lowering(app: &mut App) {
     let lists = helper_filter_lists(&app.controllers);
+    let element_lists = element_list_helpers(&app.controllers);
     let none = HelperLists::default();
-    super::for_each_owned_hook_body(app, &mut |owner, body| {
-        rewrite(body, owner.and_then(|o| lists.get(o)).unwrap_or(&none))
-    });
+    // An instance method's body and parameter defaults only: in a singleton method (`def self.x`) the bare name
+    // calls the class's own method, which may answer anything.
+    for controller in &mut app.controllers {
+        let Some(helpers) = element_lists.get(&controller.name) else { continue };
+        let lists = lists.get(&controller.name).unwrap_or(&none);
+        for action in controller.actions_mut() {
+            let defaults = action.opt_params.iter_mut().map(|(_, d)| d);
+            for default in defaults.chain(action.kw_params.iter_mut().filter_map(|(_, d)| d.as_mut())) {
+                rewrite_helper_list_blocks(default, helpers, lists);
+            }
+            rewrite_helper_list_blocks(&mut action.body, helpers, lists);
+        }
+    }
+    super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, owner.and_then(|o| lists.get(o)).unwrap_or(&none)));
+}
+
+/// Per controller, the no-argument methods it has or inherits that answer a request list's permitted elements
+/// (`def items_params = params.require(:items).map { it.permit(:a).reverse_merge(b: 1) }`). Rails' elements are
+/// Parameters, which read a Symbol key as its String, so a caller's `items_params.each { |i| i[:a] }` reads the
+/// String keys the lowered elements hold. The nearest definition wins; a name a descendant defines as anything else,
+/// or that a module a descendant includes may define, is left out, as is every name of a controller that includes
+/// a module this pass cannot read.
+fn element_list_helpers(
+    controllers: &[crate::dialect::Controller],
+) -> crate::det::HashMap<crate::ident::ClassId, crate::det::HashSet<Symbol>> {
+    let by_name: crate::det::HashMap<&crate::ident::ClassId, &crate::dialect::Controller> =
+        controllers.iter().map(|c| (&c.name, c)).collect();
+    // Per controller, each name it or an ancestor defines, by the nearest definition: whether that one is a list.
+    let mut defs: crate::det::HashMap<&crate::ident::ClassId, crate::det::HashMap<Symbol, bool>> =
+        crate::det::HashMap::default();
+    for controller in controllers {
+        let mut names = crate::det::HashMap::default();
+        let mut current = Some(controller);
+        let mut depth = 0;
+        while let Some(c) = current
+            && depth < 32
+        {
+            for def in c.actions().collect::<Vec<_>>().into_iter().rev() {
+                let is_list = def.formal_params().is_empty() && def.block_param.is_none() && answers_element_list(&def.body);
+                names.entry(def.name.clone()).or_insert(is_list);
+            }
+            depth += 1;
+            current = c.parent.as_ref().and_then(|p| by_name.get(p).copied());
+        }
+        defs.insert(&controller.name, names);
+    }
+    let mut out = crate::det::HashMap::default();
+    for controller in controllers {
+        if includes_unread_module(controller) {
+            continue;
+        }
+        let helpers: crate::det::HashSet<Symbol> = defs[&controller.name]
+            .iter()
+            .filter(|(_, is_list)| **is_list)
+            .map(|(name, _)| name.clone())
+            .filter(|name| {
+                controllers.iter().filter(|d| descends_from(d, &controller.name, &by_name)).all(|d| {
+                    !includes_unread_module(d) && defs[&d.name].get(name).copied().unwrap_or(false)
+                })
+            })
+            .collect();
+        if !helpers.is_empty() {
+            out.insert(controller.name.clone(), helpers);
+        }
+    }
+    out
+}
+
+/// Whether a method body ends in `params.require(:list).map { |item| … }` whose block answers the element through
+/// its `permit` or `expect` (and calls that keep its keys).
+fn answers_element_list(body: &Expr) -> bool {
+    let tail = match &*body.node {
+        ExprNode::Seq { exprs } => match exprs.last() {
+            Some(last) => last,
+            None => return false,
+        },
+        _ => body,
+    };
+    let ExprNode::Send { recv: Some(r), method, block: Some(block), .. } = &*tail.node else { return false };
+    if !matches!(method.as_str(), "map" | "collect") || !is_required_list(r) {
+        return false;
+    }
+    let ExprNode::Lambda { params, body: block_body, .. } = &*block.node else { return false };
+    let Some(item) = params.first() else { return false };
+    // Another value the method or an element can answer (`return [{ kind: "x" }] if …`, `next row if …`) is not
+    // the element's, so its keys are not the String ones a caller is rewritten to read.
+    if assigns_local(block_body, item) || answers_elsewhere(body, false) || answers_elsewhere(block_body, true) {
+        return false;
+    }
+    let body = block_body;
+    let ret = match &*body.node {
+        ExprNode::Seq { exprs } => match exprs.last() {
+            Some(last) => last,
+            None => return false,
+        },
+        _ => body,
+    };
+    !matches!(&*ret.node, ExprNode::Var { .. }) && element_derived(ret, item)
+}
+
+/// Whether `e` holds a `return` (which answers for the method from inside a block too) or, for `block`, a `next`
+/// or `break` outside a block of its own (each answers for the block it ends).
+fn answers_elsewhere(e: &Expr, block: bool) -> bool {
+    match &*e.node {
+        ExprNode::Return { .. } => return true,
+        ExprNode::Next { .. } | ExprNode::Break { .. } if block => return true,
+        _ => {}
+    }
+    let block = block && !matches!(&*e.node, ExprNode::Lambda { .. });
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found |= answers_elsewhere(c, block));
+    found
+}
+
+/// `items_params.each { |item| … }` where `items_params` is one of `helpers`: the block reads an element of the
+/// list the helper answers, as `rewrite_element_block` reads one of `params.require(:items)`.
+fn rewrite_helper_list_blocks(expr: &mut Expr, helpers: &crate::det::HashSet<Symbol>, lists: &HelperLists) {
+    if helpers.is_empty() {
+        return;
+    }
+    expr.node.for_each_child_mut(&mut |c| rewrite_helper_list_blocks(c, helpers, lists));
+    let ExprNode::Send { recv: Some(r), method, block: Some(block), .. } = &mut *expr.node else { return };
+    if !ELEMENT_BLOCK_METHODS.contains(&method.as_str()) {
+        return;
+    }
+    let is_helper = matches!(&*r.node, ExprNode::Send { recv, method, args, block: None, .. }
+        if args.is_empty()
+            && helpers.contains(method)
+            && recv.as_ref().is_none_or(|s| matches!(&*s.node, ExprNode::SelfRef)));
+    if !is_helper {
+        return;
+    }
+    let ExprNode::Lambda { params, body, .. } = &mut *block.node else { return };
+    let Some(item) = params.first().cloned() else { return };
+    if assigns_local(body, &item) {
+        return;
+    }
+    rewrite_element_calls(body, &item, lists);
 }
 
 /// A controller's no-argument methods that answer a literal filter list, by name.
@@ -302,11 +438,55 @@ fn rewrite_element_calls(expr: &mut Expr, item: &Symbol, lists: &HelperLists) {
         }
         return;
     }
+    // A Hash the element answers through a call that keeps it Parameters (`item.permit(:a)`, `item.except(:a)`,
+    // `item.permit(:a).reverse_merge(b: 1)`): Rails' is indifferent, the lowered one String-keyed like the element.
+    // A Symbol-keyed Hash literal merged into it, or the keys a call names on it, are the String keys it holds.
+    let decisions = expr.decisions;
     let ExprNode::Send { recv: Some(r), method, args, block, .. } = &mut *expr.node else { return };
     if !matches!(&*r.node, ExprNode::Var { name, .. } if name == item) {
+        // A block (`fetch(:a) { … }`, `merge(b) { |k, x, y| … }`) leaves the receiver's keys what they are.
+        match method.as_str() {
+            // `item.permit(:a).reverse_merge(b: 1)`, which ingest writes as `{ b: 1 }.merge(item.permit(:a))`.
+            "merge"
+                if decisions & crate::expr::REVERSE_MERGE != 0
+                    && matches!(&*r.node, ExprNode::Hash { .. })
+                    && args.first().is_some_and(|a| element_derived(a, item)) =>
+            {
+                stringify_hash_keys(r);
+            }
+            // `Parameters#merge` takes no block (`def merge(other_hash)`), so Rails never runs one; with the merged
+            // keys now the receiver's String keys, `Hash#merge` would call it on the conflict, so it goes.
+            // `merge!` passes its block on (`@parameters.merge!(other_hash.to_h, &block)`) and keeps it.
+            "merge" if element_derived(r, item) => {
+                args.iter_mut().for_each(stringify_hash_keys);
+                *block = None;
+            }
+            "merge" | "merge!" | "reverse_merge" | "reverse_merge!" | "with_defaults" | "with_defaults!"
+                if element_derived(r, item) =>
+            {
+                args.iter_mut().for_each(stringify_hash_keys);
+            }
+            "except" | "slice" | "extract!" | "values_at" if element_derived(r, item) => {
+                let n = args.len();
+                stringify_sym_args(args, n)
+            }
+            "[]" | "fetch" | "key?" | "has_key?" | "include?" | "member?" | "dig" if element_derived(r, item) => {
+                let keys = if method.as_str() == "dig" { args.len() } else { args.len().min(1) };
+                stringify_sym_args(args, keys);
+            }
+            _ => {}
+        }
         return;
     }
     match method.as_str() {
+        // On the element itself: the keys it names are its String keys, and a Hash merged in joins them.
+        "except" | "slice" | "extract!" | "values_at" if block.is_none() => {
+                let n = args.len();
+                stringify_sym_args(args, n)
+            }
+        "merge" | "merge!" | "reverse_merge" | "reverse_merge!" | "with_defaults" | "with_defaults!" if block.is_none() => {
+            args.iter_mut().for_each(stringify_hash_keys);
+        }
         "permit" | "expect" if block.is_none() => {
             // `permit(*shared_fields, :x)`: Rails flattens the filters, so a splat of a literal list is that list.
             let ExprNode::Send { args, .. } = &*expr.node else { return };
@@ -822,6 +1002,72 @@ fn sym_name(e: &Expr) -> Option<String> {
     match &*e.node {
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
         _ => None,
+    }
+}
+
+/// Whether `e` answers the list element `item` as Rails' Parameters do, String-keyed in the emitted program: the
+/// element, its lowered `permit`/`expect` (`Params.allowed_scalars(item, …)`, `Params.filtered_values(item, …)`,
+/// `Params.require_key(…, "k")`), and a call that keeps a Parameters' keys on any of them (`except`, `slice`,
+/// `merge`, a reverse merge, their bang forms, `compact`). Not a block call: a `break` can answer another value.
+fn element_derived(e: &Expr, item: &Symbol) -> bool {
+    match &*e.node {
+        ExprNode::Var { name, .. } => name == item,
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. } => match method.as_str() {
+            "allowed_scalars" | "filtered_values" | "require_key"
+                if matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params") =>
+            {
+                args.first().is_some_and(|a| element_derived(a, item))
+            }
+            "merge" if e.decisions & crate::expr::REVERSE_MERGE != 0 && matches!(&*r.node, ExprNode::Hash { .. }) => {
+                literal_keyed(r) && args.first().is_some_and(|a| element_derived(a, item))
+            }
+            // A merged Hash whose keys are not all literals keeps what it holds, Symbol keys included. The bang forms
+            // answer the receiver, mutated (`Parameters#merge!` returns `self`); one with a block is not this arm.
+            "merge" | "reverse_merge" | "with_defaults" | "merge!" | "reverse_merge!" | "with_defaults!" => {
+                element_derived(r, item) && args.iter().all(|a| literal_keyed(a) || element_derived(a, item))
+            }
+            "except" | "slice" | "compact" | "compact_blank" => element_derived(r, item),
+            // Before the lowering: the element's own filter.
+            "permit" | "expect" => matches!(&*r.node, ExprNode::Var { name, .. } if name == item),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A Hash literal every key of which is a Symbol or String literal, so [`stringify_hash_keys`] leaves it String-keyed.
+fn literal_keyed(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Hash { entries, .. }
+        if entries.iter().all(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })))
+}
+
+/// A Hash literal's Symbol literal keys as the Strings they name. A keyword-argument Hash (`merge(kind: k)`) becomes
+/// a braced one, as a String key cannot be written bare.
+fn stringify_hash_keys(e: &mut Expr) {
+    let ExprNode::Hash { entries, kwargs } = &mut *e.node else { return };
+    let mut changed = false;
+    for (key, _) in entries.iter_mut() {
+        if let Some(name) = sym_name(key) {
+            *key = str_lit(key.span, name);
+            changed = true;
+        }
+    }
+    if changed {
+        *kwargs = false;
+        if let Some(Ty::Hash { key, value }) = &e.ty
+            && **key == Ty::Sym
+        {
+            e.ty = Some(Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: value.clone() });
+        }
+    }
+}
+
+/// The first `n` arguments' Symbol literals as the Strings they name.
+fn stringify_sym_args(args: &mut [Expr], n: usize) {
+    for key in args.iter_mut().take(n) {
+        if let Some(name) = sym_name(key) {
+            *key = str_lit(key.span, name);
+        }
     }
 }
 

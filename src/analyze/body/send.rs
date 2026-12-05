@@ -3395,7 +3395,7 @@ impl<'a> BodyTyper<'a> {
 
     /// A method the app adds by reopening `String`, or by including a
     /// module into it. Class methods do not answer `"text".foo`.
-    fn lookup_string_instance(&self, method: &Symbol) -> Option<Ty> {
+    pub(super) fn lookup_string_instance(&self, method: &Symbol) -> Option<Ty> {
         let mut stack = vec![ClassId(Symbol::from("String"))];
         let mut seen = std::collections::BTreeSet::new();
         while let Some(id) = stack.pop() {

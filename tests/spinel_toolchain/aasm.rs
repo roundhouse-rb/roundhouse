@@ -1,10 +1,9 @@
 use super::aasm_gem::{app, KNOWN_GAPS, SCRIPT};
 
-/// Beyond the Ruby lane's: the gem's `__send__` of a built name (aasm.rb's `binding_event`, which this app sets
-/// on no event), and `AASM::Persistence.require_persistence`'s `require` of `"#{type}_persistence"`, whose file the
-/// boot observation already put in the tree (the active_record one). This flow reaches neither as a run-time act.
-const SPINEL_GAPS: [&str; 2] = [
-    "dynamic send not supported (spinel): `__send__` calls a method whose name is built when it runs",
+/// Beyond the Ruby lane's: `AASM::Persistence.require_persistence`'s `require` of `"#{type}_persistence"`, whose
+/// file the boot observation already put in the tree (the active_record one). This flow does not reach it as a
+/// run-time act.
+const SPINEL_GAPS: [&str; 1] = [
     "require of a name built at run time not supported (spinel)",
 ];
 

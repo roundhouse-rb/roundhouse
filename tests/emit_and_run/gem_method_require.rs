@@ -76,3 +76,15 @@ fn the_spinel_emit_keeps_a_require_of_an_absent_gems_path_another_gem_ships() {
     assert!(zones.contains("require \"tzinfo/data\""), "{zones}");
     assert!(!zones.contains("cannot load such file -- tzinfo/data"), "{zones}");
 }
+
+/// A gem class whose constructor raises once its optional library's `require` is the `LoadError` (tzinfo's
+/// `RubyDataSource` without tzinfo-data) makes no instance, so its other methods, and the `require` of a path built
+/// at run time one of them makes, never run: they are not refused, and the constructor stops at its raise.
+#[test]
+fn the_spinel_emit_drops_the_methods_of_a_gem_class_its_constructor_never_makes() {
+    let (emitted, errors) = contract::app_with_sources().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let source = std::fs::read_to_string(emitted.join("app/models/shelf/printer_source.rb")).expect("printer_source.rb");
+    assert!(source.contains("raise LoadError.new(\"cannot load such file -- fancy_printer\")"), "{source}");
+    assert!(!source.contains("require_style") && !source.contains("@base"), "{source}");
+}

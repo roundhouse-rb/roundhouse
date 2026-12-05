@@ -209,3 +209,52 @@ pub fn app_with_shipped_absent_path() -> emit_and_run::Overlay {
         .write("app/models/article_box.rb", ARTICLE_BOX)
         .write("app/models/article_zones.rb", ARTICLE_ZONES)
 }
+
+/// tzinfo's `RubyDataSource` shape: a source whose constructor raises when the optional library does not load, and
+/// whose other methods `require` a path built at run time. A selector falls back when the constructor raises.
+pub const SHELF_SOURCES: &str = r#"module Shelf
+  class MissingPrinter < StandardError
+  end
+
+  class PrinterSource
+    def initialize
+      begin
+        require "fancy_printer"
+      rescue LoadError
+        raise MissingPrinter, "fancy_printer is not installed"
+      end
+      @base = "fancy_printer/styles"
+      require_style("plain")
+    end
+
+    def require_style(name)
+      require(File.join(@base, name))
+    end
+  end
+
+  module Sources
+    def self.pick
+      PrinterSource.new
+      "printer"
+    rescue MissingPrinter
+      "fallback"
+    end
+  end
+end
+"#;
+
+pub const ARTICLE_SOURCES: &str = "class ArticleSources\n  def self.picked\n    Shelf::Sources.pick\n  end\nend\n";
+
+pub const SOURCES_ASSERTIONS: &str = r#"got = ArticleSources.picked
+raise "picked #{got.inspect}" unless got == "fallback"
+puts "unconstructible source passed"
+"#;
+
+/// [`app`] with `Shelf::PrinterSource` and its selector in the gem.
+#[allow(dead_code)]
+pub fn app_with_sources() -> emit_and_run::Overlay {
+    with_gems(&["shelf"])
+        .write(GEM, &format!("{SHELF}{SHELF_SOURCES}"))
+        .write("app/models/article_box.rb", ARTICLE_BOX)
+        .write("app/models/article_sources.rb", ARTICLE_SOURCES)
+}

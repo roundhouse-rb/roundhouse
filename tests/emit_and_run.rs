@@ -325,6 +325,14 @@ mod array_excluding;
 mod array_excluding_runs;
 #[path = "emit_and_run/integer_query_find_by.rs"]
 mod integer_query_find_by;
+#[path = "emit_and_run/interpolated_constantize.rs"]
+mod interpolated_constantize;
+#[path = "support/interpolated_constantize_app.rs"]
+mod interpolated_constantize_app;
+#[path = "support/built_predicate_send_app.rs"]
+mod built_predicate_send_app;
+#[path = "emit_and_run/built_predicate_send.rs"]
+mod built_predicate_send;
 #[path = "emit_and_run/time_zone_default.rs"]
 mod time_zone_default;
 #[path = "emit_and_run/view_presence_url_encode.rs"]

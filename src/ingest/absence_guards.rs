@@ -455,6 +455,7 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
             walk(&mut m.body, &everywhere, probe, &gone, &unloadable);
         }
     }
+    unconstructible_classes(app, source_gem_classes);
     let gone = |written: &[&Symbol]| gone_in("", written);
     // A mixin's method spliced into a controller is a copy of the module's: one a source gem alone wrote decides its
     // `require`s as the original does. The walk below then finds nothing left to rewrite in it.
@@ -665,6 +666,53 @@ fn unreached_gated_classes(app: &mut App, source_gem_classes: &crate::det::HashS
         }
         for m in lc.methods.iter_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
             unreached(&mut m.body);
+        }
+    }
+}
+
+/// A source gem's class whose `initialize` raises on every path, once a `require` of a feature nothing provides is
+/// the LoadError it raises (tzinfo's `RubyDataSource` without tzinfo-data): `new` never answers an instance, so
+/// its other instance methods never run.
+fn unconstructible_classes(app: &mut App, source_gem_classes: &crate::det::HashSet<String>) {
+    fn exits(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Return { .. } | ExprNode::Retry | ExprNode::Next { .. } | ExprNode::Break { .. });
+        e.node.for_each_child(&mut |c| found |= exits(c));
+        found
+    }
+    fn raises(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Raise { .. } => true,
+            ExprNode::Send { recv: None, method, block: None, .. } => matches!(method.as_str(), "raise" | "fail"),
+            ExprNode::Seq { exprs } => exprs.iter().any(raises),
+            ExprNode::BeginRescue { body, rescues, .. } => raises(body) && rescues.iter().all(|r| raises(&r.body)),
+            _ => false,
+        }
+    }
+    let leaf = |name: &str| name.rsplit("::").next().unwrap_or(name).to_string();
+    let parents: crate::det::HashSet<String> = app.library_classes.iter().filter_map(|lc| lc.parent.as_ref().map(|p| leaf(p.0.as_str()))).collect();
+    for lc in app.library_classes.iter_mut() {
+        let name = lc.name.0.as_str();
+        // Not with a subclass: its own `initialize` may make an instance that runs these methods.
+        if lc.is_module || !source_gem_classes.contains(name) || parents.contains(&leaf(name)) {
+            continue;
+        }
+        let instance = |m: &crate::dialect::MethodDef| m.receiver == crate::dialect::MethodReceiver::Instance;
+        let mut inits = lc.methods.iter().filter(|m| instance(m) && m.name.as_str() == "initialize");
+        let (Some(init), None) = (inits.next(), inits.next()) else { continue };
+        if exits(&init.body) || !raises(&init.body) {
+            continue;
+        }
+        for m in lc.methods.iter_mut().filter(|m| instance(m)) {
+            if m.name.as_str() != "initialize" {
+                unreached(&mut m.body);
+                continue;
+            }
+            // Not left behind the raise: the tail calls the methods dropped here.
+            if let ExprNode::Seq { exprs } = &mut *m.body.node
+                && let Some(at) = exprs.iter().position(raises)
+            {
+                exprs.truncate(at + 1);
+            }
         }
     }
 }

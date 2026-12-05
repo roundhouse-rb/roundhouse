@@ -9,3 +9,11 @@ fn a_gems_method_body_require_of_an_absent_library_runs_natively() {
     run.assert_passes();
     assert!(run.stdout.contains("gem method require passed"), "{}", run.stdout);
 }
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn a_gem_class_its_constructor_never_makes_falls_back_natively() {
+    let run = contract::app_with_sources().run_spinel(contract::SOURCES_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("unconstructible source passed"), "{}", run.stdout);
+}

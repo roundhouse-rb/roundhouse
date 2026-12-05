@@ -436,7 +436,8 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
             && ![root.to_string(), root.replace('_', "-"), feature.replace('/', "-")].iter().any(|n| lock.version_of(n).is_some())
             // Under a standard-library root, the first segment (`Net`) is every `net-*` gem's namespace, so the
             // constant names no gem: the gem's name (net-http-persistent) or a file it ships decides.
-            && (under_ruby_root || index.owners(&as_constant.join("::")).is_empty())
+            // Nor a family's shared first word (`dry/inflector` under locked dry-core's `Dry`): only a gem of that name ships it.
+            && (under_ruby_root || index.owners_past_family_prefix(&as_constant.join("::")).is_empty())
             && !shipped(feature)
     };
     unreached_gated_classes(app, source_gem_classes, &absent);
@@ -841,5 +842,29 @@ mod tests {
         let body = |name: &str| format!("{:?}", class.methods.iter().find(|m| m.name.as_str() == name).expect(name).body);
         assert!(body("pretty!").contains("cannot load such file -- fancy_printer"), "{}", body("pretty!"));
         assert!(body("local_tag").contains("local_formatter") && !body("local_tag").contains("cannot load such file"), "{}", body("local_tag"));
+    }
+
+    const CRATE: &str = "module Shelf\n  class Crate\n    def self.inflector\n      require \"dry/inflector\"\n    end\n  end\nend\n";
+
+    /// A locked gem of a family (dry-core) does not ship another member's feature (`dry/inflector`): a gem's `require`
+    /// of it, when nothing locks dry-inflector, is the `LoadError` Ruby raises.
+    #[test]
+    fn a_family_member_s_feature_is_not_provided_by_another_member() {
+        let tree: crate::vfs::FileTree = [("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"), ("lib/shelf/crate.rb", CRATE)]
+            .into_iter()
+            .map(|(path, source)| (std::path::PathBuf::from(path), source.as_bytes().to_vec()))
+            .collect();
+        let mut app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+        let gem_file = super::super::sources::register(".roundhouse/source_gems/shelf-1.0.0/lib/shelf/crate.rb", CRATE);
+        let class = app.library_classes.iter_mut().find(|c| c.name.0.as_str() == "Shelf::Crate").expect("Shelf::Crate");
+        for m in &mut class.methods {
+            m.name_span.file = gem_file;
+        }
+        app.gem_lock = Some(crate::gems::Lockfile { specs: vec![("dry-core".to_string(), "1.2.0".to_string())], ..Default::default() });
+        let code = source_gem_code(&app);
+        mark(&mut app, &code, &|_| false, &[]);
+        let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "Shelf::Crate").expect("Shelf::Crate");
+        let body = format!("{:?}", class.methods.iter().find(|m| m.name.as_str() == "inflector").expect("inflector").body);
+        assert!(body.contains("cannot load such file -- dry/inflector"), "{body}");
     }
 }

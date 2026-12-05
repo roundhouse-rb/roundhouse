@@ -307,6 +307,15 @@ fn required_files<V: Vfs + ?Sized>(
                 }
             }
         }
+        // A feature handed to another library's loader (devise_invitable's `Devise.add_module :invitable, model:
+        // "devise_invitable/models"`, which Devise autoloads under `Devise::Models`): that file of this gem,
+        // loaded the first time its constant is read.
+        for feature in handed_features(&text) {
+            let path = normalize(&lib.join(if feature.ends_with(".rb") { feature } else { format!("{feature}.rb") }));
+            if path.starts_with(&lib) && vfs.exists(&path) && !vfs.is_dir(&path) {
+                pending.push((path, false));
+            }
+        }
         // ActiveSupport::Autoload's `autoload :Name` with no path (simple_form's `eager_autoload do autoload :FormBuilder
         // end`): the file its module's nesting and the name underscore to, which Rails' eager load reads at boot.
         for feature in active_support_autoloads(&text) {
@@ -763,6 +772,46 @@ fn built_autoload_dirs(text: &str) -> Vec<String> {
     defs.0.sort();
     defs.0.dedup();
     defs.0
+}
+
+/// The String literals a call on a constant passes, positionally or as a keyword's value (`Devise.add_module :invitable,
+/// model: "devise_invitable/models"`): features the receiver's library may load. Only relative, `..`-free paths.
+fn handed_features(text: &str) -> Vec<String> {
+    struct Calls(Vec<String>);
+    impl<'pr> ruby_prism::Visit<'pr> for Calls {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            let on_constant = node.receiver().is_some_and(|r| r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some());
+            let loads = matches!(node.name().as_slice(), b"require" | b"require_relative" | b"load" | b"autoload");
+            if on_constant && !loads && let Some(args) = node.arguments() {
+                let mut take = |n: &ruby_prism::Node<'_>| {
+                    if let Some(s) = n.as_string_node() {
+                        let text = String::from_utf8_lossy(s.unescaped()).into_owned();
+                        if text.contains('/') && !text.starts_with('/') && !text.contains("..") && !text.contains(char::is_whitespace) {
+                            self.0.push(text);
+                        }
+                    }
+                };
+                for arg in args.arguments().iter() {
+                    if let Some(hash) = arg.as_keyword_hash_node() {
+                        for element in hash.elements().iter() {
+                            if let Some(pair) = element.as_assoc_node() {
+                                take(&pair.value());
+                            }
+                        }
+                    } else {
+                        take(&arg);
+                    }
+                }
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let parsed = super::prism::parse_silent(text.as_bytes());
+    let mut calls = Calls(Vec::new());
+    ruby_prism::Visit::visit(&mut calls, &parsed.node());
+    calls.0.sort();
+    calls.0.dedup();
+    calls.0
 }
 
 /// `.` and `..` folded lexically; a `..` with nothing left to pop stays.

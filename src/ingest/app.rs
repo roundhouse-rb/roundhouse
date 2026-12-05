@@ -4055,10 +4055,11 @@ end
     // A feature an installed locked gem ships as `lib/<feature>.rb`, whatever the gem's name or namespace.
     let locked_gem_libs: Vec<PathBuf> = {
         let roots = crate::i18n::gems::gem_roots(vfs, dir);
+        // A gem taken from Git is Bundler's checkout of it (`bundler/gems/<repo>-<rev>`), not under `gems/`.
         app.gem_lock
             .iter()
-            .flat_map(|lock| lock.specs.iter())
-            .filter_map(|(name, version)| crate::i18n::gems::installed_gem(vfs, &roots, name, version))
+            .flat_map(|lock| lock.specs.iter().map(move |spec| (lock, spec)))
+            .filter_map(|(lock, (name, version))| crate::i18n::gems::installed_gem_locked(vfs, &roots, lock, name, version))
             .chain(path_gems.iter().cloned())
             .map(|gem| gem.join("lib"))
             .collect()

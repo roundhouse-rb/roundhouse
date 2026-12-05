@@ -59,6 +59,37 @@ fn a_gem_that_extends_a_compiled_gem_comes_with_it() {
     assert!(mentions(&emitted, "def self.loud(text)"), "the extending gem is not in the Spinel tree");
 }
 
+/// A gem that hands another gem's loader a feature of its own (devise_invitable's `Devise.add_module :invitable,
+/// model: "devise_invitable/models"`, which Devise autoloads under `Devise::Models`) has that file compiled:
+/// the constant the loader registers is defined there and nowhere else.
+#[test]
+fn a_feature_handed_to_a_compiled_gem_s_loader_is_compiled() {
+    let (emitted, errors) = auto_source_gem::overlay()
+        .edit("Gemfile.lock", "    greetings (1.0)\n      exclaim\n", "    greetings (1.0)\n      exclaim\n    greetings_loud (1.0)\n      greetings\n")
+        .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  greetings_loud\n")
+        .edit(
+            "vendor/bundle/ruby/3.4.0/gems/greetings-1.0/lib/greetings.rb",
+            "require \"greetings/card\"\n",
+            "require \"greetings/card\"\nrequire \"greetings/styles\"\n",
+        )
+        .write(
+            "vendor/bundle/ruby/3.4.0/gems/greetings-1.0/lib/greetings/styles.rb",
+            "module Greetings\n  module Styles\n    def self.add(name, path)\n      Styles.send(:autoload, name.to_s.capitalize.to_sym, path)\n    end\n  end\nend\n",
+        )
+        .write(
+            "vendor/bundle/ruby/3.4.0/gems/greetings_loud-1.0/lib/greetings_loud.rb",
+            "require \"greetings\"\n\nGreetings::Styles.add :loud, \"greetings_loud/style\"\n",
+        )
+        .write(
+            "vendor/bundle/ruby/3.4.0/gems/greetings_loud-1.0/lib/greetings_loud/style.rb",
+            "module Greetings\n  module Styles\n    module Loud\n      def self.apply(text)\n        text.upcase + \"!!\"\n      end\n    end\n  end\nend\n",
+        )
+        .edit("app/models/article.rb", "  def shouted_title\n", "  def styled_title\n    Greetings::Styles::Loud.apply(title)\n  end\n\n  def shouted_title\n")
+        .emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert!(mentions(&emitted, "def self.apply(text)"), "the handed feature's file is not in the Spinel tree");
+}
+
 /// A gem's bare read of a constant it defines only in another class is the
 /// NameError Ruby raises there, not an unsupported constant.
 #[test]

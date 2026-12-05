@@ -1321,6 +1321,16 @@ impl<'a> LockGemIndex<'a> {
     }
 
     pub(crate) fn owners(&self, constant_path: &str) -> Vec<&'a str> {
+        self.owners_with(constant_path, false)
+    }
+
+    /// As `owners`, but not a gem whose only claim is its name's first word, shared by a family of gems (dry-core's
+    /// `Dry`), when the constant goes on below it: `Dry::Inflector` is dry-inflector's, not every locked `dry-*` gem's.
+    pub(crate) fn owners_past_family_prefix(&self, constant_path: &str) -> Vec<&'a str> {
+        self.owners_with(constant_path, true)
+    }
+
+    fn owners_with(&self, constant_path: &str, past_family_prefix: bool) -> Vec<&'a str> {
         let path = constant_path.trim_start_matches("::");
         let head = path.split("::").next().unwrap_or("").to_ascii_lowercase();
         let under = |ns: &str| {
@@ -1337,7 +1347,18 @@ impl<'a> LockGemIndex<'a> {
             // an alternative is longer, exactly as in the original scan.
             let rank = if under(&entry.nested) {
                 (entry.nested.len(), true)
-            } else if let Some(ns) = entry.alternatives.iter().filter(|ns| under(ns)).max_by_key(|ns| ns.len()) {
+            } else if let Some(ns) = entry
+                .alternatives
+                .iter()
+                .filter(|ns| under(ns))
+                .filter(|ns| {
+                    !(past_family_prefix
+                        && entry.name.contains('-')
+                        && path.len() > ns.len()
+                        && ns.eq_ignore_ascii_case(&camelize(entry.name.split('-').next().unwrap_or_default())))
+                })
+                .max_by_key(|ns| ns.len())
+            {
                 (ns.len(), false)
             } else {
                 continue;
@@ -2105,6 +2126,19 @@ mod tests {
                 assert_eq!(index.owners(path), lock_gems_owning_constant(&lock, path), "{path:?}");
             }
         }
+    }
+
+    /// A family's shared first word is no claim on what goes on below it: with dry-core locked, `Dry::Inflector` is no
+    /// locked gem's (dry-inflector would be), while `Dry::Core` and a two-word alternative (`RailsSettings`) still are.
+    #[test]
+    fn a_family_s_first_word_claims_nothing_below_it() {
+        let specs = ["dry-core", "dry-configurable", "rails-settings-cached"].iter().map(|n| (n.to_string(), "1.0".to_string())).collect();
+        let lock = Lockfile { specs, ..Default::default() };
+        let index = LockGemIndex::new(&lock);
+        assert!(!index.owners("Dry::Inflector").is_empty(), "owners keeps its old answer");
+        assert!(index.owners_past_family_prefix("Dry::Inflector").is_empty());
+        assert_eq!(index.owners_past_family_prefix("Dry::Core::Constants"), vec!["dry-core"]);
+        assert_eq!(index.owners_past_family_prefix("RailsSettings::Base"), vec!["rails-settings-cached"]);
     }
 
     #[test]

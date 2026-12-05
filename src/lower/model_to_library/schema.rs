@@ -866,6 +866,23 @@ pub(super) fn push_schema_methods(
 
     // def attributes; { col: @col, ... } excluding id; end
     methods.push(synth_attributes(owner, table, model));
+    // def _attributes_snapshot; attributes; end — Dirty's baseline on the
+    // ruby family. The runtime's copies `attributes` so that an Array the
+    // record holds is not shared with it; the synthesized `attributes`
+    // builds a new Hash on every call, and with no array column nothing in
+    // it is the record's own, so the snapshot is that Hash: one per loaded
+    // row instead of two. A model with its own `attributes` keeps the copy,
+    // and so does one with an array column (`array_stored` is only ever set
+    // on an `array` one). A model below it inherits the method, so it keeps
+    // the copy too when such a model reads another table (a parent marked
+    // abstract whose name is also a table's) or defines its own `attributes`.
+    if runtime_relation == super::RuntimeRelation::Present
+        && !super::associations::model_defines_instance_method(model, &Symbol::from("attributes"))
+        && !table.columns.iter().any(|c| c.array)
+        && !descendant_keeps_the_snapshot_copy(model, models)
+    {
+        methods.push(synth_attributes_snapshot(owner));
+    }
     if let Some(settle) = synth_settle_held_columns(owner, table, model) {
         methods.push(settle);
     }
@@ -994,6 +1011,34 @@ pub fn shakeable_synthesized_names(table: &Table, model: &Model) -> Vec<Symbol> 
     names.push(Symbol::from("update!"));
     names.push(Symbol::from("attributes_before_type_cast"));
     names
+}
+
+fn synth_attributes_snapshot(owner: &ClassId) -> MethodDef {
+    let ret = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) };
+    let body = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: None, method: Symbol::from("attributes"), args: Vec::new(), block: None, parenthesized: false },
+        ),
+        ret.clone(),
+    );
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("_attributes_snapshot"),
+        receiver: MethodReceiver::Instance,
+        params: Vec::new(),
+        body,
+        signature: Some(fn_sig(Vec::new(), ret)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    }
 }
 
 fn synth_attributes_before_type_cast(owner: &ClassId, table: &Table) -> MethodDef {
@@ -3094,6 +3139,35 @@ fn guard_unless_nil(lookup: Expr, action: Expr) -> Expr {
             else_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
         },
     )
+}
+
+/// A model below `model` that would inherit its `_attributes_snapshot`
+/// shortcut where its Dirty baseline must stay the runtime's copy: one on
+/// another table (whose columns may hold an Array the record keeps), or with
+/// its own `attributes`.
+fn descendant_keeps_the_snapshot_copy(model: &Model, models: &[Model]) -> bool {
+    let attributes = Symbol::from("attributes");
+    models.iter().any(|m| {
+        descends_from(m, &model.name, models)
+            && (m.table != model.table || super::associations::model_defines_instance_method(m, &attributes))
+    })
+}
+
+/// Is `ancestor` on `m`'s superclass chain, through the app's models?
+fn descends_from(m: &Model, ancestor: &ClassId, models: &[Model]) -> bool {
+    let mut visited: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+    let mut parent = m.parent.clone();
+    while let Some(id) = parent {
+        if &id == ancestor {
+            return true;
+        }
+        if !visited.insert(id.clone()) {
+            return false;
+        }
+        let Some(next) = models.iter().find(|x| x.name == id) else { return false };
+        parent = next.parent.clone();
+    }
+    false
 }
 
 /// Not only the model's own: Rails routes `new(job: record)` through an ancestor's `belongs_to` writer too.

@@ -14725,6 +14725,10 @@ end
             // this query and the proxy's own cannot disagree about the
             // row shape; two typed hashes (attachment id, blob) rather
             // than one hash of rows so every value keeps its own type.
+            // What every proxy of the batch is given but its record's id
+            // is built once: the variants before the loop (Rails builds
+            // them once, on the attachment's reflection), the two names
+            // as frozen literals. Per record, the proxy alone.
             PreloadKind::Attached { attr, owner, variations, string_key } => {
                 let (key_list, to_key) = key_helpers(*string_key);
                 let _ = write!(
@@ -14744,8 +14748,9 @@ def self._preload_batch_{name}(records)
       blobs[rid] = ActiveStorage::Blob.from_row(row)
     end
   end
+  variants = {variations}
   records.each do |r|
-    att = ActiveStorage::Attached.new("{owner}", r.id, "{attr}", {variations})
+    att = ActiveStorage::Attached.new("{owner}".freeze, r.id, "{attr}".freeze, variants)
     found = att_ids[r.id]
     if found.nil?
       att._preload_row(0, nil)
@@ -14759,6 +14764,7 @@ end
 "#
                 );
             }
+            // The names frozen, as for one attachment above.
             PreloadKind::AttachedMany { attr, owner, string_key } => {
                 let (key_list, to_key) = key_helpers(*string_key);
                 let _ = write!(
@@ -14782,7 +14788,7 @@ def self._preload_batch_{name}(records)
     end
   end
   records.each do |r|
-    many = ActiveStorage::AttachedMany.new("{owner}", r.id, "{attr}")
+    many = ActiveStorage::AttachedMany.new("{owner}".freeze, r.id, "{attr}".freeze)
     found = rows_by[r.id]
     many._preload_rows(found.nil? ? [] : found)
     r._preload_{name}(many)

@@ -2879,9 +2879,11 @@ module ActiveRecord
       snap
     end
 
+    NO_TYPED_STORE_STORED = {}.freeze
+
     # A model with a typed_store column defines its own: the text each such column held as loaded.
     def _typed_store_stored
-      {}
+      NO_TYPED_STORE_STORED
     end
 
     # A model with a JSON column defines its own; an update reaches it through `attributes`, which Dirty reads.
@@ -2891,8 +2893,11 @@ module ActiveRecord
 
     def _note_hydrated
       # (the text a typed_store column was loaded with, which the snapshot's settled value is not)
+      # Read before the snapshot: `attributes` settles a typed_store column.
       stored = _typed_store_stored
-      @__last_saved_attributes = _attributes_snapshot.merge(stored)
+      snap = _attributes_snapshot
+      # A model with no typed_store column hands back one frozen empty Hash: nothing to merge, no third Hash per row.
+      @__last_saved_attributes = stored.empty? ? snap : snap.merge(stored)
       @__touched_updated_at = nil
       @__unloaded_writes = nil
       nil

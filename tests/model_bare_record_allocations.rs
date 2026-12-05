@@ -3,7 +3,8 @@
 //!
 //! On the ruby family a record built bare, which is how every hydration
 //! path starts one (`Model.new`, then a writer per column), allocates
-//! itself and its two error lists, and no String per column: a column
+//! itself alone: no error list, which CRuby makes when one is first read
+//! (the overlay's `Base#initialize`), and no String per column: a column
 //! that `attrs` does not name starts as a shared frozen `""`
 //! (src/lower/lazy_model_state.rs), which the hydration writers then
 //! replace. Those blanks were 120 of 3,258 objects per request on
@@ -22,8 +23,8 @@ fn a_bare_record_makes_no_string_per_column() {
 before = GC.stat(:total_allocated_objects)
 1000.times { Article.new }
 per = (GC.stat(:total_allocated_objects) - before) / 1000.0
-# The record, its `errors` and its `error_details`.
-raise "#{per} objects per Article.new, want 3" unless per.round == 3
+# The record alone: `errors` and `error_details` are made when one is first read.
+raise "#{per} objects per Article.new, want 1" unless per.round == 1
 
 bad = Article.new(title: "", body: "")
 raise "an invalid record passed" if bad.valid?

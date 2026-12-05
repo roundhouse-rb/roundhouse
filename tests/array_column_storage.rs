@@ -88,3 +88,35 @@ end
 fn an_array_column_round_trips_on_ruby() {
     app().write("test/models/article_array_column_test.rb", TEST).run_test("test/models/article_array_column_test.rb").assert_passes();
 }
+
+/// A model on its own table with an array column, under an abstract parent
+/// whose name also names a table in the schema (so the parent gets the
+/// table's synthesized methods, its Dirty baseline among them): the
+/// subclass keeps the runtime's copy, so an in-place append still reads as
+/// pending and is saved.
+const ABSTRACT_PARENT_TABLES: &str = "create_table \"entries\", force: :cascade do |t|\n    t.string \"title\"\n  end\n\n  create_table \"features\", force: :cascade do |t|\n    t.string \"title\"\n    t.string \"labels\", array: true, default: [], null: false\n    t.datetime \"created_at\", null: false\n    t.datetime \"updated_at\", null: false\n  end\n\n  create_table \"articles\", force: :cascade do |t|";
+
+const FEATURE_TEST: &str = r#"require "test_helper"
+
+class FeatureArrayColumnTest < ActiveSupport::TestCase
+  test "an in-place append on a subclass's own array column is saved" do
+    feature = Feature.create!(title: "Grow", labels: ["a"])
+    found = Feature.find(feature.id)
+    found.labels << "z"
+    assert_equal ["labels"], found.changes_to_save.keys
+    found.save!
+    assert_equal ["a", "z"], Feature.find(feature.id).labels
+  end
+end
+"#;
+
+#[test]
+fn a_model_with_an_array_column_under_an_abstract_parent_saves_an_append_on_ruby() {
+    emit_and_run::real_blog()
+        .edit("db/schema.rb", "create_table \"articles\", force: :cascade do |t|", ABSTRACT_PARENT_TABLES)
+        .write("app/models/entry.rb", "class Entry < ApplicationRecord\n  self.abstract_class = true\nend\n")
+        .write("app/models/feature.rb", "class Feature < Entry\n  def first_label\n    labels.first\n  end\nend\n")
+        .write("test/models/feature_array_column_test.rb", FEATURE_TEST)
+        .run_test("test/models/feature_array_column_test.rb")
+        .assert_passes();
+}

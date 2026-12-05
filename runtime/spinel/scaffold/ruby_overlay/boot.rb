@@ -218,6 +218,8 @@ require_relative "runtime/active_storage_previewer"
 require_relative "runtime/action_view_safe_buffer"
 # Set lookup, one regexp scan and appends for the attribute helpers.
 require_relative "runtime/action_view_helpers_cruby"
+# A control's id in one `tr` (the shared sanitize_to_id walks the name).
+require_relative "runtime/action_view_sanitize_to_id_cruby"
 # `sanitize` / `strip_tags` / `auto_link` on the REAL rails-html-sanitizer
 # (guarded — an app that never sanitizes boots without the gem, and the
 # shared runtime's scanner stands). AFTER the safe buffer: these return
@@ -263,6 +265,8 @@ require_relative "runtime/active_job"
 # ActiveJob payload codecs: after the module and its DeserializationError,
 # and after global_id_locator, whose URI parser the record reader uses.
 require_relative "runtime/active_job_serialization"
+# A job argument's String in one pass (the shared writer walks its bytes).
+require_relative "runtime/active_job_arguments_cruby"
 # Sidekiq pushes for an app on queue_adapter :sidekiq: the Redis
 # connection (a raising façade unless the tree is on :sidekiq), then the
 # envelope and the after-commit hold. Before job_registry, whose COMMIT

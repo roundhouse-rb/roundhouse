@@ -131,3 +131,38 @@ fn a_library_class_send_is_demand() {
     assert!(!src.contains("def title_changed?"), "{src}");
     assert!(!src.contains("def email_will_change!"), "{src}");
 }
+
+/// A loaded record's Dirty baseline is a snapshot of `attributes`, copied
+/// so that an Array the record holds is not shared with it. A model whose
+/// `attributes` is the synthesized one, and which has no array column,
+/// builds a new Hash with nothing in it to share: its snapshot is that
+/// Hash, one per loaded row instead of two. A model with its own
+/// `attributes` keeps the runtime's copy.
+#[test]
+fn a_model_with_the_synthesized_attributes_snapshots_that_hash() {
+    let plain = emit_user("class User < ApplicationRecord\nend\n");
+    let body = plain.split("def _attributes_snapshot").nth(1).expect("no _attributes_snapshot on a plain model");
+    assert_eq!(body.split("\n  end").next().unwrap().trim(), "self.attributes", "{plain}");
+    let own = emit_user("class User < ApplicationRecord\n  def attributes\n    super.merge(\"extra\" => 1)\n  end\nend\n");
+    assert!(!own.contains("def _attributes_snapshot"), "{own}");
+}
+
+/// A model below an abstract one inherits its `_attributes_snapshot`: the
+/// abstract model (whose name is also a table's, so it gets the table's
+/// synthesized methods) keeps the runtime's copy when a model below it has
+/// its own `attributes`, and takes the shortcut when the one below has
+/// nothing of its own. (One on another table: `array_column_storage.rs`.)
+#[test]
+fn a_model_below_with_its_own_attributes_keeps_the_copy_above_it() {
+    let user = "class User < ApplicationRecord\n  self.abstract_class = true\nend\n";
+    let own = emit_user_beside(
+        user,
+        &[(
+            "app/models/admin.rb",
+            "class Admin < User\n  self.table_name = \"users\"\n\n  def attributes\n    super.merge(\"extra\" => 1)\n  end\nend\n",
+        )],
+    );
+    assert!(!own.contains("def _attributes_snapshot"), "{own}");
+    let plain = emit_user_beside(user, &[("app/models/admin.rb", "class Admin < User\n  self.table_name = \"users\"\nend\n")]);
+    assert!(plain.contains("def _attributes_snapshot"), "{plain}");
+}

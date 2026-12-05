@@ -11149,21 +11149,10 @@ fn emit_library_class_decl_inner(
             .filter(|call| !is_preserved_external_include(call) && !in_body(call))
             .collect()
     } else {
-        let mut picked = app_extension_calls(lc, app, classes);
-        picked.extend(gem_include_macro_calls(lc));
-        // A call of a class method an ancestor of the program's defines (a Concern's `class_methods` its parent took):
-        // Ruby runs it as the body loads, and the method is in this tree. Not the class's own, written after the call here.
-        picked.extend(lc.unknown_calls.iter().filter(|call| inherited_class_method_call(app, classes, lc, call)));
-        // Source order, each call once: `span_method` prepends its wrapper,
-        // and an app macro written after it may read the ancestors.
-        let own: Vec<&Expr> =
-            lc.unknown_calls.iter().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect();
-        let mut replayed = own.clone();
-        replayed.retain(|call| !in_body(call));
-        for call in dropped_class_body_calls(lc, app, classes, &constant_calls, ordered_body, &replayed_in_place) {
+        for call in &dropped {
             report_dropped_class_body_call(lc, call);
         }
-        replayed
+        replayed_class_body_calls(lc, app, classes).into_iter().filter(|call| !in_body(call)).collect()
     };
     for call in &replayed {
         nested.borrow_mut().write_expr(&mut s, depth, lc, call);
@@ -11961,6 +11950,26 @@ fn replays_foreign_class_body(lc: &LibraryClass, app: &App, classes: &[LibraryCl
     })
 }
 
+/// The class-body calls of `lc` that the Ruby emit writes back, in source order (`span_method` prepends its wrapper,
+/// and an app macro written after it may read the ancestors): an app module's `extend` and the calls to its methods, a
+/// gem `include`'s macros, and a call of a class method an ancestor of the program's defines (a Concern's
+/// `class_methods` its parent took), which Ruby runs as the body loads. Not the class's own, written after the call.
+/// `check` asks it too (`unclaimed::subclasses`), so the two agree on what is dropped.
+pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, classes: &'a [LibraryClass]) -> Vec<&'a Expr> {
+    let mut picked = app_extension_calls(lc, app, classes);
+    picked.extend(gem_include_macro_calls(lc));
+    picked.extend(lc.unknown_calls.iter().filter(|call| inherited_class_method_call(app, classes, lc, call)));
+    lc.unknown_calls.iter().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect()
+}
+
+/// A class-body call of `lc` that isn't written back but that a pass models, so it isn't dropped.
+pub(crate) fn models_class_body_call(app: &App, lc: &LibraryClass, call: &Expr) -> bool {
+    is_preserved_external_include(call)
+        || crate::lower::job_payload::modelled_class_body_call(app, lc, call)
+        || crate::lower::sti_scope::models_class_body_setting(app, lc, call)
+        || crate::ingest::inherited_alias::carried_by_copy(lc, call)
+}
+
 /// The class-body calls of a class whose body this tree already models
 /// (one `replays_foreign_class_body` says is not a gem's — the caller
 /// only reaches this function in that `else` branch) that only the
@@ -12152,22 +12161,11 @@ fn dropped_class_body_calls<'a>(
         constant_calls.iter().any(|kept| std::ptr::eq(*kept, call))
             || (ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, call)))
     };
-    let mut picked = app_extension_calls(lc, app, classes);
-    picked.extend(gem_include_macro_calls(lc));
-    picked.extend(lc.unknown_calls.iter().filter(|call| inherited_class_method_call(app, classes, lc, call)));
-    // A payload job's `queue_as`, `discard_on
-    // ActiveJob::DeserializationError` and, under `:sidekiq`, its
-    // literal handlers and `sidekiq_options` are not dropped: the
-    // plan carries them (`lower::job_payload`).
+    let replayed = replayed_class_body_calls(lc, app, classes);
     lc.unknown_calls
         .iter()
         .filter(|call| {
-            !in_body(*call)
-                && !picked.iter().any(|p| std::ptr::eq(*p, *call))
-                && !is_preserved_external_include(call)
-                && !crate::lower::job_payload::modelled_class_body_call(app, lc, call)
-                && !crate::lower::sti_scope::models_class_body_setting(app, lc, call)
-                && !crate::ingest::inherited_alias::carried_by_copy(lc, call)
+            !in_body(*call) && !replayed.iter().any(|p| std::ptr::eq(*p, *call)) && !models_class_body_call(app, lc, call)
         })
         .collect()
 }

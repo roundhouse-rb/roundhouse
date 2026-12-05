@@ -23,6 +23,7 @@
 //! second time.
 
 pub(crate) mod hooks;
+mod subclasses;
 
 use crate::analyze::ConstResolver;
 use crate::app::App;
@@ -423,6 +424,7 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
         });
         out.extend(diagnostics_for_calls(model, unclaimed));
     }
+    out.extend(subclasses::diagnostics(app));
     // The caller keeps the earlier, more specific error at a declaration's span.
     out.extend(hooks::diagnostics(app, None));
     out

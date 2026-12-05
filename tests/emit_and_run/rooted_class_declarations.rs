@@ -386,15 +386,16 @@ fn rooted_subclass_with_a_nested_model_app() -> emit_and_run::Overlay {
         .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"items\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"specials\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"special_parts\", force: :cascade do |t|\n    t.string \"label\"\n  end\n  create_table \"parts\", force: :cascade do |t|\n    t.string \"label\"\n  end\nend\n")
 }
 
-const NESTED_IN_A_ROOTED_SUBCLASS: &str = r##"Special::Part.create!(label: "x")
-got = [Special.superclass.name, Special::Part.table_name, Special::Part.count]
-raise "nested in a rooted subclass: #{got.inspect}" unless got == ["Ledger::Item", "special_parts", 1]
-puts "probe passed"
-"##;
-
+/// `Special`'s own `self.table_name` is reported: a subclass of a concrete
+/// model is not modelled on a table of its own, so its rows would go to
+/// `items`. The prefix it gives `Special::Part` is still Rails'.
 #[test]
 fn a_model_nested_in_a_rooted_subclass_takes_its_table_prefix() {
-    let run = rooted_subclass_with_a_nested_model_app().run_ruby(NESTED_IN_A_ROOTED_SUBCLASS);
-    run.assert_passes();
-    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+    let (tree, errors) = rooted_subclass_with_a_nested_model_app().emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(
+        matches!(errors.as_slice(), [e] if e.contains("`table_name=` in the body of `Special`, a subclass of a model, is not modelled")),
+        "{errors:#?}"
+    );
+    let part = std::fs::read_to_string(tree.join("app/models/special/part.rb")).unwrap();
+    assert!(part.contains("class Special < Ledger::Item") && part.contains("def self.table_name\n      \"special_parts\""), "{part}");
 }

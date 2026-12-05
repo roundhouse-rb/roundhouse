@@ -41,7 +41,7 @@ pub(crate) fn push_secure_password_methods(methods: &mut Vec<MethodDef>, model: 
     let Some(attr) = secure_password_attr(&model.body) else {
         return;
     };
-    let digest = Symbol::from(format!("{}_digest", attr.as_str()));
+    let digest = digest_column(model, &attr);
     let confirmation = Symbol::from(format!("{}_confirmation", attr.as_str()));
     // Rails names the authenticator after the attribute, except the
     // default `password` which gets the bare `authenticate`.
@@ -150,6 +150,13 @@ pub(crate) fn push_secure_password_methods(methods: &mut Vec<MethodDef>, model: 
     push_reset_token_methods(methods, model, &attr);
 }
 
+/// The column the macro keeps `attr`'s digest in: `<attr>_digest`, or the column an `alias_attribute
+/// :<attr>_digest, :<column>` names (a schema whose digest column predates the macro). The macro reads and writes the
+/// digest through its attribute methods, so an alias reaches the column in Rails.
+pub(crate) fn digest_column(model: &Model, attr: &Symbol) -> Symbol {
+    crate::ingest::alias_attribute::declared_column(model, &format!("{}_digest", attr.as_str()))
+}
+
 /// `@<digest>.nil? || @<digest>.empty? ? nil : BCrypt::Password.new(@<digest>).salt`
 /// — Rails' `BCrypt::Password.new(digest).salt if digest.present?`.
 fn salt_body(digest: &Symbol) -> Expr {
@@ -187,7 +194,7 @@ fn push_reset_token_methods(methods: &mut Vec<MethodDef>, model: &Model, attr: &
     if !default_reset_token(&model.body) {
         return;
     }
-    let digest = Symbol::from(format!("{}_digest", attr.as_str()));
+    let digest = digest_column(model, attr);
     let purpose = format!("{}\\n{}_reset\\n{}", model.name.0.as_str(), attr.as_str(), RESET_TOKEN_TTL);
     let self_ty = Ty::Class { id: model.name.clone(), args: vec![].into() };
     let token_for = || sp_expr(ExprNode::Const {
@@ -463,7 +470,7 @@ pub fn apply_secure_password_super(app: &mut App) {
         }
         if rewritten {
             let plain = Symbol::from("unencrypted_password");
-            let digest = Symbol::from(format!("{}_digest", attr.as_str()));
+            let digest = digest_column(model, &attr);
             // Typed here: the analyzer has already run.
             let mut body = plaintext_writer_body(&attr, &digest);
             type_writer_body(&mut body, &plain);

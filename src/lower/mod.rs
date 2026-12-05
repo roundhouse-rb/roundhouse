@@ -76,6 +76,7 @@ mod attr_or_assign;
 mod system_exception;
 mod case_class_narrow;
 pub(crate) mod reset_counters;
+pub(crate) mod alias_attribute_keys;
 mod perform_all_later;
 pub mod authenticate_by;
 pub mod group_count;
@@ -355,6 +356,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // pruned. First, so every later pass (and the spinel refusal of a
     // runtime `defined?`) sees only the code that can run.
     ("defined_const_fold", &[]),
+    // `alias_attribute :name, :title`: the alias in a condition, an order, a pluck or `self[:name]` becomes its
+    // column before any pass reads a key as one.
+    ("alias_attribute_keys", &["defined_const_fold"]),
     // A call whose argument is Ruby's NameError raises there: after the fold, which may leave such a read live.
     ("diverging_args", &["defined_const_fold"]),
     // Deletes every class extending a Rails base the runtime does not
@@ -885,6 +889,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     crate::timings::lap_start();
     defined_const_fold::apply_defined_const_fold(app);
     ran!("defined_const_fold");
+    alias_attribute_keys::apply_alias_attribute_keys(app);
+    ran!("alias_attribute_keys");
     diverging_args::apply(app);
     ran!("diverging_args");
     let mut diags = unported_rails_subclasses::apply_unported_rails_subclass_drop(app);
@@ -1682,6 +1688,15 @@ pub(crate) fn for_each_forwarding_body(app: &mut crate::App, f: &mut impl FnMut(
 
 pub(crate) fn for_each_forwarding_body_ref(app: &crate::App, f: &mut impl FnMut(&crate::expr::Expr)) {
     for_each_hook_body_ref(app, f);
+    forwarding_roots!(app, f, iter, as_ref);
+}
+
+/// The views and test modules [`for_each_forwarding_body`] walks: the bodies no class owns.
+pub(crate) fn for_each_view_and_test_body(app: &mut crate::App, f: &mut impl FnMut(&mut crate::expr::Expr)) {
+    forwarding_roots!(app, f, iter_mut, as_mut, mut);
+}
+
+pub(crate) fn for_each_view_and_test_body_ref(app: &crate::App, f: &mut impl FnMut(&crate::expr::Expr)) {
     forwarding_roots!(app, f, iter, as_ref);
 }
 

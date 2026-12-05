@@ -1,0 +1,151 @@
+//! `alias_attribute :new, :old` over a column: the alias's reader, writer and
+//! predicate, written into the model as the Ruby that forwards to the
+//! column's own.
+//!
+//! Rails 8.1 aliases every attribute method of the column (`ActiveModel::
+//! AttributeMethods#alias_attribute`); the three a program calls by the
+//! alias's name are written here:
+//!
+//! ```ruby
+//! def name
+//!   title
+//! end
+//!
+//! def name=(value)
+//!   self.title = value
+//! end
+//!
+//! def name?
+//!   title?
+//! end
+//! ```
+//!
+//! A reader or writer the model writes for the column is passed by, as Rails' alias reads and writes the stored
+//! value: the alias calls the generated accessor that override's `super` reaches. The predicate still asks the
+//! column's, which reads through the model's reader, as Rails' `query_attribute` does.
+//!
+//! Written as source, they are typed by the analyzer and lowered by every
+//! target like the app's own. The declaration stays in the body: the query
+//! lowering reads it to put the column where a condition, an order or a
+//! pluck names the alias ([`aliases`]), and `has_secure_password` to find
+//! a digest kept under another name ([`declared_column`]). The alias's dirty methods
+//! (`name_changed?`, `saved_change_to_name?`, …) are not written, so a call
+//! to one is reported where it is made.
+//!
+//! Not expanded, and so still reported: an alias of anything but a column
+//! (Rails 8.1 no longer aliases a plain method), an alias that is itself a
+//! column, and names that are not literal Symbols or Strings.
+
+use crate::App;
+use crate::dialect::{MethodDef, Model, ModelBodyItem};
+use crate::expr::{Expr, ExprNode};
+use crate::ident::Symbol;
+use crate::lower::model_to_library::{model_defines_instance_method, model_defines_writer};
+use crate::schema::Schema;
+use crate::span::Span;
+
+use super::model_macros::interned_name;
+
+/// Whether the model's `alias_attribute` `expr` is one this pass expands.
+pub(crate) fn claims(model: &Model, schema: &Schema, expr: &Expr) -> bool {
+    alias(model, schema, expr).is_some()
+}
+
+/// The column `name` stands for in `model`: the one an `alias_attribute :name, :old` names, as written, or `name`
+/// itself. Not checked against the schema: an alias of anything but a column is reported where it is declared.
+pub(crate) fn declared_column(model: &Model, name: &str) -> Symbol {
+    model
+        .body
+        .iter()
+        .find_map(|item| {
+            let ModelBodyItem::Unknown { expr, .. } = item else { return None };
+            let (new, old) = declaration(expr)?;
+            (new.as_str() == name).then_some(old)
+        })
+        .unwrap_or_else(|| Symbol::from(name))
+}
+
+/// Each expanded `(alias, column)` of `model`.
+pub(crate) fn aliases(model: &Model, schema: &Schema) -> Vec<(Symbol, Symbol)> {
+    model
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ModelBodyItem::Unknown { expr, .. } => alias(model, schema, expr),
+            _ => None,
+        })
+        .collect()
+}
+
+fn alias(model: &Model, schema: &Schema, expr: &Expr) -> Option<(Symbol, Symbol)> {
+    let (new, old) = declaration(expr)?;
+    let columns = &schema.tables.get(&model.table.0)?.columns;
+    let is_column = |name: &str| columns.iter().any(|c| c.name.as_str() == name);
+    let (n, o) = (new.as_str(), old.as_str());
+    (identifier(n) && identifier(o) && is_column(o) && !is_column(n)).then_some((new, old))
+}
+
+/// `alias_attribute :new, :old`'s two names, as written.
+fn declaration(expr: &Expr) -> Option<(Symbol, Symbol)> {
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { return None };
+    let [new, old] = args.as_slice() else { return None };
+    if method.as_str() != "alias_attribute" {
+        return None;
+    }
+    Some((interned_name(new)?, interned_name(old)?))
+}
+
+fn identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c == '_' || c.is_ascii_lowercase()) && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Write each expanded alias's methods into its model, after the declaration. A method the model defines itself
+/// keeps its own body.
+pub(super) fn expand(app: &mut App) {
+    for model in &mut app.models {
+        let mut at = 0;
+        while at < model.body.len() {
+            if let ModelBodyItem::Unknown { expr, .. } = &model.body[at]
+                && let Some((new, old)) = alias(model, &app.schema, expr)
+            {
+                // Rails' alias reads and writes the stored column (`_read_attribute`), past an accessor the model
+                // writes for it: that one's `super`, the generated accessor (`ingest::column_accessors`).
+                let read = if model_defines_instance_method(model, &old) { format!("_read_{old}_raw") } else { old.to_string() };
+                let write = if model_defines_writer(model, &old) { format!("_write_{old}_raw(value)") } else { format!("self.{old} = value") };
+                let source =
+                    format!("def {new}\n  {read}\nend\n\ndef {new}=(value)\n  {write}\nend\n\ndef {new}?\n  {old}?\nend\n");
+                for method in methods(&source, expr.span) {
+                    if !model_defines_instance_method(model, &method.name) {
+                        at += 1;
+                        model.body.insert(at, ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: false });
+                    }
+                }
+            }
+            at += 1;
+        }
+    }
+}
+
+/// The `def`s in `source`, every node at the declaration's span.
+fn methods(source: &str, span: Span) -> Vec<MethodDef> {
+    fn respan(e: &mut Expr, span: Span) {
+        e.span = span;
+        e.node.for_each_child_mut(&mut |c| respan(c, span));
+    }
+    let file = super::sources::path_of(span.file).unwrap_or_default();
+    let parsed = super::prism::parse_silent(source.as_bytes());
+    let program = parsed.node().as_program_node().expect("a generated attribute alias parses");
+    program
+        .statements()
+        .body()
+        .iter()
+        .map(|stmt| {
+            let def = stmt.as_def_node().expect("a generated attribute alias parses as a def");
+            let mut method = super::model::ingest_method(&def, &file).expect("a generated attribute alias ingests");
+            method.name_span = span;
+            respan(&mut method.body, span);
+            method
+        })
+        .collect()
+}

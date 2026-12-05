@@ -1373,6 +1373,8 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
         )
     }));
     out.extend(overridden_synthesized_accessors(app));
+    // An attribute alias named in a query or an attribute read on a receiver its model isn't known for.
+    out.extend(crate::lower::alias_attribute_keys::unresolved(app));
     out.extend(runtime_defined_surfaces(app));
     // Model class-body statements no pass lowers: their effect would be
     // dropped from the output, so each is an error, not an emit warning.

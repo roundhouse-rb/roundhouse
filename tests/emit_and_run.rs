@@ -157,6 +157,8 @@ mod branch_local_join;
 mod utc_zone_time;
 #[path = "emit_and_run/model_body_unknown_call.rs"]
 mod model_body_unknown_call;
+#[path = "emit_and_run/alias_attribute.rs"]
+mod alias_attribute;
 #[path = "emit_and_run/rspec_specs.rs"]
 mod rspec_specs;
 #[path = "emit_and_run/mocha_app_answers.rs"]

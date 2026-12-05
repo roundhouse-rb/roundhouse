@@ -120,3 +120,45 @@ fn a_gem_s_rooted_read_in_a_framework_namespace_is_ruby_s_name_error() {
     let (_emitted, errors) = auto_source_gem::rooted_in_framework_overlay().emit(BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
 }
+
+/// A gem file that requires a standard-library feature the Gemfile pins as a gem with a C extension
+/// (`gem "openssl"`) is compiled as it is when the gem is left implicit: the Spinel side supplies the
+/// feature either way. net-ssh's `HMAC::Abstract` requires `openssl`, and its subclasses are written
+/// `module Net::SSH::Transport::HMAC; class MD5 < Abstract`; dropping the base left each subclass with a
+/// bare superclass nothing defines.
+#[test]
+fn a_gem_file_requiring_a_pinned_standard_library_extension_is_compiled() {
+    const GEMS: &str = "vendor/bundle/ruby/3.4.0/gems";
+    let (emitted, errors) = auto_source_gem::overlay()
+        .edit("Gemfile.lock", "    greetings (1.0)\n      exclaim\n", "    greetings (1.0)\n      exclaim\n    openssl (3.3.1)\n")
+        .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  openssl (>= 3.3.1)\n")
+        .write(&format!("{GEMS}/openssl-3.3.1/lib/openssl.rb"), "require \"openssl.so\"\n")
+        .write(&format!("{GEMS}/openssl-3.3.1/ext/openssl/extconf.rb"), "require \"mkmf\"\ncreate_makefile(\"openssl\")\n")
+        .edit(&format!("{GEMS}/greetings-1.0/lib/greetings.rb"), "require \"greetings/card\"\n", "require \"greetings/card\"\nrequire \"greetings/digests\"\n")
+        .write(
+            &format!("{GEMS}/greetings-1.0/lib/greetings/digests.rb"),
+            "require \"greetings/digests/plain\"\nrequire \"greetings/digests/short\"\n\nmodule Greetings::Digests\n  MAP = { \"plain\" => Plain, \"short\" => Short }\n\n  def self.length_of(name)\n    MAP.fetch(name).new.mac_length\n  end\nend\n",
+        )
+        .write(
+            &format!("{GEMS}/greetings-1.0/lib/greetings/digests/abstract.rb"),
+            "require \"openssl\"\n\nmodule Greetings\n  module Digests\n    class Abstract\n      def self.mac_length(*v)\n        @mac_length = v.first unless v.empty?\n        @mac_length\n      end\n\n      def mac_length\n        self.class.mac_length\n      end\n    end\n  end\nend\n",
+        )
+        .write(
+            &format!("{GEMS}/greetings-1.0/lib/greetings/digests/plain.rb"),
+            "require \"greetings/digests/abstract\"\n\nmodule Greetings::Digests\n  class Plain < Abstract\n    mac_length 16\n  end\nend\n",
+        )
+        .write(
+            &format!("{GEMS}/greetings-1.0/lib/greetings/digests/short.rb"),
+            "require \"greetings/digests/abstract\"\n\nmodule Greetings::Digests\n  class Short < Abstract\n    mac_length 12\n  end\nend\n",
+        )
+        .edit("app/models/article.rb", "  def shouted_title\n", "  def digest_length\n    Greetings::Digests.length_of(\"short\")\n  end\n\n  def shouted_title\n")
+        .emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let digests = emitted.join("app/models/greetings/digests");
+    let base = std::fs::read_to_string(digests.join("abstract.rb")).unwrap_or_default();
+    assert!(base.contains("class Abstract"), "the base class's file is not in the Spinel tree:\n{base}");
+    for sub in ["plain.rb", "short.rb"] {
+        let text = std::fs::read_to_string(digests.join(sub)).unwrap_or_else(|e| panic!("{sub} is not in the Spinel tree: {e}"));
+        assert!(text.contains("< Greetings::Digests::Abstract"), "{sub}'s superclass does not resolve to the gem's base:\n{text}");
+    }
+}

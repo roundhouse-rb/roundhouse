@@ -143,10 +143,15 @@ pub(super) fn framework_models<V: Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Optio
 /// The features locked gems build as C extensions the Spinel tree cannot build, and whose namespace
 /// no runtime port stands in for (idn-ruby's `idn`): Ruby on that tree raises LoadError where one is
 /// required. A feature is a gem's when its `ext/**/extconf.rb` makes it (`create_makefile('idn')`).
+/// Not a standard-library gem the Gemfile pins (`gem "openssl"`): the Spinel side supplies it as it
+/// does when the gem is left implicit, so pinning it must not drop the files that require it.
 fn native_features<V: Vfs + ?Sized>(vfs: &V, roots: &[PathBuf], lock: &Lockfile, from: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for (gem, version) in &lock.specs {
-        if gem == from || crate::gems::namespace_candidates(gem).iter().any(|ns| crate::gems::ported_runtime_constants().contains(ns)) {
+        if gem == from
+            || matches!(crate::gems::fate_of(gem), crate::gems::GemFate::Stdlib)
+            || crate::gems::namespace_candidates(gem).iter().any(|ns| crate::gems::ported_runtime_constants().contains(ns))
+        {
             continue;
         }
         let Some(dir) = crate::i18n::gems::installed_gem(vfs, roots, gem, version) else { continue };

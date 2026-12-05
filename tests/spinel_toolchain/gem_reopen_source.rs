@@ -35,3 +35,13 @@ fn a_gem_class_class_evaled_in_an_initializer_runs_natively() {
     run.assert_passes();
     assert!(run.stdout.contains("reopen passed"), "{}", run.stdout);
 }
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn a_gem_class_class_evaled_in_to_prepare_runs_natively() {
+    for app in [contract::to_prepare_class_eval_app(), contract::to_prepare_class_eval_before_later_reopen_app()] {
+        let run = app.run_spinel(contract::LOCAL_ASSERTIONS);
+        run.assert_passes();
+        assert!(run.stdout.contains("reopen passed"), "{}", run.stdout);
+    }
+}

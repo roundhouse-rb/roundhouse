@@ -279,7 +279,9 @@ pub(super) const FRAMEWORK_ROOTS: &[&str] = &[
 /// (`library_class::class_eval_openings`) is the same opening and is kept
 /// the same way, as a module when the gem declares one. Its statement is
 /// returned, so the initializer ledger stops reporting it as having no
-/// effect; one on any other name is left on the ledger.
+/// effect; one on any other name is left on the ledger. One inside a
+/// `to_prepare` block comes after every initializer's top-level openings,
+/// where Rails runs it.
 fn keep_initializer_defined(
     app: &mut App,
     dir: &Path,
@@ -383,7 +385,9 @@ fn keep_initializer_defined(
             Some((super::sources::relative_path(&file.path), span.start))
         })
     };
-    let mut gem_reopens: Vec<(Option<(String, u32)>, LibraryClass)> = Vec::new();
+    // A `to_prepare` block runs after every initializer file, so its
+    // openings sort after every top-level one (`true` after `false`).
+    let mut gem_reopens: Vec<((bool, Option<(String, u32)>), LibraryClass)> = Vec::new();
     let mut taken = Vec::new();
     // What the kept blocks' methods read: a helper the initializer defines
     // for them is live, whether or not the app names it.
@@ -397,7 +401,7 @@ fn keep_initializer_defined(
         lc.is_module = is_module;
         read_by_kept.extend(eval.bare_constants);
         read_by_kept.extend(eval.rooted_constants);
-        gem_reopens.push((Some(statement.clone()), lc));
+        gem_reopens.push(((eval.deferred, Some(statement.clone())), lc));
         taken.push(statement);
     }
     let mut rest = Vec::new();
@@ -405,7 +409,7 @@ fn keep_initializer_defined(
         if gem_declared.contains_key(lc.name.0.as_str()) {
             // Kept whatever the app names, so what it reads is live too.
             read_by_kept.extend(opening_constant_reads(&lc, sources));
-            gem_reopens.push((at(&lc), lc));
+            gem_reopens.push(((false, at(&lc)), lc));
         } else {
             rest.push(lc);
         }
@@ -2480,7 +2484,7 @@ end
     // kept or dropped after every app file is read (see
     // `keep_initializer_defined`).
     let mut initializer_defined: Vec<LibraryClass> = Vec::new();
-    // An initializer's top-level `Const.class_eval do … end` of `def`s,
+    // An initializer's top-level (or `to_prepare`) `Const.class_eval do … end` of `def`s,
     // by the statement it is (path, start): kept or left on the ledger
     // with `initializer_defined` (see `keep_initializer_defined`).
     let mut class_eval_openings: Vec<((String, u32), super::library_class::ClassEvalOpening)> = Vec::new();

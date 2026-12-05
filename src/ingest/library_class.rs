@@ -177,8 +177,10 @@ pub fn ingest_library_classes(
 
 /// The top-level `Const.class_eval do … end` (or `module_eval`) blocks of
 /// a file that hold nothing but `def`s, each as an opening of `Const` with
-/// the statement's start offset. In the block `self` is `Const`, so a `def`
-/// there defines what the same `def` in a `class Const` body would. A
+/// the statement's start offset. A block directly inside a top-level
+/// `to_prepare` / `to_run` block is read too, marked `deferred`. In the
+/// block `self` is `Const`, so a `def` there defines what the same `def`
+/// in a `class Const` body would. A
 /// block with parameters, arguments or any other statement is not taken:
 /// a constant written there belongs to the block's lexical scope, not to
 /// `Const`, and a local it reads is the enclosing scope's. The opening is
@@ -194,7 +196,14 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
     let root = result.node();
     let Some(program) = root.as_program_node() else { return Ok(Vec::new()) };
     let mut out = Vec::new();
-    for node in program.statements().body().iter() {
+    // A `to_prepare` / `to_run` block's statements are read as top-level
+    // ones, marked deferred: Rails runs the block once at boot, after
+    // every initializer, and a compiled tree never reloads.
+    let statements = program.statements().body().iter().flat_map(|stmt| match super::app::initializer_statements_of(&stmt) {
+        Some(body) => body.into_iter().map(|inner| (inner, true)).collect::<Vec<_>>(),
+        None => vec![(stmt, false)],
+    });
+    for (node, deferred) in statements {
         let Some(call) = node.as_call_node() else { continue };
         if !matches!(call.name().as_slice(), b"class_eval" | b"module_eval") || call.arguments().is_some() {
             continue;
@@ -247,7 +256,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             unknown_calls,
             class_ivar_initializers: class_initializers,
         };
-        out.push(ClassEvalOpening { start: node.location().start_offset() as u32, opening, bare_constants, rooted_constants });
+        out.push(ClassEvalOpening { start: node.location().start_offset() as u32, deferred, opening, bare_constants, rooted_constants });
     }
     Ok(out)
 }
@@ -311,6 +320,9 @@ pub(crate) fn constant_reads(node: &ruby_prism::Node<'_>) -> (Vec<String>, Vec<S
 pub struct ClassEvalOpening {
     /// The statement's start offset in its file.
     pub start: u32,
+    /// Whether the statement sits in a `to_prepare` / `to_run` block,
+    /// which Rails runs after every initializer file.
+    pub deferred: bool,
     pub opening: LibraryClass,
     /// The bare constant names the block reads, sorted.
     pub bare_constants: Vec<String>,

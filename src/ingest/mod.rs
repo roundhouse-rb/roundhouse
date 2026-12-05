@@ -71,6 +71,7 @@ mod action_cable_config;
 mod recurring_commands;
 mod session_config;
 pub(crate) mod database_ownership;
+pub(crate) mod store_accessor;
 pub(crate) mod database_yml;
 pub mod sidekiq_yml;
 pub mod cable_yml;

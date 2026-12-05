@@ -51,3 +51,13 @@ fn an_override_s_super_runs_the_generated_writer() {
         .run_ruby("a = Article.new(title: \"  hi\", body: \"a body long enough\")\nraise a.title.inspect unless a.title == \"hi!\"\nputs \"normalized\"\n")
         .assert_passes();
 }
+
+/// A bare `super` in a writer taking a rest parameter passes it splatted, as Rails does: the column gets the value,
+/// not an Array of it.
+#[test]
+fn a_rest_writer_s_super_passes_the_value() {
+    emit_and_run::real_blog()
+        .edit("app/models/article.rb", "  validates :title, presence: true\n", "  validates :title, presence: true\n\n  def body=(*values)\n    super\n  end\n")
+        .run_ruby("a = Article.new(title: \"hi\")\na.body = \"a body long enough\"\nraise a.body.inspect unless a.body == \"a body long enough\"\nputs \"splatted\"\n")
+        .assert_passes();
+}

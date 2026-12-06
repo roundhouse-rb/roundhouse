@@ -101,6 +101,7 @@ module ActiveSupport
     def generate_key: (String salt, ?Integer key_size) -> String
   end
   def self.index_by: (untyped list) { (untyped) -> untyped } -> Hash[untyped, untyped]
+  def self.index_with: (untyped list) { (untyped) -> untyped } -> Hash[untyped, untyped]
   def self.json_escape: (String s) -> String
   def self.excluding: [A] (Array[A] list, *A elements) -> Array[A]
   # `untyped list`, as `sole`'s: an `Array[String]` argument does not link against `Array[untyped]` on Spinel.

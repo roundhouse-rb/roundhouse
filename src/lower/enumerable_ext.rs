@@ -312,14 +312,15 @@ pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
 /// Hash is typed at the call site. Value form binds once (`__index_with_value =
 /// v`) so every key shares the object Rails evaluates before iteration.
 /// Array / Relation / Tuple only: a Hash (or gradual receiver that may be one)
-/// yields pairs to `index_with` but keys alone to `to_h`.
+/// yields pairs to `index_with` but keys alone to `to_h`. A gradual receiver's
+/// block form goes to the runtime's `ActiveSupport.index_with` instead.
 fn ground_index_with(expr: &mut Expr) -> bool {
     let span = expr.span;
     let ExprNode::Send { recv, method, args, block, .. } = &*expr.node else { return false };
     if method.as_str() != "index_with" { return false; }
     let Some(receiver) = recv.as_ref() else { return false };
     if !matches!(receiver.ty.as_ref(), Some(Ty::Array { .. } | Ty::Relation { .. } | Ty::Tuple { .. })) {
-        return false;
+        return ground_untyped_index_with(expr);
     }
     // Rename like pluck when a source Var is named `__index_with_key`.
     let key_for = |e: &Expr| match &*e.node {
@@ -389,6 +390,22 @@ fn ground_index_with(expr: &mut Expr) -> bool {
         }
         None => to_h,
     };
+    true
+}
+
+/// `list.index_with { |x| … }` on a receiver the analyzer could not type →
+/// `ActiveSupport.index_with(list) { |x| … }`, as `ground_untyped_pluck` grounds `pluck`.
+fn ground_untyped_index_with(expr: &mut Expr) -> bool {
+    let span = expr.span;
+    let ExprNode::Send { recv, args, block, parenthesized, .. } = &mut *expr.node else { return false };
+    let Some(receiver) = recv.as_ref() else { return false };
+    if !args.is_empty() || block.is_none() || !matches!(receiver.ty.as_ref(), None | Some(Ty::Untyped | Ty::Var { .. })) {
+        return false;
+    }
+    let receiver = recv.take().expect("checked above");
+    *recv = Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] }));
+    args.insert(0, receiver);
+    *parenthesized = true;
     true
 }
 
@@ -1068,6 +1085,39 @@ mod tests {
             assert!(!rewrite_node(&mut e));
             assert_eq!(method_of(&e), "index_with");
         }
+    }
+
+    /// `list.index_with { |x| x }` with the receiver typed `receiver_ty`.
+    fn index_with_block_on(receiver_ty: Option<Ty>) -> Expr {
+        let mut e = index_with_on(receiver_ty, int(0));
+        let ExprNode::Send { args, block, .. } = &mut *e.node else { panic!("send") };
+        args.clear();
+        *block = Some(Expr::new(Span::synthetic(), ExprNode::Lambda {
+            params: vec![Symbol::from("x")], rest_param: None, extra_params: Vec::new(), block_param: None,
+            block_locals: Vec::new(), body: var("x"), block_style: Default::default(),
+        }));
+        e
+    }
+
+    #[test]
+    fn index_with_block_on_an_unknown_or_untyped_receiver_goes_to_the_runtime() {
+        for ty in [None, Some(Ty::Untyped)] {
+            let mut e = index_with_block_on(ty);
+            assert!(rewrite_node(&mut e));
+            let ExprNode::Send { recv: Some(recv), method, args, block: Some(_), .. } = &*e.node else { panic!("send") };
+            assert!(matches!(&*recv.node, ExprNode::Const { path } if path == &[Symbol::from("ActiveSupport")]));
+            assert_eq!(method.as_str(), "index_with");
+            assert!(matches!(&*args[0].node, ExprNode::Var { name, .. } if name.as_str() == "list"));
+        }
+    }
+
+    #[test]
+    fn index_with_block_on_a_hash_stays_as_written() {
+        let hash = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Int) };
+        let mut e = index_with_block_on(Some(hash));
+        assert!(!rewrite_node(&mut e));
+        let ExprNode::Send { recv: Some(recv), .. } = &*e.node else { panic!("send") };
+        assert!(matches!(&*recv.node, ExprNode::Var { name, .. } if name.as_str() == "list"));
     }
 
     /// `list.index_with { |params| body }` after lowering: the `to_h` block.

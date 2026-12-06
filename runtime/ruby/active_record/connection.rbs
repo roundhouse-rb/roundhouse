@@ -338,6 +338,7 @@ module ActiveRecord
     def _take_unchanged_attributes: (Base row) -> Base
     def _columns_to_write: () -> Array[String]
     def attribute_was: (String name) -> untyped
+    def changed_attributes: () -> Hash[String, untyped]
     def attribute_will_change!: (Symbol | String name) -> nil
     def clear_attribute_change: (String name) -> nil
     def clear_attribute_changes: (Array[String | Symbol] names) -> nil

@@ -131,3 +131,11 @@ fn a_library_class_send_is_demand() {
     assert!(!src.contains("def title_changed?"), "{src}");
     assert!(!src.contains("def email_will_change!"), "{src}");
 }
+
+/// `changed_attributes` reads as Rails' indifferent Hash, so a Symbol key
+/// is converted to the column-name String the runtime's Hash is keyed by.
+#[test]
+fn changed_attributes_reads_a_symbol_key_as_the_column_string() {
+    let src = emit_user("class User < ApplicationRecord\n  def username_before\n    changed_attributes[:username]\n  end\nend\n");
+    assert!(src.contains(r#"changed_attributes["username"]"#), "{src}");
+}

@@ -3067,6 +3067,14 @@ module ActiveRecord
       pair.nil? ? attributes[name] : pair[0]
     end
 
+    # Rails' `changed_attributes`: each pending column with its value
+    # before the change, in the same `attributes` form as `attribute_was`.
+    def changed_attributes
+      originals = {}
+      changes_to_save.each { |name, pair| originals[name] = pair[0] }
+      originals
+    end
+
     # Rails' `clear_<col>_change`: the column's current value becomes its
     # baseline, so it is no longer pending. Other columns stay as they were.
     def clear_attribute_change(name)

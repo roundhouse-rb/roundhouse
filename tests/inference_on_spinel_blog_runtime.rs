@@ -752,7 +752,10 @@ fn untyped_subexpressions_baseline() {
     // comments (1555): its helpers' `sql`, `start`, `quote` and `c`
     // parameters read as untyped on this RBS-less probe (+7, in
     // active_record/connection.rb); connection.rbs types them (#2443).
-    const CEILING: usize = 1562;
+    // MEASURED 1563 on `changed_attributes` (1562): the ruby family's walks
+    // each pending pair and passes the block's `name` to the Hash write
+    // (+1), a var on this RBS-less probe; connection.rbs types it.
+    const CEILING: usize = 1563;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

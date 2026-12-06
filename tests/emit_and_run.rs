@@ -175,6 +175,10 @@ mod dirty_clear_restore;
 mod dirty_will_change_contract;
 #[path = "emit_and_run/dirty_will_change.rs"]
 mod dirty_will_change;
+#[path = "support/dirty_changed_attributes.rs"]
+mod dirty_changed_attributes_contract;
+#[path = "emit_and_run/dirty_changed_attributes.rs"]
+mod dirty_changed_attributes;
 #[path = "emit_and_run/partial_writes.rs"]
 mod partial_writes;
 #[path = "emit_and_run/will_save_change_to_attribute.rs"]

@@ -1233,6 +1233,12 @@ module ActiveRecord
       changes_to_save.keys
     end
 
+    # `changed_attributes`: nothing is pending here (see `changes_to_save`), so it is empty. The ruby family's
+    # connection.rb reopen holds the real one.
+    def changed_attributes
+      {}
+    end
+
     def has_changes_to_save?
       changed?
     end

@@ -210,6 +210,7 @@ module ActiveRecord
     def changes: () -> Hash[String, untyped]
     def previous_changes: () -> Hash[String, untyped]
     def changed: () -> Array[String]
+    def changed_attributes: () -> Hash[String, untyped]
     def attribute_changed?: (String name) -> bool
     def will_save_change_to_attribute?: (Symbol | String name) -> bool
     def changed?: () -> bool

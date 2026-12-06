@@ -1082,6 +1082,10 @@ mod application_message_verifier_native;
 mod dirty_will_change_contract;
 #[path = "spinel_toolchain/dirty_will_change.rs"]
 mod dirty_will_change;
+#[path = "support/dirty_changed_attributes.rs"]
+mod dirty_changed_attributes_contract;
+#[path = "spinel_toolchain/dirty_changed_attributes.rs"]
+mod dirty_changed_attributes;
 #[path = "support/keyword_splat_beside_keywords.rs"]
 mod keyword_splat_beside_keywords_contract;
 #[path = "spinel_toolchain/keyword_splat_beside_keywords.rs"]

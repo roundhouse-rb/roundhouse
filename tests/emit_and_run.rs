@@ -23718,3 +23718,7 @@ mod setter_assignment_value;
 mod required_ignored_lib_file_contract;
 #[path = "emit_and_run/required_ignored_lib_file.rs"]
 mod required_ignored_lib_file;
+#[path = "support/const_class_eval_defs.rs"]
+mod const_class_eval_defs_contract;
+#[path = "emit_and_run/const_class_eval_defs.rs"]
+mod const_class_eval_defs;

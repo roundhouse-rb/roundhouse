@@ -849,7 +849,7 @@ impl ConstResolver {
     /// App and runtime sources define this reference; RBI declarations do
     /// not enter this graph and cannot establish source ownership.
     /// [`FileAnswers::rooted`].
-    pub(super) fn rooted(&self, span: Span, path: &[Symbol]) -> bool {
+    pub(crate) fn rooted(&self, span: Span, path: &[Symbol]) -> bool {
         let Some(length) = path.last().and_then(|last| u32::try_from(last.as_str().len()).ok()) else { return false };
         span.end.checked_sub(length).is_some_and(|start| self.file(span.file).is_some_and(|file| file.rooted.contains(&start)))
     }
@@ -875,6 +875,15 @@ impl ConstResolver {
         match self.reference(span, path)?? {
             ResolvedConstant::Namespace { class, .. } => Some(class),
             ResolvedConstant::Value { .. } => None,
+        }
+    }
+
+    /// The fully qualified name a reference resolves to, a namespace's or
+    /// a value's; None when Rubydex found no source declaration for it.
+    pub(crate) fn resolved_name(&self, span: Span, path: &[Symbol]) -> Option<&str> {
+        match self.reference(span, path)?? {
+            ResolvedConstant::Namespace { class, .. } => Some(class.0.as_str()),
+            ResolvedConstant::Value { name, .. } => Some(name.0.as_str()),
         }
     }
 

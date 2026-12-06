@@ -3684,6 +3684,9 @@ end
         record_library_ingest_failure(&mut app, &sources[span.file.0 as usize - 1].path, &err);
     }
     super::written_names::resolve(&mut app, &sources, &const_resolver.for_sources(&sources));
+    // After the names resolve and before the concern splices copy a module's methods onto its includers: a
+    // library body's `Const.class_eval { def … }` defines on `Const` (#2519).
+    super::const_class_eval::lift(&mut app, &sources, &const_resolver.for_sources(&sources));
     // Before the concern splices: what a `ClassMethods` body's call defines is copied onto the includers with the rest.
     for (owner, span) in super::configured_superclass::expand_load_time_definers(&mut app, &sources) {
         if let Some(carrier) = concern_class_method_spans.iter_mut().find(|c| c.owner == owner) {

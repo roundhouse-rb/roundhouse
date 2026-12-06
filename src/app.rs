@@ -1295,6 +1295,24 @@ impl App {
             .collect()
     }
 
+    /// Each library class or module → its direct `include`s across ALL of
+    /// its openings, in first-seen order without repeats. A name can have
+    /// several openings (a reopened class, a gem's opening of an app class,
+    /// one lifted from a `Const.class_eval { def … }`), and one that
+    /// includes nothing does not undo what another included.
+    pub fn library_includes(&self) -> BTreeMap<ClassId, Vec<ClassId>> {
+        let mut out: BTreeMap<ClassId, Vec<ClassId>> = BTreeMap::new();
+        for lc in &self.library_classes {
+            let includes = out.entry(lc.name.clone()).or_default();
+            for id in &lc.includes {
+                if !includes.contains(id) {
+                    includes.push(id.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Module → every non-module class that includes it, directly or
     /// through another module (see `sole_includer_of_modules`, which is
     /// the one-includer case of this).
@@ -1314,10 +1332,7 @@ impl App {
         }
         // Every class's DIRECT includes, modules included (for the
         // transitive walk).
-        let mut direct: BTreeMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = BTreeMap::new();
-        for lc in &self.library_classes {
-            direct.insert(lc.name.clone(), lc.includes.clone());
-        }
+        let mut direct = self.library_includes();
         for model in &self.models {
             direct.entry(model.name.clone()).or_default().extend(model_includes(model));
         }
@@ -1639,6 +1654,67 @@ mod includer_guard_tests {
         assert!(g.admits("Article"));
         assert!(g.admits("Billing::Article"));
         assert!(!g.admits("BillingArticle"));
+    }
+}
+
+#[cfg(test)]
+mod includers_of_modules_tests {
+    use super::App;
+    use crate::dialect::LibraryClass;
+    use crate::ident::{ClassId, Symbol};
+    use crate::span::Span;
+
+    fn opening(name: &str, is_module: bool, includes: &[&str]) -> LibraryClass {
+        LibraryClass {
+            name: ClassId(Symbol::from(name)),
+            is_module,
+            parent: None,
+            parent_span: Span::synthetic(),
+            includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
+            include_spans: Vec::new(),
+            include_statements: Vec::new(),
+            methods: Vec::new(),
+            nullable_columns: Vec::new(),
+            origin: None,
+            constants: Vec::new(),
+            conditional_definitions: Vec::new(),
+            unknown_calls: Vec::new(),
+            class_ivar_initializers: Vec::new(),
+        }
+    }
+
+    fn id(name: &str) -> ClassId {
+        ClassId(Symbol::from(name))
+    }
+
+    /// `C` includes `Leaf`, and a later opening of `C` that includes
+    /// nothing (the one a lifted `C.class_eval { def x … }` adds) leaves
+    /// `C` an includer of `Leaf`, and of `Inner` through it.
+    #[test]
+    fn a_later_opening_without_includes_keeps_the_class_an_includer() {
+        let mut app = App::default();
+        app.library_classes = vec![
+            opening("Inner", true, &[]),
+            opening("Leaf", true, &["Inner"]),
+            opening("C", false, &["Leaf"]),
+            opening("Leaf", true, &[]),
+            opening("C", false, &[]),
+        ];
+        let includers = app.includers_of_modules();
+        assert_eq!(includers.get(&id("Leaf")).map(|s| s.iter().cloned().collect::<Vec<_>>()), Some(vec![id("C")]));
+        assert_eq!(includers.get(&id("Inner")).map(|s| s.iter().cloned().collect::<Vec<_>>()), Some(vec![id("C")]));
+        assert_eq!(app.sole_includer_of_modules().get(&id("Leaf")), Some(&id("C")));
+    }
+
+    #[test]
+    fn includes_gather_across_openings_in_first_seen_order() {
+        let mut app = App::default();
+        app.library_classes = vec![
+            opening("C", false, &["B", "A"]),
+            opening("C", false, &[]),
+            opening("C", false, &["A", "D"]),
+        ];
+        assert_eq!(app.library_includes()[&id("C")], vec![id("B"), id("A"), id("D")]);
     }
 }
 

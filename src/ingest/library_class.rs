@@ -356,7 +356,7 @@ fn transfers_control(node: &ruby_prism::Node<'_>) -> bool {
 }
 
 /// Whether `node` reads or writes a class variable anywhere, `defined?(@@x)` included.
-fn refers_to_class_variable(node: &ruby_prism::Node<'_>) -> bool {
+pub(super) fn refers_to_class_variable(node: &ruby_prism::Node<'_>) -> bool {
     struct Found(bool);
     impl<'pr> ruby_prism::Visit<'pr> for Found {
         fn visit_class_variable_read_node(&mut self, _: &ruby_prism::ClassVariableReadNode<'pr>) {

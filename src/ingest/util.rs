@@ -519,6 +519,7 @@ fn module_has_direct_def(m: &ruby_prism::ModuleNode<'_>) -> bool {
         || body_has_route_helpers_include(m.body())
         || body_runs_module_code(m.body())
         || body_includes_into_constant(m.body())
+        || body_evaluates_into_constant(m.body())
         || body_registers_autoloads(m.body())
         || body_extends_module(m.body())
         || module_includes_module(m.body())
@@ -653,6 +654,24 @@ fn body_includes_into_constant(body: Option<Node<'_>>) -> bool {
                     let args: Vec<_> = a.arguments().iter().collect();
                     args.len() == 1 && constant_path_segments_strs(&args[0]).is_some()
                 })
+        })
+    })
+}
+
+/// A namespace whose body defines methods on another constant through a
+/// block: regexp_parser's `module Regexp::Expression` holds only classes
+/// and `Shared.class_eval { def terminal? … }`. Ruby runs it as the body
+/// loads, so the module surfaces for the statement to have a body to be
+/// read from (`const_class_eval`, #2519).
+fn body_evaluates_into_constant(body: Option<Node<'_>>) -> bool {
+    let Some(body) = body else { return false };
+    flatten_statements(body).iter().any(|stmt| {
+        stmt.as_call_node().is_some_and(|call| {
+            matches!(
+                constant_id_str(&call.name()),
+                "class_eval" | "module_eval" | "class_exec" | "module_exec" | "instance_eval"
+            ) && call.block().is_some_and(|b| b.as_block_node().is_some())
+                && call.receiver().is_some_and(|r| constant_path_segments_strs(&r).is_some())
         })
     })
 }

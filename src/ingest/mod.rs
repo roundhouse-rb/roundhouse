@@ -118,6 +118,7 @@ pub mod generated_helpers;
 pub mod jbuilder;
 pub mod library_class;
 mod top_level_mixins;
+mod const_class_eval;
 mod platform_guards;
 mod file_program;
 pub(crate) use file_program::{normalize_source, resolve_gem_require};

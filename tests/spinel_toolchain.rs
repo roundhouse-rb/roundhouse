@@ -1130,3 +1130,7 @@ mod required_ignored_lib_file;
 mod relation_block_select_contract;
 #[path = "spinel_toolchain/relation_block_select.rs"]
 mod relation_block_select;
+#[path = "support/const_class_eval_defs.rs"]
+mod const_class_eval_defs_contract;
+#[path = "spinel_toolchain/const_class_eval_defs.rs"]
+mod const_class_eval_defs;

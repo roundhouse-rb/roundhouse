@@ -9925,7 +9925,7 @@ fn association_builder_members(assoc: &crate::dialect::Association) -> Vec<(Symb
     ]
 }
 
-fn singleton_of(ty: Option<&Ty>) -> Option<&Ty> {
+pub(crate) fn singleton_of(ty: Option<&Ty>) -> Option<&Ty> {
     match ty {
         Some(Ty::Class { id, args }) if id.0.as_str() == "Class" && args.len() == 1 => Some(&args[0]),
         _ => None,

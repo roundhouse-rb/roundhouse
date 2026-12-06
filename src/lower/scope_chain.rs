@@ -4230,14 +4230,7 @@ fn lower_relation_args(
     if matches!(canonical, "order" | "reorder")
         && args.iter().any(|a| matches!(&*a.node, ExprNode::Array { .. }))
     {
-        let mut flat = Vec::with_capacity(args.len());
-        for arg in args.drain(..) {
-            match &*arg.node {
-                ExprNode::Array { elements, .. } => flat.extend(elements.iter().cloned()),
-                _ => flat.push(arg),
-            }
-        }
-        *args = flat;
+        super::column_lists::flatten_array_args(args);
     }
     match canonical {
         "joins" | "left_outer_joins" | "left_joins" => {

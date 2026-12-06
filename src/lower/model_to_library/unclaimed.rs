@@ -238,6 +238,11 @@ fn calls(
         {
             continue;
         }
+        // `alias_attribute :new, :column` — the alias's reader, writer and predicate written into the model by
+        // `ingest::alias_attribute`, which answers for the declarations it expanded.
+        if name == "alias_attribute" && crate::ingest::alias_attribute::claims(model, schema, expr) {
+            continue;
+        }
         // `serialize :col, coder: JSON` (and legacy positional `JSON`) —
         // claimed by lower::serialize; accessors go through RoundhouseJsonColumn.
         if matches!(name, "serialize" | "store")

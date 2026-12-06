@@ -35,7 +35,8 @@ pub const CLASS_OBJECT_VALUE: u64 = 1 << 5;
 /// The receiver of `base.extend(M)` in a module's `extended(base)` hook: the class Ruby hands the hook, so the
 /// `extend` is that class's, not `Object#extend` (`lower::object_extend`).
 pub const MIXIN_HOOK_BASE: u64 = 1 << 41;
-/// Positive instance provenance for generated model-indexer key lowering.
+/// Positive instance provenance for generated model-indexer key lowering, and
+/// for the side of the model a list call is made on (`lower::alias_attribute_keys::receiver_sides`).
 /// A nominal `Ty::Class` alone is not instance evidence.
 pub const INDEXER_INSTANCE_VALUE: u64 = 1 << 39;
 /// A class-valued query, possibly an unknown subclass. Unlike

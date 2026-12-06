@@ -436,7 +436,10 @@ pub(super) fn push_schema_methods(
         // calls `super` wants the generated one, which has no other name
         // to reach it by yet, so the generated predicate stays there.
         if !own_column_predicate(model, col) {
-            methods.push(synth_column_predicate(owner, col));
+            // The model's own reader, where the predicate can ask it: a strict target types the call again from a
+            // registry that doesn't know an unsigned reader's answer, and reads the stored value instead.
+            let own = (runtime_relation == super::RuntimeRelation::Present).then(|| own_reader_ty(model, col)).flatten();
+            methods.push(synth_column_predicate(owner, col, own));
         }
         // `<col>_previously_changed?` and `saved_change_to_<col>?`
         // (ActiveModel::Dirty subset) — both read the runtime Base's
@@ -1196,53 +1199,75 @@ fn instance_method_calls_super(model: &Model, name: &Symbol) -> bool {
     })
 }
 
-fn synth_column_predicate(owner: &ClassId, col: &Column) -> MethodDef {
-    let col_ty = ty_of_column(&col.col_type);
-    // The ivar's real type — nullable columns hold nil, and the
-    // comparison below has to be against the value a strict target
-    // actually stores (comparing an `Option<String>` to `""` doesn't
-    // typecheck). `to_s` before the comparison keeps the Ruby reading
-    // identical (`nil.to_s == ""`) and gives strict targets a scalar.
-    let slot_ty = super::ty_of_column_slot(col);
+/// The predicate asks what Rails' `query_attribute` asks, the reader (`public_send`): the model's own, whose answer
+/// is `own`, read once into `value` and cast by that type (a zero number is false, blank text is false); otherwise
+/// the stored value, cast by the column's.
+fn synth_column_predicate(owner: &ClassId, col: &Column, own: Option<Ty>) -> MethodDef {
+    let reads_own = own.is_some();
+    let col_ty = own.as_ref().map_or_else(|| ty_of_column(&col.col_type), |ty| ty.clone().strip_nil());
+    // The value's real type: a nullable column's ivar holds nil, and the comparison below has to be against what a
+    // strict target actually holds (comparing an `Option<String>` to `""` doesn't typecheck).
+    let slot_ty = own.unwrap_or_else(|| super::ty_of_column_slot(col));
     let nilable = matches!(slot_ty, Ty::Union { .. });
+    let value = Symbol::from("value");
+    let read = |ty: Ty| if reads_own { with_ty(var_ref(value.clone()), ty) } else { col_ivar(col, ty) };
+    let not = |test: Expr| with_ty(no_arg_send(with_ty(test, Ty::Bool), "!"), Ty::Bool);
+    // `!value.nil?` — a typed presence test.
+    let not_nil = || not(no_arg_send(read(slot_ty.clone()), "nil?"));
     // The nil-excluded value. `Cast` is the IR's narrowing bridge: the
     // ruby family unwraps it to the bare read, Crystal renders `.as(T)`,
     // rust unwraps the Option — all guarded by the `!nil?` conjunct
-    // that precedes it, which short-circuits in every target.
+    // that precedes it, which short-circuits in every target. Sound only
+    // because both read the same value: the ivar, or the one local.
     let scalar_read = |ty: Ty| {
-        let read = col_ivar(col, if nilable { slot_ty.clone() } else { ty.clone() });
         if nilable {
             with_ty(
-                Expr::new(Span::synthetic(), ExprNode::Cast { value: read, target_ty: ty.clone() }),
+                Expr::new(Span::synthetic(), ExprNode::Cast { value: read(slot_ty.clone()), target_ty: ty.clone() }),
                 ty,
             )
         } else {
-            read
+            read(ty)
         }
     };
     let body = match &col_ty {
         // Boolean: the value's truthiness (`when true then true; false/nil
-        // then false`).
-        Ty::Bool => col_ivar(col, Ty::Bool),
+        // then false`). A reader that may answer nil is asked first whether it does.
+        Ty::Bool if nilable && reads_own => and_bool(not_nil(), scalar_read(Ty::Bool)),
+        Ty::Bool => read(Ty::Bool),
         // Numeric: present AND non-zero (`!value.zero?`). `0` → false.
-        // Numeric: present AND non-zero. A nullable numeric compares
-        // its `to_s` against "0" for the same typecheck reason — the
-        // nil case is already excluded by the first conjunct.
         Ty::Int | Ty::Float => and_bool(
-            not_nil(col, &slot_ty),
+            not_nil(),
             bool_send(scalar_read(col_ty.clone()), "!=", lit_int(0)),
         ),
         // String (and Date/DateTime/Time, which store as text →
         // `ty_of_column` Str): present AND non-empty (`!value.blank?`).
         // `""` → false — correct for a NULL datetime too, since
-        // `column_text` hydrates SQL NULL as `""`, never `nil`. The `?`
-        // predicate reads the stored text, not the `Time` reader.
+        // `column_text` hydrates SQL NULL as `""`, never `nil`. Without a
+        // reader of the model's own, the `?` predicate reads the stored
+        // text, not the `Time` reader. A reader's text, asked only on the
+        // ruby family, is `blank?` as Rails reads it, whitespace alone
+        // included; `to_s` as `allow_blank:` reads it, since a reader of the
+        // column's ivar answers what the uncast writer stored there (`5`).
+        // The stored text, on every target, only compares with `""`:
+        // whitespace alone there still answers true, where Rails answers
+        // false.
+        Ty::Str if reads_own => {
+            let text = with_ty(no_arg_send(scalar_read(Ty::Str), "to_s"), Ty::Str);
+            and_bool(not_nil(), not(super::validations::whitespace(text)))
+        }
         Ty::Str => and_bool(
-            not_nil(col, &slot_ty),
+            not_nil(),
             bool_send(scalar_read(Ty::Str), "!=", lit_str(String::new())),
         ),
         // Everything else (binary, json, references): present (`!nil?`).
-        _ => not_nil(col, &slot_ty),
+        _ => not_nil(),
+    };
+    let body = if reads_own {
+        let reader = with_ty(no_arg_send(self_of(owner), col.name.as_str()), slot_ty.clone());
+        let bind = Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: value }, value: reader });
+        with_ty(seq(vec![with_ty(bind, slot_ty), body]), Ty::Bool)
+    } else {
+        body
     };
     MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
@@ -1261,6 +1286,27 @@ fn synth_column_predicate(owner: &ClassId, col: &Column) -> MethodDef {
         mutates_self: false,
         block_param: None,
     }
+}
+
+/// What the model's own reader of `col` answers (its last `def`): its declared return, or the types the analyzer
+/// gave each of its value tails ([`crate::analyze::value_tails`]; the body's own type isn't kept past analysis). None
+/// where a `return` may answer something else, or where the answer, nil aside, isn't one type the predicate casts
+/// (Boolean, Integer, Float or String): an untyped arm, or a union such as `String | false`, has no one cast.
+fn own_reader_ty(model: &Model, col: &Column) -> Option<Ty> {
+    let reader = model.methods().filter(|m| m.name == col.name && m.receiver == MethodReceiver::Instance).last()?;
+    let ty = match &reader.signature {
+        Some(Ty::Fn(f)) => (*f.ret).clone(),
+        _ if super::contains_return(&reader.body) => return None,
+        _ => crate::analyze::value_tails(&reader.body)?
+            .into_iter()
+            .try_fold(Ty::Bottom, |ty, tail| Some(crate::analyze::union_of(ty, tail.ty.clone()?)))?,
+    };
+    matches!(ty.clone().strip_nil(), Ty::Bool | Ty::Int | Ty::Float | Ty::Str).then_some(ty)
+}
+
+/// `self`, typed as the model's instance.
+fn self_of(owner: &ClassId) -> Expr {
+    with_ty(self_ref(), Ty::Class { id: owner.clone(), args: vec![].into() })
 }
 
 /// A typed storage-ivar read for a column (`@col`, or `@col_raw` for a
@@ -1452,12 +1498,6 @@ fn no_arg_send(recv: Expr, method: &str) -> Expr {
             parenthesized: false,
         },
     )
-}
-
-/// `!@col.nil?` — a typed presence test.
-fn not_nil(col: &Column, ty: &Ty) -> Expr {
-    let nil_q = with_ty(no_arg_send(col_ivar(col, ty.clone()), "nil?"), Ty::Bool);
-    with_ty(no_arg_send(nil_q, "!"), Ty::Bool)
 }
 
 /// `recv <op> arg` — a binary-operator Send typed `Bool` (used for `!=`).

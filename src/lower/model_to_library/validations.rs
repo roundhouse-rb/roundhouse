@@ -16,6 +16,7 @@ use crate::dialect::{AccessorKind, Association, MethodDef, MethodReceiver, Model
 use crate::effect::EffectSet;
 use crate::expr::{ArrayStyle, BoolOpKind, BoolOpSurface, Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
+use crate::ingest::alias_attribute::query_column;
 use crate::span::Span;
 use crate::ty::Ty;
 
@@ -332,7 +333,7 @@ fn secure_password_checks(model: &Model) -> Vec<Expr> {
         let human = model.human_attribute_name(attr.as_str());
         let msgs = Messages(Some(model), None);
         let plain = ivar(&attr);
-        let digest = ivar(&Symbol::from(format!("{}_digest", attr.as_str())));
+        let digest = ivar(&crate::lower::secure_password::digest_column(model, &attr));
         let confirmation = ivar(&Symbol::from(format!("{}_confirmation", attr.as_str())));
         let blank = |e: Expr| bool_op(BoolOpKind::Or, send(e.clone(), "nil?", vec![]), send(e, "empty?", vec![]));
         let not = |e: Expr| Expr::new(
@@ -981,15 +982,16 @@ fn inline_uniqueness_check(
     // Rails' `bind_attribute` resolves it (`where(reblog: r)` is
     // `"reblog_of_id" = r.id`), and the value read is that key. Ingest
     // keeps a polymorphic one a gap: Rails raises computing its class.
-    let column = model
-        .associations()
-        .find_map(|a| match a {
-            Association::BelongsTo { name, foreign_key, polymorphic: false, .. } if name == attr => Some(foreign_key.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| attr.clone());
-    let association = column != *attr;
-    let value = ivar(&column);
+    // An `alias_attribute` compares its column: `bind_attribute` resolves it too.
+    let foreign_key = model.associations().find_map(|a| match a {
+        Association::BelongsTo { name, foreign_key, polymorphic: false, .. } if name == attr => Some(foreign_key.clone()),
+        _ => None,
+    });
+    // An alias's value is what its reader answers (Rails' `read_attribute_for_validation`): `@<alias>`, which the
+    // caller reads through the reader, as it does any attribute the model writes one for.
+    let value = ivar(foreign_key.as_ref().unwrap_or(attr));
+    let association = foreign_key.is_some();
+    let column = foreign_key.unwrap_or_else(|| query_column(model, attr.as_str()));
     // `case_sensitive: false` lowers a String comparison, a String foreign
     // key's too (Rails: `LOWER("tickets"."code_ref") = LOWER(?)`). An
     // Integer key compares as an id: Rails' `LOWER` over it answers the same.
@@ -1030,7 +1032,7 @@ fn inline_uniqueness_check(
                 }
                 cols
             }
-            _ => vec![name.clone()],
+            _ => vec![query_column(model, name.as_str())],
         };
         for column in columns {
             relation = send(relation, "where", vec![hash(column.as_str(), ivar(&column))]);
@@ -1368,7 +1370,7 @@ fn blank_cond(attr: &Symbol, attr_ty: Option<&Ty>, runtime_relation: super::Runt
 
 /// Rails' `blank?` for a String, `/\A[[:space:]]*\z/.match?(value)`:
 /// U+3000 and U+00A0 count as whitespace, U+200B does not.
-fn whitespace(value: Expr) -> Expr {
+pub(super) fn whitespace(value: Expr) -> Expr {
     let re = Expr::new(
         Span::synthetic(),
         ExprNode::Lit { value: Literal::Regex { pattern: r"\A[[:space:]]*\z".to_string(), flags: String::new() } },

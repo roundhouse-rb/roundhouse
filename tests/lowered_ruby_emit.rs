@@ -2604,6 +2604,105 @@ fn block_only_tag_helper_open_half_declares_a_string_buffer() {
     );
 }
 
+/// `image_tag` with a src known only per call and literal options keeps the
+/// tag around the src in two constants, the runtime's own halves
+/// (`image_tag_head` / `image_tag_tail`, minted once for two calls with the
+/// same options), and per call writes only the src between them
+/// (`image_tag_around`): the options Hash, its copy and every attribute are
+/// not built again. Not for options the halves cannot be built from: a
+/// `nonce:` (the request's), one spelling the runtime's cut mark, one known
+/// only per call. An all-literal call is still one constant.
+#[test]
+fn image_tag_with_a_per_call_src_writes_only_the_src_between_constant_halves() {
+    let mut app = ingest_tree(&[
+        ("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\nend\n"),
+        (
+            "app/views/articles/index.html.erb",
+            "<% src = \"/avatar/#{1}\" %>\n\
+             <%= image_tag src, size: 20, aria: { hidden: \"true\" } %>\n\
+             <%= image_tag src, size: 20, aria: { hidden: \"true\" } %>\n\
+             <%= image_tag src, alt: \"a\", nonce: true %>\n\
+             <%= image_tag src, alt: \"x /roundhouse-image-tag-src\" %>\n\
+             <%= image_tag src, alt: src %>\n\
+             <%= image_tag \"logo.png\", size: 20 %>\n",
+        ),
+    ]);
+    let mut analyzer = roundhouse::analyze::Analyzer::new(&app);
+    analyzer.analyze(&mut app);
+    roundhouse::lower::apply_post_analyze_lowerings(&mut app, analyzer.class_registry());
+    let files = ruby::emit_lowered_views(&app);
+    let src = find(&files, "app/views/articles/index.rb");
+    assert!(src.contains("HOISTED_IMAGE_TAG_HEAD = ActionView::ViewHelpers.image_tag_head("), "{src}");
+    assert!(src.contains("HOISTED_IMAGE_TAG_TAIL = ActionView::ViewHelpers.image_tag_tail("), "{src}");
+    assert!(!src.contains("HOISTED_IMAGE_TAG_HEAD_2"), "two calls with the same options share the halves:\n{src}");
+    let body = src.split("def self.index_into").nth(1).unwrap_or(src);
+    assert_eq!(
+        body.matches("ActionView::ViewHelpers.image_tag_around(HOISTED_IMAGE_TAG_HEAD, src, HOISTED_IMAGE_TAG_TAIL)").count(),
+        2,
+        "{body}"
+    );
+    assert_eq!(body.matches("ActionView::ViewHelpers.image_tag(src, ").count(), 3, "nonce, mark, per-call option:\n{body}");
+    assert!(src.contains("HOISTED_IMAGE_TAG_LOGO_PNG = ActionView::ViewHelpers.image_tag(\"logo.png\""), "{src}");
+}
+
+/// Only the framework's `image_tag` is cut into halves. An app module that
+/// is also called `ViewHelpers` defines `image_tag`, not the halves, so its
+/// call is kept whole; a framework call with the same options beside it is
+/// still cut, with the framework's halves.
+#[test]
+fn image_tag_on_an_app_module_called_view_helpers_is_kept_whole() {
+    let mut app = ingest_tree(&[
+        ("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\nend\n"),
+        (
+            "app/models/widgets/view_helpers.rb",
+            "module Widgets\n  module ViewHelpers\n    def self.image_tag(src, options = {})\n      \"<img src=\\\"#{src}\\\">\"\n    end\n  end\nend\n",
+        ),
+        (
+            "app/views/articles/index.html.erb",
+            "<% src = \"/avatar/#{1}\" %>\n\
+             <%= Widgets::ViewHelpers.image_tag(src, alt: \"avatar\") %>\n\
+             <%= image_tag src, alt: \"avatar\" %>\n",
+        ),
+    ]);
+    let mut analyzer = roundhouse::analyze::Analyzer::new(&app);
+    analyzer.analyze(&mut app);
+    roundhouse::lower::apply_post_analyze_lowerings(&mut app, analyzer.class_registry());
+    let files = ruby::emit_lowered_views(&app);
+    let src = find(&files, "app/views/articles/index.rb");
+    assert!(!src.contains("Widgets::ViewHelpers.image_tag_"), "{src}");
+    assert!(src.contains("HOISTED_IMAGE_TAG_HEAD = ActionView::ViewHelpers.image_tag_head("), "{src}");
+    let body = src.split("def self.index_into").nth(1).unwrap_or(src);
+    assert_eq!(body.matches("Widgets::ViewHelpers.image_tag(src, ").count(), 1, "{body}");
+    assert_eq!(body.matches("ActionView::ViewHelpers.image_tag_around(").count(), 1, "{body}");
+}
+
+/// Two `image_tag` options Hashes that differ never share a constant, even
+/// when a Symbol's text spells the other's key: `alt: :"a,y:width=>i:1"`
+/// against `alt: :a, width: 1`. Each per-call src gets its own halves, each
+/// all-literal call its own tag.
+#[test]
+fn image_tag_options_that_differ_never_share_a_constant() {
+    let mut app = ingest_tree(&[
+        ("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\nend\n"),
+        (
+            "app/views/articles/index.html.erb",
+            "<% src = \"/avatar/#{1}\" %>\n\
+             <%= image_tag src, alt: :\"a,y:width=>i:1\" %>\n\
+             <%= image_tag src, alt: :a, width: 1 %>\n\
+             <%= image_tag \"logo.png\", alt: :\"a,y:width=>i:1\" %>\n\
+             <%= image_tag \"logo.png\", alt: :a, width: 1 %>\n",
+        ),
+    ]);
+    let mut analyzer = roundhouse::analyze::Analyzer::new(&app);
+    analyzer.analyze(&mut app);
+    roundhouse::lower::apply_post_analyze_lowerings(&mut app, analyzer.class_registry());
+    let files = ruby::emit_lowered_views(&app);
+    let src = find(&files, "app/views/articles/index.rb");
+    assert!(src.contains("HOISTED_IMAGE_TAG_HEAD_2 = ActionView::ViewHelpers.image_tag_head("), "{src}");
+    assert!(src.contains("HOISTED_IMAGE_TAG_TAIL_2 = ActionView::ViewHelpers.image_tag_tail("), "{src}");
+    assert!(src.contains("HOISTED_IMAGE_TAG_LOGO_PNG_2 = ActionView::ViewHelpers.image_tag(\"logo.png\""), "{src}");
+}
+
 /// The layout's header is a per-process constant: every stylesheet link
 /// and the importmap script are hoisted (`HOISTABLE_TAG_HELPERS`,
 /// `HOISTABLE_CONST_READERS`), and the `+ "\n" +` chain joining the

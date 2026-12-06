@@ -1,5 +1,6 @@
 # frozen_string_literal: true
-# CRuby-only ActiveRecord::Base extensions: `find_by!` + record equality.
+# CRuby-only ActiveRecord::Base extensions: `find_by!`, record equality, `sanitize_sql` in pieces,
+# error lists made on first read.
 #
 # Lives on the CRuby overlay, not shared runtime/ruby/active_record/base.rb:
 # the shared Base transpiles method-by-method into every target's model
@@ -13,6 +14,52 @@ module ActiveRecord
       result = find_by(conditions)
       raise RecordNotFound.new("Couldn't find #{name}", name, primary_key) if result.nil?
       result
+    end
+
+    # Rails' `sanitize_sql([sql, *binds])` for a statement in ASCII. The shared body
+    # (connection.rb), written in the shape every target lowers, adds two new Strings per
+    # character: Campfire's 230-character search statement cost 460 objects. Here the marks are
+    # found with `index` and the text between two placeholders is copied in one piece. The same
+    # rules: a `?` outside a quoted literal takes the next bind or, with none left, is dropped; a
+    # quote runs to the same quote, or to the end. The answer is the shared body's String: a new
+    # UTF-8 one, or its frozen "" when nothing was written. A statement with a character outside
+    # ASCII takes the shared body.
+    class << self
+      alias_method :_shared_sanitize_sql, :sanitize_sql
+    end
+
+    def self.sanitize_sql(statement)
+      sql = statement[0].to_s
+      return _shared_sanitize_sql(statement) unless sql.ascii_only?
+      out = +""
+      bind = 1
+      copied = 0
+      n = sql.bytesize
+      q = sql.index("?")
+      s = sql.index("'")
+      d = sql.index("\"")
+      while q
+        open = s && s < q ? s : nil
+        open = d if d && d < q && (open.nil? || d < open)
+        if open
+          close = sql.index(open == s ? "'" : "\"", open + 1)
+          break if close.nil?
+          from = close + 1
+          s = sql.index("'", from) if s && s < from
+          d = sql.index("\"", from) if d && d < from
+          q = sql.index("?", from) if q < from
+          next
+        end
+        out << sql.byteslice(copied, q - copied) if q > copied
+        if bind < statement.length
+          out << ActiveRecord.adapter.escape_value(statement[bind])
+          bind += 1
+        end
+        copied = q + 1
+        q = sql.index("?", copied)
+      end
+      out << sql.byteslice(copied, n - copied) if copied < n
+      out.empty? ? "" : out
     end
 
     # Rails record equality: same class + same persisted id (AR core's
@@ -63,9 +110,30 @@ module ActiveRecord
       end
     end
 
+    # Base's constructor without the two error lists: a record makes them when one is first read,
+    # as Rails' `errors` does (`@errors ||= Errors.new(self)`). A page builds many records it never
+    # validates, Campfire's room page about 130, and each made two empty Arrays. The shared body
+    # (base.rb) keeps them for the strict targets, whose `@errors` holds no nil; it stays reachable
+    # as `_shared_initialize`, so a test can hold the two to the same ivars.
+    alias_method :_shared_initialize, :initialize
+
+    def initialize(_attrs = {})
+      @id_previously_changed = false
+      @persisted = false
+      @destroyed = false
+    end
+
+    NO_ERROR_MESSAGES = [].freeze
+
     def errors
-      @errors = ErrorMessages.new(self, @errors) if @errors.instance_of?(Array)
+      e = @errors
+      return @errors = ErrorMessages.new(self, NO_ERROR_MESSAGES) if e.nil?
+      @errors = ErrorMessages.new(self, e) if e.instance_of?(Array)
       @errors
+    end
+
+    def error_details
+      @error_details ||= []
     end
   end
 end

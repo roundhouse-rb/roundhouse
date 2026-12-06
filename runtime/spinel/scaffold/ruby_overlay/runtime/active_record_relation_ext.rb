@@ -108,5 +108,26 @@ module ActiveRecord
       end
       out.join(separator)
     end
+
+    # Public, as the shared method it replaces is.
+    public
+
+    # Rails' HomogeneousIn of plain Integers. When every value is an Integer
+    # inside the column's limit (4 bytes, or 8 for any other limit), the
+    # shared walk keeps each as given: the list is written from them
+    # directly, without an IntegerKeyCast and two Arrays per call. A preload
+    # writes one such list per association (40 ids on a Campfire page).
+    # Anything else (nil, a Range, a String, a Float, a value out of range,
+    # an empty list) takes the shared walk.
+    alias_method :rh_shared_integer_list_predicate, :integer_list_predicate
+
+    def integer_list_predicate(qcol, vals, limit)
+      unless vals.empty?
+        max = limit == 4 ? 2147483647 : 9223372036854775807
+        min = -max - 1
+        return "#{qcol} IN (#{escape_list(vals)})" if vals.all? { |x| x.instance_of?(Integer) && x >= min && x <= max }
+      end
+      rh_shared_integer_list_predicate(qcol, vals, limit)
+    end
   end
 end

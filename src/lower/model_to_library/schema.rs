@@ -342,6 +342,7 @@ pub(super) fn push_schema_methods(
     through_joins: &super::associations::ThroughJoins,
     runtime_relation: super::RuntimeRelation,
     source: crate::schema::generated::GeneratedExpressionDialect,
+    prepended: bool,
 ) {
     let owner = &model.name;
 
@@ -866,6 +867,30 @@ pub(super) fn push_schema_methods(
 
     // def attributes; { col: @col, ... } excluding id; end
     methods.push(synth_attributes(owner, table, model));
+    // def _attributes_snapshot; instance_of?(Owner) ? attributes : super; end
+    // — Dirty's baseline on the ruby family. The runtime's copies
+    // `attributes` so that an Array the record holds is not shared with it;
+    // the synthesized `attributes` builds a new Hash on every call, and with
+    // no array column nothing in it is the record's own, so the snapshot is
+    // that Hash: one per loaded row instead of two. A model with its own
+    // `attributes` keeps the copy, and so does one a `prepend` reaches (in
+    // its body or from an initializer: the module's `attributes` answers
+    // first), one with an array column
+    // (`array_stored` is only ever set on an `array` one) or a `serialize`
+    // column read through the app's coder: `attributes` reads it through
+    // `Coder.load`, which may hand back the Array the record's reader holds
+    // (a coder that caches by text). The shortcut answers for the class it
+    // is synthesized on only: a class below with no shortcut of its own (a
+    // subclass lowered as a library class, or a model that fails one of
+    // these guards) inherits the method and takes the runtime's copy.
+    if runtime_relation == super::RuntimeRelation::Present
+        && !super::associations::model_defines_instance_method(model, &Symbol::from("attributes"))
+        && !prepended
+        && !table.columns.iter().any(|c| c.array)
+        && !has_coded_column(model, table)
+    {
+        methods.push(synth_attributes_snapshot(owner));
+    }
     if let Some(settle) = synth_settle_held_columns(owner, table, model) {
         methods.push(settle);
     }
@@ -994,6 +1019,54 @@ pub fn shakeable_synthesized_names(table: &Table, model: &Model) -> Vec<Symbol> 
     names.push(Symbol::from("update!"));
     names.push(Symbol::from("attributes_before_type_cast"));
     names
+}
+
+/// `def _attributes_snapshot; instance_of?(Owner) ? attributes : super; end`: the shortcut for `Owner` itself, the
+/// runtime's copy for a class below that inherits this method.
+fn synth_attributes_snapshot(owner: &ClassId) -> MethodDef {
+    let ret = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) };
+    let own_class = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("instance_of?"),
+                args: vec![class_const(owner)],
+                block: None,
+                parenthesized: true,
+            },
+        ),
+        Ty::Bool,
+    );
+    let attributes = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: None, method: Symbol::from("attributes"), args: Vec::new(), block: None, parenthesized: false },
+        ),
+        ret.clone(),
+    );
+    let copied = with_ty(Expr::new(Span::synthetic(), ExprNode::Super { args: None }), ret.clone());
+    let body = with_ty(
+        Expr::new(Span::synthetic(), ExprNode::If { cond: own_class, then_branch: attributes, else_branch: copied }),
+        ret.clone(),
+    );
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("_attributes_snapshot"),
+        receiver: MethodReceiver::Instance,
+        params: Vec::new(),
+        body,
+        signature: Some(fn_sig(Vec::new(), ret)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    }
 }
 
 fn synth_attributes_before_type_cast(owner: &ClassId, table: &Table) -> MethodDef {
@@ -3094,6 +3167,11 @@ fn guard_unless_nil(lookup: Expr, action: Expr) -> Expr {
             else_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
         },
     )
+}
+
+/// Does one of `table`'s columns carry `serialize :col, coder: AppCoder` in `model`?
+fn has_coded_column(model: &Model, table: &Table) -> bool {
+    crate::lower::serialize::coded_serialize_decls(model).iter().any(|d| table.columns.iter().any(|c| c.name == d.column))
 }
 
 /// Not only the model's own: Rails routes `new(job: record)` through an ancestor's `belongs_to` writer too.

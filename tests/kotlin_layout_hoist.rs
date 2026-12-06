@@ -41,6 +41,27 @@ fn the_kotlin_layout_reads_its_static_head_tags_from_lazy_constants() {
     }
 }
 
+/// `image_tag` with a per-call src and literal options is split around its
+/// src for the Ruby emit only (`hoist_constants::split_image_tag`): the
+/// Kotlin view keeps the whole call, as before, the bare helper and the one
+/// a template spells on `ActionView::ViewHelpers` (the shape the split
+/// takes) alike.
+#[test]
+fn the_kotlin_view_keeps_a_per_call_src_image_tag_whole() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .write(
+            "app/views/about.html.erb",
+            "<% src = \"/avatar/#{1}\" %>\n<%= image_tag src, size: 20, aria: { hidden: \"true\" } %>\n\
+             <%= ActionView::ViewHelpers.image_tag(src, size: 24, aria: { hidden: \"true\" }) %>\n",
+        )
+        .emit(BuildTarget::Kotlin);
+    assert!(errors.is_empty(), "{errors:?}");
+    let views = std::fs::read_to_string(emitted.join("src/main/kotlin/app/views/Views.kt"))
+        .expect("the top-level template's `Views` object");
+    assert_eq!(views.matches("imageTag(src, ").count(), 2, "{views}");
+    assert!(!views.contains("imageTagAround") && !views.contains("imageTagHead"), "{views}");
+}
+
 /// A template at the top of `app/views/` lowers to the bare `Views`
 /// module, not a `Views::<Dir>` one; its hoisted constant must still be
 /// declared on the object, or the reference to it does not compile

@@ -137,7 +137,7 @@ diagnostic corpus until its independent framework and Spinel gaps close.
 | Callbacks | `after_create_commit` and the Turbo `broadcasts_to` family | + `before_save`/`after_save`, `before_destroy`, `after_touch`, STI-aware callback inheritance |
 | Queries | `where` (hash and string), `order`, `limit`, `find`, `find_by`, `first`/`last`, `count`, `exists?`, `includes`, `pluck`, named `scope`s — folded to SQL by the Arel builder | + `joins`, `left_joins`, `group`/`count`, `select`, `distinct`, `or`, `none`, `find_or_create_by`, `insert_all`, `update_all`, `in_batches`, `sum`; a live `Relation` for chains the builder can't fold |
 | Persistence | `create`, `save`, `update`, `destroy`, `new`/`build` | + `destroy!`, `increment!`, `update_columns`, transactions, dirty tracking predicates |
-| STI | — | `type` column dispatch, subclass scopes, `is_a?` on records |
+| STI | — | `type` column dispatch, subclass scopes, `is_a?` on records; a subclass's own `validates` and bare-symbol callbacks (a class-body declaration nothing models is reported) |
 
 ### SQL identifier boundary
 

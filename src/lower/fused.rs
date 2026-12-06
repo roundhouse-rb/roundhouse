@@ -55,6 +55,7 @@ pub fn apply_fused_independent_rewrites(app: &mut App) {
         let site = (None, &fold);
         walk_postorder(body, &mut |e| rewrite_test_node(e, &site));
     });
+    super::presence_in::rewrite_test_roots(app);
 }
 
 /// Independent rewrites that must observe ingested (or already
@@ -583,7 +584,7 @@ fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool) {
     super::send_file::rewrite_node(e);
 }
 
-fn walk_postorder(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
+pub(super) fn walk_postorder(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
     expr.node.for_each_child_mut(&mut |c| walk_postorder(c, f));
     f(expr);
 }

@@ -1086,6 +1086,10 @@ mod dirty_will_change;
 mod keyword_splat_beside_keywords_contract;
 #[path = "spinel_toolchain/keyword_splat_beside_keywords.rs"]
 mod keyword_splat_beside_keywords;
+#[path = "support/dirty_changes_applied.rs"]
+mod dirty_changes_applied_contract;
+#[path = "spinel_toolchain/dirty_changes_applied.rs"]
+mod dirty_changes_applied;
 #[path = "support/forwarding_spinel_native.rs"]
 mod forwarding_spinel_native;
 #[path = "spinel_toolchain/forwarding_spinel_native.rs"]

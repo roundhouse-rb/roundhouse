@@ -1237,6 +1237,12 @@ module ActiveRecord
       changed?
     end
 
+    # Rails' `changes_applied`, which a caller that wrote the row itself (`update_all`) runs: what is pending becomes
+    # the last save's changes, and nothing is pending. The same step `save` takes after its write.
+    def changes_applied
+      __track_saved_changes(false)
+    end
+
     def attribute_was(name)
       changes = changes_to_save
       changes[name]

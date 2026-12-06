@@ -214,6 +214,7 @@ module ActiveRecord
     def will_save_change_to_attribute?: (Symbol | String name) -> bool
     def changed?: () -> bool
     def has_changes_to_save?: () -> bool
+    def changes_applied: () -> void
     def attribute_was: (String name) -> untyped
     def attribute_will_change!: (Symbol | String name) -> nil
     def clear_attribute_change: (String name) -> nil

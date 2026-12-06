@@ -183,6 +183,10 @@ mod will_save_change_to_attribute;
 mod pundit_source;
 #[path = "emit_and_run/constantize_by_name.rs"]
 mod constantize_by_name;
+#[path = "support/dirty_reload.rs"]
+mod dirty_reload_contract;
+#[path = "emit_and_run/dirty_reload.rs"]
+mod dirty_reload;
 #[path = "emit_and_run/ancestry_source.rs"]
 mod ancestry_source;
 #[path = "emit_and_run/acts_as_follower_source.rs"]

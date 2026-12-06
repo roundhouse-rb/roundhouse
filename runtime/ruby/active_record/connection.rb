@@ -2898,6 +2898,18 @@ module ActiveRecord
       nil
     end
 
+    # Rails' `reload` (activerecord attribute_methods/dirty.rb) drops both mutation trackers: the row just read is
+    # the baseline, nothing is pending, the last save's changes and every `<col>_will_change!` mark are gone, and
+    # every column is loaded again.
+    def _note_reloaded
+      _note_hydrated
+      @saved_changes = nil
+      @id_previously_changed = false
+      @__forced_changes = nil
+      @__unloaded_columns = nil
+      nil
+    end
+
     # The row's unselected schema columns — see base.rb's empty stub.
     # Rails answers `has_attribute?(col)` false for a column a partial
     # `select` left out, and lobsters' Token guard

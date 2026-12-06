@@ -286,6 +286,7 @@ module ActiveRecord
     def _typed_store_stored: () -> Hash[String, String?]
     def _settle_held_columns: () -> nil
     def _note_hydrated: () -> void
+    def _note_reloaded: () -> nil
     def _note_unloaded: (Hash[String, untyped] row) -> nil
     def has_attribute?: (Symbol name) -> bool
     def _missing_attribute: (Symbol name) -> nil

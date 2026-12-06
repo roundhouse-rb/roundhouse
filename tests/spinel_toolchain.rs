@@ -1090,6 +1090,10 @@ mod keyword_splat_beside_keywords;
 mod forwarding_spinel_native;
 #[path = "spinel_toolchain/forwarding_spinel_native.rs"]
 mod forwarding_spinel_native_tests;
+#[path = "support/dirty_reload.rs"]
+mod dirty_reload_contract;
+#[path = "spinel_toolchain/dirty_reload.rs"]
+mod dirty_reload;
 #[path = "spinel_toolchain/view_url_request_host.rs"]
 mod view_url_request_host;
 #[path = "support/form_field_empty_value_app.rs"]

@@ -1111,6 +1111,11 @@ module ActiveRecord
     def _note_hydrated
     end
 
+    # Called by `reload` after the row is read back: Rails' reload drops the record's Dirty state. Empty here for the
+    # reason `_note_hydrated` is; the ruby-family reopen in connection.rb holds the real one.
+    def _note_reloaded
+    end
+
     # The argument-taking half of the ActiveModel::Dirty read surface,
     # for call sites that name the attribute at runtime rather than in
     # the method name (`saved_change_to_attribute?(:url)`,
@@ -1404,6 +1409,7 @@ module ActiveRecord
       # rather than awaiting the receiver Send. Returns self on
       # success, self unchanged when the row has been deleted.
       _adapter_reload
+      _note_reloaded
       self
     end
 

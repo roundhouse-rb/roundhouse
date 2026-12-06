@@ -324,6 +324,9 @@ impl Analyzer {
         // One index for every model's `reload`/`lock!` seed below: it answers
         // the same walk `source_instance_method` does, memoized per owner.
         let source_methods = SourceMethodIndex::new(app);
+        // The models whose calls `lower::secure_token` respells to the
+        // runtime's generator: a call it leaves as written must not type.
+        let token_generators = crate::lower::secure_token::rails_generator_classes(app);
 
         for model in &app.models {
             let self_ty = Ty::Class { id: model.name.clone(), args: vec![].into() };
@@ -442,6 +445,11 @@ impl Analyzer {
             cls.class_methods.insert(Symbol::from("establish_connection"), Ty::Untyped);
             cls.class_methods.insert(Symbol::from("table_name"), Ty::Str);
             cls.class_methods.insert(Symbol::from("primary_key"), Ty::Str);
+            // Runtime `Base.generate_unique_secure_token(length)`; the
+            // `length:` keyword is lowered by `lower::secure_token`.
+            if token_generators.contains(&model.name) {
+                cls.class_methods.insert(Symbol::from("generate_unique_secure_token"), Ty::Str);
+            }
             // Arel entry points: `Model.arel_table` is an `Arel::Table`
             // (`table[:col]` → attribute → predicate node); `Model.arel`
             // (and `relation.arel`, handled in send.rs) is the underlying
@@ -9925,7 +9933,7 @@ fn association_builder_members(assoc: &crate::dialect::Association) -> Vec<(Symb
     ]
 }
 
-fn singleton_of(ty: Option<&Ty>) -> Option<&Ty> {
+pub(crate) fn singleton_of(ty: Option<&Ty>) -> Option<&Ty> {
     match ty {
         Some(Ty::Class { id, args }) if id.0.as_str() == "Class" && args.len() == 1 => Some(&args[0]),
         _ => None,

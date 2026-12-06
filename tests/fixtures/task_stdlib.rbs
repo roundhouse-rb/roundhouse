@@ -13,3 +13,7 @@ end
 class ENV
   def self.[]: (String key) -> String?
 end
+
+module SecureRandom
+  def self.alphanumeric: (?Integer n) -> String
+end

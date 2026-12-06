@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 require_relative "errors"
 require "time"
+# `generate_unique_secure_token`'s generator: a package on the spinel
+# tree and the stdlib on CRuby, as `runtime/tempfile.rb` has it.
+require "securerandom"
 
 module ActiveRecord
   class << self
@@ -313,6 +316,14 @@ module ActiveRecord
       end
       raise RuntimeError, "invalid group name reference format" if group_index == escape_character.length
       raise IndexError, "undefined group name reference: " + group_name
+    end
+
+    # The generator behind `has_secure_token`, public on every model.
+    # Positional where Rails takes `length:`: `lower::secure_token::rewrite_node`
+    # moves the keyword, and docs/pipeline/runtime.md says why `alphanumeric`.
+    # 24 is Rails' default, `MINIMUM_TOKEN_LENGTH`.
+    def self.generate_unique_secure_token(length = 24)
+      SecureRandom.alphanumeric(length)
     end
 
     # No `attr_accessor :id` and no `@id` here — the key lives on each

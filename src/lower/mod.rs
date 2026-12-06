@@ -399,6 +399,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("range_enumerable", &[]),
     ("csv_generate", &[]),
     ("presence_in", &[]),
+    ("generate_unique_secure_token", &[]),
     ("enumerable_ext", &[]),
     ("boolean_cast", &[]),
     ("values_at_splat", &[]),
@@ -930,6 +931,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("range_enumerable");
     ran!("csv_generate");
     ran!("presence_in");
+    ran!("generate_unique_secure_token");
     ran!("enumerable_ext");
     ran!("boolean_cast");
     ran!("values_at_splat");
@@ -1334,6 +1336,23 @@ pub(crate) fn for_each_hook_body(
     for_each_owned_hook_body(app, &mut |_, body| f(body))
 }
 
+/// Whether a send with receiver `recv`, in a body of `owner` (see
+/// [`for_each_owned_hook_body`]), is sent to one of `classes`: the
+/// owner's when receiverless or `self`, else the class the receiver is
+/// typed as.
+pub(crate) fn receiver_in(
+    recv: &Option<crate::expr::Expr>,
+    owner: Option<&crate::ident::ClassId>,
+    classes: &crate::det::HashSet<crate::ident::ClassId>,
+) -> bool {
+    match recv {
+        Some(r) if !matches!(&*r.node, crate::expr::ExprNode::SelfRef) => {
+            matches!(&r.ty, Some(crate::ty::Ty::Class { id, .. }) if classes.contains(id))
+        }
+        _ => owner.is_some_and(|o| classes.contains(o)),
+    }
+}
+
 /// [`for_each_hook_body`] with each body's OWNER: the class (model,
 /// library class, `config/application.rb`, controller) whose method it
 /// is, so a receiver-less send can be read against what that class
@@ -1682,6 +1701,12 @@ pub(crate) fn for_each_forwarding_body(app: &mut crate::App, f: &mut impl FnMut(
 
 pub(crate) fn for_each_forwarding_body_ref(app: &crate::App, f: &mut impl FnMut(&crate::expr::Expr)) {
     for_each_hook_body_ref(app, f);
+    for_each_forwarding_root_ref(app, f);
+}
+
+/// The roots [`for_each_forwarding_body_ref`] walks beyond the hook
+/// bodies: views and test modules, which belong to no class.
+pub(crate) fn for_each_forwarding_root_ref(app: &crate::App, f: &mut impl FnMut(&crate::expr::Expr)) {
     forwarding_roots!(app, f, iter, as_ref);
 }
 
@@ -1689,6 +1714,11 @@ pub(crate) fn for_each_forwarding_body_ref(app: &crate::App, f: &mut impl FnMut(
 /// roots: a rewrite that sees only one of them leaves the other copy to emit.
 pub(crate) fn for_each_emit_body(app: &mut crate::App, f: &mut impl FnMut(&mut crate::expr::Expr)) {
     for_each_forwarding_body(app, f);
+    for_each_non_forwarding_body(app, f);
+}
+
+/// Mutable twin of [`for_each_non_forwarding_body_ref`].
+fn for_each_non_forwarding_body(app: &mut crate::App, f: &mut impl FnMut(&mut crate::expr::Expr)) {
     for model in &mut app.models {
         for item in &mut model.body {
             if let crate::dialect::ModelBodyItem::Association { assoc, .. } = item {
@@ -1748,6 +1778,13 @@ fn visit_sql_method(method: &mut crate::dialect::MethodDef, f: &mut impl FnMut(&
 /// children themselves, so each root is visited exactly once.
 pub(crate) fn for_each_emit_body_ref(app: &crate::App, f: &mut impl FnMut(&crate::expr::Expr)) {
     for_each_forwarding_body_ref(app, f);
+    for_each_non_forwarding_body_ref(app, f);
+}
+
+/// The roots [`for_each_emit_body_ref`] walks beyond
+/// [`for_each_forwarding_body_ref`]'s: association lambdas, `locals:`
+/// defaults, fixtures, `direct` route helpers and SQL functions.
+pub(crate) fn for_each_non_forwarding_body_ref(app: &crate::App, f: &mut impl FnMut(&crate::expr::Expr)) {
     for association in app.models.iter().flat_map(|model| model.associations()) {
         match association {
             crate::dialect::Association::BelongsTo { default: Some(e), .. }

@@ -113,6 +113,7 @@ module ActiveRecord
     def self.like_wildcards_marked: (String source, String escape_character) -> String
     def self.like_replacement: (String source, Integer index, String escape_character) -> String
     def self.like_group_reference: (String escape_character, Integer start) -> void
+    def self.generate_unique_secure_token: (?Integer length) -> String
 
     EMPTY_ATTRS: Hash[Symbol, untyped]
     HYDRATE_ATTRS: Hash[Symbol, untyped]

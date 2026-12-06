@@ -342,6 +342,10 @@ mod action_text_sanitize;
 mod sqlite3_batch_transaction_contract;
 #[path = "spinel_toolchain/sqlite3_batch_transaction.rs"]
 mod sqlite3_batch_transaction;
+#[path = "support/update_all_sql_literal.rs"]
+mod update_all_sql_literal_contract;
+#[path = "spinel_toolchain/update_all_sql_literal.rs"]
+mod update_all_sql_literal;
 #[path = "support/campfire_caches.rs"]
 mod campfire_caches_contract;
 #[path = "spinel_toolchain/campfire_caches.rs"]

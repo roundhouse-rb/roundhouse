@@ -1929,7 +1929,10 @@ pub fn unknown_receiver_sends(app: &App, classes: &HashMap<ClassId, ClassInfo>) 
                 && !unknown
                 && is_unknown_ty(expr.ty.as_ref())
                 && !method_registered_on(classes, r.ty.as_ref(), method);
+            // `Ractor.make_shareable` and `Ractor.shareable_proc` the analysis read as written (`BodyTyper::ractor_written`).
+            let ractor = matches!(&r.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Ractor");
             if (gradual || known_receiver || unknown)
+                && !ractor
                 && expr.diagnostic().is_none()
                 && !expr.span.is_synthetic()
             {

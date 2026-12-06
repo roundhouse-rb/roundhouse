@@ -1313,7 +1313,7 @@ fn assigned_constants(app: &App, ancestors: &[ClassId]) -> HashMap<Symbol, Optio
         for (name, value) in &assigned {
             let value = match &*value.node {
                 ExprNode::Send { recv: Some(r), method, args, .. } if method.as_str() == "freeze" && args.is_empty() => r,
-                _ => value,
+                _ => crate::expr::ractor_make_shareable_value(value).unwrap_or(value),
             };
             let folds = matches!(&*value.node, ExprNode::Array { elements, .. }
                 if elements.iter().all(|e| matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })));
@@ -2140,6 +2140,8 @@ impl Run<'_> {
         if !valid_def_name(&name) {
             return Err(format!("`{}` is not a method name", name.as_str()));
         }
+        // `define_method(name, &Ractor.shareable_proc { … })` defines what its block does; the `def` it becomes is shareable.
+        let block = crate::expr::ractor_shareable_proc_block(block).filter(|_| receiver == MethodReceiver::Instance).unwrap_or(block);
         let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*block.node else {
             return Err("a definition's block is not a block".into());
         };

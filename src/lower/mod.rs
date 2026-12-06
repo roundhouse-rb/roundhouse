@@ -242,6 +242,7 @@ pub mod view_instrumentation;
 pub mod tag_block_passing;
 pub mod lazy_model_state;
 pub mod missing_attribute;
+pub mod ractor_shareable;
 pub(crate) mod eager_load;
 pub mod view_to_library;
 

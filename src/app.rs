@@ -110,6 +110,11 @@ pub struct App {
     /// (#617). Set for the Ruby family: Spinel trusts the RBS it ships.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pins_unresolved_params: bool,
+    /// `lower::ractor_shareable` rewrote `Ractor.make_shareable` and
+    /// `&Ractor.shareable_proc` for a target without `Ractor`, so the
+    /// analysis reports one it missed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ractor_lowered: bool,
     /// Framework calls still use their lowered ABI; native argument
     /// preservation requires a source library declaration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1468,6 +1473,7 @@ impl App {
             models: Vec::new(),
             library_classes: Vec::new(),
             pins_unresolved_params: false,
+            ractor_lowered: false,
             native_library_keywords: false,
             native_data_super_keywords: false,
             file_programs: Vec::new(),

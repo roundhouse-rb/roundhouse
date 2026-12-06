@@ -23712,3 +23712,5 @@ mod setter_assignment_value;
 mod required_ignored_lib_file_contract;
 #[path = "emit_and_run/required_ignored_lib_file.rs"]
 mod required_ignored_lib_file;
+#[path = "emit_and_run/previously_was_unchanged_column.rs"]
+mod previously_was_unchanged_column;

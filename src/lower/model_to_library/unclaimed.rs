@@ -238,6 +238,11 @@ fn calls(
         {
             continue;
         }
+        // `store_accessor :col, :key` over a JSON column — expanded into the model's own reader and writer per key
+        // by `ingest::store_accessor`, which answers for the declarations it expanded.
+        if name == "store_accessor" && crate::ingest::store_accessor::claims(model, schema, expr) {
+            continue;
+        }
         // `serialize :col, coder: JSON` (and legacy positional `JSON`) —
         // claimed by lower::serialize; accessors go through RoundhouseJsonColumn.
         if matches!(name, "serialize" | "store")

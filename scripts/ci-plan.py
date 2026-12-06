@@ -148,6 +148,7 @@ SPINEL_TESTS = [
     "url_helpers_absolute_spinel",
     "jbuilder_extract_attributes_spinel",
     "jbuilder_merge_attributes_override_spinel",
+    "jbuilder_merge_untyped_spinel",
     "jbuilder_dynamic_partial_spinel",
     "hash_to_query_symbol_keys_spinel",
     "storage_proxy_path_spinel",
@@ -463,6 +464,7 @@ GEM_SPINEL_TESTS = {
     "jbuilder_dynamic_partial_spinel",
     "jbuilder_extract_attributes_spinel",
     "jbuilder_merge_attributes_override_spinel",
+    "jbuilder_merge_untyped_spinel",
     "jbuilder_array_value_spinel",
 }
 GEM_TOOLCHAIN_PREFIXES = (

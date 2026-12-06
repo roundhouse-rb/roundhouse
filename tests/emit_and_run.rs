@@ -10185,6 +10185,44 @@ puts "jbuilder Date JSON is the ISO date or null"
         .assert_passes();
 }
 
+/// `json.merge!` of a Hash the controller builds, on real-blog: the
+/// template only knows its value when it runs, so its pairs are written
+/// then, after a check that refuses what Rails 8.1.4 + jbuilder 2.15.1
+/// do not answer as one pair per entry (here, nil). Rails answers
+/// `{"id":1,"words":3,"region":"north"}` for the first request.
+#[test]
+fn jbuilder_merge_of_a_controller_hash_runs_on_real_blog() {
+    emit_and_run::real_blog()
+        .write(
+            "app/controllers/article_stats_controller.rb",
+            "class ArticleStatsController < ApplicationController\n  def show\n    @article = Article.find(params[:id])\n    @stats = params[:empty] ? nil : { \"words\" => @article.body.split.size, region: \"north\" }\n  end\nend\n",
+        )
+        .write("app/views/article_stats/show.json.jbuilder", "json.id @article.id\njson.merge!(@stats)\n")
+        .edit("config/routes.rb", "  resources :articles do", "  resources :article_stats, only: [:show]\n  resources :articles do")
+        .run_ruby(r#"
+require_relative "app/controllers/article_stats_controller"
+article = Article.create!(title: "Stats", body: "three words here")
+controller = ArticleStatsController.new
+controller.params = {"id" => article.id.to_s}
+controller.request_format = :json
+controller.process_action(:show)
+expected = %({"id":#{article.id},"words":3,"region":"north"})
+raise controller.body.inspect unless controller.body == expected
+controller = ArticleStatsController.new
+controller.params = {"id" => article.id.to_s, "empty" => "1"}
+controller.request_format = :json
+refused = begin
+  controller.process_action(:show)
+  "rendered #{controller.body.inspect}"
+rescue RuntimeError => e
+  e.message
+end
+raise refused.inspect unless refused.include?("merge! not supported") && refused.include?("nil")
+puts "jbuilder merge of a controller Hash is checked when it runs"
+"#)
+        .assert_passes();
+}
+
 /// Alba's inherited declarations are executable property reads, not just a
 /// return-type assertion. Boot loads the generated classes without Alba.
 #[test]

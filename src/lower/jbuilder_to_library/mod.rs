@@ -370,6 +370,13 @@ fn build_library_class(
         temps: Default::default(),
         key_marks: Default::default(),
         sound_merges: Default::default(),
+        checked_merges: Default::default(),
+        bound_names: std::rc::Rc::new({
+            let mut names = crate::det::HashSet::default();
+            collect_local_names(&rewritten, &mut names);
+            names.extend(method.params.iter().map(|p| p.name.clone()));
+            names
+        }),
         partials: partials.clone(),
         partial_key,
         template: format!("{dir}/{base}"),
@@ -678,6 +685,16 @@ struct Ctx {
     /// known and none of them repeated, except by a later pair the
     /// merge writes in its place (`mark_sound_merges`).
     sound_merges: std::rc::Rc<std::cell::RefCell<crate::det::HashSet<usize>>>,
+    /// The `json.merge!` statements (by address) of a value only known
+    /// when the template runs, top-level in an object whose other
+    /// statements' keys are all known: those keys, which the merge
+    /// checks its own against (`mark_sound_merges`, `emit_checked_merge`).
+    checked_merges: std::rc::Rc<std::cell::RefCell<crate::det::HashMap<usize, Vec<String>>>>,
+    /// Every name the template binds or reads as a local: its
+    /// parameters (an ivar `@merge_hash0` is the parameter
+    /// `merge_hash0`), its assignments and block parameters. A
+    /// generated local is named apart from these (`fresh_local`).
+    bound_names: std::rc::Rc<crate::det::HashSet<Symbol>>,
     /// Every jbuilder partial's parameters, for the calls this template
     /// makes to them.
     partials: std::rc::Rc<PartialParams>,
@@ -1824,6 +1841,10 @@ fn emit_pairs(
             JbStmt::Merge { value } if merge_lowers(src, value, ctx) => {
                 sep = emit_merge(value, ctx, out, sep);
             }
+            JbStmt::Merge { value } if ctx.checked_merges.borrow().contains_key(&(*src as *const Expr as usize)) => {
+                let taken = ctx.checked_merges.borrow()[&(*src as *const Expr as usize)].clone();
+                sep = emit_checked_merge(value, &taken, ctx, out, sep);
+            }
             JbStmt::Merge { .. } => {
                 crate::ingest::survey::record(&crate::ingest::IngestError::Unsupported {
                     file: String::new(),
@@ -1833,7 +1854,7 @@ fn emit_pairs(
                 out.push(unsupported_stmt(
                     src.span,
                     "jbuilder merge!",
-                    "only a Hash literal whose keys the object sets nowhere else (or only in a later pair, with plain pairs between), or a value typed Hash, is lowered",
+                    "only a Hash literal whose keys the object sets nowhere else (or only in a later pair, with plain pairs between), or a value checked when the template runs in an object whose other keys are all known, is lowered",
                 ));
             }
             // A `json.<key>(…)` the classifier does not recognise. Writing
@@ -1879,53 +1900,142 @@ fn literal_merge_pairs(value: &Expr) -> Option<Vec<(String, &Expr)>> {
         .collect()
 }
 
-/// `json.merge!(hash)`: each pair of `hash` appended to this object.
+/// `base`, or `base_2`, `base_3`, … when the template already binds or
+/// reads that name (`Ctx::bound_names`), so a generated local never
+/// overwrites one of the template's. `base` carries the caller's
+/// counter, which keeps two generated names apart.
+fn fresh_local(base: &str, ctx: &Ctx) -> Symbol {
+    std::iter::once(base.to_string())
+        .chain((2u32..).map(|i| format!("{base}_{i}")))
+        .map(Symbol::from)
+        .find(|n| !ctx.bound_names.contains(n))
+        .expect("an unused name")
+}
+
+/// A sound literal `json.merge!({ … })`: each pair as `json.<key>
+/// <value>` writes it. Only reached for a merge `merge_lowers` accepts.
+fn emit_merge(value: &Expr, ctx: &Ctx, out: &mut Vec<Expr>, mut sep: Sep) -> Sep {
+    for (key, v) in literal_merge_pairs(value).unwrap_or_default() {
+        sep = emit_literal_merge_pair(&key, v, ctx, out, sep);
+    }
+    sep
+}
+
+/// `json.merge!(value)` of a value only known when the template runs
+/// (an ivar, a method's answer), checked then against Jbuilder 2.15.1's
+/// answers before any of its pairs is written:
 ///
-/// A literal Hash writes its pairs as `json.<key> <value>` would. Any
-/// other value (an ivar, a method's answer) is iterated when the
-/// template runs, every pair under the comma check:
-///
-///   (@extra).each do |merge_key, merge_value|
+///   merge_hash0 = (@extra)
+///   raise "… nil …" if merge_hash0.nil?
+///   raise "… not a Hash …" if !(merge_hash0.is_a?(Hash))
+///   merge_keys0 = []
+///   merge_hash0.each do |merge_key0, merge_value0|
+///     merge_name0 = merge_key0.to_s
+///     raise "… key " + JsonBuilder.encode_value(merge_name0) + " …" if merge_keys0.include?(merge_name0)
+///     raise "… key " + JsonBuilder.encode_value(merge_name0) + " …" if ["id", "name"].include?(merge_name0)
+///     merge_keys0 << merge_name0
+///   end
+///   merge_hash0.each do |merge_key0, merge_value0|
 ///     io << "," if !(io.end_with?("{"))
-///     io << JsonBuilder.encode_value(merge_key.to_s)
+///     io << JsonBuilder.encode_value(merge_key0.to_s)
 ///     io << ":"
-///     io << JsonBuilder.encode_value(merge_value)
+///     io << JsonBuilder.encode_value(merge_value0)
 ///   end
 ///
-/// Only reached for a merge `merge_lowers` accepts. A typed Hash whose
-/// key the object also sets is written twice: its keys are only known
-/// when the template runs.
-fn emit_merge(value: &Expr, ctx: &Ctx, out: &mut Vec<Expr>, mut sep: Sep) -> Sep {
-    if let Some(pairs) = literal_merge_pairs(value) {
-        for (key, v) in pairs {
-            sep = emit_literal_merge_pair(&key, v, ctx, out, sep);
-        }
-        return sep;
-    }
+/// A Hash with no key the object sets otherwise (`taken`, the other
+/// statements' keys) is its pairs in order, and an empty one writes
+/// nothing, as Jbuilder writes them. Every other case is an answer a
+/// stream of pairs cannot give, so it raises:
+/// - nil: Jbuilder makes the whole object `null` (and a later pair
+///   raises `NullError`);
+/// - anything but a Hash: `MergeError`, or an Array rendered whole when
+///   the object is still empty;
+/// - a key another statement sets: a String key is deep-merged into an
+///   earlier pair or replaced in place by a later one, a Symbol key
+///   answers `detected duplicate key`;
+/// - two keys of the Hash that render the same (`a:` and `"a"`):
+///   `detected duplicate key`.
+fn emit_checked_merge(value: &Expr, taken: &[String], ctx: &Ctx, out: &mut Vec<Expr>, sep: Sep) -> Sep {
     let n = ctx.key_marks.get();
     ctx.key_marks.set(n + 1);
-    let key_var = Symbol::from(format!("merge_key{n}"));
-    let value_var = Symbol::from(format!("merge_value{n}"));
+    let hash = fresh_local(&format!("merge_hash{n}"), ctx);
+    let seen = fresh_local(&format!("merge_keys{n}"), ctx);
+    let key_var = fresh_local(&format!("merge_key{n}"), ctx);
+    let value_var = fresh_local(&format!("merge_value{n}"), ctx);
+    let name = fresh_local(&format!("merge_name{n}"), ctx);
+    let assign = |target: &Symbol, value: Expr| {
+        Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: target.clone() }, value })
+    };
+    let raise_if = |cond: Expr, message: Expr| {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond,
+                then_branch: send(None, "raise", vec![message], None, true),
+                else_branch: seq(Vec::new()),
+            },
+        )
+    };
+    let refusal = |why: &str| lit_str(format!("roundhouse: jbuilder merge! not supported: {why}"));
+    let key_refusal = |why: &str| {
+        let quoted = json_builder_encode(var_ref(name.clone()));
+        let head = send(Some(refusal("key ")), "+", vec![quoted], None, false);
+        send(Some(head), "+", vec![lit_str(format!(" {why}"))], None, false)
+    };
+    let each = |params: (Symbol, Symbol), body: Vec<Expr>| {
+        let block = Expr::new(
+            Span::synthetic(),
+            ExprNode::Lambda {
+                extra_params: Vec::new(),
+                params: vec![params.0, params.1],
+                rest_param: None,
+                block_param: None,
+                block_locals: Vec::new(),
+                body: seq(body),
+                block_style: crate::expr::BlockStyle::Do,
+            },
+        );
+        send(Some(var_ref(hash.clone())), "each", Vec::new(), Some(block), false)
+    };
+
+    out.push(assign(&hash, rewrite_h_escape(&rewrite_route_helpers(value, ctx))));
+    out.push(raise_if(
+        send(Some(var_ref(hash.clone())), "nil?", Vec::new(), None, false),
+        refusal("nil, which Jbuilder renders as a null object"),
+    ));
+    let is_hash = send(Some(var_ref(hash.clone())), "is_a?", vec![const_path(&[Symbol::from("Hash")])], None, true);
+    out.push(raise_if(
+        send(Some(is_hash), "!", Vec::new(), None, false),
+        refusal("a value that is not a Hash, which Jbuilder raises MergeError for (or renders whole as an empty object's value)"),
+    ));
+
+    // Every key first: a refused merge writes none of its pairs.
+    out.push(assign(&seen, Expr::new(Span::synthetic(), ExprNode::Array { elements: Vec::new(), style: Default::default() })));
+    let mut check = vec![assign(&name, send(Some(var_ref(key_var.clone())), "to_s", Vec::new(), None, false))];
+    check.push(raise_if(
+        send(Some(var_ref(seen.clone())), "include?", vec![var_ref(name.clone())], None, true),
+        key_refusal("appears twice in the merged Hash, which Jbuilder renders as a duplicate key"),
+    ));
+    if !taken.is_empty() {
+        let keys = Expr::new(
+            Span::synthetic(),
+            ExprNode::Array { elements: taken.iter().map(|k| lit_str(k.clone())).collect(), style: Default::default() },
+        );
+        check.push(raise_if(
+            send(Some(keys), "include?", vec![var_ref(name.clone())], None, true),
+            key_refusal("is also set by another statement of the object, which Jbuilder merges into or answers a duplicate key for"),
+        ));
+    }
+    check.push(send(Some(var_ref(seen.clone())), "<<", vec![var_ref(name.clone())], None, false));
+    out.push(each((key_var.clone(), value_var.clone()), check));
+
     let mut body = Vec::new();
     push_separator(&mut body, ctx, if sep == Sep::After { Sep::After } else { Sep::Unknown });
     let key_string = send(Some(var_ref(key_var.clone())), "to_s", Vec::new(), None, false);
     body.push(io_append_call(&ctx.accumulator, json_builder_encode(key_string)));
     body.push(io_append_lit(&ctx.accumulator, ":"));
     body.push(io_append_call(&ctx.accumulator, json_builder_encode(var_ref(value_var.clone()))));
-    let block = Expr::new(
-        Span::synthetic(),
-        ExprNode::Lambda {
-            extra_params: Vec::new(),
-            params: vec![key_var, value_var],
-            rest_param: None,
-            block_param: None,
-            block_locals: Vec::new(),
-            body: seq(body),
-            block_style: crate::expr::BlockStyle::Do,
-        },
-    );
-    let value = rewrite_h_escape(&rewrite_route_helpers(value, ctx));
-    out.push(send(Some(value), "each", Vec::new(), Some(block), false));
+    out.push(each((key_var, value_var), body));
     // The hash may be empty: the next pair asks the accumulator, unless
     // one is already known to be there.
     if sep == Sep::After { Sep::After } else { Sep::Unknown }
@@ -2127,17 +2237,55 @@ fn attributes_merge<'a>(value: &'a Expr, ctx: &Ctx) -> Option<(&'a Expr, Vec<Sym
     Some((record, keys.into_iter().map(Symbol::from).collect()))
 }
 
-/// Whether a `json.merge!` statement is lowered: a literal Hash its
-/// object proved sound (`mark_sound_merges`), or any other value whose
-/// type is a Hash. Anything else (an Array, which Jbuilder renders as
-/// the whole value, an untyped value, a literal that repeats a key) is
-/// refused, as Jbuilder's answer there is not a pair per entry.
+/// Whether a literal `json.merge!` statement is written at compile
+/// time: a literal Hash its object proved sound (`mark_sound_merges`).
+/// Any other value is checked when the template runs
+/// (`Ctx::checked_merges`) or refused.
 fn merge_lowers(stmt: &Expr, value: &Expr, ctx: &Ctx) -> bool {
-    if literal_merge_pairs(value).is_some() {
-        return ctx.sound_merges.borrow().contains(&(stmt as *const Expr as usize));
+    literal_merge_pairs(value).is_some() && ctx.sound_merges.borrow().contains(&(stmt as *const Expr as usize))
+}
+
+/// The keys the other statements of the object may set, when the merge
+/// at `i` is checked when the template runs: a value that is not a
+/// literal (a literal Hash's keys are known, an Array literal is never
+/// pairs), not a splat (whose elements are the arguments), not a chain
+/// over `attributes` (whose keys the lowering only trusts as
+/// `attributes_merge` reads them), and every other statement's
+/// keys known. `None` keeps the merge refused.
+fn checked_merge_keys(i: usize, classified: &[JbStmt<'_>], ctx: &Ctx) -> Option<Vec<String>> {
+    let JbStmt::Merge { value } = &classified[i] else { return None };
+    // A splat (`json.merge!(*args)`) passes its elements as the
+    // arguments: binding it as one value would make it an Array.
+    if matches!(&*value.node, ExprNode::Array { .. } | ExprNode::Splat { .. })
+        || literal_merge_pairs(value).is_some()
+        || reads_attributes(value)
+    {
+        return None;
     }
-    !matches!(&*value.node, ExprNode::Hash { .. } | ExprNode::Array { .. })
-        && matches!(value.ty.as_ref(), Some(crate::ty::Ty::Hash { .. }))
+    let mut keys: Vec<String> = Vec::new();
+    for (j, stmt) in classified.iter().enumerate() {
+        if j == i {
+            continue;
+        }
+        for key in object_keys(stmt, ctx)? {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    Some(keys)
+}
+
+/// `record.attributes`, narrowed by `except` / `slice` or not.
+fn reads_attributes(value: &Expr) -> bool {
+    match &*value.node {
+        ExprNode::Send { recv: Some(recv), method, block: None, .. } => match method.as_str() {
+            "attributes" => true,
+            "except" | "slice" => reads_attributes(recv),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// The keys every run of `stmt` may set in its object, when they are
@@ -2257,10 +2405,17 @@ fn merge_overrides(i: usize, classified: &[JbStmt<'_>], ctx: &Ctx) -> Option<cra
 
 /// Record which of an object's own (top-level) literal `json.merge!`
 /// statements are sound (`merge_overrides`).
+///
+/// A top-level merge of any other value is recorded with the keys the
+/// object's other statements may set (`checked_merge_keys`), for the
+/// check `emit_checked_merge` makes when the template runs.
 fn mark_sound_merges(classified: &[JbStmt<'_>], raw_stmts: &[&Expr], ctx: &Ctx) {
-    for i in 0..classified.len() {
+    for (i, stmt) in raw_stmts.iter().enumerate().take(classified.len()) {
+        let addr = *stmt as *const Expr as usize;
         if merge_overrides(i, classified, ctx).is_some() {
-            ctx.sound_merges.borrow_mut().insert(raw_stmts[i] as *const Expr as usize);
+            ctx.sound_merges.borrow_mut().insert(addr);
+        } else if let Some(keys) = checked_merge_keys(i, classified, ctx) {
+            ctx.checked_merges.borrow_mut().insert(addr, keys);
         }
     }
 }

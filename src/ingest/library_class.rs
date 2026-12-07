@@ -517,27 +517,16 @@ pub(super) fn ingest_empty_modules(source: &[u8], file: &str) -> IngestResult<Ve
     Ok(out)
 }
 
-/// Marker `ActiveSupport::Concern` modules (`module Tag; extend ActiveSupport::Concern; end`)
-/// whose body has only `extend ActiveSupport::Concern` (no methods, constants,
-/// includes, or nested declarations). They carry no methods of their own, but
-/// app classes include them as runtime ancestors (`include Tag`, `obj.is_a?(Tag)`,
-/// `Klass < Tag`), so the module constant itself must exist in the app.
-pub(super) fn ingest_marker_concerns(source: &[u8], file: &str) -> IngestResult<Vec<LibraryClass>> {
-    let result = super::prism::parse_silent(source);
-    let root = result.node();
-    let mut out = Vec::new();
-    for (scope, module) in find_all_module_declarations_with_scope(&root) {
-        if !scope.is_empty()
-            && module_name_path(&module).as_deref() == Some(&["ClassMethods".to_string()])
-        {
-            continue;
-        }
-        let Some(body) = module.body() else { continue };
-        let statements = flatten_statements(body);
-        if statements.is_empty() {
-            continue;
-        }
-        let only_concern_extend = statements.iter().all(|stmt| {
+fn is_marker_concern_module(scope: &[String], module: &ruby_prism::ModuleNode<'_>) -> bool {
+    if !scope.is_empty()
+        && module_name_path(module).as_deref() == Some(&["ClassMethods".to_string()])
+    {
+        return false;
+    }
+    let Some(body) = module.body() else { return false };
+    let statements = flatten_statements(body);
+    !statements.is_empty()
+        && statements.iter().all(|stmt| {
             stmt.as_call_node().is_some_and(|call| {
                 call.receiver().is_none_or(|r| r.as_self_node().is_some())
                     && call.block().is_none()
@@ -551,8 +540,26 @@ pub(super) fn ingest_marker_concerns(source: &[u8], file: &str) -> IngestResult<
                             })
                     })
             })
-        });
-        if !only_concern_extend {
+        })
+}
+
+fn has_marker_concern(root: &Node<'_>) -> bool {
+    find_all_module_declarations_with_scope(root)
+        .iter()
+        .any(|(scope, module)| is_marker_concern_module(scope, module))
+}
+
+/// Marker `ActiveSupport::Concern` modules (`module Tag; extend ActiveSupport::Concern; end`)
+/// whose body has only `extend ActiveSupport::Concern` (no methods, constants,
+/// includes, or nested declarations). They carry no methods of their own, but
+/// app classes include them as runtime ancestors (`include Tag`, `obj.is_a?(Tag)`,
+/// `Klass < Tag`), so the module constant itself must exist in the app.
+pub(super) fn ingest_marker_concerns(source: &[u8], file: &str) -> IngestResult<Vec<LibraryClass>> {
+    let result = super::prism::parse_silent(source);
+    let root = result.node();
+    let mut out = Vec::new();
+    for (scope, module) in find_all_module_declarations_with_scope(&root) {
+        if !is_marker_concern_module(&scope, &module) {
             continue;
         }
         out.push(library_class_from_module_node_with_scope(&module, &scope, file)?);
@@ -7130,7 +7137,7 @@ pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKin
         // already descends modules, so a model nested in a namespace
         // module — `module Admin; class User < ApplicationRecord` — is
         // still found above and classified Model.)
-        if !find_all_modules_with_scope(&root).is_empty() {
+        if !find_all_modules_with_scope(&root).is_empty() || has_marker_concern(&root) {
             return Some(ClassKind::LibraryClass);
         }
         // `Breadcrumb = Data.define(:name, :path)`: the file declares a

@@ -11480,10 +11480,20 @@ fn methods_traveling_with_constant_call<'a>(
 /// method of `lc`, of either side, the hook names. `None` keeps it first.
 fn hooked_include_position(lc: &LibraryClass, inc: &ClassId, app: &App, classes: &[LibraryClass]) -> Option<usize> {
     let bare = |c: &ClassId| c.0.as_str().trim_start_matches("::").to_string();
-    let module = first_module_bare_named(&bare(inc), app, classes)?;
-    let hook = module.methods.iter().find(|m| {
-        m.receiver == MethodReceiver::Class && m.name.as_str() == "included" && m.params.len() == 1
-    })?;
+    let target = bare(inc);
+    fn included_hook(module: &LibraryClass) -> Option<&MethodDef> {
+        module.methods.iter().find(|m| {
+            m.receiver == MethodReceiver::Class && m.name.as_str() == "included" && m.params.len() == 1
+        })
+    }
+    let hook = first_module_bare_named(&target, app, classes)
+        .and_then(included_hook)
+        .or_else(|| {
+            classes
+                .iter()
+                .filter(|c| c.is_module && bare(&c.name) == target)
+                .find_map(included_hook)
+        })?;
     let base = hook.params[0].name.clone();
     let mut called: Vec<Symbol> = Vec::new();
     let mut named: Vec<Symbol> = Vec::new();

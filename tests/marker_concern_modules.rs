@@ -144,3 +144,109 @@ fn empty_plain_modules_and_namespace_wrappers_keep_existing_behavior() {
     assert!(names.contains(&"Wrapper::Child"), "nested class kept: {names:?}");
     assert!(names.contains(&"MarkerWithSelfExtend"), "self.extend ::ActiveSupport::Concern kept: {names:?}");
 }
+
+#[test]
+fn model_concern_marker_reopened_hook_and_data_define_coexist_cleanly() {
+    let root = scratch::dir("marker-concern-regressions");
+    write_tree(
+        &root,
+        &[
+            (
+                "db/schema.rb",
+                "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"items\" do |t|\n    t.string \"name\"\n  end\nend\n",
+            ),
+            (
+                "config/routes.rb",
+                "Rails.application.routes.draw do\n  get \"/probe\", to: \"probes#show\"\nend\n",
+            ),
+            (
+                "app/controllers/application_controller.rb",
+                "class ApplicationController < ActionController::Base\nend\n",
+            ),
+            (
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+            ),
+            // Marker concern in `app/models/concerns/` (dedicated model pass).
+            (
+                "app/models/concerns/tag.rb",
+                "module Tag\n  extend ActiveSupport::Concern\nend\n",
+            ),
+            (
+                "app/models/item.rb",
+                "class Item < ApplicationRecord\n  include Tag\nend\n",
+            ),
+            // Marker opening before a reopened module carrying `def self.included(base)`.
+            (
+                "lib/a_hooked.rb",
+                "module HookedTag\n  extend ActiveSupport::Concern\nend\n",
+            ),
+            (
+                "lib/b_hooked.rb",
+                "module HookedTag\n  def self.included(base)\n    base.attrs\n  end\nend\n",
+            ),
+            (
+                "app/services/consumer.rb",
+                "class Consumer\n  def self.attrs\n    [:ok]\n  end\n\n  include HookedTag\nend\n",
+            ),
+            // Module with non-synthetic span must not trigger Data.define subclass refusal.
+            (
+                "app/lib/helpers.rb",
+                "module Helpers\n  def stamp = 1\nend\n",
+            ),
+            (
+                "app/lib/token.rb",
+                "Token = Data.define(:value) do\n  private_class_method :new, :[], :allocate\nend\n",
+            ),
+            (
+                "app/controllers/probes_controller.rb",
+                "class ProbesController < ApplicationController\n  def show\n    item = Item.new(name: \"x\")\n    render plain: \"#{item.is_a?(Tag)}|#{Consumer.attrs.length}\"\n  end\nend\n",
+            ),
+        ],
+    );
+
+    let app = roundhouse::ingest::ingest_app(&root).expect("ingest");
+    let mut checked = app.clone();
+    Analyzer::new(&checked).analyze(&mut checked);
+    let errors: Vec<String> = diagnose(&checked)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.render(&checked.sources))
+        .collect();
+    assert!(errors.is_empty(), "unexpected check errors:\n{}", errors.join("\n"));
+
+    let mut ruby_app = app;
+    roundhouse::session::analyze_and_lower_for(&mut ruby_app, BuildTarget::Ruby);
+    let (ruby_res, ruby_diags) = roundhouse::emit::diagnostics::scope(|| {
+        project::target_files(&ruby_app, &root, BuildTarget::Ruby)
+    });
+    let ruby_errors: Vec<String> = ruby_diags
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.render(&ruby_app.sources))
+        .collect();
+    assert!(ruby_errors.is_empty(), "unexpected Ruby emit errors:\n{}", ruby_errors.join("\n"));
+    let ruby_files = ruby_res.expect("ruby emit");
+    let emitted = root.join("emitted_ruby");
+    project::write_to_dir(&ruby_files, &emitted).unwrap();
+
+    let out = Command::new("ruby")
+        .arg("-e")
+        .arg(
+            "require_relative \"main\"\nMain.configure_default_adapter!\nrequire \"stringio\"\nstatus, _h, body = Main.run_rack(\"REQUEST_METHOD\" => \"GET\", \"PATH_INFO\" => \"/probe\", \"QUERY_STRING\" => \"\", \"rack.input\" => StringIO.new(\"\"))\nraise \"got #{status} #{body.join.inspect}\" unless status == 200 && body.join == \"true|1\"\nputs \"PASS\"\n",
+        )
+        .current_dir(&emitted)
+        .env("BLOG_DB", ":memory:")
+        .env_remove("BUNDLE_GEMFILE")
+        .env_remove("RUBYOPT")
+        .output()
+        .expect("run emitted ruby");
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("PASS"),
+        "emitted ruby failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

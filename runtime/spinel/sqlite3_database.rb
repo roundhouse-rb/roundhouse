@@ -48,6 +48,68 @@ module SQLite3
   class BusyException < SQLite3::Exception
   end
 
+  class Statement
+    def initialize(db, stmt)
+      @db = db
+      @stmt = stmt
+      @closed = false
+    end
+
+    def bind_params(*bind_vars)
+      raise SQLite3::Exception, "cannot use a closed statement" if @closed
+      return self if bind_vars.empty?
+      @db._rh_bind_params(@stmt, bind_vars)
+      self
+    end
+
+    def columns
+      raise SQLite3::Exception, "cannot use a closed statement" if @closed
+      out = []
+      n = SQL.sqlite3_column_count(@stmt)
+      i = 0
+      while i < n
+        out.push(SQL.sqlite3_column_name(@stmt, i))
+        i += 1
+      end
+      out
+    end
+
+    def step
+      raise SQLite3::Exception, "cannot use a closed statement" if @closed
+      rc = SQL.sqlite3_step(@stmt)
+      return nil if rc == SQL::DONE
+      @db._rh_raise_error(rc) if rc != SQL::ROW
+      @db._rh_row(@stmt)
+    end
+
+    def each
+      while true
+        r = step
+        break if r.nil?
+        yield r
+      end
+      self
+    end
+
+    def reset!
+      raise SQLite3::Exception, "cannot use a closed statement" if @closed
+      rc = SQL.sqlite3_reset(@stmt)
+      @db._rh_raise_error(rc) if rc != SQL::OK
+      self
+    end
+
+    def closed?
+      @closed
+    end
+
+    def close
+      return nil if @closed
+      @closed = true
+      SQL.sqlite3_finalize(@stmt)
+      nil
+    end
+  end
+
   class Database
     BUSY = 5
 
@@ -206,6 +268,50 @@ module SQLite3
         raise SQLite3::Exception, "cannot use a closed database" if @closed
         SQL.sqlite3_get_autocommit(@dbh) == 0
       end
+    end
+
+    def prepare(sql)
+      stmt = @lock.synchronize do
+        raise SQLite3::Exception, "cannot use a closed database" if @closed
+        prepare_statement(sql)
+      end
+      wrapped = SQLite3::Statement.new(self, stmt)
+      if block_given?
+        begin
+          yield wrapped
+        ensure
+          wrapped.close
+        end
+        nil
+      else
+        wrapped
+      end
+    end
+
+    def changes
+      @lock.synchronize do
+        raise SQLite3::Exception, "cannot use a closed database" if @closed
+        SQL.sqlite3_changes(@dbh)
+      end
+    end
+
+    def last_insert_row_id
+      @lock.synchronize do
+        raise SQLite3::Exception, "cannot use a closed database" if @closed
+        SQL.sqlite3_last_insert_rowid(@dbh)
+      end
+    end
+
+    def _rh_bind_params(stmt, bind_vars)
+      bind_params(stmt, bind_vars)
+    end
+
+    def _rh_row(stmt)
+      row(stmt)
+    end
+
+    def _rh_raise_error(rc)
+      raise_error(rc)
     end
 
     private

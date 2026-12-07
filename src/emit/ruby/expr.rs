@@ -1465,6 +1465,28 @@ pub(super) fn emit_send_base(
             }
         }
     }
+    // `OpenSSL::PKey::RSA.new(pem_or_der)`: Spinel's `packages/openssl`
+    // parses PEM/DER keys via `OpenSSL::PKey.read(pem_or_der)` (its
+    // `RSA#initialize` takes raw modulus/exponent bytes). `OpenSSL::PKey.read`
+    // accepts the exact same PEM/DER inputs on CRuby and Spinel alike;
+    // leave integer bit-length generation (`RSA.new(2048)`) untouched.
+    if m == "new"
+        && args.len() == 1
+        && !matches!(args[0].ty, Some(Ty::Int))
+        && !matches!(&*args[0].node, ExprNode::Lit { value: Literal::Int { .. } })
+    {
+        if let Some(r) = recv {
+            if matches!(&*r.node, ExprNode::Const { path } if {
+                let mut segs = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty());
+                segs.next() == Some("OpenSSL")
+                    && segs.next() == Some("PKey")
+                    && segs.next() == Some("RSA")
+                    && segs.next().is_none()
+            }) {
+                return format!("OpenSSL::PKey.read({})", args_s[0]);
+            }
+        }
+    }
     // Indexing a statically string-keyed hash (`Hash[String, _]`, e.g.
     // request `params`) with a Ruby symbol/dynamic key: coerce the key to
     // a string here, the single emit chokepoint, so no `h[:sym]` survives

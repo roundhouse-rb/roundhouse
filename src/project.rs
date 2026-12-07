@@ -5983,6 +5983,14 @@ fn ruby_family_runtime_files(
                     .to_string()
             };
         }
+        // `OneLogin::RubySaml::*`: the `ruby-saml` gem on the ruby family,
+        // the pure-Ruby port over OpenSSL + Zlib on spinel.
+        if path == "runtime/ruby_saml.rb" {
+            *content = "# The ruby-saml gem's own OneLogin::RubySaml — see `project::ruby_runtime_files`.\n\
+                        # The pure-Ruby port at runtime/spinel/ruby_saml.rb is spinel's.\n\
+                        require \"onelogin/ruby-saml\"\n"
+                .to_string();
+        }
         // `Rack::Utils`: the rack gem the overlay's Puma already loads,
         // under the port's require path.
         if path == "runtime/rack_utils.rb" {
@@ -10373,8 +10381,13 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // sqlite3_database.rb` over the FFI on spinel; `FileUtils` is a
         // default gem / `packages/fileutils`; the Rails classes come
         // with `runtime/spinel/active_record_db_config.rb`.
-        | "SQLite3::Database" | "SQLite3::Exception" | "SQLite3::CantOpenException"
+        | "SQLite3::Database" | "SQLite3::Statement" | "SQLite3::Exception" | "SQLite3::CantOpenException"
         | "SQLite3::BusyException" | "SQLite3::SQLException"
+        // `ruby-saml` — the gem on the ruby family, pure-Ruby port at
+        // `runtime/spinel/ruby_saml.rb` on spinel.
+        | "OneLogin" | "OneLogin::RubySaml" | "OneLogin::RubySaml::Settings"
+        | "OneLogin::RubySaml::Authrequest" | "OneLogin::RubySaml::Metadata"
+        | "OneLogin::RubySaml::Response" | "OneLogin::RubySaml::ValidationError"
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"

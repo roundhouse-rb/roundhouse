@@ -408,6 +408,80 @@ impl<'a> BodyTyper<'a> {
         Some(union_of(value_ty, Ty::Nil))
     }
 
+    /// Schema-indexed type for `Model.sum(:column)` / `relation.sum(:column)`.
+    /// Integer and bigint columns return `Integer` (never nil: SQL `COALESCE`
+    /// sums empty sets to 0); float/decimal columns and SQL string expressions
+    /// return `Float`. Grouped chains stay `None` because `Relation#sum` does
+    /// not implement `GROUP BY` yet.
+    pub(super) fn relation_sum_ty(
+        &self,
+        recv: Option<&Expr>,
+        recv_ty: Option<&Ty>,
+        method: &Symbol,
+        args: &[Expr],
+        block: Option<&Expr>,
+        instance_self: Option<&Ty>,
+    ) -> Option<Ty> {
+        if method.as_str() != "sum" || block.is_some() {
+            return None;
+        }
+        let [column_arg] = args else { return None };
+        let (model, is_const_class) = match recv_ty? {
+            Ty::Relation { of } => (of, false),
+            Ty::Array { elem } => match &**elem {
+                Ty::Class { id, .. } => (id, false),
+                _ => return None,
+            },
+            Ty::Class { id, .. }
+                if recv.is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. }))
+                    && !self.class_side_defines(id, method) =>
+            {
+                (id, true)
+            }
+            _ => return None,
+        };
+        if recv.and_then(Self::group_args_in_count_chain).is_some() {
+            return None;
+        }
+        if !is_const_class && !recv.is_some_and(|expr| self.direct_relation_chain(expr, model, instance_self)) {
+            return None;
+        }
+        let cls = self.classes().get(model)?;
+        if cls.attributes.fields.is_empty() {
+            return None;
+        }
+        let (column, is_str) = match &*column_arg.node {
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => (value.clone(), false),
+            ExprNode::Lit { value: crate::expr::Literal::Str { value } } => {
+                (Symbol::from(value.as_str()), true)
+            }
+            _ => return None,
+        };
+        if let Some(field_ty) = cls.attributes.fields.get(&column) {
+            return Self::numeric_sum_ty(field_ty);
+        }
+        if is_str {
+            return Some(Ty::Float);
+        }
+        None
+    }
+
+    fn numeric_sum_ty(field_ty: &Ty) -> Option<Ty> {
+        match field_ty {
+            Ty::Int => Some(Ty::Int),
+            Ty::Float => Some(Ty::Float),
+            Ty::Class { id, .. } if id.0.as_str() == "BigDecimal" => Some(Ty::Float),
+            Ty::Union { variants } => {
+                let non_nil: Vec<&Ty> = variants.iter().filter(|v| !matches!(v, Ty::Nil)).collect();
+                match non_nil.as_slice() {
+                    [only] => Self::numeric_sum_ty(only),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn schema_grouped_key_ty(&self, model: &ClassId, args: &[Expr]) -> Option<Ty> {
         let [arg] = args else { return None };
         let ExprNode::Lit { value: crate::expr::Literal::Sym { value: col } } = &*arg.node else {

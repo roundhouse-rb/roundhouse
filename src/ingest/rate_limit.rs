@@ -70,7 +70,7 @@ use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::Symbol;
 
 use super::controller_macro_synth::{
-    append_private_actions, expr_symbol_list, install_before_filter,
+    append_private_actions, install_before_filter,
 };
 
 #[derive(Clone)]
@@ -85,6 +85,7 @@ struct Limit {
     store_constant: Option<Symbol>,
     only: Vec<Symbol>,
     except: Vec<Symbol>,
+    only_present: bool,
     if_cond: Option<Symbol>,
     unless_cond: Option<Symbol>,
     if_cond_expr: Option<Expr>,
@@ -233,6 +234,9 @@ pub(super) fn lower_rate_limit(app: &mut crate::App, blocked: std::collections::
                     l.if_cond_expr.clone(),
                     l.unless_cond_expr.clone(),
                 );
+                if let ControllerBodyItem::Filter { filter, .. } = item {
+                    filter.only_present = l.only_present;
+                }
             }
             if let (Some(value), Some(name)) = (&l.store, &l.store_constant) {
                 controller.body.insert(*idx, ControllerBodyItem::Unknown {
@@ -580,11 +584,13 @@ fn collect_limits(controller: &Controller) -> Vec<(usize, Limit)> {
             },
             _ => None,
         }).collect();
+    let mut scope_consts = crate::det::HashMap::default();
     for (i, item) in controller.body.iter().enumerate() {
         let ControllerBodyItem::Unknown { expr, .. } = item else {
             continue;
         };
-        let Some(mut limit) = limit_from_call(expr, &path) else {
+        super::controller::record_expr_scope_const(expr, Some(&controller.name), &mut scope_consts);
+        let Some(mut limit) = limit_from_call(expr, &path, &controller.name, &scope_consts) else {
             continue;
         };
         // Two macros on one controller (or one without a `name:`) must
@@ -615,7 +621,12 @@ fn collect_limits(controller: &Controller) -> Vec<(usize, Limit)> {
 /// `rate_limit to: N, within: D, by: -> {…}, with: -> {…}, name: "…",
 /// scope: …, only: […], except: […]` → its parts, or None for any call this is
 /// not, or an option it cannot expand.
-fn limit_from_call(call: &Expr, controller_path: &str) -> Option<Limit> {
+fn limit_from_call(
+    call: &Expr,
+    controller_path: &str,
+    owner: &crate::ident::ClassId,
+    scope_consts: &crate::det::HashMap<Symbol, Vec<Symbol>>,
+) -> Option<Limit> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
         return None;
     };
@@ -633,6 +644,7 @@ fn limit_from_call(call: &Expr, controller_path: &str) -> Option<Limit> {
     let mut store = None;
     let mut only: Vec<Symbol> = Vec::new();
     let mut except: Vec<Symbol> = Vec::new();
+    let mut only_present = false;
     let mut if_cond = None;
     let mut unless_cond = None;
     let mut if_cond_expr = None;
@@ -653,8 +665,11 @@ fn limit_from_call(call: &Expr, controller_path: &str) -> Option<Limit> {
             // one budget: a symbol, a string, or a call such as
             // `OtherController.controller_path`.
             "scope" => scope_src = Some(scope_source(v)?),
-            "only" => only = expr_symbol_list(v)?,
-            "except" => except = expr_symbol_list(v)?,
+            "only" => {
+                only = super::controller::resolve_expr_symbol_list(v, Some(owner), scope_consts)?;
+                only_present = true;
+            }
+            "except" => except = super::controller::resolve_expr_symbol_list(v, Some(owner), scope_consts)?,
             "if" => match &*v.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => if_cond = Some(value.clone()),
                 // The guard evaluates the predicate. Storing the lambda
@@ -734,6 +749,7 @@ fn limit_from_call(call: &Expr, controller_path: &str) -> Option<Limit> {
         store_constant: None,
         only,
         except,
+        only_present,
         if_cond,
         unless_cond,
         if_cond_expr,
@@ -876,6 +892,9 @@ mod tests {
                     l.if_cond_expr.clone(),
                     l.unless_cond_expr.clone(),
                 );
+                if let ControllerBodyItem::Filter { filter, .. } = item {
+                    filter.only_present = l.only_present;
+                }
             }
         }
         collected.into_iter().map(|(_, l)| l).collect()

@@ -22,6 +22,9 @@
 //! unwrapped `before_action`/`skip_before_action`/`protect_from_forgery`
 //! call reaches.
 
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -269,4 +272,178 @@ fn a_non_literal_except_inside_a_concerns_included_do_is_refused_the_same_way() 
         gaps[0].contains("`before_action` `except:` is not a literal Symbol/String"),
         "{body}\n=> {gaps:#?}"
     );
+}
+
+/// Class-body constants (`ADMIN_ACTIONS = %i[...].freeze`) and `*CONST` splats
+/// defined earlier in the same controller resolve statically for `before_action`,
+/// `skip_before_action`, `skip_forgery_protection`, `layout`, and `with_options`.
+#[test]
+fn class_body_constants_and_splats_resolve_for_filter_scopes() {
+    let body = r#"
+  ADMIN_ACTIONS = %i[grant revoke].freeze
+  OWNER_ACTIONS = %i[transfer].freeze
+  COMBINED = [:show, *ADMIN_ACTIONS].freeze
+
+  before_action :require_admin, only: ADMIN_ACTIONS
+  before_action :require_auth, except: [:index, *ADMIN_ACTIONS, *OWNER_ACTIONS]
+  skip_before_action :require_auth, only: COMBINED
+  skip_forgery_protection only: OWNER_ACTIONS
+  layout "admin", only: ADMIN_ACTIONS
+
+  def grant; head :ok; end
+  def revoke; head :ok; end
+  def transfer; head :ok; end
+  def require_admin; end
+  def require_auth; end
+"#;
+    let fs = filters(body);
+    assert_eq!(fs.len(), 4, "{fs:#?}");
+    assert_eq!(
+        fs[0].only.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        vec!["grant", "revoke"]
+    );
+    assert_eq!(
+        fs[1].except.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        vec!["index", "grant", "revoke", "transfer"]
+    );
+    assert_eq!(
+        fs[2].only.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        vec!["show", "grant", "revoke"]
+    );
+    assert_eq!(
+        fs[3].only.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        vec!["transfer"]
+    );
+}
+
+/// Fail-closed invariants: a constant defined *after* the filter, bound to a
+/// dynamic expression, reassigned to a dynamic expression, or splatted when
+/// undefined must still be refused rather than silently applied everywhere.
+#[test]
+fn dynamic_or_later_or_reassigned_constants_are_still_refused() {
+    for body in [
+        "  before_action :reject, only: LATER_CONST\n  LATER_CONST = %i[show].freeze\n  def reject; head :unauthorized; end\n",
+        "  DYNAMIC = compute_actions\n  before_action :reject, only: DYNAMIC\n  def reject; head :unauthorized; end\n",
+        "  REASSIGNED = %i[show].freeze\n  REASSIGNED = compute_actions\n  before_action :reject, only: REASSIGNED\n  def reject; head :unauthorized; end\n",
+        "  KNOWN = %i[show].freeze\n  before_action :reject, except: [*KNOWN, *MISSING]\n  def reject; head :unauthorized; end\n",
+    ] {
+        let err = strict_error(body);
+        assert!(
+            err.contains("is not a literal Symbol/String or an array of them"),
+            "{body}\n=> {err}"
+        );
+    }
+}
+
+/// End-to-end runtime verification (Invariant 6): class-body constants and
+/// `*CONST` splats in named `before_action`, block-form `before_action`, and
+/// `rate_limit` produce zero check errors, zero survey gaps, and execute only
+/// on the scoped actions at runtime.
+#[test]
+fn constant_and_splat_scopes_run_on_only_the_named_actions() {
+    let controller = r##"class EditorsController < ApplicationController
+  ADMIN_ACTIONS = %i[rotate grant].freeze
+  OWNER_ACTIONS = %i[transfer].freeze
+  GATED_ACTIONS = %i[grant transfer].freeze
+
+  before_action(only: GATED_ACTIONS) { head :not_found if params[:gate] == "1" }
+  before_action :require_editor, except: [:show, *ADMIN_ACTIONS, *OWNER_ACTIONS]
+  before_action :require_admin, only: ADMIN_ACTIONS
+  before_action :require_owner, only: OWNER_ACTIONS
+  rate_limit to: 2, within: 1.minute,
+    only: [*ADMIN_ACTIONS, *OWNER_ACTIONS],
+    with: -> { head :too_many_requests }
+
+  def show
+    render plain: "show"
+  end
+
+  def edit
+    render plain: "edit:#{@role}"
+  end
+
+  def rotate
+    render plain: "rotate:#{@role}"
+  end
+
+  def grant
+    render plain: "grant:#{@role}"
+  end
+
+  def transfer
+    render plain: "transfer:#{@role}"
+  end
+
+  private
+
+  def require_editor
+    @role = "editor"
+  end
+
+  def require_admin
+    @role = "admin"
+  end
+
+  def require_owner
+    @role = "owner"
+  end
+end
+"##;
+    let routes = r##"Rails.application.routes.draw do
+  get "/show", to: "editors#show"
+  get "/edit", to: "editors#edit"
+  post "/rotate", to: "editors#rotate"
+  post "/grant", to: "editors#grant"
+  post "/transfer", to: "editors#transfer"
+end
+"##;
+    let app = || {
+        emit_and_run::empty_app()
+            .write("db/schema.rb", "ActiveRecord::Schema.define do\nend\n")
+            .write("config/routes.rb", routes)
+            .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  skip_forgery_protection\nend\n")
+            .write("app/controllers/editors_controller.rb", controller)
+    };
+
+    let errors = app().check_errors();
+    assert!(errors.is_empty(), "check errors:\n{}", errors.join("\n"));
+
+    let run = app().run_ruby(
+        r##"
+require_relative "app/controllers/editors_controller.rb"
+
+def dispatch(action, params = {})
+  c = EditorsController.new
+  c.params = params
+  c.request = ActionDispatch::Request.for({
+    "REQUEST_METHOD" => "GET",
+    "REMOTE_ADDR" => "127.0.0.1",
+  })
+  c.process_action(action)
+  [c.status, c.body]
+end
+
+# Block-form before_action(only: GATED_ACTIONS) fires ONLY on :grant/:transfer,
+# never on :show/:edit/:rotate.
+raise "show gated" unless dispatch(:show, { "gate" => "1" }) == [200, "show"]
+raise "edit gated" unless dispatch(:edit, { "gate" => "1" }) == [200, "edit:editor"]
+raise "rotate gated" unless dispatch(:rotate, { "gate" => "1" }) == [200, "rotate:admin"]
+raise "grant not gated" unless dispatch(:grant, { "gate" => "1" })[0] == 404
+raise "transfer not gated" unless dispatch(:transfer, { "gate" => "1" })[0] == 404
+
+# Reset cache and verify rate_limit(to: 2, only: [*ADMIN_ACTIONS, *OWNER_ACTIONS]):
+# unscoped :show and :edit are never throttled; 3rd call across admin/owner actions hits 429.
+Rails.cache.clear
+4.times do
+  raise "show throttled" unless dispatch(:show) == [200, "show"]
+  raise "edit throttled" unless dispatch(:edit) == [200, "edit:editor"]
+end
+raise "1st rotate" unless dispatch(:rotate) == [200, "rotate:admin"]
+raise "2nd grant" unless dispatch(:grant) == [200, "grant:admin"]
+raise "3rd transfer should 429" unless dispatch(:transfer)[0] == 429
+puts "filter scope constants passed"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("filter scope constants passed"), "{}", run.stdout);
 }

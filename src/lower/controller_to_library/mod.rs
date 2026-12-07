@@ -2347,7 +2347,11 @@ fn build_filter_preamble(
     let mut prepends: Vec<PreambleStmt> = Vec::new();
     let bodies = chain.iter().map(|c| (*c, false)).chain(std::iter::once((controller, true)));
     for (c, is_own) in bodies {
+        let mut scope_consts = crate::det::HashMap::default();
         for item in &c.body {
+            if let ControllerBodyItem::Unknown { expr, .. } = item {
+                crate::ingest::controller::record_expr_scope_const(expr, Some(&c.name), &mut scope_consts);
+            }
             match item {
                 ControllerBodyItem::Filter { filter, .. }
                     if matches!(filter.kind, FilterKind::Before) =>
@@ -2409,10 +2413,14 @@ fn build_filter_preamble(
                 // recognizes both the block-attached and the
                 // argument-lambda surface).
                 ControllerBodyItem::Unknown { expr, .. } => {
-                    let Some(target) = crate::ingest::controller::lambda_filter_target(expr)
+                    let Some(target) =
+                        crate::ingest::controller::lambda_filter_target_with_consts(expr, Some(&c.name), &scope_consts)
                     else {
                         continue;
                     };
+                    if target.only_present && target.only.is_empty() {
+                        continue;
+                    }
                     let is_after = target.is_after();
                     let is_prepend = target.is_prepend();
                     let halt_check = can_respond(&target.body);

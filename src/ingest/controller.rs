@@ -135,7 +135,7 @@ pub fn ingest_controller(source: &[u8], file: &str) -> IngestResult<Option<Contr
     // synthesized method names — bumped once per successfully LOWERED
     // (never a refused) block-form `around_action`, in source order.
     let mut around_block_seq: u32 = 0;
-    let mut class_consts: HashMap<Symbol, Vec<Symbol>> = HashMap::default();
+    let mut class_consts = ScopeConsts::for_owner(owner.clone());
     if let Some(class_body) = class.body() {
         let mut prev_end: Option<usize> = None;
         for stmt in flatten_statements(class_body) {
@@ -464,7 +464,7 @@ pub fn ingest_controller(source: &[u8], file: &str) -> IngestResult<Option<Contr
 fn parse_layout_call(
     stmt: &Node<'_>,
     file: &str,
-    consts: &HashMap<Symbol, Vec<Symbol>>,
+    consts: &ScopeConsts,
 ) -> IngestResult<Option<LayoutDecl>> {
     let Some(call) = stmt.as_call_node() else { return Ok(None) };
     if call.receiver().is_some() || call.block().is_some() {
@@ -735,6 +735,102 @@ fn ingest_controller_body_item(
     })
 }
 
+#[derive(Clone)]
+struct ScopeConstEntry {
+    syms: Vec<Symbol>,
+    /// `None` when the bound value is immutable (a Symbol/String literal or
+    /// `.freeze`d value); `Some(group)` when backed by a mutable Array, shared
+    /// across aliases (`ALIAS = ACTIONS`) so mutating any alias invalidates
+    /// every name pointing at the same array.
+    mutable_group: Option<u64>,
+}
+
+/// Source-order table of static controller class-body constants eligible for
+/// `only:` / `except:` scope resolution.
+#[derive(Default)]
+pub(crate) struct ScopeConsts {
+    owner: Option<ClassId>,
+    entries: HashMap<Symbol, ScopeConstEntry>,
+    next_group: u64,
+}
+
+impl ScopeConsts {
+    pub(crate) fn for_owner(owner: ClassId) -> Self {
+        Self { owner: Some(owner), entries: HashMap::default(), next_group: 0 }
+    }
+
+    fn alloc_group(&mut self) -> u64 {
+        self.next_group += 1;
+        self.next_group
+    }
+
+    fn get(&self, name: &Symbol) -> Option<&ScopeConstEntry> {
+        self.entries.get(name)
+    }
+
+    fn remove(&mut self, name: &Symbol) {
+        self.entries.remove(name);
+    }
+
+    fn invalidate_if_mutable(&mut self, name: &Symbol) {
+        if let Some(group) = self.entries.get(name).and_then(|e| e.mutable_group) {
+            self.entries.retain(|_, e| e.mutable_group != Some(group));
+        }
+    }
+}
+
+const PURE_SCOPE_CONTROLLER_MACROS: &[&str] = &[
+    "before_action",
+    "after_action",
+    "around_action",
+    "prepend_before_action",
+    "skip_before_action",
+    "skip_after_action",
+    "skip_around_action",
+    "layout",
+    "rate_limit",
+    "skip_forgery_protection",
+    "protect_from_forgery",
+    "with_options",
+    "helper_method",
+    "private",
+    "protected",
+    "public",
+    "include",
+    "extend",
+    "prepend",
+    "alias_method",
+];
+
+fn prism_const_path(node: &Node<'_>) -> Option<Vec<Symbol>> {
+    if let Some(read) = node.as_constant_read_node() {
+        return Some(vec![Symbol::from(constant_id_str(&read.name()))]);
+    }
+    if let Some(path) = node.as_constant_path_node() {
+        let name = Symbol::from(constant_id_str(&path.name()?));
+        match path.parent() {
+            None => return Some(vec![Symbol::from(""), name]),
+            Some(parent) => {
+                let mut segs = prism_const_path(&parent)?;
+                segs.push(name);
+                return Some(segs);
+            }
+        }
+    }
+    if let Some(target) = node.as_constant_path_target_node() {
+        let name = Symbol::from(constant_id_str(&target.name()?));
+        match target.parent() {
+            None => return Some(vec![Symbol::from(""), name]),
+            Some(parent) => {
+                let mut segs = prism_const_path(&parent)?;
+                segs.push(name);
+                return Some(segs);
+            }
+        }
+    }
+    None
+}
+
 /// Resolve a Prism `only:`/`except:` value (or a class-body constant's RHS)
 /// to concrete action names: a literal Symbol/String, an already-defined
 /// class-body constant whose value resolved here, a `.freeze` wrapper around
@@ -742,16 +838,26 @@ fn ingest_controller_body_item(
 /// dynamic (a method call, an undefined/later/reassigned constant, a non-literal
 /// element) returns `None` so the caller refuses the filter rather than
 /// silently applying it to every action.
-fn resolve_prism_scope_value(
+fn resolve_prism_scope_value(node: &Node<'_>, consts: &ScopeConsts) -> Option<Vec<Symbol>> {
+    resolve_prism_scope_binding(node, consts).map(|(syms, _)| syms)
+}
+
+/// Returns `(symbols, mutable_group)` where `mutable_group` is:
+/// - `Some(Some(g))` when aliasing an existing mutable group `g`,
+/// - `Some(None)` when constructing a fresh unfrozen Array,
+/// - `None` when immutable (literal Symbol/String or `.freeze`).
+fn resolve_prism_scope_binding(
     node: &Node<'_>,
-    consts: &HashMap<Symbol, Vec<Symbol>>,
-) -> Option<Vec<Symbol>> {
+    consts: &ScopeConsts,
+) -> Option<(Vec<Symbol>, Option<Option<u64>>)> {
     if let Some(name) = symbol_or_string_value(node) {
-        return Some(vec![Symbol::from(name.as_str())]);
+        return Some((vec![Symbol::from(name.as_str())], None));
     }
-    if let Some(const_read) = node.as_constant_read_node() {
-        let name = Symbol::from(constant_id_str(&const_read.name()));
-        return consts.get(&name).cloned();
+    if node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() {
+        let path = prism_const_path(node)?;
+        let name = own_const_name(&path, consts.owner.as_ref())?;
+        let entry = consts.get(name)?;
+        return Some((entry.syms.clone(), entry.mutable_group.map(Some)));
     }
     if let Some(call) = node.as_call_node() {
         if constant_id_str(&call.name()) == "freeze"
@@ -759,7 +865,8 @@ fn resolve_prism_scope_value(
             && call.block().is_none()
             && let Some(recv) = call.receiver()
         {
-            return resolve_prism_scope_value(&recv, consts);
+            let (syms, _) = resolve_prism_scope_binding(&recv, consts)?;
+            return Some((syms, None));
         }
         return None;
     }
@@ -774,35 +881,195 @@ fn resolve_prism_scope_value(
                 out.push(Symbol::from(name.as_str()));
             }
         }
-        return Some(out);
+        return Some((out, Some(None)));
     }
     None
 }
 
-/// Record (or invalidate) a plain class-body constant assignment
-/// (`ADMIN_ACTIONS = %i[...].freeze`) as controller statements are scanned in
-/// source order. A non-static RHS removes any prior binding so later filters
-/// never read a stale list.
-fn record_prism_scope_const(stmt: &Node<'_>, consts: &mut HashMap<Symbol, Vec<Symbol>>) {
-    let Some(write) = stmt.as_constant_write_node() else { return };
-    let name = Symbol::from(constant_id_str(&write.name()));
-    match resolve_prism_scope_value(&write.value(), consts) {
-        Some(syms) => {
-            consts.insert(name, syms);
+fn invalidate_prism_mutable_refs(node: &Node<'_>, consts: &mut ScopeConsts) {
+    struct Invalidate<'a> {
+        consts: &'a mut ScopeConsts,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Invalidate<'_> {
+        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
+        fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {}
+        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
+        fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
+        fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+            let name = Symbol::from(constant_id_str(&node.name()));
+            self.consts.invalidate_if_mutable(&name);
         }
-        None => {
-            consts.remove(&name);
+        fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
+            let n = node.as_node();
+            if let Some(path) = prism_const_path(&n)
+                && let Some(name) = own_const_name(&path, self.consts.owner.as_ref()).cloned()
+            {
+                self.consts.invalidate_if_mutable(&name);
+            }
+            ruby_prism::visit_constant_path_node(self, node);
         }
     }
+    let mut visitor = Invalidate { consts };
+    ruby_prism::Visit::visit(&mut visitor, node);
+}
+
+fn invalidate_prism_call_receivers(node: &Node<'_>, consts: &mut ScopeConsts) {
+    struct MutCall<'a> {
+        consts: &'a mut ScopeConsts,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for MutCall<'_> {
+        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
+        fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {}
+        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
+        fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if let Some(recv) = node.receiver()
+                && constant_id_str(&node.name()) != "freeze"
+                && let Some(path) = prism_const_path(&recv)
+                && let Some(name) = own_const_name(&path, self.consts.owner.as_ref()).cloned()
+            {
+                self.consts.invalidate_if_mutable(&name);
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let mut visitor = MutCall { consts };
+    ruby_prism::Visit::visit(&mut visitor, node);
+}
+
+/// Record (or invalidate) class-body constant assignments as controller
+/// statements are scanned in source order:
+/// - plain `NAME = rhs` and same-owner `Owner::NAME = rhs` update on static RHS
+///   and remove on dynamic RHS;
+/// - compound writes (`||=`, `&&=`, `+=`, multi-assign) invalidate targets;
+/// - arbitrary statements referencing an unfrozen array constant (or any of its
+///   aliases) invalidate that mutable group so later filters never read stale
+///   entries after in-place mutations (`ACTIONS << :x`, `ALIAS.push(:x)`).
+fn record_prism_scope_const(stmt: &Node<'_>, consts: &mut ScopeConsts) {
+    if let Some(write) = stmt.as_constant_write_node() {
+        let name = Symbol::from(constant_id_str(&write.name()));
+        let rhs = write.value();
+        match resolve_prism_scope_binding(&rhs, consts) {
+            Some((syms, group_spec)) => {
+                let mutable_group = match group_spec {
+                    None => None,
+                    Some(Some(existing)) => Some(existing),
+                    Some(None) => Some(consts.alloc_group()),
+                };
+                consts.entries.insert(name, ScopeConstEntry { syms, mutable_group });
+            }
+            None => {
+                invalidate_prism_mutable_refs(&rhs, consts);
+                consts.remove(&name);
+            }
+        }
+        return;
+    }
+    if let Some(write) = stmt.as_constant_path_write_node() {
+        let target_node = write.target().as_node();
+        let rhs = write.value();
+        if let Some(path) = prism_const_path(&target_node)
+            && let Some(name) = own_const_name(&path, consts.owner.as_ref()).cloned()
+        {
+            match resolve_prism_scope_binding(&rhs, consts) {
+                Some((syms, group_spec)) => {
+                    let mutable_group = match group_spec {
+                        None => None,
+                        Some(Some(existing)) => Some(existing),
+                        Some(None) => Some(consts.alloc_group()),
+                    };
+                    consts.entries.insert(name, ScopeConstEntry { syms, mutable_group });
+                }
+                None => {
+                    invalidate_prism_mutable_refs(&rhs, consts);
+                    consts.remove(&name);
+                }
+            }
+        } else {
+            invalidate_prism_mutable_refs(&rhs, consts);
+        }
+        return;
+    }
+    if let Some(w) = stmt.as_constant_or_write_node() {
+        consts.remove(&Symbol::from(constant_id_str(&w.name())));
+        invalidate_prism_mutable_refs(&w.value(), consts);
+        return;
+    }
+    if let Some(w) = stmt.as_constant_and_write_node() {
+        consts.remove(&Symbol::from(constant_id_str(&w.name())));
+        invalidate_prism_mutable_refs(&w.value(), consts);
+        return;
+    }
+    if let Some(w) = stmt.as_constant_operator_write_node() {
+        consts.remove(&Symbol::from(constant_id_str(&w.name())));
+        invalidate_prism_mutable_refs(&w.value(), consts);
+        return;
+    }
+    if let Some(w) = stmt.as_constant_path_or_write_node() {
+        if let Some(path) = prism_const_path(&w.target().as_node())
+            && let Some(name) = own_const_name(&path, consts.owner.as_ref()).cloned()
+        {
+            consts.remove(&name);
+        }
+        invalidate_prism_mutable_refs(&w.value(), consts);
+        return;
+    }
+    if let Some(w) = stmt.as_constant_path_and_write_node() {
+        if let Some(path) = prism_const_path(&w.target().as_node())
+            && let Some(name) = own_const_name(&path, consts.owner.as_ref()).cloned()
+        {
+            consts.remove(&name);
+        }
+        invalidate_prism_mutable_refs(&w.value(), consts);
+        return;
+    }
+    if let Some(w) = stmt.as_constant_path_operator_write_node() {
+        if let Some(path) = prism_const_path(&w.target().as_node())
+            && let Some(name) = own_const_name(&path, consts.owner.as_ref()).cloned()
+        {
+            consts.remove(&name);
+        }
+        invalidate_prism_mutable_refs(&w.value(), consts);
+        return;
+    }
+    if let Some(multi) = stmt.as_multi_write_node() {
+        for target in multi.lefts().iter().chain(multi.rights().iter()) {
+            if let Some(c) = target.as_constant_target_node() {
+                consts.remove(&Symbol::from(constant_id_str(&c.name())));
+            } else if let Some(path) = prism_const_path(&target)
+                && let Some(name) = own_const_name(&path, consts.owner.as_ref()).cloned()
+            {
+                consts.remove(&name);
+            }
+        }
+        invalidate_prism_mutable_refs(&multi.value(), consts);
+        return;
+    }
+    if stmt.as_def_node().is_some()
+        || stmt.as_class_node().is_some()
+        || stmt.as_module_node().is_some()
+        || stmt.as_alias_method_node().is_some()
+    {
+        return;
+    }
+    if let Some(call) = stmt.as_call_node()
+        && call.receiver().is_none()
+        && PURE_SCOPE_CONTROLLER_MACROS.contains(&constant_id_str(&call.name()))
+    {
+        invalidate_prism_call_receivers(stmt, consts);
+        return;
+    }
+    invalidate_prism_mutable_refs(stmt, consts);
 }
 
 /// Match a constant path that refers to a constant owned by `owner`:
-/// either bare `[NAME]` or owner-qualified `[Owner..., NAME]` (with optional
-/// leading `""` root). A constant on another class (`Other::NAME`) returns `None`.
+/// either unrooted bare `[NAME]` or owner-qualified `[Owner..., NAME]` (with
+/// optional leading `""` root). A rooted singleton (`::NAME`) or a constant on
+/// another class (`Other::NAME`) returns `None`.
 fn own_const_name<'a>(path: &'a [Symbol], owner: Option<&ClassId>) -> Option<&'a Symbol> {
     let segs = crate::lower::rooted_constants::const_segments(path);
     match segs {
-        [name] => Some(name),
+        [name] if path.len() == 1 => Some(name),
         [prefix @ .., name] => {
             let owner = owner?;
             let mut owner_parts = owner.0.as_str().split("::");
@@ -820,16 +1087,31 @@ fn own_const_name<'a>(path: &'a [Symbol], owner: Option<&ClassId>) -> Option<&'a
 pub(crate) fn resolve_expr_symbol_list(
     expr: &Expr,
     owner: Option<&ClassId>,
-    consts: &HashMap<Symbol, Vec<Symbol>>,
+    consts: &ScopeConsts,
 ) -> Option<Vec<Symbol>> {
+    resolve_expr_scope_binding(expr, owner, consts).map(|(syms, _)| syms)
+}
+
+fn resolve_expr_scope_binding(
+    expr: &Expr,
+    owner: Option<&ClassId>,
+    consts: &ScopeConsts,
+) -> Option<(Vec<Symbol>, Option<Option<u64>>)> {
     match &*expr.node {
-        ExprNode::Lit { value: Literal::Sym { value } } => Some(vec![value.clone()]),
-        ExprNode::Lit { value: Literal::Str { value } } => Some(vec![Symbol::from(value.as_str())]),
-        ExprNode::Const { path } => own_const_name(path, owner).and_then(|name| consts.get(name).cloned()),
+        ExprNode::Lit { value: Literal::Sym { value } } => Some((vec![value.clone()], None)),
+        ExprNode::Lit { value: Literal::Str { value } } => {
+            Some((vec![Symbol::from(value.as_str())], None))
+        }
+        ExprNode::Const { path } => {
+            let name = own_const_name(path, owner.or(consts.owner.as_ref()))?;
+            let entry = consts.get(name)?;
+            Some((entry.syms.clone(), entry.mutable_group.map(Some)))
+        }
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
             if method.as_str() == "freeze" && args.is_empty() =>
         {
-            resolve_expr_symbol_list(recv, owner, consts)
+            let (syms, _) = resolve_expr_scope_binding(recv, owner, consts)?;
+            Some((syms, None))
         }
         ExprNode::Array { elements, .. } => {
             let mut out = Vec::new();
@@ -845,29 +1127,90 @@ pub(crate) fn resolve_expr_symbol_list(
                     _ => return None,
                 }
             }
-            Some(out)
+            Some((out, Some(None)))
         }
         _ => None,
     }
+}
+
+fn invalidate_expr_mutable_refs(expr: &Expr, owner: Option<&ClassId>, consts: &mut ScopeConsts) {
+    match &*expr.node {
+        ExprNode::Lambda { .. } => return,
+        ExprNode::Const { path } => {
+            if let Some(name) = own_const_name(path, owner.or(consts.owner.as_ref())).cloned() {
+                consts.invalidate_if_mutable(&name);
+            }
+        }
+        _ => {}
+    }
+    expr.node.for_each_child(&mut |child| invalidate_expr_mutable_refs(child, owner, consts));
+}
+
+fn invalidate_expr_call_receivers(expr: &Expr, owner: Option<&ClassId>, consts: &mut ScopeConsts) {
+    match &*expr.node {
+        ExprNode::Lambda { .. } => return,
+        ExprNode::Send { recv: Some(recv), method, .. } if method.as_str() != "freeze" => {
+            if let ExprNode::Const { path } = &*recv.node
+                && let Some(name) = own_const_name(path, owner.or(consts.owner.as_ref())).cloned()
+            {
+                consts.invalidate_if_mutable(&name);
+            }
+        }
+        _ => {}
+    }
+    expr.node.for_each_child(&mut |child| invalidate_expr_call_receivers(child, owner, consts));
 }
 
 /// IR twin of [`record_prism_scope_const`] for passes walking `Controller.body`.
 pub(crate) fn record_expr_scope_const(
     expr: &Expr,
     owner: Option<&ClassId>,
-    consts: &mut HashMap<Symbol, Vec<Symbol>>,
+    consts: &mut ScopeConsts,
 ) {
-    let ExprNode::Assign { target: LValue::Const { path }, value } = &*expr.node else {
-        return;
-    };
-    let Some(name) = own_const_name(path, owner) else { return };
-    match resolve_expr_symbol_list(value, owner, consts) {
-        Some(syms) => {
-            consts.insert(name.clone(), syms);
+    let eff_owner = owner.or(consts.owner.as_ref()).cloned();
+    match &*expr.node {
+        ExprNode::Assign { target: LValue::Const { path }, value } => {
+            if let Some(name) = own_const_name(path, eff_owner.as_ref()).cloned() {
+                match resolve_expr_scope_binding(value, eff_owner.as_ref(), consts) {
+                    Some((syms, group_spec)) => {
+                        let mutable_group = match group_spec {
+                            None => None,
+                            Some(Some(existing)) => Some(existing),
+                            Some(None) => Some(consts.alloc_group()),
+                        };
+                        consts.entries.insert(name, ScopeConstEntry { syms, mutable_group });
+                    }
+                    None => {
+                        invalidate_expr_mutable_refs(value, eff_owner.as_ref(), consts);
+                        consts.remove(&name);
+                    }
+                }
+            } else {
+                invalidate_expr_mutable_refs(value, eff_owner.as_ref(), consts);
+            }
         }
-        None => {
-            consts.remove(name);
+        ExprNode::OpAssign { target: LValue::Const { path }, value, .. } => {
+            if let Some(name) = own_const_name(path, eff_owner.as_ref()).cloned() {
+                consts.remove(&name);
+            }
+            invalidate_expr_mutable_refs(value, eff_owner.as_ref(), consts);
         }
+        ExprNode::MultiAssign { targets, value } => {
+            for target in targets {
+                if let LValue::Const { path } = target
+                    && let Some(name) = own_const_name(path, eff_owner.as_ref()).cloned()
+                {
+                    consts.remove(&name);
+                }
+            }
+            invalidate_expr_mutable_refs(value, eff_owner.as_ref(), consts);
+        }
+        ExprNode::Send { recv: None, method, .. }
+            if PURE_SCOPE_CONTROLLER_MACROS.contains(&method.as_str()) =>
+        {
+            invalidate_expr_call_receivers(expr, eff_owner.as_ref(), consts);
+        }
+        _ => invalidate_expr_mutable_refs(expr, eff_owner.as_ref(), consts),
     }
 }
 
@@ -918,14 +1261,14 @@ pub(super) fn parse_filter_call_on(
     file: &str,
     receiver: Option<&str>,
 ) -> IngestResult<Option<Vec<crate::dialect::Filter>>> {
-    parse_filter_call_with_consts(stmt, file, receiver, &HashMap::default())
+    parse_filter_call_with_consts(stmt, file, receiver, &ScopeConsts::default())
 }
 
 fn parse_filter_call_with_consts(
     stmt: &Node<'_>,
     file: &str,
     receiver: Option<&str>,
-    consts: &HashMap<Symbol, Vec<Symbol>>,
+    consts: &ScopeConsts,
 ) -> IngestResult<Option<Vec<crate::dialect::Filter>>> {
     use crate::dialect::{Filter, FilterKind};
 
@@ -1116,7 +1459,7 @@ fn parse_forgery_macro(
     call: &ruby_prism::CallNode<'_>,
     protect: bool,
     file: &str,
-    consts: &HashMap<Symbol, Vec<Symbol>>,
+    consts: &ScopeConsts,
 ) -> IngestResult<Option<Vec<crate::dialect::Filter>>> {
     use crate::dialect::{Filter, FilterKind};
 
@@ -1267,7 +1610,7 @@ fn ingest_controller_with_options(
     call: &ruby_prism::CallNode<'_>,
     outer: &[MergedOption],
     file: &str,
-    consts: &HashMap<Symbol, Vec<Symbol>>,
+    consts: &ScopeConsts,
 ) -> IngestResult<Vec<ControllerBodyItem>> {
     let Some(block) = call.block().and_then(|b| b.as_block_node()) else {
         return Err(super::with_options::gap(file, "only the block form is composed"));
@@ -1324,7 +1667,7 @@ fn ingest_with_options_filter_call(
     call: &ruby_prism::CallNode<'_>,
     options: &[MergedOption],
     file: &str,
-    consts: &HashMap<Symbol, Vec<Symbol>>,
+    consts: &ScopeConsts,
 ) -> IngestResult<Vec<ControllerBodyItem>> {
     let args: Vec<Node<'_>> = call
         .arguments()
@@ -1679,7 +2022,7 @@ pub(super) fn next_restructure_refusal(expr: &Expr) -> bool {
 pub(crate) fn lambda_filter_target_with_consts(
     expr: &Expr,
     owner: Option<&ClassId>,
-    consts: &HashMap<Symbol, Vec<Symbol>>,
+    consts: &ScopeConsts,
 ) -> Option<LambdaFilterTarget> {
     let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
         return None;
@@ -1857,7 +2200,7 @@ pub(super) fn around_block_filter(
     owner_ident: &str,
     seq: &mut u32,
 ) -> Option<Result<(crate::dialect::Filter, Action), String>> {
-    around_block_filter_with_consts(expr, raw_text, owner_ident, seq, None, &HashMap::default())
+    around_block_filter_with_consts(expr, raw_text, owner_ident, seq, None, &ScopeConsts::default())
 }
 
 fn around_block_filter_with_consts(
@@ -1866,7 +2209,7 @@ fn around_block_filter_with_consts(
     owner_ident: &str,
     seq: &mut u32,
     owner: Option<&ClassId>,
-    consts: &HashMap<Symbol, Vec<Symbol>>,
+    consts: &ScopeConsts,
 ) -> Option<Result<(crate::dialect::Filter, Action), String>> {
     use crate::dialect::{Filter, FilterKind};
 

@@ -8184,7 +8184,7 @@ fn report_unrecognized_controller_macros(app: &App) {
                 .map(|s| s.path.clone())
                 .unwrap_or_else(|| controller.name.0.as_str().to_string())
         };
-        let mut scope_consts = crate::det::HashMap::default();
+        let mut scope_consts = super::controller::ScopeConsts::for_owner(controller.name.clone());
         for item in &controller.body {
             let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
             super::controller::record_expr_scope_const(expr, Some(&controller.name), &mut scope_consts);

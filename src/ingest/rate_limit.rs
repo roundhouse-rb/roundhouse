@@ -584,7 +584,7 @@ fn collect_limits(controller: &Controller) -> Vec<(usize, Limit)> {
             },
             _ => None,
         }).collect();
-    let mut scope_consts = crate::det::HashMap::default();
+    let mut scope_consts = super::controller::ScopeConsts::for_owner(controller.name.clone());
     for (i, item) in controller.body.iter().enumerate() {
         let ControllerBodyItem::Unknown { expr, .. } = item else {
             continue;
@@ -625,7 +625,7 @@ fn limit_from_call(
     call: &Expr,
     controller_path: &str,
     owner: &crate::ident::ClassId,
-    scope_consts: &crate::det::HashMap<Symbol, Vec<Symbol>>,
+    scope_consts: &super::controller::ScopeConsts,
 ) -> Option<Limit> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
         return None;

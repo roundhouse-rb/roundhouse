@@ -9481,7 +9481,7 @@ fn build_sourced_filter_chain(
     let mut chain: Vec<(Filter, ClassId)> = Vec::new();
     let mut block_bindings: Vec<(Symbol, HashMap<Symbol, Ty>)> = Vec::new();
 
-    let mut scope_consts: HashMap<Symbol, Vec<Symbol>> = HashMap::default();
+    let mut scope_consts = crate::ingest::controller::ScopeConsts::for_owner(own_id.clone());
     for (idx, item) in controller.body.iter().enumerate() {
         match item {
             ControllerBodyItem::Filter { filter, .. } => {

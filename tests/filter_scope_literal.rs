@@ -447,3 +447,48 @@ puts "filter scope constants passed"
     run.assert_passes();
     assert!(run.stdout.contains("filter scope constants passed"), "{}", run.stdout);
 }
+
+#[test]
+fn rooted_owner_qualified_compound_and_mutated_scope_constants_behave_soundly() {
+    // 1. Rooted `::ACTIONS` must NOT resolve to a controller-local `ACTIONS`.
+    let err = strict_error(
+        "  ACTIONS = %i[show].freeze\n  before_action :reject, only: ::ACTIONS\n  def reject; head :unauthorized; end\n",
+    );
+    assert!(err.contains("`before_action` `only:`"), "{err}");
+
+    // 2. Owner-qualified static replacement updates the binding; dynamic replacement invalidates it.
+    let updated = filters(
+        "  ACTIONS = %i[index].freeze\n  WidgetsController::ACTIONS = %i[show].freeze\n  before_action :reject, only: WidgetsController::ACTIONS\n  def reject; head :unauthorized; end\n",
+    );
+    assert_eq!(
+        updated[0].only.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        vec!["show"],
+    );
+    let err = strict_error(
+        "  ACTIONS = %i[index].freeze\n  WidgetsController::ACTIONS = dynamic_list\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+    );
+    assert!(err.contains("`before_action` `only:`"), "{err}");
+
+    // 3. Compound constant writes (`||=`, `+=`) invalidate any prior static binding.
+    for op in ["||=", "+="] {
+        let body = format!(
+            "  ACTIONS = %i[index].freeze\n  ACTIONS {op} %i[show]\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n"
+        );
+        let err = strict_error(&body);
+        assert!(err.contains("`before_action` `only:`"), "{op}: {err}");
+    }
+
+    // 4. Unfrozen array constants stay usable when unmutated, and are invalidated
+    //    (along with their aliases) when mutated in place.
+    let unmutated = filters(
+        "  ACTIONS = %i[show]\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+    );
+    assert_eq!(
+        unmutated[0].only.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        vec!["show"],
+    );
+    let err = strict_error(
+        "  ACTIONS = %i[show]\n  ALIAS = ACTIONS\n  ALIAS << :index\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+    );
+    assert!(err.contains("`before_action` `only:`"), "{err}");
+}

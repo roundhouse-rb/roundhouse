@@ -6024,6 +6024,15 @@ fn ruby_family_runtime_files(
                         require \"concurrent\"\n"
                 .to_string();
         }
+        // `Zip` (`rubyzip`): the gem on the ruby family, the pure-Ruby Zlib
+        // port at `runtime/spinel/rubyzip.rb` on spinel.
+        if path == "runtime/rubyzip.rb" {
+            *content = "# The rubyzip gem's own — see `project::ruby_runtime_files`.\n\
+                        # The port at runtime/spinel/rubyzip.rb exists for spinel;\n\
+                        # this tree loads the real gem.\n\
+                        require \"zip\"\n"
+                .to_string();
+        }
     }
 
     // The image processor over the ruby-vips GEM when the app declares
@@ -10273,6 +10282,9 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // Ported for spinel (`runtime/ruby/rack_utils.rb`), the gem's own on
         // the ruby family; no strict target loads either.
         | "Rack::Utils" | "Rack::BodyProxy"
+        // `runtime/spinel/rubyzip.rb` on spinel, the rubyzip gem on the ruby family.
+        | "Zip" | "Zip::File" | "Zip::Entry" | "Zip::EntryInputStream" | "Zip::OutputStream"
+        | "Zip::Error" | "Zip::CompressionMethodError" | "Zip::EntryNameError"
         // `runtime/ruby/active_support_ext.rb` ships to the ruby family
         // and spinel only.
         | "ActiveSupport::JSON" | "ActiveSupport::Deprecation" | "ActiveSupport::Deprecation::DeprecatedConstantAccessor"

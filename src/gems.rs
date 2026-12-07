@@ -95,6 +95,7 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "sitemap_generator",
     "net/http/persistent",
     "web-push",
+    "zip",
     "faye/websocket",
     "eventmachine",
     "faraday",
@@ -135,7 +136,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 30] = [
+    const RUNTIME_GEMS: [(Marker, &str); 31] = [
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -179,6 +180,9 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // raises one through the slot. With the gem in the tree an
         // unstubbed `payload_send` is a real delivery.
         (Marker::Constant("WebPush"), "web-push"),
+        // Pure-Ruby ZIP reader/writer on spinel (runtime/spinel/rubyzip.rb),
+        // swapped for `require "zip"` (the rubyzip gem) on the ruby family.
+        (Marker::Constant("Zip"), "rubyzip"),
         // campfire's message helpers rescue through
         // `Sentry.capture_exception`, and the gem was standing in
         // `scripts/campfire-walk-stubs.rb` as a hand-written module. A
@@ -835,6 +839,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("telebugs", GemFate::Modeled),    // catalog/gems: Telebugs
     ("useragent", GemFate::Modeled),   // useragent port (runtime/ruby)
     ("web-push", GemFate::Modeled),    // WebPush pool (runtime/ruby)
+    ("rubyzip", GemFate::Modeled),     // Zip::{File, Entry, OutputStream, Error}: pure-Ruby port over Zlib on spinel, real rubyzip gem on the ruby family
     ("webpush", GemFate::Modeled),     // the gem's former name; same surface
     ("webmock", GemFate::Modeled),     // webmock double (runtime/ruby)
     ("webauthn", GemFate::Modeled),    // catalog/gems: WebAuthn; the real gem on ruby and jruby, the spinel-webauthn spin package on spinel, lower/ruby_family_gems refuses every other target

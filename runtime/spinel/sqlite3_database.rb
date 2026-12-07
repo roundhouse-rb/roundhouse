@@ -53,10 +53,12 @@ module SQLite3
       @db = db
       @stmt = stmt
       @closed = false
+      @done = false
     end
 
     def bind_params(*bind_vars)
       raise SQLite3::Exception, "cannot use a closed statement" if @closed
+      @done = false
       return self if bind_vars.empty?
       @db._rh_bind_params(@stmt, bind_vars)
       self
@@ -76,8 +78,12 @@ module SQLite3
 
     def step
       raise SQLite3::Exception, "cannot use a closed statement" if @closed
+      return nil if @done
       rc = SQL.sqlite3_step(@stmt)
-      return nil if rc == SQL::DONE
+      if rc == SQL::DONE
+        @done = true
+        return nil
+      end
       @db._rh_raise_error(rc) if rc != SQL::ROW
       @db._rh_row(@stmt)
     end
@@ -93,6 +99,7 @@ module SQLite3
 
     def reset!
       raise SQLite3::Exception, "cannot use a closed statement" if @closed
+      @done = false
       rc = SQL.sqlite3_reset(@stmt)
       @db._rh_raise_error(rc) if rc != SQL::OK
       self

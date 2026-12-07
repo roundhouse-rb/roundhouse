@@ -1465,16 +1465,18 @@ pub(super) fn emit_send_base(
             }
         }
     }
-    // `OpenSSL::PKey::RSA.new(pem_or_der)`: Spinel's `packages/openssl`
-    // parses PEM/DER keys via `OpenSSL::PKey.read(pem_or_der)` (its
-    // `RSA#initialize` takes raw modulus/exponent bytes). `OpenSSL::PKey.read`
-    // accepts the exact same PEM/DER inputs on CRuby and Spinel alike;
-    // leave integer bit-length generation (`RSA.new(2048)`) untouched.
-    if m == "new"
-        && args.len() == 1
-        && !matches!(args[0].ty, Some(Ty::Int))
-        && !matches!(&*args[0].node, ExprNode::Lit { value: Literal::Int { .. } })
-    {
+    // `OpenSSL::PKey::RSA.new(pem_or_der)` (or `RSA.new(pem, "")` with empty
+    // passphrase): Spinel's `packages/openssl` parses PEM/DER keys via
+    // `OpenSSL::PKey.read(pem_or_der)` (its `RSA#initialize` takes raw
+    // modulus/exponent bytes). Only rewrite when arg 0 is typed String (or
+    // a String literal) so integer bit-length generation (`RSA.new(2048)` or
+    // `RSA.new(ENV.fetch("RSA_BITS", 2048))`) stays untouched.
+    let rsa_pem_arg = (args.len() == 1
+        || (args.len() == 2
+            && matches!(&*args[1].node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty())))
+        && (matches!(args[0].ty, Some(Ty::Str))
+            || matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } }));
+    if m == "new" && rsa_pem_arg {
         if let Some(r) = recv {
             if matches!(&*r.node, ExprNode::Const { path } if {
                 let mut segs = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty());

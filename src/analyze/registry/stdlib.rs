@@ -1558,12 +1558,23 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ], &[
             ("generate", Ty::Str),
         ]);
+        let saml_attrs = Ty::Class { id: ClassId(Symbol::from("OneLogin::RubySaml::Attributes")), args: vec![].into() };
+        register_stdlib_class(classes, "OneLogin::RubySaml::Attributes", &[
+            ("new", saml_attrs.clone()),
+        ], &[
+            ("single", saml_str_or_nil.clone()),
+            ("[]", saml_str_or_nil.clone()),
+            ("multi", Ty::Union { variants: vec![Ty::Array { elem: std::sync::Arc::new(Ty::Str) }, Ty::Nil].into() }),
+            ("include?", Ty::Bool),
+            ("all", Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(Ty::Str) }) }),
+        ]);
         register_stdlib_class(classes, "OneLogin::RubySaml::Response", &[
             ("new", saml_resp),
         ], &[
             ("is_valid?", Ty::Bool),
             ("errors", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
             ("nameid", saml_str_or_nil),
+            ("attributes", saml_attrs),
             ("settings", Ty::Union { variants: vec![saml_settings, Ty::Nil].into() }),
         ]);
     }

@@ -697,14 +697,43 @@ module OneLogin
       end
     end
 
+    class Attributes
+      def initialize(attrs = {})
+        @attributes = attrs
+      end
+
+      def all
+        @attributes
+      end
+
+      def single(name)
+        vals = @attributes[name.to_s]
+        return nil if vals.nil? || vals.empty?
+        vals[0]
+      end
+
+      def [](name)
+        single(name)
+      end
+
+      def multi(name)
+        @attributes[name.to_s]
+      end
+
+      def include?(name)
+        @attributes.key?(name.to_s)
+      end
+    end
+
     class Response
       SAMLP_NS = "urn:oasis:names:tc:SAML:2.0:protocol"
       SAML_NS  = "urn:oasis:names:tc:SAML:2.0:assertion"
       DS_NS    = "http://www.w3.org/2000/09/xmldsig#"
       EC_NS    = "http://www.w3.org/2001/10/xml-exc-c14n#"
       SUCCESS_STATUS = "urn:oasis:names:tc:SAML:2.0:status:Success"
+      BEARER_METHOD  = "urn:oasis:names:tc:SAML:2.0:cm:bearer"
 
-      attr_reader :errors, :nameid, :settings
+      attr_reader :errors, :nameid, :settings, :attributes
 
       def initialize(response, options = nil, settings: nil, allowed_clock_drift: nil)
         @raw_response = response.to_s
@@ -713,6 +742,7 @@ module OneLogin
         @allowed_clock_drift = drift.nil? ? 0 : drift.to_i
         @errors = []
         @nameid = nil
+        @attributes = Attributes.new({})
         @validated = false
         @valid = false
       end
@@ -722,6 +752,7 @@ module OneLogin
         @validated = true
         @errors = []
         @nameid = nil
+        @attributes = Attributes.new({})
         @valid = validate_response
       end
 
@@ -770,22 +801,30 @@ module OneLogin
         return fail_with("Expected exactly 1 SAML Assertion, found #{assertions.length}") unless assertions.length == 1
         assertion = assertions[0]
 
-        # 4. Find signature (direct child of Response or Assertion) and verify XML-DSig
+        # 4. Verify XML-DSig signature(s) (if both Response and Assertion are signed, verify both)
         resp_sigs = doc.child_elements("Signature", DS_NS)
         assert_sigs = assertion.child_elements("Signature", DS_NS)
-        sig_node = nil
-        sig_scope = nil
-        if !assert_sigs.empty?
-          sig_node = assert_sigs[0]
-          sig_scope = assertion
-        elsif !resp_sigs.empty?
-          sig_node = resp_sigs[0]
-          sig_scope = doc
-        else
+        if assert_sigs.empty? && resp_sigs.empty?
           return fail_with("Missing XML Signature on Response or Assertion")
         end
+        return fail_with("Multiple XML Signatures on Assertion") if assert_sigs.length > 1
+        return fail_with("Multiple XML Signatures on Response") if resp_sigs.length > 1
+        if !assert_sigs.empty?
+          return false unless verify_xml_signature(doc, assert_sigs[0], assertion)
+        end
+        if !resp_sigs.empty?
+          return false unless verify_xml_signature(doc, resp_sigs[0], doc)
+        end
 
-        return false unless verify_xml_signature(doc, sig_node, sig_scope)
+        # 4b. Issuer check on the signed Assertion when idp_entity_id is configured
+        expected_issuer = @settings.idp_entity_id.to_s
+        unless expected_issuer.empty?
+          issuer_node = assertion.first_child("Issuer", SAML_NS)
+          issuer_val = issuer_node ? issuer_node.inner_text.strip : ""
+          if issuer_val != expected_issuer
+            return fail_with("Issuer '#{issuer_val}' does not match expected IdP entity ID '#{expected_issuer}'")
+          end
+        end
 
         # 5. Conditions (NotBefore / NotOnOrAfter / AudienceRestriction) on the signed Assertion
         now = Time.now.to_i
@@ -808,22 +847,21 @@ module OneLogin
           unless sp_id.empty?
             aud_restrictions = conditions.child_elements("AudienceRestriction", SAML_NS)
             unless aud_restrictions.empty?
-              aud_matched = false
               ri = 0
               while ri < aud_restrictions.length
                 auds = aud_restrictions[ri].child_elements("Audience", SAML_NS)
+                restriction_matched = false
                 ai = 0
                 while ai < auds.length
                   if auds[ai].inner_text.strip == sp_id
-                    aud_matched = true
+                    restriction_matched = true
                     break
                   end
                   ai += 1
                 end
-                break if aud_matched
+                return fail_with("Audience mismatch (expected #{sp_id})") unless restriction_matched
                 ri += 1
               end
-              return fail_with("Audience mismatch (expected #{sp_id})") unless aud_matched
             end
           end
         end
@@ -833,28 +871,81 @@ module OneLogin
         return fail_with("Missing Subject in Assertion") if subject.nil?
 
         confirmations = subject.child_elements("SubjectConfirmation", SAML_NS)
-        ci = 0
-        while ci < confirmations.length
-          scd = confirmations[ci].first_child("SubjectConfirmationData", SAML_NS)
-          if scd
-            recip = scd.attr("Recipient")
-            if !recip.nil? && !recip.empty? && !acs_url.empty? && recip != acs_url
-              return fail_with("SubjectConfirmationData Recipient mismatch")
+        unless confirmations.empty?
+          valid_bearer = false
+          last_err = nil
+          ci = 0
+          while ci < confirmations.length
+            conf = confirmations[ci]
+            method_attr = conf.attr("Method").to_s
+            if !method_attr.empty? && method_attr != BEARER_METHOD
+              ci += 1
+              next
             end
-            scd_noa_str = scd.attr("NotOnOrAfter")
-            if scd_noa_str && !scd_noa_str.empty?
-              scd_noa = XmlUtil.parse_iso8601_utc(scd_noa_str)
-              return fail_with("Invalid SubjectConfirmationData NotOnOrAfter") if scd_noa.nil?
-              return fail_with("SubjectConfirmationData expired") if now - @allowed_clock_drift >= scd_noa
+            scd = conf.first_child("SubjectConfirmationData", SAML_NS)
+            if scd
+              recip = scd.attr("Recipient")
+              if !recip.nil? && !recip.empty? && !acs_url.empty? && recip != acs_url
+                last_err = "SubjectConfirmationData Recipient mismatch"
+                ci += 1
+                next
+              end
+              scd_noa_str = scd.attr("NotOnOrAfter")
+              if scd_noa_str && !scd_noa_str.empty?
+                scd_noa = XmlUtil.parse_iso8601_utc(scd_noa_str)
+                if scd_noa.nil?
+                  last_err = "Invalid SubjectConfirmationData NotOnOrAfter"
+                  ci += 1
+                  next
+                end
+                if now - @allowed_clock_drift >= scd_noa
+                  last_err = "SubjectConfirmationData expired"
+                  ci += 1
+                  next
+                end
+              end
             end
+            valid_bearer = true
+            break
           end
-          ci += 1
+          return fail_with(last_err || "No valid bearer SubjectConfirmation") unless valid_bearer
+        end
+
+        # 7. Require AuthnStatement on the verified assertion
+        if assertion.first_child("AuthnStatement", SAML_NS).nil?
+          return fail_with("Missing AuthnStatement in Assertion")
         end
 
         nid_node = subject.first_child("NameID", SAML_NS)
         return fail_with("Missing NameID in Subject") if nid_node.nil?
         @nameid = nid_node.inner_text.strip
         return fail_with("Empty NameID") if @nameid.empty?
+
+        # 8. Extract AttributeStatement attributes from the verified assertion
+        attrs_map = {}
+        attr_stmts = assertion.child_elements("AttributeStatement", SAML_NS)
+        si = 0
+        while si < attr_stmts.length
+          attr_nodes = attr_stmts[si].child_elements("Attribute", SAML_NS)
+          ai = 0
+          while ai < attr_nodes.length
+            an = attr_nodes[ai]
+            key = an.attr("Name").to_s
+            unless key.empty?
+              vals = attrs_map[key] || []
+              vnodes = an.child_elements("AttributeValue", SAML_NS)
+              vi = 0
+              while vi < vnodes.length
+                vals << vnodes[vi].inner_text
+                vi += 1
+              end
+              attrs_map[key] = vals
+            end
+            ai += 1
+          end
+          si += 1
+        end
+        @attributes = Attributes.new(attrs_map)
 
         true
       end
@@ -923,7 +1014,13 @@ module OneLogin
 
         # Canonicalize SignedInfo and verify RSA signature against IdP cert
         c14n_alg = c14n_node.attr("Algorithm").to_s
-        exclusive_si = c14n_alg.include?("xml-exc-c14n")
+        exclusive_si = if c14n_alg == "http://www.w3.org/2001/10/xml-exc-c14n#" || c14n_alg == "http://www.w3.org/2001/10/xml-exc-c14n#WithComments"
+          true
+        elsif c14n_alg == "http://www.w3.org/TR/2001/REC-xml-c14n-20010315" || c14n_alg == "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments"
+          false
+        else
+          return fail_with("Unsupported CanonicalizationMethod: #{c14n_alg}")
+        end
         inc_prefixes_si = []
         inc_si_node = c14n_node.first_child("InclusiveNamespaces", EC_NS)
         if inc_si_node && inc_si_node.attr("PrefixList")

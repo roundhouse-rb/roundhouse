@@ -30,7 +30,7 @@ impl App {
         );
         app.write(
             "app/services/saml_helper.rb",
-            r#"class SamlHelper
+            r##"class SamlHelper
   def self.settings(cert_pem)
     OneLogin::RubySaml::Settings.new.tap do |s|
       s.idp_sso_service_url = "https://idp.example.test/sso"
@@ -51,11 +51,13 @@ impl App {
 
   def self.verify_response(raw_b64, cert_pem)
     resp = OneLogin::RubySaml::Response.new(raw_b64, settings: settings(cert_pem), allowed_clock_drift: 30)
-    resp.is_valid? ? resp.nameid : "ERR:#{resp.errors.join(';')}"
+    return "ERR:#{resp.errors.join(';')}" unless resp.is_valid?
+    first = resp.attributes.single("first_name")
+    first ? "#{resp.nameid}|#{first}" : resp.nameid
   end
 
   def self.sign_jwt_payload(pem, data)
-    key = OpenSSL::PKey::RSA.new(pem)
+    key = OpenSSL::PKey::RSA.new(pem, "")
     key.sign(OpenSSL::Digest.new("SHA256"), data)
   end
 
@@ -79,11 +81,11 @@ impl App {
     end
   end
 end
-"#,
+"##,
         );
         app.write(
             "app/controllers/sso_controller.rb",
-            r#"class SsoController < ApplicationController
+            r##"class SsoController < ApplicationController
   def metadata
     render xml: SamlHelper.metadata_xml("")
   end
@@ -100,7 +102,7 @@ end
     render plain: SamlHelper.sign_jwt_payload("", "hi").bytesize.to_s
   end
 end
-"#,
+"##,
         );
         app
     }
@@ -207,7 +209,7 @@ def sign_saml(key, cert_pem, nameid:, not_on_or_after:, audience:)
   nb = (Time.now.utc - 60).strftime("%Y-%m-%dT%H:%M:%SZ")
   noa = not_on_or_after.utc.strftime("%Y-%m-%dT%H:%M:%SZ")
   assertion_id = "_assert_123"
-  assertion_no_sig = %Q(<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="#{assertion_id}" IssueInstant="#{nb}" Version="2.0"><saml:Issuer>https://idp.example.test</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">#{nameid}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="#{noa}" Recipient="https://sp.example.test/saml/acs"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="#{nb}" NotOnOrAfter="#{noa}"><saml:AudienceRestriction><saml:Audience>#{audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions></saml:Assertion>)
+  assertion_no_sig = %Q(<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="#{assertion_id}" IssueInstant="#{nb}" Version="2.0"><saml:Issuer>https://idp.example.test</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">#{nameid}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="#{noa}" Recipient="https://sp.example.test/saml/acs"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="#{nb}" NotOnOrAfter="#{noa}"><saml:AudienceRestriction><saml:Audience>#{audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="#{nb}"/><saml:AttributeStatement><saml:Attribute Name="first_name"><saml:AttributeValue>Alice</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion>)
   doc_for_digest = OneLogin::RubySaml::XmlParser.parse(assertion_no_sig)
   c14n_assertion = OneLogin::RubySaml::C14n.canonicalize(doc_for_digest, exclusive: true)
   digest_b64 = Base64.strict_encode64(OpenSSL::Digest.new("SHA256").digest(c14n_assertion))
@@ -224,7 +226,7 @@ end
 
 good_b64 = sign_saml(key, cert_pem, nameid: "alice@example.test", not_on_or_after: Time.now + 300, audience: "https://sp.example.test/saml/metadata")
 res_good = SamlHelper.verify_response(good_b64, cert_pem)
-raise "expected alice@example.test, got #{res_good}" unless res_good == "alice@example.test"
+raise "expected alice@example.test|Alice, got #{res_good}" unless res_good == "alice@example.test|Alice"
 
 # Tampered NameID must be rejected
 tampered_xml = Base64.strict_decode64(good_b64).sub("alice@example.test", "evil@example.test")

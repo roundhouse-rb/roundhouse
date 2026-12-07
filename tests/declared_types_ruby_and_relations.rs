@@ -101,7 +101,10 @@ end
     assert!(errors.is_empty(), "unexpected errors:\n{}", errors.join("\n"));
     assert_eq!(send_types_in(&app, "Probe", "upcase"), vec![Some(Ty::Str), Some(Ty::Str)]);
     assert_eq!(send_types_in(&app, "Probe", "strip"), vec![Some(Ty::Str)]);
-    assert_eq!(send_types_in(&app, "Probe", "headers"), vec![Some(Ty::Array { elem: std::sync::Arc::new(Ty::Str) })]);
+    assert_eq!(
+        send_types_in(&app, "Probe", "headers"),
+        vec![Some(Ty::Array { elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }) })]
+    );
 }
 
 #[test]
@@ -242,4 +245,75 @@ end
     assert_eq!(declared_errors.len(), 1, "{declared_errors:#?}");
     assert!(declared_errors[0].message.contains("MissingConcern::ClassMethods"), "{declared_errors:#?}");
     assert_eq!(send_types_in(&app, "Taggable", "tag_prefix"), vec![Some(Ty::Str)]);
+}
+
+#[test]
+fn class_self_binding_custom_constructor_real_nested_private_relation_concern_sig_and_csv_row() {
+    let app = analyze_tree(&[
+        (
+            "app/lib/factory.rb",
+            r#"class Factory
+  def self.new
+    "built"
+  end
+
+  def make
+    #: self as Class[Factory]
+    new.upcase
+  end
+end
+"#,
+        ),
+        (
+            "app/lib/widget/private_relation.rb",
+            r#"class Widget
+  class PrivateRelation
+    def custom_marker
+      42
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/models/concerns/markered.rb",
+            r#"module Markered
+  extend ActiveSupport::Concern
+
+  module ClassMethods
+    #: -> String
+    def badge
+      "ok"
+    end
+  end
+
+  #: (Markered::ClassMethods) -> String
+  def read_badge(klass)
+    klass.badge
+  end
+end
+"#,
+        ),
+        (
+            "app/lib/probe.rb",
+            r#"class Probe
+  #: (Widget::PrivateRelation) -> Integer
+  def read_nested(rel)
+    rel.custom_marker
+  end
+
+  #: (CSV::Row) -> untyped
+  def read_csv(row)
+    _h = row.headers
+    row["count"]&.abs
+  end
+end
+"#,
+        ),
+    ]);
+    let errors = error_messages(&app);
+    assert!(errors.is_empty(), "unexpected errors:\n{}", errors.join("\n"));
+    assert_eq!(send_types_in(&app, "Factory", "upcase"), vec![Some(Ty::Str)]);
+    assert_eq!(send_types_in(&app, "Probe", "custom_marker"), vec![Some(Ty::Int)]);
+    assert_eq!(send_types_in(&app, "Markered", "badge"), vec![Some(Ty::Str)]);
 }

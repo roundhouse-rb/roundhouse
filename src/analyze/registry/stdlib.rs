@@ -1308,13 +1308,14 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("string", Ty::Str),
     ]);
     let csv_row = Ty::Class { id: ClassId(Symbol::from("CSV::Row")), args: vec![].into() };
+    let untyped_or_nil = Ty::Union { variants: vec![Ty::Untyped, Ty::Nil].into() };
     register_stdlib_class(classes, "CSV::Row", &[("new", csv_row.clone())], &[
-        ("[]", str_or_nil.clone()),
+        ("[]", untyped_or_nil.clone()),
         ("[]=", Ty::Untyped),
         ("fetch", Ty::Untyped),
-        ("field", str_or_nil.clone()),
-        ("fields", Ty::Array { elem: std::sync::Arc::new(str_or_nil.clone()) }),
-        ("headers", str_arr()),
+        ("field", untyped_or_nil.clone()),
+        ("fields", Ty::Array { elem: std::sync::Arc::new(untyped_or_nil.clone()) }),
+        ("headers", Ty::Array { elem: std::sync::Arc::new(str_or_nil.clone()) }),
         ("header?", Ty::Bool),
         ("field?", Ty::Bool),
         ("key?", Ty::Bool),
@@ -1323,8 +1324,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("length", Ty::Int),
         ("size", Ty::Int),
         ("to_a", untyped_arr()),
-        ("to_h", Ty::Hash { key: std::sync::Arc::new(str_or_nil.clone()), value: std::sync::Arc::new(str_or_nil.clone()) }),
-        ("to_hash", Ty::Hash { key: std::sync::Arc::new(str_or_nil.clone()), value: std::sync::Arc::new(str_or_nil.clone()) }),
+        ("to_h", Ty::Hash { key: std::sync::Arc::new(str_or_nil.clone()), value: std::sync::Arc::new(untyped_or_nil.clone()) }),
+        ("to_hash", Ty::Hash { key: std::sync::Arc::new(str_or_nil.clone()), value: std::sync::Arc::new(untyped_or_nil) }),
         ("to_s", Ty::Str),
         ("to_csv", Ty::Str),
         ("<<", csv_row),

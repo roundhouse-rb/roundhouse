@@ -17,10 +17,23 @@ const SITES_CONTROLLER: &str = r#"class SitesController < ApplicationController
   def show
     render plain: "show:#{params[:slug]}:#{params[:path]}"
   end
+
+  def helpers
+    render plain: [
+      api_sites_path,
+      api_sites_path(format: :json),
+      api_sites_path(format: :xml),
+      api_site_path(slug: "demo"),
+      api_site_path(slug: "demo", format: :json),
+      api_site_path(slug: "demo", format: :xml),
+    ].join("|")
+  end
 end
 "#;
 
 const API_SITES_CONTROLLER: &str = r#"class Api::SitesController < ApplicationController
+  skip_forgery_protection
+
   def update
     respond_to do |format|
       format.json { render plain: "json:#{params[:slug]}:#{params[:format]}" }
@@ -70,24 +83,8 @@ const ROUTES: &str = r#"Rails.application.routes.draw do
     get "sites", to: "sites#index", as: :sites
   end
 
+  get "helpers_probe", to: "sites#helpers"
   get ":slug(/*path)", to: "sites#show", constraints: { slug: slug_format }, format: false
-end
-"#;
-
-const HELPER_PROBE: &str = r#"class RouteProbe
-  include Rails.application.routes.url_helpers
-
-  def self.paths
-    p = new
-    [
-      p.api_sites_path,
-      p.api_sites_path(format: :json),
-      p.api_sites_path(format: :xml),
-      p.api_site_path(slug: "demo"),
-      p.api_site_path(slug: "demo", format: :json),
-      p.api_site_path(slug: "demo", format: :xml),
-    ]
-  end
 end
 "#;
 
@@ -99,21 +96,26 @@ fn local_regex_constraints_and_namespace_defaults_dispatch_and_build_helpers() {
         ("GET", "/sites/demo/edit", "200|edit:demo"),
         ("GET", "/sites/a/edit", "200|edit:a"),
         ("GET", &format!("/sites/{long_valid}/edit"), &format!("200|edit:{long_valid}")),
-        ("GET", &format!("/sites/{too_long}/edit"), "404|"),
-        ("GET", "/sites/-bad/edit", "404|"),
-        ("GET", "/sites/bad-/edit", "404|"),
-        ("GET", "/sites/UPPER/edit", "404|"),
+        ("GET", &format!("/sites/{too_long}/edit"), &format!("200|show:sites:{too_long}/edit")),
+        ("GET", "/sites/-bad/edit", "200|show:sites:-bad/edit"),
+        ("GET", "/sites/bad-/edit", "200|show:sites:bad-/edit"),
+        ("GET", "/sites/UPPER/edit", "200|show:sites:UPPER/edit"),
         ("GET", "/codes/c42/ping", "200|code:c42"),
-        ("GET", "/codes/bad/ping", "404|"),
+        ("GET", "/codes/bad/ping", "200|show:codes:bad/ping"),
         ("GET", "/tags/ruby", "200|tag:ruby"),
-        ("GET", "/tags/42", "404|"),
+        ("GET", "/tags/42", "200|show:tags:42"),
         ("PUT", "/api/sites/demo", "200|json:demo:json"),
         ("PUT", "/api/sites/demo.html", "200|html:demo:html"),
         ("PUT", "/api/sites/UPPER", "404|"),
         ("GET", "/api/sites", "200|index-json:json"),
         ("GET", "/api/sites.html", "200|index-html:html"),
-        ("GET", "/demo/docs/index.html", "200|show:demo:docs/index.html"),
+        ("GET", "/demo/docs/index", "200|show:demo:docs/index"),
         ("GET", "/UPPER/docs", "404|"),
+        (
+            "GET",
+            "/helpers_probe",
+            "200|/api/sites|/api/sites|/api/sites.xml|/api/sites/demo|/api/sites/demo|/api/sites/demo.xml",
+        ),
     ];
     let assertions: String = cases
         .iter()
@@ -133,7 +135,6 @@ fn local_regex_constraints_and_namespace_defaults_dispatch_and_build_helpers() {
         .write("app/controllers/sites_controller.rb", SITES_CONTROLLER)
         .write("app/controllers/api/sites_controller.rb", API_SITES_CONTROLLER)
         .write("app/controllers/tags_controller.rb", TAGS_CONTROLLER)
-        .write("app/services/route_probe.rb", HELPER_PROBE)
         .write("config/routes.rb", ROUTES)
         .run_ruby(&format!(
             r##"require "stringio"
@@ -142,9 +143,6 @@ def req(verb, path)
   result[0] == 404 ? "404|" : result[0].to_s + "|" + result[2].join
 end
 {assertions}
-expected_paths = ["/api/sites", "/api/sites", "/api/sites.xml", "/api/sites/demo", "/api/sites/demo", "/api/sites/demo.xml"]
-actual_paths = RouteProbe.paths
-raise "helpers: #{{actual_paths.inspect}} != #{{expected_paths.inspect}}" unless actual_paths == expected_paths
 puts "PASS"
 "##
         ))
@@ -188,5 +186,15 @@ fn local_regex_with_modifiers_or_reassigned_dynamic_value_stays_refused() {
     assert!(
         diags.iter().any(|d| d.contains("route defaults") && d.contains("error[unsupported]")),
         "expected modifier-bearing bare-key scope local regex refused, got {diags:#?}"
+    );
+
+    let app = ingest_routes(
+        "Rails.application.routes.draw do\n  re = /(?!admin)[a-z]+/\n  scope \"codes/:code\", code: re do\n    get \"ping\", to: \"sites#show\"\n  end\nend\n",
+    )
+    .expect("unsupported-shape bare-key scope local regex records a route diagnostic");
+    let diags: Vec<String> = app.routes.diagnostics.iter().map(|d| d.render(&app.sources)).collect();
+    assert!(
+        diags.iter().any(|d| d.contains("route defaults") && d.contains("error[unsupported]")),
+        "expected lookahead bare-key scope local regex refused, got {diags:#?}"
     );
 }

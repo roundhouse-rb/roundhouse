@@ -1622,7 +1622,7 @@ fn route_options_kept(call: &ruby_prism::CallNode<'_>, method: &str) -> bool {
             option.as_assoc_node().is_some_and(|pair| match symbol_value(&pair.key()) {
                 Some(key) if key == "format" => !std::mem::replace(&mut format_seen, true) && literal_format(pair.value())
                     && (http_method_from(method).is_some() || pair.value().as_true_node().is_some() || pair.value().as_regular_expression_node().is_some()),
-                Some(key) if key != "defaults" && (pair.value().as_regular_expression_node().is_some() || (method == "scope" && eval::regex(&pair.value()).is_some_and(|(_, unsupported_modifiers)| !unsupported_modifiers))) => true,
+                Some(key) if key != "defaults" && (pair.value().as_regular_expression_node().is_some() || (method == "scope" && eval::regex(&pair.value()).is_some_and(|(rx, unsupported_modifiers)| !unsupported_modifiers && scope_constraint_supported(&rx)))) => true,
                 Some(key) if key == "defaults" => !std::mem::replace(&mut defaults_seen, true)
                     && pair.value().as_hash_node().is_some_and(|hash| hash.elements().iter().all(&default_kept)),
                 Some(key) if key == "protocol" && method == "root" => true,
@@ -3229,11 +3229,15 @@ fn ingest_namespace_route(
 /// independent. A positional symbol/string is the path segment
 /// (`scope :v1_alpha, as: :v1_alpha, module: :v1`).
 /// Read one `scope` segment requirement only when the route matcher compiles it unconditionally; otherwise drop it as main does.
+fn scope_constraint_supported(rx: &str) -> bool {
+    crate::lower::routes::digit_class_regex(rx)
+        || (crate::lower::segment_pattern::dot_span(rx).is_none()
+            && crate::lower::segment_pattern::compile(rx).is_some())
+}
+
 fn read_scope_constraint(el: ruby_prism::Node<'_>, key: &Symbol, file: &str) -> Option<String> {
     let rx = read_param_regex_constraints(std::iter::once(el), file, "scope").ok()?.shift_remove(key)?;
-    let ok = crate::lower::routes::digit_class_regex(&rx)
-        || (crate::lower::segment_pattern::dot_span(&rx).is_none() && crate::lower::segment_pattern::compile(&rx).is_some());
-    ok.then_some(rx)
+    scope_constraint_supported(&rx).then_some(rx)
 }
 
 fn ingest_scope_route(

@@ -2249,9 +2249,10 @@ BUNDLED WITH
         assert_eq!(namespace_of("caxlsx"), "Axlsx");
         assert_eq!(namespace_of("duckdb"), "DuckDB");
         assert_eq!(namespace_of("mcp"), "MCP");
-        for gem in ["polars-df", "ruby_llm", "caxlsx", "duckdb", "mcp", "rubyzip"] {
+        for gem in ["polars-df", "ruby_llm", "caxlsx", "duckdb", "mcp"] {
             assert_eq!(fate_of(gem), GemFate::Unknown, "{gem} stays unmodeled");
         }
+        assert_eq!(fate_of("rubyzip"), GemFate::Modeled);
         let census = GemCensus::of(&Lockfile::parse(LOCK));
         assert_eq!(gem_owning_constant(&census, "Redcarpet::Markdown"), Some("redcarpet"));
         assert_eq!(namespace_of("sorbet-runtime"), "T");
@@ -2317,7 +2318,7 @@ end
         .collect();
         let app = crate::ingest::ingest_app_from_tree(tree).expect("ingest locked irregular gems");
         let namespaces = locked_external_gem_namespaces(&app);
-        for name in ["Zip", "Polars", "RubyLLM", "Axlsx", "DuckDB", "MCP"] {
+        for name in ["Polars", "RubyLLM", "Axlsx", "DuckDB", "MCP"] {
             assert!(namespaces.contains(name), "{name} missing from {namespaces:?}");
         }
         for miss in ["Rubyzip", "PolarsDf", "RubyLlm", "Caxlsx", "Duckdb", "Mcp"] {
@@ -2331,19 +2332,23 @@ end
             "an app module Mcp is a different constant from the mcp gem"
         );
         let census = GemCensus::of(app.gem_lock.as_ref().expect("lock"));
-        for gem in ["caxlsx", "duckdb", "mcp", "polars-df", "ruby_llm", "rubyzip"] {
+        for gem in ["caxlsx", "duckdb", "mcp", "polars-df", "ruby_llm"] {
             assert_eq!(
                 census.gems.iter().find(|g| g.name == gem).map(|g| g.fate),
                 Some(GemFate::Unknown),
                 "{gem} must stay unknown"
             );
         }
+        assert_eq!(
+            census.gems.iter().find(|g| g.name == "rubyzip").map(|g| g.fate),
+            Some(GemFate::Modeled),
+            "rubyzip is modeled"
+        );
         assert_eq!(gem_owning_constant(&census, "Polars::DataFrame"), Some("polars-df"));
         assert_eq!(gem_owning_constant(&census, "RubyLLM::Chat"), Some("ruby_llm"));
         assert_eq!(gem_owning_constant(&census, "Axlsx::Package"), Some("caxlsx"));
         assert_eq!(gem_owning_constant(&census, "DuckDB::Database"), Some("duckdb"));
         assert_eq!(gem_owning_constant(&census, "MCP::Server"), Some("mcp"));
-        assert_eq!(gem_owning_constant(&census, "Zip::File"), Some("rubyzip"));
 
         let files = crate::project::target_files(&app, std::path::Path::new("."), crate::project::BuildTarget::Ruby)
             .expect("emit Ruby project");

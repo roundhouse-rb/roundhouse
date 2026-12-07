@@ -1349,6 +1349,9 @@ impl Analyzer {
         }
 
         registry::class_side::mark(&mut classes, app, &catalog_classes);
+        for id in &app.current_attribute_classes {
+            classes.entry(id.clone()).or_default().is_current_attributes = true;
+        }
 
         for (id, method) in app.models.iter()
             .flat_map(|model| model.methods().map(move |method| (&model.name, method)))
@@ -11407,16 +11410,45 @@ fn collect_const_attr_writes(
     // `Current.user = bot` arrives as a SEND of `user=`, not as an
     // `Assign` — prism spells a receiver-ful attribute write as a call,
     // and only the compound forms (`||=`) become `LValue::Attr`.
-    if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node {
-        if let (Some(attr), 1, ExprNode::Const { path }) =
-            (method.as_str().strip_suffix('='), args.len(), &*recv.node)
-        {
-            let id = ClassId(Symbol::from(
-                path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::").as_str(),
-            ));
-            if let Some(target) = targets.get(&id) {
-                if let Some(ty) = args[0].ty.as_ref().filter(|t| !t.is_open()) {
-                    out.push(((*target).clone(), Symbol::from(attr), ty.clone()));
+    // Also harvest `Current.set(user: bot) { ... }` literal keyword pairs
+    // so attributes assigned only through scoped `set` still seed their types.
+    if let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node {
+        if let ExprNode::Const { path } = &*recv.node {
+            let resolved_id = match &recv.ty {
+                Some(Ty::Class { id, .. }) if targets.contains(id) => Some(id.clone()),
+                _ => {
+                    let joined = path
+                        .iter()
+                        .map(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let candidate = ClassId(Symbol::from(joined.as_str()));
+                    targets.contains(&candidate).then_some(candidate)
+                }
+            };
+            if let Some(target) = resolved_id {
+                if block.is_none()
+                    && let (Some(attr), [value]) = (method.as_str().strip_suffix('='), args.as_slice())
+                {
+                    if let Some(ty) = value.ty.as_ref().filter(|t| !t.is_open()) {
+                        out.push((target, Symbol::from(attr), ty.clone()));
+                    }
+                } else if method.as_str() == "set"
+                    && block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. }))
+                    && let [opts] = args.as_slice()
+                    && let ExprNode::Hash { entries, .. } = &*opts.node
+                {
+                    for (k, v) in entries {
+                        let attr = match &*k.node {
+                            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
+                            ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
+                            _ => None,
+                        };
+                        if let (Some(attr), Some(ty)) = (attr, v.ty.as_ref().filter(|t| !t.is_open())) {
+                            out.push((target.clone(), Symbol::from(attr), ty.clone()));
+                        }
+                    }
                 }
             }
         }

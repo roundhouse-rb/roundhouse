@@ -892,6 +892,9 @@ fn named_ty(name: &str) -> Ty {
         "String" => Ty::Str,
         "Hash" => Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },
         "Array" => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
+        "ActiveSupport::HashWithIndifferentAccess" | "HashWithIndifferentAccess" => {
+            crate::analyze::indifferent::of(Ty::Untyped)
+        }
         "Symbol" => Ty::Sym,
         "TrueClass" | "FalseClass" => Ty::Bool,
         "NilClass" => Ty::Nil,

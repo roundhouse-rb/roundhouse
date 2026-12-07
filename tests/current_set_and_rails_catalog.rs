@@ -1,0 +1,256 @@
+//! End-to-end coverage for:
+//! - `CurrentAttributes.set` typing (including block parameter, block return,
+//!   rooted `::Ns::Current`, and lexical `Current` inside `module Ns`) and
+//!   namespaced lowering
+//! - Unparameterized `ActiveSupport::HashWithIndifferentAccess` in RBS/Sorbet
+//!   signatures
+//! - `ActiveStorage::Attached#download`, `ActiveStorage::Blob#checksum`, and
+//!   `File#path` / `#size`.
+
+#[path = "support/scratch.rs"]
+mod scratch;
+
+use std::path::Path;
+use std::process::Command;
+
+use roundhouse::analyze::{diagnose, Analyzer};
+use roundhouse::diagnostic::Severity;
+use roundhouse::ingest::ingest_app;
+use roundhouse::project::{self, BuildTarget};
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+#[test]
+fn namespaced_current_set_indifferent_rbs_storage_and_file_run_end_to_end() {
+    let root = scratch::dir("current-set-and-rails-catalog");
+    write_file(
+        &root,
+        "db/schema.rb",
+        r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table "active_storage_blobs", force: :cascade do |t|
+    t.string "key", null: false
+    t.string "filename", null: false
+    t.string "content_type"
+    t.text "metadata"
+    t.string "service_name", null: false
+    t.bigint "byte_size", null: false
+    t.string "checksum"
+    t.datetime "created_at", null: false
+  end
+  create_table "active_storage_attachments", force: :cascade do |t|
+    t.string "name", null: false
+    t.string "record_type", null: false
+    t.bigint "record_id", null: false
+    t.bigint "blob_id", null: false
+    t.datetime "created_at", null: false
+  end
+  create_table "documents", force: :cascade do |t|
+    t.string "title"
+  end
+end
+"#,
+    );
+    write_file(
+        &root,
+        "config/routes.rb",
+        "Rails.application.routes.draw do\n  get \"/probe\", to: \"probes#show\"\nend\n",
+    );
+    write_file(
+        &root,
+        "app/controllers/application_controller.rb",
+        "class ApplicationController < ActionController::Base\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/application_record.rb",
+        "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/vportal/current.rb",
+        r#"module Vportal
+  class Current < ActiveSupport::CurrentAttributes
+    attribute :tenant
+  end
+end
+"#,
+    );
+    write_file(
+        &root,
+        "app/models/vportal/runner.rb",
+        r##"module Vportal
+  class Runner
+    def self.run_all
+      Current.tenant = "base"
+      a = Current.set(tenant: "lex") { |ctx| ctx.tenant.to_s.upcase }
+      b = ::Vportal::Current.set(tenant: "root") { Vportal::Current.tenant.to_s }
+      c = Vportal::Current.set(tenant: "num") { 42 }.positive?
+      "#{a}|#{b}|#{c}|#{Current.tenant}"
+    end
+
+    #: (ActiveSupport::HashWithIndifferentAccess) -> String
+    def self.read_indifferent(payload)
+      payload.fetch(:label, "missing").to_s
+    end
+
+    #: (ActiveSupport::HashWithIndifferentAccess[String, String]) -> String
+    def self.read_two_arg_indifferent(payload)
+      payload[:code].to_s
+    end
+
+    #: (File) -> String
+    def self.describe_file(file)
+      "#{file.path}:#{file.size}"
+    end
+  end
+end
+"##,
+    );
+    write_file(
+        &root,
+        "app/models/document.rb",
+        r##"class Document < ApplicationRecord
+  has_one_attached :file
+
+  def file_summary
+    bytes = file.download
+    sum = file.blob&.checksum
+    "#{bytes.nil?}|#{sum}"
+  end
+end
+"##,
+    );
+    write_file(
+        &root,
+        "app/controllers/probes_controller.rb",
+        r##"class ProbesController < ApplicationController
+  def show
+    cur = Vportal::Runner.run_all
+    bag = HashWithIndifferentAccess.new("label" => "ok")
+    two = { "code" => "br" }.with_indifferent_access
+    lbl = Vportal::Runner.read_indifferent(bag)
+    code = Vportal::Runner.read_two_arg_indifferent(two)
+    found = ActiveStorage::Blob.find_by_key("blob-key-1")
+    doc = Document.create!(title: "t")
+    render plain: "#{cur}|#{lbl}|#{code}|#{found&.checksum}|#{doc.file_summary}"
+  end
+end
+"##,
+    );
+
+    let app = ingest_app(&root).expect("ingest");
+    let mut checked = app.clone();
+    Analyzer::new(&checked).analyze(&mut checked);
+    let errors: Vec<String> = diagnose(&checked)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.render(&checked.sources))
+        .collect();
+    assert!(errors.is_empty(), "unexpected check errors:\n{}", errors.join("\n"));
+
+    let mut ruby_app = app;
+    roundhouse::session::analyze_and_lower_for(&mut ruby_app, BuildTarget::Ruby);
+    let (ruby_res, ruby_diags) = roundhouse::emit::diagnostics::scope(|| {
+        project::target_files(&ruby_app, &root, BuildTarget::Ruby)
+    });
+    let ruby_errors: Vec<String> = ruby_diags
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.render(&ruby_app.sources))
+        .collect();
+    assert!(ruby_errors.is_empty(), "unexpected Ruby emit errors:\n{}", ruby_errors.join("\n"));
+    let ruby_files = ruby_res.expect("ruby emit");
+    let emitted = root.join("emitted_ruby");
+    project::write_to_dir(&ruby_files, &emitted).unwrap();
+
+    let out = Command::new("ruby")
+        .arg("-e")
+        .arg(
+            r##"require_relative "main"
+Main.configure_default_adapter!
+ActiveRecord.adapter.insert("active_storage_blobs", {
+  "key" => "blob-key-1",
+  "filename" => "doc.txt",
+  "content_type" => "text/plain",
+  "metadata" => "{}",
+  "service_name" => "local",
+  "byte_size" => 3,
+  "checksum" => "chk123==",
+  "created_at" => ActiveSupport.db_now,
+})
+require "stringio"
+status, _headers, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/probe", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+text = body.join
+expected = "LEX|root|true|base|ok|br|chk123==|true|"
+raise "expected 200 #{expected.inspect}, got #{status} #{text.inspect}" unless status == 200 && text == expected
+puts "PASS"
+"##,
+        )
+        .current_dir(&emitted)
+        .env("BLOG_DB", ":memory:")
+        .env_remove("BUNDLE_GEMFILE")
+        .env_remove("RUBYOPT")
+        .output()
+        .expect("run emitted ruby");
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("PASS"),
+        "emitted ruby failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn current_set_still_refuses_unknown_attribute_or_missing_block() {
+    let root = scratch::dir("current-set-negative");
+    write_file(
+        &root,
+        "db/schema.rb",
+        "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/current.rb",
+        "class Current < ActiveSupport::CurrentAttributes\n  attribute :tenant\nend\n",
+    );
+    write_file(
+        &root,
+        "app/controllers/application_controller.rb",
+        "class ApplicationController < ActionController::Base\nend\n",
+    );
+    write_file(
+        &root,
+        "app/controllers/probes_controller.rb",
+        r#"class ProbesController < ApplicationController
+  def bad_attr
+    Current.set(nonexistent: 1) { "x" }
+  end
+
+  def no_block
+    Current.set(tenant: "x")
+  end
+end
+"#,
+    );
+
+    let mut app = ingest_app(&root).expect("ingest");
+    Analyzer::new(&app).analyze(&mut app);
+    let errors: Vec<String> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.render(&app.sources))
+        .collect();
+    assert!(
+        errors.len() >= 2 && errors.iter().all(|e| e.contains("no known method `set`")),
+        "expected refusal for unknown attr and missing block, got:\n{}",
+        errors.join("\n")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

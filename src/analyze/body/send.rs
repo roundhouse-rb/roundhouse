@@ -557,6 +557,60 @@ impl<'a> BodyTyper<'a> {
     }
 
     /// Build the Ctx used to analyze a block passed to `recv.method(...) { |p1, p2| ... }`.
+    /// True when `id` is an app `CurrentAttributes` class (without a custom
+    /// `def self.set`) and `args` matches the literal non-empty keyword hash
+    /// that `lower::current_set` lowers, with every named attribute backed by
+    /// a known writer on `id` or its mixins/ancestors.
+    pub(super) fn current_set_attrs_valid(&self, id: &ClassId, args: &[Expr]) -> bool {
+        let Some(cls) = self.classes().get(id) else {
+            return false;
+        };
+        if !cls.is_current_attributes || cls.source_class_methods.contains(&Symbol::from("set")) {
+            return false;
+        }
+        let [opts] = args else { return false };
+        let ExprNode::Hash { entries, .. } = &*opts.node else {
+            return false;
+        };
+        if entries.is_empty() {
+            return false;
+        }
+        let has_writer = |writer: &Symbol| -> bool {
+            let mut seen = crate::det::HashSet::default();
+            let mut queue = vec![id.clone()];
+            while let Some(cid) = queue.pop() {
+                if !seen.insert(cid.clone()) {
+                    continue;
+                }
+                let Some(info) = self.classes().get(&cid) else {
+                    continue;
+                };
+                if info.source_class_methods.contains(writer)
+                    || info.class_methods.contains_key(writer)
+                    || info.source_instance_methods.contains(writer)
+                    || info.instance_methods.contains_key(writer)
+                {
+                    return true;
+                }
+                if let Some(parent) = &info.parent {
+                    queue.push(parent.clone());
+                }
+                for inc in &info.includes {
+                    queue.push(inc.clone());
+                }
+            }
+            false
+        };
+        entries.iter().all(|(k, _)| {
+            let attr = match &*k.node {
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
+                ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
+                _ => None,
+            };
+            attr.is_some_and(|name| has_writer(&Symbol::from(format!("{name}="))))
+        })
+    }
+
     /// Seeds the block's local_bindings with parameter types derived from the receiver
     /// and method (e.g. `array.each { |x| }` binds `x` to the array's element type).
     pub(super) fn block_ctx_for(
@@ -651,6 +705,22 @@ impl<'a> BodyTyper<'a> {
                 if let Some(ty) = &arg.ty {
                     new_ctx.local_bindings.insert(name.clone(), ty.clone());
                 }
+            }
+            return new_ctx;
+        }
+        // `Current.set(attr: val) { |context| ... }` yields `Current.instance`,
+        // matching `lower::current_set` (which lowers parameterized blocks via
+        // `Current.instance.then`).
+        if class_object_receiver
+            && method.as_str() == "set"
+            && let Some(Ty::Class { id, .. }) = recv_ty
+            && self.current_set_attrs_valid(id, args)
+        {
+            if let Some(name) = params.first() {
+                new_ctx.local_bindings.insert(
+                    name.clone(),
+                    Ty::Class { id: id.clone(), args: vec![].into() },
+                );
             }
             return new_ctx;
         }

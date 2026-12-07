@@ -60,13 +60,15 @@ module ActiveStorage
     @content_type: String
     @byte_size: Integer
     @metadata: ActiveStorage::BlobMetadata
-    def initialize: (Integer id, String key, String filename, String content_type, Integer byte_size, ActiveStorage::BlobMetadata metadata) -> void
+    @checksum: String
+    def initialize: (Integer id, String key, String filename, String content_type, Integer byte_size, ActiveStorage::BlobMetadata metadata, String checksum) -> void
     def id: () -> Integer
     def key: () -> String
     def filename: () -> ActiveStorage::Filename
     def content_type: () -> String
     def byte_size: () -> Integer
     def metadata: () -> ActiveStorage::BlobMetadata
+    def checksum: () -> String
     def self.columns: (String alias_prefix) -> String
     def self.from_row: (Hash[String, untyped] row) -> ActiveStorage::Blob
     def self.find: (Integer id) -> ActiveStorage::Blob?

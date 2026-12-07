@@ -678,13 +678,14 @@ module ActiveStorage
   # is attached to. Constructed from a row (`from_row`), never queried
   # per field.
   class Blob
-    def initialize(id, key, filename, content_type, byte_size, metadata)
+    def initialize(id, key, filename, content_type, byte_size, metadata, checksum)
       @id = id
       @key = key
       @filename = filename
       @content_type = content_type
       @byte_size = byte_size
       @metadata = metadata
+      @checksum = checksum
     end
 
     def id
@@ -711,13 +712,18 @@ module ActiveStorage
       @metadata
     end
 
+    def checksum
+      @checksum
+    end
+
     # The columns every blob read selects, so the proxy's own join, the
     # batch preloader and `find` cannot disagree about the row shape.
     def self.columns(alias_prefix)
       alias_prefix + ".id AS blob_id, " + alias_prefix + ".key AS blob_key, " +
         alias_prefix + ".filename AS filename, " + alias_prefix +
         ".content_type AS content_type, " + alias_prefix +
-        ".byte_size AS byte_size, " + alias_prefix + ".metadata AS metadata"
+        ".byte_size AS byte_size, " + alias_prefix + ".metadata AS metadata, " +
+        alias_prefix + ".checksum AS checksum"
     end
 
     def self.from_row(row)
@@ -727,7 +733,8 @@ module ActiveStorage
         row["filename"].to_s,
         row["content_type"].to_s,
         row["byte_size"].to_i,
-        BlobMetadata.parse(row["metadata"].to_s)
+        BlobMetadata.parse(row["metadata"].to_s),
+        row["checksum"].to_s
       )
     end
 
@@ -821,7 +828,7 @@ module ActiveStorage
         "checksum" => "",
         "created_at" => ActiveSupport.db_now,
       })
-      Blob.new(id, key, filename, content_type, data.length, metadata)
+      Blob.new(id, key, filename, content_type, data.length, metadata, "")
     end
 
     # Rails' `create_before_direct_upload!`: the ROW ONLY. A direct
@@ -843,7 +850,7 @@ module ActiveStorage
         "checksum" => checksum,
         "created_at" => ActiveSupport.db_now,
       })
-      Blob.new(id, key, filename, content_type, byte_size, metadata)
+      Blob.new(id, key, filename, content_type, byte_size, metadata, checksum)
     end
 
     # `ActiveStorage::Blob.count` — a test's `assert_difference`

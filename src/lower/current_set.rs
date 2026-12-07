@@ -99,7 +99,20 @@ fn rewrite(e: &mut Expr, classes: &BTreeSet<String>, sites: &mut usize, diags: &
         return;
     }
     let ExprNode::Const { path } = &*recv.node else { return };
-    let class = path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::");
+    // Prefer the analyzer-resolved class id so lexically scoped names
+    // (`Current.set(...)` inside `module Vportal`) and rooted constants
+    // (`::Vportal::Current.set(...)`) both resolve to the registered class.
+    let class = match &recv.ty {
+        Some(crate::ty::Ty::Class { id, .. }) if classes.contains(id.0.as_str()) => {
+            id.0.as_str().to_string()
+        }
+        _ => path
+            .iter()
+            .map(|p| p.as_str())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("::"),
+    };
     if !classes.contains(&class) {
         return;
     }
@@ -540,5 +553,19 @@ mod tests {
         let diags = apply_current_set_lowering(&mut app);
         assert!(diags.is_empty(), "{diags:?}");
         assert!(lowered(&app).contains("Cache.set"), "{}", lowered(&app));
+    }
+
+    #[test]
+    fn rooted_namespaced_current_class_lowers() {
+        let src = "class T < ActiveSupport::TestCase\n  test \"t\" do\n    ::Vportal::Current.set(tenant: \"acme\") { work }\n  end\nend\n";
+        let mut app = App::new();
+        app.current_attribute_classes.push(ClassId(Symbol::from("Vportal::Current")));
+        app.test_modules
+            .extend(crate::ingest::test::ingest_test_files(src.as_bytes(), "t.rb").expect("ingest"));
+        let diags = apply_current_set_lowering(&mut app);
+        assert!(diags.is_empty(), "{diags:?}");
+        let out = lowered(&app);
+        assert!(out.contains("__current_set_was0_tenant = Vportal::Current.tenant"), "{out}");
+        assert!(out.contains("Vportal::Current.tenant = \"acme\""), "{out}");
     }
 }

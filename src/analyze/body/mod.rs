@@ -239,6 +239,9 @@ pub struct ClassInfo {
     pub table: Option<crate::ident::TableRef>,
     /// Source ancestry grants ActiveRecord's query API; a table name alone does not.
     pub active_record_model: bool,
+    /// Lowered from `class X < ActiveSupport::CurrentAttributes`: `X.set(k: v) { ... }`
+    /// is lowered at compile time by `lower::current_set`.
+    pub is_current_attributes: bool,
     /// A graphql-ruby input object: `object[:name]` reads its declared argument `name`.
     pub reads_arguments_by_key: bool,
     /// An include already has a load-time refusal; its method ownership is unknown.
@@ -3396,6 +3399,20 @@ impl<'a> BodyTyper<'a> {
                 } else {
                     None
                 };
+                // `Current.set(attr: val) { |ctx| ... }` is lowered by
+                // `lower::current_set` after analysis, so type the exact
+                // lowered shape here (const receiver, literal keyword hash,
+                // inline block, known attribute writers) rather than reporting
+                // `no known method 'set'` during `check`.
+                if class_object_receiver
+                    && method.as_str() == "set"
+                    && recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. }))
+                    && block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. }))
+                    && let Some(Ty::Class { id, .. }) = recv_ty.as_ref()
+                    && self.current_set_attrs_valid(id, args)
+                {
+                    return block_ret.unwrap_or(Ty::Nil);
+                }
                 // The runtime's TimeZoneInfo answers only `name`/`identifier` of Rails'
                 // TZInfo::Timezone; any other method (its `to_s` is "Asia - Tokyo") is refused.
                 if matches!(&recv_ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveSupport::TimeZoneInfo")

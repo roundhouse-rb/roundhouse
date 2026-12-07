@@ -8961,6 +8961,29 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                 {
                     continue;
                 }
+                // Direct named visibility marker (`private :assoc=, :assoc_ids=`)
+                // naming a generated or inherited method: carry it to every
+                // includer with `INHERITED_VISIBILITY` so model lowering and
+                // private-call analysis enforce it on the includer.
+                if is_concern
+                    && is_direct
+                    && !prepended
+                    && super::visibility::is_direct_named_visibility_marker(&inner)
+                {
+                    if block_visibility
+                        .as_ref()
+                        .is_some_and(|v| v.names_included_inherited(&inner))
+                        && let Ok(mut expr) = super::expr::ingest_expr(&inner, file)
+                    {
+                        expr.decisions |= crate::expr::INHERITED_VISIBILITY;
+                        items.push(ModelBodyItem::Unknown {
+                            expr,
+                            leading_comments: Vec::new(),
+                            leading_blank_line: false,
+                        });
+                    }
+                    continue;
+                }
                 match super::model::ingest_model_body_items(&inner, &id, file, Vec::new(), None, &concern_consts) {
                     Ok(parsed) => {
                         for mut item in parsed {

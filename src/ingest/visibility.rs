@@ -32,6 +32,11 @@ pub(super) struct Visibility {
     accessors: HashSet<(bool, String)>,
     defaults: HashMap<usize, MethodVisibility>,
     inherited: Vec<(bool, String, usize)>,
+    /// Inherited/generated named visibility markers inside `included do`, kept
+    /// separate from the concern module's own `inherited` so `resolve_library`
+    /// accepts them while `ingest_concern_model_items_with_constants` carries
+    /// them to every includer with `INHERITED_VISIBILITY`.
+    included_inherited: Vec<(bool, String, usize)>,
     /// Walking a concern's `ClassMethods` carrier, whose body is the
     /// includers' class side rather than a singleton of its own.
     carrier: bool,
@@ -370,24 +375,40 @@ const THOR_DSL_ANNOTATIONS: &[&str] = &["desc", "long_desc", "option", "method_o
 /// this exemption, so it stays refused too — conditionally annotating a
 /// Thor command isn't a shape its DSL produces either.
 ///
-/// When every marker is bare, a call BEFORE the first one is exempt too:
-/// a bare `private` sets the default for the definitions after it, so
-/// what an earlier `validates` or `has_many` generates keeps its own
-/// visibility. A named marker (`has_many :items; private :items`) can
-/// reach back, so with one the whole body still counts.
+/// When a bare marker (`private` / `protected` / `public` with no arguments)
+/// is present, it changes the default visibility for every statement after it,
+/// so an unmodeled call at or after the first bare marker stays refused.
+/// A named marker (`private :items=, :item_ids=`) only targets its named
+/// methods (carried to includers via `INHERITED_VISIBILITY` in `walk_included`)
+/// and does not alter the default visibility of surrounding DSL calls such as
+/// `has_many`, `before_validation`, or `before_save`.
 fn marker_mixed_with_unmodeled_call(body: &Node<'_>) -> bool {
     let Some(statements) = body.as_statements_node() else { return false };
     let stmts = flatten_statements(statements.as_node());
-    let is_marker = |stmt: &Node<'_>| stmt.as_call_node().is_some_and(|c| c.receiver().is_none() && marker(&c));
-    let Some(first_marker) = stmts.iter().position(is_marker) else {
+    let is_bare_marker = |stmt: &Node<'_>| {
+        stmt.as_call_node().is_some_and(|c| c.receiver().is_none() && marker(&c) && c.arguments().is_none())
+    };
+    let Some(first_bare_marker) = stmts.iter().position(is_bare_marker) else {
         return false;
     };
-    let all_bare = stmts
+    stmts[first_bare_marker..]
         .iter()
-        .filter(|stmt| is_marker(stmt))
-        .all(|stmt| stmt.as_call_node().is_some_and(|c| c.arguments().is_none()));
-    let from = if all_bare { first_marker } else { 0 };
-    stmts[from..].iter().any(|stmt| !is_bare_thor_annotation(stmt) && statement_has_unmodeled_call(stmt))
+        .any(|stmt| !is_bare_thor_annotation(stmt) && statement_has_unmodeled_call(stmt))
+}
+
+/// A direct top-level named visibility marker (`private :a, :b`, `protected :a`,
+/// `public :a`, `private_class_method :a`, `public_class_method :a`) whose every
+/// argument is a literal Symbol or String.
+pub(super) fn is_direct_named_visibility_marker(stmt: &Node<'_>) -> bool {
+    stmt.as_call_node().is_some_and(|c| {
+        c.receiver().is_none()
+            && c.block().is_none()
+            && marker(&c)
+            && c.arguments().is_some_and(|args| {
+                !args.arguments().is_empty()
+                    && args.arguments().iter().all(|arg| symbol_or_string_value(&arg).is_some())
+            })
+    })
 }
 
 /// A direct, receiverless call naming one of [`THOR_DSL_ANNOTATIONS`] —
@@ -681,6 +702,11 @@ impl Visibility {
         self.inherited.iter().any(|(_, _, at)| *at == offset)
     }
 
+    pub(super) fn names_included_inherited(&self, statement: &Node<'_>) -> bool {
+        let offset = statement.location().start_offset();
+        self.included_inherited.iter().any(|(_, _, at)| *at == offset)
+    }
+
     fn undefined(file: &str, name: &str) -> IngestError {
         Self::unsupported(
             file,
@@ -945,12 +971,38 @@ impl Visibility {
                 "conditional or dynamic visibility declarations are not modeled",
             ));
         }
+        // Only direct top-level named markers (`private :foo, :bar`) are
+        // carried to includers by `ingest_concern_model_items_with_constants`.
+        let direct_named_offsets: HashSet<usize> = body
+            .as_ref()
+            .and_then(|b| b.as_statements_node())
+            .map(|s| {
+                flatten_statements(s.as_node())
+                    .into_iter()
+                    .filter(is_direct_named_visibility_marker)
+                    .map(|stmt| stmt.location().start_offset())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut included = Self::default();
         included
             .walk(body, false, file, None)
             .map_err(|_| Self::unsupported(file, "conditional or dynamic visibility declarations are not modeled"))?;
         if !included.inherited.is_empty() {
-            return Err(Self::unsupported(file, "conditional or dynamic visibility declarations are not modeled"));
+            // Ruby raises NameError at the marker for a later `def` or one on
+            // the opposite side; refuse those just like `resolve_carrying_inherited_with`.
+            let invalid_target = included.inherited.iter().any(|(class_side, name, _)| {
+                included.known.contains_key(&(*class_side, name.clone()))
+                    || included.known.contains_key(&(!*class_side, name.clone()))
+            });
+            let uncarried = included
+                .inherited
+                .iter()
+                .any(|(_, _, at)| !direct_named_offsets.contains(at));
+            if invalid_target || uncarried {
+                return Err(Self::unsupported(file, "conditional or dynamic visibility declarations are not modeled"));
+            }
+            self.included_inherited.extend(included.inherited);
         }
         self.values.extend(included.values);
         Ok(())

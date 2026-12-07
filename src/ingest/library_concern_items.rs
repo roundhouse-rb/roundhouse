@@ -167,8 +167,33 @@ pub(super) fn splice(app: &mut App) {
             lc.includes.push(id);
             lc.include_spans.push(span);
         }
+        let mut inherited_markers: Vec<(MethodReceiver, Vec<String>, crate::dialect::MethodVisibility)> = Vec::new();
         for stmt in statements {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*stmt.node else { continue };
+            if stmt.decisions & crate::expr::INHERITED_VISIBILITY != 0 {
+                let visibility = match method.as_str() {
+                    "public" | "public_class_method" => crate::dialect::MethodVisibility::Public,
+                    "protected" => crate::dialect::MethodVisibility::Protected,
+                    _ => crate::dialect::MethodVisibility::Private,
+                };
+                let side = if method.as_str().ends_with("_class_method") {
+                    MethodReceiver::Class
+                } else {
+                    MethodReceiver::Instance
+                };
+                let target_names: Vec<String> = args
+                    .iter()
+                    .filter_map(|a| match &*a.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+                        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !target_names.is_empty() {
+                    inherited_markers.push((side, target_names, visibility));
+                }
+                continue;
+            }
             let names: Option<Vec<Symbol>> = args
                 .iter()
                 .map(|a| match &*a.node {
@@ -213,6 +238,13 @@ pub(super) fn splice(app: &mut App) {
             if !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == def.name) {
                 pushed.push(def.name.clone());
                 lc.methods.push(def);
+            }
+        }
+        for (side, target_names, visibility) in inherited_markers {
+            for target_name in target_names {
+                for m in lc.methods.iter_mut().filter(|m| m.receiver == side && m.name.as_str() == target_name) {
+                    m.visibility = visibility;
+                }
             }
         }
         let class = lc.name.clone();

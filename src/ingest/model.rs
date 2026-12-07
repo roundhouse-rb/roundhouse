@@ -1463,7 +1463,7 @@ pub(super) fn ingest_model_body_item(
             });
         }
         let method = constant_id_str(&call.name()).to_string();
-        if let Some(assoc) = parse_association(&call, owner, &method, file) {
+        if let Some(assoc) = parse_association(&call, owner, &method, file, class_consts) {
             return Ok(ModelBodyItem::Association { assoc, leading_blank_line: false, leading_comments, span });
         }
         // `validate :method_name, :other` — the CUSTOM-validator form,
@@ -4566,6 +4566,7 @@ fn parse_association(
     owner: &ClassId,
     method: &str,
     file: &str,
+    class_consts: &ClassConsts,
 ) -> Option<crate::dialect::Association> {
     use super::util::{bool_value, string_value};
     use crate::dialect::{Association, Dependent};
@@ -4574,7 +4575,11 @@ fn parse_association(
     let all_args = args.arguments();
     let mut iter = all_args.iter();
     let first = iter.next()?;
-    let name_str = symbol_value(&first)?;
+    let name_str = symbol_value(&first).or_else(|| match class_consts.scalar(&first) {
+        Some(Literal::Sym { value }) => Some(value.as_str().to_string()),
+        Some(Literal::Str { value }) => Some(value),
+        _ => None,
+    })?;
     let name = Symbol::from(name_str.as_str());
 
     let mut class_name: Option<String> = None;

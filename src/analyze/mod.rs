@@ -1449,10 +1449,7 @@ impl Analyzer {
             .iter()
             .flat_map(|(class_id, methods)| {
                 methods.iter().map(|(name, ty)| {
-                    let scoped = ty.map_class_ids(&|id| {
-                        body::lexical_class(id, class_id.0.as_str(), &classes)
-                            .unwrap_or_else(|| id.clone())
-                    });
+                    let scoped = body::resolve_declared_type(ty, Some(class_id.0.as_str()), &classes);
                     (class_id.clone(), name.clone(), ty.clone(), scoped)
                 })
             })

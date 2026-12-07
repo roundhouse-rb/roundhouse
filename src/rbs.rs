@@ -1119,7 +1119,7 @@ fn map_class_instance(name: &str, args: Vec<Ty>) -> Ty {
     match (name, args.as_slice()) {
         ("Integer", []) => Ty::Int,
         ("Float", []) => Ty::Float,
-        ("String", []) => Ty::Str,
+        ("String" | "ActiveSupport::SafeBuffer", []) => Ty::Str,
         ("Symbol", []) => Ty::Sym,
         ("Date", []) => Ty::Date,
         ("TrueClass" | "FalseClass", []) => Ty::Bool,

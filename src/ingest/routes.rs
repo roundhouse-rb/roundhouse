@@ -1610,7 +1610,7 @@ fn route_reserved_option(key: &str) -> bool {
 fn route_options_kept(call: &ruby_prism::CallNode<'_>, method: &str) -> bool {
     let default_kept = |default: Node<'_>| empty_route_splat(&default) || default.as_assoc_node().is_some_and(|pair| symbol_value(&pair.key()).is_some_and(|key|
         if http_method_from(method).is_some() && matches!(key.as_str(), "controller" | "action") { false } else
-        if method == "scope" || key == "format" { symbol_or_string_value(&pair.value()).is_some() && (method == "scope" || http_method_from(method).is_some()) }
+        if matches!(method, "scope" | "namespace") || key == "format" { symbol_or_string_value(&pair.value()).is_some() && (matches!(method, "scope" | "namespace") || http_method_from(method).is_some()) }
         else { http_method_from(method).is_some() && route_default_literal(&pair.value()).is_some() }));
     let literal_format = |value: Node<'_>| symbol_or_string_value(&value).is_some() || bool_value(&value).is_some()
         || value.as_nil_node().is_some() || value.as_regular_expression_node().is_some();
@@ -1622,7 +1622,7 @@ fn route_options_kept(call: &ruby_prism::CallNode<'_>, method: &str) -> bool {
             option.as_assoc_node().is_some_and(|pair| match symbol_value(&pair.key()) {
                 Some(key) if key == "format" => !std::mem::replace(&mut format_seen, true) && literal_format(pair.value())
                     && (http_method_from(method).is_some() || pair.value().as_true_node().is_some() || pair.value().as_regular_expression_node().is_some()),
-                Some(key) if key != "defaults" && pair.value().as_regular_expression_node().is_some() => true,
+                Some(key) if key != "defaults" && (pair.value().as_regular_expression_node().is_some() || (method == "scope" && eval::regex(&pair.value()).is_some())) => true,
                 Some(key) if key == "defaults" => !std::mem::replace(&mut defaults_seen, true)
                     && pair.value().as_hash_node().is_some_and(|hash| hash.elements().iter().all(&default_kept)),
                 Some(key) if key == "protocol" && method == "root" => true,
@@ -2052,6 +2052,19 @@ fn read_param_regex_constraints<'a>(
             // folds to, under the same modifier rule as a literal.
             None if let Some((src, flags)) = folded_regex(&constraint_value) => {
                 if !flags.is_empty() {
+                    return Err(IngestError::Unsupported {
+                        file: file.into(),
+                        message: format!(
+                            "{context} constraints: {param}: regex modifiers (/i, /x, /m) are not carried into the lowered constraint"
+                        ),
+                    });
+                }
+                out.insert(Symbol::from(key), src);
+            }
+            // A local bound to a regex literal (`slug_format = /[a-z0-9-]+/`):
+            // same modifier rule as a literal.
+            None if let Some((src, unsupported_modifiers)) = eval::regex(&constraint_value) => {
+                if unsupported_modifiers {
                     return Err(IngestError::Unsupported {
                         file: file.into(),
                         message: format!(
@@ -3132,6 +3145,24 @@ fn block_entries(
     })
 }
 
+/// Literal `defaults: { format: :json, user_id: "me" }` on `scope` or `namespace`.
+fn parse_scope_defaults(
+    value: &Node<'_>,
+    file: &str,
+    defaults: &mut IndexMap<Symbol, (String, Span)>,
+) {
+    if let Some(h) = value.as_hash_node() {
+        for el in h.elements().iter() {
+            let Some(a) = el.as_assoc_node() else { continue };
+            let Some(k) = symbol_value(&a.key()) else { continue };
+            let Some(v) = string_value(&a.value()).or_else(|| symbol_value(&a.value())) else {
+                continue;
+            };
+            defaults.insert(Symbol::from(k.as_str()), (v, super::util::node_span(value, file)));
+        }
+    }
+}
+
 /// `namespace :admin do … end` — `scope` with path, controller module,
 /// and helper prefix all set to the name. Resets the enclosing
 /// `resources` inference context (Rails does not infer member
@@ -3163,6 +3194,10 @@ fn ingest_namespace_route(
                 let Some(key) = symbol_value(&assoc.key()) else { continue };
                 let value = assoc.value();
                 note_required_format(call, file, cx, key.as_str(), &value, &mut defaults);
+                if key == "defaults" {
+                    parse_scope_defaults(&value, file, &mut defaults);
+                    continue;
+                }
                 let facet = if value.as_nil_node().is_some() { Some(None) } else { rname(&value).map(Some) };
                 let Some(facet) = facet else { continue };
                 let facet = facet.filter(|v| !v.trim_matches('/').is_empty());
@@ -3239,20 +3274,7 @@ fn ingest_scope_route(
                     // (path, controller, action) triple", and that is
                     // true of the triple but not of the signature.
                     // campfire calls `user_profile_url` with no argument.
-                    "defaults" => {
-                        if let Some(h) = value.as_hash_node() {
-                            for el in h.elements().iter() {
-                                let Some(a) = el.as_assoc_node() else { continue };
-                                let Some(k) = symbol_value(&a.key()) else { continue };
-                                let Some(v) = string_value(&a.value())
-                                    .or_else(|| symbol_value(&a.value()))
-                                else {
-                                    continue;
-                                };
-                                defaults.insert(Symbol::from(k.as_str()), (v, super::util::node_span(&value, file)));
-                            }
-                        }
-                    }
+                    "defaults" => parse_scope_defaults(&value, file, &mut defaults),
                     "constraints" => match value.as_hash_node() {
                         Some(h) => for el in h.elements().iter() {
                             let Some(k) = el.as_assoc_node().and_then(|a| symbol_value(&a.key())) else { mask_all = true; continue; };
@@ -3267,7 +3289,7 @@ fn ingest_scope_route(
                     "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "shallow" | "shallow_path" | "shallow_prefix" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
                     _ if !key.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&key.as_str()) => {
                         let sym = Symbol::from(key.as_str());
-                        frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| value.as_regular_expression_node().and_then(|_| read_scope_constraint(el, &sym, file)));
+                        frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| (value.as_regular_expression_node().is_some() || eval::regex(&value).is_some()).then(|| read_scope_constraint(el, &sym, file)).flatten());
                     }
                     _ => {}
                 }
@@ -3571,6 +3593,9 @@ mod eval {
         /// `each_with_index`'s index.
         Int(i64),
         Bool(bool),
+        /// A regex literal (`slug_format = /[a-z0-9-]+/`), with whether it carries
+        /// modifiers (`/i`, `/x`, `/m`) the lowered constraint does not carry.
+        Regex { source: String, unsupported_modifiers: bool },
         Unknown,
     }
 
@@ -3678,6 +3703,12 @@ mod eval {
         }
         if node.as_false_node().is_some() {
             return Some(RVal::Bool(false));
+        }
+        if let Some(re) = node.as_regular_expression_node() {
+            return Some(RVal::Regex {
+                source: String::from_utf8_lossy(re.content_loc().as_slice()).into_owned(),
+                unsupported_modifiers: re.is_ignore_case() || re.is_extended() || re.is_multi_line(),
+            });
         }
         if let Some(call) = node.as_call_node()
             && matches!(constant_id_str(&call.name()), "==" | "!=")
@@ -3819,6 +3850,14 @@ mod eval {
     pub(super) fn symbol(node: &Node<'_>) -> Option<String> {
         match value(node)? {
             RVal::Sym(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// A regular expression: a literal, or a local/expression that evaluates to one.
+    pub(super) fn regex(node: &Node<'_>) -> Option<(String, bool)> {
+        match value(node)? {
+            RVal::Regex { source, unsupported_modifiers } => Some((source, unsupported_modifiers)),
             _ => None,
         }
     }

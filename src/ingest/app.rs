@@ -1713,6 +1713,10 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             });
             match ingested {
                 Ok(mut classes) => {
+                    if let Ok(markers) = super::library_class::ingest_marker_concerns(&source, &path_str) {
+                        let markers: Vec<_> = markers.into_iter().filter(|m| !classes.iter().any(|c| c.name == m.name)).collect();
+                        classes.extend(markers);
+                    }
                     // A gem's file runs more than its declarations when it
                     // loads (`file_program`).
                     if !gem_libs.iter().any(|lib| entry.starts_with(lib)) {

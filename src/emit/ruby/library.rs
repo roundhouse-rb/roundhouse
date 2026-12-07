@@ -11273,7 +11273,11 @@ fn emit_library_class_decl_inner(
     let replayed: Vec<&Expr> = if replays_foreign_class_body(lc, app, classes) {
         lc.unknown_calls
             .iter()
-            .filter(|call| !is_preserved_external_include(call) && !in_body(call))
+            .filter(|call| {
+                !is_preserved_external_include(call)
+                    && !in_body(call)
+                    && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
+            })
             .collect()
     } else {
         let mut picked = app_extension_calls(lc, app, classes);
@@ -11336,6 +11340,30 @@ fn emit_library_class_decl_inner(
             writeln!(s).unwrap();
             nested.borrow_mut().write_include(&mut s, depth, lc, inc);
             writeln!(s, "{body_pad}{}", include_line(inc)).unwrap();
+        }
+    }
+
+    // Inherited-method visibility directives (`private :foo` naming an
+    // ancestor or concern method with no local `def` on this class) run after
+    // includes and methods so Ruby applies the override locally to this class
+    // without modifying the ancestor.
+    let inherited_visibility_calls: Vec<&Expr> = lc
+        .unknown_calls
+        .iter()
+        .filter(|call| call.decisions & crate::expr::INHERITED_VISIBILITY != 0)
+        .collect();
+    if !inherited_visibility_calls.is_empty() {
+        if !lc.methods.is_empty() || !lc.includes.is_empty() {
+            writeln!(s).unwrap();
+        }
+        for call in inherited_visibility_calls {
+            for line in super::emit_expr(call).lines() {
+                if line.is_empty() {
+                    writeln!(s).unwrap();
+                } else {
+                    writeln!(s, "{body_pad}{line}").unwrap();
+                }
+            }
         }
     }
 
@@ -12291,6 +12319,7 @@ fn dropped_class_body_calls<'a>(
         .filter(|call| {
             !in_body(*call)
                 && !picked.iter().any(|p| std::ptr::eq(*p, *call))
+                && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
                 && !is_preserved_external_include(call)
                 && !crate::lower::job_payload::modelled_class_body_call(app, lc, call)
                 && !crate::lower::sti_scope::models_class_body_setting(app, lc, call)

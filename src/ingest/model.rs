@@ -2716,6 +2716,10 @@ pub(super) struct ClassConsts {
     enum_labels: crate::det::HashMap<String, Vec<String>>,
     enum_key_lists: crate::det::HashMap<(usize, usize), Vec<Literal>>,
     enum_key_constants: crate::det::HashSet<String>,
+    /// Source end offset of each top-level `NAME = …` written in this class
+    /// body, so macros that resolve a constant name check declaration order
+    /// rather than reading an assignment that runs later in the body.
+    local_written_at: crate::det::HashMap<String, usize>,
 }
 
 /// The operators [`ClassConsts::int_expr`] folds.
@@ -2745,8 +2749,9 @@ impl ClassConsts {
                 out.defined_names.insert(first);
             }
             let Some(cw) = stmt.as_constant_write_node() else { continue };
-            out.defined_names.insert(constant_id_str(&cw.name()).to_string());
             let name = constant_id_str(&cw.name()).to_string();
+            out.defined_names.insert(name.clone());
+            out.local_written_at.entry(name.clone()).or_insert(cw.location().end_offset());
             if tainted.contains(&name) {
                 continue;
             }
@@ -3255,6 +3260,31 @@ impl ClassConsts {
             return self.scalars.get(&key).cloned();
         }
         None
+    }
+
+    /// Like [`Self::scalar`], but refuses any constant whose local assignment
+    /// in this class body appears after `before_offset` (so `has_many NAME`
+    /// above `NAME = :spares` does not resolve from the later write).
+    fn scalar_at(&self, node: &Node<'_>, before_offset: usize) -> Option<Literal> {
+        struct Later<'a> {
+            written_at: &'a crate::det::HashMap<String, usize>,
+            before_offset: usize,
+            found: bool,
+        }
+        impl<'pr> ruby_prism::Visit<'pr> for Later<'_> {
+            fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+                let name = constant_id_str(&node.name());
+                if self.written_at.get(name).is_some_and(|&at| at > self.before_offset) {
+                    self.found = true;
+                }
+            }
+        }
+        let mut check = Later { written_at: &self.local_written_at, before_offset, found: false };
+        ruby_prism::Visit::visit(&mut check, node);
+        if check.found {
+            return None;
+        }
+        self.scalar(node)
     }
 
 
@@ -4575,10 +4605,12 @@ fn parse_association(
     let all_args = args.arguments();
     let mut iter = all_args.iter();
     let first = iter.next()?;
-    let name_str = symbol_value(&first).or_else(|| match class_consts.scalar(&first) {
-        Some(Literal::Sym { value }) => Some(value.as_str().to_string()),
-        Some(Literal::Str { value }) => Some(value),
-        _ => None,
+    let name_str = symbol_value(&first).or_else(|| {
+        match class_consts.scalar_at(&first, call.location().start_offset()) {
+            Some(Literal::Sym { value }) => Some(value.as_str().to_string()),
+            Some(Literal::Str { value }) => Some(value),
+            _ => None,
+        }
     })?;
     let name = Symbol::from(name_str.as_str());
 

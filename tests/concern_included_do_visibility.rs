@@ -277,3 +277,143 @@ fn included_do_forward_ref_and_nested_singleton_named_markers_stay_rejected() {
         .expect_err("named marker inside nested class << self in included do stays rejected");
     assert!(format!("{nested:?}").contains("not modeled"), "{nested:?}");
 }
+
+#[test]
+fn included_do_visibility_review_regressions() {
+    use roundhouse::analyze::{diagnose, Analyzer, DiagnosticKind};
+    use roundhouse::emit::ruby;
+
+    let schema = r#"ActiveRecord::Schema.define do
+  create_table "gadgets", force: :cascade do |t|
+  end
+  create_table "parts", force: :cascade do |t|
+    t.integer "gadget_id"
+  end
+  create_table "spares", force: :cascade do |t|
+    t.integer "gadget_id"
+  end
+end
+"#;
+
+    // 1. Association constant assigned AFTER has_many must not resolve to :spares.
+    let late_const = ingest_app_from_tree(tree(&[
+        ("db/schema.rb", schema),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n"),
+        (
+            "app/models/gadget.rb",
+            "module Catalog\n  ASSOCIATION_NAME = :parts\n\n  class Gadget < ApplicationRecord\n    has_many ASSOCIATION_NAME\n    ASSOCIATION_NAME = :spares\n  end\nend\n",
+        ),
+    ]))
+    .expect("ingest late const");
+    let gadget = late_const.models.iter().find(|m| m.name.0.as_str() == "Catalog::Gadget").unwrap();
+    assert!(
+        !gadget.associations().any(|a| a.name().as_str() == "spares"),
+        "later constant assignment must not bind has_many to :spares"
+    );
+
+    // 2. Repeated include, include A, B hook order, concern-only target,
+    // ancestor-only model target, and later def redefinition.
+    let app_tree = tree(&[
+        ("db/schema.rb", schema),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n"),
+        (
+            "app/lib/hide_token.rb",
+            "module HideToken\n  extend ActiveSupport::Concern\n  included do\n    private :token\n  end\nend\n",
+        ),
+        (
+            "app/lib/show_token.rb",
+            "module ShowToken\n  extend ActiveSupport::Concern\n  included do\n    public :token\n  end\nend\n",
+        ),
+        (
+            "app/lib/concern_owned.rb",
+            "module ConcernOwned\n  extend ActiveSupport::Concern\n  included do\n    private :secret_helper\n  end\n  def secret_helper\n    \"shh\"\n  end\nend\n",
+        ),
+        // Superclass includes HideToken; subclass repeats it after defining public `token`.
+        (
+            "app/lib/parent_tool.rb",
+            "class ParentTool\n  def token\n    \"p\"\n  end\n  include HideToken\nend\n",
+        ),
+        (
+            "app/lib/child_tool.rb",
+            "class ChildTool < ParentTool\n  def token\n    \"c\"\n  end\n  include HideToken\nend\n",
+        ),
+        // `include HideToken, ShowToken`: ShowToken's hook runs first, then HideToken -> private.
+        (
+            "app/lib/ordered_tool.rb",
+            "class OrderedTool\n  def token\n    \"o\"\n  end\n  include HideToken, ShowToken\nend\n",
+        ),
+        // Later `def token` after `include HideToken` stays public.
+        (
+            "app/lib/redefined_tool.rb",
+            "class RedefinedTool\n  def token\n    \"first\"\n  end\n  include HideToken\n  def token\n    \"second\"\n  end\nend\n",
+        ),
+        // Concern-only method made private locally on includer.
+        (
+            "app/lib/uses_concern_owned.rb",
+            "class UsesConcernOwned\n  include ConcernOwned\nend\n",
+        ),
+        // Model ancestor-only target: Base#token stays public, Gadget#token becomes private.
+        (
+            "app/models/base_gadget.rb",
+            "class BaseGadget < ApplicationRecord\n  self.abstract_class = true\n  def token\n    \"base\"\n  end\nend\n",
+        ),
+        (
+            "app/models/gadget.rb",
+            "class Gadget < BaseGadget\n  include HideToken\nend\n",
+        ),
+        (
+            "app/lib/probe.rb",
+            concat!(
+                "class Probe\n",
+                "  #: (ChildTool, OrderedTool, RedefinedTool, UsesConcernOwned, BaseGadget, Gadget) -> void\n",
+                "  def check(child, ordered, redefined, uses_concern, base_g, sub_g)\n",
+                "    child.token\n",
+                "    ordered.token\n",
+                "    redefined.token\n",
+                "    uses_concern.secret_helper\n",
+                "    base_g.token\n",
+                "    sub_g.token\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+    ]);
+
+    let mut app = ingest_app_from_tree(app_tree).expect("ingest review regressions");
+    Analyzer::new(&app).analyze(&mut app);
+    let diags = diagnose(&app);
+    let priv_error = |class: &str, method: &str| {
+        diags.iter().any(|d| {
+            matches!(&d.kind, DiagnosticKind::SendDispatchFailed { method: m, .. } if m.as_str() == method)
+                && d.message.contains("private method")
+                && d.message.contains(class)
+        })
+    };
+
+    assert!(!priv_error("ChildTool", "token"), "repeated include must not re-run hook on ChildTool: {diags:#?}");
+    assert!(priv_error("OrderedTool", "token"), "include HideToken, ShowToken must end private: {diags:#?}");
+    assert!(!priv_error("RedefinedTool", "token"), "later def after include must stay public: {diags:#?}");
+    assert!(priv_error("UsesConcernOwned", "secret_helper"), "concern-only target must be private on includer: {diags:#?}");
+    assert!(!priv_error("BaseGadget", "token"), "ancestor BaseGadget#token must stay public: {diags:#?}");
+    assert!(priv_error("Gadget", "token"), "subclass Gadget#token must be private: {diags:#?}");
+
+    let model_files = ruby::emit_lowered_models(&app);
+    let gadget_rb = model_files
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("app/models/gadget.rb"))
+        .map(|f| f.content.clone())
+        .expect("gadget.rb");
+    assert!(
+        gadget_rb.contains("private :token"),
+        "emitted Gadget subclass must emit `private :token` for ancestor-only target:\n{gadget_rb}"
+    );
+    let base_rb = model_files
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("app/models/base_gadget.rb"))
+        .map(|f| f.content.clone())
+        .expect("base_gadget.rb");
+    assert!(
+        !base_rb.contains("private :token"),
+        "emitted BaseGadget ancestor must remain public:\n{base_rb}"
+    );
+}

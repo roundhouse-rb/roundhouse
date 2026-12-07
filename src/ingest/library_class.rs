@@ -8981,6 +8981,8 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                             leading_comments: Vec::new(),
                             leading_blank_line: false,
                         });
+                    } else {
+                        unclaimed = true;
                     }
                     continue;
                 }

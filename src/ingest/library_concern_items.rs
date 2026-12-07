@@ -161,37 +161,81 @@ pub(super) fn splice(app: &mut App) {
                 hook_defs.push(((*def).clone(), *reader));
             }
         }
+        // Collect inherited visibility markers ONLY from modules whose hooks
+        // actually execute on this opening, in actual Ruby hook execution order:
+        // source order across `include` statements, reverse argument order within
+        // one `include A, B`, and DFS when an `included do` block includes
+        // another module.
+        let mut marker_order: Vec<(Option<Span>, Expr)> = Vec::new();
+        {
+            let has_spans = direct.include_spans.len() == direct.includes.len();
+            let mut direct_exec: Vec<((u32, std::cmp::Reverse<usize>), usize, ClassId, Option<Span>)> = Vec::new();
+            let mut seen_direct: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+            // For a module mentioned more than once, its first execution point wins.
+            let mut ordered_indices: Vec<usize> = (0..direct.includes.len()).collect();
+            if has_spans {
+                ordered_indices.sort_by_key(|&idx| (direct.include_spans[idx].start, std::cmp::Reverse(idx)));
+            }
+            for idx in ordered_indices {
+                let module = &direct.includes[idx];
+                if !seen_direct.insert(module.clone()) {
+                    continue;
+                }
+                let span = has_spans.then(|| direct.include_spans[idx]);
+                let key = if let Some(s) = span { (s.start, std::cmp::Reverse(idx)) } else { (idx as u32, std::cmp::Reverse(0)) };
+                direct_exec.push((key, idx, module.clone(), span));
+            }
+            let mut ran_hooks: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+            fn walk_hook_markers(
+                app: &App,
+                module: &ClassId,
+                exec_span: Option<Span>,
+                inherited: &crate::det::HashSet<ClassId>,
+                earlier: &[&ClassId],
+                ran_hooks: &mut crate::det::HashSet<ClassId>,
+                out: &mut Vec<(Option<Span>, Expr)>,
+            ) {
+                if inherited.contains(module) || earlier.contains(&module) || !ran_hooks.insert(module.clone()) {
+                    return;
+                }
+                let Some(items) = app.concern_model_items.get(module) else { return };
+                for item in items {
+                    let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+                    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
+                    if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 {
+                        out.push((exec_span, expr.clone()));
+                        continue;
+                    }
+                    if method.as_str() == "include" {
+                        // Within one `include A, B`, Ruby runs B's hook before A's.
+                        for arg in args.iter().rev() {
+                            let ExprNode::Const { path } = &*arg.node else { continue };
+                            let segs: Vec<&str> = path.iter().map(|p| p.as_str()).collect();
+                            if crate::ingest::util::is_view_helper_marker_include(&segs)
+                                || crate::ingest::util::is_serialization_marker_include(&segs)
+                                || crate::ingest::util::is_concern_marker_include(&segs)
+                            {
+                                continue;
+                            }
+                            let id = ClassId(Symbol::from(segs.join("::")));
+                            walk_hook_markers(app, &id, exec_span, inherited, earlier, ran_hooks, out);
+                        }
+                    }
+                }
+            }
+            for (_, _, module, span) in direct_exec {
+                walk_hook_markers(app, &module, span, &inherited, &earlier, &mut ran_hooks, &mut marker_order);
+            }
+        }
         let lc = &mut app.library_classes[i];
         for (id, span) in added {
             crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, lc.includes.len(), span);
             lc.includes.push(id);
             lc.include_spans.push(span);
         }
-        let mut inherited_markers: Vec<(MethodReceiver, Vec<String>, crate::dialect::MethodVisibility)> = Vec::new();
         for stmt in statements {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*stmt.node else { continue };
             if stmt.decisions & crate::expr::INHERITED_VISIBILITY != 0 {
-                let visibility = match method.as_str() {
-                    "public" | "public_class_method" => crate::dialect::MethodVisibility::Public,
-                    "protected" => crate::dialect::MethodVisibility::Protected,
-                    _ => crate::dialect::MethodVisibility::Private,
-                };
-                let side = if method.as_str().ends_with("_class_method") {
-                    MethodReceiver::Class
-                } else {
-                    MethodReceiver::Instance
-                };
-                let target_names: Vec<String> = args
-                    .iter()
-                    .filter_map(|a| match &*a.node {
-                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
-                        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                if !target_names.is_empty() {
-                    inherited_markers.push((side, target_names, visibility));
-                }
                 continue;
             }
             let names: Option<Vec<Symbol>> = args
@@ -240,11 +284,57 @@ pub(super) fn splice(app: &mut App) {
                 lc.methods.push(def);
             }
         }
-        for (side, target_names, visibility) in inherited_markers {
-            for target_name in target_names {
+        for (inc_span, marker_expr) in marker_order {
+            let ExprNode::Send { method, args, .. } = &*marker_expr.node else { continue };
+            let visibility = match method.as_str() {
+                "public" | "public_class_method" => crate::dialect::MethodVisibility::Public,
+                "protected" => crate::dialect::MethodVisibility::Protected,
+                _ => crate::dialect::MethodVisibility::Private,
+            };
+            let side = if method.as_str().ends_with("_class_method") {
+                MethodReceiver::Class
+            } else {
+                MethodReceiver::Instance
+            };
+            let is_after_include = |m: &MethodDef| {
+                inc_span.is_some_and(|s| {
+                    !s.is_synthetic()
+                        && !m.name_span.is_synthetic()
+                        && m.name_span.file == s.file
+                        && m.name_span.start > s.start
+                })
+            };
+            let mut unmatched_args: Vec<Expr> = Vec::new();
+            for arg in args {
+                let target_name = match &*arg.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                    ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                    _ => continue,
+                };
+                let mut matched_live = false;
+                let mut defined_later = false;
                 for m in lc.methods.iter_mut().filter(|m| m.receiver == side && m.name.as_str() == target_name) {
-                    m.visibility = visibility;
+                    if is_after_include(m) {
+                        defined_later = true;
+                    } else {
+                        m.visibility = visibility;
+                        matched_live = true;
+                    }
                 }
+                // A target not defined locally on this opening (e.g. defined
+                // only on the concern module or a superclass) must still apply
+                // locally to this includer without changing the ancestor.
+                if !matched_live && !defined_later {
+                    unmatched_args.push(arg.clone());
+                }
+            }
+            if !unmatched_args.is_empty() {
+                let mut carried = marker_expr.clone();
+                if let ExprNode::Send { args: ref mut carried_args, .. } = *carried.node {
+                    *carried_args = unmatched_args;
+                }
+                carried.decisions |= crate::expr::INHERITED_VISIBILITY;
+                lc.unknown_calls.push(carried);
             }
         }
         let class = lc.name.clone();

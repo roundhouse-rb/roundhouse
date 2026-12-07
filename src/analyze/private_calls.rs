@@ -2,7 +2,7 @@ use crate::det::HashMap;
 
 use crate::App;
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
-use crate::dialect::{MethodDef, MethodReceiver, MethodVisibility};
+use crate::dialect::{MethodReceiver, MethodVisibility};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::ClassId;
 use crate::ty::Ty;
@@ -15,23 +15,66 @@ struct Owners<'a> {
 impl<'a> Owners<'a> {
     fn of(app: &'a App) -> Self {
         let mut out = Owners { parents: HashMap::default(), defined: HashMap::default() };
-        let mut define = |owner: &'a ClassId, methods: &mut dyn Iterator<Item = &'a MethodDef>| {
-            for m in methods {
-                let key = (owner, m.receiver == MethodReceiver::Class, m.name.as_str());
-                // Not the first definition: Ruby keeps the later one, visibility included.
-                out.defined.insert(key, m.visibility);
-            }
-        };
         for model in &app.models {
-            define(&model.name, &mut model.methods());
+            // Walk model.body in source order so a marker (`private :foo`)
+            // changes visibility for earlier/synthesized/inherited methods,
+            // while a later `def foo` replaces it with its own visibility.
+            for item in &model.body {
+                match item {
+                    crate::dialect::ModelBodyItem::Method { method, .. } => {
+                        let key = (&model.name, method.receiver == MethodReceiver::Class, method.name.as_str());
+                        out.defined.insert(key, method.visibility);
+                    }
+                    crate::dialect::ModelBodyItem::Unknown { expr, .. }
+                        if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 =>
+                    {
+                        if let ExprNode::Send { method: marker, args, .. } = &*expr.node {
+                            let visibility = match marker.as_str() {
+                                "public" | "public_class_method" => MethodVisibility::Public,
+                                "protected" => MethodVisibility::Protected,
+                                _ => MethodVisibility::Private,
+                            };
+                            let class_side = marker.as_str().ends_with("_class_method");
+                            for arg in args {
+                                let name = match &*arg.node {
+                                    ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str(),
+                                    ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
+                                    _ => continue,
+                                };
+                                out.defined.insert((&model.name, class_side, name), visibility);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         for lc in &app.library_classes {
             // Not a module's instance side: whether an includer's call reaches it depends on the includer.
-            define(&lc.name, &mut lc.methods.iter().filter(|m| !lc.is_module || m.receiver == MethodReceiver::Class));
-        }
-        for model in &app.models {
-            for (class_side, name, visibility) in crate::lower::model_to_library::inherited_visibility(model) {
-                out.defined.insert((&model.name, class_side, name), visibility);
+            for m in lc.methods.iter().filter(|m| !lc.is_module || m.receiver == MethodReceiver::Class) {
+                let key = (&lc.name, m.receiver == MethodReceiver::Class, m.name.as_str());
+                // Not the first definition: Ruby keeps the later one, visibility included.
+                out.defined.insert(key, m.visibility);
+            }
+            if !lc.is_module {
+                for call in lc.unknown_calls.iter().filter(|c| c.decisions & crate::expr::INHERITED_VISIBILITY != 0) {
+                    if let ExprNode::Send { method: marker, args, .. } = &*call.node {
+                        let visibility = match marker.as_str() {
+                            "public" | "public_class_method" => MethodVisibility::Public,
+                            "protected" => MethodVisibility::Protected,
+                            _ => MethodVisibility::Private,
+                        };
+                        let class_side = marker.as_str().ends_with("_class_method");
+                        for arg in args {
+                            let name = match &*arg.node {
+                                ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str(),
+                                ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
+                                _ => continue,
+                            };
+                            out.defined.insert((&lc.name, class_side, name), visibility);
+                        }
+                    }
+                }
             }
         }
         for model in &app.models {

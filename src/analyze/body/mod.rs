@@ -3407,11 +3407,12 @@ impl<'a> BodyTyper<'a> {
                 if class_object_receiver
                     && method.as_str() == "set"
                     && recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. }))
-                    && block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. }))
+                    && let Some(block_expr) = block.as_ref()
+                    && let ExprNode::Lambda { body, .. } = &*block_expr.node
                     && let Some(Ty::Class { id, .. }) = recv_ty.as_ref()
                     && self.current_set_attrs_valid(id, args)
                 {
-                    return block_ret.unwrap_or(Ty::Nil);
+                    return current_set_block_ret(body);
                 }
                 // The runtime's TimeZoneInfo answers only `name`/`identifier` of Rails'
                 // TZInfo::Timezone; any other method (its `to_s` is "Asia - Tokyo") is refused.
@@ -8900,6 +8901,37 @@ fn filter_map_and_value(body: &Expr) -> Option<Ty> {
         return None;
     }
     yielded.into_iter().reduce(union_of)
+}
+
+/// Return type of a `Current.set(...) { ... }` block: normal body completion
+/// joined with every escaping `next` and `break` value owned by this block
+/// (skipping inner lambdas and loops, which own their own `next`/`break`).
+fn current_set_block_ret(body: &Expr) -> Ty {
+    fn collect_jumps(e: &Expr, out: &mut Vec<Ty>) {
+        match &*e.node {
+            ExprNode::Next { value } | ExprNode::Break { value } => match value {
+                None => out.push(Ty::Nil),
+                Some(v) => {
+                    out.push(super::Analyzer::class_object_return_ty(v).unwrap_or(Ty::Untyped));
+                    collect_jumps(v, out);
+                }
+            },
+            ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
+            _ => e.node.for_each_child(&mut |child| collect_jumps(child, out)),
+        }
+    }
+    let mut exits = Vec::new();
+    collect_jumps(body, &mut exits);
+    if let Some(ty) = super::Analyzer::class_object_return_ty(body)
+        && !matches!(ty, Ty::Bottom)
+    {
+        exits.push(ty);
+    }
+    if exits.is_empty() {
+        body.ty.clone().unwrap_or(Ty::Nil)
+    } else {
+        union_many(exits)
+    }
 }
 
 /// Collect this block's `next` values, leaving out inner blocks and loops,

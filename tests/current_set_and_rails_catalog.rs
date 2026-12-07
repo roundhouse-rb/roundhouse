@@ -254,3 +254,87 @@ end
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn current_set_break_custom_set_class_object_and_nested_indifferent_regressions() {
+    let root = scratch::dir("current-set-review-regressions");
+    write_file(
+        &root,
+        "db/schema.rb",
+        "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n",
+    );
+    write_file(
+        &root,
+        "app/controllers/application_controller.rb",
+        "class ApplicationController < ActionController::Base\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/widget.rb",
+        "class Widget\n  def self.build\n    new\n  end\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/current.rb",
+        "class Current < ActiveSupport::CurrentAttributes\n  attribute :tenant, :factory\nend\n",
+    );
+    // Custom `def self.set` must NOT have its kwargs harvested into `tenant`'s type.
+    write_file(
+        &root,
+        "app/models/custom_current.rb",
+        "class CustomCurrent < ActiveSupport::CurrentAttributes\n  attribute :tenant\n  def self.set(tenant:)\n    yield\n  end\nend\n",
+    );
+    // Nested module with NO user-defined HashWithIndifferentAccess: bare name maps to indifferent.
+    write_file(
+        &root,
+        "app/lib/reports/reader.rb",
+        "module Reports\n  class Reader\n    #: (HashWithIndifferentAccess[String]) -> String\n    def self.label(payload)\n      payload[:label].to_s\n    end\n  end\nend\n",
+    );
+    // Nested module WITH a user-defined HashWithIndifferentAccess: local class takes precedence.
+    write_file(
+        &root,
+        "app/lib/custom_ns/hash_with_indifferent_access.rb",
+        "module CustomNs\n  class HashWithIndifferentAccess\n    def marker\n      \"local\"\n    end\n  end\nend\n",
+    );
+    write_file(
+        &root,
+        "app/lib/custom_ns/reader.rb",
+        "module CustomNs\n  class Reader\n    #: (HashWithIndifferentAccess) -> String\n    def self.read(obj)\n      obj.marker\n    end\n  end\nend\n",
+    );
+    write_file(
+        &root,
+        "app/controllers/probes_controller.rb",
+        r##"class ProbesController < ApplicationController
+  def show
+    # Escaping break in Current.set contributes Integer to result.
+    val = Current.set(tenant: "x") { break 42 }
+    ok = val.positive?
+
+    # Class object harvested from Current.set preserves singleton identity.
+    Current.set(factory: Widget) { Current.factory&.build }
+
+    # Custom self.set does not pollute CustomCurrent.tenant with Integer.
+    CustomCurrent.tenant = "real"
+    CustomCurrent.set(tenant: 1) { "ignored" }
+    up = (CustomCurrent.tenant || "").upcase
+
+    # Nested bare HashWithIndifferentAccess vs user-defined nested class.
+    a = Reports::Reader.label(HashWithIndifferentAccess.new("label" => "hi"))
+    b = CustomNs::Reader.read(CustomNs::HashWithIndifferentAccess.new)
+    render plain: "#{ok}|#{up}|#{a}|#{b}"
+  end
+end
+"##,
+    );
+
+    let mut app = ingest_app(&root).expect("ingest");
+    Analyzer::new(&app).analyze(&mut app);
+    let errors: Vec<String> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.render(&app.sources))
+        .collect();
+    assert!(errors.is_empty(), "unexpected check errors:\n{}", errors.join("\n"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

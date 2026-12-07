@@ -63,10 +63,23 @@ use crate::span::Span;
 use std::collections::BTreeSet;
 
 pub fn apply_current_set_lowering(app: &mut App) -> Vec<Diagnostic> {
+    let custom_set: BTreeSet<String> = app
+        .library_classes
+        .iter()
+        .filter(|lc| {
+            lc.methods.iter().any(|m| {
+                m.receiver == crate::dialect::MethodReceiver::Class
+                    && m.name.as_str() == "set"
+                    && !m.name_span.is_synthetic()
+            })
+        })
+        .map(|lc| lc.name.0.as_str().to_string())
+        .collect();
     let classes: BTreeSet<String> = app
         .current_attribute_classes
         .iter()
         .map(|c| c.0.as_str().to_string())
+        .filter(|name| !custom_set.contains(name))
         .collect();
     if classes.is_empty() {
         return Vec::new();
@@ -99,6 +112,7 @@ fn rewrite(e: &mut Expr, classes: &BTreeSet<String>, sites: &mut usize, diags: &
         return;
     }
     let ExprNode::Const { path } = &*recv.node else { return };
+    let was_rooted = path.first().is_some_and(|p| p.as_str().is_empty());
     // Prefer the analyzer-resolved class id so lexically scoped names
     // (`Current.set(...)` inside `module Vportal`) and rooted constants
     // (`::Vportal::Current.set(...)`) both resolve to the registered class.
@@ -116,6 +130,7 @@ fn rewrite(e: &mut Expr, classes: &BTreeSet<String>, sites: &mut usize, diags: &
     if !classes.contains(&class) {
         return;
     }
+    let rooted = was_rooted || class.contains("::");
     let Some(body) = block else {
         report(span, &class, "it takes no block, so there is no scope to restore after", diags);
         return;
@@ -128,7 +143,8 @@ fn rewrite(e: &mut Expr, classes: &BTreeSet<String>, sites: &mut usize, diags: &
         report(span, &class, "its argument is not a literal keyword hash", diags);
         return;
     };
-    *e = expand(span, &class, &pairs, body, *sites);
+    let class_ref = if rooted { format!("::{class}") } else { class };
+    *e = expand(span, &class_ref, &pairs, body, *sites);
     *sites += 1;
 }
 
@@ -358,7 +374,14 @@ fn local_read(span: Span, name: Symbol) -> Expr {
 }
 
 fn const_path(span: Span, class: &str) -> Expr {
-    Expr::new(span, ExprNode::Const { path: class.split("::").map(Symbol::from).collect() })
+    let path = if let Some(rest) = class.strip_prefix("::") {
+        std::iter::once(Symbol::from(""))
+            .chain(rest.split("::").map(Symbol::from))
+            .collect()
+    } else {
+        class.split("::").map(Symbol::from).collect()
+    };
+    Expr::new(span, ExprNode::Const { path })
 }
 
 fn report(span: Span, class: &str, why: &str, diags: &mut Vec<Diagnostic>) {
@@ -565,7 +588,27 @@ mod tests {
         let diags = apply_current_set_lowering(&mut app);
         assert!(diags.is_empty(), "{diags:?}");
         let out = lowered(&app);
-        assert!(out.contains("__current_set_was0_tenant = Vportal::Current.tenant"), "{out}");
-        assert!(out.contains("Vportal::Current.tenant = \"acme\""), "{out}");
+        assert!(out.contains("__current_set_was0_tenant = ::Vportal::Current.tenant"), "{out}");
+        assert!(out.contains("::Vportal::Current.tenant = \"acme\""), "{out}");
+    }
+
+    #[test]
+    fn custom_set_on_current_attributes_is_preserved() {
+        let src = "class T < ActiveSupport::TestCase\n  test \"t\" do\n    ::Vportal::Current.set(tenant: \"acme\") { work }\n  end\nend\n";
+        let mut app = App::new();
+        app.current_attribute_classes.push(ClassId(Symbol::from("Vportal::Current")));
+        app.library_classes.extend(
+            crate::ingest::library_class::ingest_library_classes(
+                b"module Vportal\n  class Current < ActiveSupport::CurrentAttributes\n    def self.set(tenant:)\n      yield\n    end\n  end\nend\n",
+                "current.rb",
+            )
+            .expect("ingest current"),
+        );
+        app.test_modules
+            .extend(crate::ingest::test::ingest_test_files(src.as_bytes(), "t.rb").expect("ingest"));
+        let diags = apply_current_set_lowering(&mut app);
+        assert!(diags.is_empty(), "{diags:?}");
+        let out = lowered(&app);
+        assert!(out.contains("::Vportal::Current.set(tenant: \"acme\")"), "{out}");
     }
 }

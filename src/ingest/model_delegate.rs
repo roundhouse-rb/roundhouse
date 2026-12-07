@@ -13,210 +13,291 @@ struct MethodSurface {
 }
 
 pub(crate) fn lower_model_delegates(app: &mut crate::App) {
-    let delegated_models: HashSet<_> = app
-        .models
-        .iter()
-        .filter(|model| {
+    let has_delegates = |models: &[Model]| {
+        models.iter().any(|model| {
             model.body.iter().any(|item| {
-                matches!(item,
-                    ModelBodyItem::Unknown { expr, .. } if is_delegate_declaration(expr))
+                matches!(item, ModelBodyItem::Unknown { expr, .. } if is_delegate_declaration(expr))
             })
         })
-        .map(|model| model.name.clone())
-        .collect();
-    if delegated_models.is_empty() {
+    };
+    if !has_delegates(&app.models) {
         return;
     }
 
-    let body_names = crate::lower::model_to_library::schema::share_model_body_names(&app.models, &Default::default());
     let mut params_specs =
         crate::lower::controller_to_library::params::collect_specs(&app.controllers);
     params_specs.mark_file_fields(&app.models);
-    let blocked_names: HashMap<_, _> = app
-        .models
-        .iter()
-        .filter(|model| delegated_models.contains(&model.name))
-        .map(|model| {
-            let names = crate::lower::model_to_library::method_names(
-                model,
-                &app.models,
-                &app.schema,
-                &params_specs,
-            );
-            (model.name.clone(), names)
-        })
-        .collect();
 
-    let concern_methods: HashMap<_, _> = app
-        .library_classes
-        .iter()
-        .map(|class| {
-            (
-                class.name.clone(),
-                (class.methods.as_slice(), class.includes.as_slice()),
-            )
-        })
-        .collect();
-    let models_by_name: HashMap<_, _> = app
-        .models
-        .iter()
-        .map(|model| (model.name.clone(), model))
-        .collect();
-    let concerns_by_name: HashMap<_, _> = app
-        .library_classes
-        .iter()
-        .map(|class| (class.name.clone(), class))
-        .collect();
-    let association_targets: HashSet<_> = app
-        .models
-        .iter()
-        .filter(|model| delegated_models.contains(&model.name))
-        .flat_map(|model| {
-            model
-                .associations()
-                .flat_map(association_target_classes)
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let mut method_cache = HashMap::default();
-    let available_methods: HashMap<_, _> = association_targets
-        .iter()
-        .filter_map(|target| {
-            let model = models_by_name.get(target)?;
-            Some((
-                target.clone(),
-                model_zero_argument_surface(
+    // Fixpoint over chained delegations: a model may delegate to a method
+    // another model (or itself) only gains from an earlier `delegate`
+    // (`TaxDocument` -> `City#state_abbreviation` -> `State#abbreviation`, or
+    // `Task` -> `process` -> `process_instance#process`).
+    const MAX_PASSES: usize = 8;
+    for _ in 0..MAX_PASSES {
+        let delegated_models: HashSet<_> = app
+            .models
+            .iter()
+            .filter(|model| {
+                model.body.iter().any(|item| {
+                    matches!(item,
+                        ModelBodyItem::Unknown { expr, .. } if is_delegate_declaration(expr))
+                })
+            })
+            .map(|model| model.name.clone())
+            .collect();
+        if delegated_models.is_empty() {
+            break;
+        }
+
+        let body_names = crate::lower::model_to_library::schema::share_model_body_names(&app.models, &Default::default());
+        let blocked_names: HashMap<_, _> = app
+            .models
+            .iter()
+            .filter(|model| delegated_models.contains(&model.name))
+            .map(|model| {
+                let names = crate::lower::model_to_library::method_names(
                     model,
                     &app.models,
-                    &models_by_name,
-                    &concerns_by_name,
                     &app.schema,
                     &params_specs,
-                    &mut method_cache,
-                ),
-            ))
-        })
-        .collect();
-
-    drop(body_names);
-    for model in &mut app.models {
-        let mut unknown_calls: Vec<_> = model
-            .body
-            .iter()
-            .filter_map(|item| match item {
-                ModelBodyItem::Unknown { expr, .. } if is_delegate_declaration(expr) => {
-                    Some(expr.clone())
-                }
-                _ => None,
+                );
+                (model.name.clone(), names)
             })
             .collect();
-        if unknown_calls.is_empty() {
-            continue;
-        }
 
-        let methods: Vec<_> = model.methods().cloned().collect();
-        let additional_methods = included_concern_method_bodies(model, &concern_methods);
-        let supported_target_methods = supported_association_delegates(model, &available_methods);
-        let blocked = blocked_names
-            .get(&model.name)
-            .expect("delegate model surface");
-        let mut method_targets = own_reader_targets(model);
-        method_targets.extend(included_concern_reader_targets(model, &concern_methods));
-        let generated = expand_delegates(
-            &model.name,
-            &methods,
-            &mut unknown_calls,
-            &additional_methods,
-            blocked,
-            Some(&supported_target_methods),
-            &method_targets,
-            &app.sources,
-            &[],
-            false,
-        );
-        let mut unexpanded_spans: Vec<_> = unknown_calls
+        let concern_methods: HashMap<_, _> = app
+            .library_classes
             .iter()
-            .filter(|expr| is_delegate_declaration(expr))
-            .map(|expr| expr.span)
+            .map(|class| {
+                (
+                    class.name.clone(),
+                    (class.methods.as_slice(), class.includes.as_slice()),
+                )
+            })
             .collect();
-        model.body.retain(|item| match item {
-            ModelBodyItem::Unknown { expr, .. } if is_delegate_declaration(expr) => {
-                if let Some(index) = unexpanded_spans.iter().position(|span| *span == expr.span) {
-                    unexpanded_spans.remove(index);
-                    true
-                } else {
-                    false
-                }
+        let models_by_name: HashMap<_, _> = app
+            .models
+            .iter()
+            .map(|model| (model.name.clone(), model))
+            .collect();
+        let concerns_by_name: HashMap<_, _> = app
+            .library_classes
+            .iter()
+            .map(|class| (class.name.clone(), class))
+            .collect();
+        let association_targets: HashSet<_> = app
+            .models
+            .iter()
+            .filter(|model| delegated_models.contains(&model.name))
+            .flat_map(|model| {
+                inherited_associations(model, &models_by_name)
+                    .into_iter()
+                    .flat_map(association_target_classes)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut method_cache = HashMap::default();
+        let available_methods: HashMap<_, _> = association_targets
+            .iter()
+            .filter_map(|target| {
+                let model = models_by_name.get(target)?;
+                Some((
+                    target.clone(),
+                    model_zero_argument_surface(
+                        model,
+                        &app.models,
+                        &models_by_name,
+                        &concerns_by_name,
+                        &app.schema,
+                        &params_specs,
+                        &mut method_cache,
+                    ),
+                ))
+            })
+            .collect();
+
+        let supported_by_model: HashMap<ClassId, HashSet<(String, String, usize)>> = app
+            .models
+            .iter()
+            .filter(|model| delegated_models.contains(&model.name))
+            .map(|model| {
+                (
+                    model.name.clone(),
+                    supported_association_delegates(model, &models_by_name, &available_methods),
+                )
+            })
+            .collect();
+        let method_targets_by_model: HashMap<ClassId, HashSet<String>> = app
+            .models
+            .iter()
+            .filter(|model| delegated_models.contains(&model.name))
+            .map(|model| {
+                let mut targets = inherited_reader_targets(model, &models_by_name, &concern_methods);
+                // `Object#class` is always a zero-arg reader on a model;
+                // `delegate.rs::receiver` emits `self.class.<method>` and
+                // analysis checks it against the model's class methods.
+                targets.insert("class".to_string());
+                targets.insert("self.class".to_string());
+                (model.name.clone(), targets)
+            })
+            .collect();
+
+        drop(body_names);
+        let mut expanded_any = false;
+        for model in &mut app.models {
+            let mut unknown_calls: Vec<_> = model
+                .body
+                .iter()
+                .filter_map(|item| match item {
+                    ModelBodyItem::Unknown { expr, .. } if is_delegate_declaration(expr) => {
+                        Some(expr.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if unknown_calls.is_empty() {
+                continue;
             }
-            _ => true,
-        });
-        model
-            .body
-            .extend(generated.into_iter().map(|method| ModelBodyItem::Method {
-                method,
-                leading_comments: Vec::new(),
-                leading_blank_line: true,
-            }));
+
+            let methods: Vec<_> = model.methods().cloned().collect();
+            let additional_methods = included_concern_method_bodies(model, &concern_methods);
+            let supported_target_methods = supported_by_model
+                .get(&model.name)
+                .expect("supported delegate targets");
+            let blocked = blocked_names
+                .get(&model.name)
+                .expect("delegate model surface");
+            let method_targets = method_targets_by_model
+                .get(&model.name)
+                .expect("delegate reader targets");
+            let generated = expand_delegates(
+                &model.name,
+                &methods,
+                &mut unknown_calls,
+                &additional_methods,
+                blocked,
+                Some(supported_target_methods),
+                method_targets,
+                &app.sources,
+                &[],
+                false,
+            );
+            if generated.is_empty() {
+                continue;
+            }
+            expanded_any = true;
+            let mut unexpanded_spans: Vec<_> = unknown_calls
+                .iter()
+                .filter(|expr| is_delegate_declaration(expr))
+                .map(|expr| expr.span)
+                .collect();
+            model.body.retain(|item| match item {
+                ModelBodyItem::Unknown { expr, .. } if is_delegate_declaration(expr) => {
+                    if let Some(index) = unexpanded_spans.iter().position(|span| *span == expr.span) {
+                        unexpanded_spans.remove(index);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => true,
+            });
+            model
+                .body
+                .extend(generated.into_iter().map(|method| ModelBodyItem::Method {
+                    method,
+                    leading_comments: Vec::new(),
+                    leading_blank_line: true,
+                }));
+        }
+        if !expanded_any {
+            break;
+        }
     }
 }
 
-/// The model's own argument-less instance methods that are not
-/// associations: forem's `def authorizer` behind `delegate …, to:
-/// :authorizer`. The forwarder calls it as Rails' does, and analysis
-/// types what it answers, so a delegated name its class lacks is an
-/// error at the forwarder rather than at every caller.
-fn own_reader_targets(model: &Model) -> HashSet<String> {
-    let associations: HashSet<_> = model.associations().map(|a| a.name().as_str().to_string()).collect();
-    model
-        .methods()
-        .filter(|m| {
-            m.receiver == crate::dialect::MethodReceiver::Instance
-                && exact_positional_arity(m) == Some(0)
-                && !uses_implicit_block(&m.body)
-        })
-        .map(|m| m.name.as_str().to_string())
-        .filter(|name| !associations.contains(name))
-        .collect()
+/// Associations on `model` and its parent models (cycle-safe), so STI
+/// subclasses can delegate through inherited `belongs_to` / `has_one`.
+fn inherited_associations<'a>(
+    model: &'a Model,
+    models_by_name: &HashMap<ClassId, &'a Model>,
+) -> Vec<&'a crate::dialect::Association> {
+    let mut out = Vec::new();
+    let mut seen_models = HashSet::default();
+    let mut seen_names = HashSet::default();
+    let mut current = Some(model);
+    while let Some(m) = current {
+        if !seen_models.insert(m.name.clone()) {
+            break;
+        }
+        for assoc in m.associations() {
+            if seen_names.insert(assoc.name().as_str()) {
+                out.push(assoc);
+            }
+        }
+        current = m.parent.as_ref().and_then(|p| models_by_name.get(p).copied());
+    }
+    out
 }
 
-/// The zero-argument instance methods the model's concerns give it
-/// (`job_class` from `SolidQueue::Job::ConcurrencyControls`): Ruby calls
-/// them on the model as its own, so a `delegate … to:` one forwards there.
-fn included_concern_reader_targets(
+/// Zero-arg non-association reader methods on `model`, its included concerns,
+/// and its parent models (cycle-safe).
+fn inherited_reader_targets(
     model: &Model,
+    models_by_name: &HashMap<ClassId, &Model>,
     concern_methods: &HashMap<ClassId, (&[MethodDef], &[ClassId])>,
 ) -> HashSet<String> {
-    let associations: HashSet<_> = model.associations().map(|a| a.name().as_str().to_string()).collect();
-    // Not one the model defines itself: Ruby dispatch selects the model's, whatever its arity (`own_reader_targets` judges it).
-    let own: HashSet<String> = model
-        .methods()
-        .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance)
-        .map(|m| m.name.as_str().to_string())
-        .collect();
-    let mut pending = crate::analyze::model_includes(model);
     let mut names = HashSet::default();
-    let mut seen = HashSet::default();
-    while let Some(concern) = pending.pop() {
-        if !seen.insert(concern.clone()) {
-            continue;
+    let mut seen_models = HashSet::default();
+    let associations: HashSet<String> = inherited_associations(model, models_by_name)
+        .into_iter()
+        .map(|a| a.name().as_str().to_string())
+        .collect();
+    let mut shadowed: HashSet<String> = HashSet::default();
+    let mut current = Some(model);
+    while let Some(m) = current {
+        if !seen_models.insert(m.name.clone()) {
+            break;
         }
-        if let Some((included_methods, includes)) = concern_methods.get(&concern) {
-            names.extend(
-                included_methods
+        for method in m.methods().filter(|method| method.receiver == crate::dialect::MethodReceiver::Instance) {
+            let name = method.name.as_str().to_string();
+            if shadowed.insert(name.clone())
+                && !associations.contains(&name)
+                && accepts_zero_args(method)
+            {
+                names.insert(name);
+            }
+        }
+        let mut concern_seen = HashSet::default();
+        let mut concern_pending = crate::analyze::model_includes(m);
+        while let Some(concern) = concern_pending.pop() {
+            if !concern_seen.insert(concern.clone()) {
+                continue;
+            }
+            if let Some((included_methods, includes)) = concern_methods.get(&concern) {
+                for method in included_methods
                     .iter()
-                    .filter(|m| {
-                        m.receiver == crate::dialect::MethodReceiver::Instance
-                            && exact_positional_arity(m) == Some(0)
-                            && !uses_implicit_block(&m.body)
-                    })
-                    .map(|m| m.name.as_str().to_string())
-                    .filter(|name| !associations.contains(name) && !own.contains(name)),
-            );
-            pending.extend(includes.iter().cloned());
+                    .filter(|method| method.receiver == crate::dialect::MethodReceiver::Instance)
+                {
+                    let name = method.name.as_str().to_string();
+                    if shadowed.insert(name.clone())
+                        && !associations.contains(&name)
+                        && accepts_zero_args(method)
+                    {
+                        names.insert(name);
+                    }
+                }
+                concern_pending.extend(includes.iter().cloned());
+            }
         }
+        current = m.parent.as_ref().and_then(|p| models_by_name.get(p).copied());
     }
     names
+}
+
+fn accepts_zero_args(method: &MethodDef) -> bool {
+    exact_positional_arity(method) == Some(0) && !uses_implicit_block(&method.body)
 }
 
 fn included_concern_method_bodies(
@@ -386,10 +467,11 @@ fn association_target_classes(association: &crate::dialect::Association) -> Vec<
 
 fn supported_association_delegates(
     model: &Model,
+    models_by_name: &HashMap<ClassId, &Model>,
     available_methods: &HashMap<ClassId, MethodSurface>,
 ) -> HashSet<(String, String, usize)> {
     let mut supported = HashSet::default();
-    for association in model.associations() {
+    for association in inherited_associations(model, models_by_name) {
         if !matches!(
             association,
             crate::dialect::Association::BelongsTo { .. }

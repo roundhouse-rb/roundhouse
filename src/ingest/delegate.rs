@@ -308,7 +308,10 @@ fn includer_free_target(expr: &Expr) -> bool {
             matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "to")
                 && match &*v.node {
                     // Not any `self.` read: `self.profile` may name the includer's association.
-                    ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value == "self.class" || value.starts_with("self.class."),
+                    ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str() == "class",
+                    ExprNode::Lit { value: crate::expr::Literal::Str { value } } => {
+                        value == "class" || value == "self.class" || value.starts_with("self.class.")
+                    }
                     ExprNode::Const { .. } => true,
                     _ => false,
                 }

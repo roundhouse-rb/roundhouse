@@ -1,9 +1,10 @@
-//! Bare `pluralize(count, word)` in a helper body grounds to
-//! `Inflector.pluralize_formatted` — the same count-labeling home the view
-//! pipeline's classifier uses (spinel-blog convention), via
-//! `apply_helper_lowering`'s framework-call rewrite. Two-arg form
-//! only; the optional plural-word/locale variants stay verbatim
-//! (honest residue) rather than mis-bind the runtime's arity.
+//! Bare `pluralize(count, word)` and `pluralize(count, singular, plural)`
+//! in a helper body ground to `Inflector.pluralize_formatted` /
+//! `Inflector.pluralize_formatted_with` — the same count-labeling home the
+//! view pipeline's classifier uses (spinel-blog convention), via
+//! `apply_helper_lowering`'s framework-call rewrite. Keyword-option variants
+//! like `locale:` stay verbatim (honest residue) rather than mis-bind the
+//! runtime's arity.
 //! Surfaced by lobsters' ApplicationHelper#errors_for
 //! (`pluralize(object.errors.count, "error")`) refusing under spinel
 //! AOT as an unresolvable bare call.
@@ -42,7 +43,7 @@ end
 }
 
 #[test]
-fn three_arg_pluralize_stays_verbatim() {
+fn three_arg_pluralize_grounds_to_inflector_with_plural() {
     let out = emit_helper(
         r#"module ApplicationHelper
   def custom(n)
@@ -52,7 +53,23 @@ end
 "#,
     );
     assert!(
-        !out.contains("Inflector.pluralize_formatted("),
-        "3-arg pluralize is outside the runtime's surface and must stay verbatim:\n{out}"
+        out.contains("Inflector.pluralize_formatted_with(n.to_s, \"person\", \"people\")"),
+        "3-arg pluralize must ground to Inflector.pluralize_formatted_with:\n{out}"
+    );
+}
+
+#[test]
+fn keyword_option_pluralize_stays_verbatim() {
+    let out = emit_helper(
+        r#"module ApplicationHelper
+  def localized(n)
+    pluralize(n, "person", locale: :en)
+  end
+end
+"#,
+    );
+    assert!(
+        !out.contains("Inflector.pluralize_formatted"),
+        "locale: keyword pluralize is outside the runtime's surface and must stay verbatim:\n{out}"
     );
 }

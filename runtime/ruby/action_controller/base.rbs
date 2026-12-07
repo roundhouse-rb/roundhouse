@@ -225,7 +225,8 @@ module ActionController
       String path,
       ?notice: String?,
       ?alert: String?,
-      ?status: Symbol
+      ?status: Symbol,
+      ?allow_other_host: bool
     ) -> void
 
     # The shared strict-target implementation supports the bounded
@@ -236,7 +237,7 @@ module ActionController
     def redirect?: () -> bool
     # Strict stubs; Ruby/Spinel reopen in conditional_get.rb fills these in.
     def fresh_when: (untyped subject) -> void
-    def stale?: (?etag: untyped) -> bool
+    def stale?: (?etag: untyped, ?last_modified: ::Time?, ?public: bool) -> bool
     # Integer SECONDS on every duration-shaped keyword —
     # `lower::duration::rewrite_expires_in` grounds the corpus' `1.year`
     # / `1.week` / `stale_while_revalidate: 30.seconds` /

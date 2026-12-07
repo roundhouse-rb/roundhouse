@@ -516,6 +516,7 @@ pub(super) fn rewrite_render_to_views(
                                 body = Some((expr, None))
                             }
                             "plain" => body = Some((v.clone(), Some("text/plain"))),
+                            "xml" => body = Some((v.clone(), Some("application/xml"))),
                             // Inline `render json: <expr>` — the body is
                             // the JSON encoding of the value. Encoding
                             // happens at runtime (JSON.generate for typed

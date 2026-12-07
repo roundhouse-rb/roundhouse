@@ -125,23 +125,40 @@ module ActionController
       head(:not_modified) if if_none_match_matches?(inm, tag)
     end
 
-    def stale?(etag: nil)
-      return true if etag.nil?
-      return true unless etag.is_a?(String)
-      tag = weak_etag_for(etag)
-      response.headers["ETag"] = tag
+    def stale?(etag: nil, last_modified: nil, public: false)
+      if public
+        existing_cc = response.headers["Cache-Control"]
+        response.headers["Cache-Control"] = "public" if existing_cc.nil? || existing_cc.to_s.empty?
+      end
+      tag = nil
+      if etag.is_a?(String)
+        tag = weak_etag_for(etag)
+      else
+        etag_text = etag.to_s
+        tag = weak_etag_for(ActionController::Base.body_sha256_hex(etag_text)) unless etag_text.empty?
+      end
+      response.headers["ETag"] = tag unless tag.nil?
+      lm_header = nil
+      unless last_modified.nil?
+        lm_header = last_modified.utc.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        response.headers["Last-Modified"] = lm_header
+      end
+      return true if tag.nil? && lm_header.nil?
       return true unless conditional_get_verb_ok?
       inm = request_if_none_match
-      return true if inm.nil?
-      # Rails: matching INM both answers 304 and reports fresh (`false`)
-      # so `if stale?(etag:)` skips the action body with a performed
-      # response — same as `fresh_when`, not a bare boolean.
-      if if_none_match_matches?(inm, tag)
-        head(:not_modified)
-        false
-      else
-        true
+      unless inm.nil?
+        if !tag.nil? && if_none_match_matches?(inm, tag)
+          head(:not_modified)
+          return false
+        end
+        return true
       end
+      ims = request_header_value("If-Modified-Since")
+      if !ims.nil? && !lm_header.nil? && conditional_get_unmodified?(ims, lm_header)
+        head(:not_modified)
+        return false
+      end
+      true
     end
 
     def conditional_get_verb_ok?
@@ -175,9 +192,13 @@ module ActionController
     end
 
     def request_if_none_match
+      request_header_value("If-None-Match")
+    end
+
+    def request_header_value(name)
       req = request
       return nil if req.nil?
-      value = req.headers["If-None-Match"]
+      value = req.headers[name]
       return nil if value.nil?
       text = value.to_s
       return nil if text.empty?

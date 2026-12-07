@@ -209,9 +209,9 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         // Rails' `pluralize` returns a String that isn't html-safe (the
         // word is the caller's), so the template escapes it, as it does
         // `truncate`'s.
-        Pluralize { count, word } => {
+        Pluralize { count, word, plural } => {
             let pluralized = crate::lower::view::pluralize_helper_call(
-                (*count).clone(), (*word).clone(),
+                (*count).clone(), (*word).clone(), plural.cloned(),
             );
             Some(view_helpers_call("html_escape", vec![pluralized]))
         }

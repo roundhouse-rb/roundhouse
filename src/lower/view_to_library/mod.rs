@@ -1926,6 +1926,17 @@ pub(crate) fn insert_framework_stubs(
         ),
     );
     inf.class_methods.insert(
+        Symbol::from("pluralize_formatted_with"),
+        fn_sig(
+            vec![
+                (Symbol::from("count"), Ty::Str),
+                (Symbol::from("singular"), Ty::Str),
+                (Symbol::from("plural"), Ty::Str),
+            ],
+            Ty::Str,
+        ),
+    );
+    inf.class_methods.insert(
         Symbol::from("singularize"),
         fn_sig(vec![(Symbol::from("word"), Ty::Str)], Ty::Str),
     );

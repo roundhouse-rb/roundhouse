@@ -18,6 +18,13 @@ module Inflector
     end
     singular_lines.include?(true) ? "#{count} #{word}" : "#{count} #{word}s"
   end
+
+  def self.pluralize_formatted_with(count, singular, plural)
+    singular_lines = count.split("\n").map do |line|
+      line == "1" || (line.start_with?("1.") && line.length > 2 && line.split("0").join("") == "1.")
+    end
+    singular_lines.include?(true) ? "#{count} #{singular}" : "#{count} #{plural}"
+  end
 end
 
 # parameterize lives in the ruby-family reopen (inflector_ext.rb), NOT

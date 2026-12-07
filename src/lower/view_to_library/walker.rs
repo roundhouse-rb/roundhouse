@@ -2030,8 +2030,8 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 // `"#{pluralize(n, w)}"`, a `link_to` label) it is plain
                 // text, escaped once where the whole is written. Only a
                 // whole `<%= pluralize(…) %>` takes the arm's escape.
-                if let ViewHelperKind::Pluralize { count, word } = &kind {
-                    let mut call = crate::lower::view::pluralize_helper_call((*count).clone(), (*word).clone());
+                if let ViewHelperKind::Pluralize { count, word, plural } = &kind {
+                    let mut call = crate::lower::view::pluralize_helper_call((*count).clone(), (*word).clone(), plural.cloned());
                     call.inherit_span(e.span);
                     return call;
                 }

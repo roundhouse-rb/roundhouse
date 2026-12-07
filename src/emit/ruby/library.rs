@@ -6353,14 +6353,14 @@ fn rewrite_helper_calls(
                 None
             } else if let Some(module) = index.get(method) {
                 Some(module.0.as_str().split("::").map(Symbol::from).collect())
-            } else if method.as_str() == "pluralize" && args.len() == 2 {
-                // Count-labeling `pluralize(count, word)` in a helper
+            } else if method.as_str() == "pluralize"
+                && (args.len() == 2 || (args.len() == 3 && !matches!(&*args[2].node, ExprNode::Hash { .. })))
+            {
+                // Count-labeling `pluralize(count, word [, plural])` in a helper
                 // body — the same home the view pipeline's classifier
-                // already grounds to (`Inflector.pluralize`, the
-                // spinel-blog convention), NOT a second ViewHelpers
-                // impl. Two-arg form only: the optional plural-word /
-                // locale variants aren't in the runtime's surface, so
-                // they stay verbatim rather than mis-bind arity.
+                // already grounds to (`Inflector.pluralize_formatted[_with]`),
+                // NOT a second ViewHelpers impl. Keyword-option variants like
+                // `locale:` stay verbatim rather than mis-bind arity.
                 Some(vec![Symbol::from("Inflector")])
             } else if is_framework_view_helper(method.as_str()) {
                 Some(view_helpers_path())
@@ -6377,10 +6377,13 @@ fn rewrite_helper_calls(
         let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
         let ExprNode::Send { method, mut args, block, .. } = node else { unreachable!() };
         if path.len() == 1 && path[0].as_str() == "Inflector"
-            && method.as_str() == "pluralize" && args.len() == 2 && !index.contains_key(&method)
+            && method.as_str() == "pluralize"
+            && (args.len() == 2 || (args.len() == 3 && !matches!(&*args[2].node, ExprNode::Hash { .. })))
+            && !index.contains_key(&method)
         {
+            let plural = if args.len() == 3 { args.pop() } else { None };
             let word = args.pop().unwrap();
-            *expr = crate::lower::view::pluralize_helper_call(args.pop().unwrap(), word);
+            *expr = crate::lower::view::pluralize_helper_call(args.pop().unwrap(), word, plural);
             return;
         }
         // `link_to(37, url)` — Rails stringifies the text arg; the runtime

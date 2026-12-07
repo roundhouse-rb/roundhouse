@@ -31,7 +31,7 @@ use crate::ident::Symbol;
 /// to the String entry point before expression types are available.
 /// Rails' nil/false fallback remains outside this numeric/String seam;
 /// do not synthesize Ruby `||` into targets with different truthiness.
-pub(crate) fn pluralize_helper_call(count: Expr, word: Expr) -> Expr {
+pub(crate) fn pluralize_helper_call(count: Expr, word: Expr, plural: Option<Expr>) -> Expr {
     let span = count.span;
     let mut label = Expr::new(span, ExprNode::Send {
         recv: Some(count),
@@ -41,12 +41,16 @@ pub(crate) fn pluralize_helper_call(count: Expr, word: Expr) -> Expr {
         parenthesized: false,
     });
     label.ty = Some(crate::ty::Ty::Str);
+    let (method, args) = match plural {
+        Some(p) => ("pluralize_formatted_with", vec![label, word, p]),
+        None => ("pluralize_formatted", vec![label, word]),
+    };
     let mut call = Expr::new(span, ExprNode::Send {
         recv: Some(Expr::new(span, ExprNode::Const {
             path: vec![crate::ident::Symbol::from("Inflector")],
         })),
-        method: crate::ident::Symbol::from("pluralize_formatted"),
-        args: vec![label, word],
+        method: crate::ident::Symbol::from(method),
+        args,
         block: None,
         parenthesized: true,
     });
@@ -88,8 +92,8 @@ pub enum ViewHelperKind<'a> {
     /// `static_classes` is the folded `.class` shortcuts, `value` the
     /// hash `class:`'s own (scalar) value.
     HamlClass { static_classes: &'a Expr, value: &'a Expr },
-    /// `<%= pluralize(count, "word") %>`.
-    Pluralize { count: &'a Expr, word: &'a Expr },
+    /// `<%= pluralize(count, "word" [, "words"]) %>`.
+    Pluralize { count: &'a Expr, word: &'a Expr, plural: Option<&'a Expr> },
     /// `<%= truncate(text [, opts]) %>`.
     Truncate { text: &'a Expr, opts: Option<&'a Expr> },
     /// `<%= word_wrap(text [, opts]) %>` — returns ordinary text, so
@@ -816,6 +820,12 @@ pub fn classify_view_helper<'a>(
         ("pluralize", 2) => Some(ViewHelperKind::Pluralize {
             count: &args[0],
             word: &args[1],
+            plural: None,
+        }),
+        ("pluralize", 3) if !matches!(&*args[2].node, ExprNode::Hash { .. }) => Some(ViewHelperKind::Pluralize {
+            count: &args[0],
+            word: &args[1],
+            plural: Some(&args[2]),
         }),
         ("truncate", 1) => Some(ViewHelperKind::Truncate {
             text: &args[0],

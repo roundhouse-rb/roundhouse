@@ -1096,6 +1096,7 @@ pub(crate) fn encrypts_diagnostics(app: &crate::App) -> Vec<crate::diagnostic::D
             }
             let ExprNode::Send { recv: None, method, .. } = &*expr.node else { continue };
             if method.as_str() != "encrypts"
+                || crate::lower::encrypts::claims(model, expr.span)
                 || expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
                 || expr.diagnostic().is_some() || !seen.insert(expr.span)
             {

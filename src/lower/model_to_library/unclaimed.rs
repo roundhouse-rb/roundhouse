@@ -256,6 +256,10 @@ fn calls(
         if name == "serialize" && crate::lower::serialize::coded_serialize_decls(model).iter().any(|d| d.span == expr.span) {
             continue;
         }
+        // `encrypts :col, ...` — claimed by lower::encrypts; accessors go through ActiveRecord::Encryption.
+        if name == "encrypts" && crate::lower::encrypts::claims(model, expr.span) {
+            continue;
+        }
         // `default_scope { where(…) }`, static or read at build time —
         // claimed by lower::default_scope (the runtime Relation applies
         // it; a target without one reports it per target). Other shapes

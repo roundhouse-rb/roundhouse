@@ -1,0 +1,219 @@
+# frozen_string_literal: true
+# Active Record Encryption (`encrypts :attr`) wire-compatible with Rails 7.1–8.1.
+#
+# Wire format (AES-256-GCM, PBKDF2-HMAC-SHA256 65_536 iterations, 32-byte key):
+#   {"p":"<strict_b64(ciphertext)>","h":{"iv":"<strict_b64(12B)>","at":"<strict_b64(16B)>"}}
+# When compressed (plain.bytesize > compression_threshold, default 140), the
+# payload is Zlib.deflate(plain) and header `"c":true` is added. Deterministic
+# columns derive the 12-byte IV via HMAC-SHA256(derived_key, payload_bytes)[0, 12]
+# (after compression, matching Rails' ActiveRecord::Encryption::Encryptor).
+#
+# Shared by Spinel and the CRuby/JRuby trees (uses OpenSSL::Cipher, MessageDigest,
+# Base64, Zlib, and JSON — all available on both).
+require "json"
+require "zlib"
+
+module ActiveRecord
+  module Encryption
+    PBKDF2_ITERATIONS = 65536
+    KEY_LEN = 32
+    IV_LEN = 12
+    TAG_LEN = 16
+    DEFAULT_COMPRESSION_THRESHOLD = 140
+
+    class Config
+      attr_accessor :primary_key, :deterministic_key, :key_derivation_salt,
+                    :support_unencrypted_data, :extend_queries,
+                    :compress, :compression_threshold
+
+      def initialize
+        @primary_key = nil
+        @deterministic_key = nil
+        @key_derivation_salt = nil
+        @support_unencrypted_data = false
+        @extend_queries = false
+        @compress = true
+        @compression_threshold = DEFAULT_COMPRESSION_THRESHOLD
+      end
+    end
+
+    @config = Config.new
+    @derived_cache = {}
+
+    def self.config
+      @config ||= Config.new
+    end
+
+    def self.configure(options = {})
+      cfg = config
+      if options.key?(:primary_key)
+        cfg.primary_key = options[:primary_key]
+      end
+      if options.key?(:deterministic_key)
+        cfg.deterministic_key = options[:deterministic_key]
+      end
+      if options.key?(:key_derivation_salt)
+        cfg.key_derivation_salt = options[:key_derivation_salt]
+      end
+      if options.key?(:support_unencrypted_data)
+        cfg.support_unencrypted_data = options[:support_unencrypted_data] ? true : false
+      end
+      if options.key?(:extend_queries)
+        cfg.extend_queries = options[:extend_queries] ? true : false
+      end
+      if options.key?(:compress)
+        cfg.compress = options[:compress] ? true : false
+      end
+      if options.key?(:compression_threshold)
+        cfg.compression_threshold = options[:compression_threshold].to_i
+      end
+      @derived_cache = {}
+      nil
+    end
+
+    def self.reset_config!
+      @config = Config.new
+      @derived_cache = {}
+      nil
+    end
+
+    def self.encrypt_column(value, deterministic, downcase, compress, compression_threshold)
+      return nil if value.nil?
+      plain = value.to_s
+      plain = plain.downcase if downcase
+
+      cfg = config
+      should_compress = compress && cfg.compress
+      threshold = compression_threshold >= 0 ? compression_threshold : cfg.compression_threshold
+      compressed = false
+      payload = plain
+      if should_compress && plain.bytesize > threshold
+        payload = Zlib.deflate(plain)
+        compressed = true
+      end
+
+      keys = derived_keys(deterministic)
+      key = keys[keys.length - 1]
+      iv = if deterministic
+             MessageDigest.hmac_sha256(key, payload).byteslice(0, IV_LEN)
+           else
+             MessageDigest.secure_random_bytes(IV_LEN)
+           end
+
+      cipher = OpenSSL::Cipher.new("aes-256-gcm")
+      cipher.encrypt
+      cipher.key = key
+      cipher.iv = iv
+      cipher.auth_data = ""
+      ct = payload.empty? ? cipher.final : (cipher.update(payload) + cipher.final)
+      tag = cipher.auth_tag
+
+      p_b64 = Base64.strict_encode64(ct)
+      iv_b64 = Base64.strict_encode64(iv)
+      at_b64 = Base64.strict_encode64(tag)
+      if compressed
+        "{\"p\":\"#{p_b64}\",\"h\":{\"iv\":\"#{iv_b64}\",\"at\":\"#{at_b64}\",\"c\":true}}"
+      else
+        "{\"p\":\"#{p_b64}\",\"h\":{\"iv\":\"#{iv_b64}\",\"at\":\"#{at_b64}\"}}"
+      end
+    end
+
+    # `support_unencrypted` is `true`, `false`, or `nil` (inherit config).
+    def self.decrypt_column(raw, deterministic, support_unencrypted)
+      return nil if raw.nil?
+      raw_str = raw.to_s
+      allow_plain = support_unencrypted.nil? ? config.support_unencrypted_data : (support_unencrypted ? true : false)
+
+      parsed = nil
+      begin
+        parsed = JSON.parse(raw_str)
+      rescue StandardError
+        return raw_str if allow_plain
+        raise Errors::Decryption, "invalid encrypted payload"
+      end
+
+      unless parsed.is_a?(Hash)
+        return raw_str if allow_plain
+        raise Errors::Decryption, "invalid encrypted payload"
+      end
+
+      p_val = parsed["p"]
+      h_val = parsed["h"]
+      unless p_val.is_a?(String) && h_val.is_a?(Hash)
+        return raw_str if allow_plain
+        raise Errors::Decryption, "invalid encrypted payload"
+      end
+
+      iv_val = h_val["iv"]
+      at_val = h_val["at"]
+      unless iv_val.is_a?(String) && at_val.is_a?(String)
+        return raw_str if allow_plain
+        raise Errors::Decryption, "invalid encrypted payload"
+      end
+
+      ct = Base64.strict_decode64(p_val.to_s)
+      iv = Base64.strict_decode64(iv_val.to_s)
+      tag = Base64.strict_decode64(at_val.to_s)
+      if iv.bytesize != IV_LEN || tag.bytesize != TAG_LEN
+        raise Errors::Decryption, "invalid encryption header"
+      end
+
+      keys = derived_keys(deterministic)
+      i = keys.length - 1
+      while i >= 0
+        key = keys[i]
+        begin
+          cipher = OpenSSL::Cipher.new("aes-256-gcm")
+          cipher.decrypt
+          cipher.key = key
+          cipher.iv = iv
+          cipher.auth_tag = tag
+          cipher.auth_data = ""
+          plain = ct.empty? ? cipher.final : (cipher.update(ct) + cipher.final)
+          if h_val["c"] == true
+            plain = Zlib.inflate(plain)
+          end
+          return plain.dup.force_encoding("UTF-8")
+        rescue OpenSSL::OpenSSLError
+          # Try older key when key rotation is configured.
+        end
+        i -= 1
+      end
+
+      raise Errors::Decryption, "failed to decrypt encrypted attribute"
+    end
+
+    def self.derived_keys(deterministic)
+      cfg = config
+      raw = deterministic ? cfg.deterministic_key : cfg.primary_key
+      salt = cfg.key_derivation_salt
+      if raw.nil? || salt.nil? || salt.to_s.empty?
+        kind = deterministic ? "deterministic_key" : "primary_key"
+        raise Errors::Configuration, "ActiveRecord::Encryption #{kind} and key_derivation_salt must be configured"
+      end
+      salt_str = salt.to_s
+      list = raw.is_a?(Array) ? raw : [raw]
+      if list.empty?
+        raise Errors::Configuration, "ActiveRecord::Encryption key list cannot be empty"
+      end
+      @derived_cache ||= {}
+      out = []
+      idx = 0
+      while idx < list.length
+        k_str = list[idx].to_s
+        if k_str.empty?
+          raise Errors::Configuration, "ActiveRecord::Encryption key cannot be empty"
+        end
+        cache_key = "#{k_str.bytesize}:#{k_str}:#{salt_str}"
+        derived = @derived_cache[cache_key]
+        if derived.nil?
+          derived = MessageDigest.pbkdf2_sha256(k_str, salt_str, PBKDF2_ITERATIONS, KEY_LEN)
+          @derived_cache[cache_key] = derived
+        end
+        out << derived
+        idx += 1
+      end
+      out
+    end
+  end
+end

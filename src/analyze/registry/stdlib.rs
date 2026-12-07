@@ -1191,8 +1191,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActiveRecord::ConnectionFailed", None),
         ("ActiveRecord::ConnectionTimeoutError", None),
         ("ActiveRecord::NoDatabaseError", None),
+        ("ActiveRecord::Encryption::Errors::Base", None),
         ("ActiveRecord::Encryption::Errors::Decryption", None),
         ("ActiveRecord::Encryption::Errors::Configuration", None),
+        ("ActiveRecord::Encryption::Errors::EncryptedContentIntegrity", None),
+        ("ActiveRecord::Encryption::Errors::KeyProvider", None),
         ("ActiveJob::EnqueueError", None),
         // Names overlap `project::RUBY_FAMILY_RUNTIME_CONSTANTS` (emit
         // ledger). Keep extras here — inference needs the readers.
@@ -1219,6 +1222,43 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "ActiveRecord::StaleObjectError", &[], &[("attempted_action", Ty::Untyped)]);
     classes.entry(ClassId(Symbol::from("ActiveRecord::StaleObjectError"))).or_default().parent =
         Some(ClassId(Symbol::from("ActiveRecord::ActiveRecordError")));
+    for sub in [
+        "ActiveRecord::Encryption::Errors::Decryption",
+        "ActiveRecord::Encryption::Errors::Configuration",
+        "ActiveRecord::Encryption::Errors::EncryptedContentIntegrity",
+        "ActiveRecord::Encryption::Errors::KeyProvider",
+    ] {
+        classes.entry(ClassId(Symbol::from(sub))).or_default().parent =
+            Some(ClassId(Symbol::from("ActiveRecord::Encryption::Errors::Base")));
+    }
+    let ar_enc_config = Ty::Class {
+        id: ClassId(Symbol::from("ActiveRecord::Encryption::Config")),
+        args: vec![].into(),
+    };
+    let enc_str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+    register_stdlib_class(classes, "ActiveRecord::Encryption::Config", &[], &[
+        ("primary_key", Ty::Untyped),
+        ("primary_key=", Ty::Untyped),
+        ("deterministic_key", Ty::Untyped),
+        ("deterministic_key=", Ty::Untyped),
+        ("key_derivation_salt", enc_str_or_nil.clone()),
+        ("key_derivation_salt=", enc_str_or_nil.clone()),
+        ("support_unencrypted_data", Ty::Bool),
+        ("support_unencrypted_data=", Ty::Bool),
+        ("extend_queries", Ty::Bool),
+        ("extend_queries=", Ty::Bool),
+        ("compress", Ty::Bool),
+        ("compress=", Ty::Bool),
+        ("compression_threshold", Ty::Int),
+        ("compression_threshold=", Ty::Int),
+    ]);
+    register_stdlib_class(classes, "ActiveRecord::Encryption", &[
+        ("config", ar_enc_config),
+        ("configure", Ty::Nil),
+        ("reset_config!", Ty::Nil),
+        ("encrypt_column", enc_str_or_nil.clone()),
+        ("decrypt_column", enc_str_or_nil),
+    ], &[]);
     // `Associations::Preloader#call` — the ruby-family class in
     // preloading.rb. A two-keyword call is rewritten before it runs.
     register_stdlib_class(classes, "ActiveRecord::Associations::Preloader", &[], &[

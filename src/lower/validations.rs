@@ -566,6 +566,7 @@ pub fn strict_uniqueness_columns(
             let slot = crate::lower::column_slot::ColumnSlot::classify(c, model);
             !slot.is_temporal()
                 && !slot.is_json()
+                && !slot.is_encrypted()
                 && !c.array
                 && !model.enums.contains_key(&c.name)
                 && !matches!(c.col_type, crate::schema::ColumnType::Float | crate::schema::ColumnType::Decimal { .. })

@@ -180,8 +180,15 @@ pub(super) fn build<V: Vfs + ?Sized>(
     Ok(taken)
 }
 
-/// Whether a ledger target is a statement inside a [`crate::gems::BOOT_CONFIGURED`] gem's `Mod.configure` block.
+/// Whether a ledger target is a boot-configured statement: a [`crate::gems::BOOT_CONFIGURED`]
+/// gem's `Mod.configure` block, or `ActiveRecord::Encryption.configure` / `.config.*`.
 fn boot_configured(target: &str) -> bool {
+    let normalized = target.trim_start_matches("::");
+    if normalized == "ActiveRecord::Encryption.configure"
+        || normalized.starts_with("ActiveRecord::Encryption.config.")
+    {
+        return true;
+    }
     target.strip_prefix("block:").is_some_and(|within| {
         let within = within.trim_start_matches("::");
         crate::gems::BOOT_CONFIGURED.iter().any(|(_, root)| within == format!("{root}.configure"))

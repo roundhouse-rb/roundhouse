@@ -41,6 +41,7 @@ pub(super) fn push_validate_method(
         .collect();
     let defaulted_attrs: crate::det::HashSet<Symbol> =
         super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
+    let encrypted_attrs: crate::det::HashSet<Symbol> = crate::lower::encrypts::encrypted_columns(model);
 
     // Unprepended validations and belongs_to checks keep declaration order.
     for item in model.validation_order() {
@@ -167,7 +168,7 @@ pub(super) fn push_validate_method(
                     // Nor for an attribute no column holds (Devise's `password`): Rails validates what its reader answers.
                     let virtual_attr = attr_ty.is_none() && !is_assoc && attachment.is_none() && !is_collection && !own_ivar_accessor(model, &v.attribute);
                     // Nor where the model writes its own reader over the column's or the accessor's: Rails validates what that answers.
-                    if store_attrs.contains(&v.attribute) || defaulted_attrs.contains(&v.attribute) || virtual_attr || own_reader {
+                    if store_attrs.contains(&v.attribute) || defaulted_attrs.contains(&v.attribute) || encrypted_attrs.contains(&v.attribute) || virtual_attr || own_reader {
                         for check in &mut produced {
                             read_through_reader(check, &v.attribute);
                         }

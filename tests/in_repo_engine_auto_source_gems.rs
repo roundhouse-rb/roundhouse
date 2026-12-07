@@ -262,3 +262,57 @@ fn transitive_dependency_of_external_gem_is_not_auto_sourced() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn engine_dependency_with_non_matching_entry_file_does_not_force_bare_require() {
+    let root = scratch::dir("in-repo-engine-rubyzip-require");
+    let _ = setup_modular_app(&root, false);
+    // Replace Gemfile.lock so `portal` depends on `rubyzip` (whose entry file
+    // is `zip.rb`, not `rubyzip.rb`). Emitted Gemfile pins `rubyzip`, while
+    // `boot.rb` must NOT emit a failing `require "rubyzip"`.
+    write_file(
+        &root,
+        "Gemfile.lock",
+        r#"PATH
+  remote: vendor/portal
+  specs:
+    portal (0.1.0)
+      rubyzip (= 2.3.2)
+
+GEM
+  remote: https://rubygems.org/
+  specs:
+    rubyzip (2.3.2)
+
+PLATFORMS
+  ruby
+
+DEPENDENCIES
+  portal!
+
+BUNDLED WITH
+   2.5.0
+"#,
+    );
+    write_file(
+        &root,
+        "vendor/portal/app/models/portal/formatter.rb",
+        "module Portal\n  class Formatter\n    def self.tag(name)\n      Zip::File.open(name)\n    end\n  end\nend\n",
+    );
+
+    let mut ruby_app = ingest_app(&root).expect("ingest app");
+    roundhouse::session::analyze_and_lower_for(&mut ruby_app, BuildTarget::Ruby);
+    let (ruby_res, _) = roundhouse::emit::diagnostics::scope(|| {
+        project::target_files(&ruby_app, &root, BuildTarget::Ruby)
+    });
+    let ruby_files = ruby_res.expect("ruby target emits");
+    let gemfile = ruby_files.iter().find(|(p, _)| p == "Gemfile").map(|(_, c)| c.as_str()).unwrap();
+    let boot = ruby_files.iter().find(|(p, _)| p == "boot.rb").map(|(_, c)| c.as_str()).unwrap();
+    assert!(gemfile.contains("gem \"rubyzip\", \"= 2.3.2\""), "missing rubyzip pin in Gemfile:\n{gemfile}");
+    assert!(
+        !boot.contains("require \"rubyzip\""),
+        "engine dep with non-matching entry file must not emit bare `require \"rubyzip\"`:\n{boot}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

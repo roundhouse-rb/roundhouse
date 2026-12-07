@@ -13700,21 +13700,39 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
     // engine whose code compiles directly into the app tree — no longer loads
     // its own gemspec, so the real unknown gems it names come in here (fugit's
     // raabro and et-orbi, or an engine's direct gemspec dependency).
-    let mut seen_extra: crate::det::HashSet<&str> = crate::det::HashSet::default();
+    // Keep engine dependencies separate from `source_deps`: the eager
+    // bare-name require fallback below applies only to source-gem deps, not
+    // engine deps like `rubyzip` whose entry file (`zip.rb`) differs from the
+    // gem name.
+    let mut seen_source: crate::det::HashSet<&str> = crate::det::HashSet::default();
     let source_deps: Vec<crate::gems::GemEntry> = lock
         .source
         .iter()
         .flat_map(|g| lock.spec_deps.get(g).into_iter().flatten())
         .map(String::as_str)
-        .chain(lock.direct_and_in_repo_dependencies())
         .filter(|dep| !lock.is_in_repo(dep) && !lock.is_source(dep) && !census.gems.iter().any(|g| g.name == *dep))
         .filter(|dep| matches!(crate::gems::fate_of(dep), crate::gems::GemFate::Unknown))
-        .filter(|dep| seen_extra.insert(*dep))
+        .filter(|dep| seen_source.insert(*dep))
+        .map(|dep| crate::gems::GemEntry { name: dep.to_string(), version: lock.version_of(dep).map(str::to_string), fate: crate::gems::GemFate::Unknown })
+        .collect();
+    let mut seen_engine: crate::det::HashSet<&str> = crate::det::HashSet::default();
+    let engine_deps: Vec<crate::gems::GemEntry> = lock
+        .direct_and_in_repo_dependencies()
+        .into_iter()
+        .filter(|dep| {
+            !lock.is_in_repo(dep)
+                && !lock.is_source(dep)
+                && !census.gems.iter().any(|g| g.name == *dep)
+                && !source_deps.iter().any(|g| g.name == *dep)
+        })
+        .filter(|dep| matches!(crate::gems::fate_of(dep), crate::gems::GemFate::Unknown))
+        .filter(|dep| seen_engine.insert(*dep))
         .map(|dep| crate::gems::GemEntry { name: dep.to_string(), version: lock.version_of(dep).map(str::to_string), fate: crate::gems::GemFate::Unknown })
         .collect();
     let candidates: Vec<_> = census
         .unknown()
         .chain(source_deps.iter())
+        .chain(engine_deps.iter())
         .filter(|gem| {
             // Fail-closed: a GIT-sourced unknown must not be rewritten as a
             // rubygems.org name/version pin.

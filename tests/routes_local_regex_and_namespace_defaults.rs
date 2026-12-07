@@ -179,4 +179,14 @@ fn local_regex_with_modifiers_or_reassigned_dynamic_value_stays_refused() {
     )
     .expect_err("reassigned dynamic local is not carried");
     assert!(err.to_string().contains("is not a literal regex or a plain name"), "{err}");
+
+    let app = ingest_routes(
+        "Rails.application.routes.draw do\n  re = /[a-z]+/i\n  scope \"codes/:code\", code: re do\n    get \"ping\", to: \"sites#show\"\n  end\nend\n",
+    )
+    .expect("bare-key scope option refusal records a route diagnostic");
+    let diags: Vec<String> = app.routes.diagnostics.iter().map(|d| d.render(&app.sources)).collect();
+    assert!(
+        diags.iter().any(|d| d.contains("route defaults") && d.contains("error[unsupported]")),
+        "expected modifier-bearing bare-key scope local regex refused, got {diags:#?}"
+    );
 }

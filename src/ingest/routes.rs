@@ -1622,7 +1622,7 @@ fn route_options_kept(call: &ruby_prism::CallNode<'_>, method: &str) -> bool {
             option.as_assoc_node().is_some_and(|pair| match symbol_value(&pair.key()) {
                 Some(key) if key == "format" => !std::mem::replace(&mut format_seen, true) && literal_format(pair.value())
                     && (http_method_from(method).is_some() || pair.value().as_true_node().is_some() || pair.value().as_regular_expression_node().is_some()),
-                Some(key) if key != "defaults" && (pair.value().as_regular_expression_node().is_some() || (method == "scope" && eval::regex(&pair.value()).is_some())) => true,
+                Some(key) if key != "defaults" && (pair.value().as_regular_expression_node().is_some() || (method == "scope" && eval::regex(&pair.value()).is_some_and(|(_, unsupported_modifiers)| !unsupported_modifiers))) => true,
                 Some(key) if key == "defaults" => !std::mem::replace(&mut defaults_seen, true)
                     && pair.value().as_hash_node().is_some_and(|hash| hash.elements().iter().all(&default_kept)),
                 Some(key) if key == "protocol" && method == "root" => true,

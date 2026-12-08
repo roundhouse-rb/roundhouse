@@ -118,3 +118,43 @@ fn statement_expect_with_a_bare_symbol_filter_keeps_the_refusal() {
     );
     assert!(!src.contains("@params.expect("), "{src}");
 }
+
+#[test]
+fn expect_with_nested_hash_or_dynamic_filter_types_as_hash_not_string() {
+    use roundhouse::analyze::Analyzer;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let controller = r#"
+class ProfilesController < ActionController::Base
+  KEYS = [:a, :b].freeze
+
+  def update
+    given = params.expect(profile: [:title, { settings: [:theme], dynamic: KEYS }])
+    @hash = given.to_h
+    @has_key = given.key?("title")
+    @nested = given[:settings].to_h
+    @single = params.expect(article: :title).to_h
+  end
+
+  def show
+    params.expect(:id)
+  end
+end
+"#;
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/controllers/profiles_controller.rb", controller),
+    ].into_iter().map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec())).collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    let mut analyzer = Analyzer::new(&app);
+    analyzer.analyze(&mut app);
+    let diags = roundhouse::analyze::diagnose(&app);
+    let string_errors: Vec<_> = diags.iter()
+        .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error && d.message.contains("on String"))
+        .map(|d| d.message.clone())
+        .collect();
+    assert!(string_errors.is_empty(), "params.expect(key: [...]) must not type as String: {string_errors:?}");
+    let show = app.controllers[0].actions().find(|a| a.name.as_str() == "show").unwrap();
+    assert_eq!(show.body.ty, Some(roundhouse::ty::Ty::Str), "scalar params.expect(:id) stays String");
+}

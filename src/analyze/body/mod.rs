@@ -9086,6 +9086,12 @@ fn expect_hash_arg_ty(recv: Option<&Expr>, recv_ty: Option<&Ty>, method: &str, a
     let [arg] = args else { return None };
     let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
     let [(resource, permitted)] = entries.as_slice() else { return None };
+    // Bare-Symbol and empty-Hash filters (`params.expect(article: :title)`,
+    // `params.expect(article: {})`) still return a permitted Parameters hash,
+    // never a scalar String.
+    if matches!(&*permitted.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } } | ExprNode::Hash { .. }) {
+        return Some(Ty::Hash { key, value });
+    }
     let ExprNode::Array { elements, .. } = &*permitted.node else { return None };
     if let [inner] = elements.as_slice()
         && matches!(&*resource.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })
@@ -9119,16 +9125,20 @@ fn expect_hash_arg_ty(recv: Option<&Expr>, recv_ty: Option<&Ty>, method: &str, a
                 if method.as_str() == "params" && args.is_empty()))
     {
         let mut fields = indexmap::IndexMap::new();
-        for (index, field) in elements.iter().enumerate() {
+        let mut exact_record = true;
+        'record: for (index, field) in elements.iter().enumerate() {
             match &*field.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => { fields.insert(value.clone(), Ty::Str); }
                 ExprNode::Hash { entries, .. } if index + 1 == elements.len() => {
                     for (name, filter) in entries {
                         let name = match &*name.node {
                             ExprNode::Lit { value: Literal::Sym { value } } => value.clone(),
-                            _ => return None,
+                            _ => { exact_record = false; break 'record; }
                         };
-                        let ExprNode::Array { elements: filters, .. } = &*filter.node else { return None };
+                        let ExprNode::Array { elements: filters, .. } = &*filter.node else {
+                            exact_record = false;
+                            break 'record;
+                        };
                         let ty = if filters.is_empty() {
                             let elem = if upload_array_fields.is_some_and(|fields| fields.contains(&name)) {
                                 Ty::Union { variants: vec![Ty::Str,
@@ -9148,21 +9158,23 @@ fn expect_hash_arg_ty(recv: Option<&Expr>, recv_ty: Option<&Ty>, method: &str, a
                                 Ty::Nil,
                             ].into() }
                         } else {
-                            return None;
+                            exact_record = false;
+                            break 'record;
                         };
                         fields.insert(name, ty);
                     }
                 }
-                _ => return None,
+                _ => { exact_record = false; break 'record; }
             }
         }
-        return Some(Ty::Record { row: Row { fields: fields.into(), rest: None } });
-
+        if exact_record {
+            return Some(Ty::Record { row: Row { fields: fields.into(), rest: None } });
+        }
     }
-    if elements.is_empty() || !elements.iter().all(|e| matches!(&*e.node, ExprNode::Lit { value: crate::expr::Literal::Sym { .. } })) {
+    if elements.is_empty() {
         return None;
     }
-    Some(Ty::Hash { key: key.clone(), value: value.clone() })
+    Some(Ty::Hash { key, value })
 }
 
 // Not every `params[...]` read: a scalar read stays a String, and only a call no String answers (or a Symbol-keyed index) reads the request's nested shape.

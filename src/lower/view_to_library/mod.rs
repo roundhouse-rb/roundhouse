@@ -277,6 +277,10 @@ pub struct ViewLowerCtx<'a> {
     /// record). Render call sites consult it to bind provided locals by
     /// name and to suppress convention closure-threading.
     strict_locals: std::rc::Rc<crate::det::HashMap<ViewKey, Vec<Param>>>,
+    /// Non-partial, non-layout template locals: union of `<%# locals: (...) %>`
+    /// declarations on the template and `locals: { ... }` keys passed by
+    /// controller `render` calls targeting it, keyed by `(module, base_stem)`.
+    template_locals_keys: crate::det::HashMap<(String, String), Vec<String>>,
     /// Partials whose body has a bare `yield` (`yielding_partials`).
     yielding_partials: std::rc::Rc<crate::det::HashSet<ViewKey>>,
     /// For a partial rendered as a COLLECTION with an explicit name, the
@@ -389,6 +393,7 @@ impl<'a> ViewLowerCtx<'a> {
             ),
             route_helper_arity: std::rc::Rc::new(route_helpers.into_iter().collect()),
             strict_locals: std::rc::Rc::new(strict_locals_by_key(&app.views, &app.library_classes)),
+            template_locals_keys: action_template_locals_keys(&app.views, &app.controllers),
             yielding_partials: std::rc::Rc::new(yielding),
             collection_element_locals: std::rc::Rc::new(element_locals),
             form_wrappers: std::rc::Rc::new(form_wrapper_helpers(app)),
@@ -709,7 +714,46 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     for (n, _) in &typed {
         params.push(Param::positional(Symbol::from(n.as_str())));
     }
+    // Non-partial, non-layout templates rendered with `locals: { ... }` (or
+    // carrying `<%# locals: (...) %>`) receive their declared locals as trailing
+    // nil-defaulted untyped params after `extra_params` (notice/alert/context),
+    // matching `ViewArgs::locals` in `action_view_ivar_map`.
+    let mut extra_params = extra_params;
+    let template_locals: Vec<String> = if !is_partial && !is_layout {
+        let mod_name = if dir.is_empty() {
+            String::new()
+        } else {
+            camelize_path(&snake_case(dir))
+        };
+        let raw_locals: Vec<String> = lx
+            .template_locals_keys
+            .get(&(mod_name, base.to_string()))
+            .into_iter()
+            .flatten()
+            .map(|k| crate::naming::safe_local(k))
+            .collect();
+        // If `collect_extra_params` captured a template local via `defined?` /
+        // `local_assigns`, move it into the trailing `template_locals` slot so
+        // its position matches `ViewArgs::locals` and its type stays `untyped`.
+        let reserved_extra = ["notice", "alert", "action_name", "controller_name", "path_parameters"];
+        extra_params.retain(|n| reserved_extra.contains(&n.as_str()) || !raw_locals.contains(n));
+        raw_locals
+            .into_iter()
+            .filter(|k| {
+                !typed.iter().any(|(n, _)| n == k)
+                    && !extra_params.iter().any(|n| n == k)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     for n in &extra_params {
+        params.push(Param::with_default(
+            Symbol::from(n.clone()),
+            nil_default.clone(),
+        ));
+    }
+    for n in &template_locals {
         params.push(Param::with_default(
             Symbol::from(n.clone()),
             nil_default.clone(),
@@ -719,11 +763,36 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // Method signature: typed param list so the body-typer (and per-target
     // type-aware dispatch) resolves `articles.empty?` to Array dispatch,
     // `article.title` to a model attribute, etc. Primaries typed above;
-    // extras are nullable strings.
+    // extras are nullable strings; template locals stay untyped since callers
+    // may pass arbitrary value objects (e.g. a listing struct or String).
     let mut signature = build_view_signature_from(&typed, &extra_params);
+    if !template_locals.is_empty() {
+        use crate::ty::{FnTy, Param as TyParam, ParamKind, Ty};
+        let extra_sig_params = template_locals.iter().map(|n| TyParam {
+            name: Symbol::from(n.as_str()),
+            ty: Ty::Untyped.into(),
+            kind: ParamKind::Optional,
+        });
+        match &mut signature {
+            Some(Ty::Fn(fn_ty)) => {
+                let mut combined = fn_ty.params.to_vec();
+                combined.extend(extra_sig_params);
+                fn_ty.params = combined.into();
+            }
+            _ => {
+                signature = Some(Ty::Fn(Box::new(FnTy {
+                    params: extra_sig_params.collect::<Vec<_>>().into(),
+                    block: None,
+                    ret: std::sync::Arc::new(Ty::Str),
+                    effects: crate::effect::EffectSet::default(),
+                })));
+            }
+        }
+    }
 
     let mut locals: Vec<String> = typed.iter().map(|(n, _)| n.clone()).collect();
     locals.extend(extra_params.iter().cloned());
+    locals.extend(template_locals.iter().cloned());
     let mut ivar_params: Vec<String> =
         closure_ivars.iter().filter(|iv| is_action_view || **iv != arg_name).cloned().collect();
 
@@ -735,7 +804,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // nil. Blog-neutral: its present?/any? receivers are all Array-typed
     // collections or already-nullable — never bare Untyped params.
     let mut nullable: crate::det::HashSet<String> =
-        extra_params.iter().cloned().collect();
+        extra_params.iter().chain(template_locals.iter()).cloned().collect();
     for (n, ty) in &typed {
         if matches!(ty, crate::ty::Ty::Untyped) {
             nullable.insert(n.clone());
@@ -2390,6 +2459,9 @@ pub(crate) struct ViewArgs {
     /// The view's `url_for` options hash needs the request's path
     /// parameters (see `extra_params::collect_extra_params`).
     pub uses_path_parameters: bool,
+    /// Explicit template locals (`render template: ..., locals: { ... }` or
+    /// `<%# locals: (...) %>`), sorted and appended after flash/context extras.
+    pub locals: Vec<Symbol>,
 }
 
 /// Map `(view-module, action-stem) -> ViewArgs` for the controller's
@@ -3387,6 +3459,158 @@ pub(crate) fn partial_call_contracts(
     out
 }
 
+/// Collect sorted `locals:` keys for non-partial, non-layout templates from
+/// both `<%# locals: (...) %>` declarations on the template and controller
+/// `render` / `render_to_string` call sites (`render template: "dir/stem",
+/// locals: { ... }`, `render action: :stem, locals: { ... }`, `render :stem,
+/// locals: { ... }`, `render "dir/stem", locals: { ... }`).
+fn action_template_locals_keys(
+    views: &[View],
+    controllers: &[crate::dialect::Controller],
+) -> crate::det::HashMap<(String, String), Vec<String>> {
+    use std::collections::BTreeSet;
+    let mut acc: crate::det::HashMap<(String, String), BTreeSet<String>> =
+        crate::det::HashMap::default();
+
+    for v in views {
+        let (dir, base) = split_view_name(v.name.as_str());
+        if is_layout_dir(dir, false) || base.starts_with('_') {
+            continue;
+        }
+        if let Some(sl) = &v.strict_locals {
+            let module = if dir.is_empty() {
+                String::new()
+            } else {
+                camelize_path(&snake_case(dir))
+            };
+            let entry = acc.entry((module, base.to_string())).or_default();
+            for p in sl {
+                if !p.name.as_str().is_empty() {
+                    entry.insert(p.name.as_str().to_string());
+                }
+            }
+        }
+    }
+
+    fn resolve_target(target: &str, own_module: Option<&str>) -> Option<(String, String)> {
+        if let Some((dir, stem)) = target.rsplit_once('/') {
+            if stem.starts_with('_') {
+                return None;
+            }
+            Some((camelize_path(&snake_case(dir)), stem.to_string()))
+        } else if target.starts_with('_') {
+            None
+        } else {
+            Some((own_module.unwrap_or("").to_string(), target.to_string()))
+        }
+    }
+
+    fn extract_locals_keys(entries: &[(Expr, Expr)]) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (k, v) in entries {
+            if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "locals") {
+                if let ExprNode::Hash { entries: le, .. } = &*v.node {
+                    for (lk, _) in le {
+                        if let ExprNode::Lit { value: Literal::Sym { value } } = &*lk.node {
+                            keys.push(value.as_str().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    fn scan(
+        e: &Expr,
+        own_module: Option<&str>,
+        acc: &mut crate::det::HashMap<(String, String), BTreeSet<String>>,
+    ) {
+        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
+            if (method.as_str() == "render" || method.as_str() == "render_to_string")
+                && !args.is_empty()
+            {
+                match &*args[0].node {
+                    ExprNode::Hash { entries, kwargs: true } => {
+                        let mut target: Option<String> = None;
+                        let mut has_partial = false;
+                        for (k, v) in entries {
+                            let key = match &*k.node {
+                                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                                _ => "",
+                            };
+                            match key {
+                                "partial" => has_partial = true,
+                                "template" | "action" => match &*v.node {
+                                    ExprNode::Lit { value: Literal::Str { value } } => {
+                                        target = Some(value.clone());
+                                    }
+                                    ExprNode::Lit { value: Literal::Sym { value } } => {
+                                        target = Some(value.as_str().to_string());
+                                    }
+                                    _ => {}
+                                },
+                                _ => {}
+                            }
+                        }
+                        if !has_partial {
+                            let keys = extract_locals_keys(entries);
+                            if !keys.is_empty() {
+                                if let Some(key) =
+                                    target.as_deref().and_then(|t| resolve_target(t, own_module))
+                                {
+                                    acc.entry(key).or_default().extend(keys);
+                                }
+                            }
+                        }
+                    }
+                    ExprNode::Lit { value: Literal::Sym { value } } => {
+                        let target = value.as_str();
+                        for a in &args[1..] {
+                            if let ExprNode::Hash { entries, kwargs: true } = &*a.node {
+                                let keys = extract_locals_keys(entries);
+                                if !keys.is_empty() {
+                                    if let Some(key) = resolve_target(target, own_module) {
+                                        acc.entry(key).or_default().extend(keys);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ExprNode::Lit { value: Literal::Str { value } } => {
+                        for a in &args[1..] {
+                            if let ExprNode::Hash { entries, kwargs: true } = &*a.node {
+                                let keys = extract_locals_keys(entries);
+                                if !keys.is_empty() {
+                                    if let Some(key) = resolve_target(value, own_module) {
+                                        acc.entry(key).or_default().extend(keys);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        e.node.for_each_child(&mut |c| scan(c, own_module, acc));
+    }
+
+    for c in controllers {
+        let own_mod = c
+            .name
+            .0
+            .as_str()
+            .strip_suffix("Controller")
+            .filter(|s| !s.is_empty() && *s != "Application");
+        for a in c.actions() {
+            scan(&a.body, own_mod, &mut acc);
+        }
+    }
+
+    acc.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect()
+}
+
 pub(crate) fn action_view_ivar_map(
     views: &[crate::dialect::View],
     controllers: &[crate::dialect::Controller],
@@ -3401,6 +3625,7 @@ pub(crate) fn action_view_ivar_map(
     let json_closures = crate::lower::jbuilder_to_library::jbuilder_ivar_closures(views, models);
     let stems = PartialStems::of(views);
     let request_context = request_context_views(views);
+    let template_locals = action_template_locals_keys(views, controllers);
     let mut out = crate::det::HashMap::default();
     for v in views {
         let (dir, base) = split_view_name(v.name.as_str());
@@ -3471,13 +3696,39 @@ pub(crate) fn action_view_ivar_map(
                 .cloned()
         }
         .unwrap_or_else(|| view_read_ivars(&v.body));
+        let uses_action_name = view_uses_bare_name(&v.body, "action_name") || request_context.contains(v.name.as_str());
+        let uses_controller_name = view_uses_bare_name(&v.body, "controller_name") || request_context.contains(v.name.as_str());
+        let uses_path_parameters = view_uses_url_options_hash(&v.body) || request_context.contains(v.name.as_str());
+        let mut reserved: crate::det::HashSet<String> = ivars
+            .iter()
+            .map(|s| crate::naming::safe_local(s.as_str()))
+            .collect();
+        reserved.insert("notice".into());
+        reserved.insert("alert".into());
+        if uses_action_name {
+            reserved.insert("action_name".into());
+        }
+        if uses_controller_name {
+            reserved.insert("controller_name".into());
+        }
+        if uses_path_parameters {
+            reserved.insert("path_parameters".into());
+        }
+        let locals: Vec<Symbol> = template_locals
+            .get(&(key.0.clone(), base.to_string()))
+            .into_iter()
+            .flatten()
+            .filter(|k| !reserved.contains(&crate::naming::safe_local(k)))
+            .map(|k| Symbol::from(k.as_str()))
+            .collect();
         out.insert(
             key,
             ViewArgs {
                 ivars,
-                uses_action_name: view_uses_bare_name(&v.body, "action_name") || request_context.contains(v.name.as_str()),
-                uses_controller_name: view_uses_bare_name(&v.body, "controller_name") || request_context.contains(v.name.as_str()),
-                uses_path_parameters: view_uses_url_options_hash(&v.body) || request_context.contains(v.name.as_str()),
+                uses_action_name,
+                uses_controller_name,
+                uses_path_parameters,
+                locals,
             },
         );
     }

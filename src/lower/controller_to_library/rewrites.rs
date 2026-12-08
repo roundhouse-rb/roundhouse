@@ -425,6 +425,7 @@ pub(super) fn rewrite_render_to_views(
             // `action_hash_extra`. `module_override` is `Some` for the
             // slashed-String form; `Some("")` names a top-level view
             // (`Views.<stem>` — views/not_found.erb-style trees).
+            let mut template_locals: Vec<(Symbol, Expr)> = Vec::new();
             let (view_method, action_hash_extra, module_override): (
                 Symbol,
                 Vec<Expr>,
@@ -542,6 +543,18 @@ pub(super) fn rewrite_render_to_views(
                             // The flattener's dispatch marker, read by
                             // `render_kwargs_have_format` above.
                             "format" => {}
+                            "locals" => {
+                                if let ExprNode::Hash { entries: le, .. } = &*v.node {
+                                    for (lk, lv) in le {
+                                        if let ExprNode::Lit {
+                                            value: Literal::Sym { value },
+                                        } = &*lk.node
+                                        {
+                                            template_locals.push((value.clone(), lv.clone()));
+                                        }
+                                    }
+                                }
+                            }
                             _ => rest.push((k.clone(), v.clone())),
                         }
                     }
@@ -956,6 +969,23 @@ pub(super) fn rewrite_render_to_views(
             // The jbuilder lowerer does NOT plumb flash extras (json
             // templates never reference notice/alert), so for the
             // `_json` view variant we pass just the ivars.
+            // Also extract `locals:` from trailing kwargs on `render :sym,
+            // locals: { ... }` or `render "dir/stem", locals: { ... }`.
+            for a in args.iter().skip(1) {
+                if let ExprNode::Hash { entries, kwargs: true } = &*a.node {
+                    for (k, v) in entries {
+                        if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "locals") {
+                            if let ExprNode::Hash { entries: le, .. } = &*v.node {
+                                for (lk, lv) in le {
+                                    if let ExprNode::Lit { value: Literal::Sym { value } } = &*lk.node {
+                                        template_locals.push((value.clone(), lv.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if !json_format {
                 view_args.push(flash_lookup(e.span, "notice"));
                 view_args.push(flash_lookup(e.span, "alert"));
@@ -987,6 +1017,18 @@ pub(super) fn rewrite_render_to_views(
                 }
                 if pass_path_parameters {
                     view_args.push(view_path_parameters(overlaid, e.span));
+                }
+                if let Some(c) = contract {
+                    for local_name in &c.locals {
+                        let arg = template_locals
+                            .iter()
+                            .find(|(k, _)| k == local_name)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_else(|| {
+                                Expr::new(e.span, ExprNode::Lit { value: Literal::Nil })
+                            });
+                        view_args.push(arg);
+                    }
                 }
             }
             // Digit-leading stems (`about/404`) carry a `_` prefix on the
@@ -1103,7 +1145,7 @@ fn strip_format_kwarg(arg: &Expr) -> Option<Expr> {
                 !matches!(
                     &*k.node,
                     ExprNode::Lit { value: Literal::Sym { value } }
-                        if value.as_str() == "format"
+                        if matches!(value.as_str(), "format" | "locals")
                 )
             })
             .cloned()

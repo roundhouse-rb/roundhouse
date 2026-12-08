@@ -143,6 +143,16 @@ module ActiveSupport
     raise NoMethodError, "undefined method 'foreign_key' for nil" if text.nil?
     ActiveSupport::Inflector.foreign_key(text.to_s)
   end
+
+  def self.upcase_first(text)
+    raise NoMethodError, "undefined method 'upcase_first' for nil" if text.nil?
+    ActiveSupport::Inflector.upcase_first(text.to_s)
+  end
+
+  def self.downcase_first(text)
+    raise NoMethodError, "undefined method 'downcase_first' for nil" if text.nil?
+    ActiveSupport::Inflector.downcase_first(text.to_s)
+  end
 end
 
 # Rails 8.1.4 Inflector methods that do not depend on pluralization,

@@ -761,7 +761,11 @@ fn untyped_subexpressions_baseline() {
     // gate stays fully typed.
     // MEASURED 1568 on `Relation#count_of` (1566): nothing in the runtime calls it, so its `column` parameter reads
     // as untyped on this RBS-less probe (+2, in active_record/relation.rb); relation.rbs types it.
-    const CEILING: usize = 1568;
+    // MEASURED 1575 on `restore_attributes(attributes = nil)` (1568): its
+    // optional `attributes` parameter and selective-restore branch read as
+    // untyped on this RBS-less probe (+7, in active_record/connection.rb);
+    // connection.rbs types them and `runtime_src_integration` stays fully typed.
+    const CEILING: usize = 1575;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

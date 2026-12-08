@@ -379,3 +379,114 @@ end
     assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
     assert!(matches!(rules(&app, "Widget", "name").as_slice(), [ValidationRule::Format { pattern, .. }] if pattern == r"\A[a-z]+\z"));
 }
+
+#[test]
+fn chained_cross_owner_aliases_list_concat_splat_ranges_and_interpolated_regex_fold() {
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/base_limits.rb",
+            "class BaseLimits
+  SESSION_ID = /\\A[a-z0-9-]{1,32}\\z/
+  NAME_MAX = 120
+  RECIPE_SIZE = 12
+  AUTHOR_KINDS = %w[user agent].freeze
+  SAMPLE_RANGE = (0..100)
+  MONITOR_MODE = 'monitor'.freeze
+  SCRIPT_MODES = %w[once each].freeze
+end
+",
+        ),
+        (
+            "app/models/mid_limits.rb",
+            "class MidLimits
+  SESSION_ID = BaseLimits::SESSION_ID
+  NAME_MAX = BaseLimits::NAME_MAX
+  ACTOR_KINDS = (BaseLimits::AUTHOR_KINDS + %w[system]).freeze
+  RECIPE = /\\A[a-f0-9]{#{BaseLimits::RECIPE_SIZE}}\\z/
+  RUN_MODES = [ *BaseLimits::SCRIPT_MODES, BaseLimits::MONITOR_MODE ].freeze
+end
+",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord
+  LOCAL_SESSION_ID = MidLimits::SESSION_ID
+  LOCAL_NAME_MAX = MidLimits::NAME_MAX
+  ARMED = %w[pending].freeze
+  DEPLOY_STATES = [ *ARMED, 'failed', 'live' ].freeze
+  SYM_A = :alpha
+  SYM_LIST = [ *%i[beta], SYM_A ].freeze
+
+  validates :slug, format: { with: LOCAL_SESSION_ID }
+  validates :text, length: { maximum: LOCAL_NAME_MAX }
+  validates :category, inclusion: { in: MidLimits::ACTOR_KINDS }
+  validates :code, format: { with: MidLimits::RECIPE }
+  validates :mode, inclusion: { in: MidLimits::RUN_MODES }
+  validates :kind, inclusion: { in: DEPLOY_STATES }
+  validates :label, inclusion: { in: SYM_LIST }
+  validates :name, numericality: { only_integer: true, in: BaseLimits::SAMPLE_RANGE }
+end
+",
+        ),
+    ]);
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+    assert!(matches!(
+        rules(&app, "Widget", "slug").as_slice(),
+        [ValidationRule::Format { pattern, .. }] if pattern == r"\A[a-z0-9-]{1,32}\z"
+    ));
+    assert!(matches!(
+        rules(&app, "Widget", "text").as_slice(),
+        [ValidationRule::Length { max: Some(120), .. }]
+    ));
+    assert!(matches!(
+        rules(&app, "Widget", "category").as_slice(),
+        [ValidationRule::Inclusion { values, .. }] if values == &vec![
+            Literal::Str { value: "user".into() },
+            Literal::Str { value: "agent".into() },
+            Literal::Str { value: "system".into() },
+        ]
+    ));
+    assert!(matches!(
+        rules(&app, "Widget", "code").as_slice(),
+        [ValidationRule::Format { pattern, .. }] if pattern == r"\A[a-f0-9]{12}\z"
+    ));
+    assert!(matches!(
+        rules(&app, "Widget", "mode").as_slice(),
+        [ValidationRule::Inclusion { values, .. }] if values == &vec![
+            Literal::Str { value: "once".into() },
+            Literal::Str { value: "each".into() },
+            Literal::Str { value: "monitor".into() },
+        ]
+    ));
+    assert!(matches!(
+        rules(&app, "Widget", "kind").as_slice(),
+        [ValidationRule::Inclusion { values, .. }] if values == &vec![
+            Literal::Str { value: "pending".into() },
+            Literal::Str { value: "failed".into() },
+            Literal::Str { value: "live".into() },
+        ]
+    ));
+    // Symbol atoms preserve their Symbol kind (not coerced to String).
+    assert!(matches!(
+        rules(&app, "Widget", "label").as_slice(),
+        [ValidationRule::Inclusion { values, .. }] if values == &vec![
+            Literal::Sym { value: roundhouse::Symbol::from("beta") },
+            Literal::Sym { value: roundhouse::Symbol::from("alpha") },
+        ]
+    ));
+    assert!(matches!(
+        rules(&app, "Widget", "name").as_slice(),
+        [ValidationRule::Numericality { in_range: Some(r), .. }] if r.begin == 0.0 && r.end == 100.0 && !r.exclusive
+    ));
+}
+
+#[test]
+fn cyclic_cross_owner_aliases_terminate_and_stay_a_gap() {
+    let (app, gaps) = ingest(&[
+        ("app/models/loop_a.rb", "module LoopA\n  LIMIT = LoopB::LIMIT\nend\n"),
+        ("app/models/loop_b.rb", "module LoopB\n  LIMIT = LoopA::LIMIT\nend\n"),
+        ("app/models/widget.rb", "class Widget < ApplicationRecord\n  validates :text, length: { maximum: LoopA::LIMIT }\nend\n"),
+    ]);
+    assert!(rules(&app, "Widget", "text").is_empty());
+    assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":text,")), "{gaps:?}");
+}

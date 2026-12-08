@@ -209,13 +209,15 @@ pub(super) fn ingest_model_with_enum_constants(
         // Constants the class body assigns, for `enum :x, CONST` and for
         // labels spelled with a constant (`NAME => NAME`).
         let stmts = flatten_statements(class_body);
-        let mut class_consts = ClassConsts::collect(&stmts, file);
+        let mut class_consts = ClassConsts::default();
         class_consts.set_lexical_scope(
             name_path.len() == 1,
             enum_constants.ancestor_names(class_name.as_str()),
             enum_constants.top_level_names(),
         );
-        class_consts.import(&stmts, enum_constants, &enum_owners);
+        class_consts.import_foreign(&stmts, enum_constants, &enum_owners);
+        class_consts.collect_into(&stmts, file);
+        class_consts.import_enum_key_lists(&stmts, enum_constants, &enum_owners);
         let resolve_constant = |node: &Node<'_>| enum_constants.resolve(node, &enum_owners);
         // A spliced hook statement looks constants up from its initializer's
         // top level, as a block's lexical scope does under `class_eval`: none
@@ -1814,8 +1816,10 @@ fn folded_enum_validation_lists(
     let Some(body) = class.body() else { return uses };
     let stmts = flatten_statements(body);
     let owners = constants.nesting.get(&(source.path.clone(), model.span.start as usize)).cloned().unwrap_or_default();
-    let mut table = ClassConsts::collect(&stmts, &source.path);
-    table.import(&stmts, constants, &owners);
+    let mut table = ClassConsts::default();
+    table.import_foreign(&stmts, constants, &owners);
+    table.collect_into(&stmts, &source.path);
+    table.import_enum_key_lists(&stmts, constants, &owners);
     struct Reads<'a> {
         table: &'a ClassConsts,
         validations: &'a [(usize, usize)],
@@ -2662,9 +2666,12 @@ fn regexp_escape(text: &str) -> String {
 #[derive(Default)]
 pub(super) struct ClassConsts {
     /// Literal Ruby truth values used by callback scheduling, including aliases.
-    truth_values: crate::det::HashMap<String, bool>,
+    pub(super) truth_values: crate::det::HashMap<String, bool>,
     /// `NAME = "x"`, `NAME = :x`, `NAME = 3`, `NAME = OTHER`.
-    scalars: crate::det::HashMap<String, Literal>,
+    pub(super) scalars: crate::det::HashMap<String, Literal>,
+    /// Exact literal atoms preserving Ruby kind (`Symbol` stays `Literal::Sym`,
+    /// `String` stays `Literal::Str`) for `[ *LIST, ATOM ]` and `message: CONST`.
+    pub(super) atoms: crate::det::HashMap<String, Literal>,
     /// `NAME = %i[…]` / `{ … }`, as the mapping an enum would build.
     mappings: crate::det::HashMap<String, Vec<(String, EnumStored)>>,
     /// `NAME = %i[…]` / `%w[…]` — the bare labels, for the idioms that
@@ -2673,11 +2680,14 @@ pub(super) struct ClassConsts {
     /// `NAME = /pattern/flags`, `.freeze`d, aliased, or an interpolation
     /// of one other folded regex constant — `(pattern, flags)`. Used to
     /// resolve `validates …, format: { with: NAME }` (#985 follow-up).
-    regexes: crate::det::HashMap<String, (String, String)>,
+    pub(super) regexes: crate::det::HashMap<String, (String, String)>,
     /// `NAME = %w[…]` / `%i[…]` / `[…]` of literals, `.freeze`d or an
     /// alias of another folded list: the literals with their kind kept
     /// (a Symbol is not a String), for `inclusion: { in: NAME }`.
-    lists: crate::det::HashMap<String, Vec<Literal>>,
+    pub(super) lists: crate::det::HashMap<String, Vec<Literal>>,
+    /// `NAME = 0..100` / `(1...5)`: folded integer ranges for
+    /// `numericality: { in: NAME }`, `length: { in: NAME }`, and `inclusion: { in: NAME }`.
+    pub(super) ranges: crate::det::HashMap<String, crate::dialect::InclusionRange>,
     /// Every constant, module, or class name the body itself defines,
     /// folded or not — anything an unqualified constant path's first
     /// segment could resolve to before Ruby reaches the top level.
@@ -2699,10 +2709,10 @@ pub(super) struct ClassConsts {
     /// Integer the class body folds, at the width Ruby computes it (an
     /// `i128`, so `2**63` is kept exactly; `scalars` holds the ones that
     /// fit an `i64`).
-    integers: crate::det::HashMap<String, i128>,
+    pub(super) integers: crate::det::HashMap<String, i128>,
     /// The `regexes` built with `Regexp.union` (directly, or reading one
     /// that was), which only hold while `Regexp` is Ruby's own.
-    from_union: crate::det::HashSet<String>,
+    pub(super) from_union: crate::det::HashSet<String>,
     /// The app defines a constant named `Regexp` somewhere, which a
     /// body's `Regexp.union` may resolve to: no union folds. Set by
     /// [`ClassConsts::import`].
@@ -2711,7 +2721,7 @@ pub(super) struct ClassConsts {
     /// the keys, each a literal kept with its kind, in order. The values
     /// are never read. For `inclusion: { in: NAME.keys }` and
     /// `inclusion: { in: NAME }` (`Hash#include?` is `key?`).
-    hash_keys: crate::det::HashMap<String, Vec<Literal>>,
+    pub(super) hash_keys: crate::det::HashMap<String, Vec<Literal>>,
     /// An enum the class body declared so far, by the class method Rails
     /// names after it (`enum :status` → `statuses`): its labels, which
     /// `statuses.keys` answers. Only an enum whose every label is also the
@@ -2728,6 +2738,11 @@ const INTEGER_OPERATORS: &[&str] = &["+", "-", "*", "**", "-@"];
 impl ClassConsts {
     pub(super) fn collect(stmts: &[Node<'_>], file: &str) -> Self {
         let mut out = ClassConsts::default();
+        out.collect_into(stmts, file);
+        out
+    }
+
+    pub(super) fn collect_into(&mut self, stmts: &[Node<'_>], file: &str) {
         // A constant folds only when its one write is a plain top-level
         // `NAME = …` and nothing else in the body, at any depth (method
         // bodies included), writes it or calls a method on it that may
@@ -2746,69 +2761,140 @@ impl ClassConsts {
             if let Some(path) = defined
                 && let Some(first) = constant_path_of(&path).and_then(|p| p.into_iter().next())
             {
-                out.defined_names.insert(first);
+                self.defined_names.insert(first);
             }
             let Some(cw) = stmt.as_constant_write_node() else { continue };
-            out.defined_names.insert(constant_id_str(&cw.name()).to_string());
+            self.defined_names.insert(constant_id_str(&cw.name()).to_string());
             let name = constant_id_str(&cw.name()).to_string();
             if tainted.contains(&name) {
                 continue;
             }
             // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
             let value = make_shareable_value(&cw.value()).unwrap_or_else(|| cw.value());
-            if let Some(truth) = out.truthiness(&value) {
-                out.truth_values.insert(name.clone(), truth);
+            if let Some(truth) = self.truthiness(&value) {
+                self.truth_values.insert(name.clone(), truth);
             }
             // The right-hand side reads the constants as they stand
             // before this write (Ruby evaluates it first). A tainted one
             // is in no map, so nothing derived from it folds either.
-            let regex = out.regex(&value);
-            let list = out.list(&value);
-            let keys = out.hash_keys_of(&value);
-            let scalar = out.scalar(&value);
-            let integer = out.int_expr(&value);
+            let regex = self.regex(&value);
+            let list = self.list(&value);
+            let range = self.range(&value);
+            let keys = self.hash_keys_of(&value);
+            let atom = self.atom(&value);
+            let scalar = self.scalar(&value);
+            let integer = self.int_expr(&value);
             let labels = if scalar.is_none() { label_list(&value) } else { None };
             // A failure to ingest a value is not this pass's to report:
             // the constant is simply not usable as a mapping, and the
             // enum that names it says so.
             let mapping = if scalar.is_none() {
-                enum_label_values(&value, file, &out, &|_| None).ok().flatten()
+                enum_label_values(&value, file, self, &|_| None).ok().flatten()
             } else {
                 None
             };
             if let Some(n) = integer {
-                out.integers.insert(name.clone(), n);
+                self.integers.insert(name.clone(), n);
             }
             if let Some(re) = regex {
-                if out.reads_union(&value) {
-                    out.from_union.insert(name.clone());
+                if self.reads_union(&value) {
+                    self.from_union.insert(name.clone());
                 }
-                out.regexes.insert(name.clone(), re);
+                self.regexes.insert(name.clone(), re);
             }
             if let Some(list) = list {
-                out.lists.insert(name.clone(), list);
+                self.lists.insert(name.clone(), list);
+            }
+            if let Some(range) = range {
+                self.ranges.insert(name.clone(), range);
             }
             if let Some(keys) = keys {
-                out.hash_keys.insert(name.clone(), keys);
+                self.hash_keys.insert(name.clone(), keys);
+            }
+            if let Some(atom) = atom {
+                self.atoms.insert(name.clone(), atom);
             }
             if let Some(lit) = scalar {
-                out.scalars.insert(name.clone(), lit);
+                self.scalars.insert(name.clone(), lit);
             }
             if let Some(labels) = labels {
-                out.labels.insert(name.clone(), labels);
+                self.labels.insert(name.clone(), labels);
             }
             if let Some(mapping) = mapping {
-                out.mappings.insert(name, mapping);
+                self.mappings.insert(name, mapping);
             }
         }
-        out
+    }
+
+    /// Exact Ruby literal atom preserving Symbol vs String vs Integer vs Float
+    /// vs Bool vs Nil, `.freeze`d or parenthesized, an interpolated string
+    /// folding to `Literal::Str`, or a folded atom constant.
+    pub(super) fn atom(&self, node: &Node<'_>) -> Option<Literal> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.atom(&inner);
+        }
+        if let Some(call) = node.as_call_node() {
+            if constant_id_str(&call.name()) == "freeze"
+                && call.arguments().is_none()
+                && call.block().is_none()
+            {
+                return self.atom(&call.receiver()?);
+            }
+            if INTEGER_OPERATORS.contains(&constant_id_str(&call.name()).as_ref()) {
+                return i64::try_from(self.int_expr(node)?)
+                    .ok()
+                    .map(|value| Literal::Int { value });
+            }
+            return None;
+        }
+        if let Some(key) = const_key(node) {
+            return self.atoms.get(&key).cloned();
+        }
+        if let Some(lit) = list_atom(node) {
+            return Some(lit);
+        }
+        if node.as_interpolated_string_node().is_some() {
+            return self.string_expr(node).map(|value| Literal::Str { value });
+        }
+        super::util::duration_seconds(node).map(|value| Literal::Int { value })
+    }
+
+    /// A folded integer range (`0..100`, `(1...5)`, `.freeze`d, or a range
+    /// constant), where both endpoints fold as exact integers fitting in `f64`.
+    pub(super) fn range(&self, node: &Node<'_>) -> Option<crate::dialect::InclusionRange> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.range(&inner);
+        }
+        if let Some(call) = node.as_call_node() {
+            if constant_id_str(&call.name()) == "freeze"
+                && call.arguments().is_none()
+                && call.block().is_none()
+            {
+                return self.range(&call.receiver()?);
+            }
+            return None;
+        }
+        if let Some(key) = const_key(node) {
+            return self.ranges.get(&key).cloned();
+        }
+        let range = node.as_range_node()?;
+        let end_f64 = |n: Node<'_>| -> Option<f64> {
+            let v = self.int_expr(&n)?;
+            let f = v as f64;
+            (f as i128 == v).then_some(f)
+        };
+        Some(crate::dialect::InclusionRange {
+            begin: end_f64(range.left()?)?,
+            end: end_f64(range.right()?)?,
+            exclusive: range.is_exclude_end(),
+        })
     }
 
     /// A list of literals the class body can fold: an array literal
-    /// (`%w[…]`, `%i[…]`, `[…]`) whose every element is a String, Symbol,
-    /// Integer, Float, `true`/`false` or `nil` literal, or a Duration
-    /// literal (`1.week.seconds`, folded to its Integer seconds), `.freeze`d
-    /// or not, or another folded list constant.
+    /// (`%w[…]`, `%i[…]`, `[…]`) whose every element is a literal, folded atom
+    /// constant, Duration literal, or `*LIST` splat of a folded list; list
+    /// concatenation (`LIST_A + LIST_B`); `HASH.keys`; `.freeze`d or not; or
+    /// another folded list constant.
     pub(super) fn list(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
         if let Some(list) = self.enum_key_lists.get(&(node.location().start_offset(), node.location().end_offset())) {
             return Some(list.clone());
@@ -2817,25 +2903,36 @@ impl ClassConsts {
             return self.list(&inner);
         }
         if let Some(call) = node.as_call_node() {
-            if constant_id_str(&call.name()) == "freeze" && call.arguments().is_none() {
+            let method = constant_id_str(&call.name());
+            if method == "freeze" && call.arguments().is_none() && call.block().is_none() {
                 return self.list(&call.receiver()?);
             }
             // `NAME.keys` of a folded Hash constant.
-            if constant_id_str(&call.name()) == "keys" && call.arguments().is_none() && call.block().is_none() {
+            if method == "keys" && call.arguments().is_none() && call.block().is_none() {
                 return self.hash_keys_of(&call.receiver()?);
+            }
+            // `LIST_A + LIST_B` array concatenation.
+            if method == "+" && call.block().is_none() {
+                let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
+                let [rhs] = args.as_slice() else { return None };
+                let mut left = self.list(&call.receiver()?)?;
+                left.extend(self.list(rhs)?);
+                return Some(left);
             }
             return None;
         }
         if let Some(key) = const_key(node) {
             return self.lists.get(&key).cloned();
         }
-        node.as_array_node()?
-            .elements()
-            .iter()
-            .map(|el| {
-                list_atom(&el).or_else(|| super::util::duration_seconds(&el).map(|value| Literal::Int { value }))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for el in node.as_array_node()?.elements().iter() {
+            if let Some(splat) = el.as_splat_node() {
+                out.extend(self.list(&splat.expression()?)?);
+            } else {
+                out.push(self.atom(&el)?);
+            }
+        }
+        Some(out)
     }
 
     /// The keys of a Hash the class body can fold: a Hash literal whose
@@ -2999,10 +3096,12 @@ impl ClassConsts {
     pub(super) fn merge(&mut self, other: ClassConsts) {
         self.truth_values.extend(other.truth_values);
         self.scalars.extend(other.scalars);
+        self.atoms.extend(other.atoms);
         self.mappings.extend(other.mappings);
         self.labels.extend(other.labels);
         self.regexes.extend(other.regexes);
         self.lists.extend(other.lists);
+        self.ranges.extend(other.ranges);
         self.hash_keys.extend(other.hash_keys);
         self.integers.extend(other.integers);
         self.from_union.extend(other.from_union);
@@ -3016,6 +3115,11 @@ impl ClassConsts {
     /// may fold. A name the body itself writes resolves to the body's own
     /// owner, which this skips: its own table already answers.
     pub(super) fn import(&mut self, stmts: &[Node<'_>], constants: &enum_constants::EnumConstants, owners: &[String]) {
+        self.import_foreign(stmts, constants, owners);
+        self.import_enum_key_lists(stmts, constants, owners);
+    }
+
+    pub(super) fn import_foreign(&mut self, stmts: &[Node<'_>], constants: &enum_constants::EnumConstants, owners: &[String]) {
         struct Reads(Vec<String>);
         impl<'pr> ruby_prism::Visit<'pr> for Reads {
             fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
@@ -3035,13 +3139,22 @@ impl ClassConsts {
             }
         }
         let mut reads = Reads(Vec::new());
+        let mut local_top_writes: crate::det::HashSet<String> = Default::default();
         for stmt in stmts {
+            if let Some(cw) = stmt.as_constant_write_node() {
+                local_top_writes.insert(constant_id_str(&cw.name()).to_string());
+            }
             ruby_prism::Visit::visit(&mut reads, stmt);
         }
         let own = owners.first().map(String::as_str);
         for key in reads.0 {
+            if !key.contains("::") && local_top_writes.contains(&key) {
+                continue;
+            }
             if self.scalars.contains_key(&key)
+                || self.atoms.contains_key(&key)
                 || self.lists.contains_key(&key)
+                || self.ranges.contains_key(&key)
                 || self.hash_keys.contains_key(&key)
                 || self.regexes.contains_key(&key)
                 || self.integers.contains_key(&key)
@@ -3055,11 +3168,17 @@ impl ClassConsts {
             if let Some(value) = table.scalars.get(&member) {
                 self.scalars.insert(key.clone(), value.clone());
             }
+            if let Some(value) = table.atoms.get(&member) {
+                self.atoms.insert(key.clone(), value.clone());
+            }
             if let Some(value) = table.truth_values.get(&member) {
                 self.truth_values.insert(key.clone(), *value);
             }
             if let Some(value) = table.lists.get(&member) {
                 self.lists.insert(key.clone(), value.clone());
+            }
+            if let Some(value) = table.ranges.get(&member) {
+                self.ranges.insert(key.clone(), value.clone());
             }
             if let Some(value) = table.hash_keys.get(&member) {
                 self.hash_keys.insert(key.clone(), value.clone());
@@ -3073,7 +3192,6 @@ impl ClassConsts {
                 self.regexes.insert(key.clone(), value.clone());
             }
         }
-        self.import_enum_key_lists(stmts, constants, owners);
     }
 
     fn import_enum_key_lists(&mut self, stmts: &[Node<'_>], constants: &enum_constants::EnumConstants, owners: &[String]) {
@@ -3183,17 +3301,88 @@ impl ClassConsts {
 
     /// The text an interpolated String or Integer piece contributes: a
     /// folded String scalar as it is, an Integer as its digits (Ruby's
-    /// `to_s`). A Symbol constant folds as a String scalar too, and
-    /// interpolates as its name, as in Ruby.
-    fn text(&self, node: &Node<'_>) -> Option<String> {
+    /// `to_s`), or `<folded_list>.join(sep)` on strings/symbols/integers.
+    /// A Symbol constant folds as a String scalar too, and interpolates as
+    /// its name, as in Ruby.
+    pub(super) fn text(&self, node: &Node<'_>) -> Option<String> {
         if node.as_regular_expression_node().is_some() || node.as_interpolated_regular_expression_node().is_some() {
             return None;
+        }
+        if let Some(call) = node.as_call_node()
+            && constant_id_str(&call.name()) == "join"
+            && call.block().is_none()
+            && let Some(recv) = call.receiver()
+            && let Some(list) = self.list(&recv)
+        {
+            let args: Vec<Node<'_>> = call
+                .arguments()
+                .map(|a| a.arguments().iter().collect())
+                .unwrap_or_default();
+            let sep = match args.as_slice() {
+                [] => String::new(),
+                [only] => self.string_expr(only)?,
+                _ => return None,
+            };
+            let parts: Option<Vec<String>> = list
+                .iter()
+                .map(|lit| match lit {
+                    Literal::Str { value } => Some(value.clone()),
+                    Literal::Sym { value } => Some(value.as_str().to_string()),
+                    Literal::Int { value } => Some(value.to_string()),
+                    _ => None,
+                })
+                .collect();
+            return Some(parts?.join(&sep));
         }
         match self.scalar(node)? {
             Literal::Str { value } => Some(value),
             Literal::Int { value } => Some(value.to_string()),
             _ => None,
         }
+    }
+
+    /// A folded String value — never a Symbol (Rails treats Symbol `message:`
+    /// as an I18n key) or Integer. Accepts string literals, `.freeze`,
+    /// parenthesized strings, interpolated strings whose parts fold via
+    /// [`Self::text`], and constants whose folded atom is `Literal::Str`.
+    pub(super) fn string_expr(&self, node: &Node<'_>) -> Option<String> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.string_expr(&inner);
+        }
+        if let Some(call) = node.as_call_node() {
+            if constant_id_str(&call.name()) == "freeze"
+                && call.arguments().is_none()
+                && call.block().is_none()
+            {
+                return self.string_expr(&call.receiver()?);
+            }
+            return None;
+        }
+        if let Some(s) = string_value(node) {
+            return Some(s);
+        }
+        if let Some(interp) = node.as_interpolated_string_node() {
+            let mut value = String::new();
+            for part in interp.parts().iter() {
+                if let Some(sn) = part.as_string_node() {
+                    value.push_str(&String::from_utf8_lossy(sn.unescaped()));
+                    continue;
+                }
+                let es = part.as_embedded_statements_node()?;
+                let stmts = es.statements()?;
+                let body: Vec<Node<'_>> = stmts.body().iter().collect();
+                let [only] = body.as_slice() else { return None };
+                value.push_str(&self.text(only)?);
+            }
+            return Some(value);
+        }
+        if let Some(key) = const_key(node) {
+            return match self.atoms.get(&key) {
+                Some(Literal::Str { value }) => Some(value.clone()),
+                _ => None,
+            };
+        }
+        None
     }
 
     /// Only nil and false are falsey in Ruby; unknown expressions stay unknown.

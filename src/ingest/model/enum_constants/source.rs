@@ -386,20 +386,45 @@ impl EnumConstants {
                         // ::Catalog::Rating: the collected name is not
                         // certain, so its table never folds.
                         let certain = direct && (!qualified || self.nesting.is_empty());
+                        let owners: Vec<String> = std::iter::once(name.clone())
+                            .chain(self.nesting.iter().rev().cloned())
+                            .collect();
                         let table = certain.then(|| {
                             let body = node
                                 .as_class_node()
                                 .and_then(|class| class.body())
                                 .or_else(|| node.as_module_node().and_then(|module| module.body()));
-                            super::super::ClassConsts::collect(
-                                &body.map(flatten_statements).unwrap_or_default(),
-                                self.file,
-                            )
+                            let body_stmts = body.map(flatten_statements).unwrap_or_default();
+                            let table = super::super::ClassConsts::collect(&body_stmts, self.file);
+                            let local_tainted = super::super::ConstTaint::scan(&body_stmts);
+                            for stmt in &body_stmts {
+                                let Some(cw) = stmt.as_constant_write_node() else { continue };
+                                let member = constant_id_str(&cw.name()).to_string();
+                                if local_tainted.contains(&member)
+                                    || table.scalars.contains_key(&member)
+                                    || table.atoms.contains_key(&member)
+                                    || table.lists.contains_key(&member)
+                                    || table.ranges.contains_key(&member)
+                                    || table.hash_keys.contains_key(&member)
+                                    || table.regexes.contains_key(&member)
+                                    || table.integers.contains_key(&member)
+                                {
+                                    continue;
+                                }
+                                if let Some(recipe) = extract_owner_const_recipe(&cw.value(), &table) {
+                                    self.constants.pending_owner_consts.push(
+                                        super::PendingOwnerConst {
+                                            owner: name.clone(),
+                                            member,
+                                            owners: owners.clone(),
+                                            recipe,
+                                        },
+                                    );
+                                }
+                            }
+                            table
                         });
                         if let Some(class) = node.as_class_node() {
-                            let owners: Vec<String> = std::iter::once(name.clone())
-                                .chain(self.nesting.iter().rev().cloned())
-                                .collect();
                             self.constants.record_enum_declarations(&class, &name, certain, &owners, self.file);
                         }
                         match (self.constants.owner_consts.get_mut(&name), table) {
@@ -775,4 +800,136 @@ fn anonymous_module(target: &Node<'_>, parents: &[Node<'_>]) -> bool {
     ruby_prism::Visit::visit(&mut writes, scope);
     let writes = writes.found;
     !writes.is_empty() && writes.iter().all(|&m| m)
+}
+
+fn unwrap_const_wrapper<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+    if let Some(inner) = super::super::single_parenthesized(node) {
+        return unwrap_const_wrapper(&inner).or(Some(inner));
+    }
+    if let Some(call) = node.as_call_node()
+        && constant_id_str(&call.name()) == "freeze"
+        && call.arguments().is_none()
+        && call.block().is_none()
+    {
+        let recv = call.receiver()?;
+        return unwrap_const_wrapper(&recv).or(Some(recv));
+    }
+    None
+}
+
+fn extract_list_recipe(
+    node: &Node<'_>,
+    table: &super::super::ClassConsts,
+    parts: &mut Vec<super::ListRecipePart>,
+) -> bool {
+    if let Some(inner) = unwrap_const_wrapper(node) {
+        return extract_list_recipe(&inner, table, parts);
+    }
+    if let Some(lits) = table.list(node) {
+        parts.push(super::ListRecipePart::Literals(lits));
+        return true;
+    }
+    if let Some(path) = EnumConstants::path(node) {
+        parts.push(super::ListRecipePart::ListPath(path));
+        return true;
+    }
+    if let Some(call) = node.as_call_node() && call.block().is_none() {
+        let method = constant_id_str(&call.name());
+        if method == "keys" && call.arguments().is_none() {
+            if let Some(recv) = call.receiver()
+                && let Some(path) = EnumConstants::path(&recv)
+            {
+                parts.push(super::ListRecipePart::HashKeysPath(path));
+                return true;
+            }
+            return false;
+        }
+        if method == "+" {
+            let Some(recv) = call.receiver() else { return false };
+            let args: Vec<Node<'_>> = call
+                .arguments()
+                .map(|a| a.arguments().iter().collect())
+                .unwrap_or_default();
+            let [rhs] = args.as_slice() else { return false };
+            return extract_list_recipe(&recv, table, parts)
+                && extract_list_recipe(rhs, table, parts);
+        }
+        return false;
+    }
+    if let Some(array) = node.as_array_node() {
+        for el in array.elements().iter() {
+            if let Some(splat) = el.as_splat_node() {
+                let Some(expr) = splat.expression() else { return false };
+                if !extract_list_recipe(&expr, table, parts) {
+                    return false;
+                }
+            } else if let Some(lit) = table.atom(&el) {
+                parts.push(super::ListRecipePart::Literals(vec![lit]));
+            } else if let Some(path) = EnumConstants::path(&el) {
+                parts.push(super::ListRecipePart::AtomPath(path));
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn extract_owner_const_recipe(
+    node: &Node<'_>,
+    table: &super::super::ClassConsts,
+) -> Option<super::OwnerConstRecipe> {
+    if let Some(inner) = unwrap_const_wrapper(node) {
+        return extract_owner_const_recipe(&inner, table);
+    }
+    if let Some(path) = EnumConstants::path(node) {
+        return Some(super::OwnerConstRecipe::Alias(path));
+    }
+    if let Some(ir) = node.as_interpolated_regular_expression_node() {
+        if ir.is_euc_jp() || ir.is_windows_31j() || ir.is_utf_8() || ir.is_ascii_8bit() {
+            return None;
+        }
+        let mut flags = String::new();
+        if ir.is_ignore_case() {
+            flags.push('i');
+        }
+        if ir.is_multi_line() {
+            flags.push('m');
+        }
+        if ir.is_extended() {
+            flags.push('x');
+        }
+        let mut parts = Vec::new();
+        for part in ir.parts().iter() {
+            if let Some(sn) = part.as_string_node() {
+                parts.push(super::RegexRecipePart::Literal(
+                    String::from_utf8_lossy(sn.unescaped()).into_owned(),
+                ));
+                continue;
+            }
+            let es = part.as_embedded_statements_node()?;
+            let stmts = es.statements()?;
+            let body: Vec<Node<'_>> = stmts.body().iter().collect();
+            let [only] = body.as_slice() else { return None };
+            if let Some(text) = table.text(only) {
+                parts.push(super::RegexRecipePart::Literal(text));
+            } else if let Some((inner_pattern, inner_flags)) = table.regex(only) {
+                if inner_flags != flags {
+                    return None;
+                }
+                parts.push(super::RegexRecipePart::Literal(format!("(?:{inner_pattern})")));
+            } else if let Some(path) = EnumConstants::path(only) {
+                parts.push(super::RegexRecipePart::Const(path));
+            } else {
+                return None;
+            }
+        }
+        return Some(super::OwnerConstRecipe::InterpRegex { parts, flags });
+    }
+    let mut list_parts = Vec::new();
+    if extract_list_recipe(node, table, &mut list_parts) && !list_parts.is_empty() {
+        return Some(super::OwnerConstRecipe::List(list_parts));
+    }
+    None
 }

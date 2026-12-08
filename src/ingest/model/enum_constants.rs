@@ -89,6 +89,34 @@ struct ResolvedAncestry {
     unknown: crate::det::HashSet<String>,
 }
 
+pub(super) struct PendingOwnerConst {
+    pub(super) owner: String,
+    pub(super) member: String,
+    pub(super) owners: Vec<String>,
+    pub(super) recipe: OwnerConstRecipe,
+}
+
+pub(super) enum OwnerConstRecipe {
+    Alias(String),
+    List(Vec<ListRecipePart>),
+    InterpRegex {
+        parts: Vec<RegexRecipePart>,
+        flags: String,
+    },
+}
+
+pub(super) enum ListRecipePart {
+    Literals(Vec<Literal>),
+    ListPath(String),
+    HashKeysPath(String),
+    AtomPath(String),
+}
+
+pub(super) enum RegexRecipePart {
+    Literal(String),
+    Const(String),
+}
+
 #[derive(Default)]
 pub(in crate::ingest) struct EnumConstants {
     values: crate::det::HashMap<String, EnumConstant>,
@@ -116,6 +144,10 @@ pub(in crate::ingest) struct EnumConstants {
     /// body's top level, or a compact `class A::B` inside another
     /// namespace, whose owner is not certain.
     owner_consts: crate::det::HashMap<String, Option<super::ClassConsts>>,
+    /// Unresolved constant recipes in certain bodies whose right-hand side
+    /// references another owner's constant (or a later-resolved chained alias).
+    /// Resolved to a fixed point in `finish`.
+    pending_owner_consts: Vec<PendingOwnerConst>,
     /// `NAME = …` writes per qualified name, at any depth and in every
     /// body: a name written twice (a reopened owner writing it again)
     /// has the value of whichever file loads last.

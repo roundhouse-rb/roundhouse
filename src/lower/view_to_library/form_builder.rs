@@ -2567,7 +2567,20 @@ fn push_input_tail(
     if let Some(value) = value {
         parts.push(InterpPart::Expr { expr: value });
     }
-    parts.push(InterpPart::Text { value: format!("{} />", name_id_attrs_for(binding, field, opts)) });
+    let mut name_id = name_id_attrs_for(binding, field, opts);
+    if ty == "file"
+        && !opts_have_key(opts, "name")
+        && opts.iter().any(|(k, v)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "multiple")
+                && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: true } })
+        })
+        && let Some(start) = name_id.find(" name=\"")
+    {
+        let end = name_id[start + 7..].find('"').map(|i| start + 7 + i).unwrap_or(name_id.len());
+        let name = format!("{}[]", &name_id[start + 7..end]);
+        name_id = format!("{} name=\"{name}\"{}", &name_id[..start], &name_id[end + 1..]);
+    }
+    parts.push(InterpPart::Text { value: format!("{name_id} />") });
 }
 
 /// The options with `key` set to `value` where the caller's stood, or after

@@ -930,6 +930,7 @@ pub(crate) fn button_to_wrapper_markup(
     let method_expr = take_opt(&mut opts_entries, "method").unwrap_or_else(default_method_sym);
     let form_class_expr =
         take_opt(&mut opts_entries, "form_class").unwrap_or_else(default_form_class);
+    let params_expr = take_opt(&mut opts_entries, "params");
     // Remaining entries become `<button>` attributes.
     let button_opts = opts_entries;
 
@@ -967,7 +968,15 @@ pub(crate) fn button_to_wrapper_markup(
     });
     let mut suffix = vec![InterpPart::Text { value: "</button>".to_string() }];
     if !get {
+        // CSRF authenticity_token hidden input.
         suffix.push(InterpPart::Expr { expr: token_input });
+    }
+    // Hidden `<input>` fields from `button_to ..., params: { ... }`, matching
+    // Rails' `UrlHelper#to_form_params`.
+    if let Some(params_expr) = params_expr {
+        suffix.push(InterpPart::Expr {
+            expr: view_helpers_call("button_to_params_inputs", vec![params_expr]),
+        });
     }
     suffix.push(InterpPart::Text { value: "</form>".to_string() });
     (parts, suffix)

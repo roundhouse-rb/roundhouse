@@ -440,6 +440,24 @@ module ActionView
       pairs.join("&")
     end
 
+    # Hidden `<input>` fields for `button_to ..., params: { ... }`, matching
+    # Rails' `ActionView::Helpers::UrlHelper#to_form_params`. Same shared-vs-
+    # ruby-family split as `to_query` above: the shared version handles flat
+    # scalar hashes on every target, and `runtime/spinel/hash_to_query.rb`
+    # reopens it with full nested Hash/Array support for CRuby and Spinel.
+    def self.button_to_params_inputs(params)
+      button_to_params_pairs(params, "")
+    end
+
+    def self.button_to_params_pairs(params, namespace)
+      inputs = []
+      params.each do |key, value|
+        name = namespace.empty? ? key.to_s : "#{namespace}[#{key.to_s}]"
+        inputs << (value.nil? ? "<input type=\"hidden\" name=\"#{html_escape(name)}\" autocomplete=\"off\" />" : "<input type=\"hidden\" name=\"#{html_escape(name)}\" value=\"#{html_escape(value.to_s)}\" autocomplete=\"off\" />")
+      end
+      inputs.join("")
+    end
+
     # The SECOND url encoding. `URL_ESCAPES` above is `CGI.escape` —
     # FORM encoding, what `Hash#to_query` runs, where a space is `+`. A
     # `mailto:` URI is a URI COMPONENT, which Rails encodes with

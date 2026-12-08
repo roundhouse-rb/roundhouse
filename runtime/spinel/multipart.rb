@@ -49,8 +49,28 @@ module ActionDispatch
         @data
       end
 
+      def rewind
+        0
+      end
+
       def size
         @data.bytesize
+      end
+
+      # Copy bytes from `src` to `dst` matching CRuby's `IO.copy_stream(src, dst)`.
+      # Spinel's built-in `IO.copy_stream` only accepts `String`, `IO`, and
+      # `StringIO`, raising `NoMethodError` on `ActionDispatch::Http::UploadedFile`.
+      def self.copy_stream(src, dst)
+        if src.is_a?(ActionDispatch::Http::UploadedFile)
+          data = src.read.to_s
+          if dst.is_a?(String)
+            File.binwrite(dst.to_s, data)
+          else
+            dst.write(data)
+          end
+        else
+          IO.copy_stream(src, dst)
+        end
       end
 
       # A params hash carrying one stringifies to the uploaded name,

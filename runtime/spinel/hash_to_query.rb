@@ -49,5 +49,36 @@ module ActionView
         "#{url_encode(name)}=#{url_encode(value.to_s)}"
       end
     end
+
+    def self.button_to_params_inputs(params)
+      return "" if params.nil?
+      button_to_params_pairs(params, "")
+    end
+
+    def self.button_to_params_pairs(params, namespace)
+      return "" unless params.is_a?(Hash)
+      inputs = []
+      params.each do |key, value|
+        name = namespace.empty? ? key.to_s : "#{namespace}[#{key.to_s}]"
+        input = button_to_params_value(name, value)
+        inputs << input unless input.empty?
+      end
+      inputs.join("")
+    end
+
+    def self.button_to_params_value(name, value)
+      case value
+      when Hash
+        button_to_params_pairs(value, name)
+      when Array
+        parts = []
+        value.each { |v| parts << button_to_params_value("#{name}[]", v) }
+        parts.join("")
+      when nil
+        "<input type=\"hidden\" name=\"#{html_escape(name)}\" autocomplete=\"off\" />"
+      else
+        "<input type=\"hidden\" name=\"#{html_escape(name)}\" value=\"#{html_escape(value.to_s)}\" autocomplete=\"off\" />"
+      end
+    end
   end
 end

@@ -370,7 +370,7 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
                 && matches!(method.as_str(), "-" | "+")
                 && (is_duration_const_call(&args[0])
                     || (is_typed_duration(&args[0])
-                        && recv.ty.as_ref().is_some_and(Ty::contains_time)))
+                        && recv.ty.as_ref().is_none_or(|t| t.contains_time() || matches!(t, Ty::Untyped | Ty::Var { .. }))))
                 && !is_duration_const_call(recv)
                 && !is_typed_duration(recv)
     );
@@ -386,7 +386,7 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
             return;
         };
         if !time_operands
-            || !matches!(recv.ty, Some(Ty::Time))
+            || !recv.ty.as_ref().is_some_and(Ty::contains_time)
             || !matches!(method.as_str(), "+" | "-")
             || args.len() != 1
             || matches!(args[0].ty, Some(Ty::Int | Ty::Float | Ty::Time))

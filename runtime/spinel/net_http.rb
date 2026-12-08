@@ -92,9 +92,27 @@ module Net
       v = @headers["content-length"]
       v.nil? ? nil : v.to_i
     end
+
+    # Blockless `response.each_header` (e.g. `response.each_header.to_h`):
+    # Spinel's `packages/net` only yields to a block, where CRuby's
+    # `Net::HTTPHeader#each_header` returns an Enumerator without a block.
+    def each_header
+      if block_given?
+        @fields.each { |k, values| yield k, values.join(", ") }
+        nil
+      else
+        out = {}
+        @fields.each { |k, values| out[k] = values.join(", ") }
+        out.each
+      end
+    end
   end
 
   class HTTP
+    def self.default_configuration
+      {}
+    end
+
     # CRuby's positional form, `Net::HTTP.start(address, port, p_addr,
     # opt)`: the proxy fields come before a trailing options Hash.
     # `Opengraph::Fetch` writes `start(host, port, nil, ipaddr:, use_ssl:,
@@ -103,23 +121,26 @@ module Net
     # keyword form stays as it was for a call that names them directly.
     #
     # `p_addr` nil is "no proxy", the only kind served; a proxy raises
-    # rather than connecting direct. Of the options, `write_timeout` is
-    # accepted and not enforced (the package bounds connects and reads,
-    # not writes), and `max_retries` is moot: the package never retries.
+    # rather than connecting direct. `write_timeout:` is forwarded to the
+    # package's `write_timeout=`, and `max_retries` is moot: the package
+    # never retries.
     def self.start(address, port = nil, p_addr = nil, opt = nil,
-                   use_ssl: false, ipaddr: nil, open_timeout: 60, read_timeout: 60)
+                   use_ssl: false, ipaddr: nil, open_timeout: 60, read_timeout: 60,
+                   write_timeout: 60)
       raise NotImplementedError, "Net::HTTP.start through a proxy is not supported here" unless p_addr.nil?
       unless opt.nil?
         use_ssl = opt[:use_ssl] == true
         ipaddr = opt[:ipaddr] unless opt[:ipaddr].nil?
         open_timeout = HTTP.timeout_seconds(opt[:open_timeout], open_timeout)
         read_timeout = HTTP.timeout_seconds(opt[:read_timeout], read_timeout)
+        write_timeout = HTTP.timeout_seconds(opt[:write_timeout], write_timeout)
       end
       http = HTTP.new(address, port.nil? ? (use_ssl ? 443 : 80) : port)
       http.use_ssl = use_ssl
       http.ipaddr = ipaddr.to_s
       http.open_timeout = open_timeout
       http.read_timeout = read_timeout
+      http.write_timeout = write_timeout
       http.start { |h| yield h }
     end
 

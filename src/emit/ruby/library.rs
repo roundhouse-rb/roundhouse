@@ -12918,6 +12918,10 @@ fn require_path_for_body_const(
         // so every file that names the client loads the reopen; the ruby
         // family's copy of the file is a bare `require "net/http"`.
         "Net" => Some("runtime/net_http".to_string()),
+        // `OpenSSL::PKey::RSA` — reopened on spinel by `runtime/spinel/openssl_spinel.rb`
+        // to support PEM/DER `RSA.new(pem[, ""])` via `OpenSSL::PKey.read`; the ruby
+        // family's copy is a bare `require "openssl"`.
+        "OpenSSL" => Some("runtime/openssl_spinel".to_string()),
         // `WebPush` — the web-push gem. On spinel, runtime/spinel/
         // web_push.rb: the façade's stub slot plus a port of the gem's
         // delivery over the openssl package. On the ruby family the

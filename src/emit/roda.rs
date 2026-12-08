@@ -424,22 +424,43 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                                 validation.attribute
                             ));
                         }
-                        ValidationRule::Format { pattern, flags, allow_nil, allow_blank } => {
+                        ValidationRule::Format { pattern, flags, without, allow_nil, allow_blank } => {
                             let body = crate::emit::shared::regex_literal::escape_regex_delimiters(pattern);
-                            // Sequel's `allow_nil:` / `allow_blank:` (its
-                            // `blank_object?` is Rails' `blank?`), as on the
-                            // numericality helpers below.
-                            let mut opts = String::new();
-                            if *allow_nil == Some(true) {
-                                opts.push_str(", allow_nil: true");
+                            if *without {
+                                let attr = validation.attribute.as_str();
+                                let msg = validation
+                                    .message
+                                    .as_deref()
+                                    .map(crate::emit::ruby::expr::ruby_str_literal)
+                                    .unwrap_or_else(|| "\"is invalid\"".to_string());
+                                let mut guards = Vec::new();
+                                if *allow_nil == Some(true) {
+                                    guards.push("!__val.nil?".to_string());
+                                }
+                                if *allow_blank == Some(true) {
+                                    guards.push("!(__val.nil? || __val.to_s.strip.empty?)".to_string());
+                                }
+                                guards.push(format!("/{body}/{flags}.match?(__val.to_s)"));
+                                validate_lines.push(format!(
+                                    "    __val = send(:{attr}); errors.add(:{attr}, {msg}) if {}",
+                                    guards.join(" && ")
+                                ));
+                            } else {
+                                // Sequel's `allow_nil:` / `allow_blank:` (its
+                                // `blank_object?` is Rails' `blank?`), as on the
+                                // numericality helpers below.
+                                let mut opts = String::new();
+                                if *allow_nil == Some(true) {
+                                    opts.push_str(", allow_nil: true");
+                                }
+                                if *allow_blank == Some(true) {
+                                    opts.push_str(", allow_blank: true");
+                                }
+                                validate_lines.push(format!(
+                                    "    validates_format /{body}/{flags}, :{}{opts}{custom}",
+                                    validation.attribute
+                                ));
                             }
-                            if *allow_blank == Some(true) {
-                                opts.push_str(", allow_blank: true");
-                            }
-                            validate_lines.push(format!(
-                                "    validates_format /{body}/{flags}, :{}{opts}{custom}",
-                                validation.attribute
-                            ));
                         }
                         ValidationRule::Numericality { only_integer, gt, lt, gte, lte, allow_nil, allow_blank, .. } => {
                             let helper =

@@ -222,9 +222,12 @@ pub fn uniqueness_gaps_for_target(app: &App, target: crate::build_target::BuildT
             // The strict lowering queries a plain-scalar comparison itself
             // (`model_to_library::validations`, `Exists` over the columns).
             let unsupported = validation.rules.iter().any(|r| match r {
-                crate::dialect::ValidationRule::Uniqueness { scope, .. } => table.is_none_or(|table| {
-                    crate::lower::validations::strict_uniqueness_columns(model, table, &validation.attribute, scope).is_none()
-                }),
+                crate::dialect::ValidationRule::Uniqueness { scope, conditions, .. } => {
+                    conditions.is_some()
+                        || table.is_none_or(|table| {
+                            crate::lower::validations::strict_uniqueness_columns(model, table, &validation.attribute, scope).is_none()
+                        })
+                }
                 _ => false,
             });
             if !unsupported {

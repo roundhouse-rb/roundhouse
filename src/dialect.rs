@@ -753,9 +753,10 @@ pub enum ValidationRule {
         allow_nil: Option<bool>,
     },
     /// `uniqueness: true` / `{ scope:, case_sensitive:, allow_nil:,
-    /// allow_blank: }`. `scope` holds the names as written; an
+    /// allow_blank:, conditions: }`. `scope` holds the names as written; an
     /// association name resolves to its foreign key when the check is
     /// built. `case_sensitive: false` compares `LOWER(col) = LOWER(value)`.
+    /// `conditions:` runs against the uniqueness relation before `exists?`.
     Uniqueness {
         scope: Vec<Symbol>,
         case_sensitive: bool,
@@ -763,6 +764,8 @@ pub enum ValidationRule {
         allow_nil: bool,
         #[serde(default)]
         allow_blank: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conditions: Option<UniquenessConditions>,
     },
     Length {
         min: Option<u32>,
@@ -794,6 +797,9 @@ pub enum ValidationRule {
         /// so JSON written before this field existed still loads.
         #[serde(default)]
         flags: String,
+        /// `without:` — valid when the value does NOT match `pattern`.
+        #[serde(default)]
+        without: bool,
         /// `allow_nil:` / `allow_blank:`, from the validator's own hash
         /// or the call (the hash wins). `None` is unset: Rails then
         /// matches a nil or blank value's `to_s` like any other.
@@ -864,6 +870,16 @@ pub enum ValidationRule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unless_method: Option<Symbol>,
     },
+}
+
+/// The callable passed to `uniqueness: { conditions: -> { … } }` (or
+/// `->(record) { … }`). Evaluated on the uniqueness check's `Relation`
+/// (with `param`, when given, bound to the record being validated).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UniquenessConditions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<Symbol>,
+    pub body: Expr,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -88,13 +88,15 @@ pub enum Check {
     /// Numeric `exclusion: { in: begin..end }`: the value must not be
     /// covered by the range. Default message: `"is reserved"`.
     NotCover { begin: f64, end: f64, exclusive: bool },
-    /// String must match the regex. `flags` is Ruby's own flag
-    /// characters (`i`, `m`, or both — see `ValidationRule::Format`).
-    /// Default message: `"is invalid"`.
+    /// String must (or with `without: true`, must not) match the regex. `flags`
+    /// is Ruby's own flag characters (`i`, `m`, or both — see
+    /// `ValidationRule::Format`). Default message: `"is invalid"`.
     Format {
         pattern: String,
         #[serde(default)]
         flags: String,
+        #[serde(default)]
+        without: bool,
     },
     /// String must be unique in the table (evaluator hits the DB).
     /// Default message: `"has already been taken"`.
@@ -202,8 +204,8 @@ fn expand_rule(rule: &ValidationRule, out: &mut Vec<Check>) {
                 out.push(Check::MaxLength { n: *n, message: message.clone() });
             }
         }
-        ValidationRule::Format { pattern, flags, .. } => {
-            out.push(Check::Format { pattern: pattern.clone(), flags: flags.clone() });
+        ValidationRule::Format { pattern, flags, without, .. } => {
+            out.push(Check::Format { pattern: pattern.clone(), flags: flags.clone(), without: *without });
         }
         ValidationRule::Numericality { only_integer, gt, lt, gte, lte, .. } => {
             if *only_integer {

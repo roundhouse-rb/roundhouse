@@ -466,19 +466,7 @@ pub fn plan(lowered: &App, diags: &[Diagnostic], gaps: &[(String, String)]) -> R
     // Every flattened route in declaration order, refused ones included:
     // a refused route earlier in the table is one Rails matches and the
     // lowered router does not.
-    let all = crate::lower::routes::flatten_routes_for_helpers(lowered);
-    let mut by_action: BTreeMap<String, Vec<(usize, &FlatRoute)>> = BTreeMap::new();
-    for (i, r) in all.iter().enumerate() {
-        if r.refused.is_some() || r.method != crate::dialect::HttpMethod::Get {
-            continue;
-        }
-        let key = format!(
-            "{}#{}",
-            crate::lower::routes_to_library::controller_symbol(r.controller.0.as_str()),
-            r.action.as_str()
-        );
-        by_action.entry(key).or_default().push((i, r));
-    }
+    let mut all = crate::lower::routes::flatten_routes_for_helpers(lowered);
 
     let mut out = RoutePlan::default();
     let models: Vec<String> = lowered.models.iter().map(|m| m.name.0.as_str().to_string()).collect();
@@ -505,6 +493,80 @@ pub fn plan(lowered: &App, diags: &[Diagnostic], gaps: &[(String, String)]) -> R
     app_live.sort();
     app_live.dedup();
     facts.app_live = app_live;
+
+    // The Ruby-family router (`RouteTable.match_asking`) dispatches routes
+    // whose only refusal is a request constraint (`GUARD_REFUSAL`) whenever
+    // `route_guards::guard_index` can emit every guard and none of those
+    // `RoundhouseRouteGuards.guard_<n>` methods reaches a blocking error or
+    // ingest gap. Clear `refused` on those routes so they neither fail to
+    // clear nor shadow overlapping routes declared after them.
+    let guard_class = crate::lower::route_guards::GUARD_CLASS;
+    let mut guard_clean_cache: HashMap<usize, bool> = HashMap::default();
+    for r in &mut all {
+        let refused_for_guards = r
+            .refused
+            .as_ref()
+            .is_some_and(|(param, _)| param == crate::lower::routes::GUARD_REFUSAL);
+        if !refused_for_guards {
+            continue;
+        }
+        let guard_indices: Option<Vec<usize>> = r
+            .guards
+            .iter()
+            .map(|g| crate::lower::route_guards::guard_index(&lowered.routes.entries, g))
+            .collect();
+        let Some(indices) = guard_indices else { continue };
+        let guards_clean = indices.iter().all(|&idx| {
+            *guard_clean_cache.entry(idx).or_insert_with(|| {
+                if !index.classes.contains_key(guard_class) {
+                    return false;
+                }
+                let guard_method = format!("guard_{idx}");
+                let Reach { reached, .. } =
+                    reach_class_method(&index, &facts, &mut summaries, guard_class, &guard_method);
+                let mut reached_files: HashSet<u32> = HashSet::default();
+                for m in reached.keys() {
+                    if let Some(rs) = ranges.get(m) {
+                        reached_files.extend(rs.keys().copied());
+                    }
+                }
+                let blocking_files: HashSet<String> = reached_files
+                    .iter()
+                    .filter(|&&f| Some(f) != routes_file)
+                    .filter_map(|&f| rel_path(lowered, f))
+                    .collect();
+                if gap_blocking(gaps, &blocking_files, "").is_some() {
+                    return false;
+                }
+                !errors.iter().copied().any(|d| {
+                    if Some(d.span.file.0) == routes_file {
+                        return owners(d).iter().any(|m| reached.contains_key(*m));
+                    }
+                    d.span.file.0 == 0
+                        || match owners(d) {
+                            ms if ms.is_empty() => reached_files.contains(&d.span.file.0),
+                            ms => ms.iter().any(|m| reached.contains_key(*m)),
+                        }
+                })
+            })
+        });
+        if guards_clean {
+            r.refused = None;
+        }
+    }
+
+    let mut by_action: BTreeMap<String, Vec<(usize, &FlatRoute)>> = BTreeMap::new();
+    for (i, r) in all.iter().enumerate() {
+        if r.refused.is_some() || r.method != crate::dialect::HttpMethod::Get {
+            continue;
+        }
+        let key = format!(
+            "{}#{}",
+            crate::lower::routes_to_library::controller_symbol(r.controller.0.as_str()),
+            r.action.as_str()
+        );
+        by_action.entry(key).or_default().push((i, r));
+    }
     // `ROUNDHOUSE_FUTAMURA_LEDGER=2`: each error and the methods owning
     // it, and how each route's walk bounded its untyped sends.
     let ledger2 = std::env::var("ROUNDHOUSE_FUTAMURA_LEDGER").as_deref() == Ok("2");
@@ -626,7 +688,8 @@ fn owns_source(lowered_by_name: &HashSet<String>, lc: &LibraryClass, m: &crate::
     m.kind == crate::dialect::AccessorKind::Method
         && (!m.name_span.is_synthetic()
             || lowered_by_name.contains(lc.name.0.as_str())
-            || lc.name.0.as_str().starts_with("Views::"))
+            || lc.name.0.as_str().starts_with("Views::")
+            || lc.name.0.as_str() == crate::lower::route_guards::GUARD_CLASS)
 }
 
 /// Per method, the source range its body covers in each file.
@@ -1413,6 +1476,39 @@ fn reach(
                 walk.push(key, None);
             }
         }
+    }
+    while let Some(from) = walk.queue.pop_front() {
+        let s = summaries.entry(from.clone()).or_insert_with(|| summarize(index, facts, &from));
+        walk.apply(facts, &from, s);
+    }
+    Reach { reached: walk.reached, shared: walk.shared, full: walk.full }
+}
+
+/// Reachability starting from a class-side method (used for
+/// `RoundhouseRouteGuards.guard_<n>`).
+fn reach_class_method(
+    index: &Index,
+    facts: &Facts,
+    summaries: &mut HashMap<MethodKey, Summary>,
+    class_name: &str,
+    method_name: &str,
+) -> Reach {
+    let mut walk = Walk {
+        index,
+        reached: HashMap::default(),
+        queue: VecDeque::new(),
+        live: BTreeSet::new(),
+        names: Vec::new(),
+        seen_names: HashSet::default(),
+        shared: None,
+        full: None,
+    };
+    for c in &facts.always_live {
+        walk.add_live(c);
+    }
+    walk.add_live(class_name);
+    if let Some(key) = index.lookup(class_name, &Symbol::from(method_name), true) {
+        walk.push(key, None);
     }
     while let Some(from) = walk.queue.pop_front() {
         let s = summaries.entry(from.clone()).or_insert_with(|| summarize(index, facts, &from));

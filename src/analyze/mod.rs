@@ -3774,9 +3774,16 @@ impl Analyzer {
                         // for an action that actually runs the filter, the
                         // filter's exact binding (including any Nil arm the
                         // action narrows itself) wins over the stripped base.
+                        let has_open = |t: &Ty| match t {
+                            Ty::Union { variants } => variants.iter().any(|arm| arm.is_open()),
+                            other => other.is_open(),
+                        };
                         for (k, v) in
                             merged_before_seed(&chained_filters, &action.name, &chained_bindings)
                         {
+                            if v.is_open() || (has_open(&v) && seed.contains_key(&k)) {
+                                continue;
+                            }
                             seed.insert(k, v);
                         }
                         events.push(Event::Seed((ctrl_name.clone(), action.name.clone()), seed.clone()));
@@ -4079,6 +4086,60 @@ impl Analyzer {
                     view_targets.push(conventional);
                 }
                 collect_action_render_views(&action.body, &prefix, &mut view_targets);
+                // Helper-delegated renders: an action or helper that delegates
+                // its `render :show` to a private helper (`github_failure` →
+                // `render_listing` → `render :show`) still feeds the ivars it
+                // assigns into that template. Walk same-controller and
+                // inherited helper bodies via cycle-safe BFS (depth-bounded).
+                {
+                    const MAX_RENDER_HELPER_DEPTH: usize = 8;
+                    let own_bodies: HashMap<Symbol, &Expr> = controller
+                        .actions()
+                        .map(|a| (a.name.clone(), &a.body))
+                        .collect();
+                    let mut visited: BTreeSet<Symbol> = BTreeSet::new();
+                    visited.insert(action.name.clone());
+                    let mut queue: std::collections::VecDeque<(&Expr, &ClassId, usize)> =
+                        std::collections::VecDeque::new();
+                    queue.push_back((&action.body, &ctrl_name, 0));
+                    let mut helper_targets: Vec<Symbol> = Vec::new();
+                    while let Some((body, owner, depth)) = queue.pop_front() {
+                        if depth >= MAX_RENDER_HELPER_DEPTH {
+                            continue;
+                        }
+                        let mut sites: Vec<SendSite> = Vec::new();
+                        self.collect_send_sites(
+                            body,
+                            Some(owner),
+                            false,
+                            &HashMap::default(),
+                            &[],
+                            &mut sites,
+                        );
+                        for (class_id, method, _, _, _) in sites {
+                            if class_id != *owner || !visited.insert(method.clone()) {
+                                continue;
+                            }
+                            let next = if let Some(callee) = own_bodies.get(&method).copied() {
+                                Some((callee, &ctrl_name))
+                            } else {
+                                chained_bodies.get(&method).copied().map(|callee| (callee, owner))
+                            };
+                            if let Some((callee_body, callee_owner)) = next {
+                                collect_action_render_views(callee_body, &prefix, &mut helper_targets);
+                                queue.push_back((callee_body, callee_owner, depth + 1));
+                            }
+                        }
+                    }
+                    for target in helper_targets {
+                        let stem = format!("{}.", target.as_str());
+                        if existing_view_names.contains(&target)
+                            || existing_view_names.iter().any(|v| v.as_str().starts_with(&stem))
+                        {
+                            view_targets.push(target);
+                        }
+                    }
+                }
                 // FORMAT VARIANTS of each target. Rails picks
                 // `messages/create.turbo_stream.erb` over
                 // `messages/create.html.erb` by the request's format,
@@ -9039,7 +9100,15 @@ fn collect_transitive_filter_ivars(
             let mut out = collect_transitive_filter_ivars(value, bodies, depth, visited, own);
             if !own {
                 // A class object stored is the class, as `walk_ivar_assignments` records the same write.
-                if let Some(ty) = value.ty.clone().map(|t| class_object_arg_ty(value, t)) {
+                // Skip open (`Ty::Var` / `Ty::Bottom`) values from Pass A so a
+                // transitive filter harvest never records unresolved placeholders
+                // that would shadow concrete Pass-B types.
+                if let Some(ty) = value
+                    .ty
+                    .clone()
+                    .map(|t| class_object_arg_ty(value, t))
+                    .filter(|t| !t.is_open())
+                {
                     union_ivar_maps(&mut out, HashMap::from_iter([(name.clone(), ty)]));
                 }
             }
@@ -9051,7 +9120,7 @@ fn collect_transitive_filter_ivars(
             let mut out = collect_transitive_filter_ivars(value, bodies, depth, visited, own);
             for (i, target) in targets.iter().enumerate() {
                 if let (LValue::Ivar { name }, false) = (target, own) {
-                    if let Some(ty) = body::multiassign_target_ty(value, i) {
+                    if let Some(ty) = body::multiassign_target_ty(value, i).filter(|t| !t.is_open()) {
                         union_ivar_maps(&mut out, HashMap::from_iter([(name.clone(), ty)]));
                     }
                 }

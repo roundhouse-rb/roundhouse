@@ -353,7 +353,7 @@ fn gap_blocking<'g>(
 ) -> Option<&'g (String, String)> {
     gaps.iter().find(|(file, _)| {
         let rel = app_relative(file);
-        if blocking_files.contains(&rel) || rel.starts_with(prefix) {
+        if blocking_files.contains(&rel) || (!prefix.is_empty() && rel.starts_with(prefix)) {
             return true;
         }
         // A gap in an `app/helpers/*_helper.rb` module is never a file

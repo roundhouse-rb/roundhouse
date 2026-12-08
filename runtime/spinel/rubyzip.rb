@@ -10,7 +10,7 @@ require "zlib"
 
 module RoundhouseZipIO
   def self.read_bytes(path)
-    File.read(path)
+    File.open(path, "rb") { |f| f.read }.to_s
   end
 
   def self.open_write(path)
@@ -40,15 +40,19 @@ module Zip
         (buf.getbyte(pos + 3) << 24)
     end
 
+    def self.u64(buf, pos)
+      u32(buf, pos) | (u32(buf, pos + 4) << 32)
+    end
+
     def self.pack_u16(n)
-      out = +""
+      out = +"".b
       out << (n & 0xFF).chr
       out << ((n >> 8) & 0xFF).chr
       out
     end
 
     def self.pack_u32(n)
-      out = +""
+      out = +"".b
       out << (n & 0xFF).chr
       out << ((n >> 8) & 0xFF).chr
       out << ((n >> 16) & 0xFF).chr
@@ -158,7 +162,6 @@ module Zip
       ensure
         stream.close
       end
-      nil
     end
 
     private
@@ -335,6 +338,33 @@ module Zip
         if cur + 46 + name_len + extra_len + comment_len > cd_offset + cd_size
           raise Zip::Error, "truncated central directory entry metadata"
         end
+        if uncomp_size == 0xFFFFFFFF || comp_size == 0xFFFFFFFF || local_off == 0xFFFFFFFF
+          ep = cur + 46 + name_len
+          extra_end = ep + extra_len
+          while ep + 4 <= extra_end
+            tag = Binary.u16(buf, ep)
+            sz = Binary.u16(buf, ep + 2)
+            ep += 4
+            break if ep + sz > extra_end
+            if tag == 0x0001
+              fp = ep
+              if uncomp_size == 0xFFFFFFFF && fp + 8 <= ep + sz
+                uncomp_size = Binary.u64(buf, fp)
+                fp += 8
+              end
+              if comp_size == 0xFFFFFFFF && fp + 8 <= ep + sz
+                comp_size = Binary.u64(buf, fp)
+                fp += 8
+              end
+              if local_off == 0xFFFFFFFF && fp + 8 <= ep + sz
+                local_off = Binary.u64(buf, fp)
+                fp += 8
+              end
+              break
+            end
+            ep += sz
+          end
+        end
         name = buf.byteslice(cur + 46, name_len).to_s.dup.force_encoding("UTF-8")
         out << Entry.new(buf, name, method, crc, comp_size, uncomp_size, local_off, version_made_by, ext_attrs)
         cur += 46 + name_len + extra_len + comment_len
@@ -382,7 +412,7 @@ module Zip
     def put_next_entry(entry_name)
       raise Zip::Error, "output stream is closed" if @closed
       flush_current_entry
-      @current_name = entry_name.to_s
+      @current_name = entry_name.to_s.dup
       @current_chunks = []
       nil
     end
@@ -390,7 +420,7 @@ module Zip
     def write(chunk)
       raise Zip::Error, "output stream is closed" if @closed
       raise Zip::Error, "no current entry" if @current_name.nil?
-      s = chunk.to_s
+      s = chunk.to_s.dup.b
       @current_chunks << s unless s.empty?
       s.bytesize
     end
@@ -416,7 +446,7 @@ module Zip
 
     def flush_current_entry
       return if @current_name.nil?
-      name_bytes = @current_name
+      name_bytes = @current_name.b
       plain = @current_chunks.join
       uncomp_size = plain.bytesize
       crc = Zlib.crc32(plain, 0) & 0xFFFFFFFF
@@ -436,7 +466,7 @@ module Zip
       comp_size = compressed.bytesize
       local_offset = @offset
 
-      header = +""
+      header = +"".b
       header << Binary.pack_u32(0x04034B50) # Local file header signature
       header << Binary.pack_u16(20)         # Version needed (2.0)
       header << Binary.pack_u16(0x0800)     # General purpose bit flag (UTF-8)
@@ -463,10 +493,13 @@ module Zip
       cd_size = 0
       i = 0
       n = @records.length
+      if n > 0xFFFF
+        raise Zip::Error, "ZIP64 archives (>65535 entries) are not supported by OutputStream"
+      end
       while i < n
         rec = @records[i]
         ext_attrs = rec.name.end_with?("/") ? (0x41ED << 16) : (0x81A4 << 16)
-        entry = +""
+        entry = +"".b
         entry << Binary.pack_u32(0x02014B50) # Central file header signature
         entry << Binary.pack_u16((3 << 8) | 20) # Version made by: Unix, 2.0
         entry << Binary.pack_u16(20)         # Version needed
@@ -484,13 +517,13 @@ module Zip
         entry << Binary.pack_u16(0)          # Internal attrs
         entry << Binary.pack_u32(ext_attrs)  # External attrs (Unix regular file / dir)
         entry << Binary.pack_u32(rec.local_offset)
-        entry << rec.name
+        entry << rec.name.b
         @io.write(entry)
         cd_size += entry.bytesize
         i += 1
       end
 
-      eocd = +""
+      eocd = +"".b
       eocd << Binary.pack_u32(0x06054B50)
       eocd << Binary.pack_u16(0)
       eocd << Binary.pack_u16(0)

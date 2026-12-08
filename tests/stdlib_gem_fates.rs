@@ -151,3 +151,20 @@ fn psych_keeps_the_unknown_gem_native_boundary() {
 fn stringio_keeps_the_unknown_gem_native_boundary() {
     assert_previous_native_boundary("stringio", "3.1.2", "io = StringIO.new(\"abc\", \"a\"); io.write(\"X\"); io.string");
 }
+
+#[test]
+fn rack_is_framework_and_stays_out_of_auto_source_gems() {
+    assert_eq!(fate_of("rack"), GemFate::Framework);
+    for transitive in [false, true] {
+        let app = app("rack", "Rack", false, transitive);
+        let lock = app.gem_lock.as_ref().unwrap();
+        assert!(!lock.is_source("rack"), "rack auto-sourced, transitive={transitive}");
+        assert!(
+            !app.sources.iter().any(|s| s.path.contains("rack-1.0/lib/")),
+            "rack source read, transitive={transitive}"
+        );
+        if transitive {
+            assert!(lock.is_source("messenger"));
+        }
+    }
+}

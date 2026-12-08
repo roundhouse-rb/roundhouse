@@ -379,3 +379,35 @@ end
     assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
     assert!(matches!(rules(&app, "Widget", "name").as_slice(), [ValidationRule::Format { pattern, .. }] if pattern == r"\A[a-z]+\z"));
 }
+
+#[test]
+fn def_only_class_eval_block_keeps_owner_constants_folding_while_reflecting_eval_taints() {
+    let comment = "class Comment < ApplicationRecord\n  AUTHOR_KINDS = %w[user agent].freeze\nend\n";
+    let widget = "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Comment::AUTHOR_KINDS }\nend\n";
+
+    // A method-definition-only class_eval block (e.g. regexp_parser's
+    // `Comment.class_eval { def human_name; 'comment' end }`) cannot modify constants.
+    let (app, gaps) = ingest(&[
+        ("app/models/comment.rb", comment),
+        ("lib/ext.rb", "module Ext\n  Comment.class_eval { def human_name; 'comment' end }\nend\n"),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert_eq!(rules(&app, "Widget", "kind").len(), 1, "{gaps:?}");
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+
+    // Any constant write, reflection inside a def, string eval, or block-pass still taints.
+    for (case, ext) in [
+        ("string eval", "Comment.class_eval(\"AUTHOR_KINDS = []\")\n"),
+        ("const write in block", "Comment.class_eval { AUTHOR_KINDS = [] }\n"),
+        ("reflection inside def", "Comment.class_eval { def sneak; const_set(:AUTHOR_KINDS, []); end }\n"),
+        ("block pass", "blk = -> {}; Comment.class_eval(&blk)\n"),
+    ] {
+        let (app, gaps) = ingest(&[
+            ("app/models/comment.rb", comment),
+            ("lib/ext.rb", ext),
+            ("app/models/widget.rb", widget),
+        ]);
+        assert!(rules(&app, "Widget", "kind").is_empty(), "{case}: {gaps:?}");
+        assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")), "{case}: {gaps:?}");
+    }
+}

@@ -738,6 +738,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("jbuilder", GemFate::Framework), // `json` is a Jbuilder (analyze/registry/view)
     ("jsbundling-rails", GemFate::Framework),
     ("propshaft", GemFate::Framework),
+    ("rack", GemFate::Framework),
     ("rails", GemFate::Framework),
     ("railties", GemFate::Framework),
     ("rails-i18n", GemFate::Framework),

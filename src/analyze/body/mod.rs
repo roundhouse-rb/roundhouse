@@ -6017,6 +6017,17 @@ impl BodyTyper<'_> {
             let pinfo = classes.get(&p)?;
             let table = if class_side { &pinfo.class_methods } else { &pinfo.instance_methods };
             if let Some(ty) = table.get(name) {
+                // `ActiveRecord::Base#reload` and `#lock!` answer `self` in Rails.
+                // When a model overrides `def reload(*); ...; super; end`, keep the
+                // overriding model's own class instead of widening to `ActiveRecord::Base`
+                // or a parent model's seeded self-type.
+                if !class_side
+                    && matches!(name.as_str(), "reload" | "lock!")
+                    && matches!(ty, Ty::Class { id, .. } if id == &p || id.0.as_str() == "ActiveRecord::Base")
+                    && self.is_model_class(Some(&Ty::Class { id: owner.clone(), args: vec![].into() }))
+                {
+                    return Some(Ty::Class { id: owner.clone(), args: vec![].into() });
+                }
                 return Some(ty.clone()).filter(|t| !t.is_open());
             }
             parent = pinfo.parent.clone();

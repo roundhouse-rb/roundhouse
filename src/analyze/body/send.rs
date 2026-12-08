@@ -1998,6 +1998,27 @@ impl<'a> BodyTyper<'a> {
                 }
             }
         }
+        // `record.with_lock { ... }` (`ActiveRecord::Locking::Pessimistic`)
+        // runs `transaction { lock!; yield }` and answers the block's value.
+        // Adopt the informative block type on model instances (mirroring
+        // `transaction`) when the model uses the cataloged `Untyped` entry.
+        if method.as_str() == "with_lock"
+            && instance_receiver
+            && self.is_model_class(recv_ty)
+            && matches!(
+                recv_ty.and_then(|t| match t {
+                    Ty::Class { id, .. } => self.classes().get(id).and_then(|c| c.instance_methods.get(method)),
+                    _ => None,
+                }),
+                None | Some(Ty::Untyped)
+            )
+        {
+            if let Some(ret) = block_ret {
+                if !matches!(ret, Ty::Var { .. }) {
+                    return ret.clone();
+                }
+            }
+        }
         // `recv.send(:m, …)` / `public_send` / `__send__` — Ruby's
         // reflective dispatch. With a LITERAL symbol/string argument
         // it's just a renamed call: dispatch the named method on the

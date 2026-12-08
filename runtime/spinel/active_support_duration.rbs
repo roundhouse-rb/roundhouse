@@ -36,6 +36,20 @@ module ActiveSupport
     def to_s: () -> String
     def seconds: () -> (Integer | Float)
     def value: () -> (Integer | Float)
+    def in_milliseconds: () -> (Integer | Float)
+    def in_seconds: () -> (Integer | Float)
+    def in_minutes: () -> Float
+    def in_hours: () -> Float
+    def in_days: () -> Float
+    def in_weeks: () -> Float
+    def in_months: () -> Float
+    def in_years: () -> Float
+    def self.value_of: (untyped other) -> (Integer | Float)
+    def +: (untyped other) -> Duration
+    def -: (untyped other) -> Duration
+    def *: (untyped other) -> Duration
+    def /: (untyped other) -> untyped
+    def -@: () -> Duration
     def ==: (untyped other) -> bool
     def <=>: (untyped other) -> (Integer | nil)
     def coerce: (untyped other) -> Array[untyped]

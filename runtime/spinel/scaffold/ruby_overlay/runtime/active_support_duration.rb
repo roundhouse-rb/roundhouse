@@ -77,6 +77,15 @@ module ActiveSupport
     def seconds = @seconds
     def value = @seconds
 
+    def in_milliseconds = @seconds * 1000
+    def in_seconds = @seconds
+    def in_minutes = @seconds / SECONDS_PER_MINUTE.to_f
+    def in_hours = @seconds / SECONDS_PER_HOUR.to_f
+    def in_days = @seconds / SECONDS_PER_DAY.to_f
+    def in_weeks = @seconds / SECONDS_PER_WEEK.to_f
+    def in_months = @seconds / SECONDS_PER_MONTH.to_f
+    def in_years = @seconds / SECONDS_PER_YEAR.to_f
+
     # Rails parity: a Duration IS its seconds count for equality, so
     # `1.year == 31556952` is true and `assert_equal 1.year, n` passes
     # against a plain Integer. `coerce` below covers `<`/`<=`; equality

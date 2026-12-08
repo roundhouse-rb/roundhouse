@@ -855,3 +855,84 @@ fn nested_fields_for_subclass_inherits_belongs_to_through_library_classes() { su
 fn nested_fields_for_subclass_uses_own_association_target() { subclass_nested_association_case("override"); }
 #[test]
 fn nested_fields_for_subclass_unknown_override_stays_unresolved() { subclass_nested_association_case("unknown_override"); }
+
+#[test]
+fn top_level_active_record_base_include_not_duplicated_and_preserves_validate() {
+    let marker = "module Tagging\n  module Marker\n    def tagged_marker\n      true\n    end\n  end\nend\n";
+    let hook = "ActiveRecord::Base.include Tagging::Marker\n";
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n";
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil? || name.empty?\n  end\nend\n";
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("lib/tagging/marker.rb", marker),
+        ("lib/tagging/active_record.rb", hook),
+        ("app/models/application_record.rb", base),
+        ("app/models/category.rb", category),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    let ar_entries = app.library_classes.iter().filter(|c| c.name.0.as_str() == "ActiveRecord::Base").count();
+    assert_eq!(ar_entries, 1, "top-level ActiveRecord::Base.include must not create duplicate openings");
+    let model = app.models.iter().find(|m| m.name.0.as_str() == "Category").unwrap();
+    assert_eq!(model.validations().count(), 1, "Category must retain its validate declaration");
+
+    let (_, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("lib/tagging/marker.rb", marker)
+        .write("lib/tagging/active_record.rb", hook)
+        .write("app/models/application_record.rb", base)
+        .write("app/models/category.rb", category)
+        .emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "expected clean emit after ActiveRecord::Base.include: {errors:?}");
+
+    let check = r#"
+bad = Category.new(name: "")
+raise "expected invalid" if bad.valid?
+good = Category.new(name: "ok")
+raise "expected valid" unless good.valid?
+raise "expected mixin method" unless good.tagged_marker
+"#;
+    emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("lib/tagging/marker.rb", marker)
+        .write("lib/tagging/active_record.rb", hook)
+        .write("app/models/application_record.rb", base)
+        .write("app/models/category.rb", category)
+        .run_ruby(check)
+        .assert_passes();
+}
+
+#[test]
+fn top_level_rooted_framework_include_not_duplicated() {
+    let marker = "module Tagging\n  module ViewHelper\n    def helper_tag\n      'ok'\n    end\n  end\nend\n";
+    let hook = "::ActionView::Base.include Tagging::ViewHelper\n::ActiveRecord::Base.include Tagging::ViewHelper\n";
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n";
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil?\n  end\nend\n";
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("lib/tagging/view_helper.rb", marker),
+        ("lib/tagging/wire.rb", hook),
+        ("app/models/application_record.rb", base),
+        ("app/models/category.rb", category),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    assert_eq!(
+        app.library_classes.iter().filter(|c| c.name.0.as_str() == "ActionView::Base").count(),
+        1,
+        "rooted ActionView::Base.include must not be duplicated"
+    );
+    assert_eq!(
+        app.library_classes.iter().filter(|c| c.name.0.as_str() == "ActiveRecord::Base").count(),
+        1,
+        "rooted ActiveRecord::Base.include must not be duplicated"
+    );
+    let model = app.models.iter().find(|m| m.name.0.as_str() == "Category").unwrap();
+    assert_eq!(model.validations().count(), 1);
+}

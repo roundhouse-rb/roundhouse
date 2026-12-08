@@ -5988,9 +5988,28 @@ impl BodyTyper<'_> {
     fn super_return(&self, owner: &ClassId, name: &Symbol, class_side: bool) -> Option<Ty> {
         let classes = self.classes();
         let info = classes.get(owner)?;
+        // `ActiveRecord::Base#reload` and `#lock!` answer `self` in Rails.
+        // When a model overrides `def reload(*); ...; super; end`, keep the
+        // overriding model's own class instead of widening to `ActiveRecord::Base`
+        // (seeded onto included model concerns from `AR_CATALOG`) or a parent
+        // model's seeded self-type.
+        let preserve_model_self = |ancestor: &ClassId, ty: &Ty| -> Option<Ty> {
+            if !class_side
+                && matches!(name.as_str(), "reload" | "lock!")
+                && matches!(ty, Ty::Class { id, .. } if id == ancestor || id.0.as_str() == "ActiveRecord::Base")
+                && self.is_model_class(Some(&Ty::Class { id: owner.clone(), args: vec![].into() }))
+            {
+                Some(Ty::Class { id: owner.clone(), args: vec![].into() })
+            } else {
+                None
+            }
+        };
         let modules = if class_side { &info.class_method_extensions } else { &info.includes };
         for module in modules.iter().rev() {
             if let Some(ty) = classes.get(module).and_then(|m| m.instance_methods.get(name)) {
+                if let Some(self_ty) = preserve_model_self(module, ty) {
+                    return Some(self_ty);
+                }
                 return Some(ty.clone()).filter(|t| !t.is_open());
             }
         }
@@ -6017,16 +6036,8 @@ impl BodyTyper<'_> {
             let pinfo = classes.get(&p)?;
             let table = if class_side { &pinfo.class_methods } else { &pinfo.instance_methods };
             if let Some(ty) = table.get(name) {
-                // `ActiveRecord::Base#reload` and `#lock!` answer `self` in Rails.
-                // When a model overrides `def reload(*); ...; super; end`, keep the
-                // overriding model's own class instead of widening to `ActiveRecord::Base`
-                // or a parent model's seeded self-type.
-                if !class_side
-                    && matches!(name.as_str(), "reload" | "lock!")
-                    && matches!(ty, Ty::Class { id, .. } if id == &p || id.0.as_str() == "ActiveRecord::Base")
-                    && self.is_model_class(Some(&Ty::Class { id: owner.clone(), args: vec![].into() }))
-                {
-                    return Some(Ty::Class { id: owner.clone(), args: vec![].into() });
+                if let Some(self_ty) = preserve_model_self(&p, ty) {
+                    return Some(self_ty);
                 }
                 return Some(ty.clone()).filter(|t| !t.is_open());
             }

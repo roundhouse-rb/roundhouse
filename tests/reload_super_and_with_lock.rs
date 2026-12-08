@@ -34,9 +34,20 @@ ActiveRecord::Schema.define do
   end
 end
 "#;
-    let app_record = "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n";
+    let app_record = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n";
+    let concern = r#"
+module Trackable
+  extend ActiveSupport::Concern
+
+  def tracked_tag
+    "tracked"
+  end
+end
+"#;
     let card = r#"
 class Card < ApplicationRecord
+  include Trackable
+
   def reload(*)
     @memo = nil
     super
@@ -60,13 +71,14 @@ class CardChecker
     reloaded.update!(title: "ok")
     col = reloaded.column_id
     lbl = card.lock!.label
-    "#{col}:#{lbl}"
+    "#{col}:#{lbl}:#{reloaded.tracked_tag}"
   end
 end
 "##;
     let errors = check_errors(&[
         ("db/schema.rb", schema),
         ("app/models/application_record.rb", app_record),
+        ("app/models/concerns/trackable.rb", concern),
         ("app/models/card.rb", card),
         ("app/models/card_checker.rb", service),
     ]);

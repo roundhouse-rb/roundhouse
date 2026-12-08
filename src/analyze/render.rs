@@ -294,9 +294,7 @@ fn interpret_render_call(
             if let ExprNode::Hash { entries, .. } = &*a.node {
                 for (k, v) in entries {
                     if let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node {
-                        if let Some(ty) = v.ty.clone() {
-                            locals.insert(key.clone(), ty);
-                        }
+                        locals.insert(key.clone(), v.ty.clone().unwrap_or(Ty::Untyped));
                     }
                 }
             }
@@ -337,9 +335,7 @@ fn interpret_render_call(
                             if let ExprNode::Lit { value: Literal::Sym { value: loc_key } } =
                                 &*lk.node
                             {
-                                if let Some(ty) = lv.ty.clone() {
-                                    locals.insert(loc_key.clone(), ty);
-                                }
+                                locals.insert(loc_key.clone(), lv.ty.clone().unwrap_or(Ty::Untyped));
                             }
                         }
                     }

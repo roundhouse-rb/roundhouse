@@ -361,3 +361,62 @@ fn a_singleton_only_helper_does_not_erase_framework_instance_typing() {
         )), "a singleton definition must not turn String#div into a gradual escape");
     }
 }
+
+#[test]
+fn partial_locals_shadow_view_helpers_even_when_untyped() {
+    use roundhouse::analyze::{diagnose, Analyzer};
+    use roundhouse::diagnostic::Severity;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let controller = r#"
+class InboxController < ActionController::Base
+  def show
+    @alerts = untyped_source
+    @changes = untyped_source
+    @decision = untyped_source
+  end
+
+  private
+
+  def untyped_source
+    JSON.parse("[]")
+  end
+end
+"#;
+    let show = r#"<%= render "inbox/pane", alerts: @alerts, changes: @changes, request: @decision %>"#;
+    let pane = r#"
+<% alerts.each do |alert| %><%= render "inbox/loop_alert", alert: alert %><% end %>
+<% changes.each do |notice| %><%= render "inbox/loop_change", notice: notice %><% end %>
+<%= render "inbox/decision", request: request %>
+"#;
+    let loop_alert = r#"<%= alert.loop_title %>"#;
+    let loop_change = r#"<%# locals: (notice:) -%><%= notice.loop_title %>"#;
+    let decision = r#"<%= request.question %>"#;
+
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/controllers/inbox_controller.rb", controller),
+        ("app/views/inbox/show.html.erb", show),
+        ("app/views/inbox/_pane.html.erb", pane),
+        ("app/views/inbox/_loop_alert.html.erb", loop_alert),
+        ("app/views/inbox/_loop_change.html.erb", loop_change),
+        ("app/views/inbox/_decision.html.erb", decision),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "partial locals named alert/notice/request must shadow ActionView helpers: {errors:?}"
+    );
+}

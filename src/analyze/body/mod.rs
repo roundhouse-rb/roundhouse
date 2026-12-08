@@ -427,7 +427,7 @@ impl ClassInfo {
             if methods.contains(method) || (side == Class && class.class_side_hook_methods.contains(method)) { return true; }
             pending.extend(class.parent.iter().map(|id| (id, side)));
             if side == Class {
-                pending.extend(class.class_method_extensions.iter().map(|id| (id, Instance)));
+                pending.extend(class.class_method_extensions.iter().chain(&class.hook_extensions).map(|id| (id, Instance)));
             } else {
                 pending.extend(class.includes.iter().map(|id| (id, Instance)));
             }
@@ -453,7 +453,7 @@ impl ClassInfo {
             if methods.contains(method) { return false; }
             pending.extend(class.parent.iter().map(|id| (id, side)));
             if side == Class {
-                pending.extend(class.class_method_extensions.iter().map(|id| (id, Instance)));
+                pending.extend(class.class_method_extensions.iter().chain(&class.hook_extensions).map(|id| (id, Instance)));
             } else {
                 pending.extend(class.includes.iter().map(|id| (id, Instance)));
             }
@@ -514,7 +514,7 @@ impl ClassInfo {
             }
             pending.extend(class.parent.iter().map(|id| (id, side)));
             if side == Class {
-                pending.extend(class.class_method_extensions.iter().map(|id| (id, Instance)));
+                pending.extend(class.class_method_extensions.iter().chain(&class.hook_extensions).map(|id| (id, Instance)));
             } else {
                 pending.extend(class.includes.iter().map(|id| (id, Instance)));
             }
@@ -1979,7 +1979,7 @@ impl<'a> BodyTyper<'a> {
             if fallbacks.iter().any(|m| cls.class_methods.contains_key(m) || cls.source_class_methods.contains(m))
                 || cls.unknown_class_side_hook
                 || cls.class_side_hook_methods.contains(method)
-                || cls.class_method_extensions.iter().any(|m| self.classes().get(m).is_none() || self.lookup_in_module(m, method).is_some())
+                || cls.class_method_extensions.iter().chain(&cls.hook_extensions).any(|m| self.classes().get(m).is_none() || self.lookup_in_module(m, method).is_some())
             {
                 return false;
             }

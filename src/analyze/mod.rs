@@ -10146,8 +10146,33 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
         out
     }
     // `extended` gathers the modules a hook `extend`s its argument with (version_gem's `base.extend(Api)`).
-    fn hook_methods(includes: &[ClassId], hook: &str, app: &App, by_name: &crate::ingest::LibraryClassesByName, resolver: &ConstResolver, seen: &mut crate::det::HashSet<(ClassId, String)>, extended: &mut Vec<ClassId>) -> crate::det::HashSet<Symbol> {
-        fn body(expr: &Expr, target: &Symbol, app: &App, by_name: &crate::ingest::LibraryClassesByName, resolver: &ConstResolver, seen: &mut crate::det::HashSet<(ClassId, String)>, extended: &mut Vec<ClassId>) -> Option<crate::det::HashSet<Symbol>> {
+    // `resolved` records hook methods whose entire effect is captured by static `extend`/`include`
+    // delegation (no `define_singleton_method`, no unmodeled statements), so ownership can look
+    // through `hook_extensions` instead of flagging them as an unknown class-side hook.
+    #[allow(clippy::too_many_arguments)]
+    fn hook_methods(
+        includes: &[ClassId],
+        hook: &str,
+        app: &App,
+        by_name: &crate::ingest::LibraryClassesByName,
+        resolver: &ConstResolver,
+        seen: &mut crate::det::HashSet<(ClassId, String)>,
+        extended: &mut Vec<ClassId>,
+        hook_includes: &mut Vec<ClassId>,
+        resolved: &mut crate::det::HashSet<(ClassId, crate::span::Span)>,
+    ) -> (crate::det::HashSet<Symbol>, bool) {
+        #[allow(clippy::too_many_arguments)]
+        fn body(
+            expr: &Expr,
+            target: &Symbol,
+            app: &App,
+            by_name: &crate::ingest::LibraryClassesByName,
+            resolver: &ConstResolver,
+            seen: &mut crate::det::HashSet<(ClassId, String)>,
+            extended: &mut Vec<ClassId>,
+            hook_includes: &mut Vec<ClassId>,
+            resolved: &mut crate::det::HashSet<(ClassId, crate::span::Span)>,
+        ) -> Option<(crate::det::HashSet<Symbol>, bool)> {
             fn raises_or_nothing(e: &Expr) -> bool {
                 match &*e.node {
                     ExprNode::Raise { .. } | ExprNode::Lit { value: crate::expr::Literal::Nil } => true,
@@ -10157,12 +10182,15 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
                 }
             }
             let mut methods = crate::det::HashSet::default();
+            let mut pure_mixin = true;
             match &*expr.node {
                 ExprNode::Seq { exprs } => for expr in exprs {
-                    methods.extend(body(expr, target, app, by_name, resolver, seen, extended)?);
+                    let (m, p) = body(expr, target, app, by_name, resolver, seen, extended, hook_includes, resolved)?;
+                    methods.extend(m);
+                    pure_mixin &= p;
                     if matches!(&*expr.node, ExprNode::Return { .. }) { break; }
                 },
-                ExprNode::Return { value } => return body(value, target, app, by_name, resolver, seen, extended),
+                ExprNode::Return { value } => return body(value, target, app, by_name, resolver, seen, extended, hook_includes, resolved),
                 ExprNode::Lit { .. } => {},
                 // `raise Error, "…" unless defined?(base::VERSION)`: a guard installs nothing on the paths that go on.
                 ExprNode::If { then_branch, else_branch, .. } if raises_or_nothing(then_branch) && raises_or_nothing(else_branch) => {},
@@ -10171,37 +10199,83 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
                     if method.as_str() == "define_singleton_method" && block.is_some() && args.len() == 1 {
                         let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*args[0].node else { return None };
                         methods.insert(value.clone());
+                        pure_mixin = false;
                     } else if matches!(method.as_str(), "include" | "extend") && block.is_none() {
                         let mut modules = Vec::new();
                         for arg in args {
                             let ExprNode::Const { path } = &*arg.node else { return None };
                             modules.push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
                         }
-                        if method.as_str() == "extend" { extended.extend(modules.iter().cloned()); }
-                        methods.extend(hook_methods(&modules, if method.as_str() == "include" { "included" } else { "extended" }, app, by_name, resolver, seen, extended));
+                        if method.as_str() == "extend" {
+                            extended.extend(modules.iter().cloned());
+                        } else {
+                            hook_includes.extend(modules.iter().cloned());
+                        }
+                        let (m, p) = hook_methods(
+                            &modules,
+                            if method.as_str() == "include" { "included" } else { "extended" },
+                            app,
+                            by_name,
+                            resolver,
+                            seen,
+                            extended,
+                            hook_includes,
+                            resolved,
+                        );
+                        methods.extend(m);
+                        pure_mixin &= p;
                     } else { return None; }
                 },
                 _ => return None,
             }
-            Some(methods)
+            Some((methods, pure_mixin))
         }
         let mut methods = crate::det::HashSet::default();
+        let mut all_pure = true;
         for id in includes {
             if !seen.insert((id.clone(), hook.to_owned())) { continue; }
             // A plain inclusion does not copy another module's singleton
             // hook. Follow only explicit registration on the hook target.
-            if let Some(method) = by_name.get(id).into_iter().flatten().rev()
+            let matching: Vec<_> = by_name.get(id).into_iter().flatten().rev()
                 .flat_map(|class| class.methods.iter().rev())
-                .find(|method| method.receiver == MethodReceiver::Class && method.name.as_str() == hook && method.params.len() == 1)
-            {
+                .filter(|method| method.receiver == MethodReceiver::Class && method.name.as_str() == hook)
+                .collect();
+            let Some(&method) = matching.first() else { continue };
+            if method.params.len() == 1 {
                 let mut found = Vec::new();
-                if let Some(installed) = body(&method.body, &method.params[0].name, app, by_name, resolver, seen, &mut found) {
-                    methods.extend(installed);
+                let mut found_inc = Vec::new();
+                let mut sub_resolved = crate::det::HashSet::default();
+                if let Some((installed, body_pure)) = body(
+                    &method.body,
+                    &method.params[0].name,
+                    app,
+                    by_name,
+                    resolver,
+                    seen,
+                    &mut found,
+                    &mut found_inc,
+                    &mut sub_resolved,
+                ) {
+                    methods.extend(installed.iter().cloned());
                     extended.extend(found);
+                    hook_includes.extend(found_inc);
+                    resolved.extend(sub_resolved);
+                    let simple_sig = matching.len() == 1
+                        && method.params[0].default.is_none()
+                        && method.block_param.is_none();
+                    if body_pure && installed.is_empty() && simple_sig {
+                        resolved.insert((id.clone(), method.name_span));
+                    } else {
+                        all_pure = false;
+                    }
+                } else {
+                    all_pure = false;
                 }
+            } else {
+                all_pure = false;
             }
         }
-        methods
+        (methods, all_pure)
     }
     let declarations = app.models.iter().map(|model| {
         let exprs = model.body.iter().filter_map(|item| match item { ModelBodyItem::Unknown { expr, .. } => Some(expr), _ => None });
@@ -10231,16 +10305,41 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
     let by_name = crate::ingest::library_classes_by_name(app);
     for (id, mut includes, extensions) in declarations {
         let mut hooked = Vec::new();
-        let mut installed = hook_methods(&includes, "included", app, &by_name, resolver, &mut crate::det::HashSet::default(), &mut hooked);
-        installed.extend(hook_methods(&extensions, "extended", app, &by_name, resolver, &mut crate::det::HashSet::default(), &mut hooked));
+        let mut hook_inc = Vec::new();
+        let mut resolved = crate::det::HashSet::default();
+        let (mut installed, _) = hook_methods(
+            &includes,
+            "included",
+            app,
+            &by_name,
+            resolver,
+            &mut crate::det::HashSet::default(),
+            &mut hooked,
+            &mut hook_inc,
+            &mut resolved,
+        );
+        let (ext_installed, _) = hook_methods(
+            &extensions,
+            "extended",
+            app,
+            &by_name,
+            resolver,
+            &mut crate::det::HashSet::default(),
+            &mut hooked,
+            &mut hook_inc,
+            &mut resolved,
+        );
+        installed.extend(ext_installed);
         includes.extend(extensions.iter().cloned());
+        includes.extend(hooked.iter().cloned());
+        includes.extend(hook_inc.iter().cloned());
         let info = classes.entry(id).or_default();
         info.class_method_extensions.extend(extensions);
         for module in hooked {
             if !info.hook_extensions.contains(&module) { info.hook_extensions.push(module); }
         }
         info.class_side_hook_methods.extend(installed);
-        info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook(&includes, app, &by_name).is_some();
+        info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook_excluding(&includes, app, &by_name, &resolved).is_some();
     }
 }
 

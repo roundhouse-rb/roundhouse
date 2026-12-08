@@ -855,3 +855,70 @@ fn nested_fields_for_subclass_inherits_belongs_to_through_library_classes() { su
 fn nested_fields_for_subclass_uses_own_association_target() { subclass_nested_association_case("override"); }
 #[test]
 fn nested_fields_for_subclass_unknown_override_stays_unresolved() { subclass_nested_association_case("unknown_override"); }
+
+#[test]
+fn included_hook_pure_extend_preserves_model_validate() {
+    let mixin = "module AuditStyle\n  def self.included(base)\n    base.extend ClassMethods\n  end\n  module ClassMethods\n    def audited_marker\n      true\n    end\n  end\nend\n";
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  include AuditStyle\nend\n";
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil? || name.empty?\n  end\nend\n";
+    let check = r#"
+bad = Category.new(name: "")
+raise "expected invalid" if bad.valid?
+good = Category.new(name: "ok")
+raise "expected valid" unless good.valid?
+"#;
+    let (_, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("app/models/audit_style.rb", mixin)
+        .write("app/models/application_record.rb", base)
+        .write("app/models/category.rb", category)
+        .emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "pure base.extend(ClassMethods) hook must not decline model validate: {errors:?}");
+    emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("app/models/audit_style.rb", mixin)
+        .write("app/models/application_record.rb", base)
+        .write("app/models/category.rb", category)
+        .run_ruby(check)
+        .assert_passes();
+}
+
+#[test]
+fn included_hook_extending_validate_override_still_declines_validate() {
+    let mixin = "module CustomValidateStyle\n  def self.included(base)\n    base.extend ClassMethods\n  end\n  module ClassMethods\n    def validate(*args)\n      @recorded = args\n    end\n  end\nend\n";
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  include CustomValidateStyle\nend\n";
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil?\n  end\nend\n";
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("app/models/custom_validate_style.rb", mixin),
+        ("app/models/application_record.rb", base),
+        ("app/models/category.rb", category),
+    ].into_iter().map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec())).collect();
+    let app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    let model = app.models.iter().find(|m| m.name.0.as_str() == "Category").unwrap();
+    assert_eq!(
+        model.validations().count(),
+        0,
+        "hook-extended ClassMethods overriding validate must still decline ActiveModel validate"
+    );
+}
+
+#[test]
+fn included_hook_extending_missing_module_keeps_validate_ownership_unknown() {
+    let mixin = "module MissingExtendStyle\n  def self.included(base)\n    base.extend ExternalClassMethods\n  end\nend\n";
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  include MissingExtendStyle\nend\n";
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil?\n  end\nend\n";
+    let (_, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("app/models/missing_extend_style.rb", mixin)
+        .write("app/models/application_record.rb", base)
+        .write("app/models/category.rb", category)
+        .emit(BuildTarget::Ruby);
+    assert!(
+        errors.iter().any(|e| e.contains("`validate` in the body of `Category` is not modelled")),
+        "hook extending an absent module must keep ownership unknown and decline model validate: {errors:?}"
+    );
+}

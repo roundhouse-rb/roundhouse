@@ -125,6 +125,28 @@ pub(super) fn rewrite_predicates(
                         empty_call
                     };
                 }
+                // `x.presence` in template statements (`<% chosen = typed[:mode].presence || "app" %>`)
+                // and conditions: `walker::rewrite_helpers_in_expr` grounds `<%= ... %>` outputs,
+                // while `<% ... %>` assignments and `if` conditions pass through here.
+                "presence" => {
+                    let mut call = Expr::new(
+                        cond.span,
+                        ExprNode::Send {
+                            recv: Some(Expr::new(
+                                cond.span,
+                                ExprNode::Const {
+                                    path: vec![crate::ident::Symbol::from("ActiveSupport")],
+                                },
+                            )),
+                            method: crate::ident::Symbol::from("presence"),
+                            args: vec![rewritten_recv],
+                            block: None,
+                            parenthesized: true,
+                        },
+                    );
+                    call.ty = cond.ty.clone();
+                    return call;
+                }
                 "any?" => {
                     let empty_call = send(
                         Some(rewritten_recv.clone()),

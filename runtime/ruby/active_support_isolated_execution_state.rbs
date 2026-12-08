@@ -1,7 +1,8 @@
 module ActiveSupport
   module IsolatedExecutionState
+    def self.normalize_key: (String | Symbol key) -> String
     def self.[]: (String | Symbol key) -> untyped
     def self.[]=: (String | Symbol key, untyped value) -> untyped
-    def self.state: () -> Hash[Symbol, untyped]
+    def self.state: () -> Hash[String, untyped]
   end
 end

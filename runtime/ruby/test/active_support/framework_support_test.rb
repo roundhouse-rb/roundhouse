@@ -13,6 +13,16 @@ class FrameworkSupportTest < Minitest::Test
     assert_nil other
   end
 
+  def test_isolated_execution_state_keeps_symbol_and_string_keys_distinct
+    ActiveSupport::IsolatedExecutionState["slot"] = "from_str"
+    ActiveSupport::IsolatedExecutionState[:slot] = "from_sym"
+    assert_equal "from_str", ActiveSupport::IsolatedExecutionState["slot"]
+    assert_equal "from_sym", ActiveSupport::IsolatedExecutionState[:slot]
+    ActiveSupport::IsolatedExecutionState[:slot] = nil
+    assert_nil ActiveSupport::IsolatedExecutionState[:slot]
+    assert_equal "from_str", ActiveSupport::IsolatedExecutionState["slot"]
+  end
+
   def test_notifications_fan_out_and_capture_sql
     seen = []
     subscriber = ActiveSupport::Notifications.subscribe(/demo/) do |name, _, _, _, payload|

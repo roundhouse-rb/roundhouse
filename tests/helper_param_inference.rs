@@ -361,3 +361,52 @@ fn a_singleton_only_helper_does_not_erase_framework_instance_typing() {
         )), "a singleton definition must not turn String#div into a gradual escape");
     }
 }
+
+#[test]
+fn array_of_arrays_multi_param_block_auto_splats_element_type() {
+    use roundhouse::analyze::{diagnose, Analyzer};
+    use roundhouse::diagnostic::Severity;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    let model = r#"
+class GroupSummary
+  def initialize(label)
+    @label = label
+  end
+
+  def label
+    @label.to_s
+  end
+end
+"#;
+    let controller = r#"
+class ReportsController < ActionController::Base
+  def show
+    pairs = [[GroupSummary.new("A"), [1, 2]], [GroupSummary.new("B"), [3]]]
+    @labels = pairs.map { |group, _rows| group.label }
+    @sizes = pairs.map { |pair| pair.length }
+  end
+end
+"#;
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/models/group_summary.rb", model),
+        ("app/controllers/reports_controller.rb", controller),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "pairs.map {{ |group, rows| group.label }} must destructure Array elements: {errors:?}"
+    );
+}

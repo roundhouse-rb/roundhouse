@@ -697,11 +697,19 @@ impl<'a> BodyTyper<'a> {
         // not splat: `row` is the whole Array there (CRuby 4.0.7).
         let strict_lambda = matches!(block.hint(), Some(crate::expr::IrHint::StrictLambdaBlock));
         if !strict_lambda && param_tys.len() == 1 && (params.len() >= 2 || (params.len() == 1 && splats)) {
-            match &param_tys[0] {
+            let single = &param_tys[0];
+            let unwrapped = super::narrowing::remove_nil(single);
+            let nilable = &unwrapped != single;
+            let with_nil = |ty: Ty| if nilable { union_of(ty, Ty::Nil) } else { ty };
+            match unwrapped {
                 Ty::Tuple { elems } => {
-                    param_tys = (0..params.len()).map(|i| elems.get(i).cloned().unwrap_or(Ty::Nil)).collect();
+                    param_tys = (0..params.len())
+                        .map(|i| with_nil(elems.get(i).cloned().unwrap_or(Ty::Nil)))
+                        .collect();
                 }
-                Ty::Array { elem } => param_tys = vec![(**elem).clone(); params.len()],
+                Ty::Array { elem } => {
+                    param_tys = vec![with_nil((*elem).clone()); params.len()];
+                }
                 _ => {}
             }
         }

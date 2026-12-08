@@ -2178,11 +2178,16 @@ struct ConstTaint {
     top_level: crate::det::HashSet<usize>,
     top_writes: crate::det::HashMap<String, usize>,
     tainted: crate::det::HashSet<String>,
-    /// `ALIAS = MODES` / `ALIAS = MODES.freeze` (any constant the
-    /// right-hand side reads): the two may be one object, so a mutation
-    /// through either taints both.
+    /// `ALIAS = MODES` / `ALIAS = MODES.freeze` (any constant whose object
+    /// the right-hand side may share): the two may be one object, so a
+    /// mutation through either taints both.
     aliases: Vec<(String, String)>,
+    /// `(source, target)` for constants read only to derive a fresh value
+    /// (`DESCRIPTION = "up to #{MAX}"`, `COUNT = MODES.size`): tainting
+    /// `source` taints `target`, while mutating `target` cannot reach `source`.
+    derived: Vec<(String, String)>,
     snapshot_aliases: Vec<(String, String)>,
+    snapshot_derived: Vec<(String, String)>,
     /// The constants a [`REFLECTION_METHODS`] call's receiver chain is
     /// rooted at (`Rule.const_set`): owners whose constants it may replace.
     reflected: crate::det::HashSet<String>,
@@ -2297,23 +2302,180 @@ fn dispatched_named_constant_write(call: &ruby_prism::CallNode<'_>) -> Option<St
     symbol_value(name).or_else(|| string_value(name))
 }
 
-/// Every constant a node reads, at any depth.
-fn constant_reads(node: &Node<'_>) -> Vec<String> {
-    struct Reads(Vec<String>);
+/// Methods whose return value is a fresh scalar or copied String that
+/// never shares a mutable object or element with its receiver or arguments.
+/// A constant read inside a call to one of these (or inside a string/regex
+/// interpolation) feeds a one-way dependency (`source -> target`), not a
+/// bidirectional mutable alias.
+const VALUE_COPY_METHODS: &[&str] = &[
+    "join", "to_s", "to_sym", "to_i", "to_f", "size", "length", "count", "sum", "inspect",
+    "include?", "member?", "key?", "any?", "all?", "none?", "empty?", "nil?", "frozen?", "is_a?",
+    "==", "!=", "<", "<=", ">", ">=", "<=>",
+];
+
+/// Methods that a dynamic `send`/`public_send`/`__send__` call could invoke to
+/// define, remove, read reflectively, or eval constants on an owner.
+const REFLECTION_TARGETS: &[&str] = &[
+    "const_set", "remove_const", "const_get", "send", "__send__", "public_send",
+    "class_eval", "module_eval", "class_exec", "module_exec", "instance_eval", "instance_exec",
+    "eval", "binding", "autoload",
+];
+
+/// True when a `send` / `__send__` / `public_send` call is proven unable to
+/// invoke any constant-reflecting or eval method on its receiver:
+/// - Its first argument is a literal Symbol/String not in [`REFLECTION_TARGETS`].
+/// - Its first argument is an interpolated Symbol/String whose static literal
+///   segments cannot match any name in [`REFLECTION_TARGETS`] (e.g. `:"#{k}="`).
+/// - It is a 1-argument, blockless, receiverless `public_send(name)` inside an
+///   instance method of a `class`: `self` is an instance (not a `Module`/`Class`)
+///   and a 0-arg public call on an instance cannot invoke `const_set`,
+///   `remove_const`, `class_eval`, `eval`, `binding`, or `instance_eval(code)`.
+pub(super) fn send_cannot_reflect(
+    call: &ruby_prism::CallNode<'_>,
+    in_class_instance_method: bool,
+) -> bool {
+    let method = constant_id_str(&call.name());
+    if !matches!(method.as_ref(), "send" | "__send__" | "public_send") {
+        return false;
+    }
+    let args: Vec<Node<'_>> = call
+        .arguments()
+        .map(|a| a.arguments().iter().collect())
+        .unwrap_or_default();
+    if let Some(first) = args.first() {
+        if let Some(target) = symbol_value(first).or_else(|| string_value(first)) {
+            return !REFLECTION_TARGETS.contains(&target.as_str());
+        }
+        let interp_parts: Option<Vec<Node<'_>>> = first
+            .as_interpolated_symbol_node()
+            .map(|n| n.parts().iter().collect())
+            .or_else(|| first.as_interpolated_string_node().map(|n| n.parts().iter().collect()));
+        if let Some(parts) = interp_parts {
+            if parts_cannot_match_reflection_target(&parts) {
+                return true;
+            }
+        }
+    }
+    if in_class_instance_method
+        && method == "public_send"
+        && call.block().is_none()
+        && args.len() == 1
+        && args[0].as_splat_node().is_none()
+        && args[0].as_block_argument_node().is_none()
+    {
+        return true;
+    }
+    false
+}
+
+fn parts_cannot_match_reflection_target(parts: &[Node<'_>]) -> bool {
+    let mut chunks: Vec<(usize, String)> = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if let Some(s) = part.as_string_node() {
+            chunks.push((idx, String::from_utf8_lossy(s.unescaped()).into_owned()));
+        }
+    }
+    if chunks.is_empty() {
+        return false;
+    }
+    let last_idx = parts.len() - 1;
+    let matches_target = |target: &str| -> bool {
+        if parts.len() == 1 {
+            return target == chunks[0].1;
+        }
+        let mut cursor = 0usize;
+        for (idx, chunk) in &chunks {
+            if *idx == 0 {
+                if !target.starts_with(chunk.as_str()) {
+                    return false;
+                }
+                cursor = chunk.len();
+            } else if *idx == last_idx {
+                if !target[cursor..].ends_with(chunk.as_str()) {
+                    return false;
+                }
+            } else {
+                let Some(pos) = target[cursor..].find(chunk.as_str()) else {
+                    return false;
+                };
+                cursor += pos + chunk.len();
+            }
+        }
+        true
+    };
+    !REFLECTION_TARGETS.iter().any(|t| matches_target(t))
+}
+
+/// Constants a constant-write RHS reads, split into:
+/// - `aliased`: constants whose mutable object or elements may be shared with
+///   the LHS (`ALIAS = MODES`, `WRAP = [MODES]`) — bidirectional taint.
+/// - `derived`: constants read only inside string/regex interpolation or a
+///   [`VALUE_COPY_METHODS`] call (`DESC = "max #{LIMIT}"`, `N = MODES.size`) —
+///   one-way `source -> target` taint only.
+///
+/// For a plain constant path (`Catalog::KINDS`), only the leaf constant
+/// (`KINDS`) is recorded: the namespace prefix (`Catalog`) is a scope, not
+/// the value being aliased.
+fn constant_reads_classified(node: &Node<'_>) -> (Vec<String>, Vec<String>) {
+    struct Reads {
+        aliased: Vec<String>,
+        derived: Vec<String>,
+        derived_only: bool,
+    }
+    impl Reads {
+        fn push(&mut self, name: String) {
+            if self.derived_only {
+                self.derived.push(name);
+            } else {
+                self.aliased.push(name);
+            }
+        }
+    }
     impl<'pr> ruby_prism::Visit<'pr> for Reads {
         fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
-            self.0.push(constant_id_str(&node.name()).to_string());
+            self.push(constant_id_str(&node.name()).to_string());
         }
         fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
             if let Some(name) = node.name() {
-                self.0.push(constant_id_str(&name).to_string());
+                self.push(constant_id_str(&name).to_string());
             }
-            ruby_prism::visit_constant_path_node(self, node);
+            // Only descend into non-static parent expressions (`foo(BAR)::BAZ`);
+            // a plain namespace chain (`Catalog::KINDS`) is a lookup scope.
+            if enum_constants::EnumConstants::path(&node.as_node()).is_none() {
+                if let Some(parent) = node.parent() {
+                    ruby_prism::Visit::visit(self, &parent);
+                }
+            }
+        }
+        fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
+            let prev = self.derived_only;
+            self.derived_only = true;
+            ruby_prism::visit_interpolated_string_node(self, node);
+            self.derived_only = prev;
+        }
+        fn visit_interpolated_regular_expression_node(
+            &mut self,
+            node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
+        ) {
+            let prev = self.derived_only;
+            self.derived_only = true;
+            ruby_prism::visit_interpolated_regular_expression_node(self, node);
+            self.derived_only = prev;
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if VALUE_COPY_METHODS.contains(&constant_id_str(&node.name()).as_ref()) {
+                let prev = self.derived_only;
+                self.derived_only = true;
+                ruby_prism::visit_call_node(self, node);
+                self.derived_only = prev;
+            } else {
+                ruby_prism::visit_call_node(self, node);
+            }
         }
     }
-    let mut reads = Reads(Vec::new());
+    let mut reads = Reads { aliased: Vec::new(), derived: Vec::new(), derived_only: false };
     ruby_prism::Visit::visit(&mut reads, node);
-    reads.0
+    (reads.aliased, reads.derived)
 }
 
 impl ConstTaint {
@@ -2332,7 +2494,9 @@ impl ConstTaint {
             top_writes: Default::default(),
             tainted: Default::default(),
             aliases: Vec::new(),
+            derived: Vec::new(),
             snapshot_aliases: Vec::new(),
+            snapshot_derived: Vec::new(),
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
@@ -2340,9 +2504,9 @@ impl ConstTaint {
         for stmt in stmts {
             ruby_prism::Visit::visit(&mut scan, stmt);
         }
-        let ConstTaint { top_writes, mut tainted, aliases, .. } = scan;
+        let ConstTaint { top_writes, mut tainted, aliases, derived, .. } = scan;
         tainted.extend(top_writes.into_iter().filter(|(_, n)| *n > 1).map(|(name, _)| name));
-        Self::alias_closure(&mut tainted, &aliases);
+        Self::alias_closure(&mut tainted, &aliases, &derived);
         tainted
     }
 
@@ -2355,61 +2519,85 @@ impl ConstTaint {
     fn scan_tree(
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
-    ) -> (crate::det::HashSet<String>, crate::det::HashSet<String>, crate::det::HashSet<String>, Vec<(String, String)>) {
+    ) -> (
+        crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        Vec<(String, String)>,
+        Vec<(String, String)>,
+    ) {
         let mut scan = ConstTaint {
             proven_reads: Default::default(),
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
             aliases: Vec::new(),
+            derived: Vec::new(),
             snapshot_aliases: Vec::new(),
+            snapshot_derived: Vec::new(),
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
         };
         ruby_prism::Visit::visit(&mut scan, root);
-        let ConstTaint { mut tainted, aliases, snapshot_aliases, reflected, named_writes, .. } = scan;
+        let ConstTaint {
+            mut tainted,
+            aliases,
+            derived,
+            snapshot_aliases,
+            snapshot_derived,
+            reflected,
+            named_writes,
+            ..
+        } = scan;
         let mut snapshot_taint = tainted.clone();
         snapshot_taint.extend(named_writes);
-        Self::alias_closure(&mut tainted, &aliases);
-        (tainted, reflected, snapshot_taint, snapshot_aliases)
+        Self::alias_closure(&mut tainted, &aliases, &derived);
+        (tainted, reflected, snapshot_taint, snapshot_aliases, snapshot_derived)
     }
 
     /// The names a source that runs at boot may leave with another value:
     /// the constants it writes outside `direct_writes`, mutates or lets a
     /// variable hold, and each constant a `const_set` / `remove_const`
-    /// names; with its alias edges (`ALIAS = KINDS`), left unclosed. A call on an owner (`Gadget.count`, `Vendor::Gadget.class_eval`)
+    /// names; with its alias edges (`ALIAS = KINDS`) and derived edges,
+    /// left unclosed. A call on an owner (`Gadget.count`, `Vendor::Gadget.class_eval`)
     /// is not a write to one of its constants: a mutation inside the
     /// block is scanned on its own.
     pub(super) fn scan_boot(
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
         namespaces: crate::det::HashSet<String>,
-    ) -> (crate::det::HashSet<String>, Vec<(String, String)>) {
+    ) -> (crate::det::HashSet<String>, Vec<(String, String)>, Vec<(String, String)>) {
         let mut scan = ConstTaint {
             proven_reads: Default::default(),
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
             aliases: Vec::new(),
+            derived: Vec::new(),
             snapshot_aliases: Vec::new(),
+            snapshot_derived: Vec::new(),
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: Some(namespaces),
         };
         ruby_prism::Visit::visit(&mut scan, root);
-        let ConstTaint { mut tainted, aliases, named_writes, .. } = scan;
+        let ConstTaint { mut tainted, aliases, derived, named_writes, .. } = scan;
         tainted.extend(named_writes);
         // Unclosed: an alias one boot source writes and another mutates
         // through is one object, so the caller closes over every boot
         // source's edges together (`EnumConstants::finish`).
-        (tainted, aliases)
+        (tainted, aliases, derived)
     }
 
-    /// [`Self::alias_closure`] for a caller that collects taints and alias
-    /// edges from several sources before closing them.
-    pub(super) fn close_aliases(tainted: &mut crate::det::HashSet<String>, aliases: &[(String, String)]) {
-        Self::alias_closure(tainted, aliases);
+    /// [`Self::alias_closure`] for a caller that collects taints, alias edges,
+    /// and derived edges from several sources before closing them.
+    pub(super) fn close_aliases(
+        tainted: &mut crate::det::HashSet<String>,
+        aliases: &[(String, String)],
+        derived: &[(String, String)],
+    ) {
+        Self::alias_closure(tainted, aliases, derived);
     }
 
     /// Whether a boot source's receiver chain (`Gadget.count`,
@@ -2431,14 +2619,24 @@ impl ConstTaint {
         }
     }
 
-    fn alias_closure(tainted: &mut crate::det::HashSet<String>, aliases: &[(String, String)]) {
-        // Across alias edges, both ways, until nothing changes.
+    fn alias_closure(
+        tainted: &mut crate::det::HashSet<String>,
+        aliases: &[(String, String)],
+        derived: &[(String, String)],
+    ) {
+        // Across alias edges both ways, and derived edges source -> target,
+        // until nothing changes.
         loop {
             let before = tainted.len();
             for (a, b) in aliases {
                 if tainted.contains(a) || tainted.contains(b) {
                     tainted.insert(a.clone());
                     tainted.insert(b.clone());
+                }
+            }
+            for (source, target) in derived {
+                if tainted.contains(source) {
+                    tainted.insert(target.clone());
                 }
             }
             if tainted.len() == before {
@@ -2471,8 +2669,12 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
         if self.top_level.contains(&node.location().start_offset()) {
             // `NAME = Ractor.make_shareable(value)` is `value`, frozen: it aliases what `value` reads, not `Ractor`.
             let value = make_shareable_value(&node.value()).unwrap_or_else(|| node.value());
-            for read in constant_reads(&value) {
-                self.aliases.push((name.clone(), read));
+            let (aliased, derived) = constant_reads_classified(&value);
+            for read in &aliased {
+                self.aliases.push((name.clone(), read.clone()));
+            }
+            for read in &derived {
+                self.derived.push((read.clone(), name.clone()));
             }
             // The keys array does not alias the enum's namespace, so namespace
             // mutation must not taint a snapshot through that alias.
@@ -2487,7 +2689,10 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
                 }
             }
             if !fresh_keys(&value) {
-                self.snapshot_aliases.extend(constant_reads(&value).into_iter().map(|read| (name.clone(), read)));
+                self.snapshot_aliases
+                    .extend(aliased.into_iter().map(|read| (name.clone(), read)));
+                self.snapshot_derived
+                    .extend(derived.into_iter().map(|read| (read, name.clone())));
             }
             *self.top_writes.entry(name).or_default() += 1;
         } else {
@@ -2555,7 +2760,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
                     self.tainted.insert(root);
                 }
             }
-            if REFLECTION_METHODS.contains(&method.as_ref()) {
+            if REFLECTION_METHODS.contains(&method.as_ref()) && !send_cannot_reflect(node, false) {
                 if let Some(root) = chain_root(&recv) {
                     // `Object.const_set(:Name, …)` defines or replaces the
                     // one top-level `Name`, not every owner.

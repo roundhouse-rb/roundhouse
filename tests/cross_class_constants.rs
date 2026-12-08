@@ -379,3 +379,148 @@ end
     assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
     assert!(matches!(rules(&app, "Widget", "name").as_slice(), [ValidationRule::Format { pattern, .. }] if pattern == r"\A[a-z]+\z"));
 }
+
+/// Interpolating another owner's constant into a constant description or schema
+/// (while calling methods on the owner class in the same file) must neither
+/// treat the namespace prefix (`Rule`) as an alias nor propagate mutations of
+/// the derived string backwards to `Rule::TEXT_SIZE_LIMIT`.
+#[test]
+fn namespace_prefix_and_derived_strings_do_not_taint_source_constants() {
+    let (app, gaps) = ingest(&[
+        ("app/models/rule.rb", RULE),
+        ("app/models/fasp.rb", FASP),
+        (
+            "app/services/describe_tool.rb",
+            "class DescribeTool
+  DESCRIPTION = \"up to #{Rule::TEXT_SIZE_LIMIT} chars, categories: #{Fasp::DATA_CATEGORIES.join(', ')}\".freeze
+  MUTATED = \"limit is #{Rule::TEXT_SIZE_LIMIT}\"
+  INPUT_SCHEMA = { description: \"max #{Rule::TEXT_SIZE_LIMIT}\" }.freeze
+
+  def call
+    MUTATED << '!'
+    schema = INPUT_SCHEMA
+    Rule.where(text: schema[:description]).first
+  end
+end
+",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord
+  validates :text, length: { maximum: Rule::TEXT_SIZE_LIMIT }
+  validates :category, inclusion: { in: Fasp::DATA_CATEGORIES }
+end
+",
+        ),
+    ]);
+    assert!(matches!(rules(&app, "Widget", "text").as_slice(), [ValidationRule::Length { max: Some(300), .. }]), "{gaps:?}");
+    assert!(matches!(rules(&app, "Widget", "category").as_slice(), [ValidationRule::Inclusion { .. }]), "{gaps:?}");
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+}
+
+/// Forward propagation through derived constants still holds: if `Kinds::ALL`
+/// is mutated, a derived constant built from it is also tainted.
+#[test]
+fn taint_still_propagates_forward_through_derived_constants() {
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/kinds.rb",
+            "module Kinds
+  PAT = '[a-z]+'
+  RE = /\\A#{PAT}\\z/
+  def self.break_it
+    PAT << '0-9'
+  end
+end
+",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord
+  validates :name, format: { with: Kinds::RE }
+end
+",
+        ),
+    ]);
+    assert!(rules(&app, "Widget", "name").is_empty(), "{:?}", rules(&app, "Widget", "name"));
+    assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":name,")), "{gaps:?}");
+}
+
+/// Non-reflecting `public_send` / `send` calls on an owner (literal non-reflection
+/// target, interpolated setter `:"#{k}="`, or 1-arg blockless `public_send(field)`
+/// inside a class's instance method) do not mark the owner as reflected, while
+/// dynamic multi-arg `send`/`public_send` or module-level `public_send` still do.
+#[test]
+fn safe_send_calls_keep_owner_constants_folding_while_dynamic_reflection_blocks() {
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/safe_owner.rb",
+            "class SafeOwner
+  LIMIT = 42
+  FIELDS = %w[a b].freeze
+
+  def snapshot
+    FIELDS.index_with { |f| public_send(f) }
+  end
+
+  def assign(key, value)
+    public_send(:\"#{key}=\", value)
+    send(:helper_only)
+  end
+
+  private
+
+  def helper_only; end
+end
+",
+        ),
+        (
+            "app/models/risky_class_method.rb",
+            "class RiskyClassMethod
+  LIMIT = 10
+  def self.dispatch(name, *args)
+    send(name, *args)
+  end
+end
+",
+        ),
+        (
+            "app/models/risky_module.rb",
+            "module RiskyModule
+  LIMIT = 10
+  def read_field(name)
+    public_send(name)
+  end
+end
+",
+        ),
+        (
+            "app/models/risky_instance_multi_arg.rb",
+            "class RiskyInstanceMultiArg
+  LIMIT = 10
+  def call_it(name, code)
+    public_send(name, code)
+  end
+end
+",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord
+  validates :text, length: { maximum: SafeOwner::LIMIT }
+  validates :name, length: { maximum: RiskyClassMethod::LIMIT }
+  validates :kind, length: { maximum: RiskyModule::LIMIT }
+  validates :mode, length: { maximum: RiskyInstanceMultiArg::LIMIT }
+end
+",
+        ),
+    ]);
+    assert!(
+        matches!(rules(&app, "Widget", "text").as_slice(), [ValidationRule::Length { max: Some(42), .. }]),
+        "SafeOwner::LIMIT must fold: {gaps:?}"
+    );
+    for attr in ["name", "kind", "mode"] {
+        assert!(rules(&app, "Widget", attr).is_empty(), "{attr} must stay refused: {:?}", rules(&app, "Widget", attr));
+        assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(&format!(":{attr},"))), "{attr}: {gaps:?}");
+    }
+}

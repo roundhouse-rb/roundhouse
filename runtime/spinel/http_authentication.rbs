@@ -19,5 +19,11 @@ module ActionController
     def self.unquote: (String value) -> String
     def self.basic?: (String header) -> bool
     def self.basic_credentials: (String header) -> Array[String]
+
+    module Basic
+      def self.user_name_and_password: (untyped request) -> Array[String]
+      def self.decode_credentials: (untyped request) -> String
+      def self.encode_credentials: (String user_name, String password) -> String
+    end
   end
 end

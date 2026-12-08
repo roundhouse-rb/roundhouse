@@ -327,5 +327,11 @@ module Turbo
       end
       Broadcasts.record(action: :remove, stream: stream, target: target, html: "", attributes: attributes)
     end
+
+    def self.broadcast_refresh_to(*streamables, request_id: nil)
+      stream = streamables.map { |s| s.to_s }.join(":")
+      attrs = request_id.nil? ? "" : %( request-id="#{request_id}")
+      Broadcasts.record(action: :refresh, stream: stream, target: "", html: "", attributes: attrs)
+    end
   end
 end

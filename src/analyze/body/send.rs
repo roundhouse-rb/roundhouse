@@ -2657,6 +2657,22 @@ impl<'a> BodyTyper<'a> {
                         _ => {}
                     }
                 }
+                if method.as_str() == "try_convert" && id.0.as_str() == "Array" {
+                    return Ty::Union {
+                        variants: vec![
+                            Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
+                            Ty::Nil,
+                        ]
+                        .into(),
+                    };
+                }
+                if matches!(method.as_str(), "create" | "open") && id.0.as_str() == "Tempfile" {
+                    if let Some(ret) = block_ret {
+                        if !matches!(ret, Ty::Var { .. }) {
+                            return ret.clone();
+                        }
+                    }
+                }
                 // Module/Class introspection built-ins — fall through
                 // when no user-defined method shadows them. `name` on
                 // a class returns the class's name as String;

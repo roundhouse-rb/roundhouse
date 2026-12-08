@@ -370,6 +370,31 @@ pub const GEM_CATALOG: &[GemClass] = &[
         class_methods: &[("parse", GemTy::Untyped)],
         instance_methods: &[],
     },
+    GemClass {
+        name: "Nokogiri::HTML::DocumentFragment",
+        class_methods: &[("parse", GemTy::Untyped)],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "Nokogiri::XML::Node",
+        class_methods: &[("new", GemTy::Untyped)],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "Nokogiri::XML::Text",
+        class_methods: &[("new", GemTy::Untyped)],
+        instance_methods: &[],
+    },
+    // marcel — ActiveStorage's MIME type detector (`Marcel::MimeType.for(io, name: ...)`).
+    GemClass {
+        name: "Marcel::MimeType",
+        class_methods: &[
+            ("for", GemTy::Str),
+            ("for_declared_type", GemTy::Str),
+            ("for_extension", GemTy::Str),
+        ],
+        instance_methods: &[],
+    },
     // pdf-reader — PDF metadata/text extraction.
     GemClass {
         name: "PDF::Reader",

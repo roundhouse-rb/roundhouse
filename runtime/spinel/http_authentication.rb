@@ -167,5 +167,19 @@ module ActionController
       return [decoded, ""] if at.nil?
       [decoded[0, at].to_s, decoded[at + 1, decoded.length].to_s]
     end
+
+    module Basic
+      def self.user_name_and_password(request)
+        HttpAuthentication.basic_credentials(request.authorization.to_s)
+      end
+
+      def self.decode_credentials(request)
+        Base64.decode64(request.authorization.to_s.split(" ", 2)[1].to_s)
+      end
+
+      def self.encode_credentials(user_name, password)
+        "Basic #{Base64.strict_encode64("#{user_name}:#{password}")}"
+      end
+    end
   end
 end

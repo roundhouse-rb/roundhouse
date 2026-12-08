@@ -537,6 +537,30 @@ module Sentry
   end
 end
 
+# Marcel — ActiveStorage's pure-Ruby MIME detector (`Marcel::MimeType.for`).
+# On the Ruby family `gem_facades.rb` requires the real `marcel` gem; on
+# Spinel this raising façade lets `auto_source_gems` compile the installed
+# pure-Ruby `marcel` gem into the program when the app depends on it directly
+# (same contract as `ROTP`).
+module Marcel
+  class MimeType
+    def self.for(_io = nil, name: nil, extension: nil, declared_type: nil)
+      GemFacade.fail!("Marcel::MimeType.for")
+      "application/octet-stream"
+    end
+
+    def self.for_declared_type(_declared_type)
+      GemFacade.fail!("Marcel::MimeType.for_declared_type")
+      "application/octet-stream"
+    end
+
+    def self.for_extension(_extension)
+      GemFacade.fail!("Marcel::MimeType.for_extension")
+      "application/octet-stream"
+    end
+  end
+end
+
 # OpenTelemetry façade lives in its own file, same reason the swappable
 # ones do (whole-file grain) even though this one never swaps for a real
 # gem on any target — see runtime/ruby/open_telemetry_facade.rb.

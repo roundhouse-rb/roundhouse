@@ -107,6 +107,7 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "mini_profiler",
     "rest-client",
     "elastic_apm",
+    "marcel",
 ];
 
 /// Requires in `GEM_REQUIRES` a tree loads only when `app/` names the
@@ -116,6 +117,7 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
 pub(crate) const DEMAND_REQUIRES: &[(&str, &str)] = &[
     ("faye/websocket", "Faye"), ("eventmachine", "EventMachine"),
     ("rest-client", "RestClient"), ("elastic_apm", "ElasticAPM"),
+    ("marcel", "Marcel"),
     // Not every tree: the gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
     ("sitemap_generator", "SitemapGenerator"),
 ];
@@ -135,7 +137,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 30] = [
+    const RUNTIME_GEMS: [(Marker, &str); 31] = [
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -272,6 +274,10 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // RestClient, the same way.
         (Marker::Constant("RestClient"), "rest-client"),
         (Marker::Constant("ElasticAPM"), "elastic-apm"),
+        // ActiveStorage's MIME detector (`Marcel::MimeType.for`): real gem on
+        // the Ruby family; stub façade on Spinel so direct `gem "marcel"` apps
+        // auto-source the pure-Ruby gem (like `rotp`).
+        (Marker::Constant("Marcel"), "marcel"),
     ];
     &RUNTIME_GEMS
 }

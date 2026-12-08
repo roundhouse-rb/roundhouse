@@ -712,7 +712,12 @@ module Main
 
     begin
       # Not the class name built per request: only a start_processing / process_action listener reads it.
-      processing = ActiveSupport::Notifications.process_listening? ? ActiveSupport::Notifications.start_processing(controller.class.name, matched.action.to_s) : 0.0
+      processing = if ActiveSupport::Notifications.process_listening?
+        route_pattern = (matched.index >= 0 && matched.index < Main.route_table.length) ? Main.route_table[matched.index].pattern : ""
+        ActiveSupport::Notifications.start_processing(controller.class.name, matched.action.to_s, route_pattern)
+      else
+        0.0
+      end
       begin
         controller.process_action(matched.action)
       ensure

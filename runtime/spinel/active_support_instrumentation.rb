@@ -118,10 +118,11 @@ module ActiveSupport
       publish("render_collection.action_view", started, monotonic_now, { identifier: identifier, count: count })
     end
 
-    def self.start_processing(controller, action)
+    def self.start_processing(controller, action, route_pattern = "")
       return 0.0 unless @process_listening
       now = monotonic_now
-      publish("start_processing.action_controller", now, now, { controller: controller, action: action })
+      payload = route_pattern.empty? ? { controller: controller, action: action } : { controller: controller, action: action, route_pattern: route_pattern }
+      publish("start_processing.action_controller", now, now, payload)
       now
     end
 

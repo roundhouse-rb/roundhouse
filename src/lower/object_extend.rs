@@ -48,9 +48,19 @@ const DETAIL: &str = "mixing a module into one live object needs a per-object me
                       table, which no compiled target has; the site raises";
 
 pub fn apply_object_extend_stub(app: &mut App) -> Vec<Diagnostic> {
+    apply_object_extend_stub_for(app, crate::project::BuildTarget::Ruby)
+}
+
+pub fn apply_object_extend_stub_for(
+    app: &mut App,
+    target: crate::project::BuildTarget,
+) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     mark_hook_bases(app);
     lift_fresh_builtin_extends(app);
+    if target == crate::project::BuildTarget::Spinel {
+        lift_net_http_socket_rbuf_fill_extends(app);
+    }
     super::for_each_hook_body(app, &mut |e| stub_sites(e, &mut diags));
     for view in &mut app.views {
         stub_sites(&mut view.body, &mut diags);
@@ -258,6 +268,330 @@ fn fresh_builtin(value: &Expr) -> Option<&'static str> {
             }
         }
         _ => None,
+    }
+}
+
+/// On Spinel, `Net::HTTP` reads directly from `@socket`/`@tls` inside
+/// `wire_receive(n)` rather than through CRuby's `Net::BufferedIO#rbuf_fill`.
+/// When a `Net::HTTP` subclass extends `@socket` with a module whose sole
+/// instance method is a `super`-forwarding `rbuf_fill` hook (e.g. first-byte
+/// telemetry after `connect`), lower `@socket.extend(Mod)` to an instance flag
+/// (`@_rh_rbuf_fill_active`) and synthesize `private def wire_receive(n)` on
+/// the subclass running the hook's body around `super(n)`. Also restates
+/// `Mod#rbuf_fill(...)` to `def rbuf_fill` with `super()` (its CRuby 0-arg
+/// signature) so Spinel's forwarding gate does not refuse the module itself.
+fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
+    fn forwards_only_to_super(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::ForwardArgs => false,
+            ExprNode::Super { args: Some(args) }
+                if args.len() == 1 && matches!(&*args[0].node, ExprNode::ForwardArgs) =>
+            {
+                true
+            }
+            _ => {
+                let mut ok = true;
+                e.node.for_each_child(&mut |c| ok = ok && forwards_only_to_super(c));
+                ok
+            }
+        }
+    }
+
+    fn rewrite_supers(e: &mut Expr, arg_name: Option<&str>) {
+        let forwarded = match &*e.node {
+            ExprNode::Super { args: None } => true,
+            ExprNode::Super { args: Some(args) } => {
+                args.is_empty()
+                    || (args.len() == 1 && matches!(&*args[0].node, ExprNode::ForwardArgs))
+            }
+            _ => false,
+        };
+        if forwarded {
+            let span = e.span;
+            let args = match arg_name {
+                Some(name) => vec![Expr::new(
+                    span,
+                    ExprNode::Var {
+                        id: crate::ident::VarId(0),
+                        name: Symbol::from(name),
+                    },
+                )],
+                None => Vec::new(),
+            };
+            *e.node = ExprNode::Super { args: Some(args) };
+            return;
+        }
+        e.node.for_each_child_mut(&mut |c| rewrite_supers(c, arg_name));
+    }
+
+    fn resolve_module(
+        owner: &str,
+        written: &str,
+        candidates: &crate::det::HashMap<String, MethodDef>,
+    ) -> Option<String> {
+        let mut scope = owner;
+        loop {
+            let candidate = if scope.is_empty() {
+                written.to_string()
+            } else {
+                format!("{scope}::{written}")
+            };
+            if candidates.contains_key(&candidate) {
+                return Some(candidate);
+            }
+            if scope.is_empty() {
+                return None;
+            }
+            scope = scope.rsplit_once("::").map_or("", |(outer, _)| outer);
+        }
+    }
+
+    fn collect_socket_extends(
+        e: &Expr,
+        owner: &str,
+        candidates: &crate::det::HashMap<String, MethodDef>,
+        found: &mut Vec<String>,
+    ) {
+        if let ExprNode::Send {
+            recv: Some(recv),
+            method,
+            args,
+            block: None,
+            ..
+        } = &*e.node
+            && method.as_str() == "extend"
+            && args.len() == 1
+            && matches!(&*recv.node, ExprNode::Ivar { name } if name.as_str() == "socket")
+            && let Some(written) = const_name(&args[0])
+            && let Some(resolved) = resolve_module(owner, &written, candidates)
+        {
+            found.push(resolved);
+            return;
+        }
+        e.node
+            .for_each_child(&mut |c| collect_socket_extends(c, owner, candidates, found));
+    }
+
+    fn rewrite_socket_extends(
+        e: &mut Expr,
+        owner: &str,
+        target_mod: &str,
+        candidates: &crate::det::HashMap<String, MethodDef>,
+        flag: &Symbol,
+    ) -> bool {
+        let mut hit = false;
+        e.node.for_each_child_mut(&mut |c| {
+            if rewrite_socket_extends(c, owner, target_mod, candidates, flag) {
+                hit = true;
+            }
+        });
+        let matched = matches!(
+            &*e.node,
+            ExprNode::Send {
+                recv: Some(recv),
+                method,
+                args,
+                block: None,
+                ..
+            } if method.as_str() == "extend"
+                && args.len() == 1
+                && matches!(&*recv.node, ExprNode::Ivar { name } if name.as_str() == "socket")
+                && const_name(&args[0])
+                    .and_then(|w| resolve_module(owner, &w, candidates))
+                    .is_some_and(|r| r == target_mod)
+        );
+        if matched {
+            let span = e.span;
+            *e = Expr::new(
+                span,
+                ExprNode::Seq {
+                    exprs: vec![
+                        Expr::new(
+                            span,
+                            ExprNode::Assign {
+                                target: LValue::Ivar { name: flag.clone() },
+                                value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }),
+                            },
+                        ),
+                        Expr::new(
+                            span,
+                            ExprNode::Ivar {
+                                name: Symbol::from("socket"),
+                            },
+                        ),
+                    ],
+                },
+            );
+            return true;
+        }
+        hit
+    }
+
+    // Collect candidate modules: sole instance method `rbuf_fill`, no mixin hooks.
+    let mut candidates: crate::det::HashMap<String, MethodDef> = Default::default();
+    for lc in &app.library_classes {
+        if !lc.is_module {
+            continue;
+        }
+        let has_hook = lc.methods.iter().any(|m| {
+            m.receiver == MethodReceiver::Class
+                && matches!(
+                    m.name.as_str(),
+                    "extended" | "extend_object" | "included" | "append_features"
+                )
+        });
+        if has_hook {
+            continue;
+        }
+        let instance_methods: Vec<&MethodDef> = lc
+            .methods
+            .iter()
+            .filter(|m| m.receiver == MethodReceiver::Instance)
+            .collect();
+        if instance_methods.len() != 1 {
+            continue;
+        }
+        let m = instance_methods[0];
+        if m.name.as_str() != "rbuf_fill" || m.has_anonymous_block || m.unsupported_formals.is_some()
+        {
+            continue;
+        }
+        let params_ok = m.params.is_empty() || (m.params.len() == 1 && m.params[0].forwarding);
+        if !params_ok || !forwards_only_to_super(&m.body) {
+            continue;
+        }
+        candidates.insert(lc.name.0.to_string(), m.clone());
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let flag = Symbol::from("_rh_rbuf_fill_active");
+    let mut lowered_modules: HashSet<String> = HashSet::default();
+
+    for lc in &mut app.library_classes {
+        if lc.is_module {
+            continue;
+        }
+        let is_net_http = lc
+            .parent
+            .as_ref()
+            .is_some_and(|p| p.0.as_str().trim_start_matches("::") == "Net::HTTP");
+        if !is_net_http {
+            continue;
+        }
+        if lc
+            .methods
+            .iter()
+            .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "wire_receive")
+        {
+            continue;
+        }
+        let owner = lc.name.0.to_string();
+        let mut found = Vec::new();
+        for m in &lc.methods {
+            if m.receiver == MethodReceiver::Instance {
+                collect_socket_extends(&m.body, &owner, &candidates, &mut found);
+            }
+        }
+        let Some(first_mod) = found.first().cloned() else {
+            continue;
+        };
+        if !found.iter().all(|m| m == &first_mod) {
+            continue;
+        }
+        let Some(rbuf_method) = candidates.get(&first_mod) else {
+            continue;
+        };
+
+        for m in &mut lc.methods {
+            if m.receiver != MethodReceiver::Instance {
+                continue;
+            }
+            let rewrote =
+                rewrite_socket_extends(&mut m.body, &owner, &first_mod, &candidates, &flag);
+            if rewrote && m.name.as_str() == "connect" {
+                let span = m.body.span;
+                let reset = Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: LValue::Ivar { name: flag.clone() },
+                        value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),
+                    },
+                );
+                let prev = std::mem::replace(
+                    &mut m.body,
+                    Expr::new(span, ExprNode::Seq { exprs: Vec::new() }),
+                );
+                let mut exprs = vec![reset];
+                match *prev.node {
+                    ExprNode::Seq { exprs: old } => exprs.extend(old),
+                    other => exprs.push(Expr { node: Box::new(other), ..prev }),
+                }
+                m.body = Expr::new(span, ExprNode::Seq { exprs });
+            }
+        }
+
+        let span = rbuf_method.body.span;
+        let mut then_body = rbuf_method.body.clone();
+        rewrite_supers(&mut then_body, Some("n"));
+        let else_body = Expr::new(
+            span,
+            ExprNode::Super {
+                args: Some(vec![Expr::new(
+                    span,
+                    ExprNode::Var {
+                        id: crate::ident::VarId(0),
+                        name: Symbol::from("n"),
+                    },
+                )]),
+            },
+        );
+        let wire_body = Expr::new(
+            span,
+            ExprNode::If {
+                cond: Expr::new(span, ExprNode::Ivar { name: flag.clone() }),
+                then_branch: then_body,
+                else_branch: else_body,
+            },
+        );
+        let mut wire_recv = rbuf_method.clone();
+        wire_recv.name = Symbol::from("wire_receive");
+        wire_recv.visibility = MethodVisibility::Private;
+        wire_recv.params = vec![Param::positional(Symbol::from("n"))];
+        wire_recv.has_anonymous_block = false;
+        wire_recv.unsupported_formals = None;
+        wire_recv.body = wire_body;
+        wire_recv.signature = None;
+        wire_recv.enclosing_class = lc
+            .name
+            .0
+            .as_str()
+            .rsplit("::")
+            .next()
+            .map(Symbol::from);
+        lc.methods.push(wire_recv);
+        lowered_modules.insert(first_mod);
+    }
+
+    // Restate `def rbuf_fill(...)` -> `def rbuf_fill` with `super()` on each
+    // lowered module so Spinel's full-forwarding check does not refuse it.
+    if !lowered_modules.is_empty() {
+        for lc in &mut app.library_classes {
+            if !lc.is_module || !lowered_modules.contains(lc.name.0.as_str()) {
+                continue;
+            }
+            for m in &mut lc.methods {
+                if m.receiver == MethodReceiver::Instance
+                    && m.name.as_str() == "rbuf_fill"
+                    && m.params.len() == 1
+                    && m.params[0].forwarding
+                {
+                    m.params.clear();
+                    rewrite_supers(&mut m.body, None);
+                }
+            }
+        }
     }
 }
 

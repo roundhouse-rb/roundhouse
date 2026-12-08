@@ -4414,6 +4414,48 @@ fn destructure_block_params(params_node: Option<Node<'_>>, body: Expr, file: &st
     Ok(Expr::new(Span::synthetic(), ExprNode::Seq { exprs: prelude }))
 }
 
+/// Synthetic positional parameter name for a destructured method parameter
+/// (`def f((a, b))`), matching the temp `destructure_method_params` unpacks.
+pub(super) fn destructured_param_temp(req: &Node<'_>) -> Option<Symbol> {
+    req.as_multi_target_node().map(|_| nested_temp(req, Span::synthetic()))
+}
+
+/// Prepend destructuring assignments for any `MultiTargetNode` positional
+/// parameters (`def f((a, b, c))`) ahead of a method body, mirroring
+/// `destructure_block_params`.
+pub(super) fn destructure_method_params(
+    pn: &ruby_prism::ParametersNode<'_>,
+    body: Expr,
+    file: &str,
+) -> IngestResult<Expr> {
+    let mut prelude: Vec<Expr> = Vec::new();
+    for req in pn.requireds().iter().chain(pn.posts().iter()) {
+        let Some(mt) = req.as_multi_target_node() else { continue };
+        let loc = req.location();
+        let span = Span {
+            file: super::sources::file_id(file),
+            start: loc.start_offset() as u32,
+            end: loc.end_offset() as u32,
+        };
+        let tmp = nested_temp(&req, span);
+        let read = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp });
+        prelude.extend(destructure_target(&mt, read, span, file)?);
+    }
+    if prelude.is_empty() {
+        return Ok(body);
+    }
+    let body_empty = matches!(&*body.node, ExprNode::Seq { exprs } if exprs.is_empty());
+    let erased = body.decisions & crate::expr::ERASED_WRITING_SCOPE != 0;
+    match *body.node {
+        ExprNode::Seq { exprs } if !erased => prelude.extend(exprs),
+        other => prelude.push(Expr { node: Box::new(other), ..body }),
+    }
+    if body_empty {
+        prelude.push(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
+    }
+    Ok(Expr::new(Span::synthetic(), ExprNode::Seq { exprs: prelude }))
+}
+
 /// The block's REST parameter (`|*args|`), without its sigil.
 ///
 /// Dropping it is not a degradation but a CORRUPTION: the body still

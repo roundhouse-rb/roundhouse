@@ -3747,6 +3747,10 @@ pub(super) fn ingest_method(
                 params.push(crate::dialect::Param::positional(Symbol::from(
                     constant_id_str(&rp.name()),
                 )));
+            } else if formals.unsupported.is_none()
+                && let Some(tmp) = super::expr::destructured_param_temp(&req)
+            {
+                params.push(crate::dialect::Param::positional(tmp));
             }
         }
         for opt in pn.optionals().iter() {
@@ -3778,6 +3782,10 @@ pub(super) fn ingest_method(
                 params.push(crate::dialect::Param::positional(Symbol::from(
                     constant_id_str(&pp.name()),
                 )));
+            } else if formals.unsupported.is_none()
+                && let Some(tmp) = super::expr::destructured_param_temp(&post)
+            {
+                params.push(crate::dialect::Param::positional(tmp));
             }
         }
         // Keyword params (`def recent_threads(amount, for_user: nil)`),
@@ -3872,6 +3880,12 @@ pub(super) fn ingest_method(
     let body = match def.body() {
         Some(b) => super::expr::with_block_param(super::expr::def_block_param(block_param.as_ref().map(|p| p.name.clone()), Some(&b)), || ingest_expr(&b, file))?,
         None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
+    };
+    let body = match def.parameters() {
+        Some(pn) if formals.unsupported.is_none() => {
+            super::expr::destructure_method_params(&pn, body, file)?
+        }
+        _ => body,
     };
 
     Ok(MethodDef {

@@ -98,11 +98,18 @@ pub(crate) fn parse(def: &ruby_prism::DefNode<'_>) -> Formals {
             .is_some_and(|p| p.name().is_none())
     });
     let forwarded = anonymous_rest && def.body().is_some_and(|b| forwards_anonymous_rest(&b));
-    let unsupported = if pn
+    let has_non_simple_positional = pn
         .requireds()
         .iter()
         .chain(pn.posts().iter())
-        .any(|p| p.as_required_parameter_node().is_none())
+        .any(|p| p.as_required_parameter_node().is_none());
+    let unsupported = if has_non_simple_positional
+        && (anonymous == Some(AnonymousFormal::Forwarding)
+            || pn
+                .requireds()
+                .iter()
+                .chain(pn.posts().iter())
+                .any(|p| p.as_required_parameter_node().is_none() && p.as_multi_target_node().is_none()))
     {
         Some(UnsupportedFormal::Destructured)
     } else if forwarded {

@@ -566,6 +566,10 @@ fn ingest_controller_body_item(
                 Expr::new(span, ExprNode::Seq { exprs: vec![] })
             }
         };
+        let body_expr = match def.parameters() {
+            Some(pn) => super::expr::destructure_method_params(&pn, body_expr, file)?,
+            None => body_expr,
+        };
         let body_expr = fold_reverse_merge_defaults_local(body_expr);
         let renders = infer_render_template(&body_expr)
             .map(|name| RenderTarget::Template { name, formats: Vec::new() })
@@ -591,6 +595,8 @@ fn ingest_controller_body_item(
                     params
                         .fields
                         .insert(Symbol::from(constant_id_str(&rp.name())), Ty::Untyped);
+                } else if let Some(tmp) = super::expr::destructured_param_temp(&req) {
+                    params.fields.insert(tmp, Ty::Untyped);
                 }
             }
             // Optional positionals (`opts = {}`) — keep the name + default

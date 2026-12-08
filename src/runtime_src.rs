@@ -1505,6 +1505,16 @@ fn method_def_from(
     if formals.anonymous_rest_name.is_some() && formals.unsupported.is_none() {
         formals.unsupported = Some(crate::dialect::UnsupportedFormal::AnonymousRest);
     }
+    if formals.unsupported.is_none()
+        && def.parameters().is_some_and(|pn| {
+            pn.requireds()
+                .iter()
+                .chain(pn.posts().iter())
+                .any(|p| p.as_required_parameter_node().is_none())
+        })
+    {
+        formals.unsupported = Some(crate::dialect::UnsupportedFormal::Destructured);
+    }
     if formals.anonymous == Some(crate::ingest::forwarding::AnonymousFormal::Forwarding) {
         return Err(format!("method `{name}`: full forwarding is outside the typed runtime-source subset"));
     }

@@ -1134,6 +1134,84 @@ fn answer_files(graph: &Graph, sources: &[SourceFile], order: &load_order::LoadO
 }
 
 // Rubydex skips parenthesized receivers; retain only literal constant `.define` mutations.
+/// Workaround for Rubydex v0.4.2 (`ruby_indexer.rs:visit_call_node`):
+/// shorthand calls (`fn.(arg)` / `fn&.(arg)`) have `name() == "call"` and
+/// `message_loc() == None`, so Rubydex returns before visiting the call's
+/// receiver, arguments, or block and drops every constant reference inside
+/// them. Collect those constant references directly from Prism so `answer_file`
+/// can supply their resolution against `graph`.
+fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool)> {
+    fn static_const_path(node: &ruby_prism::Node<'_>) -> Option<(Vec<String>, bool)> {
+        if let Some(read) = node.as_constant_read_node() {
+            let name = std::str::from_utf8(read.name().as_slice()).ok()?.to_string();
+            return Some((vec![name], false));
+        }
+        if let Some(path) = node.as_constant_path_node() {
+            let name = std::str::from_utf8(path.name()?.as_slice()).ok()?.to_string();
+            match path.parent() {
+                None => return Some((vec![name], true)),
+                Some(parent) => {
+                    let (mut parts, rooted) = static_const_path(&parent)?;
+                    parts.push(name);
+                    return Some((parts, rooted));
+                }
+            }
+        }
+        None
+    }
+
+    struct Collector {
+        inside: usize,
+        refs: Vec<(u32, Vec<String>, bool)>,
+    }
+
+    impl<'pr> ruby_prism::Visit<'pr> for Collector {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            let shorthand = node.message_loc().is_none() && node.call_operator_loc().is_some();
+            if shorthand {
+                self.inside += 1;
+            }
+            ruby_prism::visit_call_node(self, node);
+            if shorthand {
+                self.inside -= 1;
+            }
+        }
+
+        fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+            if self.inside > 0
+                && let Ok(name) = std::str::from_utf8(node.name().as_slice())
+            {
+                self.refs.push((
+                    node.location().start_offset() as u32,
+                    vec![name.to_string()],
+                    false,
+                ));
+            }
+        }
+
+        fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
+            if self.inside > 0 {
+                if let Some((parts, rooted)) = static_const_path(&node.as_node()) {
+                    self.refs
+                        .push((node.name_loc().start_offset() as u32, parts, rooted));
+                    return;
+                }
+            }
+            ruby_prism::visit_constant_path_node(self, node);
+        }
+    }
+
+    let parsed = ruby_prism::parse(text.as_bytes());
+    let mut collector = Collector {
+        inside: 0,
+        refs: Vec::new(),
+    };
+    if parsed.errors().next().is_none() {
+        ruby_prism::Visit::visit(&mut collector, &parsed.node());
+    }
+    collector.refs
+}
+
 fn parenthesized_factory_receivers(text: &str) -> HashSet<u32> {
     struct Receivers(HashSet<u32>);
     impl<'pr> ruby_prism::Visit<'pr> for Receivers {
@@ -1514,6 +1592,110 @@ fn answer_file(
             }));
             owner = full;
             end = at + len;
+        }
+    }
+    // Workaround for Rubydex v0.4.2 skipping arguments/receivers/blocks of
+    // shorthand `.()` calls (`fn.(JSON.generate(...))`): recover any constant
+    // references omitted by Rubydex so both app declarations and modeled stdlib
+    // classes resolve the same way as inside `fn.call(...)`.
+    if source.text.contains(".(") {
+        for (key, parts, rooted) in shorthand_call_const_refs(&source.text) {
+            if answers.references.contains_key(&key) {
+                continue;
+            }
+            let joined = parts.join("::");
+            let mut found: Option<(DeclarationId, &Declaration)> = None;
+            if rooted {
+                let id = rubydex::model::ids::declaration_id_from_lookup_name(&joined);
+                if let Some(decl) = graph.declarations().get(&id) {
+                    found = Some((id, decl));
+                }
+            } else {
+                let lex = lexical.get_or_init(|| load_order::Lexical::of(&source.text));
+                for cref in lex.crefs(key) {
+                    if cref.starts_with(load_order::UNKNOWN) {
+                        continue;
+                    }
+                    let candidate = format!("{cref}::{joined}");
+                    let id = rubydex::model::ids::declaration_id_from_lookup_name(&candidate);
+                    if let Some(decl) = graph.declarations().get(&id) {
+                        found = Some((id, decl));
+                        break;
+                    }
+                }
+                if found.is_none() {
+                    let id = rubydex::model::ids::declaration_id_from_lookup_name(&joined);
+                    if let Some(decl) = graph.declarations().get(&id) {
+                        found = Some((id, decl));
+                    }
+                }
+            }
+            let resolved = found.map(|(id, declaration)| {
+                let (id, declaration) = match declaration {
+                    Declaration::ConstantAlias(_) => graph
+                        .resolve_alias(&id)
+                        .and_then(|target| graph.declarations().get(&target).map(|d| (target, d)))
+                        .filter(|(_, target)| {
+                            target.as_namespace().is_some() && !is_assigned_value(graph, target)
+                        })
+                        .unwrap_or((id, declaration)),
+                    _ => (id, declaration),
+                };
+                if declaration.kind() == "Class" {
+                    answers.class_references.insert(key);
+                }
+                if declaration.as_namespace().is_some() && !is_assigned_value(graph, declaration) {
+                    let (class, runtime) = class_cache.entry(id).or_insert_with(|| {
+                        (
+                            Arc::new(ClassId(Symbol::from(
+                                hoisted_name(declaration.name()).as_ref(),
+                            ))),
+                            is_runtime_declaration(graph, declaration),
+                        )
+                    });
+                    ResolvedConstant::Namespace {
+                        class: Arc::clone(class),
+                        runtime: *runtime,
+                    }
+                } else {
+                    let app_write = declaration.definitions().iter().any(|def_id| {
+                        graph.definitions().get(def_id).is_some_and(|def| {
+                            matches!(
+                                def,
+                                Definition::Constant(_) | Definition::ConstantAlias(_)
+                            ) && graph.documents().get(def.uri_id()).is_some_and(|doc| {
+                                !doc.uri().starts_with(RUNTIME_URI_PREFIX)
+                            })
+                        })
+                    });
+                    let name = declaration.name();
+                    let builtin = core_value_type(name).filter(|_| {
+                        declaration.definitions().iter().all(|def_id| {
+                            graph
+                                .definitions()
+                                .get(def_id)
+                                .and_then(|def| graph.documents().get(def.uri_id()))
+                                .is_some_and(|doc| doc.uri() == CORE_URI)
+                        })
+                    });
+                    let runtime_decl = !app_write && is_runtime_declaration(graph, declaration);
+                    let runtime = if let Some(ty) = builtin {
+                        Some(Arc::new(ty))
+                    } else if runtime_decl {
+                        runtime_value_types().get(declaration.name()).cloned()
+                    } else {
+                        None
+                    };
+                    ResolvedConstant::Value {
+                        declaration: id,
+                        name: Arc::new(ClassId(Symbol::from(hoisted_name(name).as_ref()))),
+                        runtime,
+                        runtime_decl,
+                        singleton: name.contains("::<"),
+                    }
+                }
+            });
+            answers.references.insert(key, resolved);
         }
     }
     for definition_id in document.definitions() {

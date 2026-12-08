@@ -13,6 +13,7 @@ use crate::lower::view::{
 
 use super::form_builder::{
     emit_button_tag, emit_button_tag_block, emit_check_box_tag, emit_form_builder_block_inline, emit_form_builder_inline, emit_label_tag,
+    emit_radio_button_tag,
     emit_submit_tag,
 };
 use super::form_with::{
@@ -1005,6 +1006,9 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         }
         if method.as_str() == "check_box_tag" {
             return emit_check_box_tag(sa, ctx);
+        }
+        if method.as_str() == "radio_button_tag" {
+            return emit_radio_button_tag(sa, ctx);
         }
         // Blockless `<%= label_tag name, content[, opts] %>` — the
         // settings page's labeled fields. No-content non-literal

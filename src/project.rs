@@ -10272,7 +10272,9 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "JSON::GeneratorError"
         // Ported for spinel (`runtime/ruby/rack_utils.rb`), the gem's own on
         // the ruby family; no strict target loads either.
-        | "Rack::Utils" | "Rack::BodyProxy"
+        | "Rack::Utils" | "Rack::BodyProxy" | "Rack::BadRequest" | "Rack::Multipart"
+        | "Rack::Multipart::Error" | "Rack::Multipart::BoundaryTooLongError"
+        | "Rack::Multipart::MultipartPartLimitError" | "Rack::Multipart::MultipartTotalPartLimitError"
         // `runtime/ruby/active_support_ext.rb` ships to the ruby family
         // and spinel only.
         | "ActiveSupport::JSON" | "ActiveSupport::Deprecation" | "ActiveSupport::Deprecation::DeprecatedConstantAccessor"
@@ -10286,7 +10288,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // default gem / `packages/fileutils`; the Rails classes come
         // with `runtime/spinel/active_record_db_config.rb`.
         | "SQLite3::Database" | "SQLite3::Exception" | "SQLite3::CantOpenException"
-        | "SQLite3::BusyException" | "SQLite3::SQLException"
+        | "SQLite3::BusyException" | "SQLite3::SQLException" | "SQLite3::AuthorizationException"
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"

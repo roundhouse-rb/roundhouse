@@ -613,6 +613,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("readonly?", Ty::Bool),
         ("busy_timeout=", Ty::Int),
         ("busy_handler_timeout=", Ty::Int),
+        ("authorizer=", Ty::Untyped),
         // A schema-owning app (a search index kept in SQLite): the
         // batch answers its last statement's first row; `transaction`
         // answers its block's value (true without one).
@@ -1097,10 +1098,34 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("Encoding::UndefinedConversionError", "EncodingError"),
         ("Encoding::InvalidByteSequenceError", "EncodingError"),
         ("Encoding::ConverterNotFoundError", "EncodingError"),
+        // `SQLite3::Database#authorizer=` raises this on `SQLITE_AUTH` (23).
+        ("SQLite3::AuthorizationException", "SQLite3::Exception"),
+        // rack 3.2's `Rack::Multipart` error classes (each includes `Rack::BadRequest`).
+        ("Rack::Multipart::Error", "StandardError"),
+        ("Rack::Multipart::BoundaryTooLongError", "Rack::Multipart::Error"),
+        ("Rack::Multipart::MultipartPartLimitError", "StandardError"),
+        ("Rack::Multipart::MultipartTotalPartLimitError", "StandardError"),
     ] {
         register_stdlib_class(classes, exc, &[], &exception_surface);
         classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
             Some(ClassId(Symbol::from(parent)));
+    }
+    // `Rack::BadRequest` — marker module included by Rack 3's multipart and
+    // query-parser errors (`rescue Rack::BadRequest => error`).
+    register_stdlib_class(classes, "Rack::BadRequest", &[], &exception_surface);
+    classes.entry(ClassId(Symbol::from("Rack::BadRequest"))).or_default().is_module = true;
+    classes.entry(ClassId(Symbol::from("Rack::Multipart"))).or_default().is_module = true;
+    for exc in [
+        "Rack::Multipart::Error",
+        "Rack::Multipart::BoundaryTooLongError",
+        "Rack::Multipart::MultipartPartLimitError",
+        "Rack::Multipart::MultipartTotalPartLimitError",
+    ] {
+        classes
+            .entry(ClassId(Symbol::from(exc)))
+            .or_default()
+            .includes
+            .push(ClassId(Symbol::from("Rack::BadRequest")));
     }
     register_stdlib_class(classes, "SystemExit", &[], &[("status", Ty::Int), ("success?", Ty::Bool)]);
     register_stdlib_class(classes, "SignalException", &[], &[("signo", Ty::Int), ("signm", Ty::Str)]);

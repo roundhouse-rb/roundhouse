@@ -84,6 +84,29 @@ module Rack
   RACK_REQUEST_QUERY_STRING = "rack.request.query_string"
   RACK_METHODOVERRIDE_ORIGINAL_METHOD = "rack.methodoverride.original_method"
 
+  # rack 3.2's `lib/rack/bad_request.rb` and `lib/rack/multipart/parser.rb`
+  # error hierarchy for targets without the rack gem (the ruby family loads
+  # rack itself under this file's require path).
+  module BadRequest
+  end
+
+  module Multipart
+    class Error < StandardError
+      include BadRequest
+    end
+
+    class BoundaryTooLongError < Error
+    end
+
+    class MultipartPartLimitError < StandardError
+      include BadRequest
+    end
+
+    class MultipartTotalPartLimitError < StandardError
+      include BadRequest
+    end
+  end
+
   module Utils
     # Status code => reason phrase. An app's error-response helpers
     # read this directly (`HTTP_STATUS_CODES[code]`), never through a

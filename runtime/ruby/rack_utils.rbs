@@ -57,6 +57,26 @@ module Rack
   RACK_REQUEST_QUERY_STRING: String
   RACK_METHODOVERRIDE_ORIGINAL_METHOD: String
 
+  module BadRequest
+  end
+
+  module Multipart
+    class Error < StandardError
+      include BadRequest
+    end
+
+    class BoundaryTooLongError < Error
+    end
+
+    class MultipartPartLimitError < StandardError
+      include BadRequest
+    end
+
+    class MultipartTotalPartLimitError < StandardError
+      include BadRequest
+    end
+  end
+
   module Utils
     def self.status_code: (Integer | Symbol status) -> Integer
     def self.q_values: (String? q_value_header) -> Array[[String?, Float]]

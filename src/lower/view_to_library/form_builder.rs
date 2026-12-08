@@ -1517,6 +1517,107 @@ pub(super) fn emit_check_box_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
     vec![accumulator_append_call(string_interp(parts), ctx)]
 }
 
+/// Bare `<%= radio_button_tag name, value[, checked][, opts] %>` —
+/// `<input type="radio" name="…" id="…" value="…"[ checked="checked"][opts]>`.
+/// Default `id` is `#{sanitize_to_id(name)}_#{sanitize_to_id(value)}`
+/// (Rails' `FormTagHelper#radio_button_tag`); an explicit `id:` opt wins.
+pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
+    let (positional, opts) = split_args(args, false);
+    let Some(name) = positional.first() else {
+        return vec![accumulator_append_call(lit_str(String::new()), ctx)];
+    };
+    let explicit_id = opts.iter().find_map(|(k, v)| {
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
+            if value.as_str() == "id")
+        .then(|| (*v).clone())
+    });
+    let attr_opts: Vec<(Expr, Expr)> = opts
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
+                if value.as_str() == "id")
+        })
+        .cloned()
+        .collect();
+
+    let name_lit = match &*name.node {
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        _ => None,
+    };
+    let value_expr = positional.get(1);
+    let value_lit = value_expr.and_then(|v| match &*v.node {
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        _ => None,
+    });
+
+    let mut parts: Vec<InterpPart> = Vec::new();
+    parts.push(InterpPart::Text { value: "<input type=\"radio\" name=\"".to_string() });
+    match &name_lit {
+        Some(lit) => parts.push(InterpPart::Text { value: html_escape_static(lit) }),
+        None => parts.push(InterpPart::Expr {
+            expr: view_helpers_call("html_escape", vec![to_s((*name).clone())]),
+        }),
+    }
+    parts.push(InterpPart::Text { value: "\" id=\"".to_string() });
+    match explicit_id {
+        Some(id) => match &*id.node {
+            ExprNode::Lit { value: Literal::Str { value } } => {
+                parts.push(InterpPart::Text { value: html_escape_static(value) })
+            }
+            ExprNode::Lit { value: Literal::Sym { value } } => {
+                parts.push(InterpPart::Text { value: html_escape_static(value.as_str()) })
+            }
+            _ => parts.push(InterpPart::Expr {
+                expr: view_helpers_call("html_escape", vec![to_s(id.clone())]),
+            }),
+        },
+        None => {
+            match &name_lit {
+                Some(lit) => parts.push(InterpPart::Text { value: sanitize_to_id_static(lit) }),
+                None => parts.push(InterpPart::Expr {
+                    expr: view_helpers_call("sanitize_to_id", vec![to_s((*name).clone())]),
+                }),
+            }
+            parts.push(InterpPart::Text { value: "_".to_string() });
+            match (&value_lit, value_expr) {
+                (Some(lit), _) => {
+                    parts.push(InterpPart::Text { value: sanitize_to_id_static(lit) })
+                }
+                (None, Some(v)) => parts.push(InterpPart::Expr {
+                    expr: view_helpers_call("sanitize_to_id", vec![to_s((*v).clone())]),
+                }),
+                (None, None) => {}
+            }
+        }
+    }
+    parts.push(InterpPart::Text { value: "\" value=\"".to_string() });
+    match (&value_lit, value_expr) {
+        (Some(lit), _) => parts.push(InterpPart::Text { value: html_escape_static(lit) }),
+        (None, Some(v)) => parts.push(InterpPart::Expr {
+            expr: view_helpers_call("html_escape", vec![to_s((*v).clone())]),
+        }),
+        (None, None) => {}
+    }
+    parts.push(InterpPart::Text { value: "\"".to_string() });
+    if let Some(checked) = positional.get(2) {
+        parts.push(InterpPart::Expr {
+            expr: Expr::new(
+                Span::synthetic(),
+                ExprNode::If {
+                    cond: (*checked).clone(),
+                    then_branch: lit_str(" checked=\"checked\"".to_string()),
+                    else_branch: lit_str(String::new()),
+                },
+            ),
+        });
+    }
+    append_attr_parts(&mut parts, &attr_opts);
+    parts.push(InterpPart::Text { value: ">".to_string() });
+    vec![accumulator_append_call(string_interp(parts), ctx)]
+}
+
 /// Bare `<%= label_tag name[, content][, opts] %>` and the block form
 /// (`<%= label_tag "tags[#{tag.tag}]" do %>…<% end %>`, filters page).
 /// `<label for="SANITIZED(name)"[opts]>CONTENT</label>` — the for-attr

@@ -48,13 +48,85 @@ module SQLite3
   class BusyException < SQLite3::Exception
   end
 
+  class AuthorizationException < SQLite3::Exception
+  end
+
+  # C trampoline for `sqlite3_set_authorizer`: routes SQLite's authorizer
+  # callback through an integer slot table back into Ruby. Lives in this file
+  # (not `runtime/db.rb`) so programs that never load `SQLite3::Database` do
+  # not declare an `ffi_callback`.
+  module AuthFFI
+    ffi_source <<~'C'
+      #include <sqlite3.h>
+      #include <stdint.h>
+
+      typedef int (*rh_sqlite3_auth_cb)(long slot, int action, const char *a, const char *b, const char *c, const char *d);
+      static rh_sqlite3_auth_cb rh_sqlite3_auth_fn = 0;
+
+      static int rh_sqlite3_auth_trampoline(void *ud, int action, const char *a, const char *b, const char *c, const char *d) {
+        if (!rh_sqlite3_auth_fn) return SQLITE_DENY;
+        return rh_sqlite3_auth_fn((long)(intptr_t)ud, action, a, b, c, d);
+      }
+
+      int rh_sqlite3_set_authorizer(void *db, long slot, rh_sqlite3_auth_cb cb) {
+        rh_sqlite3_auth_fn = cb;
+        return sqlite3_set_authorizer((sqlite3 *)db, rh_sqlite3_auth_trampoline, (void *)(intptr_t)slot);
+      }
+
+      int rh_sqlite3_clear_authorizer(void *db) {
+        return sqlite3_set_authorizer((sqlite3 *)db, 0, 0);
+      }
+    C
+    ffi_callback :sqlite3_auth_cb, [:long, :int, :str, :str, :str, :str], :int
+    ffi_func :rh_sqlite3_set_authorizer, [:ptr, :long, :sqlite3_auth_cb], :int
+    ffi_func :rh_sqlite3_clear_authorizer, [:ptr], :int
+  end
+
   class Database
     BUSY = 5
+    AUTH = 23
+
+    @auth_lock = Mutex.new
+    @auth_slots = {}
+    @auth_next_id = 0
+
+    def self._rh_register_authorizer(auth)
+      @auth_lock.synchronize do
+        @auth_next_id += 1
+        id = @auth_next_id
+        @auth_slots[id] = auth
+        id
+      end
+    end
+
+    def self._rh_unregister_authorizer(id)
+      return nil if id.nil?
+      @auth_lock.synchronize { @auth_slots.delete(id) }
+      nil
+    end
+
+    def self._rh_dispatch_authorizer(slot, action, a, b, c, d)
+      auth = @auth_lock.synchronize { @auth_slots[slot] }
+      return 1 if auth.nil?
+      res = auth.call(action, a, b, c, d)
+      if res == true
+        0
+      elsif res == false
+        1
+      elsif res.nil?
+        2
+      else
+        res.to_i
+      end
+    rescue StandardError
+      1
+    end
 
     def initialize(path, readonly: false)
       @closed = false
       @readonly = readonly
       @lock = Mutex.new
+      @auth_slot = nil
       flags = readonly ? SQL::OPEN_URI_READONLY : SQL::OPEN_URI_RWC
       rc = 0
       @dbh = 0
@@ -94,6 +166,7 @@ module SQLite3
     def close
       @lock.synchronize do
         return nil if @closed
+        clear_authorizer_locked
         rc = SQL.sqlite3_close(@dbh)
         raise_error(rc) if rc != SQL::OK
         @closed = true
@@ -109,6 +182,31 @@ module SQLite3
     def busy_handler_timeout=(milliseconds)
       @lock.synchronize { SQL.sqlite3_busy_timeout(@dbh, milliseconds) }
       milliseconds
+    end
+
+    # Installs (or clears, when nil) a SQLite authorizer callback on this
+    # connection, matching the sqlite3 gem's `Database#authorizer=`: the
+    # callable receives `(action_code, a, b, c, d)` and returns `0`/`true`
+    # (allow), `1`/`false` (deny, raising `SQLite3::AuthorizationException`),
+    # or `2`/`nil` (ignore).
+    def authorizer=(auth)
+      @lock.synchronize do
+        raise SQLite3::Exception, "cannot use a closed database" if @closed
+        if auth.nil?
+          clear_authorizer_locked
+        else
+          old = @auth_slot
+          slot = Database._rh_register_authorizer(auth)
+          rc = AuthFFI.rh_sqlite3_set_authorizer(@dbh, slot, Database.method(:_rh_dispatch_authorizer))
+          if rc != SQL::OK
+            Database._rh_unregister_authorizer(slot)
+            raise_error(rc)
+          end
+          @auth_slot = slot
+          Database._rh_unregister_authorizer(old)
+        end
+      end
+      auth
     end
 
     # `bind_vars` fill the statement's placeholders as the gem's
@@ -328,9 +426,17 @@ module SQLite3
       out
     end
 
+    def clear_authorizer_locked
+      return if @auth_slot.nil?
+      AuthFFI.rh_sqlite3_clear_authorizer(@dbh)
+      Database._rh_unregister_authorizer(@auth_slot)
+      @auth_slot = nil
+    end
+
     def raise_error(rc)
       message = SQL.sqlite3_errmsg(@dbh)
       raise SQLite3::BusyException, message if rc == BUSY
+      raise SQLite3::AuthorizationException, message if rc == AUTH
       raise SQLite3::SQLException, message
     end
   end

@@ -71,4 +71,18 @@ class RackUtilsTest < Minitest::Test
     assert_equal "a=1&a&a=2&", Rack::Utils.build_query({ "a" => ["1", nil, "2"], "e" => [] })
     assert_equal "q=a%26b%3Dc%2F%C3%A9", Rack::Utils.build_query({ "q" => "a&b=c/\u00e9" })
   end
+
+  def test_multipart_errors_include_rack_bad_request
+    [
+      Rack::Multipart::Error,
+      Rack::Multipart::BoundaryTooLongError,
+      Rack::Multipart::MultipartPartLimitError,
+      Rack::Multipart::MultipartTotalPartLimitError,
+    ].each do |klass|
+      err = klass.new("bad multipart")
+      assert_kind_of StandardError, err
+      assert_kind_of Rack::BadRequest, err
+    end
+    assert_kind_of Rack::Multipart::Error, Rack::Multipart::BoundaryTooLongError.new("too long")
+  end
 end

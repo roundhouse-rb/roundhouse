@@ -273,14 +273,72 @@ fn fresh_builtin(value: &Expr) -> Option<&'static str> {
 
 /// On Spinel, `Net::HTTP` reads directly from `@socket`/`@tls` inside
 /// `wire_receive(n)` rather than through CRuby's `Net::BufferedIO#rbuf_fill`.
-/// When a `Net::HTTP` subclass extends `@socket` with a module whose sole
-/// instance method is a `super`-forwarding `rbuf_fill` hook (e.g. first-byte
-/// telemetry after `connect`), lower `@socket.extend(Mod)` to an instance flag
-/// (`@_rh_rbuf_fill_active`) and synthesize `private def wire_receive(n)` on
-/// the subclass running the hook's body around `super(n)`. Also restates
+/// When a `Net::HTTP` subclass extends `@socket` with a module whose instance
+/// methods are a `super`-forwarding `rbuf_fill` hook plus optional pure ivar
+/// accessors (`attr_accessor` / `attr_reader` / `attr_writer`, e.g.
+/// `@socket.extend(FirstByte).call_log = log`), lower the extend site to an
+/// instance flag (`@_rh_rbuf_fill_active`) plus per-accessor state on the
+/// subclass and synthesize `private def wire_receive(n)` running the hook's
+/// body around `super(n)`. When every write to an accessor passes a constant
+/// (such as a `Module`), store an integer tag and dispatch statically so Spinel
+/// never dispatches dynamically on a runtime `Module` value. Also restates
 /// `Mod#rbuf_fill(...)` to `def rbuf_fill` with `super()` (its CRuby 0-arg
 /// signature) so Spinel's forwarding gate does not refuse the module itself.
 fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
+    struct RbufCandidate {
+        rbuf_method: MethodDef,
+        attrs: HashSet<Symbol>,
+    }
+
+    enum AttrStorage {
+        /// Every write passed a constant path; store 1-based tag in `ivar`
+        /// and dispatch statically in `wire_receive(n)`.
+        ConstTags {
+            ivar: Symbol,
+            paths: Vec<Vec<Symbol>>,
+        },
+        /// Runtime value stored directly in `ivar`.
+        Runtime {
+            ivar: Symbol,
+        },
+    }
+
+    fn unwrap_single_seq(mut e: &Expr) -> &Expr {
+        while let ExprNode::Seq { exprs } = &*e.node {
+            if exprs.len() == 1 {
+                e = &exprs[0];
+            } else {
+                break;
+            }
+        }
+        e
+    }
+
+    fn pure_ivar_accessor(m: &MethodDef) -> Option<Symbol> {
+        if m.has_anonymous_block || m.unsupported_formals.is_some() || m.block_param.is_some() {
+            return None;
+        }
+        let body = unwrap_single_seq(&m.body);
+        if m.params.is_empty() {
+            if let ExprNode::Ivar { name } = &*body.node
+                && name.as_str() == m.name.as_str()
+            {
+                return Some(name.clone());
+            }
+        } else if m.params.len() == 1
+            && let Some(attr) = m.name.as_str().strip_suffix('=')
+            && let ExprNode::Assign {
+                target: LValue::Ivar { name },
+                value,
+            } = &*body.node
+            && name.as_str() == attr
+            && matches!(&*unwrap_single_seq(value).node, ExprNode::Var { name: vn, .. } if *vn == m.params[0].name)
+        {
+            return Some(name.clone());
+        }
+        None
+    }
+
     fn forwards_only_to_super(e: &Expr) -> bool {
         match &*e.node {
             ExprNode::ForwardArgs => false,
@@ -327,7 +385,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
     fn resolve_module(
         owner: &str,
         written: &str,
-        candidates: &crate::det::HashMap<String, MethodDef>,
+        candidates: &crate::det::HashMap<String, RbufCandidate>,
     ) -> Option<String> {
         let mut scope = owner;
         loop {
@@ -346,12 +404,11 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
         }
     }
 
-    fn collect_socket_extends(
+    fn match_socket_extend(
         e: &Expr,
         owner: &str,
-        candidates: &crate::det::HashMap<String, MethodDef>,
-        found: &mut Vec<String>,
-    ) {
+        candidates: &crate::det::HashMap<String, RbufCandidate>,
+    ) -> Option<String> {
         if let ExprNode::Send {
             recv: Some(recv),
             method,
@@ -365,42 +422,126 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
             && let Some(written) = const_name(&args[0])
             && let Some(resolved) = resolve_module(owner, &written, candidates)
         {
+            return Some(resolved);
+        }
+        None
+    }
+
+    fn collect_socket_extends(
+        e: &Expr,
+        owner: &str,
+        candidates: &crate::det::HashMap<String, RbufCandidate>,
+        found: &mut Vec<String>,
+        writes: &mut crate::det::HashMap<Symbol, Vec<Option<Vec<Symbol>>>>,
+    ) {
+        if let ExprNode::Send {
+            recv: Some(recv),
+            method,
+            args,
+            block: None,
+            ..
+        } = &*e.node
+            && args.len() == 1
+            && let Some(attr) = method.as_str().strip_suffix('=')
+            && let Some(resolved) = match_socket_extend(recv, owner, candidates)
+            && let Some(cand) = candidates.get(&resolved)
+            && cand.attrs.contains(&Symbol::from(attr))
+        {
+            found.push(resolved);
+            let const_path = match &*unwrap_single_seq(&args[0]).node {
+                ExprNode::Const { path } => Some(path.clone()),
+                _ => None,
+            };
+            writes
+                .entry(Symbol::from(attr))
+                .or_default()
+                .push(const_path);
+            collect_socket_extends(&args[0], owner, candidates, found, writes);
+            return;
+        }
+        if let Some(resolved) = match_socket_extend(e, owner, candidates) {
             found.push(resolved);
             return;
         }
         e.node
-            .for_each_child(&mut |c| collect_socket_extends(c, owner, candidates, found));
+            .for_each_child(&mut |c| collect_socket_extends(c, owner, candidates, found, writes));
     }
 
     fn rewrite_socket_extends(
         e: &mut Expr,
         owner: &str,
         target_mod: &str,
-        candidates: &crate::det::HashMap<String, MethodDef>,
+        candidates: &crate::det::HashMap<String, RbufCandidate>,
         flag: &Symbol,
+        storage: &crate::det::HashMap<Symbol, AttrStorage>,
     ) -> bool {
+        // Check chained `@socket.extend(Mod).attr = val` BEFORE recursing into `recv`,
+        // so we replace the whole setter send rather than rewriting the inner extend first.
+        if let ExprNode::Send {
+            recv: Some(recv),
+            method,
+            args,
+            block: None,
+            ..
+        } = &mut *e.node
+            && args.len() == 1
+            && let Some(attr) = method.as_str().strip_suffix('=')
+            && match_socket_extend(recv, owner, candidates)
+                .is_some_and(|r| r == target_mod)
+            && let Some(attr_storage) = storage.get(&Symbol::from(attr))
+        {
+            rewrite_socket_extends(&mut args[0], owner, target_mod, candidates, flag, storage);
+            let span = e.span;
+            let rhs = args.pop().expect("len == 1");
+            let attr_assign = match attr_storage {
+                AttrStorage::ConstTags { ivar, paths } => {
+                    let tag = match &*unwrap_single_seq(&rhs).node {
+                        ExprNode::Const { path } => {
+                            paths.iter().position(|p| p == path).map_or(0i64, |i| (i + 1) as i64)
+                        }
+                        _ => 0i64,
+                    };
+                    Expr::new(
+                        span,
+                        ExprNode::Assign {
+                            target: LValue::Ivar { name: ivar.clone() },
+                            value: Expr::new(span, ExprNode::Lit { value: Literal::Int { value: tag } }),
+                        },
+                    )
+                }
+                AttrStorage::Runtime { ivar } => Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: LValue::Ivar { name: ivar.clone() },
+                        value: rhs,
+                    },
+                ),
+            };
+            *e = Expr::new(
+                span,
+                ExprNode::Seq {
+                    exprs: vec![
+                        Expr::new(
+                            span,
+                            ExprNode::Assign {
+                                target: LValue::Ivar { name: flag.clone() },
+                                value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }),
+                            },
+                        ),
+                        attr_assign,
+                    ],
+                },
+            );
+            return true;
+        }
+
         let mut hit = false;
         e.node.for_each_child_mut(&mut |c| {
-            if rewrite_socket_extends(c, owner, target_mod, candidates, flag) {
+            if rewrite_socket_extends(c, owner, target_mod, candidates, flag, storage) {
                 hit = true;
             }
         });
-        let matched = matches!(
-            &*e.node,
-            ExprNode::Send {
-                recv: Some(recv),
-                method,
-                args,
-                block: None,
-                ..
-            } if method.as_str() == "extend"
-                && args.len() == 1
-                && matches!(&*recv.node, ExprNode::Ivar { name } if name.as_str() == "socket")
-                && const_name(&args[0])
-                    .and_then(|w| resolve_module(owner, &w, candidates))
-                    .is_some_and(|r| r == target_mod)
-        );
-        if matched {
+        if match_socket_extend(e, owner, candidates).is_some_and(|r| r == target_mod) {
             let span = e.span;
             *e = Expr::new(
                 span,
@@ -427,8 +568,65 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
         hit
     }
 
-    // Collect candidate modules: sole instance method `rbuf_fill`, no mixin hooks.
-    let mut candidates: crate::det::HashMap<String, MethodDef> = Default::default();
+    fn replace_attr_reads_with_const(e: &mut Expr, attr: &Symbol, path: &[Symbol]) {
+        let is_attr_read = match &*e.node {
+            ExprNode::Ivar { name } => name == attr,
+            ExprNode::Send {
+                recv,
+                method,
+                args,
+                block: None,
+                ..
+            } => {
+                method == attr
+                    && args.is_empty()
+                    && recv
+                        .as_ref()
+                        .map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
+            }
+            _ => false,
+        };
+        if is_attr_read {
+            let span = e.span;
+            let mut c = Expr::new(span, ExprNode::Const { path: path.to_vec() });
+            c.decisions |= crate::expr::GENERATED_CONST_REF;
+            *e = c;
+            return;
+        }
+        e.node
+            .for_each_child_mut(&mut |c| replace_attr_reads_with_const(c, attr, path));
+    }
+
+    fn replace_attr_reads_with_ivar(e: &mut Expr, attr: &Symbol, ivar: &Symbol) {
+        let is_attr_read = match &*e.node {
+            ExprNode::Ivar { name } => name == attr,
+            ExprNode::Send {
+                recv,
+                method,
+                args,
+                block: None,
+                ..
+            } => {
+                method == attr
+                    && args.is_empty()
+                    && recv
+                        .as_ref()
+                        .map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
+            }
+            _ => false,
+        };
+        if is_attr_read {
+            let span = e.span;
+            *e = Expr::new(span, ExprNode::Ivar { name: ivar.clone() });
+            return;
+        }
+        e.node
+            .for_each_child_mut(&mut |c| replace_attr_reads_with_ivar(c, attr, ivar));
+    }
+
+    // Collect candidate modules: one `rbuf_fill` hook plus optional pure ivar
+    // accessors, no mixin hooks.
+    let mut candidates: crate::det::HashMap<String, RbufCandidate> = Default::default();
     for lc in &app.library_classes {
         if !lc.is_module {
             continue;
@@ -448,19 +646,41 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
             .iter()
             .filter(|m| m.receiver == MethodReceiver::Instance)
             .collect();
-        if instance_methods.len() != 1 {
-            continue;
+        let mut rbuf: Option<&MethodDef> = None;
+        let mut attrs: HashSet<Symbol> = HashSet::default();
+        let mut valid = true;
+        for m in instance_methods {
+            if m.name.as_str() == "rbuf_fill" {
+                if rbuf.is_some()
+                    || m.has_anonymous_block
+                    || m.unsupported_formals.is_some()
+                {
+                    valid = false;
+                    break;
+                }
+                let params_ok =
+                    m.params.is_empty() || (m.params.len() == 1 && m.params[0].forwarding);
+                if !params_ok || !forwards_only_to_super(&m.body) {
+                    valid = false;
+                    break;
+                }
+                rbuf = Some(m);
+            } else if let Some(attr) = pure_ivar_accessor(m) {
+                attrs.insert(attr);
+            } else {
+                valid = false;
+                break;
+            }
         }
-        let m = instance_methods[0];
-        if m.name.as_str() != "rbuf_fill" || m.has_anonymous_block || m.unsupported_formals.is_some()
-        {
-            continue;
+        if let (true, Some(m)) = (valid, rbuf) {
+            candidates.insert(
+                lc.name.0.to_string(),
+                RbufCandidate {
+                    rbuf_method: m.clone(),
+                    attrs,
+                },
+            );
         }
-        let params_ok = m.params.is_empty() || (m.params.len() == 1 && m.params[0].forwarding);
-        if !params_ok || !forwards_only_to_super(&m.body) {
-            continue;
-        }
-        candidates.insert(lc.name.0.to_string(), m.clone());
     }
     if candidates.is_empty() {
         return;
@@ -489,9 +709,10 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
         }
         let owner = lc.name.0.to_string();
         let mut found = Vec::new();
+        let mut writes: crate::det::HashMap<Symbol, Vec<Option<Vec<Symbol>>>> = Default::default();
         for m in &lc.methods {
             if m.receiver == MethodReceiver::Instance {
-                collect_socket_extends(&m.body, &owner, &candidates, &mut found);
+                collect_socket_extends(&m.body, &owner, &candidates, &mut found, &mut writes);
             }
         }
         let Some(first_mod) = found.first().cloned() else {
@@ -500,30 +721,76 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
         if !found.iter().all(|m| m == &first_mod) {
             continue;
         }
-        let Some(rbuf_method) = candidates.get(&first_mod) else {
+        let Some(candidate) = candidates.get(&first_mod) else {
             continue;
         };
+
+        // Plan per-accessor storage deterministically.
+        let mut sorted_attrs: Vec<Symbol> = candidate.attrs.iter().cloned().collect();
+        sorted_attrs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        let mut storage: crate::det::HashMap<Symbol, AttrStorage> = Default::default();
+        for attr in &sorted_attrs {
+            let vals = writes.get(attr);
+            let all_const = vals.is_some_and(|v| !v.is_empty() && v.iter().all(Option::is_some));
+            if all_const {
+                let mut paths: Vec<Vec<Symbol>> = Vec::new();
+                for p in vals.unwrap().iter().flatten() {
+                    if !paths.contains(p) {
+                        paths.push(p.clone());
+                    }
+                }
+                let ivar = Symbol::from(format!("_rh_rbuf_fill_{}_tag", attr.as_str()));
+                storage.insert(attr.clone(), AttrStorage::ConstTags { ivar, paths });
+            } else {
+                let ivar = Symbol::from(format!("_rh_rbuf_fill_{}", attr.as_str()));
+                storage.insert(attr.clone(), AttrStorage::Runtime { ivar });
+            }
+        }
 
         for m in &mut lc.methods {
             if m.receiver != MethodReceiver::Instance {
                 continue;
             }
             let rewrote =
-                rewrite_socket_extends(&mut m.body, &owner, &first_mod, &candidates, &flag);
+                rewrite_socket_extends(&mut m.body, &owner, &first_mod, &candidates, &flag, &storage);
             if rewrote && m.name.as_str() == "connect" {
                 let span = m.body.span;
-                let reset = Expr::new(
+                let mut exprs = vec![Expr::new(
                     span,
                     ExprNode::Assign {
                         target: LValue::Ivar { name: flag.clone() },
                         value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),
                     },
-                );
+                )];
+                for attr in &sorted_attrs {
+                    match &storage[attr] {
+                        AttrStorage::ConstTags { ivar, .. } => {
+                            exprs.push(Expr::new(
+                                span,
+                                ExprNode::Assign {
+                                    target: LValue::Ivar { name: ivar.clone() },
+                                    value: Expr::new(
+                                        span,
+                                        ExprNode::Lit { value: Literal::Int { value: 0 } },
+                                    ),
+                                },
+                            ));
+                        }
+                        AttrStorage::Runtime { ivar } => {
+                            exprs.push(Expr::new(
+                                span,
+                                ExprNode::Assign {
+                                    target: LValue::Ivar { name: ivar.clone() },
+                                    value: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                                },
+                            ));
+                        }
+                    }
+                }
                 let prev = std::mem::replace(
                     &mut m.body,
                     Expr::new(span, ExprNode::Seq { exprs: Vec::new() }),
                 );
-                let mut exprs = vec![reset];
                 match *prev.node {
                     ExprNode::Seq { exprs: old } => exprs.extend(old),
                     other => exprs.push(Expr { node: Box::new(other), ..prev }),
@@ -532,27 +799,75 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
             }
         }
 
+        let rbuf_method = &candidate.rbuf_method;
         let span = rbuf_method.body.span;
         let mut then_body = rbuf_method.body.clone();
         rewrite_supers(&mut then_body, Some("n"));
-        let else_body = Expr::new(
-            span,
-            ExprNode::Super {
-                args: Some(vec![Expr::new(
-                    span,
-                    ExprNode::Var {
-                        id: crate::ident::VarId(0),
-                        name: Symbol::from("n"),
-                    },
-                )]),
-            },
-        );
+
+        let super_n = || {
+            Expr::new(
+                span,
+                ExprNode::Super {
+                    args: Some(vec![Expr::new(
+                        span,
+                        ExprNode::Var {
+                            id: crate::ident::VarId(0),
+                            name: Symbol::from("n"),
+                        },
+                    )]),
+                },
+            )
+        };
+
+        // Substitute runtime-stored accessors first, then wrap in static tag
+        // dispatch for any constant-valued accessors.
+        for attr in &sorted_attrs {
+            if let AttrStorage::Runtime { ivar } = &storage[attr] {
+                replace_attr_reads_with_ivar(&mut then_body, attr, ivar);
+            }
+        }
+        for attr in &sorted_attrs {
+            if let AttrStorage::ConstTags { ivar, paths } = &storage[attr] {
+                let mut dispatch = super_n();
+                for (idx, path) in paths.iter().enumerate().rev() {
+                    let mut arm = then_body.clone();
+                    replace_attr_reads_with_const(&mut arm, attr, path);
+                    let cond = Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(Expr::new(span, ExprNode::Ivar { name: ivar.clone() })),
+                            method: Symbol::from("=="),
+                            args: vec![Expr::new(
+                                span,
+                                ExprNode::Lit {
+                                    value: Literal::Int {
+                                        value: (idx + 1) as i64,
+                                    },
+                                },
+                            )],
+                            block: None,
+                            parenthesized: false,
+                        },
+                    );
+                    dispatch = Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond,
+                            then_branch: arm,
+                            else_branch: dispatch,
+                        },
+                    );
+                }
+                then_body = dispatch;
+            }
+        }
+
         let wire_body = Expr::new(
             span,
             ExprNode::If {
                 cond: Expr::new(span, ExprNode::Ivar { name: flag.clone() }),
                 then_branch: then_body,
-                else_branch: else_body,
+                else_branch: super_n(),
             },
         );
         let mut wire_recv = rbuf_method.clone();

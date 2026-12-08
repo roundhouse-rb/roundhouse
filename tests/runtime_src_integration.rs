@@ -1491,8 +1491,13 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1159 on quoting a copied column in `update_all` (1160): the
     // `Arel::Attribute` arm reads the value once, as its String, where the
     // shared node arm read it untyped (-1 in active_record/relation.rb).
-    // The ceiling is the measure.
-    const CEILING: usize = 1159;
+    // MEASURED 1161 on Request#filtered_parameters reading Rack env's
+    // `action_dispatch.parameter_filter` override (1159): `@env` holds
+    // untyped values by contract, so checking and copying an Array override
+    // into a fresh untyped Array adds two gradual sites (+2 in
+    // action_dispatch/request.rb). `get_header`, `set_header` and
+    // `delete_header` add none. The ceiling is the measure.
+    const CEILING: usize = 1161;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

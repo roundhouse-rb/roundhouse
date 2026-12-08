@@ -242,4 +242,18 @@ class ActionDispatchRequestTest < Minitest::Test
     refute ActionDispatch::Request.for({}).ssl?
     refute ActionDispatch::Request.for({ "rack.url_scheme" => "https", "HTTP_X_FORWARDED_PROTO" => "http" }).ssl?
   end
+
+  def test_rack_header_accessors_round_trip_env
+    req = ActionDispatch::Request.for({ "HTTP_X_EXISTING" => "yes" })
+    assert_equal "yes", req.get_header("HTTP_X_EXISTING")
+    assert_nil req.get_header("action_dispatch.parameter_filter")
+
+    filter = [ // ].freeze
+    assert_equal filter, req.set_header("action_dispatch.parameter_filter", filter)
+    assert_equal filter, req.get_header("action_dispatch.parameter_filter")
+    assert_equal filter, req.env["action_dispatch.parameter_filter"]
+
+    assert_equal filter, req.delete_header("action_dispatch.parameter_filter")
+    assert_nil req.get_header("action_dispatch.parameter_filter")
+  end
 end

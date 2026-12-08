@@ -576,16 +576,43 @@ module ActionDispatch
       @params = value
     end
 
+    # Rack::Request::Env header accessors (ActionDispatch::Request includes
+    # Rack::Request::Env in Rails). Used by controllers that read or override
+    # per-request Rack env entries such as `action_dispatch.parameter_filter`.
+    def get_header(name)
+      @env[name]
+    end
+
+    def set_header(name, value)
+      @env[name] = value
+    end
+
+    def delete_header(name)
+      @env.delete(name)
+    end
+
     # Rails' `filtered_parameters`: the request's parameters, path
     # parameters last (with the route's controller and action), with the
-    # value of every key the app's `config.filter_parameters` names
+    # value of every key the app's `config.filter_parameters` (or a
+    # per-request `action_dispatch.parameter_filter` env override) names
     # replaced by "[FILTERED]", for an app that logs them itself
     # (`Rails.logger` does not filter; only Rails' own request log does).
     def filtered_parameters
       all = {}
       @params.each { |k, v| all[k] = v }
       @path_parameters.to_h.each { |k, v| all[k] = v }
-      ActiveSupport::ParameterFilter.new(Rails.application.config_filter_parameters).filter(all)
+      override = @env["action_dispatch.parameter_filter"]
+      filters = if override.is_a?(Array)
+        # Copy into a fresh untyped Array so strict targets never pass a
+        # narrow array (e.g. `Array[Regexp]` from `[ // ].freeze`) into
+        # `ParameterFilter#initialize(?Array[untyped])`.
+        copied = []
+        override.each { |item| copied << item }
+        copied
+      else
+        Rails.application.config_filter_parameters
+      end
+      ActiveSupport::ParameterFilter.new(filters).filter(all)
     end
 
     # Build a request from a CGI/Rack-shaped env hash.

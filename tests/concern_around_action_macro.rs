@@ -382,3 +382,145 @@ end
     let src = emitted_widgets(app);
     assert!(!src.contains("__rh_around_"), "no around synthesis for a before_action-only macro:\n{src}");
 }
+
+#[test]
+fn concern_filter_macro_folds_literal_conditional_target() {
+    let concern = r#"module MeasuresRequest
+  extend ActiveSupport::Concern
+  class_methods do
+    def measure_requests(only:, render_steps: false)
+      around_action(render_steps ? :measure_request_with_render_steps : :measure_request, only: only)
+    end
+  end
+
+  private
+
+  def measure_request
+    response.headers['X-Measured'] = 'basic'
+    yield
+  end
+
+  def measure_request_with_render_steps
+    response.headers['X-Measured'] = 'steps'
+    yield
+  end
+end
+"#;
+    let controller = r#"class WidgetsController < ApplicationController
+  include MeasuresRequest
+
+  measure_requests only: :index
+  measure_requests only: :create, render_steps: true
+
+  def index
+    head :ok
+  end
+
+  def create
+    head :created
+  end
+end
+"#;
+    let routes = "Rails.application.routes.draw do\n  resources :widgets, only: [:index, :create]\nend\n";
+    let app_ctrl = "class ApplicationController < ActionController::Base\nend\n";
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("app/controllers/concerns/measures_request.rb", concern),
+        ("app/controllers/application_controller.rb", app_ctrl),
+        ("app/controllers/widgets_controller.rb", controller),
+        ("config/routes.rb", routes),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    survey::activate();
+    let app = ingest_app_from_tree(tree).expect("ingest");
+    let gaps = survey::drain();
+    assert!(!has_gap(&gaps, "measure_requests"), "static ternary in filter macro must expand without gap: {gaps:?}");
+
+    let widgets = app.controllers.iter().find(|c| c.name.0.as_str() == "WidgetsController").unwrap();
+    let filters: Vec<_> = widgets
+        .body
+        .iter()
+        .filter_map(|i| match i {
+            ControllerBodyItem::Filter { filter, .. } if filter.kind == FilterKind::Around => {
+                Some((filter.target.as_str().to_string(), filter.only.iter().map(|s| s.as_str().to_string()).collect::<Vec<_>>()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        filters,
+        vec![
+            ("measure_request".to_string(), vec!["index".to_string()]),
+            ("measure_request_with_render_steps".to_string(), vec!["create".to_string()]),
+        ]
+    );
+
+    emit_and_run::empty_app()
+        .write("app/controllers/concerns/measures_request.rb", concern)
+        .write("app/controllers/application_controller.rb", app_ctrl)
+        .write("app/controllers/widgets_controller.rb", controller)
+        .write("config/routes.rb", routes)
+        .run_ruby(
+            r#"
+ActionController::Base.allow_forgery_protection = false
+
+def req(method, path)
+  Main.run_rack({ "REQUEST_METHOD" => method, "PATH_INFO" => path, "QUERY_STRING" => "", "rack.input" => StringIO.new("") })
+end
+
+status, headers, _ = req("GET", "/widgets")
+raise "expected 200, got #{status}" unless status == 200
+raise "expected basic, got #{headers['x-measured'].inspect}" unless headers["x-measured"] == "basic"
+
+status, headers, _ = req("POST", "/widgets")
+raise "expected 201, got #{status}" unless status == 201
+raise "expected steps, got #{headers['x-measured'].inspect}" unless headers["x-measured"] == "steps"
+"#,
+        )
+        .assert_passes();
+}
+
+#[test]
+fn concern_filter_macro_keeps_gap_for_non_literal_conditional() {
+    let concern = r#"module DynamicMeasure
+  extend ActiveSupport::Concern
+  class_methods do
+    def measure_requests(only:, flag:)
+      around_action(flag ? :a : :b, only: only)
+    end
+  end
+
+  private
+
+  def a; yield; end
+  def b; yield; end
+end
+"#;
+    let controller = r#"class WidgetsController < ApplicationController
+  include DynamicMeasure
+
+  measure_requests only: :index, flag: dynamic_flag?
+
+  def index
+    head :ok
+  end
+end
+"#;
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("app/controllers/concerns/dynamic_measure.rb", concern),
+        ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
+        ("app/controllers/widgets_controller.rb", controller),
+        ("config/routes.rb", "Rails.application.routes.draw do\n  resources :widgets, only: [:index]\nend\n"),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    survey::activate();
+    let _app = ingest_app_from_tree(tree).expect("ingest");
+    let gaps = survey::drain();
+    assert!(
+        has_gap(&gaps, "measure_requests"),
+        "non-literal ternary condition must remain a survey gap: {gaps:?}"
+    );
+}

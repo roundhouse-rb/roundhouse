@@ -9082,6 +9082,7 @@ fn substitute_params(
     replace(&mut body, &bindings);
     flatten_literal_keyword_splats(&mut body);
     fold_literal_hash_reads(&mut body);
+    fold_literal_conditionals(&mut body);
     Some(body)
 }
 
@@ -9352,6 +9353,43 @@ fn fold_literal_hash_reads(expr: &mut crate::expr::Expr) {
     *expr = found.unwrap_or_else(|| {
         crate::expr::Expr::new(expr.span, ExprNode::Lit { value: Literal::Nil })
     });
+}
+
+/// `true ? :a : :b` / `if false; ...; else ...; end` once macro parameters
+/// have been substituted with literals: replace with the statically chosen
+/// branch so filter macros like
+/// `around_action(render_steps ? :a : :b, only: only)` expand cleanly.
+fn fold_literal_conditionals(expr: &mut crate::expr::Expr) {
+    use crate::expr::{ExprNode, Literal};
+
+    fn literal_truthiness(cond: &crate::expr::Expr) -> Option<bool> {
+        match &*cond.node {
+            ExprNode::Lit { value: Literal::Bool { value } } => Some(*value),
+            ExprNode::Lit { value: Literal::Nil } => Some(false),
+            ExprNode::Lit {
+                value:
+                    Literal::Int { .. }
+                    | Literal::Float { .. }
+                    | Literal::Str { .. }
+                    | Literal::Sym { .. }
+                    | Literal::Regex { .. },
+            } => Some(true),
+            _ => None,
+        }
+    }
+
+    expr.node.for_each_child_mut(&mut |c| fold_literal_conditionals(c));
+    let ExprNode::If { cond, then_branch, else_branch } = &*expr.node else {
+        return;
+    };
+    let Some(truthy) = literal_truthiness(cond) else {
+        return;
+    };
+    *expr = if truthy {
+        then_branch.clone()
+    } else {
+        else_branch.clone()
+    };
 }
 
 /// Every filter the macro body declares, or None if any statement in it

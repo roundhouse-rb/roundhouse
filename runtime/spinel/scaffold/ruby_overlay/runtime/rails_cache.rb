@@ -167,6 +167,17 @@ module Rails
       encoded = value.is_a?(String) ? value.dup.freeze : [Marshal.dump(value)]
       k = key.to_s
       s = shard_of(k)
+      if opts[:unless_exist]
+        stored = false
+        @mutexes[s].synchronize do
+          entry = @shards[s][k]
+          if entry.nil? || expired?(entry)
+            @shards[s][k] = [encoded, expires_at]
+            stored = true
+          end
+        end
+        return stored
+      end
       @mutexes[s].synchronize { @shards[s][k] = [encoded, expires_at] }
       value
     end

@@ -39,4 +39,15 @@ class CacheStrTest < Minitest::Test
     assert_nil @cache.read_str("views/short")
     assert_nil @cache.read_str("views/short")
   end
+
+  def test_write_if_absent_str_acquires_blocks_releases_and_expires
+    key = "sheets/lock/doc1/0"
+    assert_equal true, @cache.write_if_absent_str(key, "true", 10)
+    assert_equal false, @cache.write_if_absent_str(key, "true", 10)
+    @cache.delete(key)
+    assert_equal true, @cache.write_if_absent_str(key, "true", 1)
+    assert_equal false, @cache.write_if_absent_str(key, "true", 1)
+    sleep 1.1
+    assert_equal true, @cache.write_if_absent_str(key, "true", 10)
+  end
 end

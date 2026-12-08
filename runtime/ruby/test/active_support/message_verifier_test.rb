@@ -38,6 +38,18 @@ class ActiveSupportMessageVerifierTest < Minitest::Test
     verifier = Rails.application.message_verifier("invitations")
     assert_equal RAILS_INVITATION, verifier.generate(payload, purpose: :invitation)
     assert_equal RAILS_PLAIN, verifier.generate("plain <text>")
+    assert_equal RAILS_EXPIRES_2100, verifier.generate([1, nil, true], purpose: "x", expires_at: Time.utc(2100, 1, 2, 3, 4, 5))
+    assert_equal RAILS_EXPIRED_2001, verifier.generate(1, purpose: "x", expires_at: Time.utc(2001, 1, 2, 3, 4, 5))
+  end
+
+  def test_generate_with_expires_in_round_trips_and_expires
+    verifier = Rails.application.message_verifier("vquick/cli")
+    fresh = verifier.generate("victor@v360.io", expires_in: 3600)
+    assert_equal "victor@v360.io", verifier.verified(fresh)
+    expired = verifier.generate("victor@v360.io", expires_in: -1)
+    assert_nil verifier.verified(expired)
+    err = assert_raises(ActiveSupport::MessageVerifier::InvalidSignature) { verifier.verify(expired) }
+    assert_equal "expired", err.message
   end
 
   def test_verified_reads_rails_tokens

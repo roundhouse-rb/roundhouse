@@ -116,6 +116,38 @@ module Rails
       value
     end
 
+    # Thread-safe atomic compare-and-set for `write(..., unless_exist: true, expires_in:)`.
+    def write_if_absent_str(key, value, ttl)
+      k = key.to_s
+      s = shard_of(k)
+      entries = SHARD_ENTRIES[s]
+      expires = SHARD_EXPIRES[s]
+      stored = false
+      SHARD_LOCKS[s].synchronize do
+        hit = entries[k]
+        due = expires[k]
+        if hit.nil? || due.nil? || (due != 0 && due <= Time.now.to_i)
+          entries[k] = value
+          expires[k] = ttl > 0 ? Time.now.to_i + ttl : 0
+          if entries.size > SHARD_MAX
+            entries.clear
+            expires.clear
+          end
+          stored = true
+        end
+      end
+      stored
+    end
+
+    def write(key, value, opts = {})
+      if opts.is_a?(Hash) && opts[:unless_exist]
+        ttl_val = opts[:expires_in]
+        ttl = ttl_val.nil? ? 0 : ttl_val.to_i
+        return write_if_absent_str(key.to_s, value.to_s, ttl)
+      end
+      value
+    end
+
     # The sharded twin of the shared `increment_str`: read-modify-write
     # under the shard's lock, so two workers counting the same key do
     # not both see the same old value. The expiry is kept from the

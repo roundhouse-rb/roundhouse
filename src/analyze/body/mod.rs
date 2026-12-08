@@ -4698,13 +4698,18 @@ impl<'a> BodyTyper<'a> {
                     {
                         e.ty = Some(without_unknown_arms(t, !looped_read));
                     }
-                    if let ExprNode::Assign { target, value } = &*e.node {
-                        let slot = match target {
-                            LValue::Ivar { name } => Some((true, name.clone())),
-                            LValue::Var { name, .. } => Some((false, name.clone())),
-                            _ => None,
-                        };
-                        if let Some((is_ivar, name)) = slot {
+                    if let ExprNode::Assign { .. } = &*e.node {
+                        let mut targets: Vec<(bool, Symbol)> = Vec::new();
+                        let mut rhs: &Expr = e;
+                        while let ExprNode::Assign { target, value } = &*rhs.node {
+                            match target {
+                                LValue::Ivar { name } => targets.push((true, name.clone())),
+                                LValue::Var { name, .. } => targets.push((false, name.clone())),
+                                _ => {}
+                            }
+                            rhs = value;
+                        }
+                        for (is_ivar, name) in targets {
                             if let Some(ty) = e.ty.clone() {
                                 if is_ivar {
                                     local_ctx.ivar_bindings.insert(name.clone(), ty);
@@ -4714,8 +4719,8 @@ impl<'a> BodyTyper<'a> {
                             }
                             if !is_ivar {
                                 let mark = param_local_mark(&name);
-                                if is_params_rooted(value, &local_ctx.local_bindings)
-                                    || is_ivar_params_rooted(value, &local_ctx.local_bindings)
+                                if is_params_rooted(rhs, &local_ctx.local_bindings)
+                                    || is_ivar_params_rooted(rhs, &local_ctx.local_bindings)
                                 {
                                     local_ctx.local_bindings.insert(mark, Ty::Nil);
                                     // Not per use: a local the rest of the body reads as a hash or an array is one from its assignment on, so its `present?` grounds for that too.
@@ -4727,8 +4732,8 @@ impl<'a> BodyTyper<'a> {
                                 }
                             }
                             // A refined seed too, restarted from its stamp: this pass's writes stamp it again.
-                            let refined_seed = value.decisions & crate::expr::REFINED_EMPTY_SEED != 0;
-                            let empty_seed = matches!(&*value.node,
+                            let refined_seed = rhs.decisions & crate::expr::REFINED_EMPTY_SEED != 0;
+                            let empty_seed = matches!(&*rhs.node,
                                     ExprNode::Array { elements, .. } if elements.is_empty())
                                 && matches!(e.ty.as_ref(),
                                     Some(Ty::Array { elem }) if refined_seed || matches!(&**elem, Ty::Var { .. }));
@@ -4738,7 +4743,7 @@ impl<'a> BodyTyper<'a> {
                                 array_seed_idx.remove(&(is_ivar, name.clone()));
                             }
                             // Same bookkeeping for the `h = {}` seed.
-                            let empty_hash_seed = matches!(&*value.node,
+                            let empty_hash_seed = matches!(&*rhs.node,
                                     ExprNode::Hash { entries, .. } if entries.is_empty())
                                 && matches!(e.ty.as_ref(),
                                     Some(Ty::Hash { value, .. })
@@ -4757,7 +4762,7 @@ impl<'a> BodyTyper<'a> {
                             // subtree, which includes the statement
                             // itself). Only locals participate.
                             if !is_ivar
-                                && matches!(&*value.node,
+                                && matches!(&*rhs.node,
                                     ExprNode::Lit { value: Literal::Nil })
                                 && matches!(e.ty.as_ref(), Some(Ty::Nil))
                                 && !nil_seed.contains_key(&name)
@@ -6197,6 +6202,7 @@ fn flow_locals(
             }
             true
         }
+        ExprNode::Assign { value, .. } => flow(value, flowed, unknown),
         // The Seq arm's `||=` threading: union with what the name held.
         ExprNode::OpAssign { target: LValue::Var { name, .. }, value, .. } => {
             if !flow(value, flowed, unknown) { return false; }

@@ -361,3 +361,57 @@ fn a_singleton_only_helper_does_not_erase_framework_instance_typing() {
         )), "a singleton definition must not turn String#div into a gradual escape");
     }
 }
+
+#[test]
+fn chained_ivar_and_local_assignment_binds_both() {
+    use roundhouse::analyze::{diagnose, Analyzer};
+    use roundhouse::diagnostic::Severity;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let model = r#"
+class BoardInbox
+  def self.build
+    new
+  end
+
+  def items
+    ["a", "b"]
+  end
+end
+"#;
+    let controller = r#"
+class InboxController < ActionController::Base
+  def show
+    @inbox = inbox = BoardInbox.build
+    @items = inbox.items
+    @first = @items.first
+    if params[:extra]
+      @alt = alt = BoardInbox.build
+      @alt_items = alt.items
+    end
+  end
+end
+"#;
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/models/board_inbox.rb", model),
+        ("app/controllers/inbox_controller.rb", controller),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "chained `@inbox = inbox = BoardInbox.build` must bind local `inbox` as well as `@inbox`: {errors:?}"
+    );
+}

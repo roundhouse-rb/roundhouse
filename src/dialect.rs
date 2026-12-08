@@ -889,6 +889,11 @@ pub struct Callback {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<CallbackOn>,
     pub condition: Option<Expr>,
+    /// `prepend: true` — prepends each target to the front of a `before_*`
+    /// callback chain (ahead of `dependent:` destroy hooks and earlier
+    /// callbacks), matching Rails' `set_callback(..., prepend: true)`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prepend: bool,
 }
 
 /// The `on:` restriction on a lifecycle callback declaration.
@@ -926,6 +931,8 @@ pub enum CallbackHook {
     /// `after_initialize :set_salt` — runs on construction and on load,
     /// the same `def after_initialize` the block form lowers to.
     AfterInitialize,
+    /// `after_touch :note_presence` — runs after `touch` / `touch_later`.
+    AfterTouch,
 }
 
 /// A formal parameter on a `MethodDef`. Carries the parameter name, an

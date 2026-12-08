@@ -3905,7 +3905,7 @@ fn parse_callback(
 ) -> Option<crate::dialect::Callback> {
     use crate::dialect::{Callback, CallbackHook, CallbackOn};
 
-    let hook = match method {
+    let mut hook = match method {
         "before_validation" => CallbackHook::BeforeValidation,
         "after_validation" => CallbackHook::AfterValidation,
         "before_save" => CallbackHook::BeforeSave,
@@ -3937,6 +3937,7 @@ fn parse_callback(
         // Only the block form was recognized; the symbol form fell
         // through to a "not lowered" Unknown and the method never ran.
         "after_initialize" => CallbackHook::AfterInitialize,
+        "after_touch" => CallbackHook::AfterTouch,
         _ => return None,
     };
     // The lifecycle the sugar spelling pins, which `push_symbol_callback`
@@ -3951,8 +3952,10 @@ fn parse_callback(
     let args = call.arguments()?;
     let mut targets: Vec<Symbol> = Vec::new();
     let mut on: Option<CallbackOn> = None;
+    let mut saw_on = false;
     let mut if_cond: Option<Expr> = None;
     let mut unless_cond: Option<Expr> = None;
+    let mut prepend = false;
     for arg in args.arguments().iter() {
         if let Some(sym) = symbol_value(&arg) {
             targets.push(Symbol::from(sym.as_str()));
@@ -3961,24 +3964,40 @@ fn parse_callback(
                 let assoc = el.as_assoc_node()?;
                 let key = symbol_value(&assoc.key())?;
                 match key.as_str() {
-                    // Every lifecycle listed (rails-settings-cached's `on: %i[create update destroy]`) is no `on:`
-                    // at all; a subset of them is not modeled, so it rejects.
-                    // Not a validation hook's: there `on:` is the validation context, which a plain `valid?` lacks.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some_and(|list| {
-                        let mut named: Vec<String> = list.elements().iter().filter_map(|e| symbol_value(&e)).collect();
-                        named.sort();
-                        named.dedup();
-                        list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
-                    }) => {}
                     "on" => {
-                        on = Some(match symbol_value(&assoc.value())?.as_str() {
-                            "create" => CallbackOn::Create,
-                            "update" => CallbackOn::Update,
-                            "destroy" => CallbackOn::Destroy,
-                            // `on: [:create, :update]` array form and
-                            // unknown values: not modeled — reject.
-                            _ => return None,
-                        });
+                        saw_on = true;
+                        if let Some(list) = assoc.value().as_array_node() {
+                            if !matches!(hook, CallbackHook::AfterCommit) || sugar_on.is_some() {
+                                return None;
+                            }
+                            let mut named: Vec<String> = Vec::new();
+                            for e in list.elements().iter() {
+                                named.push(symbol_value(&e)?);
+                            }
+                            if named.is_empty() {
+                                return None;
+                            }
+                            named.sort();
+                            named.dedup();
+                            match named.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                                ["create", "destroy", "update"] => {}
+                                ["create", "update"] => {
+                                    hook = CallbackHook::AfterSaveCommit;
+                                    on = None;
+                                }
+                                ["create"] => on = Some(CallbackOn::Create),
+                                ["update"] => on = Some(CallbackOn::Update),
+                                ["destroy"] => on = Some(CallbackOn::Destroy),
+                                _ => return None,
+                            }
+                        } else {
+                            on = Some(match symbol_value(&assoc.value())?.as_str() {
+                                "create" => CallbackOn::Create,
+                                "update" => CallbackOn::Update,
+                                "destroy" => CallbackOn::Destroy,
+                                _ => return None,
+                            });
+                        }
                     }
                     // `if:` / `unless:` — a zero-arity lambda/proc body
                     // (Rails `instance_exec`s it with `self` the record)
@@ -3989,15 +4008,33 @@ fn parse_callback(
                     // at all, which is the wrong answer too.
                     "if" => if_cond = Some(callback_condition(&assoc.value(), file)?),
                     "unless" => unless_cond = Some(callback_condition(&assoc.value(), file)?),
-                    // `prepend:` and anything else: not modeled — reject
-                    // rather than run the callback in the wrong place.
+                    "prepend" => {
+                        let flag = super::util::bool_value(&assoc.value())?;
+                        // `prepend: true` runs ahead of earlier callbacks (and
+                        // `dependent:` destroy hooks) on `before_*` chains.
+                        // `after_*` chains reverse prepend in ActiveSupport; keep
+                        // those declined rather than running in the wrong order.
+                        if flag
+                            && !matches!(
+                                hook,
+                                CallbackHook::BeforeValidation
+                                    | CallbackHook::BeforeSave
+                                    | CallbackHook::BeforeCreate
+                                    | CallbackHook::BeforeUpdate
+                                    | CallbackHook::BeforeDestroy
+                            )
+                        {
+                            return None;
+                        }
+                        prepend = flag;
+                    }
                     _ => return None,
                 }
             }
         } else {
             // Lambda / block-pass target (`after_create -> { … }`):
             // stays an Unknown item (block-form bodies are handled by
-            // `push_callback_methods`; lambda args are still a gap).
+            // `push_callback_methods`).
             return None;
         }
     }
@@ -4007,7 +4044,7 @@ fn parse_callback(
     // A sugar spelling pins its own lifecycle; an explicit `on:` beside
     // it is not Rails and is not guessed at.
     if sugar_on.is_some() {
-        if on.is_some() {
+        if saw_on {
             return None;
         }
         on = sugar_on;
@@ -4015,7 +4052,7 @@ fn parse_callback(
     // `on:` is only expressible where the runtime hook surface can
     // carry it — validation hooks (new_record? guard) and after_commit
     // (mapped onto the per-lifecycle `after_*_commit` hooks). Rails
-    // doesn't accept `on:` for the save/create/update/destroy hooks,
+    // doesn't accept `on:` for the save/create/update/destroy/touch hooks,
     // so anything else here is either source that doesn't run in
     // Rails or a shape we can't lower faithfully.
     if on.is_some()
@@ -4036,7 +4073,7 @@ fn parse_callback(
         (Some(a), Some(b)) => Some(and_condition(a, negate_condition(b))),
     };
 
-    Some(Callback { hook, targets, on, condition })
+    Some(Callback { hook, targets, on, condition, prepend })
 }
 
 /// A callback's `if:`/`unless:` value → the condition expression that

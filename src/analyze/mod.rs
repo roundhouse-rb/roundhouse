@@ -9457,8 +9457,8 @@ fn build_sourced_filter_chain(
 /// or `after_create_commit -> { … }` — on the shape
 /// `model_to_library::block_callback_shape` accepts and lowers to a method.
 fn block_callback_body(expr: &Expr) -> Option<&Expr> {
-    let (callback, _, _) = crate::lower::model_to_library::block_callback_shape(expr)?;
-    match &*callback.node {
+    let shape = crate::lower::model_to_library::block_callback_shape(expr)?;
+    match &*shape.callback.node {
         ExprNode::Lambda { body, .. } => Some(body),
         _ => None,
     }

@@ -420,6 +420,7 @@ fn expand(decl: Declaration, leading_comments: &[Comment]) -> Vec<ModelBodyItem>
                 targets: vec![Symbol::from(destroyer.as_str())],
                 on: None,
                 condition: None,
+                prepend: false,
             },
             leading_comments: Vec::new(),
             leading_blank_line: false,

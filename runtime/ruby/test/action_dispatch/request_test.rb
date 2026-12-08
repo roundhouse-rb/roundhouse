@@ -242,4 +242,58 @@ class ActionDispatchRequestTest < Minitest::Test
     refute ActionDispatch::Request.for({}).ssl?
     refute ActionDispatch::Request.for({ "rack.url_scheme" => "https", "HTTP_X_FORWARDED_PROTO" => "http" }).ssl?
   end
+
+  def test_remote_ip_resolves_x_forwarded_for_behind_trusted_proxies
+    assert_equal "198.51.100.7", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "172.18.0.1",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    }).remote_ip
+
+    # Multi-hop proxy chain: rightmost non-proxy entry wins so client-prepended
+    # addresses cannot override what the trusted edge proxy appended.
+    assert_equal "198.51.100.7", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "127.0.0.1",
+      "HTTP_X_FORWARDED_FOR" => "203.0.113.99, 198.51.100.7, 10.0.0.4",
+    }).remote_ip
+
+    # Dual-stack IPv4-mapped IPv6 proxy peer and IPv4:port / [IPv6]:port entries.
+    assert_equal "198.51.100.8", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "::ffff:172.18.0.1",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.8:54321",
+    }).remote_ip
+
+    assert_equal "2001:db8::42", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "::1",
+      "HTTP_X_FORWARDED_FOR" => "[2001:db8::42]:54321, 10.0.0.1",
+    }).remote_ip
+
+    # All-proxy chain falls back to the leftmost internal client address.
+    assert_equal "10.1.2.3", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "127.0.0.1",
+      "HTTP_X_FORWARDED_FOR" => "10.1.2.3, 172.16.0.4",
+    }).remote_ip
+  end
+
+  def test_remote_ip_ignores_x_forwarded_for_from_untrusted_or_blank_peers
+    assert_equal "203.0.113.5", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "203.0.113.5",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    }).remote_ip
+
+    assert_equal "", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    }).remote_ip
+  end
+
+  def test_forwarded_host_stays_trusted_when_remote_ip_resolves_to_public_client
+    req = ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "172.18.0.1",
+      "HTTP_HOST" => "internal:80",
+      "HTTP_X_FORWARDED_HOST" => "vquick.v360.io",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    })
+    assert_equal "198.51.100.7", req.remote_ip
+    assert_equal "vquick.v360.io", req.host
+  end
 end

@@ -236,23 +236,68 @@ module ActionDispatch
       forwarded
     end
 
-    def trusted_forwarded_peer?
-      ip = remote_ip.to_s
+    def self.trusted_proxy_ip?(value)
+      ip = value.to_s.strip
       # Empty is not loopback. A missing address must not count as the
       # proxy in front of the app.
       return false if ip.empty?
-      return true if ip == "127.0.0.1" || ip == "::1" || ip == "localhost"
-      return true if ip.start_with?("10.") || ip.start_with?("192.168.") || ip.start_with?("169.254.")
-      return true if ip.start_with?("fc") || ip.start_with?("fd") || ip.start_with?("fe80:")
-      if ip.start_with?("172.")
-        second = ip.split(".")[1].to_s.to_i
+      low = ip.downcase
+      if low.length > 7 && low[0, 7] == "::ffff:"
+        rest = low[7, low.length - 7].to_s
+        low = rest if rest.include?(".")
+      end
+      return true if low == "::1" || low == "localhost"
+      return true if low.start_with?("127.") || low.start_with?("10.") || low.start_with?("192.168.") || low.start_with?("169.254.")
+      return true if low.include?(":") && (low.start_with?("fc") || low.start_with?("fd") || low.start_with?("fe80:"))
+      if low.start_with?("172.")
+        second = low.split(".")[1].to_s.to_i
         return true if second >= 16 && second <= 31
       end
-      if ip.start_with?("100.")
-        second = ip.split(".")[1].to_s.to_i
+      if low.start_with?("100.")
+        second = low.split(".")[1].to_s.to_i
         return true if second >= 64 && second <= 127
       end
       false
+    end
+
+    def self.strip_ip_port(token)
+      t = token.to_s.strip
+      return "" if t.empty?
+      if t.start_with?("[")
+        close = t.index("]")
+        return t[1, close - 1].to_s unless close.nil? || close <= 1
+        return t
+      end
+      if t.count(":") == 1
+        colon = t.index(":")
+        return t[0, colon].to_s unless colon.nil?
+      end
+      t
+    end
+
+    def self.resolve_remote_ip(remote_addr, x_forwarded_for = "")
+      peer = remote_addr.to_s.strip
+      return peer if peer.empty? || !trusted_proxy_ip?(peer)
+      xff = x_forwarded_for.to_s.strip
+      return peer if xff.empty?
+
+      candidates = xff.split(",")
+      fallback = ""
+      i = candidates.length - 1
+      while i >= 0
+        ip = strip_ip_port(candidates[i].to_s)
+        if !ip.empty?
+          fallback = ip
+          return ip unless trusted_proxy_ip?(ip)
+        end
+        i -= 1
+      end
+      fallback.empty? ? peer : fallback
+    end
+
+    def trusted_forwarded_peer?
+      peer = @env.key?("REMOTE_ADDR") ? @env["REMOTE_ADDR"].to_s : "127.0.0.1"
+      ActionDispatch::Request.trusted_proxy_ip?(peer)
     end
 
     def host_authority?(value)
@@ -359,7 +404,9 @@ module ActionDispatch
     end
 
     def remote_ip
-      @env["REMOTE_ADDR"] || "127.0.0.1"
+      raw_addr = @env.key?("REMOTE_ADDR") ? @env["REMOTE_ADDR"].to_s : "127.0.0.1"
+      raw_xff = @env.key?("HTTP_X_FORWARDED_FOR") ? @env["HTTP_X_FORWARDED_FOR"].to_s : ""
+      ActionDispatch::Request.resolve_remote_ip(raw_addr, raw_xff)
     end
 
     def referer

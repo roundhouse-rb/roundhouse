@@ -60,6 +60,9 @@ module ActionDispatch
     def host=: (String) -> String
     def raw_host_with_port: () -> String
     def forwarded_authority: () -> String
+    def self.trusted_proxy_ip?: (String value) -> bool
+    def self.strip_ip_port: (String token) -> String
+    def self.resolve_remote_ip: (String remote_addr, ?String x_forwarded_for) -> String
     def trusted_forwarded_peer?: () -> bool
     def host_authority?: (String value) -> bool
     def format: () -> Mime::Type

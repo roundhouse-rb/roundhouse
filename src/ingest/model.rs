@@ -2845,7 +2845,7 @@ impl ClassConsts {
                     .ok()
                     .map(|value| Literal::Int { value });
             }
-            return None;
+            return super::util::duration_seconds(node).map(|value| Literal::Int { value });
         }
         if let Some(key) = const_key(node) {
             return self.atoms.get(&key).cloned();
@@ -2856,7 +2856,7 @@ impl ClassConsts {
         if node.as_interpolated_string_node().is_some() {
             return self.string_expr(node).map(|value| Literal::Str { value });
         }
-        super::util::duration_seconds(node).map(|value| Literal::Int { value })
+        None
     }
 
     /// A folded integer range (`0..100`, `(1...5)`, `.freeze`d, or a range

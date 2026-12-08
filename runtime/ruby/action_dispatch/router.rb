@@ -173,17 +173,24 @@ module ActionDispatch
       if dotted.length >= 2
         ext = dotted[dotted.length - 1]
         if !ext.include?("/") && format_extension(ext)
-          # Trimming from the FULL path (rather than rewriting the
-          # segment array and re-joining) avoids an array index
-          # ASSIGNMENT, which is another shape not every emitter carries.
-          stripped = match_path(method, path[0, path.length - ext.length - 1].to_s, table, ext, false, start)
-          return stripped unless stripped.nil?
-          # The extension was a format no route took. A route holding
-          # the format to a requirement (`constraints: { format: :csv }`,
-          # `format: false`) must not take it now as part of a param
-          # either: Rails' `[^/.?]+` segment never holds the dot, so
-          # `/widgets/1.json` is a 404 there, not `id = "1.json"`.
-          return match_path(method, path, table, +"", true, start)
+          base_path = path[0, path.length - ext.length - 1].to_s
+          # A leading dot on the last segment (`/v720/.css`, `/v720/dir/.html`)
+          # is a dotfile, not a `(.:format)` extension: stripping it leaves a
+          # trailing `"/"` that `split("/")` drops, corrupting both segment
+          # count and unpeel reconstruction.
+          if !base_path.end_with?("/")
+            # Trimming from the FULL path (rather than rewriting the
+            # segment array and re-joining) avoids an array index
+            # ASSIGNMENT, which is another shape not every emitter carries.
+            stripped = match_path(method, base_path, table, ext, false, start)
+            return stripped unless stripped.nil?
+            # The extension was a format no route took. A route holding
+            # the format to a requirement (`constraints: { format: :csv }`,
+            # `format: false`) must not take it now as part of a param
+            # either: Rails' `[^/.?]+` segment never holds the dot, so
+            # `/widgets/1.json` is a 404 there, not `id = "1.json"`.
+            return match_path(method, path, table, +"", true, start)
+          end
         end
       end
       match_path(method, path, table, +"", false, start)
@@ -297,13 +304,23 @@ module ActionDispatch
 
     # Does `route` hold its `(.:format)` to a requirement AND end in a
     # param segment that a literal dotted path would bind the extension
-    # into? A literal last segment (`/notes.rss`) holds its own dot.
+    # into? A literal last segment (`/notes.rss`) holds its own dot; a
+    # `*glob` segment (`/:slug/*path`) matches dots in Rails (`(.+?)`),
+    # and on a `format: false` route (`1.A`) a `:param` carrying its own
+    # segment constraint decides for itself whether dots belong in it.
     def self.format_held_param_tail(route)
       parts = route.pattern_parts
       return false if parts.length == 0
       tail = parts[parts.length - 1].to_s
-      return false unless tail.start_with?(":") || tail.start_with?("*")
-      !segment_pattern_for(route.seg_constraints + "", "format").empty?
+      return false unless tail.start_with?(":")
+      sc = route.seg_constraints + ""
+      fmt = segment_pattern_for(sc, "format")
+      return false if fmt.empty?
+      if fmt == "A"
+        param = tail[1, tail.length].to_s
+        return false unless segment_pattern_for(sc, param).empty?
+      end
+      true
     end
 
     # Whether a path of `count` segments whose first is `lead` can match
@@ -382,6 +399,24 @@ module ActionDispatch
         if !suffix_pattern.empty? && !(format_ok && segment_pattern_match(suffix_pattern, format))
           unpeeled_path = glob_rest(path_parts, 0, path_parts.length) + "." + format
           return match_parts(pattern_parts, unpeeled_path.split("/"), int_params, +"", seg_constraints)
+        end
+        # A `*glob` tail (`/:slug/*path`) matches dots in Rails (`(.+?)`), so
+        # an extension that fails the route's format requirement — whether
+        # `format: false` (`"A"`) or a regex (`constraints: { format: /csv/ }`)
+        # — stays part of the path in declaration order. On `format: false`, a
+        # `:param` tail carrying its own segment constraint (`cli/:file`) does
+        # the same and lets its constraint decide whether dots belong in it.
+        if !format_ok && pattern_parts.length > 0
+          tail = pattern_parts[pattern_parts.length - 1].to_s
+          tail_accepts_dot = tail.start_with?("*")
+          if !tail_accepts_dot && format_pattern == "A" && tail.start_with?(":")
+            tail_param = tail[1, tail.length].to_s
+            tail_accepts_dot = !segment_pattern_for(seg_constraints, tail_param).empty?
+          end
+          if tail_accepts_dot
+            unpeeled_path = glob_rest(path_parts, 0, path_parts.length) + "." + format
+            return match_parts(pattern_parts, unpeeled_path.split("/"), int_params, +"", seg_constraints)
+          end
         end
         return nil unless format_ok
       end

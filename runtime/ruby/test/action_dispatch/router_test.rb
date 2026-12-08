@@ -496,6 +496,64 @@ class RouterTest < Minitest::Test
     assert_equal "", m.path_params.fetch("format", "")
   end
 
+  # `get ":slug(/*path)", format: false`: Rails omits `(.:format)` completely,
+  # so a `*path` glob keeps `.css`, `.html`, `.js`, `.json`, `.png` inside
+  # `params["path"]` instead of rejecting the route as a 404.
+  def test_glob_route_with_format_false_keeps_known_extensions_in_path
+    slug_pat = "C+0037.abcdefghijklmnopqrstuvwxyz0123456789-"
+    seg = "4.slug" + slug_pat.length.to_s + "." + slug_pat + "6.format1.A"
+    table = [
+      ActionDispatch::Router::Route.new("GET", "/:slug/*path", :static_sites, :show, nil, "", seg),
+      ActionDispatch::Router::Route.new("GET", "/:slug", :static_sites, :show, nil, "", seg),
+    ]
+    [
+      ["/v720/css/app.css", "v720", "css/app.css"],
+      ["/ipiranga-asis-tobe/material.html", "ipiranga-asis-tobe", "material.html"],
+      ["/v720/index.html", "v720", "index.html"],
+      ["/v720/app.js", "v720", "app.js"],
+      ["/v720/data.json", "v720", "data.json"],
+      ["/v720/img/logo.png", "v720", "img/logo.png"],
+      ["/v720/dir/.html", "v720", "dir/.html"],
+      ["/v720/.css", "v720", ".css"],
+    ].each do |url, slug, rest|
+      m = ActionDispatch::Router.match("GET", url, table)
+      refute_nil m, "expected match for #{url}"
+      assert_equal :static_sites, m.controller
+      assert_equal :show, m.action
+      assert_equal slug, m.path_params["slug"]
+      assert_equal rest, m.path_params["path"]
+      assert_equal "", m.path_params.fetch("format", "")
+    end
+
+    # Root still matches `/:slug`, while a dotted slug like `/v720.html` is
+    # still rejected by `slug`'s own segment constraint.
+    root = ActionDispatch::Router.match("GET", "/v720/", table)
+    refute_nil root
+    assert_equal "v720", root.path_params["slug"]
+    assert_nil root.path_params["path"]
+    assert_nil ActionDispatch::Router.match("GET", "/v720.html", table)
+  end
+
+  # `get "/raw/:id", format: false` with an unconstrained `:id` still 404s on
+  # `/raw/1.json`, while a `:file` carrying a dot-admitting constraint keeps it.
+  def test_param_route_with_format_false_respects_constraint
+    file_pat = "C+0038.abcdefghijklmnopqrstuvwxyz0123456789.-"
+    constrained_seg = "4.file" + file_pat.length.to_s + "." + file_pat + "6.format1.A"
+    table = [
+      ActionDispatch::Router::Route.new("GET", "/raw/:id", :widgets, :raw, nil, "", "6.format1.A"),
+      ActionDispatch::Router::Route.new("GET", "/cli/:file", :downloads, :binary, nil, "", constrained_seg),
+    ]
+    assert_nil ActionDispatch::Router.match("GET", "/raw/1.json", table)
+    ok = ActionDispatch::Router.match("GET", "/raw/1", table)
+    refute_nil ok
+    assert_equal "1", ok.path_params["id"]
+
+    bin = ActionDispatch::Router.match("GET", "/cli/vquick-darwin.zip", table)
+    refute_nil bin
+    assert_equal "vquick-darwin.zip", bin.path_params["file"]
+    assert_equal "", bin.path_params.fetch("format", "")
+  end
+
   def test_escape_path_reverses_a_decoded_capture
     assert_equal "a%23top%3Fx%20y/b:c@d!e%5Bf%5D", ActionDispatch::Router.escape_path("a#top?x y/b:c@d!e[f]")
     assert_equal "100%25", ActionDispatch::Router.escape_path("100%")

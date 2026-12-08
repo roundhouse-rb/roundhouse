@@ -31,6 +31,31 @@ use crate::ident::Symbol;
 /// to the String entry point before expression types are available.
 /// Rails' nil/false fallback remains outside this numeric/String seam;
 /// do not synthesize Ruby `||` into targets with different truthiness.
+/// Extract the explicit plural expression from the 3rd argument of
+/// `pluralize(count, singular, plural)` or `pluralize(count, singular, plural: expr)`.
+/// Rejects other keyword options (e.g. `locale:`), splats, and forwarding forms.
+pub(crate) fn extract_pluralize_plural_arg(arg: &Expr) -> Option<&Expr> {
+    match &*arg.node {
+        ExprNode::Hash { entries, kwargs: true } => match entries.as_slice() {
+            [(k, v)]
+                if matches!(
+                    &*k.node,
+                    ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "plural"
+                ) =>
+            {
+                Some(v)
+            }
+            _ => None,
+        },
+        ExprNode::Hash { .. }
+        | ExprNode::KeywordSplat { .. }
+        | ExprNode::ForwardKeywords
+        | ExprNode::ForwardKeywordsWithPairs { .. }
+        | ExprNode::Splat { .. } => None,
+        _ => Some(arg),
+    }
+}
+
 pub(crate) fn pluralize_helper_call(count: Expr, word: Expr, plural: Option<Expr>) -> Expr {
     let span = count.span;
     let mut label = Expr::new(span, ExprNode::Send {
@@ -822,18 +847,13 @@ pub fn classify_view_helper<'a>(
             word: &args[1],
             plural: None,
         }),
-        ("pluralize", 3) if !matches!(
-            &*args[2].node,
-            ExprNode::Hash { .. }
-                | ExprNode::KeywordSplat { .. }
-                | ExprNode::ForwardKeywords
-                | ExprNode::ForwardKeywordsWithPairs { .. }
-                | ExprNode::Splat { .. }
-        ) => Some(ViewHelperKind::Pluralize {
-            count: &args[0],
-            word: &args[1],
-            plural: Some(&args[2]),
-        }),
+        ("pluralize", 3) if extract_pluralize_plural_arg(&args[2]).is_some() => {
+            Some(ViewHelperKind::Pluralize {
+                count: &args[0],
+                word: &args[1],
+                plural: extract_pluralize_plural_arg(&args[2]),
+            })
+        }
         ("truncate", 1) => Some(ViewHelperKind::Truncate {
             text: &args[0],
             opts: None,

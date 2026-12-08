@@ -6356,20 +6356,14 @@ fn rewrite_helper_calls(
             } else if method.as_str() == "pluralize"
                 && (args.len() == 2
                     || (args.len() == 3
-                        && !matches!(
-                            &*args[2].node,
-                            ExprNode::Hash { .. }
-                                | ExprNode::KeywordSplat { .. }
-                                | ExprNode::ForwardKeywords
-                                | ExprNode::ForwardKeywordsWithPairs { .. }
-                                | ExprNode::Splat { .. }
-                        )))
+                        && crate::lower::view::extract_pluralize_plural_arg(&args[2]).is_some()))
             {
-                // Count-labeling `pluralize(count, word [, plural])` in a helper
-                // body — the same home the view pipeline's classifier
-                // already grounds to (`Inflector.pluralize_formatted[_with]`),
-                // NOT a second ViewHelpers impl. Keyword-option variants like
-                // `locale:` stay verbatim rather than mis-bind arity.
+                // Count-labeling `pluralize(count, word [, plural])` and
+                // `pluralize(count, word, plural: expr)` in a helper body —
+                // the same home the view pipeline's classifier already grounds
+                // to (`Inflector.pluralize_formatted[_with]`), NOT a second
+                // ViewHelpers impl. Other keyword options like `locale:` stay
+                // verbatim rather than mis-bind arity.
                 Some(vec![Symbol::from("Inflector")])
             } else if is_framework_view_helper(method.as_str()) {
                 Some(view_helpers_path())
@@ -6389,17 +6383,19 @@ fn rewrite_helper_calls(
             && method.as_str() == "pluralize"
             && (args.len() == 2
                 || (args.len() == 3
-                    && !matches!(
-                        &*args[2].node,
-                        ExprNode::Hash { .. }
-                            | ExprNode::KeywordSplat { .. }
-                            | ExprNode::ForwardKeywords
-                            | ExprNode::ForwardKeywordsWithPairs { .. }
-                            | ExprNode::Splat { .. }
-                    )))
+                    && crate::lower::view::extract_pluralize_plural_arg(&args[2]).is_some()))
             && !index.contains_key(&method)
         {
-            let plural = if args.len() == 3 { args.pop() } else { None };
+            let plural = if args.len() == 3 {
+                let raw = args.pop().unwrap();
+                Some(
+                    crate::lower::view::extract_pluralize_plural_arg(&raw)
+                        .expect("validated above")
+                        .clone(),
+                )
+            } else {
+                None
+            };
             let word = args.pop().unwrap();
             *expr = crate::lower::view::pluralize_helper_call(args.pop().unwrap(), word, plural);
             return;

@@ -59,11 +59,30 @@ end
 }
 
 #[test]
+fn plural_keyword_pluralize_grounds_to_inflector_with_plural() {
+    let out = emit_helper(
+        r#"module ApplicationHelper
+  def repos(n)
+    pluralize(n, "repositório", plural: "repositórios")
+  end
+end
+"#,
+    );
+    assert!(
+        out.contains("Inflector.pluralize_formatted_with(n.to_s, \"repositório\", \"repositórios\")"),
+        "plural: keyword pluralize must ground to Inflector.pluralize_formatted_with:\n{out}"
+    );
+}
+
+#[test]
 fn keyword_option_pluralize_stays_verbatim() {
     let out = emit_helper(
         r#"module ApplicationHelper
   def localized(n)
     pluralize(n, "person", locale: :en)
+  end
+  def localized_with_plural(n)
+    pluralize(n, "person", plural: "people", locale: :en)
   end
 end
 "#,
@@ -71,5 +90,42 @@ end
     assert!(
         !out.contains("Inflector.pluralize_formatted"),
         "locale: keyword pluralize is outside the runtime's surface and must stay verbatim:\n{out}"
+    );
+}
+
+#[test]
+fn plural_keyword_pluralize_in_view_lowers_to_inflector_with_plural() {
+    let files: Vec<(&str, &str)> = vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/repos\", to: \"repos#index\"\nend\n",
+        ),
+        (
+            "app/controllers/repos_controller.rb",
+            "class ReposController < ApplicationController\n  def index\n    @total = 3\n  end\nend\n",
+        ),
+        (
+            "app/views/repos/index.html.erb",
+            "<%= pluralize(@total, \"repositório\", plural: \"repositórios\") %>\n",
+        ),
+    ];
+    let tree = files
+        .into_iter()
+        .map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+    let app = ingest_app_from_tree(tree).expect("ingest tree");
+    let view_lcs = roundhouse::lower::lower_views_to_library_classes(&app.views, &app, Vec::new());
+    let rendered = view_lcs
+        .iter()
+        .map(|lc| format!("{lc:?}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("pluralize_formatted_with"),
+        "view pluralize(count, singular, plural: ...) must lower to pluralize_formatted_with:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("\"plural\""),
+        "plural: keyword hash must be unwrapped, not passed verbatim:\n{rendered}"
     );
 }

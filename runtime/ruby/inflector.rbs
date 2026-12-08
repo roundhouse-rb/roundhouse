@@ -1,5 +1,5 @@
 module Inflector
   def self.pluralize: (Integer, String) -> String
   def self.pluralize_formatted: (String count, String word) -> String
-  def self.pluralize_formatted_with: (String count, String singular, String plural) -> String
+  def self.pluralize_formatted_with: (String count, String singular, String? plural) -> String
 end

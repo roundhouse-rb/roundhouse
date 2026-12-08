@@ -2031,7 +2031,8 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 // text, escaped once where the whole is written. Only a
                 // whole `<%= pluralize(…) %>` takes the arm's escape.
                 if let ViewHelperKind::Pluralize { count, word, plural } = &kind {
-                    let mut call = crate::lower::view::pluralize_helper_call((*count).clone(), (*word).clone(), plural.cloned());
+                    let plural = plural.cloned().map(|p| rewrite_helpers_in_expr(&p, ctx));
+                    let mut call = crate::lower::view::pluralize_helper_call((*count).clone(), (*word).clone(), plural);
                     call.inherit_span(e.span);
                     return call;
                 }

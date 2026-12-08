@@ -6354,7 +6354,16 @@ fn rewrite_helper_calls(
             } else if let Some(module) = index.get(method) {
                 Some(module.0.as_str().split("::").map(Symbol::from).collect())
             } else if method.as_str() == "pluralize"
-                && (args.len() == 2 || (args.len() == 3 && !matches!(&*args[2].node, ExprNode::Hash { .. })))
+                && (args.len() == 2
+                    || (args.len() == 3
+                        && !matches!(
+                            &*args[2].node,
+                            ExprNode::Hash { .. }
+                                | ExprNode::KeywordSplat { .. }
+                                | ExprNode::ForwardKeywords
+                                | ExprNode::ForwardKeywordsWithPairs { .. }
+                                | ExprNode::Splat { .. }
+                        )))
             {
                 // Count-labeling `pluralize(count, word [, plural])` in a helper
                 // body — the same home the view pipeline's classifier
@@ -6378,7 +6387,16 @@ fn rewrite_helper_calls(
         let ExprNode::Send { method, mut args, block, .. } = node else { unreachable!() };
         if path.len() == 1 && path[0].as_str() == "Inflector"
             && method.as_str() == "pluralize"
-            && (args.len() == 2 || (args.len() == 3 && !matches!(&*args[2].node, ExprNode::Hash { .. })))
+            && (args.len() == 2
+                || (args.len() == 3
+                    && !matches!(
+                        &*args[2].node,
+                        ExprNode::Hash { .. }
+                            | ExprNode::KeywordSplat { .. }
+                            | ExprNode::ForwardKeywords
+                            | ExprNode::ForwardKeywordsWithPairs { .. }
+                            | ExprNode::Splat { .. }
+                    )))
             && !index.contains_key(&method)
         {
             let plural = if args.len() == 3 { args.pop() } else { None };

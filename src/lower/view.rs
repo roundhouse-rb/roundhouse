@@ -822,7 +822,14 @@ pub fn classify_view_helper<'a>(
             word: &args[1],
             plural: None,
         }),
-        ("pluralize", 3) if !matches!(&*args[2].node, ExprNode::Hash { .. }) => Some(ViewHelperKind::Pluralize {
+        ("pluralize", 3) if !matches!(
+            &*args[2].node,
+            ExprNode::Hash { .. }
+                | ExprNode::KeywordSplat { .. }
+                | ExprNode::ForwardKeywords
+                | ExprNode::ForwardKeywordsWithPairs { .. }
+                | ExprNode::Splat { .. }
+        ) => Some(ViewHelperKind::Pluralize {
             count: &args[0],
             word: &args[1],
             plural: Some(&args[2]),

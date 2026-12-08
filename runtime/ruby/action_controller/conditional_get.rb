@@ -127,20 +127,23 @@ module ActionController
 
     def stale?(etag: nil, last_modified: nil, public: false)
       if public
+        cc = cache_control
+        cc.no_store = false
+        cc.public = true
         existing_cc = response.headers["Cache-Control"]
         response.headers["Cache-Control"] = "public" if existing_cc.nil? || existing_cc.to_s.empty?
       end
       tag = nil
+      etag_text = etag.to_s
       if etag.is_a?(String)
-        tag = weak_etag_for(etag)
-      else
-        etag_text = etag.to_s
-        tag = weak_etag_for(ActionController::Base.body_sha256_hex(etag_text)) unless etag_text.empty?
+        tag = weak_etag_for(etag_text)
+      elsif !etag_text.empty?
+        tag = weak_etag_for(ActionController::Base.body_sha256_hex(etag_text))
       end
       response.headers["ETag"] = tag unless tag.nil?
       lm_header = nil
       unless last_modified.nil?
-        lm_header = last_modified.utc.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        lm_header = last_modified.getutc.strftime("%a, %d %b %Y %H:%M:%S GMT")
         response.headers["Last-Modified"] = lm_header
       end
       return true if tag.nil? && lm_header.nil?

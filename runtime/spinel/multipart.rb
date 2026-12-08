@@ -47,15 +47,17 @@ module ActionDispatch
         tmp_env = ENV["TMPDIR"]
         dir = (tmp_env.nil? || tmp_env.empty?) ? "/tmp" : tmp_env
         @path = File.join(dir, "rh_upload_#{Process.pid}_#{SecureRandom.hex(12)}#{ext}")
-        File.open(@path, "wb") { |f| f.write(@data) }
+        File.open(@path, "wb", 0o600) { |f| f.write(@data) }
       end
 
       def read(length = nil)
+        raise IOError, "closed stream" if @closed
         if length.nil?
           out = @data.byteslice(@pos, @data.bytesize - @pos).to_s
           @pos = @data.bytesize
           out
         else
+          return "" if length == 0
           return nil if @pos >= @data.bytesize
           out = @data.byteslice(@pos, length).to_s
           @pos += out.bytesize
@@ -68,6 +70,7 @@ module ActionDispatch
       end
 
       def rewind
+        raise IOError, "closed stream" if @closed
         @pos = 0
         0
       end

@@ -210,8 +210,9 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         // word is the caller's), so the template escapes it, as it does
         // `truncate`'s.
         Pluralize { count, word, plural } => {
+            let plural = plural.cloned().map(|p| rewrite_helpers_in_expr(&p, ctx));
             let pluralized = crate::lower::view::pluralize_helper_call(
-                (*count).clone(), (*word).clone(), plural.cloned(),
+                (*count).clone(), (*word).clone(), plural,
             );
             Some(view_helpers_call("html_escape", vec![pluralized]))
         }

@@ -20,6 +20,7 @@ module Inflector
   end
 
   def self.pluralize_formatted_with(count, singular, plural)
+    return pluralize_formatted(count, singular) if plural.nil?
     singular_lines = count.split("\n").map do |line|
       line == "1" || (line.start_with?("1.") && line.length > 2 && line.split("0").join("") == "1.")
     end

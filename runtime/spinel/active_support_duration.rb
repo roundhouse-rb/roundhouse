@@ -200,7 +200,7 @@ module ActiveSupport
       elsif other.is_a?(Integer) || other.is_a?(Float)
         other
       else
-        other.to_f
+        raise TypeError, "#{other.class} can't be coerced into ActiveSupport::Duration"
       end
     end
 

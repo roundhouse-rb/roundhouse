@@ -30,6 +30,15 @@ res = [
 ]
 expected = [3615, 1800, 120, 2, 1800, -60, 60000, 60, 1.0, 1.0]
 raise "expected #{expected.inspect}, got #{res.inspect}" unless res == expected
+[:+, :-, :*, :/].each do |op|
+  raised = false
+  begin
+    d.public_send(op, "5")
+  rescue TypeError
+    raised = true
+  end
+  raise "expected TypeError for #{op} with String" unless raised
+end
 puts "OK"
 "#,
     );
@@ -62,6 +71,15 @@ res = [
 ]
 expected = [3615, 1800, 120, 2, 1800, -60, 60000, 60, 1.0, 1.0]
 raise "expected #{expected.inspect}, got #{res.inspect}" unless res == expected
+[:+, :-, :*, :/].each do |op|
+  raised = false
+  begin
+    d.public_send(op, "5")
+  rescue TypeError
+    raised = true
+  end
+  raise "expected TypeError for #{op} with String" unless raised
+end
 puts "OK"
 "#;
     let out = Command::new("ruby")
@@ -114,4 +132,56 @@ end
         .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
         .collect();
     assert!(errors.is_empty(), "unexpected errors: {errors:#?}");
+
+    // Fractional-capable getters (`in_seconds`, `in_milliseconds`, `seconds`, `value`)
+    // are typed as `Integer | Float`, while `to_i` remains `Int`.
+    let odd_files: Vec<(&str, &str)> = vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/models/timer.rb",
+            r#"
+class Timer
+  def self.frac_in_seconds = (ActiveSupport::Duration.seconds(7) - 0.5).in_seconds
+  def self.frac_in_ms = (ActiveSupport::Duration.seconds(7) - 0.5).in_milliseconds
+  def self.frac_seconds = (ActiveSupport::Duration.seconds(7) - 0.5).seconds
+  def self.frac_value = (ActiveSupport::Duration.seconds(7) - 0.5).value
+  def self.ok_to_i = (ActiveSupport::Duration.seconds(7) - 0.5).to_i
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    render plain: Timer.ok_to_i.to_s\n  end\nend\n",
+        ),
+    ];
+    let odd_tree: HashMap<PathBuf, Vec<u8>> = odd_files
+        .into_iter()
+        .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+    let mut odd_app = roundhouse::ingest::ingest_app_from_tree(odd_tree).expect("ingest");
+    roundhouse::analyze::Analyzer::new(&odd_app).analyze(&mut odd_app);
+    let timer = odd_app
+        .library_classes
+        .iter()
+        .find(|lc| lc.name.0.as_str() == "Timer")
+        .expect("Timer");
+    let ty_of = |name: &str| {
+        timer
+            .methods
+            .iter()
+            .find(|m| m.name.as_str() == name)
+            .and_then(|m| m.body.ty.clone())
+            .unwrap_or_else(|| panic!("missing type for Timer.{name}"))
+    };
+    let int_or_float = roundhouse::ty::Ty::Union {
+        variants: vec![roundhouse::ty::Ty::Int, roundhouse::ty::Ty::Float].into(),
+    };
+    assert_eq!(ty_of("frac_in_seconds"), int_or_float);
+    assert_eq!(ty_of("frac_in_ms"), int_or_float);
+    assert_eq!(ty_of("frac_seconds"), int_or_float);
+    assert_eq!(ty_of("frac_value"), int_or_float);
+    assert_eq!(ty_of("ok_to_i"), roundhouse::ty::Ty::Int);
 }

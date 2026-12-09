@@ -2168,8 +2168,27 @@ const READ_ONLY_CONST_METHODS: &[&str] = &[
     "filter_map", "each_slice", "each_key", "each_value", "each_pair", "values_at", "slice", "except", "take",
     "drop", "uniq", "compact", "reverse", "flatten", "invert", "transform_values", "transform_keys", "minmax",
     "intersection", "union", "difference", "excluding", "including", "&", "|", "+", "-", "*", "**", "-@", "source", "options",
-    "match", "match?", "=~", "===", "==", "!=", "eql?", "hash", "is_a?", "nil?", "present?", "blank?",
+    "match", "match?", "=~", "===", "==", "!=", "eql?", "hash", "is_a?", "nil?", "present?", "blank?", "exclude?",
+    // `Widget.new(…)` builds an instance: it never changes the class the
+    // constant holds, and no literal a constant folds responds to it. A
+    // mutation through the instance (`Widget.new.kinds << "x"`) is still
+    // the call it is, rooted at `Widget`.
+    "new",
 ];
+
+/// Whether `recv.method` leaves the constant `recv` is rooted at as it was:
+/// a [`READ_ONLY_CONST_METHODS`] call, one whose result is a new object
+/// ([`FRESH_RESULT_METHODS`]: `LIMIT / 1.megabyte`, `MODES <=> other`), or
+/// `Data.define(…)`, which builds a new class from Ruby's own `Data`.
+fn reads_without_mutating(recv: &Node<'_>, method: &str) -> bool {
+    READ_ONLY_CONST_METHODS.contains(&method)
+        || FRESH_RESULT_METHODS.contains(&method)
+        || (method == "define"
+            && (recv.as_constant_read_node().is_some_and(|c| constant_id_str(&c.name()) == "Data")
+                || recv.as_constant_path_node().is_some_and(|c| {
+                    c.parent().is_none() && c.name().is_some_and(|n| constant_id_str(&n) == "Data")
+                })))
+}
 
 /// The names a class body writes, or may mutate, anywhere other than
 /// one plain top-level `NAME = …` (see [`ClassConsts::collect`]).
@@ -2215,7 +2234,7 @@ const FRESH_RESULT_METHODS: &[&str] = &[
     "map", "collect", "flat_map", "select", "filter", "reject", "filter_map", "sort", "sort_by", "uniq", "compact",
     "reverse", "flatten", "dup", "clone", "size", "length", "count", "sum", "keys", "values", "join", "to_s",
     "to_sym", "to_i", "to_f", "inspect", "index_by", "index_with", "group_by", "partition", "tally", "zip",
-    "include?", "member?", "key?", "any?", "all?", "none?", "empty?", "nil?", "frozen?", "is_a?",
+    "include?", "member?", "key?", "any?", "all?", "none?", "empty?", "nil?", "frozen?", "is_a?", "exclude?",
 ];
 
 /// The constant a `const_set(:Name, …)` / `remove_const(:Name)` names with a
@@ -2548,7 +2567,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
         }
         if let Some(recv) = node.receiver() {
             let method = constant_id_str(&node.name());
-            if !READ_ONLY_CONST_METHODS.contains(&method.as_ref()) && !self.names_boot_namespace(&recv) {
+            if !reads_without_mutating(&recv, &method) && !self.names_boot_namespace(&recv) {
                 if let Some(root) = chain_root(&recv) {
                     self.tainted.insert(root);
                 }

@@ -54,8 +54,8 @@ use crate::lower::controller::body::{
 
 use self::params::{helper_spec_map, ParamsSpec, ParamsSpecs};
 use self::process_action::{
-    dispatcher_bodies, halt_if_performed, lower_dispatcher_bodies, synthesize_process_action, PreambleStmt,
-    RescueHandler,
+    dispatcher_bodies, halt_if_performed, lower_dispatcher_bodies, synthesize_process_action,
+    wrap_user_process_action, PreambleStmt, RescueHandler,
 };
 use self::rewrites::{
     rewrite_assoc_through_parent_typed, rewrite_destroy_bang,
@@ -1469,6 +1469,7 @@ fn build_methods(
             &deferred_renders, &mut deferred_tails, responders_with_behavior,
         ));
     }
+    let mut has_dispatcher = false;
     if let Some((mut preamble, mut wraps)) = pending_dispatcher {
         let mut rescues = collect_rescue_handlers(controller, all_controllers, format_breadth);
         lower_dispatcher_bodies(&mut preamble, &mut wraps, &mut rescues, |body| {
@@ -1507,6 +1508,7 @@ fn build_methods(
         dispatcher.body =
             rewrite_controller_route_helpers(&dispatcher.body, &shadows, route_id_segments);
         methods.insert(dispatcher_at, dispatcher);
+        has_dispatcher = true;
     }
     // The empty set for both non-public loops below: `is_public: false`
     // already suppresses the implicit render, so there is never one to
@@ -1533,6 +1535,23 @@ fn build_methods(
             partials, format_breadth, &shadows, route_id_segments, inferred_params,
             &no_deferred, &mut crate::det::HashMap::default(), responders_with_behavior,
         ));
+    }
+
+    // If the controller defines its own `def process_action(...)` override
+    // alongside our synthesized dispatcher, chain the override in front of
+    // `_roundhouse_process_action` so there is only one `process_action`
+    // method on the class and `super` dispatches to the action.
+    if has_dispatcher {
+        if let Some(user_idx) = methods.iter().enumerate().position(|(idx, m)| {
+            idx != dispatcher_at
+                && m.receiver == MethodReceiver::Instance
+                && m.name.as_str() == "process_action"
+        }) {
+            let user_method = methods.remove(user_idx);
+            let disp_idx = if user_idx < dispatcher_at { dispatcher_at - 1 } else { dispatcher_at };
+            let wrapped = wrap_user_process_action(&mut methods[disp_idx], user_method);
+            methods.insert(disp_idx, wrapped);
+        }
     }
 
     // `helper_method :name` exposes a controller method to templates.

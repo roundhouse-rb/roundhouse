@@ -76,6 +76,9 @@ module ActionDispatch
     def flash=: (ActionDispatch::Flash?) -> ActionDispatch::Flash?
     def env=: (Hash[String, untyped]) -> Hash[String, untyped]
     def headers: () -> ActionDispatch::Http::Headers
+    def get_header: (String name) -> untyped
+    def set_header: (String name, untyped value) -> untyped
+    def delete_header: (String name) -> untyped
     def request_id: () -> String?
     def request_id=: (String value) -> String
     def uuid: () -> String?

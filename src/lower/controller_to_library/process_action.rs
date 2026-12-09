@@ -438,6 +438,350 @@ pub(super) fn synthesize_process_action(
     }
 }
 
+/// Internal name for Roundhouse's synthesized dispatcher when the controller
+/// also defines its own `def process_action(...)` override.
+pub(super) const INTERNAL_PROCESS_ACTION: &str = "_roundhouse_process_action";
+
+/// Wire a user-defined `def process_action(...)` hook around Roundhouse's
+/// synthesized dispatcher on the same controller.
+///
+/// Without this, both methods land on the class as `process_action` — which
+/// fails strict targets (`--rbs declares Foo#process_action twice`) and lets
+/// the user method overwrite the synthesized dispatcher on Ruby targets.
+/// Renaming the synthesized dispatcher to `_roundhouse_process_action` and
+/// rewriting `super` in the user's hook to `self._roundhouse_process_action(action)`
+/// preserves Rails' `process_action` wrapping semantics (code before/after
+/// `super`, `request.set_header`, `begin`/`ensure`, etc.) while keeping a
+/// single `(Symbol) -> nil` `process_action` entry point for all targets.
+pub(super) fn wrap_user_process_action(
+    dispatcher: &mut MethodDef,
+    mut user: MethodDef,
+) -> MethodDef {
+    dispatcher.name = Symbol::from(INTERNAL_PROCESS_ACTION);
+    let dispatcher_param = dispatcher
+        .params
+        .first()
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| Symbol::from("action_name"));
+    let used_locals = collect_method_local_names(&user);
+
+    // Normalize the user's formals to the single routed action symbol param
+    // that every dispatcher caller passes (`controller.process_action(sym)`).
+    // When we synthesize the parameter name (forwarding `...`, leading `*rest`,
+    // keyword-only, or zero-arg hooks), pick a fresh name that cannot collide
+    // with any binding in the hook (`def process_action(*action_name)`).
+    let (param_name, rest_binding, tail_start): (Symbol, Option<(Symbol, bool)>, usize) =
+        if user.params.first().is_some_and(|p| p.forwarding) {
+            (pick_fresh_param(&dispatcher_param, &used_locals), None, 1)
+        } else if user.params.first().is_some_and(|p| p.rest && !p.keyword) {
+            let rest = user.params[0].name.clone();
+            let rest_binding = (!rest.as_str().is_empty()).then_some((rest, true));
+            (pick_fresh_param(&dispatcher_param, &used_locals), rest_binding, 1)
+        } else if user.params.first().is_some_and(|p| !p.keyword && !p.rest && !p.forwarding) {
+            let first = if user.params[0].name.as_str().is_empty() {
+                pick_fresh_param(&dispatcher_param, &used_locals)
+            } else {
+                user.params[0].name.clone()
+            };
+            let rest = user.params[1..]
+                .iter()
+                .find(|p| p.rest && !p.keyword && !p.name.as_str().is_empty())
+                .map(|p| (p.name.clone(), false));
+            (first, rest, 1)
+        } else {
+            (pick_fresh_param(&dispatcher_param, &used_locals), None, 0)
+        };
+
+    let rest_ref = rest_binding.as_ref().map(|(n, inc)| (n, *inc));
+    rewrite_process_action_super(&mut user.body, &param_name, rest_ref);
+
+    // Materialize omitted rest, optional, keyword, and block parameters in
+    // source order so stripping them from the `(Symbol) -> nil` entry point
+    // never leaves dangling local reads. Reject additional required parameters
+    // that Rails' single-argument `process_action(action_name)` call cannot
+    // satisfy.
+    let mut prelude: Vec<Expr> = Vec::new();
+    let tail_params: Vec<crate::dialect::Param> = user.params[tail_start..].to_vec();
+    let tail_reads = |name: &Symbol, after_idx: usize, body: &Expr| -> bool {
+        expr_reads_local(body, name)
+            || tail_params[after_idx..]
+                .iter()
+                .filter_map(|p| p.default.as_ref())
+                .any(|d| expr_reads_local(d, name))
+    };
+
+    if let Some((ref rest_name, true)) = rest_binding {
+        if tail_reads(rest_name, 0, &user.body) {
+            let rhs = syn(ExprNode::Array {
+                elements: vec![var_ref(param_name.as_str())],
+                style: ArrayStyle::Brackets,
+            });
+            prelude.push(syn(ExprNode::Assign {
+                target: crate::expr::LValue::Var { id: VarId(0), name: rest_name.clone() },
+                value: rhs,
+            }));
+        }
+    }
+
+    for (idx, p) in tail_params.iter().enumerate() {
+        if p.forwarding {
+            continue;
+        }
+        if p.rest && !p.keyword {
+            if !p.name.as_str().is_empty() && tail_reads(&p.name, idx + 1, &user.body) {
+                let rhs = syn(ExprNode::Array { elements: vec![], style: ArrayStyle::Brackets });
+                prelude.push(syn(ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: VarId(0), name: p.name.clone() },
+                    value: rhs,
+                }));
+            }
+        } else if p.rest && p.keyword {
+            if !p.name.as_str().is_empty() && tail_reads(&p.name, idx + 1, &user.body) {
+                let rhs = syn(ExprNode::Hash { entries: vec![], kwargs: false });
+                prelude.push(syn(ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: VarId(0), name: p.name.clone() },
+                    value: rhs,
+                }));
+            }
+        } else if let Some(default_expr) = &p.default {
+            if !p.name.as_str().is_empty() {
+                prelude.push(syn(ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: VarId(0), name: p.name.clone() },
+                    value: default_expr.clone(),
+                }));
+            }
+        } else if !p.name.as_str().is_empty() {
+            let kind = crate::diagnostic::DiagnosticKind::Unsupported {
+                construct: Symbol::from("process_action"),
+                detail: format!(
+                    "process_action override requires unsupported additional parameter `{}`",
+                    p.name.as_str()
+                ),
+                target: None,
+            };
+            crate::emit::diagnostics::push(crate::diagnostic::Diagnostic {
+                span: user.name_span,
+                severity: crate::diagnostic::Severity::Error,
+                message: format!(
+                    "unsupported process_action override: additional required parameter `{}` cannot be supplied by controller dispatch",
+                    p.name.as_str()
+                ),
+                kind,
+            });
+        }
+    }
+
+    if let Some(ref blk) = user.block_param {
+        if !blk.name.as_str().is_empty() && expr_reads_local(&user.body, &blk.name) {
+            prelude.push(syn(ExprNode::Assign {
+                target: crate::expr::LValue::Var { id: VarId(0), name: blk.name.clone() },
+                value: syn(ExprNode::Lit { value: Literal::Nil }),
+            }));
+        }
+    }
+
+    if !prelude.is_empty() {
+        let prev = std::mem::replace(&mut user.body, empty_seq());
+        user.body = match *prev.node {
+            ExprNode::Seq { mut exprs } => {
+                prelude.append(&mut exprs);
+                syn(ExprNode::Seq { exprs: prelude })
+            }
+            other => {
+                prelude.push(Expr::new(prev.span, other));
+                syn(ExprNode::Seq { exprs: prelude })
+            }
+        };
+    }
+
+    if !tail_returns_nil_or_dispatcher(&user.body) {
+        let prev = std::mem::replace(&mut user.body, empty_seq());
+        let nil_expr = syn(ExprNode::Lit { value: Literal::Nil });
+        user.body = match *prev.node {
+            ExprNode::Seq { mut exprs } => {
+                exprs.push(nil_expr);
+                syn(ExprNode::Seq { exprs })
+            }
+            other => syn(ExprNode::Seq { exprs: vec![Expr::new(prev.span, other), nil_expr] }),
+        };
+    }
+
+    user.visibility = crate::dialect::MethodVisibility::Public;
+    user.params = vec![Param::positional(param_name.clone())];
+    user.unsupported_formals = None;
+    user.has_anonymous_block = false;
+    user.block_param = None;
+    user.signature = Some(crate::lower::typing::fn_sig(
+        vec![(param_name, Ty::Sym)],
+        Ty::Nil,
+    ));
+    user.mutates_self = user.mutates_self || dispatcher.mutates_self;
+    user
+}
+
+fn pick_fresh_param(base: &Symbol, used: &crate::det::HashSet<Symbol>) -> Symbol {
+    if !used.contains(base) {
+        return base.clone();
+    }
+    let fallback = Symbol::from("__rh_action_name");
+    if !used.contains(&fallback) {
+        return fallback;
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = Symbol::from(format!("__rh_action_name_{n}"));
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn collect_method_local_names(method: &MethodDef) -> crate::det::HashSet<Symbol> {
+    let mut out = crate::det::HashSet::default();
+    for p in &method.params {
+        if !p.name.as_str().is_empty() {
+            out.insert(p.name.clone());
+        }
+        if let Some(d) = &p.default {
+            collect_expr_local_names(d, &mut out);
+        }
+    }
+    if let Some(blk) = &method.block_param {
+        if !blk.name.as_str().is_empty() {
+            out.insert(blk.name.clone());
+        }
+    }
+    collect_expr_local_names(&method.body, &mut out);
+    out
+}
+
+fn collect_expr_local_names(expr: &Expr, out: &mut crate::det::HashSet<Symbol>) {
+    match &*expr.node {
+        ExprNode::Var { name, .. } => {
+            out.insert(name.clone());
+        }
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+            if let crate::expr::LValue::Var { name, .. } = target {
+                out.insert(name.clone());
+            }
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for target in targets {
+                if let crate::expr::LValue::Var { name, .. } = target {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
+            for p in params {
+                out.insert(p.clone());
+            }
+            if let Some(r) = rest_param {
+                out.insert(r.clone());
+            }
+            for p in extra_params {
+                if !p.name.as_str().is_empty() {
+                    out.insert(p.name.clone());
+                }
+            }
+            if let Some(b) = block_param {
+                out.insert(b.clone());
+            }
+            for l in block_locals {
+                out.insert(l.clone());
+            }
+        }
+        ExprNode::BeginRescue { rescues, .. } => {
+            for r in rescues {
+                if let Some(b) = &r.binding {
+                    out.insert(b.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    expr.node.for_each_child(&mut |child| collect_expr_local_names(child, out));
+}
+
+fn rewrite_process_action_super(
+    expr: &mut Expr,
+    param_name: &Symbol,
+    rest_binding: Option<(&Symbol, bool)>,
+) {
+    expr.node.for_each_child_mut(&mut |child| {
+        rewrite_process_action_super(child, param_name, rest_binding);
+    });
+    if let ExprNode::Super { args } = &mut *expr.node {
+        let call_arg = match args {
+            None => var_ref(param_name.as_str()),
+            Some(list) if list.is_empty() => var_ref(param_name.as_str()),
+            Some(list) => match &*list[0].node {
+                ExprNode::ForwardArgs => var_ref(param_name.as_str()),
+                ExprNode::Splat { value }
+                    if matches!(
+                        &*value.node,
+                        ExprNode::Var { name, .. } if rest_binding.is_some_and(|(rn, _)| rn == name)
+                    ) =>
+                {
+                    let (rest_name, includes_action) = rest_binding.expect("matched above");
+                    if includes_action {
+                        syn(ExprNode::Send {
+                            recv: Some(var_ref(rest_name.as_str())),
+                            method: Symbol::from("first"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: false,
+                        })
+                    } else {
+                        var_ref(param_name.as_str())
+                    }
+                }
+                _ => list[0].clone(),
+            },
+        };
+        *expr.node = ExprNode::Send {
+            recv: Some(syn(ExprNode::SelfRef)),
+            method: Symbol::from(INTERNAL_PROCESS_ACTION),
+            args: vec![call_arg],
+            block: None,
+            parenthesized: true,
+        };
+    }
+}
+
+fn expr_reads_local(expr: &Expr, target: &Symbol) -> bool {
+    let mut found = false;
+    fn walk(e: &Expr, target: &Symbol, found: &mut bool) {
+        if *found {
+            return;
+        }
+        if let ExprNode::Var { name, .. } = &*e.node {
+            if name == target {
+                *found = true;
+                return;
+            }
+        }
+        e.node.for_each_child(&mut |child| walk(child, target, found));
+    }
+    walk(expr, target, &mut found);
+    found
+}
+
+fn tail_returns_nil_or_dispatcher(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Lit { value: Literal::Nil } => true,
+        ExprNode::Send { method, .. } => method.as_str() == INTERNAL_PROCESS_ACTION,
+        ExprNode::Seq { exprs } => exprs.last().is_some_and(tail_returns_nil_or_dispatcher),
+        ExprNode::BeginRescue { body, rescues, else_branch, .. } => {
+            tail_returns_nil_or_dispatcher(body)
+                && rescues.iter().all(|r| tail_returns_nil_or_dispatcher(&r.body))
+                && else_branch.as_deref().is_none_or(tail_returns_nil_or_dispatcher)
+        }
+        _ => false,
+    }
+}
+
 /// Rails' `rescue_with_handler` falls back to the exception's `cause`
 /// (then the cause's cause) when no handler names the exception
 /// itself, and calls the handler it finds with that cause. An error

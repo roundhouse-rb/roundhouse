@@ -386,6 +386,10 @@ class ReportsController < ActionController::Base
     pairs = [[GroupSummary.new("A"), [1, 2]], [GroupSummary.new("B"), [3]]]
     @labels = pairs.map { |group, _rows| group.label }
     @sizes = pairs.map { |pair| pair.length }
+    @strict_lens = [[1, 2]].map(&->(pair, *unused) { pair.length })
+    @missing_slot = [[1]].map { |_a, b| b }
+    @mixed_slot = [[1], [2, 3]].map { |_a, b| b }
+    @nil_row = [[1, "ok"], nil].map { |a, b| [a, b] }
   end
 end
 "#;
@@ -407,6 +411,38 @@ end
         .collect();
     assert!(
         errors.is_empty(),
-        "pairs.map {{ |group, rows| group.label }} must destructure Array elements: {errors:?}"
+        "pairs.map {{ |group, rows| group.label }} and strict lambdas must analyze cleanly: {errors:?}"
+    );
+    let show = app
+        .controllers
+        .iter()
+        .find(|c| c.name.0.as_str() == "ReportsController")
+        .and_then(|c| c.actions().find(|a| a.name.as_str() == "show"))
+        .expect("ReportsController#show");
+    let mut ivar_tys = std::collections::HashMap::new();
+    fn collect_ivars(expr: &roundhouse::expr::Expr, out: &mut std::collections::HashMap<String, Option<roundhouse::ty::Ty>>) {
+        if let roundhouse::expr::ExprNode::Assign { target: roundhouse::expr::LValue::Ivar { name }, value } = &*expr.node {
+            out.insert(name.as_str().to_string(), value.ty.clone());
+        }
+        expr.node.for_each_child(&mut |c| collect_ivars(c, out));
+    }
+    collect_ivars(&show.body, &mut ivar_tys);
+    use roundhouse::ty::Ty;
+    assert_eq!(
+        ivar_tys.get("strict_lens"),
+        Some(&Some(Ty::Array { elem: std::sync::Arc::new(Ty::Int) })),
+        "strict lambda with rest param must keep whole inner Array: {ivar_tys:#?}"
+    );
+    assert_eq!(
+        ivar_tys.get("missing_slot"),
+        Some(&Some(Ty::Array { elem: std::sync::Arc::new(Ty::Nil) })),
+        "[[1]].map {{ |_a, b| b }} must infer Array[Nil]: {ivar_tys:#?}"
+    );
+    assert_eq!(
+        ivar_tys.get("mixed_slot"),
+        Some(&Some(Ty::Array {
+            elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        })),
+        "[[1], [2, 3]].map {{ |_a, b| b }} must infer Array[Int | Nil]: {ivar_tys:#?}"
     );
 }

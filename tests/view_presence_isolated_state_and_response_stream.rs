@@ -47,3 +47,38 @@ fn view_statement_presence_lowers_to_active_support_presence() {
         "expected no raw `.presence` dispatch left in lowered view:\n{rendered}"
     );
 }
+
+#[test]
+fn action_controller_stream_rust_emission_does_not_move_body() {
+    let files: Vec<(&str, &str)> = vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ];
+    let tree: HashMap<PathBuf, Vec<u8>> = files
+        .into_iter()
+        .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest tree");
+    roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Rust);
+    let emitted = roundhouse::emit::rust::emit(&app)
+        .into_iter()
+        .map(|f| f.content)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let stream_pos = emitted.find("fn stream(&self)").expect("emitted Rust stream method");
+    let stream_snippet = &emitted[stream_pos..(stream_pos + 220).min(emitted.len())];
+    assert!(
+        !stream_snippet.contains("vec![self.body]"),
+        "stream must not move self.body out of &self (E0507):\n{stream_snippet}"
+    );
+    assert!(
+        stream_snippet.contains("self.response_body()"),
+        "expected stream to clone body via self.response_body():\n{stream_snippet}"
+    );
+}

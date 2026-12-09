@@ -16,9 +16,14 @@ class FrameworkSupportTest < Minitest::Test
   def test_isolated_execution_state_keeps_symbol_and_string_keys_distinct
     ActiveSupport::IsolatedExecutionState["slot"] = "from_str"
     ActiveSupport::IsolatedExecutionState[:slot] = "from_sym"
+    utf16_key = "box".encode("UTF-16LE")
+    ActiveSupport::IsolatedExecutionState[utf16_key] = "from_utf16"
     assert_equal "from_str", ActiveSupport::IsolatedExecutionState["slot"]
     assert_equal "from_sym", ActiveSupport::IsolatedExecutionState[:slot]
+    assert_equal "from_utf16", ActiveSupport::IsolatedExecutionState[utf16_key]
+    assert_nil ActiveSupport::IsolatedExecutionState["box"]
     ActiveSupport::IsolatedExecutionState[:slot] = nil
+    ActiveSupport::IsolatedExecutionState[utf16_key] = nil
     assert_nil ActiveSupport::IsolatedExecutionState[:slot]
     assert_equal "from_str", ActiveSupport::IsolatedExecutionState["slot"]
   end

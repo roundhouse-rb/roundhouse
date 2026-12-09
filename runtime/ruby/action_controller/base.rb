@@ -1133,8 +1133,10 @@ module ActionController
     # Rails' `response.stream`: exposes the body chunks as an Array (responding
     # to `to_ary`) so callers like `response.stream.to_ary.sum(&:bytesize)`
     # measure the rendered response without raising NoMethodError.
+    # Uses `response_body` (rather than `@body` directly) so Rust emission gets
+    # an owned String clone instead of moving `self.body` out of `&self`.
     def stream
-      [@body]
+      [response_body]
     end
 
     # ---- conditional GET -------------------------------------------

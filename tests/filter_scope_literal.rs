@@ -613,3 +613,204 @@ fn conditional_and_composite_constant_writes_invalidate_prior_bindings_in_prism_
         vec!["show"],
     );
 }
+
+#[test]
+fn shallow_freeze_on_string_array_and_unfrozen_scalar_string_track_mutability() {
+    // Unmutated string-backed scopes still resolve while contents are known.
+    let unmutated = filters(
+        "  ACTIONS = [\"show\"].freeze\n  ACTION = \"index\"\n  before_action :reject, only: ACTIONS\n  after_action :reject, only: ACTION\n  def reject; head :unauthorized; end\n",
+    );
+    assert_eq!(unmutated.len(), 2, "{unmutated:#?}");
+    assert_eq!(unmutated[0].only.iter().map(|s| s.as_str()).collect::<Vec<_>>(), vec!["show"]);
+    assert_eq!(unmutated[1].only.iter().map(|s| s.as_str()).collect::<Vec<_>>(), vec!["index"]);
+
+    // Frozen symbol lists and deeply frozen strings remain immutable across reads.
+    let immutable = filters(
+        "  SYM_ACTIONS = %i[show].freeze\n  FROZEN_STR = \"show\".freeze\n  DEEP_STRS = [\"show\".freeze].freeze\n  Rails.logger.info(SYM_ACTIONS)\n  Rails.logger.info(FROZEN_STR)\n  Rails.logger.info(DEEP_STRS)\n  before_action :reject_sym, only: SYM_ACTIONS\n  after_action :reject_str, only: FROZEN_STR\n  before_action :reject_deep, only: DEEP_STRS\n  def reject_sym; head :unauthorized; end\n  def reject_str; head :unauthorized; end\n  def reject_deep; head :unauthorized; end\n",
+    );
+    assert_eq!(immutable.len(), 3, "{immutable:#?}");
+
+    // Mutating an element of a shallowly frozen string array or an unfrozen
+    // scalar string invalidates the binding in both Prism and IR paths.
+    for body in [
+        "  ACTIONS = [\"show\"].freeze\n  ACTIONS[0].replace(\"index\")\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+        "  ACTION = \"show\"\n  ACTION.replace(\"index\")\n  before_action :reject, only: ACTION\n  def reject; head :unauthorized; end\n",
+        "  ACTIONS = [\"show\"].freeze\n  COPY = [*ACTIONS].freeze\n  ACTIONS[0].replace(\"index\")\n  before_action :reject, only: COPY\n  def reject; head :unauthorized; end\n",
+    ] {
+        let err = strict_error(body);
+        assert!(err.contains("`before_action` `only:`"), "{body}\n=> {err}");
+    }
+
+    for body in [
+        "  ACTIONS = [\"show\"].freeze\n  ACTIONS[0].replace(\"index\")\n  rate_limit to: 2, within: 1.minute, only: ACTIONS\n",
+        "  ACTION = \"show\"\n  ACTION.replace(\"index\")\n  rate_limit to: 2, within: 1.minute, only: ACTION\n",
+    ] {
+        let fs = filters(body);
+        assert!(fs.is_empty(), "IR path must not reuse mutated string constant:\n{body}\n=> {fs:#?}");
+    }
+}
+
+#[test]
+fn proc_forwarded_to_class_body_call_invalidates_mutated_constant() {
+    for body in [
+        "  ACTIONS = [:show]\n  1.times(&proc { ACTIONS.clear })\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+        "  ACTIONS = [:show]\n  1.times(&-> { ACTIONS.clear })\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+        "  ACTIONS = [:show]\n  proc { ACTIONS.clear }.call\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+    ] {
+        let err = strict_error(body);
+        assert!(err.contains("`before_action` `only:`"), "{body}\n=> {err}");
+    }
+
+    // Request-time predicate proc remains deferred and does not invalidate.
+    let deferred = filters(
+        "  ACTIONS = [:show]\n  before_action :reject, only: ACTIONS, if: proc { ACTIONS.clear }\n  after_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+    );
+    assert_eq!(deferred.len(), 2, "{deferred:#?}");
+}
+
+#[test]
+fn compound_operator_assignment_invalidates_aliases_while_rebind_preserves_them() {
+    // `ACTIONS <<= :index` mutates the array referenced by `ALIAS_ACTIONS`.
+    for body in [
+        "  ACTIONS = [:show]\n  ALIAS_ACTIONS = ACTIONS\n  ACTIONS <<= :index\n  before_action :reject, only: ALIAS_ACTIONS\n  def reject; head :unauthorized; end\n",
+        "  ACTIONS = [:show]\n  ALIAS_ACTIONS = ACTIONS\n  WidgetsController::ACTIONS <<= :index\n  before_action :reject, only: ALIAS_ACTIONS\n  def reject; head :unauthorized; end\n",
+    ] {
+        let err = strict_error(body);
+        assert!(err.contains("`before_action` `only:`"), "{body}\n=> {err}");
+    }
+
+    for body in [
+        "  ACTIONS = [:show]\n  ALIAS_ACTIONS = ACTIONS\n  ACTIONS <<= :index\n  rate_limit to: 2, within: 1.minute, only: ALIAS_ACTIONS\n",
+        "  ACTIONS = [:show]\n  ALIAS_ACTIONS = ACTIONS\n  WidgetsController::ACTIONS <<= :index\n  rate_limit to: 2, within: 1.minute, only: ALIAS_ACTIONS\n",
+    ] {
+        let fs = filters(body);
+        assert!(fs.is_empty(), "IR path must invalidate alias on `<<=`:\n{body}\n=> {fs:#?}");
+    }
+
+    // Ordinary replacement `ACTIONS = [:index]` leaves `ALIAS_ACTIONS` pointing
+    // at the original `[:show]` array.
+    let kept = filters(
+        "  ACTIONS = [:show]\n  ALIAS_ACTIONS = ACTIONS\n  ACTIONS = [:index]\n  before_action :reject, only: ALIAS_ACTIONS\n  rate_limit to: 2, within: 1.minute, only: ALIAS_ACTIONS\n  def reject; head :unauthorized; end\n",
+    );
+    assert_eq!(kept.len(), 2, "{kept:#?}");
+    for f in &kept {
+        assert_eq!(f.only.iter().map(|s| s.as_str()).collect::<Vec<_>>(), vec!["show"]);
+    }
+}
+
+#[test]
+fn qualified_writes_resolve_lexically_against_enclosing_module_owner() {
+    let make_namespaced = |controller_src: &str| -> HashMap<PathBuf, Vec<u8>> {
+        [
+            ("db/schema.rb".to_string(), "ActiveRecord::Schema.define do\nend\n".to_string()),
+            (
+                "config/routes.rb".to_string(),
+                "Rails.application.routes.draw do\n  namespace :admin do\n    get \"/widgets\" => \"widgets#index\"\n    get \"/widgets/:id\" => \"widgets#show\"\n  end\nend\n".to_string(),
+            ),
+            (
+                "app/controllers/application_controller.rb".to_string(),
+                "class ApplicationController < ActionController::Base\nend\n".to_string(),
+            ),
+            ("app/controllers/admin/widgets_controller.rb".to_string(), controller_src.to_string()),
+        ]
+        .into_iter()
+        .map(|(p, c)| (PathBuf::from(p), c.into_bytes()))
+        .collect()
+    };
+
+    // Inside `module Admin; class WidgetsController`, `WidgetsController::ACTIONS`
+    // resolves lexically to `Admin::WidgetsController::ACTIONS` — updating Prism
+    // to `[:index]` (and never keeping stale `[:show]` in IR `rate_limit`).
+    let nested_src = r#"module Admin
+  class WidgetsController < ApplicationController
+    def index; head :ok; end
+    def show; head :ok; end
+    def reject; head :unauthorized; end
+
+    ACTIONS = [:show].freeze
+    WidgetsController::ACTIONS = [:index].freeze
+    before_action :reject, only: ACTIONS
+    rate_limit to: 2, within: 1.minute, only: ACTIONS
+  end
+end
+"#;
+    let app = ingest_app_from_tree(make_namespaced(nested_src)).expect("strict ingest");
+    let ctrl = app
+        .controllers
+        .iter()
+        .find(|c| c.name.0.as_str() == "Admin::WidgetsController")
+        .expect("Admin::WidgetsController");
+    let fs: Vec<&Filter> = ctrl
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ControllerBodyItem::Filter { filter, .. } => Some(filter),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fs.len(), 1, "only before_action (updated to :index) should expand; rate_limit must not keep stale :show:\n{fs:#?}");
+    assert_eq!(fs[0].only.iter().map(|s| s.as_str()).collect::<Vec<_>>(), vec!["index"]);
+
+    // `Other::WidgetsController::ACTIONS` does NOT match by suffix alone.
+    let other_prefix_src = r#"module Admin
+  class WidgetsController < ApplicationController
+    def index; head :ok; end
+    def show; head :ok; end
+    def reject; head :unauthorized; end
+
+    ACTIONS = [:show].freeze
+    Other::WidgetsController::ACTIONS = [:index].freeze
+    before_action :reject, only: ACTIONS
+  end
+end
+"#;
+    let app2 = ingest_app_from_tree(make_namespaced(other_prefix_src)).expect("strict ingest");
+    let ctrl2 = app2
+        .controllers
+        .iter()
+        .find(|c| c.name.0.as_str() == "Admin::WidgetsController")
+        .expect("Admin::WidgetsController");
+    let fs2: Vec<&Filter> = ctrl2
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ControllerBodyItem::Filter { filter, .. } => Some(filter),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fs2[0].only.iter().map(|s| s.as_str()).collect::<Vec<_>>(), vec!["show"]);
+
+    // Compact `class Admin::WidgetsController` does NOT have `Admin` in Module.nesting,
+    // so `WidgetsController::ACTIONS` refers to `::WidgetsController`, not `Admin::WidgetsController`.
+    let compact_src = r#"class Admin::WidgetsController < ApplicationController
+  def index; head :ok; end
+  def show; head :ok; end
+  def reject; head :unauthorized; end
+
+  ACTIONS = [:show].freeze
+  WidgetsController::ACTIONS = [:index].freeze
+  before_action :reject, only: ACTIONS
+end
+"#;
+    let app3 = ingest_app_from_tree(make_namespaced(compact_src)).expect("strict ingest");
+    let ctrl3 = app3
+        .controllers
+        .iter()
+        .find(|c| c.name.0.as_str() == "Admin::WidgetsController")
+        .expect("Admin::WidgetsController");
+    let fs3: Vec<&Filter> = ctrl3
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ControllerBodyItem::Filter { filter, .. } => Some(filter),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fs3[0].only.iter().map(|s| s.as_str()).collect::<Vec<_>>(), vec!["show"]);
+
+    // Dynamic owner `self::ACTIONS = ...` invalidates `ACTIONS` rather than keeping stale `:show`.
+    let err = strict_error(
+        "  ACTIONS = [:show].freeze\n  self::ACTIONS = [:index].freeze\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+    );
+    assert!(err.contains("`before_action` `only:`"), "self::ACTIONS must invalidate:\n{err}");
+}

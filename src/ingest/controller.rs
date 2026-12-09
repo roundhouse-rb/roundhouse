@@ -4,7 +4,7 @@
 
 use ruby_prism::Node;
 
-use crate::det::HashMap;
+use crate::det::{HashMap, HashSet};
 use crate::dialect::{Action, Comment, Controller, ControllerBodyItem, LayoutCall, LayoutDecl, LayoutValue, RenderTarget};
 use crate::effect::EffectSet;
 use crate::expr::{Expr, ExprNode, LValue, Literal};
@@ -17,7 +17,7 @@ use crate::{ClassId, Symbol};
 use super::expr::ingest_expr;
 use super::util::{
     class_name_path, collect_comments, constant_id_str, constant_path_of, drain_comments_before,
-    find_all_classes_with_nesting, flatten_statements, source_has_blank_line,
+    find_all_classes_with_nesting, flatten_statements, source_has_blank_line, string_value,
     symbol_list_style, symbol_or_string_value, symbol_value,
 };
 use super::{IngestError, IngestResult};
@@ -81,18 +81,18 @@ pub fn ingest_controller(source: &[u8], file: &str) -> IngestResult<Option<Contr
     // `Admin::StatusesController`, not collide with the top-level
     // `StatusesController` (which merges two controllers' actions and
     // poisons both metas' ivar seeding).
-    let (scope, class) = match chosen_idx {
+    let (scope, nesting, class) = match chosen_idx {
         Some(i) => {
-            let (s, _, c) = all_classes.into_iter().nth(i).expect("chosen index in range");
-            (s, Some(c))
+            let (s, n, c) = all_classes.into_iter().nth(i).expect("chosen index in range");
+            (s, n, Some(c))
         }
         None => {
             match all_classes
                 .into_iter()
                 .find(|(_, _, c)| descends_from_controller(c))
             {
-                Some((s, _, c)) => (s, Some(c)),
-                None => (Vec::new(), None),
+                Some((s, n, c)) => (s, n, Some(c)),
+                None => (Vec::new(), Vec::new(), None),
             }
         }
     };
@@ -135,7 +135,7 @@ pub fn ingest_controller(source: &[u8], file: &str) -> IngestResult<Option<Contr
     // synthesized method names — bumped once per successfully LOWERED
     // (never a refused) block-form `around_action`, in source order.
     let mut around_block_seq: u32 = 0;
-    let mut class_consts = ScopeConsts::for_owner(owner.clone());
+    let mut class_consts = ScopeConsts::for_owner_in_nesting(owner.clone(), nesting);
     if let Some(class_body) = class.body() {
         let mut prev_end: Option<usize> = None;
         for stmt in flatten_statements(class_body) {
@@ -738,11 +738,62 @@ fn ingest_controller_body_item(
 #[derive(Clone)]
 struct ScopeConstEntry {
     syms: Vec<Symbol>,
-    /// `None` when the bound value is immutable (a Symbol/String literal or
-    /// `.freeze`d value); `Some(group)` when backed by a mutable Array, shared
-    /// across aliases (`ALIAS = ACTIONS`) so mutating any alias invalidates
-    /// every name pointing at the same array.
-    mutable_group: Option<u64>,
+    /// Mutable identity groups backing either the container (an unfrozen
+    /// Array) or mutable String elements (unfrozen String literals, even
+    /// inside a shallowly `.freeze`d Array like `["show"].freeze`). Empty
+    /// iff both the container and every action-name element are immutable
+    /// (e.g. Symbols, `"show".freeze`, `%i[show index].freeze`).
+    mutable_groups: Vec<u64>,
+    /// Subset of `mutable_groups` representing mutable String elements, which
+    /// survive a shallow `.freeze` on an Array or a `*CONST` splat copy.
+    elem_groups: Vec<u64>,
+    /// True when the bound value is a single scalar String (so `.freeze`
+    /// freezes the string itself rather than only an enclosing Array).
+    is_scalar_string: bool,
+}
+
+struct ScopeBinding {
+    syms: Vec<Symbol>,
+    mutable_groups: Vec<u64>,
+    elem_groups: Vec<u64>,
+    fresh_container: bool,
+    fresh_elem: bool,
+    is_scalar_string: bool,
+}
+
+impl ScopeBinding {
+    fn freeze(mut self) -> Self {
+        if self.is_scalar_string {
+            self.mutable_groups.clear();
+            self.elem_groups.clear();
+            self.fresh_container = false;
+            self.fresh_elem = false;
+        } else {
+            // Shallow `.freeze` on an Array freezes the array container only;
+            // any mutable String elements remain mutable and keep their groups.
+            self.fresh_container = false;
+            self.mutable_groups = self.elem_groups.clone();
+        }
+        self
+    }
+
+    fn into_entry(mut self, consts: &mut ScopeConsts) -> ScopeConstEntry {
+        if self.fresh_container {
+            let g = consts.alloc_group();
+            self.mutable_groups.push(g);
+        }
+        if self.fresh_elem {
+            let g = consts.alloc_group();
+            self.mutable_groups.push(g);
+            self.elem_groups.push(g);
+        }
+        ScopeConstEntry {
+            syms: self.syms,
+            mutable_groups: self.mutable_groups,
+            elem_groups: self.elem_groups,
+            is_scalar_string: self.is_scalar_string,
+        }
+    }
 }
 
 /// Source-order table of static controller class-body constants eligible for
@@ -750,13 +801,36 @@ struct ScopeConstEntry {
 #[derive(Default)]
 pub(crate) struct ScopeConsts {
     owner: Option<ClassId>,
+    /// Enclosing lexical module/class nesting (Ruby's `Module.nesting`,
+    /// innermost enclosing namespace first) when available from Prism ingest.
+    enclosing_nesting: Option<Vec<String>>,
+    /// Constants, nested classes, or nested modules defined directly in this
+    /// controller body; any qualified write whose leading segment hits one of
+    /// these may shadow an outer name or alias `self`.
+    local_const_names: HashSet<Symbol>,
     entries: HashMap<Symbol, ScopeConstEntry>,
     next_group: u64,
 }
 
 impl ScopeConsts {
     pub(crate) fn for_owner(owner: ClassId) -> Self {
-        Self { owner: Some(owner), entries: HashMap::default(), next_group: 0 }
+        Self {
+            owner: Some(owner),
+            enclosing_nesting: None,
+            local_const_names: HashSet::default(),
+            entries: HashMap::default(),
+            next_group: 0,
+        }
+    }
+
+    fn for_owner_in_nesting(owner: ClassId, enclosing_nesting: Vec<String>) -> Self {
+        Self {
+            owner: Some(owner),
+            enclosing_nesting: Some(enclosing_nesting),
+            local_const_names: HashSet::default(),
+            entries: HashMap::default(),
+            next_group: 0,
+        }
     }
 
     fn alloc_group(&mut self) -> u64 {
@@ -768,15 +842,105 @@ impl ScopeConsts {
         self.entries.get(name)
     }
 
+    fn record_local_name(&mut self, name: Symbol) {
+        self.local_const_names.insert(name);
+    }
+
     fn remove(&mut self, name: &Symbol) {
         self.entries.remove(name);
     }
 
     fn invalidate_if_mutable(&mut self, name: &Symbol) {
-        if let Some(group) = self.entries.get(name).and_then(|e| e.mutable_group) {
-            self.entries.retain(|_, e| e.mutable_group != Some(group));
+        let Some(groups) = self.entries.get(name).map(|e| e.mutable_groups.clone()) else {
+            return;
+        };
+        if groups.is_empty() {
+            return;
         }
+        self.entries
+            .retain(|_, e| !e.mutable_groups.iter().any(|g| groups.contains(g)));
     }
+}
+
+enum OwnerMatch<'a> {
+    /// Definitely refers to a constant owned by `owner`.
+    Exact(&'a Symbol),
+    /// Could refer to `owner` (e.g. lexical suffix without known nesting, or
+    /// locally shadowed/aliased prefix) — must invalidate on writes/mutations
+    /// rather than keeping stale cached bindings, and never resolves on reads.
+    Uncertain(&'a Symbol),
+    /// Refers to a different owner (e.g. `::Top::X`, `OtherController::X`).
+    Other,
+}
+
+fn classify_const_owner<'a>(
+    path: &'a [Symbol],
+    owner: Option<&ClassId>,
+    enclosing_nesting: Option<&[String]>,
+    local_const_names: &HashSet<Symbol>,
+) -> OwnerMatch<'a> {
+    let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
+    let segs = crate::lower::rooted_constants::const_segments(path);
+    match segs {
+        [name] if !rooted => OwnerMatch::Exact(name),
+        [prefix @ .., name] if !prefix.is_empty() => {
+            let Some(owner) = owner else {
+                return OwnerMatch::Other;
+            };
+            let owner_parts: Vec<&str> = owner.0.as_str().split("::").collect();
+            let prefix_strs: Vec<&str> = prefix.iter().map(|p| p.as_str()).collect();
+            if rooted {
+                return if prefix_strs == owner_parts {
+                    OwnerMatch::Exact(name)
+                } else {
+                    OwnerMatch::Other
+                };
+            }
+            if local_const_names.contains(&prefix[0]) {
+                return OwnerMatch::Uncertain(name);
+            }
+            if let Some(nesting) = enclosing_nesting {
+                let rel = prefix_strs.join("::");
+                for enc in nesting {
+                    if !enc.is_empty() && format!("{enc}::{rel}") == owner.0.as_str() {
+                        return OwnerMatch::Exact(name);
+                    }
+                }
+                if prefix_strs == owner_parts {
+                    return OwnerMatch::Exact(name);
+                }
+                OwnerMatch::Other
+            } else if prefix_strs == owner_parts {
+                OwnerMatch::Exact(name)
+            } else if prefix_strs.len() < owner_parts.len()
+                && owner_parts.ends_with(&prefix_strs)
+            {
+                OwnerMatch::Uncertain(name)
+            } else {
+                OwnerMatch::Other
+            }
+        }
+        _ => OwnerMatch::Other,
+    }
+}
+
+fn prism_const_leaf_name(node: &Node<'_>) -> Option<Symbol> {
+    if let Some(read) = node.as_constant_read_node() {
+        return Some(Symbol::from(constant_id_str(&read.name())));
+    }
+    if let Some(path) = node.as_constant_path_node() {
+        return path.name().map(|n| Symbol::from(constant_id_str(&n)));
+    }
+    if let Some(target) = node.as_constant_path_target_node() {
+        return target.name().map(|n| Symbol::from(constant_id_str(&n)));
+    }
+    None
+}
+
+fn prism_decl_local_name(path_node: &Node<'_>) -> Option<Symbol> {
+    path_node
+        .as_constant_read_node()
+        .map(|r| Symbol::from(constant_id_str(&r.name())))
 }
 
 const PURE_SCOPE_CONTROLLER_MACROS: &[&str] = &[
@@ -863,56 +1027,111 @@ fn prism_const_path(node: &Node<'_>) -> Option<Vec<Symbol>> {
 /// element) returns `None` so the caller refuses the filter rather than
 /// silently applying it to every action.
 fn resolve_prism_scope_value(node: &Node<'_>, consts: &ScopeConsts) -> Option<Vec<Symbol>> {
-    resolve_prism_scope_binding(node, consts).map(|(syms, _)| syms)
+    resolve_prism_scope_binding(node, consts).map(|b| b.syms)
 }
 
-/// Returns `(symbols, mutable_group)` where `mutable_group` is:
-/// - `Some(Some(g))` when aliasing an existing mutable group `g`,
-/// - `Some(None)` when constructing a fresh unfrozen Array,
-/// - `None` when immutable (literal Symbol/String or `.freeze`).
-fn resolve_prism_scope_binding(
-    node: &Node<'_>,
-    consts: &ScopeConsts,
-) -> Option<(Vec<Symbol>, Option<Option<u64>>)> {
-    if let Some(name) = symbol_or_string_value(node) {
-        return Some((vec![Symbol::from(name.as_str())], None));
+fn push_unique_group(groups: &mut Vec<u64>, g: u64) {
+    if !groups.contains(&g) {
+        groups.push(g);
+    }
+}
+
+fn resolve_prism_scope_binding(node: &Node<'_>, consts: &ScopeConsts) -> Option<ScopeBinding> {
+    if let Some(name) = symbol_value(node) {
+        return Some(ScopeBinding {
+            syms: vec![Symbol::from(name.as_str())],
+            mutable_groups: Vec::new(),
+            elem_groups: Vec::new(),
+            fresh_container: false,
+            fresh_elem: false,
+            is_scalar_string: false,
+        });
+    }
+    if let Some(name) = string_value(node) {
+        return Some(ScopeBinding {
+            syms: vec![Symbol::from(name.as_str())],
+            mutable_groups: Vec::new(),
+            elem_groups: Vec::new(),
+            fresh_container: false,
+            fresh_elem: true,
+            is_scalar_string: true,
+        });
     }
     if node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() {
         let path = prism_const_path(node)?;
-        let name = own_const_name(&path, consts.owner.as_ref())?;
+        let OwnerMatch::Exact(name) = classify_const_owner(
+            &path,
+            consts.owner.as_ref(),
+            consts.enclosing_nesting.as_deref(),
+            &consts.local_const_names,
+        ) else {
+            return None;
+        };
         let entry = consts.get(name)?;
-        return Some((entry.syms.clone(), entry.mutable_group.map(Some)));
+        return Some(ScopeBinding {
+            syms: entry.syms.clone(),
+            mutable_groups: entry.mutable_groups.clone(),
+            elem_groups: entry.elem_groups.clone(),
+            fresh_container: false,
+            fresh_elem: false,
+            is_scalar_string: entry.is_scalar_string,
+        });
     }
     if let Some(call) = node.as_call_node() {
-        if constant_id_str(&call.name()) == "freeze"
-            && call.arguments().is_none()
-            && call.block().is_none()
+        if is_freeze_call(&call)
             && let Some(recv) = call.receiver()
         {
-            let (syms, _) = resolve_prism_scope_binding(&recv, consts)?;
-            return Some((syms, None));
+            return Some(resolve_prism_scope_binding(&recv, consts)?.freeze());
         }
         return None;
     }
     if let Some(arr) = node.as_array_node() {
         let mut out = Vec::new();
+        let mut elem_groups = Vec::new();
+        let mut fresh_elem = false;
         for el in arr.elements().iter() {
             if let Some(splat) = el.as_splat_node() {
                 let inner = splat.expression()?;
-                out.extend(resolve_prism_scope_value(&inner, consts)?);
-            } else {
-                let name = symbol_or_string_value(&el)?;
+                let inner_b = resolve_prism_scope_binding(&inner, consts)?;
+                out.extend(inner_b.syms);
+                for g in inner_b.elem_groups {
+                    push_unique_group(&mut elem_groups, g);
+                }
+                fresh_elem |= inner_b.fresh_elem;
+            } else if let Some(name) = symbol_value(&el) {
                 out.push(Symbol::from(name.as_str()));
+            } else if let Some(name) = string_value(&el) {
+                out.push(Symbol::from(name.as_str()));
+                fresh_elem = true;
+            } else if let Some(call) = el.as_call_node()
+                && is_freeze_call(&call)
+                && let Some(recv) = call.receiver()
+                && let Some(name) = symbol_or_string_value(&recv)
+            {
+                out.push(Symbol::from(name.as_str()));
+            } else {
+                return None;
             }
         }
-        return Some((out, Some(None)));
+        let mutable_groups = elem_groups.clone();
+        return Some(ScopeBinding {
+            syms: out,
+            mutable_groups,
+            elem_groups,
+            fresh_container: true,
+            fresh_elem,
+            is_scalar_string: false,
+        });
     }
     None
 }
 
+fn is_deferred_block_name(node: &ruby_prism::CallNode<'_>) -> bool {
+    node.receiver().is_none() && DEFERRED_BLOCK_MACROS.contains(&constant_id_str(&node.name()))
+}
+
 fn is_deferred_block_call(node: &ruby_prism::CallNode<'_>) -> bool {
-    node.receiver().is_none()
-        && DEFERRED_BLOCK_MACROS.contains(&constant_id_str(&node.name()))
+    is_deferred_block_name(node)
         && node.block().as_ref().is_some_and(|b| b.as_block_node().is_some())
 }
 
@@ -930,27 +1149,84 @@ fn is_freeze_call(node: &ruby_prism::CallNode<'_>) -> bool {
 struct PrismScopeInvalidator<'a> {
     consts: &'a mut ScopeConsts,
     /// `true` for arbitrary/composite statements and non-pure calls (any owned
-    /// constant read invalidates mutable array bindings); `false` inside pure
+    /// constant read invalidates mutable bindings); `false` inside pure
     /// controller macros (`before_action`, `with_options`, `rate_limit`, ...)
     /// so bare constant arguments stay valid while nested non-pure calls still
     /// switch to `true` and owned constant writes always remove the binding.
     invalidate_reads: bool,
 }
 
-impl PrismScopeInvalidator<'_> {
-    fn remove_own_path(&mut self, node: &Node<'_>) {
-        if let Some(path) = prism_const_path(node)
-            && let Some(name) = own_const_name(&path, self.consts.owner.as_ref()).cloned()
-        {
+impl<'pr> PrismScopeInvalidator<'_> {
+    fn invalidate_write_path(&mut self, node: &Node<'pr>, mutates_old: bool) {
+        if let Some(path) = prism_const_path(node) {
+            match classify_const_owner(
+                &path,
+                self.consts.owner.as_ref(),
+                self.consts.enclosing_nesting.as_deref(),
+                &self.consts.local_const_names,
+            ) {
+                OwnerMatch::Exact(name) | OwnerMatch::Uncertain(name) => {
+                    let name = name.clone();
+                    if mutates_old {
+                        self.consts.invalidate_if_mutable(&name);
+                    }
+                    self.consts.remove(&name);
+                }
+                OwnerMatch::Other => {}
+            }
+        } else if let Some(name) = prism_const_leaf_name(node) {
+            // Dynamic parent (`self::ACTIONS = ...`, `klass::ACTIONS <<= ...`):
+            // owner cannot be proven distinct, so invalidate the local binding.
+            if mutates_old {
+                self.consts.invalidate_if_mutable(&name);
+            }
             self.consts.remove(&name);
         }
+    }
+
+    fn visit_invoked_callable(&mut self, expr: &Node<'pr>) {
+        if let Some(parens) = expr.as_parentheses_node()
+            && let Some(body) = parens.body()
+        {
+            let stmts = flatten_statements(body);
+            if stmts.len() == 1 {
+                self.visit_invoked_callable(&stmts[0]);
+                return;
+            }
+        }
+        if let Some(lambda) = expr.as_lambda_node() {
+            if let Some(body) = lambda.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            return;
+        }
+        if let Some(call) = expr.as_call_node()
+            && call.receiver().is_none()
+            && matches!(constant_id_str(&call.name()), "proc" | "lambda")
+            && let Some(block) = call.block()
+            && let Some(block_node) = block.as_block_node()
+        {
+            if let Some(body) = block_node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            return;
+        }
+        ruby_prism::Visit::visit(self, expr);
     }
 }
 
 impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
     fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
-    fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {}
-    fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        if let Some(name) = prism_decl_local_name(&node.constant_path()) {
+            self.consts.record_local_name(name);
+        }
+    }
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        if let Some(name) = prism_decl_local_name(&node.constant_path()) {
+            self.consts.record_local_name(name);
+        }
+    }
     fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
 
     fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
@@ -963,9 +1239,17 @@ impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
     fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
         if self.invalidate_reads {
             let n = node.as_node();
-            if let Some(path) = prism_const_path(&n)
-                && let Some(name) = own_const_name(&path, self.consts.owner.as_ref()).cloned()
-            {
+            if let Some(path) = prism_const_path(&n) {
+                if let OwnerMatch::Exact(name) | OwnerMatch::Uncertain(name) = classify_const_owner(
+                    &path,
+                    self.consts.owner.as_ref(),
+                    self.consts.enclosing_nesting.as_deref(),
+                    &self.consts.local_const_names,
+                ) {
+                    let name = name.clone();
+                    self.consts.invalidate_if_mutable(&name);
+                }
+            } else if let Some(name) = prism_const_leaf_name(&n) {
                 self.consts.invalidate_if_mutable(&name);
             }
         }
@@ -983,21 +1267,53 @@ impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
             invalidate_prism_mutable_refs(&node.as_node(), self.consts);
             return;
         }
+        if !is_deferred_block_name(node)
+            && let Some(block) = node.block()
+            && let Some(block_arg) = block.as_block_argument_node()
+            && let Some(expr) = block_arg.expression()
+        {
+            if let Some(recv) = node.receiver() {
+                ruby_prism::Visit::visit(self, &recv);
+            }
+            if let Some(args) = node.arguments() {
+                ruby_prism::Visit::visit(self, &args.as_node());
+            }
+            self.visit_invoked_callable(&expr);
+            return;
+        }
+        if matches!(constant_id_str(&node.name()), "call" | "[]" | "yield" | "===")
+            && let Some(recv) = node.receiver()
+        {
+            self.visit_invoked_callable(&recv);
+            if let Some(args) = node.arguments() {
+                ruby_prism::Visit::visit(self, &args.as_node());
+            }
+            if let Some(block) = node.block() {
+                ruby_prism::Visit::visit(self, &block);
+            }
+            return;
+        }
         ruby_prism::visit_call_node(self, node);
     }
 
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
-        self.consts.remove(&Symbol::from(constant_id_str(&node.name())));
+        let name = Symbol::from(constant_id_str(&node.name()));
+        self.consts.record_local_name(name.clone());
+        self.consts.remove(&name);
         ruby_prism::visit_constant_write_node(self, node);
     }
 
     fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
-        self.consts.remove(&Symbol::from(constant_id_str(&node.name())));
+        let name = Symbol::from(constant_id_str(&node.name()));
+        self.consts.record_local_name(name.clone());
+        self.consts.remove(&name);
         ruby_prism::visit_constant_or_write_node(self, node);
     }
 
     fn visit_constant_and_write_node(&mut self, node: &ruby_prism::ConstantAndWriteNode<'pr>) {
-        self.consts.remove(&Symbol::from(constant_id_str(&node.name())));
+        let name = Symbol::from(constant_id_str(&node.name()));
+        self.consts.record_local_name(name.clone());
+        self.consts.remove(&name);
         ruby_prism::visit_constant_and_write_node(self, node);
     }
 
@@ -1005,16 +1321,21 @@ impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
         &mut self,
         node: &ruby_prism::ConstantOperatorWriteNode<'pr>,
     ) {
-        self.consts.remove(&Symbol::from(constant_id_str(&node.name())));
+        let name = Symbol::from(constant_id_str(&node.name()));
+        self.consts.record_local_name(name.clone());
+        self.consts.invalidate_if_mutable(&name);
+        self.consts.remove(&name);
         ruby_prism::visit_constant_operator_write_node(self, node);
     }
 
     fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
-        self.consts.remove(&Symbol::from(constant_id_str(&node.name())));
+        let name = Symbol::from(constant_id_str(&node.name()));
+        self.consts.record_local_name(name.clone());
+        self.consts.remove(&name);
     }
 
     fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
-        self.remove_own_path(&node.target().as_node());
+        self.invalidate_write_path(&node.target().as_node(), false);
         ruby_prism::visit_constant_path_write_node(self, node);
     }
 
@@ -1022,7 +1343,7 @@ impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
         &mut self,
         node: &ruby_prism::ConstantPathOrWriteNode<'pr>,
     ) {
-        self.remove_own_path(&node.target().as_node());
+        self.invalidate_write_path(&node.target().as_node(), false);
         ruby_prism::visit_constant_path_or_write_node(self, node);
     }
 
@@ -1030,7 +1351,7 @@ impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
         &mut self,
         node: &ruby_prism::ConstantPathAndWriteNode<'pr>,
     ) {
-        self.remove_own_path(&node.target().as_node());
+        self.invalidate_write_path(&node.target().as_node(), false);
         ruby_prism::visit_constant_path_and_write_node(self, node);
     }
 
@@ -1038,12 +1359,12 @@ impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
         &mut self,
         node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>,
     ) {
-        self.remove_own_path(&node.target().as_node());
+        self.invalidate_write_path(&node.target().as_node(), true);
         ruby_prism::visit_constant_path_operator_write_node(self, node);
     }
 
     fn visit_constant_path_target_node(&mut self, node: &ruby_prism::ConstantPathTargetNode<'pr>) {
-        self.remove_own_path(&node.as_node());
+        self.invalidate_write_path(&node.as_node(), false);
         ruby_prism::visit_constant_path_target_node(self, node);
     }
 }
@@ -1060,25 +1381,25 @@ fn invalidate_prism_call_receivers(node: &Node<'_>, consts: &mut ScopeConsts) {
 
 /// Record (or invalidate) class-body constant assignments as controller
 /// statements are scanned in source order:
-/// - plain `NAME = rhs` and same-owner `Owner::NAME = rhs` update on static RHS
-///   and remove on dynamic RHS;
-/// - compound writes (`||=`, `&&=`, `+=`, multi-assign) and constant writes
-///   inside conditional/composite statements invalidate owned targets;
-/// - arbitrary statements referencing an unfrozen array constant (or any of its
-///   aliases) invalidate that mutable group so later filters never read stale
-///   entries after in-place mutations (`ACTIONS << :x`, `ALIAS.push(:x)`).
+/// - plain `NAME = rhs` and lexically same-owner `Owner::NAME = rhs` update on
+///   static RHS and remove on dynamic RHS;
+/// - qualified writes whose owner cannot be resolved safely invalidate the
+///   potentially affected local binding instead of retaining stale values;
+/// - compound writes (`||=`, `&&=`, `<<=`, multi-assign) and constant writes
+///   inside conditional/composite statements invalidate owned targets (with
+///   operator assignments invalidating mutable aliases too);
+/// - arbitrary statements referencing a mutable constant (unfrozen Array or
+///   unfrozen String, even inside a shallowly frozen Array) invalidate that
+///   mutable group and its aliases.
 fn record_prism_scope_const(stmt: &Node<'_>, consts: &mut ScopeConsts) {
     if let Some(write) = stmt.as_constant_write_node() {
         let name = Symbol::from(constant_id_str(&write.name()));
+        consts.record_local_name(name.clone());
         let rhs = write.value();
         match resolve_prism_scope_binding(&rhs, consts) {
-            Some((syms, group_spec)) => {
-                let mutable_group = match group_spec {
-                    None => None,
-                    Some(Some(existing)) => Some(existing),
-                    Some(None) => Some(consts.alloc_group()),
-                };
-                consts.entries.insert(name, ScopeConstEntry { syms, mutable_group });
+            Some(binding) => {
+                let entry = binding.into_entry(consts);
+                consts.entries.insert(name, entry);
             }
             None => {
                 invalidate_prism_mutable_refs(&rhs, consts);
@@ -1090,33 +1411,56 @@ fn record_prism_scope_const(stmt: &Node<'_>, consts: &mut ScopeConsts) {
     if let Some(write) = stmt.as_constant_path_write_node() {
         let target_node = write.target().as_node();
         let rhs = write.value();
-        if let Some(path) = prism_const_path(&target_node)
-            && let Some(name) = own_const_name(&path, consts.owner.as_ref()).cloned()
-        {
-            match resolve_prism_scope_binding(&rhs, consts) {
-                Some((syms, group_spec)) => {
-                    let mutable_group = match group_spec {
-                        None => None,
-                        Some(Some(existing)) => Some(existing),
-                        Some(None) => Some(consts.alloc_group()),
-                    };
-                    consts.entries.insert(name, ScopeConstEntry { syms, mutable_group });
+        if let Some(path) = prism_const_path(&target_node) {
+            match classify_const_owner(
+                &path,
+                consts.owner.as_ref(),
+                consts.enclosing_nesting.as_deref(),
+                &consts.local_const_names,
+            ) {
+                OwnerMatch::Exact(name) => {
+                    let name = name.clone();
+                    match resolve_prism_scope_binding(&rhs, consts) {
+                        Some(binding) => {
+                            let entry = binding.into_entry(consts);
+                            consts.entries.insert(name, entry);
+                        }
+                        None => {
+                            invalidate_prism_mutable_refs(&rhs, consts);
+                            consts.remove(&name);
+                        }
+                    }
                 }
-                None => {
+                OwnerMatch::Uncertain(name) => {
+                    let name = name.clone();
                     invalidate_prism_mutable_refs(&rhs, consts);
                     consts.remove(&name);
+                }
+                OwnerMatch::Other => {
+                    invalidate_prism_mutable_refs(&rhs, consts);
                 }
             }
         } else {
             invalidate_prism_mutable_refs(&rhs, consts);
+            if let Some(name) = prism_const_leaf_name(&target_node) {
+                consts.remove(&name);
+            }
         }
         return;
     }
-    if stmt.as_def_node().is_some()
-        || stmt.as_class_node().is_some()
-        || stmt.as_module_node().is_some()
-        || stmt.as_alias_method_node().is_some()
-    {
+    if let Some(class_node) = stmt.as_class_node() {
+        if let Some(name) = prism_decl_local_name(&class_node.constant_path()) {
+            consts.record_local_name(name);
+        }
+        return;
+    }
+    if let Some(module_node) = stmt.as_module_node() {
+        if let Some(name) = prism_decl_local_name(&module_node.constant_path()) {
+            consts.record_local_name(name);
+        }
+        return;
+    }
+    if stmt.as_def_node().is_some() || stmt.as_alias_method_node().is_some() {
         return;
     }
     if let Some(call) = stmt.as_call_node()
@@ -1128,25 +1472,6 @@ fn record_prism_scope_const(stmt: &Node<'_>, consts: &mut ScopeConsts) {
     invalidate_prism_mutable_refs(stmt, consts);
 }
 
-/// Match a constant path that refers to a constant owned by `owner`:
-/// either unrooted bare `[NAME]` or owner-qualified `[Owner..., NAME]` (with
-/// optional leading `""` root). A rooted singleton (`::NAME`) or a constant on
-/// another class (`Other::NAME`) returns `None`.
-fn own_const_name<'a>(path: &'a [Symbol], owner: Option<&ClassId>) -> Option<&'a Symbol> {
-    let segs = crate::lower::rooted_constants::const_segments(path);
-    match segs {
-        [name] if path.len() == 1 => Some(name),
-        [prefix @ .., name] => {
-            let owner = owner?;
-            let mut owner_parts = owner.0.as_str().split("::");
-            let matches_owner = prefix.iter().all(|p| owner_parts.next() == Some(p.as_str()))
-                && owner_parts.next().is_none();
-            matches_owner.then_some(name)
-        }
-        [] => None,
-    }
-}
-
 /// IR twin of [`resolve_prism_scope_value`], shared by block/lambda filters
 /// (`lambda_filter_target_with_consts`), `around_block_filter_with_consts`,
 /// and `rate_limit`.
@@ -1155,45 +1480,99 @@ pub(crate) fn resolve_expr_symbol_list(
     owner: Option<&ClassId>,
     consts: &ScopeConsts,
 ) -> Option<Vec<Symbol>> {
-    resolve_expr_scope_binding(expr, owner, consts).map(|(syms, _)| syms)
+    resolve_expr_scope_binding(expr, owner, consts).map(|b| b.syms)
 }
 
 fn resolve_expr_scope_binding(
     expr: &Expr,
     owner: Option<&ClassId>,
     consts: &ScopeConsts,
-) -> Option<(Vec<Symbol>, Option<Option<u64>>)> {
+) -> Option<ScopeBinding> {
     match &*expr.node {
-        ExprNode::Lit { value: Literal::Sym { value } } => Some((vec![value.clone()], None)),
-        ExprNode::Lit { value: Literal::Str { value } } => {
-            Some((vec![Symbol::from(value.as_str())], None))
-        }
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(ScopeBinding {
+            syms: vec![value.clone()],
+            mutable_groups: Vec::new(),
+            elem_groups: Vec::new(),
+            fresh_container: false,
+            fresh_elem: false,
+            is_scalar_string: false,
+        }),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(ScopeBinding {
+            syms: vec![Symbol::from(value.as_str())],
+            mutable_groups: Vec::new(),
+            elem_groups: Vec::new(),
+            fresh_container: false,
+            fresh_elem: true,
+            is_scalar_string: true,
+        }),
         ExprNode::Const { path } => {
-            let name = own_const_name(path, owner.or(consts.owner.as_ref()))?;
+            let OwnerMatch::Exact(name) = classify_const_owner(
+                path,
+                owner.or(consts.owner.as_ref()),
+                consts.enclosing_nesting.as_deref(),
+                &consts.local_const_names,
+            ) else {
+                return None;
+            };
             let entry = consts.get(name)?;
-            Some((entry.syms.clone(), entry.mutable_group.map(Some)))
+            Some(ScopeBinding {
+                syms: entry.syms.clone(),
+                mutable_groups: entry.mutable_groups.clone(),
+                elem_groups: entry.elem_groups.clone(),
+                fresh_container: false,
+                fresh_elem: false,
+                is_scalar_string: entry.is_scalar_string,
+            })
         }
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
             if method.as_str() == "freeze" && args.is_empty() =>
         {
-            let (syms, _) = resolve_expr_scope_binding(recv, owner, consts)?;
-            Some((syms, None))
+            Some(resolve_expr_scope_binding(recv, owner, consts)?.freeze())
         }
         ExprNode::Array { elements, .. } => {
             let mut out = Vec::new();
+            let mut elem_groups = Vec::new();
+            let mut fresh_elem = false;
             for el in elements {
                 match &*el.node {
                     ExprNode::Splat { value } => {
-                        out.extend(resolve_expr_symbol_list(value, owner, consts)?);
+                        let inner_b = resolve_expr_scope_binding(value, owner, consts)?;
+                        out.extend(inner_b.syms);
+                        for g in inner_b.elem_groups {
+                            push_unique_group(&mut elem_groups, g);
+                        }
+                        fresh_elem |= inner_b.fresh_elem;
                     }
                     ExprNode::Lit { value: Literal::Sym { value } } => out.push(value.clone()),
                     ExprNode::Lit { value: Literal::Str { value } } => {
-                        out.push(Symbol::from(value.as_str()))
+                        out.push(Symbol::from(value.as_str()));
+                        fresh_elem = true;
+                    }
+                    ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                        if method.as_str() == "freeze" && args.is_empty() =>
+                    {
+                        match &*recv.node {
+                            ExprNode::Lit { value: Literal::Sym { value } } => {
+                                out.push(value.clone());
+                            }
+                            ExprNode::Lit { value: Literal::Str { value } } => {
+                                out.push(Symbol::from(value.as_str()));
+                            }
+                            _ => return None,
+                        }
                     }
                     _ => return None,
                 }
             }
-            Some((out, Some(None)))
+            let mutable_groups = elem_groups.clone();
+            Some(ScopeBinding {
+                syms: out,
+                mutable_groups,
+                elem_groups,
+                fresh_container: true,
+                fresh_elem,
+                is_scalar_string: false,
+            })
         }
         _ => None,
     }
@@ -1203,11 +1582,24 @@ fn invalidate_expr_const_target(
     target: &LValue,
     owner: Option<&ClassId>,
     consts: &mut ScopeConsts,
+    mutates_old: bool,
 ) {
-    if let LValue::Const { path } = target
-        && let Some(name) = own_const_name(path, owner.or(consts.owner.as_ref())).cloned()
-    {
-        consts.remove(&name);
+    if let LValue::Const { path } = target {
+        if path.len() == 1 && !path[0].as_str().is_empty() {
+            consts.record_local_name(path[0].clone());
+        }
+        if let OwnerMatch::Exact(name) | OwnerMatch::Uncertain(name) = classify_const_owner(
+            path,
+            owner.or(consts.owner.as_ref()),
+            consts.enclosing_nesting.as_deref(),
+            &consts.local_const_names,
+        ) {
+            let name = name.clone();
+            if mutates_old {
+                consts.invalidate_if_mutable(&name);
+            }
+            consts.remove(&name);
+        }
     }
 }
 
@@ -1231,18 +1623,29 @@ fn invalidate_expr_scope_refs(
         ExprNode::Lambda { .. } => return,
         ExprNode::Const { path } => {
             if invalidate_reads
-                && let Some(name) = own_const_name(path, owner.or(consts.owner.as_ref())).cloned()
+                && let OwnerMatch::Exact(name) | OwnerMatch::Uncertain(name) = classify_const_owner(
+                    path,
+                    owner.or(consts.owner.as_ref()),
+                    consts.enclosing_nesting.as_deref(),
+                    &consts.local_const_names,
+                )
             {
+                let name = name.clone();
                 consts.invalidate_if_mutable(&name);
             }
             return;
         }
-        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
-            invalidate_expr_const_target(target, owner, consts);
+        ExprNode::Assign { target, .. } => {
+            invalidate_expr_const_target(target, owner, consts, false);
+        }
+        ExprNode::OpAssign { target, op, .. } => {
+            let mutates_old =
+                !matches!(op, crate::expr::OpAssignOp::OrOr | crate::expr::OpAssignOp::AndAnd);
+            invalidate_expr_const_target(target, owner, consts, mutates_old);
         }
         ExprNode::MultiAssign { targets, .. } => {
             for target in targets {
-                invalidate_expr_const_target(target, owner, consts);
+                invalidate_expr_const_target(target, owner, consts, false);
             }
         }
         ExprNode::Send { recv, method, args, block, .. } => {
@@ -1259,7 +1662,15 @@ fn invalidate_expr_scope_refs(
                 && block.is_none();
             let next_reads = invalidate_reads || (!is_pure && !is_freeze);
             if let Some(r) = recv {
-                invalidate_expr_scope_refs(r, owner, consts, next_reads);
+                if matches!(method.as_str(), "call" | "[]" | "yield" | "===")
+                    && matches!(&*r.node, ExprNode::Lambda { .. })
+                {
+                    r.node.for_each_child(&mut |child| {
+                        invalidate_expr_scope_refs(child, owner, consts, next_reads);
+                    });
+                } else {
+                    invalidate_expr_scope_refs(r, owner, consts, next_reads);
+                }
             }
             for a in args {
                 invalidate_expr_scope_refs(a, owner, consts, next_reads);
@@ -1292,23 +1703,36 @@ pub(crate) fn record_expr_scope_const(
     let eff_owner = owner.or(consts.owner.as_ref()).cloned();
     match &*expr.node {
         ExprNode::Assign { target: LValue::Const { path }, value } => {
-            if let Some(name) = own_const_name(path, eff_owner.as_ref()).cloned() {
-                match resolve_expr_scope_binding(value, eff_owner.as_ref(), consts) {
-                    Some((syms, group_spec)) => {
-                        let mutable_group = match group_spec {
-                            None => None,
-                            Some(Some(existing)) => Some(existing),
-                            Some(None) => Some(consts.alloc_group()),
-                        };
-                        consts.entries.insert(name, ScopeConstEntry { syms, mutable_group });
-                    }
-                    None => {
-                        invalidate_expr_scope_refs(value, eff_owner.as_ref(), consts, true);
-                        consts.remove(&name);
+            if path.len() == 1 && !path[0].as_str().is_empty() {
+                consts.record_local_name(path[0].clone());
+            }
+            match classify_const_owner(
+                path,
+                eff_owner.as_ref(),
+                consts.enclosing_nesting.as_deref(),
+                &consts.local_const_names,
+            ) {
+                OwnerMatch::Exact(name) => {
+                    let name = name.clone();
+                    match resolve_expr_scope_binding(value, eff_owner.as_ref(), consts) {
+                        Some(binding) => {
+                            let entry = binding.into_entry(consts);
+                            consts.entries.insert(name, entry);
+                        }
+                        None => {
+                            invalidate_expr_scope_refs(value, eff_owner.as_ref(), consts, true);
+                            consts.remove(&name);
+                        }
                     }
                 }
-            } else {
-                invalidate_expr_scope_refs(value, eff_owner.as_ref(), consts, true);
+                OwnerMatch::Uncertain(name) => {
+                    let name = name.clone();
+                    invalidate_expr_scope_refs(value, eff_owner.as_ref(), consts, true);
+                    consts.remove(&name);
+                }
+                OwnerMatch::Other => {
+                    invalidate_expr_scope_refs(value, eff_owner.as_ref(), consts, true);
+                }
             }
         }
         ExprNode::Send { recv: None, method, .. }

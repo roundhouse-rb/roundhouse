@@ -446,3 +446,72 @@ end
         "[[1], [2, 3]].map {{ |_a, b| b }} must infer Array[Int | Nil]: {ivar_tys:#?}"
     );
 }
+
+#[test]
+fn tuple_element_multi_param_block_binds_each_positional_slot() {
+    use roundhouse::analyze::diagnose;
+    use roundhouse::diagnostic::Severity;
+    use std::sync::Arc;
+
+    let app = analyzed_app(&[
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        (
+            "app/helpers/tuple_helper.rb",
+            r#"
+module TupleHelper
+  def first_slot
+    { "a" => 1 }.to_a.map { |k, _v| k }
+  end
+
+  def second_slot
+    { "a" => 1 }.to_a.map { |_k, v| v }
+  end
+
+  def extra_slot
+    { "a" => 1 }.to_a.map { |_k, _v, extra| extra }
+  end
+
+  def nilable_first_slot
+    [{ "a" => 1 }.first].map { |k, _v| k }
+  end
+
+  def nilable_second_slot
+    [{ "a" => 1 }.first].map { |_k, v| v }
+  end
+end
+"#,
+        ),
+    ]);
+
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(errors.is_empty(), "unexpected diagnostics for Tuple block destructuring: {errors:?}");
+
+    assert_eq!(
+        returns(&app, "TupleHelper", "first_slot", false),
+        Some(Ty::Array { elem: Arc::new(Ty::Str) }),
+    );
+    assert_eq!(
+        returns(&app, "TupleHelper", "second_slot", false),
+        Some(Ty::Array { elem: Arc::new(Ty::Int) }),
+    );
+    assert_eq!(
+        returns(&app, "TupleHelper", "extra_slot", false),
+        Some(Ty::Array { elem: Arc::new(Ty::Nil) }),
+    );
+    assert_eq!(
+        returns(&app, "TupleHelper", "nilable_first_slot", false),
+        Some(Ty::Array {
+            elem: Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+        }),
+    );
+    assert_eq!(
+        returns(&app, "TupleHelper", "nilable_second_slot", false),
+        Some(Ty::Array {
+            elem: Arc::new(Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        }),
+    );
+}

@@ -1007,7 +1007,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         if method.as_str() == "check_box_tag" {
             return emit_check_box_tag(sa, ctx);
         }
-        if method.as_str() == "radio_button_tag" {
+        if method.as_str() == "radio_button_tag" && !ctx.app_helper_names.contains(method.as_str()) {
             return emit_radio_button_tag(sa, ctx);
         }
         // Blockless `<%= label_tag name, content[, opts] %>` — the
@@ -2450,7 +2450,7 @@ fn emit_link_to_if_block(method: &str, args: &[Expr], block: &Expr, ctx: &ViewCt
 /// Whether `e` reads or binds the local `name`: a `Var`, an assignment
 /// to it, a bare argument-less `Send` (Prism's shape for a local it hasn't
 /// seen assigned), or a block parameter.
-fn reads_name(e: &Expr, name: &str) -> bool {
+pub(super) fn reads_name(e: &Expr, name: &str) -> bool {
     let here = match &*e.node {
         ExprNode::Var { name: n, .. } | ExprNode::Assign { target: LValue::Var { name: n, .. }, .. } => n.as_str() == name,
         ExprNode::Send { recv: None, method, args, block: None, .. } => args.is_empty() && method.as_str() == name,

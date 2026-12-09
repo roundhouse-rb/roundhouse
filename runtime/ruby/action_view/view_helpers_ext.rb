@@ -180,29 +180,34 @@ module ActionView
       number_helper_for_template(:number_with_delimiter, value, options)
     end
 
-    # Rails' sanitize_to_id — the default `id` a `*_tag` control
-    # derives from its `name` ("tags[foo]" → "tags_foo"): drop "]",
-    # replace every char outside [-a-zA-Z0-9:.] with "_". Char loop
-    # over an inline membership literal (a module-const receiver reads
-    # as an unresolved class in the strict typer), not gsub-with-regex:
-    # portable and typed on every target runtime. The output alphabet
-    # is attr-safe by construction, so call sites splice it unescaped.
-    def self.sanitize_to_id(name)
-      out = +""
-      i = 0
-      n = name.length
-      while i < n
-        # Two-arg slice + plain concat, the shapes every strict emitter
-        # already ships (truncate's s[0, cutoff]); `out << c` renders as
-        # an immutable-local .add() on Kotlin/Swift, and one-arg s[i]
-        # isn't in the proven surface.
-        c = name[i, 1].to_s
-        if c != "]"
-          out = out + ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-:.".include?(c) ? c : "_")
-        end
-        i = i + 1
+    # `radio_button_tag(name, value, checked = false, options = nil)` —
+    # runtime fallback for dynamic argument shapes (e.g. a local Hash variable
+    # passed in the 3rd or 4th slot, splats, or dynamic option keys), matching
+    # Rails 8.1 `FormTagHelper#radio_button_tag`.
+    def self.radio_button_tag(name, value, checked = false, options = nil)
+      is_checked = false
+      opts = nil
+      if options.nil? && checked.is_a?(Hash)
+        opts = checked
+      else
+        is_checked = !checked.nil? && checked != false
+        opts = options
       end
-      out
+      name_s = name.to_s
+      val_s = value.to_s
+      attrs = {
+        "type" => "radio",
+        "name" => name_s,
+        "id" => "#{sanitize_to_id(name_s)}_#{sanitize_to_id(val_s)}"
+      }
+      attrs["value"] = val_s unless value.nil?
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          attrs[k.to_s] = v
+        end
+      end
+      attrs["checked"] = "checked" if is_checked
+      "<input#{render_attrs(attrs)}>"
     end
 
     # `hidden_field_tag "boost[content]", "\u{1F389}"` →

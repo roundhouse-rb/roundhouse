@@ -258,6 +258,7 @@ module ActionView
     # written in a HELPER body, where the options are a runtime value.
     # See the .rb for what it deliberately does not do.
     def self.form_with: (?Hash[Symbol, untyped] opts) -> String
+    def self.sanitize_to_id: (String name) -> String
     # Schema column union (plus nil). Bodies nil-check and stringify.
     def self.value_attr: (String | Integer | Float | bool | nil value) -> String
     def self.optional_value_attr: (String | Integer | Float | bool | nil value) -> String

@@ -159,7 +159,7 @@ module SQLite3
       else
         2
       end
-    rescue Exception => e
+    rescue ::Exception => e
       @auth_lock.synchronize { @auth_exceptions[slot] ||= e }
       1
     end

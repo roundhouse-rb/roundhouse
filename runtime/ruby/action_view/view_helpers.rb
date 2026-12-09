@@ -1684,6 +1684,27 @@ module ActionView
     # Wraps the nil-or-empty check + html_escape so the macro-inline
     # form.text_field expansion calls one typed helper instead of
     # reconstructing the conditional at each call site.
+    # Rails' sanitize_to_id — the default `id` a `*_tag` control
+    # derives from its `name` ("tags[foo]" → "tags_foo"): drop "]",
+    # replace every char outside [-a-zA-Z0-9:.] with "_". Char loop
+    # over an inline membership literal (a module-const receiver reads
+    # as an unresolved class in the strict typer), not gsub-with-regex:
+    # portable and typed on every target runtime. The output alphabet
+    # is attr-safe by construction, so call sites splice it unescaped.
+    def self.sanitize_to_id(name)
+      out = ""
+      i = 0
+      n = name.length
+      while i < n
+        c = name[i, 1].to_s
+        if c != "]"
+          out = out + ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-:.".include?(c) ? c : "_")
+        end
+        i += 1
+      end
+      out
+    end
+
     # Rails' `tag` skips a nil value and writes any other, `""` included.
     def self.value_attr(value)
       if value.nil?

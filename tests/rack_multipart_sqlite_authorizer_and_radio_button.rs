@@ -289,3 +289,168 @@ end
         "expected overridden default id=\"color_blue\" not to be emitted:\n{rendered}"
     );
 }
+
+#[test]
+fn radio_button_tag_edge_cases_runtime_and_app_helper_override() {
+    let ov = emit_and_run::empty_app()
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/radios_edge\", to: \"radios_edge#show\"\nend\n",
+        )
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "app/controllers/radios_edge_controller.rb",
+            r##"
+class RadiosEdgeController < ApplicationController
+  def show
+    @dyn_nil = nil
+    @dyn_empty = ""
+  end
+end
+"##,
+        )
+        .write(
+            "app/views/radios_edge/show.html.erb",
+            r##"
+<% attrs = { id: "custom", disabled: true } %>
+A:<%= radio_button_tag :color, "blue", attrs %>
+B:<%= radio_button_tag :color, "blue", false, attrs %>
+C:<%= radio_button_tag :color, "blue", { "disabled" => true, "class" => "pick" } %>
+<% group = "color"; rh_radio_name = "blue" %>
+D:<%= radio_button_tag group, rh_radio_name %>|LOCAL:<%= rh_radio_name %>
+<% items = ["blue", "red"] %>
+E:<%= radio_button_tag :color, "base", items.shift == "blue", value: items.shift %>
+<% items2 = ["taken"] %>
+F:<%= radio_button_tag :color, "base", true, checked: items2.shift %>|LEFT:<%= items2.length %>
+G:<%= radio_button_tag :color, nil %>
+H:<%= radio_button_tag :color, "" %>
+I:<%= radio_button_tag :color, @dyn_nil %>
+J:<%= radio_button_tag :color, @dyn_empty %>
+"##,
+        );
+
+    ov.run_ruby(
+        r##"
+require "stringio"
+status, _h, body = Main.run_rack(
+  "REQUEST_METHOD" => "GET",
+  "PATH_INFO" => "/radios_edge",
+  "QUERY_STRING" => "",
+  "rack.input" => StringIO.new("")
+)
+html = body.join
+raise "expected 200, got #{status}: #{html.inspect}" unless status == 200
+
+a = html[/A:(.*)/, 1]
+raise "3-arg local Hash attrs failed: #{a.inspect}" unless a == '<input type="radio" name="color" id="custom" value="blue" disabled="disabled">'
+
+b = html[/B:(.*)/, 1]
+raise "4-arg local Hash attrs failed: #{b.inspect}" unless b == '<input type="radio" name="color" id="custom" value="blue" disabled="disabled">'
+
+c = html[/C:(.*)/, 1]
+raise "string-keyed HTML opts failed: #{c.inspect}" unless c == '<input type="radio" name="color" id="color_blue" value="blue" disabled="disabled" class="pick">'
+
+d = html[/D:(.*)/, 1]
+raise "temp collision overwrote local: #{d.inspect}" unless d == '<input type="radio" name="color" id="color_blue" value="blue">|LOCAL:blue'
+
+e = html[/E:(.*)/, 1]
+raise "source-order eval failed: #{e.inspect}" unless e == '<input type="radio" name="color" id="color_base" value="red" checked="checked">'
+
+f = html[/F:(.*)/, 1]
+raise "checked option was skipped on truthy positional checked: #{f.inspect}" unless f == '<input type="radio" name="color" id="color_base" value="base" checked="checked">|LEFT:0'
+
+g = html[/G:(.*)/, 1]
+raise "literal nil value must omit value attr: #{g.inspect}" unless g == '<input type="radio" name="color" id="color_">'
+
+h = html[/H:(.*)/, 1]
+raise "literal empty string value must keep value=\"\": #{h.inspect}" unless h == '<input type="radio" name="color" id="color_" value="">'
+
+i = html[/I:(.*)/, 1]
+raise "dynamic nil value must omit value attr: #{i.inspect}" unless i == '<input type="radio" name="color" id="color_">'
+
+j = html[/J:(.*)/, 1]
+raise "dynamic empty string value must keep value=\"\": #{j.inspect}" unless j == '<input type="radio" name="color" id="color_" value="">'
+"##,
+    )
+    .assert_passes();
+
+    // Verify ApplicationHelper#radio_button_tag takes precedence over built-in lowering.
+    let ov_override = emit_and_run::empty_app()
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/radios_custom\", to: \"radios_custom#show\"\nend\n",
+        )
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "app/helpers/application_helper.rb",
+            r##"
+module ApplicationHelper
+  def radio_button_tag(name, value, _checked = false, _opts = {})
+    "<custom-radio data-name=\"#{name}\" data-value=\"#{value}\"></custom-radio>".html_safe
+  end
+end
+"##,
+        )
+        .write(
+            "app/controllers/radios_custom_controller.rb",
+            "class RadiosCustomController < ApplicationController\n  def show; end\nend\n",
+        )
+        .write(
+            "app/views/radios_custom/show.html.erb",
+            "<%= radio_button_tag :color, \"blue\" %>\n",
+        );
+    ov_override
+        .run_ruby(
+            r##"
+require "stringio"
+status, _h, body = Main.run_rack(
+  "REQUEST_METHOD" => "GET",
+  "PATH_INFO" => "/radios_custom",
+  "QUERY_STRING" => "",
+  "rack.input" => StringIO.new("")
+)
+html = body.join
+raise "expected 200, got #{status}: #{html.inspect}" unless status == 200
+raise "app helper radio_button_tag override was ignored:\n#{html}" unless html.include?('<custom-radio data-name="color" data-value="blue"></custom-radio>')
+"##,
+        )
+        .assert_passes();
+}
+
+#[test]
+fn dynamic_radio_button_tag_provides_sanitize_to_id_on_rust_target() {
+    let (tree, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/radios_rust\", to: \"radios_rust#show\"\nend\n",
+        )
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "app/controllers/radios_rust_controller.rb",
+            "class RadiosRustController < ApplicationController\n  def show\n    @field = \"choice[a]\"\n    @opt = \"opt 1\"\n  end\nend\n",
+        )
+        .write(
+            "app/views/radios_rust/show.html.erb",
+            "<%= radio_button_tag @field, @opt %>\n",
+        )
+        .emit(BuildTarget::Rust);
+    assert!(errors.is_empty(), "rust emit failed:\n{}", errors.join("\n"));
+    let vh_rs = std::fs::read_to_string(tree.join("src/view_helpers.rs"))
+        .expect("read emitted src/view_helpers.rs");
+    assert!(
+        vh_rs.contains("pub fn sanitize_to_id("),
+        "expected Rust ViewHelpers to define sanitize_to_id:\n{vh_rs}"
+    );
+}

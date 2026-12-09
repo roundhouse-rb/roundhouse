@@ -1809,6 +1809,22 @@ pub(crate) fn insert_framework_stubs(
             Ty::Str,
         ),
     );
+    vh.class_methods.insert(
+        Symbol::from("sanitize_to_id"),
+        fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
+    );
+    vh.class_methods.insert(
+        Symbol::from("radio_button_tag"),
+        fn_sig(
+            vec![
+                (Symbol::from("name"), Ty::Untyped),
+                (Symbol::from("value"), Ty::Untyped),
+                (Symbol::from("checked"), Ty::Untyped),
+                (Symbol::from("options"), Ty::Untyped),
+            ],
+            Ty::Str,
+        ),
+    );
     // `value_attr(value: untyped) -> String`: `optional_value_attr` that keeps a `""`.
     vh.class_methods.insert(
         Symbol::from("value_attr"),

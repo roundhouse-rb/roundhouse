@@ -1521,14 +1521,58 @@ pub(super) fn emit_check_box_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
 /// `<input type="radio" name="…" id="…" value="…"[ checked="checked"][opts]>`.
 /// Default `id` is `#{sanitize_to_id(name)}_#{sanitize_to_id(value)}`
 /// (Rails' `FormTagHelper#radio_button_tag`); `type:`, `name:`, `id:`, and
-/// `value:` options override the defaults in place, and dynamic positional
-/// `name`/`value` expressions are bound once in source order so they are
-/// reused across `id=` and `name=`/`value=` without double evaluation.
+/// `value:` options override the defaults in place. All dynamic arguments and
+/// option expressions are evaluated once in source order into non-colliding
+/// temporaries before rendering attributes. When the argument shape is not
+/// statically known (e.g. a local Hash variable passed in the 3rd or 4th slot,
+/// splats, or dynamic option keys), falls back to `ViewHelpers.radio_button_tag`.
 pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
-    let (positional, opts) = split_args(args, false);
-    let Some(name) = positional.first() else {
-        return vec![accumulator_append_call(lit_str(String::new()), ctx)];
-    };
+    fn fallback_runtime(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
+        let rewritten = args
+            .iter()
+            .map(|a| super::walker::rewrite_helpers_in_expr(a, ctx))
+            .collect();
+        vec![accumulator_append_call(
+            view_helpers_call("radio_button_tag", rewritten),
+            ctx,
+        )]
+    }
+
+    fn is_statically_non_hash(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit {
+                value: Literal::Bool { .. }
+                    | Literal::Nil
+                    | Literal::Int { .. }
+                    | Literal::Float { .. }
+                    | Literal::Str { .. }
+                    | Literal::Sym { .. },
+            } => true,
+            ExprNode::BoolOp { left, right, .. } => {
+                is_statically_non_hash(left) && is_statically_non_hash(right)
+            }
+            ExprNode::Send { method, .. } => {
+                method.as_str().ends_with('?')
+                    || matches!(
+                        method.as_str(),
+                        "==" | "!=" | "<" | "<=" | ">" | ">=" | "!" | "=~" | "!~"
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    fn is_dynamic_arg(e: &Expr) -> bool {
+        matches!(
+            &*e.node,
+            ExprNode::Splat { .. }
+                | ExprNode::KeywordSplat { .. }
+                | ExprNode::ForwardArgs
+                | ExprNode::ForwardKeywords
+                | ExprNode::ForwardKeywordsWithPairs { .. }
+        )
+    }
+
     fn key_of(k: &Expr) -> Option<&str> {
         match &*k.node {
             ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
@@ -1536,61 +1580,219 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
             _ => None,
         }
     }
-    let mut explicit_type: Option<Expr> = None;
-    let mut explicit_name: Option<Expr> = None;
-    let mut explicit_id: Option<Expr> = None;
-    let mut explicit_value: Option<Expr> = None;
-    let mut explicit_checked: Option<Expr> = None;
-    let mut attr_opts: Vec<(Expr, Expr)> = Vec::new();
-    for (k, v) in opts {
-        match key_of(&k) {
-            Some("type") => explicit_type = Some(v),
-            Some("name") => explicit_name = Some(v),
-            Some("id") => explicit_id = Some(v),
-            Some("value") => explicit_value = Some(v),
-            Some("checked") if positional.get(2).is_some() => explicit_checked = Some(v),
-            _ => attr_opts.push((k, v)),
+
+    fn normalize_key(k: &Expr) -> Option<Expr> {
+        match &*k.node {
+            ExprNode::Lit { value: Literal::Sym { .. } } => Some(k.clone()),
+            ExprNode::Lit { value: Literal::Str { value } } => Some(Expr::new(
+                k.span,
+                ExprNode::Lit { value: Literal::Sym { value: Symbol::from(value.as_str()) } },
+            )),
+            _ => None,
+        }
+    }
+
+    fn is_pure_literal(e: &Expr) -> bool {
+        matches!(
+            &*e.node,
+            ExprNode::Lit {
+                value: Literal::Str { .. }
+                    | Literal::Sym { .. }
+                    | Literal::Int { .. }
+                    | Literal::Float { .. }
+                    | Literal::Bool { .. }
+                    | Literal::Nil
+            }
+        )
+    }
+
+    if args.len() < 2 || args.len() > 4 || args.iter().any(is_dynamic_arg) {
+        return fallback_runtime(args, ctx);
+    }
+    if matches!(&*args[0].node, ExprNode::Hash { .. })
+        || matches!(&*args[1].node, ExprNode::Hash { .. })
+    {
+        return fallback_runtime(args, ctx);
+    }
+
+    let name = &args[0];
+    let value_expr = &args[1];
+    let (checked_expr, raw_opts): (Option<&Expr>, &[(Expr, Expr)]) = match args.len() {
+        2 => (None, &[]),
+        3 => match &*args[2].node {
+            ExprNode::Hash { entries, .. } => (None, entries.as_slice()),
+            _ if is_statically_non_hash(&args[2]) => (Some(&args[2]), &[]),
+            _ => return fallback_runtime(args, ctx),
+        },
+        4 => match &*args[3].node {
+            ExprNode::Hash { entries, .. } => (Some(&args[2]), entries.as_slice()),
+            _ => return fallback_runtime(args, ctx),
+        },
+        _ => unreachable!(),
+    };
+
+    // Every option key (and nested data:/aria: key) must be a literal Symbol or
+    // String for compile-time lowering; dynamic keys fall back to the runtime helper.
+    for (k, v) in raw_opts {
+        let Some(k_str) = key_of(k) else {
+            return fallback_runtime(args, ctx);
+        };
+        if matches!(k_str, "data" | "aria") {
+            match &*v.node {
+                ExprNode::Hash { entries, .. } => {
+                    if entries.iter().any(|(dk, _)| key_of(dk).is_none()) {
+                        return fallback_runtime(args, ctx);
+                    }
+                }
+                ExprNode::Lit { value: Literal::Nil } => {}
+                _ => return fallback_runtime(args, ctx),
+            }
         }
     }
 
     let lit_text = |e: &Expr| match &*e.node {
         ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        ExprNode::Lit { value: Literal::Int { value } } => Some(value.to_string()),
+        ExprNode::Lit { value: Literal::Float { value } } => Some(value.to_string()),
+        ExprNode::Lit { value: Literal::Bool { value } } => Some(value.to_string()),
         _ => None,
     };
 
-    let name_lit = lit_text(name);
-    let value_expr = positional.get(1);
-    let value_lit = value_expr.and_then(|v| lit_text(v));
+    let mut used_temps: Vec<String> = Vec::new();
+    let mut fresh = |base: &str| {
+        let mut temp = base.to_string();
+        while ctx.is_local(&temp)
+            || ctx.assigned_locals.contains(&temp)
+            || ctx.nested_assigned_locals.contains(&temp)
+            || used_temps.contains(&temp)
+            || args.iter().any(|e| super::walker::reads_name(e, &temp))
+        {
+            temp.push('_');
+        }
+        used_temps.push(temp.clone());
+        Symbol::from(temp.as_str())
+    };
 
     let mut out: Vec<Expr> = Vec::new();
-    let name_ref: Option<Expr> = if name_lit.is_some() {
-        None
-    } else {
-        let var_name = Symbol::from("rh_radio_name");
+    let bind_temp = |base: &str,
+                     val: Expr,
+                     fresh: &mut dyn FnMut(&str) -> Symbol,
+                     out: &mut Vec<Expr>|
+     -> Expr {
+        let var_name = fresh(base);
         out.push(Expr::new(
             Span::synthetic(),
             ExprNode::Assign {
                 target: crate::expr::LValue::Var { id: VarId(0), name: var_name.clone() },
-                value: to_s((*name).clone()),
+                value: val,
             },
         ));
-        Some(Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: var_name }))
+        Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: var_name })
     };
-    let value_ref: Option<Expr> = match (&value_lit, value_expr) {
-        (None, Some(v)) => {
-            let var_name = Symbol::from("rh_radio_value");
-            out.push(Expr::new(
-                Span::synthetic(),
-                ExprNode::Assign {
-                    target: crate::expr::LValue::Var { id: VarId(0), name: var_name.clone() },
-                    value: to_s((*v).clone()),
-                },
-            ));
-            Some(Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: var_name }))
+
+    // 1. Positional `name` (source order).
+    let name_lit = lit_text(name);
+    let name_is_nil = matches!(&*name.node, ExprNode::Lit { value: Literal::Nil });
+    let name_ref: Option<Expr> = if name_lit.is_some() || name_is_nil {
+        None
+    } else {
+        let rewritten = super::walker::rewrite_helpers_in_expr(name, ctx);
+        Some(bind_temp("rh_radio_name", to_s(rewritten), &mut fresh, &mut out))
+    };
+
+    // 2. Positional `value` (keep raw value so nil omits `value=` while `""` keeps it).
+    let value_lit = lit_text(value_expr);
+    let value_is_nil = matches!(&*value_expr.node, ExprNode::Lit { value: Literal::Nil });
+    let value_ref: Option<Expr> = if value_lit.is_some() || value_is_nil {
+        None
+    } else {
+        let rewritten = super::walker::rewrite_helpers_in_expr(value_expr, ctx);
+        Some(bind_temp("rh_radio_value", rewritten, &mut fresh, &mut out))
+    };
+
+    // 3. Positional `checked` (evaluated before any options hash values).
+    let checked_bound: Option<Expr> = checked_expr.map(|chk| {
+        if is_pure_literal(chk) {
+            chk.clone()
+        } else {
+            let rewritten = super::walker::rewrite_helpers_in_expr(chk, ctx);
+            bind_temp("rh_radio_checked", rewritten, &mut fresh, &mut out)
         }
-        _ => None,
-    };
+    });
+
+    // 4. Options hash entries in source order (normalizing string keys to symbols
+    //    and binding every dynamic option value once before rendering attributes).
+    let mut explicit_type: Option<Expr> = None;
+    let mut explicit_name: Option<Expr> = None;
+    let mut explicit_id: Option<Expr> = None;
+    let mut explicit_value: Option<Expr> = None;
+    let mut explicit_checked: Option<Expr> = None;
+    let mut attr_opts: Vec<(Expr, Expr)> = Vec::new();
+    for (k, v) in raw_opts {
+        let norm_k = normalize_key(k).expect("validated literal key");
+        let k_str = key_of(&norm_k).expect("normalized symbol key");
+        let bound_v = if matches!(k_str, "data" | "aria") {
+            if let ExprNode::Hash { entries, kwargs } = &*v.node {
+                let bound_entries: Vec<(Expr, Expr)> = entries
+                    .iter()
+                    .map(|(dk, dv)| {
+                        let norm_dk = normalize_key(dk).expect("validated inner literal key");
+                        let bv = if is_pure_literal(dv) {
+                            dv.clone()
+                        } else {
+                            let rw = super::walker::rewrite_helpers_in_expr(dv, ctx);
+                            bind_temp("rh_radio_opt", rw, &mut fresh, &mut out)
+                        };
+                        (norm_dk, bv)
+                    })
+                    .collect();
+                Expr::new(
+                    v.span,
+                    ExprNode::Hash { entries: bound_entries, kwargs: *kwargs },
+                )
+            } else {
+                v.clone()
+            }
+        } else if k_str == "class" {
+            if let ExprNode::Array { elements, style } = &*v.node {
+                let bound_elems: Vec<Expr> = elements
+                    .iter()
+                    .map(|el| {
+                        if is_pure_literal(el) {
+                            el.clone()
+                        } else {
+                            let rw = super::walker::rewrite_helpers_in_expr(el, ctx);
+                            bind_temp("rh_radio_opt", rw, &mut fresh, &mut out)
+                        }
+                    })
+                    .collect();
+                Expr::new(
+                    v.span,
+                    ExprNode::Array { elements: bound_elems, style: *style },
+                )
+            } else if is_pure_literal(v) {
+                v.clone()
+            } else {
+                let rw = super::walker::rewrite_helpers_in_expr(v, ctx);
+                bind_temp("rh_radio_opt", rw, &mut fresh, &mut out)
+            }
+        } else if is_pure_literal(v) {
+            v.clone()
+        } else {
+            let rw = super::walker::rewrite_helpers_in_expr(v, ctx);
+            bind_temp("rh_radio_opt", rw, &mut fresh, &mut out)
+        };
+
+        match k_str {
+            "type" => explicit_type = Some(bound_v),
+            "name" => explicit_name = Some(bound_v),
+            "id" => explicit_id = Some(bound_v),
+            "value" => explicit_value = Some(bound_v),
+            "checked" if checked_bound.is_some() => explicit_checked = Some(bound_v),
+            _ => attr_opts.push((norm_k, bound_v)),
+        }
+    }
 
     let push_explicit_attr = |parts: &mut Vec<InterpPart>, attr: &str, v: Expr| {
         if matches!(&*v.node, ExprNode::Lit { value: Literal::Nil }) {
@@ -1616,15 +1818,19 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
     match explicit_name {
         Some(n) => push_explicit_attr(&mut parts, "name", n),
         None => {
-            parts.push(InterpPart::Text { value: " name=\"".to_string() });
-            match (&name_lit, &name_ref) {
-                (Some(lit), _) => parts.push(InterpPart::Text { value: html_escape_static(lit) }),
-                (None, Some(vref)) => parts.push(InterpPart::Expr {
-                    expr: view_helpers_call("html_escape", vec![vref.clone()]),
-                }),
-                (None, None) => {}
+            if !name_is_nil {
+                parts.push(InterpPart::Text { value: " name=\"".to_string() });
+                match (&name_lit, &name_ref) {
+                    (Some(lit), _) => {
+                        parts.push(InterpPart::Text { value: html_escape_static(lit) })
+                    }
+                    (None, Some(vref)) => parts.push(InterpPart::Expr {
+                        expr: view_helpers_call("html_escape", vec![vref.clone()]),
+                    }),
+                    (None, None) => {}
+                }
+                parts.push(InterpPart::Text { value: "\"".to_string() });
             }
-            parts.push(InterpPart::Text { value: "\"".to_string() });
         }
     }
 
@@ -1647,7 +1853,7 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
                     parts.push(InterpPart::Text { value: sanitize_to_id_static(lit) })
                 }
                 (None, Some(vref)) => parts.push(InterpPart::Expr {
-                    expr: view_helpers_call("sanitize_to_id", vec![vref.clone()]),
+                    expr: view_helpers_call("sanitize_to_id", vec![to_s(vref.clone())]),
                 }),
                 (None, None) => {}
             }
@@ -1658,30 +1864,36 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
     match explicit_value {
         Some(v) => push_explicit_attr(&mut parts, "value", v),
         None => {
-            parts.push(InterpPart::Text { value: " value=\"".to_string() });
-            match (&value_lit, &value_ref) {
-                (Some(lit), _) => parts.push(InterpPart::Text { value: html_escape_static(lit) }),
-                (None, Some(vref)) => parts.push(InterpPart::Expr {
-                    expr: view_helpers_call("html_escape", vec![vref.clone()]),
-                }),
-                (None, None) => {}
+            if !value_is_nil {
+                match (&value_lit, &value_ref) {
+                    (Some(lit), _) => {
+                        parts.push(InterpPart::Text {
+                            value: format!(" value=\"{}\"", html_escape_static(lit)),
+                        });
+                    }
+                    (None, Some(vref)) => {
+                        parts.push(InterpPart::Expr {
+                            expr: view_helpers_call("value_attr", vec![vref.clone()]),
+                        });
+                    }
+                    (None, None) => {}
+                }
             }
-            parts.push(InterpPart::Text { value: "\"".to_string() });
         }
     }
 
-    if let Some(checked) = positional.get(2) {
+    if let Some(checked) = checked_bound {
         let cond = match explicit_checked {
             Some(opt_checked) => Expr::new(
                 Span::synthetic(),
                 ExprNode::BoolOp {
                     op: crate::expr::BoolOpKind::Or,
                     surface: crate::expr::BoolOpSurface::default(),
-                    left: (*checked).clone(),
+                    left: checked,
                     right: opt_checked,
                 },
             ),
-            None => (*checked).clone(),
+            None => checked,
         };
         parts.push(InterpPart::Expr {
             expr: Expr::new(

@@ -136,6 +136,7 @@ raise "p_empty_str" unless Inflector.pluralize_formatted_with("2", "item", "") =
 uf = ActionDispatch::Http::UploadedFile.new(+"PK\x03\x04hello", "site.zip", "application/zip")
 tf = uf.tempfile
 uf.read.clear
+raise "upload.read.clear corrupted upload.read" unless uf.read == "PK\x03\x04hello"
 raise "upload.read.clear corrupted tempfile.read" unless tf.read == "PK\x03\x04hello"
 tf.rewind
 raise "missing path" unless File.exist?(tf.path)
@@ -208,5 +209,57 @@ end
     assert!(
         err.contains("`render xml:` with a non-String value is not lowered"),
         "expected render xml non-String diagnostic, got:\n{err}"
+    );
+}
+
+#[test]
+fn boolean_pluralize_counts_emit_valid_rust_without_bool_or_int() {
+    let app = App::new();
+    app.write(
+        "app/controllers/demo_controller.rb",
+        r#"class DemoController < ApplicationController
+  def list
+    @flag = false
+    @count = 2
+  end
+end
+"#,
+    );
+    app.write(
+        "app/views/demo/list.html.erb",
+        "<p><%= pluralize(false, \"person\", \"people\") %> | <%= pluralize(true, \"person\", \"people\") %> | <%= pluralize(@flag, \"person\", \"people\") %> | <%= pluralize(@count, \"person\", \"people\") %></p>\n",
+    );
+    let (ok, err, out) = app.emit("rust");
+    assert!(ok, "rust emit failed:\n{err}");
+    let mut rs_sources = Vec::new();
+    fn collect_rs(dir: &std::path::Path, out: &mut Vec<(PathBuf, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                collect_rs(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push((p.clone(), std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    collect_rs(&out.join("src"), &mut rs_sources);
+    let view_rs = rs_sources
+        .iter()
+        .find(|(p, src)| !p.ends_with("inflector.rs") && src.contains("pluralize_formatted_with"))
+        .map(|(_, src)| src.as_str())
+        .expect("emitted Rust view calling pluralize_formatted_with");
+    assert!(
+        !view_rs.contains("|| 0"),
+        "Rust view must not emit invalid bool || 0:\n{view_rs}"
+    );
+    assert!(
+        view_rs.contains("Inflector::pluralize_count_label("),
+        "Rust view must normalize dynamic count via Inflector::pluralize_count_label:\n{view_rs}"
+    );
+    let inf_rs = std::fs::read_to_string(out.join("src/inflector.rs"))
+        .expect("read emitted src/inflector.rs");
+    assert!(
+        inf_rs.contains("pub fn pluralize_count_label("),
+        "Rust Inflector must define pluralize_count_label:\n{inf_rs}"
     );
 }

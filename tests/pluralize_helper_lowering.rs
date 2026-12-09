@@ -53,7 +53,7 @@ end
 "#,
     );
     assert!(
-        out.contains("Inflector.pluralize_formatted_with((n || 0).to_s, \"person\", \"people\")"),
+        out.contains("Inflector.pluralize_formatted_with(Inflector.pluralize_count_label(n), \"person\", \"people\")"),
         "3-arg pluralize must ground to Inflector.pluralize_formatted_with:\n{out}"
     );
 }
@@ -69,7 +69,7 @@ end
 "#,
     );
     assert!(
-        out.contains("Inflector.pluralize_formatted_with((n || 0).to_s, \"repositório\", \"repositórios\")"),
+        out.contains("Inflector.pluralize_formatted_with(Inflector.pluralize_count_label(n), \"repositório\", \"repositórios\")"),
         "plural: keyword pluralize must ground to Inflector.pluralize_formatted_with:\n{out}"
     );
 }

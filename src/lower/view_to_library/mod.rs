@@ -1926,6 +1926,18 @@ pub(crate) fn insert_framework_stubs(
         ),
     );
     inf.class_methods.insert(
+        Symbol::from("pluralize_count_label"),
+        fn_sig(
+            vec![(
+                Symbol::from("count"),
+                Ty::Union {
+                    variants: vec![Ty::Str, Ty::Int, Ty::Float, Ty::Bool, Ty::Nil].into(),
+                },
+            )],
+            Ty::Str,
+        ),
+    );
+    inf.class_methods.insert(
         Symbol::from("pluralize_formatted_with"),
         fn_sig(
             vec![

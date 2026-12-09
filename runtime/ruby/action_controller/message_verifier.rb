@@ -142,8 +142,7 @@ module ActionController
     # needs no date parser to check one.
     def self.iso8601_ms(t)
       u = t.utc
-      f = u.to_f
-      ms = ((f - f.to_i) * 1000).to_i
+      ms = u.usec / 1000
       format(
         "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
         u.year, u.mon, u.mday, u.hour, u.min, u.sec, ms

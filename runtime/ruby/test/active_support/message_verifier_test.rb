@@ -21,6 +21,9 @@ class ActiveSupportMessageVerifierTest < Minitest::Test
   RAILS_EXPIRES_2100 =
     "eyJfcmFpbHMiOnsiZGF0YSI6WzEsbnVsbCx0cnVlXSwiZXhwIjoiMjEwMC0wMS0wMlQwMzowNDowNS4wMDBaIiwicHVyIjoieCJ9fQ==" \
     "--ec2ae3605d0aa9ee3aaa60447505eed3a6768820"
+  RAILS_EXPIRES_2100_MS =
+    "eyJfcmFpbHMiOnsiZGF0YSI6WzEsbnVsbCx0cnVlXSwiZXhwIjoiMjEwMC0wMS0wMlQwMzowNDowNS4xMjNaIiwicHVyIjoieCJ9fQ==" \
+    "--373a702bc7a512cb43b9ded912e990a58da3e6ee"
   RAILS_EXPIRED_2001 =
     "eyJfcmFpbHMiOnsiZGF0YSI6MSwiZXhwIjoiMjAwMS0wMS0wMlQwMzowNDowNS4wMDBaIiwicHVyIjoieCJ9fQ==" \
     "--8718278b0604a9c61e9e3e4ee5151e9c492f8ffe"
@@ -39,6 +42,7 @@ class ActiveSupportMessageVerifierTest < Minitest::Test
     assert_equal RAILS_INVITATION, verifier.generate(payload, purpose: :invitation)
     assert_equal RAILS_PLAIN, verifier.generate("plain <text>")
     assert_equal RAILS_EXPIRES_2100, verifier.generate([1, nil, true], purpose: "x", expires_at: Time.utc(2100, 1, 2, 3, 4, 5))
+    assert_equal RAILS_EXPIRES_2100_MS, verifier.generate([1, nil, true], purpose: "x", expires_at: Time.utc(2100, 1, 2, 3, 4, 5, 123_000))
     assert_equal RAILS_EXPIRED_2001, verifier.generate(1, purpose: "x", expires_at: Time.utc(2001, 1, 2, 3, 4, 5))
   end
 

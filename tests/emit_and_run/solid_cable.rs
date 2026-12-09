@@ -44,7 +44,7 @@ got_w.close
 raise "the subscriber did not start" unless ready_r.gets == "ready\n"
 
 Broadcasts.set_transport(CableSolid::Transport.new)
-ActionCable.server.broadcast("room_1", { "body" => "<b>hi</b>" })
+ActionCable.server.broadcast(:room_1, { "body" => "<b>hi</b>" })
 Broadcasts::TRANSPORTS[0].broadcast("articles", "<turbo-stream action=\"append\"></turbo-stream>")
 
 lines = []

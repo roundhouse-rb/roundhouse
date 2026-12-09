@@ -157,7 +157,7 @@ pub fn parse_solid(text: &str) -> (Option<CableSolidConfig>, Vec<String>) {
         }
     };
     let polling_interval = duration("polling_interval", 0.1, true);
-    let message_retention = duration("message_retention", 86_400.0, false);
+    let message_retention = duration("message_retention", 86_400.0, true);
     // `options.trim_batch_size.to_i`, 100 below 2.
     let trim_batch_size = match production.get("trim_batch_size") {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
@@ -334,6 +334,9 @@ mod tests {
         let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  polling_interval: 0.seconds\n");
         assert_eq!(config.unwrap().polling_interval, 0.1);
         assert!(warnings[0].contains("polling_interval"), "{warnings:?}");
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  message_retention: 0.seconds\n");
+        assert_eq!(config.unwrap().message_retention, 86_400.0);
+        assert!(warnings[0].contains("message_retention"), "{warnings:?}");
         let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  encrypt: true\n");
         assert!(config.is_none());
         assert!(warnings[0].contains("encrypt"), "{warnings:?}");

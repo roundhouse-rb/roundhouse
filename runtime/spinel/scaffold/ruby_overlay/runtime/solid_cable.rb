@@ -101,7 +101,8 @@ module CableSolid
   # Action Cable's `channel_with_prefix`.
   def self.channel(stream)
     prefix = channel_prefix
-    prefix.empty? ? stream : prefix + ":" + stream
+    name = stream.to_s
+    prefix.empty? ? name : prefix + ":" + name
   end
 
   # The stream a stored channel names, past the prefix; nil for another
@@ -156,24 +157,34 @@ module CableSolid
         "INSERT INTO \"solid_cable_messages\" (\"created_at\", \"channel\", \"payload\", \"channel_hash\") VALUES (?, ?, ?, ?)",
         [timestamp(Time.now), SQLite3::Blob.new(name), SQLite3::Blob.new(message_json), channel_hash(name)]
       )
-      trim(db, 1) if autotrim?
+      inserted_id = db.last_insert_row_id
+      trim(db, 1, inserted_id) if autotrim?
     end
     nil
   end
 
   # `SolidCable::Trimming#trim_batches` and `TrimJob#perform`, inline.
-  def self.trim(db, count)
+  def self.trim(db, count, exclude_from_id = nil)
+    return nil unless message_retention > 0
     per_write = (1 / trim_batch_size.to_f) * TRIM_MULTIPLIER
     batches = (count * per_write).floor
     batches += 1 if rand < count * per_write - batches
     return nil if batches == 0
     cutoff = timestamp(Time.now - message_retention)
     batches.times do
-      db.execute(
-        "DELETE FROM \"solid_cable_messages\" WHERE \"id\" IN (SELECT \"id\" FROM \"solid_cable_messages\" " \
-          "WHERE \"created_at\" < ? ORDER BY \"id\" LIMIT ?)",
-        [cutoff, trim_batch_size]
-      )
+      if exclude_from_id
+        db.execute(
+          "DELETE FROM \"solid_cable_messages\" WHERE \"id\" IN (SELECT \"id\" FROM \"solid_cable_messages\" " \
+            "WHERE \"created_at\" < ? AND \"id\" < ? ORDER BY \"id\" LIMIT ?)",
+          [cutoff, exclude_from_id, trim_batch_size]
+        )
+      else
+        db.execute(
+          "DELETE FROM \"solid_cable_messages\" WHERE \"id\" IN (SELECT \"id\" FROM \"solid_cable_messages\" " \
+            "WHERE \"created_at\" < ? ORDER BY \"id\" LIMIT ?)",
+          [cutoff, trim_batch_size]
+        )
+      end
     end
     nil
   end

@@ -16,7 +16,7 @@ module ActionController
         @_body = plain.to_s
         content_type = "text/plain" if content_type.nil?
       elsif !html.nil?
-        @_body = html.to_s
+        @_body = ActionView::ViewHelpers.html_escape(html.to_s)
         content_type = "text/html" if content_type.nil?
       else
         @_body = body.nil? ? "" : body

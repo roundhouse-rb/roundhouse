@@ -211,3 +211,241 @@ puts "RENDER_OPTIONS_AND_TEMPLATE_LOCALS_OK"
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("RENDER_OPTIONS_AND_TEMPLATE_LOCALS_OK"));
 }
+
+#[test]
+fn non_literal_template_locals_reports_compile_time_diagnostic() {
+    let files: HashMap<PathBuf, Vec<u8>> = [
+        (
+            PathBuf::from("db/schema.rb"),
+            b"ActiveRecord::Schema.define do\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("config/routes.rb"),
+            b"Rails.application.routes.draw { get '/s', to: 'sites#show' }\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/sites/show.html.erb"),
+            b"<%# locals: (slug:) -%>\n<h1><%= slug %></h1>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/sites_controller.rb"),
+            br#"class SitesController < ActionController::Base
+  def show
+    values = { slug: "secret" }
+    render :show, locals: values
+  end
+end
+"#
+            .to_vec(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let mut app = ingest_app_from_tree(files).expect("ingest");
+    let (_, diags) = roundhouse::emit::diagnostics::scope(|| {
+        roundhouse::session::analyze_and_lower(&mut app);
+        let _ = ruby::emit_spinel(&app);
+    });
+    assert!(
+        diags.iter().any(|d| matches!(
+            &d.kind,
+            roundhouse::diagnostic::DiagnosticKind::LowerResidue { reason, .. }
+                if reason.as_str() == "dynamic_template_locals_not_modelled"
+        )),
+        "expected dynamic_template_locals_not_modelled diagnostic, got: {diags:?}"
+    );
+}
+
+#[test]
+fn html_escaping_collisions_eval_order_json_erb_and_root_fallback_run_end_to_end() {
+    let files: HashMap<PathBuf, Vec<u8>> = [
+        (
+            PathBuf::from("db/schema.rb"),
+            b"ActiveRecord::Schema.define do\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("config/routes.rb"),
+            br#"Rails.application.routes.draw do
+  get "/xss", to: "edge#xss"
+  get "/safe_html", to: "edge#safe_html"
+  get "/order", to: "edge#order"
+  get "/keywords", to: "edge#keywords"
+  get "/ivar_vs_local", to: "edge#ivar_vs_local"
+  get "/io_local", to: "edge#io_local"
+  get "/root_fallback", to: "edge#root_fallback"
+  get "/notice_override", to: "edge#notice_override"
+  get "/json_view", to: "edge#json_view"
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/edge/order.html.erb"),
+            b"<%# locals: (a:, z:) -%>\nz=<%= z %>,a=<%= a %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/edge/keywords.html.erb"),
+            b"c1=<%= local_assigns[:class] %>,c2=<%= local_assigns[:class_] %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/edge/ivar_vs_local.html.erb"),
+            b"ivar=<%= @title %>,local=<%= local_assigns[:title] %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/edge/io_local.html.erb"),
+            b"<%# locals: (io:) -%>\nio=<%= io %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/not_found.html.erb"),
+            b"missing=<%= slug %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/edge/notice_override.html.erb"),
+            b"<%# locals: (notice:) -%>\nnotice=<%= notice %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/edge/json_view.json.erb"),
+            b"<%# locals: (slug:) -%>\n{\"slug\":\"<%= slug %>\"}\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/edge_controller.rb"),
+            br#"class EdgeController < ActionController::Base
+  def xss
+    render_opts(html: "<script>alert(1)</script>")
+  end
+
+  def safe_html
+    render_opts(html: "<b>ok</b>".html_safe)
+  end
+
+  def order
+    @seq = 0
+    render :order, layout: false, locals: { z: next_val, a: next_val }
+  end
+
+  def keywords
+    render :keywords, layout: false, locals: { class: "A", class_: "B" }
+  end
+
+  def ivar_vs_local
+    @title = "instance"
+    render :ivar_vs_local, layout: false, locals: { title: "local" }
+  end
+
+  def io_local
+    render :io_local, layout: false, locals: { io: "secret" }
+  end
+
+  def root_fallback
+    render "not_found", layout: false, locals: { slug: "secret" }
+  end
+
+  def notice_override
+    render :notice_override, layout: false, locals: { notice: "local-notice" }
+  end
+
+  def json_view
+    render :json_view, format: :json, layout: false, locals: { slug: "secret" }
+  end
+
+  private
+
+  def render_opts(**options)
+    render(**options)
+  end
+
+  def next_val
+    @seq += 1
+  end
+end
+"#
+            .to_vec(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let src_dir = std::env::temp_dir().join(format!("rh_render_edge_src_{}", std::process::id()));
+    let out_dir = std::env::temp_dir().join(format!("rh_render_edge_out_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&src_dir);
+    let _ = std::fs::remove_dir_all(&out_dir);
+    for (rel, bytes) in &files {
+        let full = src_dir.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, bytes).unwrap();
+    }
+
+    let mut app = ingest_app_from_tree(files).expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+
+    let emitted =
+        roundhouse::project::target_files(&app, &src_dir, roundhouse::project::BuildTarget::Ruby)
+            .expect("target_files");
+    roundhouse::project::write_to_dir(&emitted, &out_dir).expect("write_to_dir");
+
+    let script = r##"
+require_relative "boot"
+require_relative "app/views/edge/order"
+require_relative "app/views/edge/keywords"
+require_relative "app/views/edge/ivar_vs_local"
+require_relative "app/views/edge/io_local"
+require_relative "app/views/not_found"
+require_relative "app/views/edge/notice_override"
+require_relative "app/views/edge/json_view_json"
+require_relative "app/controllers/edge_controller"
+
+def run(action)
+  c = EdgeController.new
+  c.request = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/#{action}" }, {})
+  c.params = {}
+  c.process_action(action)
+  c.response.body.to_s.strip
+end
+
+xss = run(:xss)
+raise "xss not escaped: #{xss.inspect}" unless xss == "&lt;script&gt;alert(1)&lt;/script&gt;"
+
+safe = run(:safe_html)
+raise "safe html escaped: #{safe.inspect}" unless safe == "<b>ok</b>"
+
+order = run(:order)
+raise "eval order wrong: #{order.inspect}" unless order == "z=1,a=2"
+
+kw = run(:keywords)
+raise "keywords wrong: #{kw.inspect}" unless kw == "c1=A,c2=B"
+
+iv = run(:ivar_vs_local)
+raise "ivar_vs_local wrong: #{iv.inspect}" unless iv == "ivar=instance,local=local"
+
+io = run(:io_local)
+raise "io_local wrong: #{io.inspect}" unless io == "io=secret"
+
+root = run(:root_fallback)
+raise "root_fallback wrong: #{root.inspect}" unless root == "missing=secret"
+
+nt = run(:notice_override)
+raise "notice_override wrong: #{nt.inspect}" unless nt == "notice=local-notice"
+
+js = run(:json_view)
+raise "json_view wrong: #{js.inspect}" unless js == '{"slug":"secret"}'
+
+puts "ALL_EDGE_CASES_OK"
+"##;
+
+    let out = std::process::Command::new("ruby")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&out_dir)
+        .output()
+        .expect("run ruby");
+    let _ = std::fs::remove_dir_all(&src_dir);
+    let _ = std::fs::remove_dir_all(&out_dir);
+    assert!(
+        out.status.success(),
+        "ruby script failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ALL_EDGE_CASES_OK"));
+}

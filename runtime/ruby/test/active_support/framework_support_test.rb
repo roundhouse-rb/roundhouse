@@ -17,13 +17,21 @@ class FrameworkSupportTest < Minitest::Test
     ActiveSupport::IsolatedExecutionState["slot"] = "from_str"
     ActiveSupport::IsolatedExecutionState[:slot] = "from_sym"
     utf16_key = "box".encode("UTF-16LE")
+    utf8_key = "\xC3\xA9".dup.force_encoding("UTF-8")
+    latin1_key = "\xC3\xA9".dup.force_encoding("ISO-8859-1")
     ActiveSupport::IsolatedExecutionState[utf16_key] = "from_utf16"
+    ActiveSupport::IsolatedExecutionState[utf8_key] = "from_utf8"
+    ActiveSupport::IsolatedExecutionState[latin1_key] = "from_latin1"
     assert_equal "from_str", ActiveSupport::IsolatedExecutionState["slot"]
     assert_equal "from_sym", ActiveSupport::IsolatedExecutionState[:slot]
     assert_equal "from_utf16", ActiveSupport::IsolatedExecutionState[utf16_key]
+    assert_equal "from_utf8", ActiveSupport::IsolatedExecutionState[utf8_key]
+    assert_equal "from_latin1", ActiveSupport::IsolatedExecutionState[latin1_key]
     assert_nil ActiveSupport::IsolatedExecutionState["box"]
     ActiveSupport::IsolatedExecutionState[:slot] = nil
     ActiveSupport::IsolatedExecutionState[utf16_key] = nil
+    ActiveSupport::IsolatedExecutionState[utf8_key] = nil
+    ActiveSupport::IsolatedExecutionState[latin1_key] = nil
     assert_nil ActiveSupport::IsolatedExecutionState[:slot]
     assert_equal "from_str", ActiveSupport::IsolatedExecutionState["slot"]
   end

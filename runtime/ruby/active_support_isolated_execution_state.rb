@@ -4,20 +4,30 @@
 # inherited by a thread this one starts.
 module ActiveSupport
   module IsolatedExecutionState
-    # Normalize Symbol and String keys onto one tagged binary String namespace
-    # so Spinel's String-keyed Hash never rejects a Symbol key, `:foo` and
-    # `"foo"` stay distinct, and non-UTF-8 String keys (e.g. UTF-16LE) never
-    # raise Encoding::CompatibilityError.
-    def self.normalize_key(key)
-      key.is_a?(Symbol) ? ":".b + key.to_s.b : "s:".b + key.to_s.b
-    end
-
+    # Separate String-keyed buckets under the single thread-local slot so
+    # Spinel's String-keyed Hash never sees a Symbol key, `:foo` and `"foo"`
+    # stay distinct, and String keys preserve native Ruby Hash equality
+    # across encodings (including UTF-16LE and same-byte non-ASCII strings
+    # with different encodings).
     def self.[](key)
-      state[normalize_key(key)]
+      bucket_for(key)[key.to_s]
     end
 
     def self.[]=(key, value)
-      state[normalize_key(key)] = value
+      bucket_for(key)[key.to_s] = value
+    end
+
+    def self.bucket_for(key)
+      bucket(key.is_a?(Symbol) ? "sym" : "str")
+    end
+
+    def self.bucket(kind)
+      buckets = state
+      found = buckets[kind]
+      return found unless found.nil?
+      fresh = {}
+      buckets[kind] = fresh
+      fresh
     end
 
     def self.state

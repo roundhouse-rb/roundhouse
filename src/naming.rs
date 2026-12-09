@@ -58,12 +58,32 @@ pub fn underscore(class_name: &str) -> String {
         .join("/")
 }
 
+/// Effective acronym registrations, applying Rails 8.1's replacement rule:
+/// later registrations with the same lowercase key replace earlier ones.
+fn effective_acronyms() -> Vec<String> {
+    APP_INFLECTIONS.with(|a| {
+        let mut out: Vec<String> = Vec::new();
+        for name in &a.borrow().acronym {
+            let lower = name.to_ascii_lowercase();
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|prev| prev.to_ascii_lowercase() == lower)
+            {
+                *existing = name.clone();
+            } else {
+                out.push(name.clone());
+            }
+        }
+        out
+    })
+}
+
 /// Rails `ActiveSupport::Inflector.underscore` for class/controller paths:
-/// splits acronyms (`SSLErrors` → `ssl_errors`, honoring `APP_INFLECTIONS`
+/// splits acronyms (`RESTful` → `restful`, honoring `APP_INFLECTIONS`
 /// acronyms) and turns `::` into `/` (`Admin::SSLErrors` → `admin/ssl_errors`).
 pub fn rails_underscore(class_name: &str) -> String {
     let class_name = class_name.trim_start_matches("::");
-    let acronyms = APP_INFLECTIONS.with(|a| a.borrow().acronym.clone());
+    let acronyms = effective_acronyms();
     class_name
         .split("::")
         .map(|segment| {

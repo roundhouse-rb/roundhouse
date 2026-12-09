@@ -394,11 +394,16 @@ raise "expected KEY to be evaluated once per request (4 total), got #{BucketsCon
 #[test]
 fn acronym_controller_path_scope_matches_rails_inflection() {
     let inflections = r#"ActiveSupport::Inflector.inflections(:en) do |inflect|
-  inflect.acronym "SSL"
+  inflect.acronym "RESTful"
+end
+"#;
+    let replaced_inflections = r#"ActiveSupport::Inflector.inflections(:en) do |inflect|
+  inflect.acronym "RESTful"
+  inflect.acronym "Restful"
 end
 "#;
     let app_ctrl = "class ApplicationController < ActionController::API\nend\n";
-    let ssl_ctrl = r#"class SSLErrorsController < ApplicationController
+    let restful_ctrl = r#"class RESTfulController < ApplicationController
   rate_limit to: 1, within: 1.minute, scope: controller_path, name: "shared"
 
   def create
@@ -407,7 +412,7 @@ end
 end
 "#;
     let alias_ctrl = r#"class AlertsController < ApplicationController
-  rate_limit to: 1, within: 1.minute, scope: "ssl_errors", name: "shared"
+  rate_limit to: 1, within: 1.minute, scope: "restful", name: "shared"
 
   def create
     head :ok
@@ -415,33 +420,61 @@ end
 end
 "#;
     let routes = r#"Rails.application.routes.draw do
-  post "/ssl_errors", to: "ssl_errors#create"
+  post "/restful", to: "restful#create"
   post "/alerts", to: "alerts#create"
 end
 "#;
-    // Also verify default inflections (without `inflect.acronym "SSL"`) still
-    // split `SSLErrorsController` to `ssl_errors`, not `sslerrors`.
-    let (app, gaps) = ingest_with_gaps(&[
+    // Without `inflect.acronym "RESTful"`, Rails underscores `RESTfulController` to `res_tful`.
+    let (app_unreg, gaps_unreg) = ingest_with_gaps(&[
         ("app/controllers/application_controller.rb", app_ctrl),
-        ("app/controllers/ssl_errors_controller.rb", ssl_ctrl),
+        ("app/controllers/restful_controller.rb", restful_ctrl),
         ("config/routes.rb", routes),
     ]);
-    assert!(!has_rate_limit_gap(&gaps), "unexpected rate_limit gap: {gaps:?}");
-    let ctrl = app.controllers.iter().find(|c| c.name.0.as_str() == "SSLErrorsController").unwrap();
-    let method_body = ctrl
+    assert!(!has_rate_limit_gap(&gaps_unreg), "unexpected rate_limit gap: {gaps_unreg:?}");
+    let ctrl_unreg = app_unreg
+        .controllers
+        .iter()
+        .find(|c| c.name.0.as_str() == "RESTfulController")
+        .unwrap();
+    let body_unreg = ctrl_unreg
         .actions()
         .find(|a| a.name.as_str() == "rate_limit_shared")
         .map(|a| format!("{:?}", a.body))
         .expect("synthesized rate_limit_shared action");
     assert!(
-        method_body.contains("rate-limit:ssl_errors:shared:"),
-        "expected Rails-inflected ssl_errors key, got: {method_body}"
+        body_unreg.contains("rate-limit:res_tful:shared:"),
+        "expected unregistered RESTfulController path res_tful, got: {body_unreg}"
     );
 
+    // When `"Restful"` replaces `"RESTful"`, only `"Restful"` remains active so
+    // `RESTfulController` again underscores to `res_tful` (matching Rails 8.1).
+    let (app_replaced, gaps_replaced) = ingest_with_gaps(&[
+        ("config/initializers/inflections.rb", replaced_inflections),
+        ("app/controllers/application_controller.rb", app_ctrl),
+        ("app/controllers/restful_controller.rb", restful_ctrl),
+        ("config/routes.rb", routes),
+    ]);
+    assert!(!has_rate_limit_gap(&gaps_replaced), "unexpected rate_limit gap: {gaps_replaced:?}");
+    let ctrl_replaced = app_replaced
+        .controllers
+        .iter()
+        .find(|c| c.name.0.as_str() == "RESTfulController")
+        .unwrap();
+    let body_replaced = ctrl_replaced
+        .actions()
+        .find(|a| a.name.as_str() == "rate_limit_shared")
+        .map(|a| format!("{:?}", a.body))
+        .expect("synthesized rate_limit_shared action");
+    assert!(
+        body_replaced.contains("rate-limit:res_tful:shared:"),
+        "expected replaced acronym RESTful->Restful to produce res_tful, got: {body_replaced}"
+    );
+
+    // With `"RESTful"` registered, `RESTfulController` underscores to `"restful"` and shares a budget with scope: "restful".
     emit_and_run::empty_app()
         .write("config/initializers/inflections.rb", inflections)
         .write("app/controllers/application_controller.rb", app_ctrl)
-        .write("app/controllers/ssl_errors_controller.rb", ssl_ctrl)
+        .write("app/controllers/restful_controller.rb", restful_ctrl)
         .write("app/controllers/alerts_controller.rb", alias_ctrl)
         .write("config/routes.rb", routes)
         .run_ruby(
@@ -457,9 +490,138 @@ def post_path(path)
   status
 end
 
-s1 = post_path("/ssl_errors")
+s1 = post_path("/restful")
 s2 = post_path("/alerts")
-raise "expected SSLErrorsController and scope 'ssl_errors' to share one budget [200, 429], got #{[s1, s2].inspect}" unless [s1, s2] == [200, 429]
+raise "expected RESTfulController and scope 'restful' to share one budget [200, 429], got #{[s1, s2].inspect}" unless [s1, s2] == [200, 429]
+"#,
+        )
+        .assert_passes();
+}
+
+#[test]
+fn singleton_prepend_and_rooted_extend_controller_path_overrides_stay_refused() {
+    let app_ctrl = "class ApplicationController < ActionController::API\nend\n";
+    let routes = "Rails.application.routes.draw do\n  post \"/items\", to: \"items#create\"\nend\n";
+
+    // 1. `class << self; prepend PathOverride; end` in a library superclass.
+    let (_app1, gaps1) = ingest_with_gaps(&[
+        ("app/controllers/application_controller.rb", app_ctrl),
+        (
+            "app/lib/path_override.rb",
+            "module PathOverride\n  def controller_path\n    \"custom\"\n  end\nend\n",
+        ),
+        (
+            "app/lib/base_lib_controller.rb",
+            "class BaseLibController < ApplicationController\n  class << self\n    prepend PathOverride\n  end\nend\n",
+        ),
+        (
+            "app/controllers/items_controller.rb",
+            "class ItemsController < BaseLibController\n  rate_limit to: 1, within: 1.minute, scope: controller_path\n  def create; head :ok; end\nend\n",
+        ),
+        ("config/routes.rb", routes),
+    ]);
+    assert!(
+        has_rate_limit_gap(&gaps1),
+        "expected class << self; prepend PathOverride; end to keep scope: controller_path refused"
+    );
+
+    // 2. `extend ::PathOverride` when a benign nested `BaseLibController::PathOverride` also exists.
+    let (_app2, gaps2) = ingest_with_gaps(&[
+        ("app/controllers/application_controller.rb", app_ctrl),
+        (
+            "app/lib/path_override.rb",
+            "module PathOverride\n  def controller_path\n    \"custom\"\n  end\nend\n",
+        ),
+        (
+            "app/lib/base_lib_controller.rb",
+            "class BaseLibController < ApplicationController\n  module PathOverride\n  end\n  extend ::PathOverride\nend\n",
+        ),
+        (
+            "app/controllers/items_controller.rb",
+            "class ItemsController < BaseLibController\n  rate_limit to: 1, within: 1.minute, scope: controller_path\n  def create; head :ok; end\nend\n",
+        ),
+        ("config/routes.rb", routes),
+    ]);
+    assert!(
+        has_rate_limit_gap(&gaps2),
+        "expected extend ::PathOverride (despite benign nested PathOverride) to keep scope: controller_path refused"
+    );
+}
+
+#[test]
+fn nested_arrow_lambda_return_is_portable_and_array_by_keys_join_with_colon() {
+    let app_ctrl = "class ApplicationController < ActionController::API\nend\n";
+    let nested_ctrl = r#"class ItemsController < ApplicationController
+  INNER = -> { (-> { return "acct" }).call }
+  rate_limit to: 1, within: 1.minute, by: INNER, name: "inner"
+
+  def create
+    head :ok
+  end
+end
+"#;
+    let escaping_ctrl = r#"class EscapingController < ApplicationController
+  BAD = -> { [1].each { return "acct" } }
+  rate_limit to: 1, within: 1.minute, by: BAD, name: "bad"
+
+  def create
+    head :ok
+  end
+end
+"#;
+    let routes = "Rails.application.routes.draw do\n  post \"/items\", to: \"items#create\"\n  post \"/escaping\", to: \"escaping#create\"\nend\n";
+    let (_app_ok, gaps_ok) = ingest_with_gaps(&[
+        ("app/controllers/application_controller.rb", app_ctrl),
+        ("app/controllers/items_controller.rb", nested_ctrl),
+        ("config/routes.rb", routes),
+    ]);
+    assert!(
+        !has_rate_limit_gap(&gaps_ok),
+        "expected return inside nested arrow lambda to stay portable, got gaps: {gaps_ok:?}"
+    );
+    let (_app_bad, gaps_bad) = ingest_with_gaps(&[
+        ("app/controllers/application_controller.rb", app_ctrl),
+        ("app/controllers/escaping_controller.rb", escaping_ctrl),
+        ("config/routes.rb", routes),
+    ]);
+    assert!(
+        has_rate_limit_gap(&gaps_bad),
+        "expected return inside ordinary block in handler to remain refused"
+    );
+
+    // Array-valued `by:` key `[["tenant"], "user"]` must match `"tenant:user"` in Rails.
+    let arr_ctrl = r#"class ArrayKeysController < ApplicationController
+  rate_limit to: 1, within: 1.minute, scope: "shared", name: "k", by: -> { [["tenant"], "user"] }
+  def create; head :ok; end
+end
+"#;
+    let str_ctrl = r#"class StringKeysController < ApplicationController
+  rate_limit to: 1, within: 1.minute, scope: "shared", name: "k", by: -> { "tenant:user" }
+  def create; head :ok; end
+end
+"#;
+    let arr_routes = "Rails.application.routes.draw do\n  post \"/arr\", to: \"array_keys#create\"\n  post \"/str\", to: \"string_keys#create\"\nend\n";
+    emit_and_run::empty_app()
+        .write("app/controllers/application_controller.rb", app_ctrl)
+        .write("app/controllers/array_keys_controller.rb", arr_ctrl)
+        .write("app/controllers/string_keys_controller.rb", str_ctrl)
+        .write("config/routes.rb", arr_routes)
+        .run_ruby(
+            r#"
+def post_path(path)
+  status, _h, _b = Main.run_rack({
+    "REQUEST_METHOD" => "POST",
+    "PATH_INFO" => path,
+    "QUERY_STRING" => "",
+    "REMOTE_ADDR" => "10.0.0.1",
+    "rack.input" => StringIO.new(""),
+  })
+  status
+end
+
+s1 = post_path("/arr")
+s2 = post_path("/str")
+raise "expected Array by: key to share bucket with joined String key [200, 429], got #{[s1, s2].inspect}" unless [s1, s2] == [200, 429]
 "#,
         )
         .assert_passes();

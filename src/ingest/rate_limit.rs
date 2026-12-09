@@ -276,6 +276,15 @@ struct StoreReference {
     global: bool,
 }
 
+fn format_const_path(path: &[Symbol]) -> String {
+    let (rooted, parts) = constant_segments(path);
+    if rooted {
+        format!("::{}", parts.join("::"))
+    } else {
+        parts.join("::")
+    }
+}
+
 fn constant_segments(path: &[Symbol]) -> (bool, Vec<&str>) {
     let mut parts: Vec<_> = path.iter().map(Symbol::as_str).collect();
     let mut rooted = false;
@@ -406,22 +415,32 @@ fn controller_defines_controller_path(
                                 }
                             }
                             "prepend" => {
+                                let singleton = expr.decisions & crate::expr::SINGLETON_BODY != 0;
                                 for arg in args {
                                     let ExprNode::Const { path } = &*arg.node else {
                                         return true;
                                     };
-                                    let (_, parts) = constant_segments(path);
-                                    let joined = parts.join("::");
-                                    if joined == "ActiveSupport::Concern" {
+                                    let joined = format_const_path(path);
+                                    if joined.trim_start_matches("::") == "ActiveSupport::Concern" {
                                         continue;
                                     }
                                     let mut visited = std::collections::BTreeSet::new();
-                                    if included_concern_overrides_controller_path(
-                                        &joined,
-                                        Some(controller.name.0.as_str()),
-                                        library_classes,
-                                        &mut visited,
-                                    ) {
+                                    let overrides = if singleton {
+                                        module_defines_instance_controller_path(
+                                            &joined,
+                                            Some(controller.name.0.as_str()),
+                                            library_classes,
+                                            &mut visited,
+                                        )
+                                    } else {
+                                        included_concern_overrides_controller_path(
+                                            &joined,
+                                            Some(controller.name.0.as_str()),
+                                            library_classes,
+                                            &mut visited,
+                                        )
+                                    };
+                                    if overrides {
                                         return true;
                                     }
                                 }
@@ -431,9 +450,8 @@ fn controller_defines_controller_path(
                                     let ExprNode::Const { path } = &*arg.node else {
                                         return true;
                                     };
-                                    let (_, parts) = constant_segments(path);
-                                    let joined = parts.join("::");
-                                    if joined == "ActiveSupport::Concern" {
+                                    let joined = format_const_path(path);
+                                    if joined.trim_start_matches("::") == "ActiveSupport::Concern" {
                                         continue;
                                     }
                                     let mut visited = std::collections::BTreeSet::new();
@@ -535,9 +553,8 @@ fn module_defines_instance_controller_path(
                             let ExprNode::Const { path } = &*arg.node else {
                                 return true;
                             };
-                            let (_, parts) = constant_segments(path);
-                            let joined = parts.join("::");
-                            if joined == "ActiveSupport::Concern" {
+                            let joined = format_const_path(path);
+                            if joined.trim_start_matches("::") == "ActiveSupport::Concern" {
                                 continue;
                             }
                             if module_defines_instance_controller_path(
@@ -667,22 +684,32 @@ fn library_class_overrides_controller_path(
                     }
                 }
                 "prepend" => {
+                    let singleton = expr.decisions & crate::expr::SINGLETON_BODY != 0;
                     for arg in args {
                         let ExprNode::Const { path } = &*arg.node else {
                             return true;
                         };
-                        let (_, parts) = constant_segments(path);
-                        let joined = parts.join("::");
-                        if joined == "ActiveSupport::Concern" {
+                        let joined = format_const_path(path);
+                        if joined.trim_start_matches("::") == "ActiveSupport::Concern" {
                             continue;
                         }
                         let mut visited = std::collections::BTreeSet::new();
-                        if included_concern_overrides_controller_path(
-                            &joined,
-                            Some(class.name.0.as_str()),
-                            library_classes,
-                            &mut visited,
-                        ) {
+                        let overrides = if singleton {
+                            module_defines_instance_controller_path(
+                                &joined,
+                                Some(class.name.0.as_str()),
+                                library_classes,
+                                &mut visited,
+                            )
+                        } else {
+                            included_concern_overrides_controller_path(
+                                &joined,
+                                Some(class.name.0.as_str()),
+                                library_classes,
+                                &mut visited,
+                            )
+                        };
+                        if overrides {
                             return true;
                         }
                     }
@@ -692,9 +719,8 @@ fn library_class_overrides_controller_path(
                         let ExprNode::Const { path } = &*arg.node else {
                             return true;
                         };
-                        let (_, parts) = constant_segments(path);
-                        let joined = parts.join("::");
-                        if joined == "ActiveSupport::Concern" {
+                        let joined = format_const_path(path);
+                        if joined.trim_start_matches("::") == "ActiveSupport::Concern" {
                             continue;
                         }
                         let mut visited = std::collections::BTreeSet::new();
@@ -1620,6 +1646,68 @@ fn lambda_control_flow_is_portable(expr: &Expr, forbid_return: bool, in_inner_bl
             return lambda_control_flow_is_portable(cond, forbid_return, in_inner_block_or_loop)
                 && lambda_control_flow_is_portable(body, forbid_return, true);
         }
+        ExprNode::Send { recv, method, args, block, .. } => {
+            if let Some(r) = recv
+                && !lambda_control_flow_is_portable(r, forbid_return, in_inner_block_or_loop)
+            {
+                return false;
+            }
+            for a in args {
+                if !lambda_control_flow_is_portable(a, forbid_return, in_inner_block_or_loop) {
+                    return false;
+                }
+            }
+            if let Some(b) = block {
+                let preserved_lambda = matches!(b.hint(), Some(crate::expr::IrHint::StrictLambdaBlock))
+                    || (method.as_str() == "lambda"
+                        && args.is_empty()
+                        && recv.as_ref().is_none_or(|r| {
+                            matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Kernel"))
+                        }));
+                if preserved_lambda {
+                    return lambda_control_flow_is_portable(b, forbid_return, in_inner_block_or_loop);
+                }
+                if let ExprNode::Lambda { extra_params, body, .. } = &*b.node {
+                    for p in extra_params {
+                        if let Some(default) = &p.default
+                            && !lambda_control_flow_is_portable(default, forbid_return, in_inner_block_or_loop)
+                        {
+                            return false;
+                        }
+                    }
+                    return lambda_control_flow_is_portable(body, forbid_return, true);
+                }
+                return lambda_control_flow_is_portable(b, forbid_return, true);
+            }
+            return true;
+        }
+        ExprNode::Apply { fun, args, block } => {
+            if !lambda_control_flow_is_portable(fun, forbid_return, in_inner_block_or_loop) {
+                return false;
+            }
+            for a in args {
+                if !lambda_control_flow_is_portable(a, forbid_return, in_inner_block_or_loop) {
+                    return false;
+                }
+            }
+            if let Some(b) = block {
+                if matches!(b.hint(), Some(crate::expr::IrHint::StrictLambdaBlock)) {
+                    return lambda_control_flow_is_portable(b, forbid_return, in_inner_block_or_loop);
+                }
+                if let ExprNode::Lambda { extra_params, body, .. } = &*b.node {
+                    for p in extra_params {
+                        if let Some(default) = &p.default
+                            && !lambda_control_flow_is_portable(default, forbid_return, in_inner_block_or_loop)
+                        {
+                            return false;
+                        }
+                    }
+                    return lambda_control_flow_is_portable(body, forbid_return, true);
+                }
+                return lambda_control_flow_is_portable(b, forbid_return, true);
+            }
+            return true;
+        }
         ExprNode::Lambda { extra_params, body, .. } => {
             for p in extra_params {
                 if let Some(default) = &p.default
@@ -1628,7 +1716,9 @@ fn lambda_control_flow_is_portable(expr: &Expr, forbid_return: bool, in_inner_bl
                     return false;
                 }
             }
-            return lambda_control_flow_is_portable(body, forbid_return, true);
+            // A standalone stabby lambda (`-> { return ... }`) keeps its own
+            // return target even after the outer handler wrapper is removed.
+            return lambda_control_flow_is_portable(body, false, true);
         }
         _ => {}
     }
@@ -1741,45 +1831,71 @@ fn lambda_is_portable(
             ExprNode::Defined { operand } => {
                 return check(operand, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop);
             }
-            ExprNode::Lambda {
-                params,
-                rest_param,
-                extra_params,
-                block_param,
-                block_locals,
-                body,
-                ..
-            } => {
-                for p in extra_params {
-                    if let Some(default) = &p.default {
-                        if !check(default, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop) {
-                            return false;
-                        }
+            ExprNode::Send { recv, method, args, block, .. } => {
+                if let Some(r) = recv
+                    && !check(r, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop)
+                {
+                    return false;
+                }
+                for a in args {
+                    if !check(a, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop) {
+                        return false;
                     }
                 }
-                let mut inner_bound = bound.clone();
-                let mut inner_captured_outer = captured_outer.clone();
-                let mut shadowed = std::collections::BTreeSet::new();
-                shadowed.extend(params.iter().cloned());
-                shadowed.extend(rest_param.iter().cloned());
-                shadowed.extend(extra_params.iter().map(|p| p.name.clone()));
-                shadowed.extend(block_param.iter().cloned());
-                shadowed.extend(block_locals.iter().cloned());
-                for name in &shadowed {
-                    inner_captured_outer.remove(name);
-                    inner_bound.insert(name.clone());
+                if let Some(b) = block {
+                    let preserved_lambda = matches!(b.hint(), Some(crate::expr::IrHint::StrictLambdaBlock))
+                        || (method.as_str() == "lambda"
+                            && args.is_empty()
+                            && recv.as_ref().is_none_or(|r| {
+                                matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Kernel"))
+                            }));
+                    return check_lambda_or_block(
+                        b,
+                        bound,
+                        captured_outer,
+                        same_owner,
+                        forbid_return,
+                        in_inner_block_or_loop,
+                        preserved_lambda,
+                    );
                 }
-                let mut nested_locals = std::collections::BTreeSet::new();
-                collect_scope_locals(body, &mut nested_locals);
-                for name in nested_locals {
-                    if !inner_captured_outer.contains(&name) {
-                        inner_bound.insert(name);
+                return true;
+            }
+            ExprNode::Apply { fun, args, block } => {
+                if !check(fun, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop) {
+                    return false;
+                }
+                for a in args {
+                    if !check(a, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop) {
+                        return false;
                     }
                 }
-                // `return` inside a nested block still returns from the enclosing
-                // lambda/method in Ruby, so propagate `forbid_return`, while
-                // `next`/`break`/`redo` target this preserved inner block.
-                return check(body, &inner_bound, &inner_captured_outer, same_owner, forbid_return, true);
+                if let Some(b) = block {
+                    let preserved_lambda = matches!(b.hint(), Some(crate::expr::IrHint::StrictLambdaBlock));
+                    return check_lambda_or_block(
+                        b,
+                        bound,
+                        captured_outer,
+                        same_owner,
+                        forbid_return,
+                        in_inner_block_or_loop,
+                        preserved_lambda,
+                    );
+                }
+                return true;
+            }
+            ExprNode::Lambda { .. } => {
+                // A standalone stabby lambda (`-> { return ... }`) keeps its own
+                // return target even after the outer handler wrapper is removed.
+                return check_lambda_or_block(
+                    expr,
+                    bound,
+                    captured_outer,
+                    same_owner,
+                    forbid_return,
+                    in_inner_block_or_loop,
+                    true,
+                );
             }
             _ => {}
         }
@@ -1788,6 +1904,59 @@ fn lambda_is_portable(
             ok &= check(child, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop);
         });
         ok
+    }
+
+    fn check_lambda_or_block(
+        expr: &Expr,
+        bound: &std::collections::BTreeSet<Symbol>,
+        captured_outer: &std::collections::BTreeSet<Symbol>,
+        same_owner: bool,
+        forbid_return: bool,
+        in_inner_block_or_loop: bool,
+        preserved_lambda: bool,
+    ) -> bool {
+        let ExprNode::Lambda {
+            params,
+            rest_param,
+            extra_params,
+            block_param,
+            block_locals,
+            body,
+            ..
+        } = &*expr.node
+        else {
+            return check(expr, bound, captured_outer, same_owner, forbid_return, true);
+        };
+        for p in extra_params {
+            if let Some(default) = &p.default {
+                if !check(default, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop) {
+                    return false;
+                }
+            }
+        }
+        let mut inner_bound = bound.clone();
+        let mut inner_captured_outer = captured_outer.clone();
+        let mut shadowed = std::collections::BTreeSet::new();
+        shadowed.extend(params.iter().cloned());
+        shadowed.extend(rest_param.iter().cloned());
+        shadowed.extend(extra_params.iter().map(|p| p.name.clone()));
+        shadowed.extend(block_param.iter().cloned());
+        shadowed.extend(block_locals.iter().cloned());
+        for name in &shadowed {
+            inner_captured_outer.remove(name);
+            inner_bound.insert(name.clone());
+        }
+        let mut nested_locals = std::collections::BTreeSet::new();
+        collect_scope_locals(body, &mut nested_locals);
+        for name in nested_locals {
+            if !inner_captured_outer.contains(&name) {
+                inner_bound.insert(name);
+            }
+        }
+        // A preserved lambda (`-> { ... }` / `lambda { ... }`) retains its own
+        // `return` boundary, whereas an ordinary block propagates `forbid_return`.
+        let body_forbid_return = if preserved_lambda { false } else { forbid_return };
+        check(body, &inner_bound, &inner_captured_outer, same_owner, body_forbid_return, true)
     }
 
     // Any local declared in the enclosing class/module body is captured if
@@ -2159,7 +2328,7 @@ fn limit_from_call(
                 }
             };
             let prelude = format!(
-                "    __rh_rl_by = ({by})\n    __rh_rl_key = __rh_rl_by.nil? ? {prefix_no_colon} : {prefix_with_colon} + __rh_rl_by.to_s"
+                "    __rh_rl_by = ({by})\n    __rh_rl_key = __rh_rl_by.nil? ? {prefix_no_colon} : {prefix_with_colon} + (__rh_rl_by.is_a?(Array) ? __rh_rl_by.join(\":\") : __rh_rl_by.to_s)"
             );
             (Some(prelude), "__rh_rl_key".to_string())
         }

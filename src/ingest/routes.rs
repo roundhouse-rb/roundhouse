@@ -1492,10 +1492,36 @@ fn ingest_route_stmts<'pr>(
             if let Some(block_node) = call.block() {
                 if let Some(block) = block_node.as_block_node() {
                     if let Some(inner_body) = block.body() {
-                        let mask = (method == "constraints").then(|| call.arguments().map_or(Some(IndexMap::new()), |a| {
-                            let plain = a.arguments().iter().all(|arg| arg.as_keyword_hash_node().map(|h| h.elements().iter().collect::<Vec<_>>()).or_else(|| arg.as_hash_node().map(|h| h.elements().iter().collect())).is_some_and(|els| els.iter().all(|el| el.as_assoc_node().and_then(|x| symbol_value(&x.key())).is_some())));
-                            plain.then(|| block_constraints_hash(&a, file).ok().unwrap_or_default().into_iter().map(|(k, v)| (k, Some(v))).collect())
-                        })).unwrap_or_else(|| Some(IndexMap::new()));
+                        // Evaluate `constraints(...)` arguments ONCE before
+                        // walking the block body so a reassignment inside the
+                        // block (`re = /[0-9]+/`) cannot retroactively alter
+                        // the block's captured constraint or suppress an error.
+                        let captured_constraints = (method == "constraints").then(|| {
+                            call.arguments().map(|a| {
+                                let plain = a.arguments().iter().all(|arg| {
+                                    arg.as_keyword_hash_node()
+                                        .map(|h| h.elements().iter().collect::<Vec<_>>())
+                                        .or_else(|| arg.as_hash_node().map(|h| h.elements().iter().collect()))
+                                        .is_some_and(|els| {
+                                            els.iter().all(|el| {
+                                                el.as_assoc_node().and_then(|x| symbol_value(&x.key())).is_some()
+                                            })
+                                        })
+                                });
+                                let eval_res = block_constraints_hash(&a, file)
+                                    .and_then(|c| block_request_guard(&a, file).map(|g| (c, g)));
+                                (plain, eval_res)
+                            })
+                        });
+                        let mask = match &captured_constraints {
+                            None | Some(None) => Some(IndexMap::new()),
+                            Some(Some((plain, eval_res))) => plain.then(|| {
+                                eval_res
+                                    .as_ref()
+                                    .map(|(c, _)| c.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect())
+                                    .unwrap_or_default()
+                            }),
+                        };
                         let mut inner = cx.push_scope_constraints(true, mask, || cx.with_mount_scope(cx.mount_scope_depth.get() + 1, || {
                             ingest_route_body(inner_body, file, parent, cx)
                         }))?;
@@ -1520,22 +1546,20 @@ fn ingest_route_stmts<'pr>(
                         // Survey recovery matches the per-entry path below:
                         // record the gap, drop THIS block's children, keep
                         // sibling routes outside the block.
-                        if method == "constraints" {
-                            match call.arguments() {
+                        if let Some(captured) = captured_constraints {
+                            match captured {
                                 None => entries.extend(inner),
-                                Some(args) => match block_constraints_hash(&args, file).and_then(|c| block_request_guard(&args, file).map(|g| (c, g))) {
-                                    Ok((block_constraints, guard)) => {
-                                        merge_outer_constraints(&mut inner, &block_constraints);
-                                        match guard {
-                                            Some(guard) => entries.push(RouteSpec::Guarded { guard, entries: inner }),
-                                            None => entries.extend(inner),
-                                        }
+                                Some((_, Ok((block_constraints, guard)))) => {
+                                    merge_outer_constraints(&mut inner, &block_constraints);
+                                    match guard {
+                                        Some(guard) => entries.push(RouteSpec::Guarded { guard, entries: inner }),
+                                        None => entries.extend(inner),
                                     }
-                                    Err(err) if super::survey::is_active() => {
-                                        super::survey::record(&err);
-                                    }
-                                    Err(err) => return Err(err),
-                                },
+                                }
+                                Some((_, Err(err))) if super::survey::is_active() => {
+                                    super::survey::record(&err);
+                                }
+                                Some((_, Err(err))) => return Err(err),
                             }
                         } else {
                             entries.extend(inner);
@@ -3586,12 +3610,21 @@ mod eval {
 
     use crate::ingest::util::{constant_id_str, flatten_statements};
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) enum HashKey {
+        Str(String),
+        Sym(String),
+        Int(i64),
+        Bool(bool),
+        Nil,
+    }
+
     #[derive(Clone, Debug)]
     pub(super) enum RVal {
         Str(String),
         Sym(String),
         Nil,
-        Hash(Vec<(String, RVal)>),
+        Hash(Vec<(HashKey, RVal)>),
         /// `%w[welcome editor_guide]`, and a local or `.freeze` of one: what a route loop walks.
         List(Vec<RVal>),
         /// `each_with_index`'s index.
@@ -3676,6 +3709,17 @@ mod eval {
 
     fn lookup(name: &str) -> Option<RVal> {
         FRAMES.with(|f| f.borrow().last().and_then(|top| top.get(name).cloned()))
+    }
+
+    fn hash_key(v: &RVal) -> Option<HashKey> {
+        match v {
+            RVal::Str(s) => Some(HashKey::Str(s.clone())),
+            RVal::Sym(s) => Some(HashKey::Sym(s.clone())),
+            RVal::Int(i) => Some(HashKey::Int(*i)),
+            RVal::Bool(b) => Some(HashKey::Bool(*b)),
+            RVal::Nil => Some(HashKey::Nil),
+            _ => None,
+        }
     }
 
     fn text(v: &RVal) -> Option<String> {
@@ -3782,12 +3826,12 @@ mod eval {
             if constant_id_str(&call.name()) == "[]" {
                 let recv = value(&call.receiver()?)?;
                 let args = call.arguments()?;
-                let key = value(&args.arguments().iter().next()?)?;
-                let key = text(&key)?;
+                let key = hash_key(&value(&args.arguments().iter().next()?)?)?;
                 return match recv {
                     RVal::Hash(pairs) => Some(
                         pairs
                             .into_iter()
+                            .rev()
                             .find(|(k, _)| *k == key)
                             .map(|(_, v)| v)
                             .unwrap_or(RVal::Nil),
@@ -3811,7 +3855,7 @@ mod eval {
         let mut out = Vec::new();
         for el in elements {
             let assoc = el.as_assoc_node()?;
-            let key = text(&value(&assoc.key())?)?;
+            let key = hash_key(&value(&assoc.key())?)?;
             out.push((key, value(&assoc.value()).unwrap_or(RVal::Unknown)));
         }
         Some(RVal::Hash(out))

@@ -83,6 +83,16 @@ const ROUTES: &str = r#"Rails.application.routes.draw do
     get "sites", to: "sites#index", as: :sites
   end
 
+  reassigned_re = /[a-z]+/
+  constraints(id: reassigned_re) do
+    reassigned_re = /[0-9]+/
+    get "reassigned_tags/:id", to: "tags#show"
+  end
+
+  patterns = { "slug" => /[a-z]+/, slug: /[0-9]+/ }
+  get "sym_tags/:id", to: "tags#show", constraints: { id: patterns[:slug] }
+  get "str_tags/:id", to: "tags#show", constraints: { id: patterns["slug"] }
+
   get "helpers_probe", to: "sites#helpers"
   get ":slug(/*path)", to: "sites#show", constraints: { slug: slug_format }, format: false
 end
@@ -104,6 +114,12 @@ fn local_regex_constraints_and_namespace_defaults_dispatch_and_build_helpers() {
         ("GET", "/codes/bad/ping", "200|show:codes:bad/ping"),
         ("GET", "/tags/ruby", "200|tag:ruby"),
         ("GET", "/tags/42", "200|show:tags:42"),
+        ("GET", "/reassigned_tags/ruby", "200|tag:ruby"),
+        ("GET", "/reassigned_tags/42", "404|"),
+        ("GET", "/sym_tags/42", "200|tag:42"),
+        ("GET", "/sym_tags/ruby", "404|"),
+        ("GET", "/str_tags/ruby", "200|tag:ruby"),
+        ("GET", "/str_tags/42", "404|"),
         ("PUT", "/api/sites/demo", "200|json:demo:json"),
         ("PUT", "/api/sites/demo.html", "200|html:demo:html"),
         ("PUT", "/api/sites/UPPER", "404|"),
@@ -178,6 +194,12 @@ fn local_regex_with_modifiers_or_reassigned_dynamic_value_stays_refused() {
     .expect_err("reassigned dynamic local is not carried");
     assert!(err.to_string().contains("is not a literal regex or a plain name"), "{err}");
 
+    let err = ingest_routes(
+        "Rails.application.routes.draw do\n  re = /[a-z]+/i\n  constraints(id: re) do\n    re = /[0-9]+/\n    get \"tags/:id\", to: \"sites#show\"\n  end\nend\n",
+    )
+    .expect_err("modifier error on constraints block must not be lost when body reassigns local");
+    assert!(err.to_string().contains("regex modifiers"), "{err}");
+
     let app = ingest_routes(
         "Rails.application.routes.draw do\n  re = /[a-z]+/i\n  scope \"codes/:code\", code: re do\n    get \"ping\", to: \"sites#show\"\n  end\nend\n",
     )
@@ -187,6 +209,12 @@ fn local_regex_with_modifiers_or_reassigned_dynamic_value_stays_refused() {
         diags.iter().any(|d| d.contains("route defaults") && d.contains("error[unsupported]")),
         "expected modifier-bearing bare-key scope local regex refused, got {diags:#?}"
     );
+
+    let err = ingest_routes(
+        "Rails.application.routes.draw do\n  patterns = { \"slug\" => /[a-z]+/ }\n  get \"tags/:id\", to: \"sites#show\", constraints: { id: patterns[:slug] }\nend\n",
+    )
+    .expect_err("symbol lookup against string-keyed hash must return nil and stay refused");
+    assert!(err.to_string().contains("is not a literal regex or a plain name"), "{err}");
 
     let app = ingest_routes(
         "Rails.application.routes.draw do\n  re = /(?!admin)[a-z]+/\n  scope \"codes/:code\", code: re do\n    get \"ping\", to: \"sites#show\"\n  end\nend\n",

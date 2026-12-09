@@ -3705,8 +3705,8 @@ end
     // `def self.included(base); base.class_eval { include X }; end` mixes X
     // into every includer: written into each of them first, so the splices
     // below carry X's own block and class methods there.
-    super::included_hook_includes::carry(&mut app);
-    super::library_concern_items::splice(&mut app);
+    let hook_include_origins = super::included_hook_includes::carry(&mut app);
+    super::library_concern_items::splice(&mut app, &hook_include_origins);
     super::thread_mattr::lower_thread_mattr(&mut app);
     // Alba declarations become ordinary property-reading methods before
     // inference; validate complete original resource bodies, not just IR.
@@ -5198,7 +5198,8 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
                     }
                 }
             }
-            let items: Vec<ModelBodyItem> = fresh
+            let splice_order: &[crate::ident::ClassId] = if prepended { &fresh } else { &seed_order };
+            let items: Vec<ModelBodyItem> = splice_order
                 .iter()
                 .flat_map(|id| {
                     // The module's unconditional items with the guarded

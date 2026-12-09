@@ -128,6 +128,12 @@ pub const INHERITED_CLASS_BODY: u64 = 1 << 52;
 /// the lowering to apply and the analyzer to enforce.
 pub const INHERITED_VISIBILITY: u64 = 1 << 20;
 
+/// A library class's direct local named visibility marker (`public :token`,
+/// `private :token`, …) carried transiently so `library_concern_items::splice`
+/// can evaluate it in source order alongside concern hook visibility markers,
+/// then stripped before emission.
+pub const LOCAL_VISIBILITY_MARKER: u64 = 1 << 32;
+
 /// `time_calendar` renamed a zero-arg `iso8601` to `to_rfc3339`. Later
 /// re-analysis can widen the receiver (`minimum(:col) || Time.utc`), so
 /// emitters cannot rediscover the rename from the type alone. Ruby prints

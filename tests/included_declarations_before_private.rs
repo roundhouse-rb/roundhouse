@@ -3,8 +3,10 @@
 //! methods defined after it, so those declarations keep their own
 //! visibility, and the block is ingested as Rails runs it.
 //!
-//! A declaration after a marker, or a named marker, still refuses the
-//! block: there, a generated method's visibility depends on the marker.
+//! A declaration after a bare marker still refuses the block: there, a
+//! generated method's visibility depends on the bare marker's scope. A
+//! direct named marker (`private :items`) is carried onto every includer
+//! and applied to the generated method.
 //!
 //! Expected values are Rails 8.1.4's (activerecord 8.1.4, oracle
 //! `rails-oracle.rb`).
@@ -96,10 +98,25 @@ fn a_declaration_after_a_bare_private_stays_rejected() {
     assert!(format!("{err:?}").contains("not modeled"), "{err:?}");
 }
 
-/// A named marker reaches a method generated before it.
+/// A direct named marker reaches a method generated before it and is carried
+/// onto every includer so the generated association reader becomes private.
 #[test]
-fn a_named_private_of_a_generated_method_stays_rejected() {
-    let err = ingest("    has_many :items\n    private :items\n")
-        .expect_err("`private :items` of an association reader stays rejected");
-    assert!(format!("{err:?}").contains("not modeled"), "{err:?}");
+fn a_named_private_of_a_generated_method_is_carried_to_includers() {
+    let make = || {
+        emit_and_run::empty_app()
+            .write("db/schema.rb", SCHEMA)
+            .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+            .write("app/models/item.rb", "class Item < ApplicationRecord\n  belongs_to :widget\nend\n")
+            .write("app/models/widget.rb", WIDGET)
+            .write("app/models/concerns/labelled.rb", &labelled("    has_many :items\n    private :items\n"))
+    };
+    let (emitted, errors) = make().emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:?}");
+    let widget = std::fs::read_to_string(emitted.join("app/models/widget.rb")).expect("read widget.rb");
+    assert!(widget.contains("private :items"), "emitted Widget must mark `items` private:\n{widget}");
+    let run = make().run_ruby(
+        "raise 'items should be private' unless Widget.private_method_defined?(:items)\nputs 'named private ok'\n",
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("named private ok"), "{}", run.stdout);
 }

@@ -417,3 +417,208 @@ end
         "emitted BaseGadget ancestor must remain public:\n{base_rb}"
     );
 }
+
+#[test]
+fn included_do_visibility_second_round_regressions() {
+    use roundhouse::analyze::{diagnose, Analyzer, DiagnosticKind};
+    use roundhouse::emit::ruby;
+
+    let schema = r#"ActiveRecord::Schema.define do
+  create_table "gadgets", force: :cascade do |t|
+    t.integer "status"
+  end
+  create_table "parts", force: :cascade do |t|
+    t.integer "gadget_id"
+  end
+end
+"#;
+
+    let app_tree = tree(&[
+        ("db/schema.rb", schema),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n"),
+        ("app/models/part.rb", "class Part < ApplicationRecord\n  belongs_to :gadget\nend\n"),
+        (
+            "app/lib/hide_token.rb",
+            "module HideToken\n  extend ActiveSupport::Concern\n  included do\n    private :token\n  end\nend\n",
+        ),
+        (
+            "app/lib/show_token.rb",
+            "module ShowToken\n  extend ActiveSupport::Concern\n  included do\n    public :token\n  end\nend\n",
+        ),
+        // [12] Plain module whose self.included hook includes HideToken
+        (
+            "app/lib/loader.rb",
+            "module Loader\n  def self.included(base)\n    base.include(HideToken)\n  end\nend\n",
+        ),
+        // [13] Concern declaring module-body dependency `include HideToken`
+        (
+            "app/lib/outer_concern.rb",
+            "module OuterConcern\n  extend ActiveSupport::Concern\n  include HideToken\n  included do\n    def extra\n      1\n    end\n  end\nend\n",
+        ),
+        // [11] Mixed visibility marker: `helper` resolved public, only `base_helper` carried
+        (
+            "app/lib/mixed_marker.rb",
+            "module MixedMarker\n  extend ActiveSupport::Concern\n  included do\n    def helper\n      1\n    end\n    private :helper, :base_helper\n    public :helper\n  end\nend\n",
+        ),
+        // [10] Class-method visibility narrowing observed by class-body constants
+        (
+            "app/lib/hide_build.rb",
+            "module HideBuild\n  extend ActiveSupport::Concern\n  included do\n    private_class_method :build\n  end\nend\n",
+        ),
+        (
+            "app/lib/base_builder.rb",
+            "class BaseBuilder\n  def self.build\n    1\n  end\nend\n",
+        ),
+        (
+            "app/lib/sub_builder.rb",
+            "class SubBuilder < BaseBuilder\n  BEFORE = respond_to?(:build)\n  include HideBuild\n  HAS_BUILD = respond_to?(:build)\nend\n",
+        ),
+        // [14] Reopened subclass: superclass already included HideToken
+        (
+            "app/lib/parent_tool.rb",
+            "class ParentTool\n  include HideToken\nend\n",
+        ),
+        (
+            "app/lib/a_reopened_child.rb",
+            "class ReopenedChild < ParentTool\nend\n",
+        ),
+        (
+            "app/lib/b_reopened_child.rb",
+            "class ReopenedChild\n  def token\n    \"public\"\n  end\n  include HideToken\nend\n",
+        ),
+        // [12] Synthetic include from Loader stays at Loader's position (after ShowToken)
+        (
+            "app/lib/hook_order_tool.rb",
+            "class HookOrderTool\n  def token\n    \"x\"\n  end\n  include ShowToken\n  include Loader\nend\n",
+        ),
+        // [13] Module-body dependency HideToken runs when OuterConcern is included
+        (
+            "app/lib/dep_tool.rb",
+            "class DepTool\n  def token\n    \"x\"\n  end\n  include OuterConcern\nend\n",
+        ),
+        // [15] Local `public :token` after `include HideToken` on a library class
+        (
+            "app/lib/override_tool.rb",
+            "class OverrideTool\n  def token\n    \"x\"\n  end\n  include HideToken\n  public :token\nend\n",
+        ),
+        // [16] Deferred concern association constant defined AFTER `included do`
+        (
+            "app/models/concerns/deferred_assoc.rb",
+            "module DeferredAssoc\n  extend ActiveSupport::Concern\n  included do\n    has_many ASSOCIATION_NAME, class_name: \"Part\"\n  end\n  ASSOCIATION_NAME = :parts\nend\n",
+        ),
+        // [17] HideActive concern + enum after/before include
+        (
+            "app/models/concerns/hide_active.rb",
+            "module HideActive\n  extend ActiveSupport::Concern\n  included do\n    private :active?\n  end\nend\n",
+        ),
+        (
+            "app/models/base_gadget.rb",
+            "class BaseGadget < ApplicationRecord\n  self.abstract_class = true\n  def base_helper\n    \"b\"\n  end\n  def active?\n    false\n  end\nend\n",
+        ),
+        // [8] Model `include HideToken, ShowToken`: ShowToken first, HideToken last -> private
+        (
+            "app/models/ordered_model.rb",
+            "class OrderedModel < BaseGadget\n  self.table_name = \"gadgets\"\n  def token\n    \"m\"\n  end\n  include HideToken, ShowToken\nend\n",
+        ),
+        // [9] Model local `public :token` after `include HideToken` -> public
+        (
+            "app/models/override_model.rb",
+            "class OverrideModel < BaseGadget\n  self.table_name = \"gadgets\"\n  def token\n    \"m\"\n  end\n  include HideToken\n  public :token\nend\n",
+        ),
+        // [11] & [16] Mixed marker + deferred association constant
+        (
+            "app/models/mixed_model.rb",
+            "class MixedModel < BaseGadget\n  self.table_name = \"gadgets\"\n  include MixedMarker\n  include DeferredAssoc\nend\n",
+        ),
+        // [17a] Enum AFTER include HideActive -> active? stays public
+        (
+            "app/models/enum_after_model.rb",
+            "class EnumAfterModel < BaseGadget\n  self.table_name = \"gadgets\"\n  include HideActive\n  enum :status, %i[active]\nend\n",
+        ),
+        // [17b] Enum BEFORE include HideActive -> active? becomes private
+        (
+            "app/models/enum_before_model.rb",
+            "class EnumBeforeModel < BaseGadget\n  self.table_name = \"gadgets\"\n  enum :status, %i[active]\n  include HideActive\nend\n",
+        ),
+        (
+            "app/lib/probe2.rb",
+            concat!(
+                "class Probe2\n",
+                "  #: (OrderedModel, OverrideModel, MixedModel, EnumAfterModel, EnumBeforeModel, HookOrderTool, DepTool, ReopenedChild, OverrideTool) -> void\n",
+                "  def check(ord_m, ovr_m, mix_m, enum_after, enum_before, hook_t, dep_t, reop_c, ovr_t)\n",
+                "    ord_m.token\n",
+                "    ovr_m.token\n",
+                "    mix_m.helper\n",
+                "    mix_m.base_helper\n",
+                "    enum_after.active?\n",
+                "    enum_before.active?\n",
+                "    hook_t.token\n",
+                "    dep_t.token\n",
+                "    reop_c.token\n",
+                "    ovr_t.token\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+    ]);
+
+    let mut app = ingest_app_from_tree(app_tree).expect("ingest second-round regressions");
+
+    // [16] Deferred constant association resolved
+    let mixed_model = app.models.iter().find(|m| m.name.0.as_str() == "MixedModel").expect("MixedModel");
+    assert!(
+        mixed_model.associations().any(|a| a.name().as_str() == "parts"),
+        "[16] deferred ASSOCIATION_NAME = :parts after included do must resolve"
+    );
+
+    Analyzer::new(&app).analyze(&mut app);
+    let diags = diagnose(&app);
+    let priv_error = |class: &str, method: &str| {
+        diags.iter().any(|d| {
+            matches!(&d.kind, DiagnosticKind::SendDispatchFailed { method: m, .. } if m.as_str() == method)
+                && d.message.contains("private method")
+                && d.message.contains(class)
+        })
+    };
+
+    assert!(priv_error("OrderedModel", "token"), "[8] model include HideToken, ShowToken must end private: {diags:#?}");
+    assert!(!priv_error("OverrideModel", "token"), "[9] model later public :token must stay public: {diags:#?}");
+    assert!(!priv_error("MixedModel", "helper"), "[11] mixed marker helper must stay public: {diags:#?}");
+    assert!(priv_error("MixedModel", "base_helper"), "[11] mixed marker base_helper must be private: {diags:#?}");
+    assert!(!priv_error("EnumAfterModel", "active?"), "[17] enum after include HideActive must stay public: {diags:#?}");
+    assert!(priv_error("EnumBeforeModel", "active?"), "[17] enum before include HideActive must be private: {diags:#?}");
+    assert!(priv_error("HookOrderTool", "token"), "[12] synthetic Loader include must stay after ShowToken: {diags:#?}");
+    assert!(priv_error("DepTool", "token"), "[13] module-body dependency HideToken must run on DepTool: {diags:#?}");
+    assert!(!priv_error("ReopenedChild", "token"), "[14] reopened subclass must inherit ParentTool's HideToken and not rerun hook: {diags:#?}");
+    assert!(!priv_error("OverrideTool", "token"), "[15] library class later public :token must stay public: {diags:#?}");
+
+    // Verify emitted Ruby for [9], [10], [15], [17]
+    let model_files = ruby::emit_lowered_models(&app);
+    let find_file = |files: &[roundhouse::emit::EmittedFile], suffix: &str| -> String {
+        files
+            .iter()
+            .find(|f| f.path.to_string_lossy().ends_with(suffix))
+            .map(|f| f.content.clone())
+            .unwrap_or_else(|| panic!("missing emitted file {suffix}"))
+    };
+    let ovr_m_rb = find_file(&model_files, "app/models/override_model.rb");
+    assert!(!ovr_m_rb.contains("private :token"), "[9] emitted OverrideModel must keep token public:\n{ovr_m_rb}");
+    let enum_after_rb = find_file(&model_files, "app/models/enum_after_model.rb");
+    assert!(!enum_after_rb.contains("private :active?"), "[17] emitted EnumAfterModel must keep active? public:\n{enum_after_rb}");
+    let enum_before_rb = find_file(&model_files, "app/models/enum_before_model.rb");
+    assert!(enum_before_rb.contains("private :active?"), "[17] emitted EnumBeforeModel must mark active? private:\n{enum_before_rb}");
+
+    let lib_files = ruby::emit_library(&app);
+    let ovr_t_rb = find_file(&lib_files, "override_tool.rb");
+    assert!(!ovr_t_rb.contains("private :token"), "[15] emitted OverrideTool must keep token public:\n{ovr_t_rb}");
+
+    // [10] SubBuilder must emit `private_class_method :build` between BEFORE and HAS_BUILD
+    let sub_builder_rb = find_file(&lib_files, "sub_builder.rb");
+    let before_pos = sub_builder_rb.find("BEFORE =").expect("BEFORE in sub_builder.rb");
+    let priv_pos = sub_builder_rb.find("private_class_method :build").expect("private_class_method :build in sub_builder.rb");
+    let has_build_pos = sub_builder_rb.find("HAS_BUILD =").expect("HAS_BUILD in sub_builder.rb");
+    assert!(
+        before_pos < priv_pos && priv_pos < has_build_pos,
+        "[10] private_class_method :build must sit between BEFORE and HAS_BUILD:\n{sub_builder_rb}"
+    );
+}

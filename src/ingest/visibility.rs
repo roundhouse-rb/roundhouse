@@ -702,9 +702,13 @@ impl Visibility {
         self.inherited.iter().any(|(_, _, at)| *at == offset)
     }
 
-    pub(super) fn names_included_inherited(&self, statement: &Node<'_>) -> bool {
+    pub(super) fn included_inherited_names(&self, statement: &Node<'_>) -> Vec<&str> {
         let offset = statement.location().start_offset();
-        self.included_inherited.iter().any(|(_, _, at)| *at == offset)
+        self.included_inherited
+            .iter()
+            .filter(|(_, _, at)| *at == offset)
+            .map(|(_, name, _)| name.as_str())
+            .collect()
     }
 
     fn undefined(file: &str, name: &str) -> IngestError {

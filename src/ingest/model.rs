@@ -312,8 +312,13 @@ pub(super) fn ingest_model_with_enum_constants(
             let stmt = definition.as_ref().unwrap_or(&statement);
             if stmt.as_def_node().is_none() && statement.as_call_node().is_some_and(|c| visibility::marker(&c)) {
                 note_end(&mut prev_end, spliced, &statement);
-                if visibility.names_inherited(&statement) {
-                    carried_markers.insert(statement.location().start_offset());
+                let is_inherited = visibility.names_inherited(&statement);
+                if is_inherited
+                    || (!spliced && visibility::is_direct_named_visibility_marker(&statement))
+                {
+                    if is_inherited {
+                        carried_markers.insert(statement.location().start_offset());
+                    }
                     let mut expr = ingest_expr(&statement, file)?;
                     expr.decisions |= crate::expr::INHERITED_VISIBILITY;
                     body.push(ModelBodyItem::Unknown { expr, leading_comments: Vec::new(), leading_blank_line: false });
@@ -2716,6 +2721,11 @@ pub(super) struct ClassConsts {
     enum_labels: crate::det::HashMap<String, Vec<String>>,
     enum_key_lists: crate::det::HashMap<(usize, usize), Vec<Literal>>,
     enum_key_constants: crate::det::HashSet<String>,
+    /// True when folding constants for a deferred concern hook (`included do` /
+    /// `prepended do`), which executes after the module body finishes defining
+    /// its constants. Immediate model class bodies keep `false` so a constant
+    /// written after a declaration does not bind it.
+    deferred: bool,
     /// Source end offset of each top-level `NAME = …` written in this class
     /// body, so macros that resolve a constant name check declaration order
     /// rather than reading an assignment that runs later in the body.
@@ -3262,10 +3272,18 @@ impl ClassConsts {
         None
     }
 
+    pub(super) fn for_deferred_hook(mut self) -> Self {
+        self.deferred = true;
+        self
+    }
+
     /// Like [`Self::scalar`], but refuses any constant whose local assignment
     /// in this class body appears after `before_offset` (so `has_many NAME`
     /// above `NAME = :spares` does not resolve from the later write).
     fn scalar_at(&self, node: &Node<'_>, before_offset: usize) -> Option<Literal> {
+        if self.deferred {
+            return self.scalar(node);
+        }
         struct Later<'a> {
             written_at: &'a crate::det::HashMap<String, usize>,
             before_offset: usize,

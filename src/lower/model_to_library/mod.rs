@@ -865,8 +865,16 @@ fn collect_class_attr_initializers(model: &Model) -> Vec<Expr> {
 /// emitted subclass still applies them locally without altering the ancestor.
 fn apply_inherited_visibility(model: &Model, methods: &mut [MethodDef]) -> Vec<Expr> {
     let mut unmatched_calls: Vec<Expr> = Vec::new();
+    let mut last_include_span: Option<crate::span::Span> = None;
     for (idx, item) in model.body.iter().enumerate() {
         let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        if let ExprNode::Send { recv: None, method, block: None, .. } = &*expr.node
+            && method.as_str() == "include"
+            && !expr.span.is_synthetic()
+            && expr.span.file == model.span.file
+        {
+            last_include_span = Some(expr.span);
+        }
         if expr.decisions & crate::expr::INHERITED_VISIBILITY == 0 {
             continue;
         }
@@ -888,7 +896,7 @@ fn apply_inherited_visibility(model: &Model, methods: &mut [MethodDef]) -> Vec<E
                 ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
                 _ => continue,
             };
-            let later_spans: Vec<crate::span::Span> = model.body[idx + 1..]
+            let later_methods: Vec<crate::span::Span> = model.body[idx + 1..]
                 .iter()
                 .filter_map(|later| match later {
                     crate::dialect::ModelBodyItem::Method { method, .. }
@@ -899,23 +907,28 @@ fn apply_inherited_visibility(model: &Model, methods: &mut [MethodDef]) -> Vec<E
                     _ => None,
                 })
                 .collect();
+            let has_later_synthetic = later_methods.iter().any(|s| s.is_synthetic());
             let mut matched = false;
             for m in methods.iter_mut().filter(|m| m.name.as_str() == name && m.receiver == side) {
-                if !later_spans.is_empty()
-                    && !m.name_span.is_synthetic()
-                    && later_spans.contains(&m.name_span)
+                if (m.name_span.is_synthetic() && has_later_synthetic)
+                    || (!m.name_span.is_synthetic() && later_methods.contains(&m.name_span))
                 {
                     continue;
                 }
                 m.visibility = visibility;
                 matched = true;
             }
-            if !matched && later_spans.is_empty() {
+            if !matched && later_methods.is_empty() {
                 unmatched_args.push(arg.clone());
             }
         }
         if !unmatched_args.is_empty() {
             let mut carried = expr.clone();
+            if carried.span.is_synthetic() || carried.span.file != model.span.file {
+                if let Some(inc_span) = last_include_span {
+                    carried.span = inc_span;
+                }
+            }
             if let ExprNode::Send { args: ref mut carried_args, .. } = *carried.node {
                 *carried_args = unmatched_args;
             }

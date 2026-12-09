@@ -2237,8 +2237,70 @@ fn emit_valueless_input_field(
         let value = opts.remove(i);
         opts.insert(0, value);
     }
+    let mut out = Vec::new();
+    if ty == "file" {
+        // Action View 8.1 consumes `include_hidden` on `file_field` (never emits it
+        // as an HTML attribute). `multiple_file_field_include_hidden` defaults to
+        // false in Rails 8.1, so only an explicit truthy `include_hidden:` alongside
+        // `multiple: true` prepends the empty hidden input.
+        let mut include_hidden: Option<Expr> = None;
+        opts.retain(|(k, v)| {
+            let is_include_hidden = match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == "include_hidden",
+                ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == "include_hidden",
+                _ => false,
+            };
+            if is_include_hidden {
+                include_hidden = Some(v.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let multiple = opts.iter().any(|(k, v)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "multiple")
+                && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: true } })
+        });
+        if multiple
+            && let Some(flag) = include_hidden
+            && !matches!(&*flag.node, ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil })
+        {
+            let name = match (opt_value(&opts, "name"), name_id_attrs_for(binding, field_sym.as_str(), &opts).find(" name=\"")) {
+                (Some(given), _) => Some(given),
+                (None, Some(start)) => {
+                    let name_id = name_id_attrs_for(binding, field_sym.as_str(), &opts);
+                    let end = name_id[start + 7..].find('"').map(|i| start + 7 + i).unwrap_or(name_id.len());
+                    Some(lit_str(format!("{}[]", &name_id[start + 7..end])))
+                }
+                (None, None) => None,
+            };
+            if let Some(name) = name {
+                let sym = |s: &str| lit_sym(Symbol::from(s));
+                let mut hidden_opts: Vec<(Expr, Expr)> = opt_value(&opts, "disabled").map(|d| (sym("disabled"), d)).into_iter().collect();
+                hidden_opts.push((sym("name"), name));
+                hidden_opts.push((sym("type"), lit_str("hidden".to_string())));
+                hidden_opts.push((sym("value"), lit_str(String::new())));
+                if ctx.hidden_autocomplete {
+                    hidden_opts.push((sym("autocomplete"), lit_str("off".to_string())));
+                }
+                let mut hidden = vec![InterpPart::Text { value: "<input".to_string() }];
+                append_attr_parts(&mut hidden, &hidden_opts);
+                hidden.push(InterpPart::Text { value: " />".to_string() });
+                let append = accumulator_append_call(string_interp(hidden), ctx);
+                out.push(if matches!(&*flag.node, ExprNode::Lit { .. }) {
+                    append
+                } else {
+                    Expr::new(
+                        Span::synthetic(),
+                        ExprNode::If { cond: flag, then_branch: append, else_branch: super::nil_lit() },
+                    )
+                });
+            }
+        }
+    }
     let parts = text_field_parts(ty, &opts, None, binding, field_sym.as_str());
-    vec![accumulator_append_call(string_interp(parts), ctx)]
+    out.push(accumulator_append_call(string_interp(parts), ctx));
+    out
 }
 
 /// `<input type="hidden" name="..." id="..."<value><opts>>` — inline

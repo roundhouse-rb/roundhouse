@@ -50,7 +50,8 @@ end
   <%= f.submit "Enviar" %>
 <% end %>
 <%= form_with url: sites_path do |f| %>
-  <%= f.file_field :files, multiple: true %>
+  <%= f.file_field :files, multiple: true, include_hidden: false %>
+  <%= f.file_field :extras, multiple: true, include_hidden: true %>
   <%= f.submit "Publicar" %>
 <% end %>
 "#;
@@ -90,8 +91,14 @@ raise "missing nil empty: #{html_editor}" unless html_editor.include?('<input ty
 multipart_count = html_editor.scan('enctype="multipart/form-data"').size
 raise "expected 2 multipart forms (explicit + file_field), got #{multipart_count}: #{html_editor}" unless multipart_count == 2
 
-# file_field :files, multiple: true emits name="files[]".
+# file_field :files, multiple: true, include_hidden: false emits name="files[]" without include_hidden attr or hidden input.
 raise "missing files[] on multiple file_field: #{html_editor}" unless html_editor.include?('name="files[]"')
+raise "must not emit include_hidden attr: #{html_editor}" if html_editor.include?('include_hidden=')
+raise "must not emit hidden input for files[]: #{html_editor}" if html_editor.include?('name="files[]" type="hidden"')
+
+# file_field :extras, multiple: true, include_hidden: true prepends the hidden input and drops include_hidden attr.
+raise "missing hidden input for extras[]: #{html_editor}" unless html_editor.include?('<input name="extras[]" type="hidden" value="" />')
+raise "missing file input for extras[]: #{html_editor}" unless html_editor.include?('<input multiple="multiple" type="file" name="extras[]" id="extras" />')
 
 # IO.copy_stream works with ActionDispatch::Http::UploadedFile (including binary NUL bytes) and StringIO.
 Dir.mktmpdir do |dir|

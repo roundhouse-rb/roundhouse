@@ -308,3 +308,66 @@ end
         "expected inherited helper calling self.finish_page to seed child/details with @notice"
     );
 }
+
+#[test]
+fn instance_eval_on_other_object_does_not_contaminate_controller_render_view() {
+    let app = app_from_files(&[
+        (
+            "config/routes.rb",
+            r#"
+Rails.application.routes.draw do
+  get "/items/details", to: "items#details"
+  get "/items/ping", to: "items#ping"
+end
+"#,
+        ),
+        (
+            "app/models/other_auditor.rb",
+            r#"
+class OtherAuditor
+  def audit
+    "other"
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/items_controller.rb",
+            r#"
+class ItemsController < ApplicationController
+  def details
+    @payload = "safe"
+    render :details
+  end
+
+  def ping
+    @payload = 1
+    OtherAuditor.new.instance_eval { self.audit }
+    head :ok
+  end
+
+  private
+
+  def audit
+    render :details
+  end
+end
+"#,
+        ),
+        (
+            "app/views/items/details.html.erb",
+            r#"<%= @payload.upcase %>"#,
+        ),
+    ]);
+
+    let view = app
+        .views
+        .iter()
+        .find(|v| v.name.as_str() == "items/details")
+        .expect("items/details view");
+    let view_debug = format!("{:#?}", view.body);
+    assert!(
+        !view_debug.contains("Int"),
+        "expected OtherAuditor.new.instance_eval {{ self.audit }} not to contaminate items/details @payload with Int:\n{view_debug}"
+    );
+}

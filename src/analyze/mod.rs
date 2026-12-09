@@ -4096,18 +4096,66 @@ impl Analyzer {
                 // excluded and inherited helpers dispatching `self.helper`
                 // resolve in the child controller's context.
                 {
-                    fn collect_self_instance_calls(e: &Expr, out: &mut Vec<Symbol>) {
-                        if let ExprNode::Send { recv, method, .. } = &*e.node {
-                            let on_self_instance = match recv {
-                                None => true,
-                                Some(r) => matches!(&*r.node, ExprNode::SelfRef),
-                            };
+                    fn collect_self_instance_calls(
+                        e: &Expr,
+                        self_is_controller: bool,
+                        out: &mut Vec<Symbol>,
+                    ) {
+                        if let ExprNode::Send { recv, method, args, block, .. } = &*e.node {
+                            let on_self_instance = self_is_controller
+                                && match recv {
+                                    None => true,
+                                    Some(r) => matches!(&*r.node, ExprNode::SelfRef),
+                                };
                             if on_self_instance {
                                 out.push(method.clone());
                             }
+                            if let Some(r) = recv {
+                                collect_self_instance_calls(r, self_is_controller, out);
+                            }
+                            for a in args {
+                                collect_self_instance_calls(a, self_is_controller, out);
+                            }
+                            if let Some(b) = block {
+                                let rebinds_self = matches!(
+                                    method.as_str(),
+                                    "instance_eval"
+                                        | "instance_exec"
+                                        | "class_eval"
+                                        | "class_exec"
+                                        | "module_eval"
+                                        | "module_exec"
+                                ) || (method.as_str() == "new"
+                                    && recv.as_ref().is_some_and(|r| {
+                                        matches!(
+                                            &*r.node,
+                                            ExprNode::Const { path }
+                                                if path.last().is_some_and(|s| matches!(
+                                                    s.as_str(),
+                                                    "Class" | "Module" | "Struct"
+                                                ))
+                                        )
+                                    }))
+                                    || (method.as_str() == "define"
+                                        && recv.as_ref().is_some_and(|r| {
+                                            matches!(
+                                                &*r.node,
+                                                ExprNode::Const { path }
+                                                    if path.last().is_some_and(|s| s.as_str() == "Data")
+                                            )
+                                        }));
+                                let block_self_is_controller = if rebinds_self {
+                                    on_self_instance
+                                        && matches!(method.as_str(), "instance_eval" | "instance_exec")
+                                } else {
+                                    self_is_controller
+                                };
+                                collect_self_instance_calls(b, block_self_is_controller, out);
+                            }
+                            return;
                         }
                         e.node
-                            .for_each_child(&mut |c| collect_self_instance_calls(c, out));
+                            .for_each_child(&mut |c| collect_self_instance_calls(c, self_is_controller, out));
                     }
 
                     const MAX_RENDER_HELPER_DEPTH: usize = 8;
@@ -4126,7 +4174,7 @@ impl Analyzer {
                             continue;
                         }
                         let mut calls: Vec<Symbol> = Vec::new();
-                        collect_self_instance_calls(body, &mut calls);
+                        collect_self_instance_calls(body, true, &mut calls);
                         for method in calls {
                             if !visited.insert(method.clone()) {
                                 continue;

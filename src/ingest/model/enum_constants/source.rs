@@ -59,6 +59,15 @@ impl EnumConstants {
             direct_writes: crate::det::HashSet<usize>,
         }
         impl Collector<'_, '_> {
+            /// A `send(kind, …)` a constant list guards, deferred to
+            /// [`EnumConstants::finish`] instead of reflecting on the owner now.
+            fn defer_guarded_send(&mut self, call: &ruby_prism::CallNode<'_>) -> bool {
+                let Some(owner) = self.nesting.last() else { return false };
+                let Some(list) = super::super::send_guarded_by_constant_list(call, &self.parents) else { return false };
+                self.constants.guarded_sends.push((owner.clone(), list));
+                true
+            }
+
             fn scoped(&self, path: String) -> ScopedName {
                 ScopedName {
                     path,
@@ -290,6 +299,7 @@ impl EnumConstants {
                     && let Some(call) = node.as_call_node()
                     && call.receiver().is_none_or(|r| r.as_self_node().is_some())
                     && super::super::REFLECTION_METHODS.contains(&constant_id_str(&call.name()).as_ref())
+                    && !self.defer_guarded_send(&call)
                 {
                     // Outside any body the receiver is `main`, whose
                     // `const_get` reaches every owner, as `Object`'s does;

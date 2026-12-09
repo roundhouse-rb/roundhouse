@@ -2204,6 +2204,196 @@ const REFLECTION_METHODS: &[&str] = &[
     "class_exec", "module_exec", "instance_eval", "instance_exec",
 ];
 
+/// Method names a guarded `send(name, …)` must not reach: the
+/// [`REFLECTION_METHODS`], the other ways to run code in or reach into
+/// the receiver's scope, and the ones that open a singleton.
+const GUARDED_SEND_UNSAFE: &[&str] = &[
+    "eval", "binding", "autoload", "method", "public_method", "singleton_method", "define_method",
+    "define_singleton_method", "singleton_class", "instance_variable_get", "instance_variable_set", "include",
+    "extend", "prepend", "method_missing",
+];
+
+/// Whether a method a guarded `send` may call by name is one that cannot
+/// reach an owner's constants by itself.
+pub(super) fn guarded_send_name_is_safe(name: &str) -> bool {
+    !REFLECTION_METHODS.contains(&name) && !GUARDED_SEND_UNSAFE.contains(&name)
+}
+
+/// A receiverless (or `self.`) `send(name, …)`, `public_send` or
+/// `__send__` whose name is a local variable that the enclosing `def`
+/// first checks against one of its owner's constant lists:
+///
+/// ```ruby
+/// module ConfigOperation
+///   KINDS = %w[tool loop_form].freeze
+///
+///   def self.run(kind, payload)
+///     raise ArgumentError, "unknown: #{kind}" unless KINDS.include?(kind)
+///
+///     send(kind, payload)
+///   end
+/// end
+/// ```
+///
+/// The call only ever names a method in that list, so it is no
+/// reflection when the list folds and names none of the methods that
+/// reach an owner's constants. Returns the list's constant (`KINDS`),
+/// a bare name Ruby reads from the innermost class or module around the
+/// `def`; the caller checks its folded value once every source is
+/// recorded. `None` unless every condition holds: the guard is a
+/// statement of the `def`'s own body before the one holding the call
+/// (`raise`/`fail`/`return` under `unless KINDS.include?(kind)` or
+/// `if KINDS.exclude?(kind)`), the variable is never written in the
+/// `def`, and it is read nowhere but in the guard, as the call's name,
+/// or interpolated into a String.
+pub(super) fn send_guarded_by_constant_list(call: &ruby_prism::CallNode<'_>, parents: &[Node<'_>]) -> Option<String> {
+    if !matches!(constant_id_str(&call.name()).as_ref(), "send" | "__send__" | "public_send") {
+        return None;
+    }
+    if call.receiver().is_some_and(|r| r.as_self_node().is_none()) {
+        return None;
+    }
+    let first = call.arguments()?.arguments().iter().next()?;
+    let var = constant_id_str(&first.as_local_variable_read_node()?.name()).to_string();
+    // The innermost `def`, directly in a class or module body (a
+    // singleton class has a lookup of its own).
+    let at = parents.iter().rposition(|p| p.as_def_node().is_some())?;
+    if parents[..at]
+        .iter()
+        .rev()
+        .find(|p| matches!(p, Node::ClassNode { .. } | Node::ModuleNode { .. } | Node::SingletonClassNode { .. }))
+        .is_none_or(|p| p.as_singleton_class_node().is_some())
+    {
+        return None;
+    }
+    let def = parents[at].as_def_node()?;
+    let body = def.body()?;
+    let stmts: Vec<Node<'_>> = if let Some(begin) = body.as_begin_node() {
+        begin.statements()?.body().iter().collect()
+    } else {
+        body.as_statements_node()?.body().iter().collect()
+    };
+    let start = call.location().start_offset();
+    let holder = stmts
+        .iter()
+        .position(|s| s.location().start_offset() <= start && start < s.location().end_offset())?;
+    let (constant, guard) = stmts[..holder].iter().find_map(|s| list_guard(s, &var).map(|c| (c, s.location().start_offset())))?;
+
+    struct Uses<'a> {
+        var: &'a str,
+        guard: usize,
+        call: usize,
+        bad: bool,
+    }
+    impl Uses<'_> {
+        fn is_var(&self, node: &Node<'_>) -> bool {
+            node.as_local_variable_read_node().is_some_and(|r| constant_id_str(&r.name()) == self.var)
+        }
+        fn written(&mut self, name: ruby_prism::ConstantId<'_>) {
+            if constant_id_str(&name) == self.var {
+                self.bad = true;
+            }
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Uses<'_> {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            let at = node.location().start_offset();
+            // The guard's `KINDS.include?(kind)` and this call's name.
+            let allowed_first = at == self.call
+                || (matches!(constant_id_str(&node.name()).as_ref(), "include?" | "member?" | "exclude?")
+                    && node.receiver().is_some_and(|r| r.as_constant_read_node().is_some())
+                    && at >= self.guard);
+            if let Some(recv) = node.receiver() {
+                ruby_prism::Visit::visit(self, &recv);
+            }
+            if let Some(args) = node.arguments() {
+                for (i, arg) in args.arguments().iter().enumerate() {
+                    if !(i == 0 && allowed_first && self.is_var(&arg)) {
+                        ruby_prism::Visit::visit(self, &arg);
+                    }
+                }
+            }
+            if let Some(block) = node.block() {
+                ruby_prism::Visit::visit(self, &block);
+            }
+        }
+        fn visit_embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'pr>) {
+            let only: Vec<Node<'pr>> = node.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
+            if let [one] = only.as_slice()
+                && self.is_var(one)
+            {
+                return;
+            }
+            ruby_prism::visit_embedded_statements_node(self, node);
+        }
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            if constant_id_str(&node.name()) == self.var {
+                self.bad = true;
+            }
+        }
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            self.written(node.name());
+            ruby_prism::visit_local_variable_write_node(self, node);
+        }
+        fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
+            self.written(node.name());
+            ruby_prism::visit_local_variable_operator_write_node(self, node);
+        }
+        fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            self.written(node.name());
+            ruby_prism::visit_local_variable_or_write_node(self, node);
+        }
+        fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            self.written(node.name());
+            ruby_prism::visit_local_variable_and_write_node(self, node);
+        }
+        fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            self.written(node.name());
+        }
+    }
+    let mut uses = Uses { var: &var, guard, call: start, bad: false };
+    ruby_prism::Visit::visit(&mut uses, &body);
+    (!uses.bad).then_some(constant)
+}
+
+/// `raise …` / `fail …` / `return …` under `unless LIST.include?(var)`
+/// (or `member?`), or under `if LIST.exclude?(var)`: the constant `LIST`.
+fn list_guard(stmt: &Node<'_>, var: &str) -> Option<String> {
+    let (predicate, statements, negated) = if let Some(unless) = stmt.as_unless_node() {
+        if unless.else_clause().is_some() {
+            return None;
+        }
+        (unless.predicate(), unless.statements()?, false)
+    } else {
+        let iff = stmt.as_if_node()?;
+        if iff.subsequent().is_some() {
+            return None;
+        }
+        (iff.predicate(), iff.statements()?, true)
+    };
+    let body: Vec<Node<'_>> = statements.body().iter().collect();
+    let [exit] = body.as_slice() else { return None };
+    let exits = exit.as_return_node().is_some()
+        || exit.as_call_node().is_some_and(|c| {
+            c.receiver().is_none() && matches!(constant_id_str(&c.name()).as_ref(), "raise" | "fail")
+        });
+    if !exits {
+        return None;
+    }
+    let check = predicate.as_call_node()?;
+    let method = constant_id_str(&check.name());
+    let expected: &[&str] = if negated { &["exclude?"] } else { &["include?", "member?"] };
+    if !expected.contains(&method.as_ref()) {
+        return None;
+    }
+    let constant = constant_id_str(&check.receiver()?.as_constant_read_node()?.name()).to_string();
+    let args: Vec<Node<'_>> = check.arguments()?.arguments().iter().collect();
+    let [arg] = args.as_slice() else { return None };
+    arg.as_local_variable_read_node()
+        .is_some_and(|r| constant_id_str(&r.name()) == var)
+        .then_some(constant)
+}
+
 /// Methods whose result is a new object, never the receiver or one of its
 /// elements: a mutation of the result cannot reach the constant, so a
 /// receiver chain through one of them is no longer rooted at it

@@ -379,3 +379,60 @@ end
     assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
     assert!(matches!(rules(&app, "Widget", "name").as_slice(), [ValidationRule::Format { pattern, .. }] if pattern == r"\A[a-z]+\z"));
 }
+
+/// A receiverless `send(kind, …)` is a reflection on the owner (it may
+/// name `const_set`), unless the `def` first checks `kind` against one of
+/// the owner's constant lists: the dispatch then only reaches a method in
+/// that list. The owner's constants fold while the list folds to names
+/// that cannot reach a constant, is not changed anywhere, and `kind` is
+/// neither reassigned nor handed out before the call. The validation
+/// reads `MODES`, another constant of the owner, so only the reflection
+/// decides whether it folds.
+#[test]
+fn a_send_guarded_by_a_constant_list_is_no_reflection() {
+    let model = "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Operation::MODES }\nend\n";
+    let folds = |operation: &str, extra: Option<&str>| {
+        let mut files = vec![("app/models/operation.rb", operation), ("app/models/widget.rb", model)];
+        if let Some(extra) = extra {
+            files.push(("app/models/extra.rb", extra));
+        }
+        let (app, gaps) = ingest(&files);
+        let folded = !rules(&app, "Widget", "kind").is_empty();
+        assert_eq!(folded, !gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")), "{gaps:?}");
+        folded
+    };
+    let guarded = |guard: &str, list: &str| {
+        format!(
+            "module Operation\n  MODES = %w[a b].freeze\n  KINDS = {list}.freeze\n\n  def self.run(kind, payload)\n    {guard}\n\n    send(kind, payload)\n  rescue ArgumentError\n    nil\n  end\n\n  def self.tool(payload) = payload\n  def self.form(payload) = payload\nend\n"
+        )
+    };
+    for guard in [
+        "raise ArgumentError, \"unknown: #{kind}\" unless KINDS.include?(kind)",
+        "return unless KINDS.member?(kind)",
+    ] {
+        assert!(folds(&guarded(guard, "%w[tool form]"), None), "{guard}");
+    }
+    assert!(folds(&guarded("raise ArgumentError unless KINDS.include?(kind)", "%i[tool form]"), None));
+
+    let unguarded = [
+        // No guard, or one after the call.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool form].freeze\n\n  def self.run(kind, payload) = send(kind, payload)\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool form].freeze\n\n  def self.run(kind, payload)\n    send(kind, payload)\n    raise ArgumentError unless KINDS.include?(kind)\n  end\nend\n",
+        // A guard that does not leave the method.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool form].freeze\n\n  def self.run(kind, payload)\n    warn(kind) unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n",
+        // The name changes after the guard.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool form].freeze\n\n  def self.run(kind, payload)\n    raise ArgumentError unless KINDS.include?(kind)\n    kind = payload\n    send(kind, payload)\n  end\nend\n",
+        // The name is handed to a method that may change the String.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool form].freeze\n\n  def self.run(kind, payload)\n    raise ArgumentError unless KINDS.include?(kind)\n    payload.call(kind)\n    send(kind, payload)\n  end\nend\n",
+        // The list names a method that reaches the owner's constants.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool const_set].freeze\n\n  def self.run(kind, payload)\n    raise ArgumentError unless KINDS.include?(kind)\n    send(kind, :KINDS, payload)\n  end\nend\n",
+        // A singleton class has a constant lookup of its own.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool form].freeze\n\n  class << self\n    def run(kind, payload)\n      raise ArgumentError unless KINDS.include?(kind)\n      send(kind, payload)\n    end\n  end\nend\n",
+    ];
+    for operation in unguarded {
+        assert!(!folds(operation, None), "{operation}");
+    }
+    // The list itself changed elsewhere: the guard proves nothing.
+    let mutated = "class Loader\n  def self.add(name) = Operation::KINDS << name\nend\n";
+    assert!(!folds(&guarded("raise ArgumentError unless KINDS.include?(kind)", "%w[tool form]"), Some(mutated)));
+}

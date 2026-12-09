@@ -896,6 +896,14 @@ impl<'a> BodyTyper<'a> {
                 };
                 self.block_params_for(Some(&as_array), method, class_object_receiver)
             }
+            Ty::Record { row } => {
+                let (key, value) = record_hash_kv(row);
+                let as_hash = Ty::Hash {
+                    key: std::sync::Arc::new(key),
+                    value: std::sync::Arc::new(value),
+                };
+                self.block_params_for(Some(&as_hash), method, class_object_receiver)
+            }
             Ty::Hash { key, value } => match method.as_str() {
                 "each" | "each_pair" | "map" | "collect"
                 | "flat_map" | "collect_concat"
@@ -4281,14 +4289,46 @@ pub(super) fn record_method(
         "empty?" | "any?" => Ty::Bool,
         "keys" => Ty::Array { elem: std::sync::Arc::new(Ty::Sym) },
         _ => {
-            let key_ty = Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() };
-            let val_ty = if row.fields.is_empty() {
-                Ty::Untyped
-            } else {
-                union_many(row.fields.values().cloned().collect())
-            };
+            let (key_ty, val_ty) = record_hash_kv(row);
             hash_method(method, &key_ty, &val_ty, block_ret, args)
         }
+    }
+}
+
+fn record_hash_kv(row: &crate::ty::Row) -> (Ty, Ty) {
+    let key_ty = Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() };
+    let val_ty = if row.fields.is_empty() {
+        Ty::Untyped
+    } else {
+        union_many(row.fields.values().cloned().collect())
+    };
+    (key_ty, val_ty)
+}
+
+fn hash_like_kv(ty: &Ty) -> Option<(Ty, Ty)> {
+    match ty {
+        Ty::Hash { key, value } => Some(((**key).clone(), (**value).clone())),
+        Ty::Record { row } => Some(record_hash_kv(row)),
+        _ => None,
+    }
+}
+
+fn to_h_pair_types(ty: &Ty) -> Option<(Ty, Ty)> {
+    match ty {
+        Ty::Tuple { elems } if elems.len() == 2 => Some((elems[0].clone(), elems[1].clone())),
+        Ty::Array { elem } => Some(((**elem).clone(), (**elem).clone())),
+        Ty::Untyped => Some((Ty::Untyped, Ty::Untyped)),
+        Ty::Union { variants } if !variants.is_empty() => {
+            let mut keys = Vec::with_capacity(variants.len());
+            let mut vals = Vec::with_capacity(variants.len());
+            for variant in variants.iter() {
+                let (k, v) = to_h_pair_types(variant)?;
+                keys.push(k);
+                vals.push(v);
+            }
+            Some((union_many(keys), union_many(vals)))
+        }
+        _ => None,
     }
 }
 
@@ -4366,15 +4406,15 @@ pub(super) fn hash_method(
             (_, Some(default), _) if !default.is_open() => union_of(value.clone(), default),
             _ => Ty::Union { variants: vec![value.clone(), Ty::Nil].into() },
         },
-        // The other Hash's entries join the receiver's: `{}.merge(k => v)`
-        // has `v`s, which the empty literal alone does not say.
+        // The other Hash's (or Record's) entries join the receiver's:
+        // `{}.merge(k => v)` has `v`s, which the empty literal alone does not say.
         "merge" => match (args, block_ret) {
-            ([other], None) => match other.ty.as_ref() {
-                Some(Ty::Hash { key: other_key, value: other_value }) => Ty::Hash {
-                    key: std::sync::Arc::new(union_of(key.clone(), (**other_key).clone())),
-                    value: std::sync::Arc::new(union_of(value.clone(), (**other_value).clone())),
+            ([other], None) => match other.ty.as_ref().and_then(hash_like_kv) {
+                Some((other_key, other_value)) => Ty::Hash {
+                    key: std::sync::Arc::new(union_of(key.clone(), other_key)),
+                    value: std::sync::Arc::new(union_of(value.clone(), other_value)),
                 },
-                _ => Ty::Hash { key: std::sync::Arc::new(key.clone()), value: std::sync::Arc::new(value.clone()) },
+                None => Ty::Hash { key: std::sync::Arc::new(key.clone()), value: std::sync::Arc::new(value.clone()) },
             },
             _ => Ty::Hash { key: std::sync::Arc::new(key.clone()), value: std::sync::Arc::new(value.clone()) },
         },
@@ -4382,33 +4422,41 @@ pub(super) fn hash_method(
         // mutating one answers the receiver, whose type it cannot widen: an
         // argument whose keys or values the receiver's type does not already
         // hold stays unresolved (refused in `analyze::body`).
-        "deep_merge!" if args.len() == 1 && block_ret.is_none() => match args[0].ty.as_ref() {
-            Some(Ty::Hash { key: other_key, value: other_value })
-                if union_of(key.clone(), (**other_key).clone()) == *key && union_of(value.clone(), (**other_value).clone()) == *value =>
+        "deep_merge!" if args.len() == 1 && block_ret.is_none() => match args[0].ty.as_ref().and_then(hash_like_kv) {
+            Some((other_key, other_value))
+                if union_of(key.clone(), other_key.clone()) == *key && union_of(value.clone(), other_value.clone()) == *value =>
             {
                 Ty::Hash { key: std::sync::Arc::new(key.clone()), value: std::sync::Arc::new(value.clone()) }
             }
             _ => unknown(),
         },
         "deep_merge" if args.len() == 1 && block_ret.is_none() => {
-            match args[0].ty.as_ref() {
-                Some(Ty::Hash {
-                    key: other_key,
-                    value: other_value,
-                }) => Ty::Hash {
-                    key: std::sync::Arc::new(union_of(key.clone(), (**other_key).clone())),
-                    value: std::sync::Arc::new(union_of(value.clone(), (**other_value).clone())),
+            match args[0].ty.as_ref().and_then(hash_like_kv) {
+                Some((other_key, other_value)) => Ty::Hash {
+                    key: std::sync::Arc::new(union_of(key.clone(), other_key)),
+                    value: std::sync::Arc::new(union_of(value.clone(), other_value)),
                 },
-                _ => unknown(),
+                None => unknown(),
             }
         }
-        // `Hash#to_h` is identity (returns self when called without a
-        // block; with a block, transforms entries — same shape).
-        // Common in controller bodies: `params.expect(...).to_h` to
-        // strip the strong-params wrapper.
-        "to_h" => Ty::Hash {
-            key: std::sync::Arc::new(key.clone()),
-            value: std::sync::Arc::new(value.clone()),
+        // `Hash#to_h` returns the receiver shape without a block; with a block,
+        // each yielded entry maps to a `[k, v]` pair whose types determine the
+        // resulting Hash's key and value types.
+        "to_h" => match block_ret {
+            None => Ty::Hash {
+                key: std::sync::Arc::new(key.clone()),
+                value: std::sync::Arc::new(value.clone()),
+            },
+            Some(ret) => match to_h_pair_types(ret) {
+                Some((k, v)) => Ty::Hash {
+                    key: std::sync::Arc::new(k),
+                    value: std::sync::Arc::new(v),
+                },
+                None => Ty::Hash {
+                    key: std::sync::Arc::new(unknown()),
+                    value: std::sync::Arc::new(unknown()),
+                },
+            },
         },
         // `Hash#map` / `Hash#collect` returns an Array — block yields
         // (k, v) and returns some U; result is Array[U].

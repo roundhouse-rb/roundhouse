@@ -2078,7 +2078,7 @@ end
 "#);
     write(&src, "app/models/application_record.rb", b"class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n");
     write(&src, "app/models/post.rb", b"class Post < ApplicationRecord\nend\n");
-    write(&src, "app/models/unrelated.rb", b"class Unrelated < ApplicationRecord\n  validates :title, length: { maximum: 100 }\nend\n");
+    write(&src, "app/models/unrelated.rb", b"class Unrelated < ApplicationRecord\n  validates :title, length: { maximum: 100 }, strict: true\nend\n");
     write(&src, "app/models/legacy_constraint.rb", br#"module LegacyConstraint
   def self.matches?(request)
     request.get? && request.path == "/old-posts"
@@ -2111,7 +2111,67 @@ end
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(run.status.success(), "{stderr}");
     assert!(
+        stderr.contains("unrelated.rb") && stderr.contains("strict"),
+        "expected fixture to actually record an ingest gap on app/models/unrelated.rb:\n{stderr}"
+    );
+    assert!(
         stderr.contains("whole-route: 2 GET action(s) served by the lowered app; 0 left to Rails"),
         "expected unrelated gap not to block LegacyConstraint or posts#index:\n{stderr}"
+    );
+}
+
+/// Under `--survey --allow-unsupported`, a route guard whose body contains an
+/// unsupported subexpression (such as an inline class definition) must NOT be
+/// substituted with `nil` and treated as an enforceable clean guard.
+#[test]
+fn guard_with_substituted_subexpression_stays_refused_under_survey() {
+    let src = scratch("wr-guard-subexpr-gap-src");
+    let out = scratch("wr-guard-subexpr-gap-out");
+    write(&src, "Gemfile", b"source \"https://rubygems.org\"\ngem \"rails\"\n");
+    write(&src, "db/schema.rb", br#"ActiveRecord::Schema.define do
+  create_table "posts", force: :cascade do |t|
+    t.string "title", null: false
+  end
+end
+"#);
+    write(&src, "config/routes.rb", br#"Rails.application.routes.draw do
+  get "*legacy_path", to: "legacy#show", constraints: ->(req) { (class GuardMarker; true; end) == true }, format: false
+  resources :posts, only: [:index]
+end
+"#);
+    write(&src, "app/models/application_record.rb", b"class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n");
+    write(&src, "app/models/post.rb", b"class Post < ApplicationRecord\nend\n");
+    write(&src, "app/controllers/application_controller.rb", b"class ApplicationController < ActionController::Base\nend\n");
+    write(&src, "app/controllers/legacy_controller.rb", br#"class LegacyController < ApplicationController
+  def show
+    redirect_to "/posts", status: :moved_permanently
+  end
+end
+"#);
+    write(&src, "app/controllers/posts_controller.rb", br#"class PostsController < ApplicationController
+  def index
+    @posts = Post.all
+  end
+end
+"#);
+    write(&src, "app/views/layouts/application.html.erb", b"<html><body><%= yield %></body></html>\n");
+    write(&src, "app/views/posts/index.html.erb", b"<% @posts.each do |post| %><p><%= post.title %></p><% end %>\n");
+
+    let run = Command::new(env!("CARGO_BIN_EXE_roundhouse"))
+        .args(["--target", "futamura", "--survey", "--allow-unsupported", "-o"])
+        .arg(&out)
+        .arg(&src)
+        .env("ROUNDHOUSE_FUTAMURA_LEDGER", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("whole-route: 0 GET action(s) served by the lowered app; 1 left to Rails"),
+        "guard with unsupported subexpression must stay refused and leave overlapping posts#index to Rails:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("GET /*legacy_path is refused by the lowered router and matches first"),
+        "{stderr}"
     );
 }

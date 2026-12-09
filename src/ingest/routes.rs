@@ -2796,9 +2796,11 @@ fn request_guard(call: &ruby_prism::CallNode<'_>, file: &str) -> IngestResult<Op
 
 /// The constraint as an expression, or one holding only its place when it does not ingest (`->(req, &block) { … }`):
 /// it is never run, only refused where it is written, so an argument it cannot read still leaves its routes' helpers.
+/// Runs with survey mode off so a failed subexpression fails closed to the `nil` placeholder instead of silently
+/// surviving as a substituted `nil` inside an enforceable-looking lambda.
 fn guard_expr(node: &Node<'_>, file: &str) -> crate::expr::Expr {
     let span = super::util::node_span(node, file);
-    let mut guard = super::survey::without_recording(|| super::expr::ingest_expr(node, file))
+    let mut guard = super::survey::strictly(|| super::expr::ingest_expr(node, file))
         .unwrap_or_else(|_| crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Nil }));
     // A survey pass answers a failed ingest with a synthetic span, which would merge two constraints' refusals.
     guard.span = span;

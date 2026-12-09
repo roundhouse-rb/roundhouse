@@ -180,34 +180,38 @@ module ActionView
       number_helper_for_template(:number_with_delimiter, value, options)
     end
 
-    # `radio_button_tag(name, value, checked = false, options = nil)` —
-    # runtime fallback for dynamic argument shapes (e.g. a local Hash variable
-    # passed in the 3rd or 4th slot, splats, or dynamic option keys), matching
-    # Rails 8.1 `FormTagHelper#radio_button_tag`.
-    def self.radio_button_tag(name, value, checked = false, options = nil)
-      is_checked = false
-      opts = nil
-      if options.nil? && checked.is_a?(Hash)
-        opts = checked
-      else
-        is_checked = !checked.nil? && checked != false
-        opts = options
-      end
-      name_s = name.to_s
-      val_s = value.to_s
-      attrs = {
-        "type" => "radio",
-        "name" => name_s,
-        "id" => "#{sanitize_to_id(name_s)}_#{sanitize_to_id(val_s)}"
-      }
-      attrs["value"] = val_s unless value.nil?
+    # Ruby-family reopen of `radio_button_tag_build` and `radio_button_tag`:
+    # normalizes mixed String/Symbol keys into Symbol keys (matching
+    # `render_attrs`'s Symbol-keyed contract on Spinel) and uses Ruby `*args`
+    # arity so 4-arg calls with explicit `nil` options (`radio_button_tag(n, v,
+    # { id: "x" }, nil)`) treat the 3rd arg as truthy `checked` just like Rails
+    # 8.1 `FormTagHelper#radio_button_tag`.
+    def self.radio_button_tag_build(name, value, is_checked, opts)
+      attrs = {}
+      attrs[:type] = "radio"
+      attrs[:name] = name.to_s unless name.nil?
+      attrs[:id] = "#{sanitize_to_id(name.to_s)}_#{sanitize_to_id(value.to_s)}"
+      attrs[:value] = value.to_s unless value.nil?
       if opts.is_a?(Hash)
         opts.each do |k, v|
-          attrs[k.to_s] = v
+          attrs[k.to_sym] = v
         end
       end
-      attrs["checked"] = "checked" if is_checked
+      attrs[:checked] = "checked" if is_checked
       "<input#{render_attrs(attrs)}>"
+    end
+
+    def self.radio_button_tag(name, value, *args)
+      if args.length >= 3
+        raise ArgumentError, "wrong number of arguments (given #{args.length + 2}, expected 2..4)"
+      end
+      if args.length == 0
+        radio_button_tag_build(name, value, false, nil)
+      elsif args.length == 1
+        radio_button_tag_3(name, value, args[0])
+      else
+        radio_button_tag_4(name, value, args[0], args[1])
+      end
     end
 
     # `hidden_field_tag "boost[content]", "\u{1F389}"` →

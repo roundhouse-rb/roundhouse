@@ -362,6 +362,26 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
         if let ExprNode::Hash { entries, .. } = &*arg.node {
             return hash_literal_into_value(entries);
         }
+        let unwrapped = match &*arg.node {
+            ExprNode::Send { recv: Some(r), method, args, .. }
+                if method.as_str() == "clone" && args.is_empty() =>
+            {
+                r
+            }
+            _ => arg,
+        };
+        let already_value_var = matches!(
+            &*unwrapped.node,
+            ExprNode::Var { name, .. }
+                if super::super::var_decl_ty(name.as_str()).is_some_and(|t| value_target(&t))
+        );
+        if !already_value_var
+            && (matches!(arg_ty_peeled, Some(Ty::Hash { .. })) || arg_hash_var_local_ty(arg).is_some())
+        {
+            return format!(
+                "serde_json::Value::Object({raw}.clone().into_iter().map(|(k, v)| (k.to_string(), serde_json::Value::from(v))).collect::<serde_json::Map<String, serde_json::Value>>())"
+            );
+        }
         if let Some(time) = time_into_value(arg) {
             return time;
         }

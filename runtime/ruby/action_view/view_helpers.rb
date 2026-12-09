@@ -1684,25 +1684,37 @@ module ActionView
     # Wraps the nil-or-empty check + html_escape so the macro-inline
     # form.text_field expansion calls one typed helper instead of
     # reconstructing the conditional at each call site.
-    # Rails' sanitize_to_id — the default `id` a `*_tag` control
-    # derives from its `name` ("tags[foo]" → "tags_foo"): drop "]",
-    # replace every char outside [-a-zA-Z0-9:.] with "_". Char loop
-    # over an inline membership literal (a module-const receiver reads
-    # as an unresolved class in the strict typer), not gsub-with-regex:
-    # portable and typed on every target runtime. The output alphabet
-    # is attr-safe by construction, so call sites splice it unescaped.
+    # Map one UTF-8 byte of a `sanitize_to_id` input to its output text:
+    # drop `]` (93) and UTF-8 continuation bytes (128..191) so each multi-byte
+    # Unicode scalar value (including supplementary emoji) emits a single `"_"`
+    # matching Rails' char-level sanitizer and `sanitize_to_id_static`; keep
+    # ASCII `[-a-zA-Z0-9:.]` verbatim; replace any other byte with `"_"`.
+    def self.sanitize_id_byte(b)
+      return "" if b == 93 || (b >= 128 && b < 192)
+      return "0123456789"[b - 48, 1].to_s if b >= 48 && b <= 57
+      return "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[b - 65, 1].to_s if b >= 65 && b <= 90
+      return "abcdefghijklmnopqrstuvwxyz"[b - 97, 1].to_s if b >= 97 && b <= 122
+      return "-" if b == 45
+      return ":" if b == 58
+      return "." if b == 46
+      "_"
+    end
+
+    # Rails' sanitize_to_id — the default `id` a `*_tag` control derives from
+    # its `name` ("tags[foo]" → "tags_foo"): single-pass O(n) UTF-8 byte walk
+    # so Rust avoids quadratic char slicing and JS/TS avoids splitting UTF-16
+    # surrogate pairs. The output alphabet is attr-safe by construction.
     def self.sanitize_to_id(name)
-      out = ""
-      i = 0
-      n = name.length
-      while i < n
-        c = name[i, 1].to_s
-        if c != "]"
-          out = out + ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-:.".include?(c) ? c : "_")
-        end
-        i += 1
+      name.bytes.map { |b| sanitize_id_byte(b) }.join("")
+    end
+
+    # Rails' `tag` skips a nil name and writes any other, `""` included.
+    def self.name_attr(name)
+      if name.nil?
+        ""
+      else
+        %( name="#{html_escape(name.to_s)}")
       end
-      out
     end
 
     # Rails' `tag` skips a nil value and writes any other, `""` included.
@@ -1711,6 +1723,60 @@ module ActionView
         ""
       else
         %( value="#{html_escape(value.to_s)}")
+      end
+    end
+
+    # Ruby falsiness for dynamic attribute/checked values (`nil` and boolean
+    # `false` only; the String `"false"` is truthy). Using a concrete union
+    # parameter keeps `render_attrs` at one read of its untyped value while
+    # preserving Ruby truthiness across all strict targets.
+    def self.attr_falsy?(val)
+      return true if val.nil?
+      return true if !val.is_a?(String) && val.to_s.downcase == "false"
+      false
+    end
+
+    # Shared radio_button_tag dynamic fallback across all targets (Ruby, Spinel,
+    # Rust, TS, Go, Crystal, Python, Elixir, C#, Kotlin, Swift). Ruby-family
+    # boots reopen `radio_button_tag` (with `*args`) and `radio_button_tag_build`
+    # (for mixed String/Symbol option key normalization) in `view_helpers_ext.rb`.
+    def self.radio_button_tag_build(name, value, is_checked, opts)
+      attrs = {}
+      attrs[:type] = "radio"
+      attrs[:name] = name unless name.nil?
+      attrs[:id] = "#{sanitize_to_id(name.to_s)}_#{sanitize_to_id(value.to_s)}"
+      attrs[:value] = value unless value.nil?
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          attrs[k] = v
+        end
+      end
+      attrs[:checked] = "checked" if is_checked
+      "<input#{render_attrs(attrs)}>"
+    end
+
+    def self.radio_button_tag_3(name, value, third)
+      if third.is_a?(Hash)
+        radio_button_tag_build(name, value, false, third)
+      else
+        radio_button_tag_build(name, value, !attr_falsy?(third), nil)
+      end
+    end
+
+    def self.radio_button_tag_4(name, value, checked, options)
+      is_checked = !attr_falsy?(checked)
+      if options.is_a?(Hash)
+        radio_button_tag_build(name, value, is_checked, options)
+      else
+        radio_button_tag_build(name, value, is_checked, nil)
+      end
+    end
+
+    def self.radio_button_tag(name, value, checked = false, options = nil)
+      if options.nil? && checked.is_a?(Hash)
+        radio_button_tag_build(name, value, false, checked)
+      else
+        radio_button_tag_4(name, value, checked, options)
       end
     end
 
@@ -2017,19 +2083,10 @@ module ActionView
           elsif boolean_attr?(name)
             # A boolean attribute's mere presence is its value — Rails
             # renders `hidden: true` as `hidden="hidden"` and OMITS a
-            # falsy one entirely, because `disabled="false"` still
-            # reads as disabled to a browser. Any other value (Rails:
-            # any truthy value) also renders as `name="name"`. The
-            # check is `v.to_s == "false"` — not `v == false`, which
-            # C# refuses (no `object == bool` operator), and not
-            # truthiness, which not every emitter can ask of an untyped
-            # Hash value; `.to_s` on `v` is what the branch below
-            # already does on every lane. The one divergence: a literal
-            # String "false" handed to a boolean attribute renders in
-            # Rails (truthy) and is omitted here — no corpus site
-            # writes one, and literal sites lower through the
-            # compile-time loops, not this method.
-            out = out + " #{name}=\"#{name}\"" unless v.to_s == "false"
+            # falsy one (`false`/`nil`) entirely, because `disabled="false"`
+            # still reads as disabled to a browser. Any truthy value —
+            # including the String `"false"` — renders `name="name"`.
+            out = out + " #{name}=\"#{name}\"" unless attr_falsy?(v)
           else
             out = out + " #{name}=\"#{html_escape(attr_value_text(name, v))}\""
           end

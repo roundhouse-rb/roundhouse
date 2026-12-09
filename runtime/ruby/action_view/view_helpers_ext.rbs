@@ -17,7 +17,9 @@ module ActionView
     def self.number_helper_for_template: (Symbol method, Object value, ?Hash[Symbol | String, number_option_value] options) -> String?
     def self.number_with_delimiter: (Object value, ?Hash[Symbol | String, number_option_value] options) -> String?
     type html_option_value = String | Symbol | Integer | Float | bool | nil | Hash[Symbol | String, String | Symbol | Integer | Float | bool | nil] | Array[String | Symbol | nil]
-    def self.radio_button_tag: (String | Symbol name, String | Integer | Float | bool | nil value, ?(bool | Hash[Symbol | String, html_option_value] | nil) checked, ?Hash[Symbol | String, html_option_value]? options) -> String
+    type radio_arg = String | Symbol | Integer | Float | bool | nil | Hash[Symbol | String, html_option_value]
+    def self.radio_button_tag_build: (String | Symbol | Integer | Float | bool | nil name, String | Symbol | Integer | Float | bool | nil value, bool is_checked, radio_arg opts) -> String
+    def self.radio_button_tag: (String | Symbol | Integer | Float | bool | nil name, String | Symbol | Integer | Float | bool | nil value, *radio_arg args) -> String
     def self.capture: () { () -> untyped } -> String
     def self.concat: (String string) -> String
     def self.polymorphic_url: (untyped record, ?only_path: bool) -> String

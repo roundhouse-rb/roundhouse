@@ -59,7 +59,7 @@ module ActionView
             out << " " << inner_name << "=\"" << html_escape(inner_v.to_s) << "\""
           end
         elsif boolean_attr?(name)
-          out << " " << name << "=\"" << name << "\"" unless v.to_s == "false"
+          out << " " << name << "=\"" << name << "\"" unless v == false
         else
           out << " " << name << "=\"" << html_escape(attr_value_text(name, v)) << "\""
         end

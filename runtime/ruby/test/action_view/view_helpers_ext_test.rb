@@ -90,6 +90,30 @@ class ViewHelpersExtTest < Minitest::Test
     assert_equal "tags_foo", ViewHelpers.sanitize_to_id("tags[foo]")
     assert_equal "a-b:c.d", ViewHelpers.sanitize_to_id("a-b:c.d")
     assert_equal "a_b", ViewHelpers.sanitize_to_id("a b")
+    assert_equal "_", ViewHelpers.sanitize_to_id("🍎")
+    assert_equal "caf_", ViewHelpers.sanitize_to_id("café")
+  end
+
+  def test_radio_button_tag_arity_nil_name_and_boolean_truthiness
+    # 3-arg trailing Hash is options; 4-arg with explicit nil treats 3rd arg as truthy checked.
+    assert_equal %(<input type="radio" name="color" id="custom" value="blue">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { id: "custom" })
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" checked="checked">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { id: "custom" }, nil)
+
+    # Nil name omits name attribute while empty string keeps name="".
+    assert_equal %(<input type="radio" id="_blue" value="blue">),
+                 ViewHelpers.radio_button_tag(nil, "blue")
+    assert_equal %(<input type="radio" name="" id="_blue" value="blue">),
+                 ViewHelpers.radio_button_tag("", "blue")
+
+    # String "false" in boolean option is truthy in Ruby/Rails; false/nil are falsy.
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" checked="checked">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { checked: "false" })
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { checked: false })
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { :disabled => true, "disabled" => false })
   end
   # `capture` answers the block's own value — Rails' `buffer.presence ||
   # value`, and the only half an emitted block can reach (a `concat`

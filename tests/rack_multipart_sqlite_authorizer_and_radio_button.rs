@@ -309,6 +309,22 @@ class RadiosEdgeController < ApplicationController
   def show
     @dyn_nil = nil
     @dyn_empty = ""
+    @emoji = "🍎"
+    @amt = 1.0
+  end
+end
+"##,
+        )
+        .write(
+            "app/models/choices.rb",
+            r##"
+class Choices
+  def self.options?
+    { id: "from_qmark" }
+  end
+
+  def self.checked?
+    true
   end
 end
 "##,
@@ -330,6 +346,16 @@ G:<%= radio_button_tag :color, nil %>
 H:<%= radio_button_tag :color, "" %>
 I:<%= radio_button_tag :color, @dyn_nil %>
 J:<%= radio_button_tag :color, @dyn_empty %>
+K:<%= radio_button_tag :color, "blue", { id: "custom" }, nil %>
+L:<%= radio_button_tag @dyn_nil, "blue" %>
+M:<%= radio_button_tag @dyn_empty, "blue" %>
+N:<%= radio_button_tag @dyn_nil, "blue", attrs %>
+<% str_false_opts = { checked: "false" } %>
+O:<%= radio_button_tag :color, "blue", str_false_opts %>
+P:<%= radio_button_tag :color, "🍎" %>|<%= radio_button_tag :color, @emoji %>
+Q:<%= radio_button_tag :color, "blue", Choices.options? %>|<%= radio_button_tag :color, "blue", Choices.checked? %>
+R:<%= radio_button_tag :amount, 1.0 %>|<%= radio_button_tag :amount, @amt %>
+S:<%= radio_button_tag :color, "blue", { :disabled => true, "disabled" => false } %>
 "##,
         );
 
@@ -345,35 +371,62 @@ status, _h, body = Main.run_rack(
 html = body.join
 raise "expected 200, got #{status}: #{html.inspect}" unless status == 200
 
-a = html[/A:(.*)/, 1]
+a = html[/^A:(.*)/, 1]
 raise "3-arg local Hash attrs failed: #{a.inspect}" unless a == '<input type="radio" name="color" id="custom" value="blue" disabled="disabled">'
 
-b = html[/B:(.*)/, 1]
+b = html[/^B:(.*)/, 1]
 raise "4-arg local Hash attrs failed: #{b.inspect}" unless b == '<input type="radio" name="color" id="custom" value="blue" disabled="disabled">'
 
-c = html[/C:(.*)/, 1]
+c = html[/^C:(.*)/, 1]
 raise "string-keyed HTML opts failed: #{c.inspect}" unless c == '<input type="radio" name="color" id="color_blue" value="blue" disabled="disabled" class="pick">'
 
-d = html[/D:(.*)/, 1]
+d = html[/^D:(.*)/, 1]
 raise "temp collision overwrote local: #{d.inspect}" unless d == '<input type="radio" name="color" id="color_blue" value="blue">|LOCAL:blue'
 
-e = html[/E:(.*)/, 1]
+e = html[/^E:(.*)/, 1]
 raise "source-order eval failed: #{e.inspect}" unless e == '<input type="radio" name="color" id="color_base" value="red" checked="checked">'
 
-f = html[/F:(.*)/, 1]
+f = html[/^F:(.*)/, 1]
 raise "checked option was skipped on truthy positional checked: #{f.inspect}" unless f == '<input type="radio" name="color" id="color_base" value="base" checked="checked">|LEFT:0'
 
-g = html[/G:(.*)/, 1]
+g = html[/^G:(.*)/, 1]
 raise "literal nil value must omit value attr: #{g.inspect}" unless g == '<input type="radio" name="color" id="color_">'
 
-h = html[/H:(.*)/, 1]
+h = html[/^H:(.*)/, 1]
 raise "literal empty string value must keep value=\"\": #{h.inspect}" unless h == '<input type="radio" name="color" id="color_" value="">'
 
-i = html[/I:(.*)/, 1]
+i = html[/^I:(.*)/, 1]
 raise "dynamic nil value must omit value attr: #{i.inspect}" unless i == '<input type="radio" name="color" id="color_">'
 
-j = html[/J:(.*)/, 1]
+j = html[/^J:(.*)/, 1]
 raise "dynamic empty string value must keep value=\"\": #{j.inspect}" unless j == '<input type="radio" name="color" id="color_" value="">'
+
+k = html[/^K:(.*)/, 1]
+raise "4-arg explicit nil must treat 3rd Hash arg as truthy checked: #{k.inspect}" unless k == '<input type="radio" name="color" id="color_blue" value="blue" checked="checked">'
+
+l = html[/^L:(.*)/, 1]
+raise "dynamic nil name must omit name attr: #{l.inspect}" unless l == '<input type="radio" id="_blue" value="blue">'
+
+m = html[/^M:(.*)/, 1]
+raise "dynamic empty name must keep name=\"\": #{m.inspect}" unless m == '<input type="radio" name="" id="_blue" value="blue">'
+
+n = html[/^N:(.*)/, 1]
+raise "fallback nil name must omit name attr: #{n.inspect}" unless n == '<input type="radio" id="custom" value="blue" disabled="disabled">'
+
+o = html[/^O:(.*)/, 1]
+raise "fallback checked: \"false\" must remain truthy: #{o.inspect}" unless o == '<input type="radio" name="color" id="color_blue" value="blue" checked="checked">'
+
+p = html[/^P:(.*)/, 1]
+raise "literal and dynamic supplementary emoji IDs must match: #{p.inspect}" unless p == '<input type="radio" name="color" id="color__" value="🍎">|<input type="radio" name="color" id="color__" value="🍎">'
+
+q = html[/^Q:(.*)/, 1]
+raise "?-suffixed method returning Hash vs bool must dispatch at runtime: #{q.inspect}" unless q == '<input type="radio" name="color" id="from_qmark" value="blue">|<input type="radio" name="color" id="color_blue" value="blue" checked="checked">'
+
+r = html[/^R:(.*)/, 1]
+raise "literal and dynamic 1.0 float values must match Ruby text: #{r.inspect}" unless r == '<input type="radio" name="amount" id="amount_1.0" value="1.0">|<input type="radio" name="amount" id="amount_1.0" value="1.0">'
+
+s = html[/^S:(.*)/, 1]
+raise "mixed symbol/string duplicate option keys must keep final value: #{s.inspect}" unless s == '<input type="radio" name="color" id="color_blue" value="blue">'
 "##,
     )
     .assert_passes();
@@ -426,31 +479,98 @@ raise "app helper radio_button_tag override was ignored:\n#{html}" unless html.i
 }
 
 #[test]
-fn dynamic_radio_button_tag_provides_sanitize_to_id_on_rust_target() {
-    let (tree, errors) = emit_and_run::empty_app()
-        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
-        .write(
-            "config/routes.rb",
-            "Rails.application.routes.draw do\n  get \"/radios_rust\", to: \"radios_rust#show\"\nend\n",
-        )
-        .write(
-            "app/controllers/application_controller.rb",
-            "class ApplicationController < ActionController::Base\nend\n",
-        )
-        .write(
-            "app/controllers/radios_rust_controller.rb",
-            "class RadiosRustController < ApplicationController\n  def show\n    @field = \"choice[a]\"\n    @opt = \"opt 1\"\n  end\nend\n",
-        )
-        .write(
-            "app/views/radios_rust/show.html.erb",
-            "<%= radio_button_tag @field, @opt %>\n",
-        )
-        .emit(BuildTarget::Rust);
-    assert!(errors.is_empty(), "rust emit failed:\n{}", errors.join("\n"));
-    let vh_rs = std::fs::read_to_string(tree.join("src/view_helpers.rs"))
+fn dynamic_radio_button_tag_provides_sanitize_to_id_and_fallback_on_rust_and_ts_targets() {
+    let make_ov = || {
+        emit_and_run::empty_app()
+            .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
+            .write(
+                "config/routes.rb",
+                "Rails.application.routes.draw do\n  get \"/radios_rust\", to: \"radios_rust#show\"\nend\n",
+            )
+            .write(
+                "app/controllers/application_controller.rb",
+                "class ApplicationController < ActionController::Base\nend\n",
+            )
+            .write(
+                "app/controllers/radios_rust_controller.rb",
+                "class RadiosRustController < ApplicationController\n  def show\n    @field = \"choice[a]\"\n    @opt = \"opt 1\"\n    @emoji = \"🍎\"\n  end\nend\n",
+            )
+            .write(
+                "app/views/radios_rust/show.html.erb",
+                "<% opts = { id: \"custom\" } %>\n<%= radio_button_tag @field, @opt %>\n<%= radio_button_tag :color, @emoji %>\n<%= radio_button_tag :color, \"blue\", opts %>\n",
+            )
+    };
+
+    let (tree_rs, errors_rs) = make_ov().emit(BuildTarget::Rust);
+    assert!(errors_rs.is_empty(), "rust emit failed:\n{}", errors_rs.join("\n"));
+    let vh_rs = std::fs::read_to_string(tree_rs.join("src/view_helpers.rs"))
         .expect("read emitted src/view_helpers.rs");
+    for fn_sig in [
+        "pub fn sanitize_id_byte(",
+        "pub fn sanitize_to_id(",
+        "pub fn name_attr(",
+        "pub fn attr_falsy_pred(",
+        "pub fn radio_button_tag_build(",
+        "pub fn radio_button_tag_3(",
+        "pub fn radio_button_tag_4(",
+    ] {
+        assert!(
+            vh_rs.contains(fn_sig),
+            "expected Rust ViewHelpers to define `{fn_sig}`:\n{vh_rs}"
+        );
+    }
+    // Single-pass byte traversal (no quadratic `.chars().skip(i)` inside sanitize_to_id).
+    let sanitize_start = vh_rs.find("pub fn sanitize_to_id(").unwrap();
+    let sanitize_slice = &vh_rs[sanitize_start..(sanitize_start + 500).min(vh_rs.len())];
     assert!(
-        vh_rs.contains("pub fn sanitize_to_id("),
-        "expected Rust ViewHelpers to define sanitize_to_id:\n{vh_rs}"
+        !sanitize_slice.contains(".chars().skip("),
+        "sanitize_to_id must not use quadratic char slicing on Rust:\n{sanitize_slice}"
+    );
+    // Remove noisy debug eprintln; verify emitted Rust view calls radio_button_tag_3
+    // with serde_json::Value conversion and verify TS uses UTF-8 byte traversal.
+    let rs_view = std::fs::read_to_string(tree_rs.join("src/views/radios_rust_show.rs"))
+        .or_else(|_| {
+            // Find whichever src/ file defines the view render function.
+            let mut found = String::new();
+            let mut stack = vec![tree_rs.join("src")];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let p = entry.unwrap().path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().is_some_and(|e| e == "rs")
+                        && p.file_name().is_some_and(|n| n != "view_helpers.rs")
+                    {
+                        let txt = std::fs::read_to_string(&p).unwrap();
+                        if txt.contains("radio_button_tag_3") {
+                            found = txt;
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok::<String, std::io::Error>(found)
+        })
+        .unwrap();
+    assert!(
+        rs_view.contains("radio_button_tag_3("),
+        "expected Rust view to call ViewHelpers::radio_button_tag_3:\n{rs_view}"
+    );
+    assert!(
+        rs_view.contains("serde_json::Value::Object("),
+        "expected Rust view to coerce HashMap opts into serde_json::Value::Object:\n{rs_view}"
+    );
+
+    let (tree_ts, errors_ts) = make_ov().emit(BuildTarget::Typescript);
+    assert!(errors_ts.is_empty(), "ts emit failed:\n{}", errors_ts.join("\n"));
+    let vh_ts = std::fs::read_to_string(tree_ts.join("src/view_helpers.ts"))
+        .expect("read emitted src/view_helpers.ts");
+    assert!(
+        vh_ts.contains("sanitizeIdByte") || vh_ts.contains("sanitize_id_byte"),
+        "expected TS view_helpers.ts to emit UTF-8 byte sanitizer:\n{vh_ts}"
+    );
+    assert!(
+        vh_ts.contains("radioButtonTag3") || vh_ts.contains("radio_button_tag_3"),
+        "expected TS view_helpers.ts to emit radio_button_tag_3:\n{vh_ts}"
     );
 }

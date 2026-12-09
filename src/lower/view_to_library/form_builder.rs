@@ -1528,12 +1528,20 @@ pub(super) fn emit_check_box_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
 /// splats, or dynamic option keys), falls back to `ViewHelpers.radio_button_tag`.
 pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
     fn fallback_runtime(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
-        let rewritten = args
+        let rewritten: Vec<Expr> = args
             .iter()
             .map(|a| super::walker::rewrite_helpers_in_expr(a, ctx))
             .collect();
+        let has_dynamic = args.iter().any(is_dynamic_arg);
+        let helper = if !has_dynamic && rewritten.len() == 3 {
+            "radio_button_tag_3"
+        } else if !has_dynamic && rewritten.len() == 4 {
+            "radio_button_tag_4"
+        } else {
+            "radio_button_tag"
+        };
         vec![accumulator_append_call(
-            view_helpers_call("radio_button_tag", rewritten),
+            view_helpers_call(helper, rewritten),
             ctx,
         )]
     }
@@ -1551,13 +1559,10 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
             ExprNode::BoolOp { left, right, .. } => {
                 is_statically_non_hash(left) && is_statically_non_hash(right)
             }
-            ExprNode::Send { method, .. } => {
-                method.as_str().ends_with('?')
-                    || matches!(
-                        method.as_str(),
-                        "==" | "!=" | "<" | "<=" | ">" | ">=" | "!" | "=~" | "!~"
-                    )
-            }
+            ExprNode::Send { method, .. } => matches!(
+                method.as_str(),
+                "==" | "!=" | "<" | "<=" | ">" | ">=" | "!" | "=~" | "!~"
+            ),
             _ => false,
         }
     }
@@ -1650,11 +1655,12 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
         }
     }
 
+    // Float literals stay on the dynamic path so Ruby/target `Float#to_s`
+    // formats `1.0` as `"1.0"` rather than Rust's `"1"`.
     let lit_text = |e: &Expr| match &*e.node {
         ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
         ExprNode::Lit { value: Literal::Int { value } } => Some(value.to_string()),
-        ExprNode::Lit { value: Literal::Float { value } } => Some(value.to_string()),
         ExprNode::Lit { value: Literal::Bool { value } } => Some(value.to_string()),
         _ => None,
     };
@@ -1691,14 +1697,14 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
         Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: var_name })
     };
 
-    // 1. Positional `name` (source order).
+    // 1. Positional `name` (keep raw value so nil omits `name=` while `""` keeps it).
     let name_lit = lit_text(name);
     let name_is_nil = matches!(&*name.node, ExprNode::Lit { value: Literal::Nil });
     let name_ref: Option<Expr> = if name_lit.is_some() || name_is_nil {
         None
     } else {
         let rewritten = super::walker::rewrite_helpers_in_expr(name, ctx);
-        Some(bind_temp("rh_radio_name", to_s(rewritten), &mut fresh, &mut out))
+        Some(bind_temp("rh_radio_name", rewritten, &mut fresh, &mut out))
     };
 
     // 2. Positional `value` (keep raw value so nil omits `value=` while `""` keeps it).
@@ -1734,19 +1740,24 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
         let k_str = key_of(&norm_k).expect("normalized symbol key");
         let bound_v = if matches!(k_str, "data" | "aria") {
             if let ExprNode::Hash { entries, kwargs } = &*v.node {
-                let bound_entries: Vec<(Expr, Expr)> = entries
-                    .iter()
-                    .map(|(dk, dv)| {
-                        let norm_dk = normalize_key(dk).expect("validated inner literal key");
-                        let bv = if is_pure_literal(dv) {
-                            dv.clone()
-                        } else {
-                            let rw = super::walker::rewrite_helpers_in_expr(dv, ctx);
-                            bind_temp("rh_radio_opt", rw, &mut fresh, &mut out)
-                        };
-                        (norm_dk, bv)
-                    })
-                    .collect();
+                let mut bound_entries: Vec<(Expr, Expr)> = Vec::new();
+                for (dk, dv) in entries {
+                    let norm_dk = normalize_key(dk).expect("validated inner literal key");
+                    let dk_str = key_of(&norm_dk).expect("normalized inner key");
+                    let bv = if is_pure_literal(dv) {
+                        dv.clone()
+                    } else {
+                        let rw = super::walker::rewrite_helpers_in_expr(dv, ctx);
+                        bind_temp("rh_radio_opt", rw, &mut fresh, &mut out)
+                    };
+                    if let Some((_, slot)) =
+                        bound_entries.iter_mut().find(|(ek, _)| key_of(ek) == Some(dk_str))
+                    {
+                        *slot = bv;
+                    } else {
+                        bound_entries.push((norm_dk, bv));
+                    }
+                }
                 Expr::new(
                     v.span,
                     ExprNode::Hash { entries: bound_entries, kwargs: *kwargs },
@@ -1790,7 +1801,13 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
             "id" => explicit_id = Some(bound_v),
             "value" => explicit_value = Some(bound_v),
             "checked" if checked_bound.is_some() => explicit_checked = Some(bound_v),
-            _ => attr_opts.push((norm_k, bound_v)),
+            _ => {
+                if let Some((_, slot)) = attr_opts.iter_mut().find(|(ek, _)| key_of(ek) == Some(k_str)) {
+                    *slot = bound_v;
+                } else {
+                    attr_opts.push((norm_k, bound_v));
+                }
+            }
         }
     }
 
@@ -1819,17 +1836,17 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
         Some(n) => push_explicit_attr(&mut parts, "name", n),
         None => {
             if !name_is_nil {
-                parts.push(InterpPart::Text { value: " name=\"".to_string() });
                 match (&name_lit, &name_ref) {
                     (Some(lit), _) => {
-                        parts.push(InterpPart::Text { value: html_escape_static(lit) })
+                        parts.push(InterpPart::Text {
+                            value: format!(" name=\"{}\"", html_escape_static(lit)),
+                        });
                     }
                     (None, Some(vref)) => parts.push(InterpPart::Expr {
-                        expr: view_helpers_call("html_escape", vec![vref.clone()]),
+                        expr: view_helpers_call("name_attr", vec![vref.clone()]),
                     }),
                     (None, None) => {}
                 }
-                parts.push(InterpPart::Text { value: "\"".to_string() });
             }
         }
     }
@@ -1843,7 +1860,7 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
                     parts.push(InterpPart::Text { value: sanitize_to_id_static(lit) })
                 }
                 (None, Some(vref)) => parts.push(InterpPart::Expr {
-                    expr: view_helpers_call("sanitize_to_id", vec![vref.clone()]),
+                    expr: view_helpers_call("sanitize_to_id", vec![to_s(vref.clone())]),
                 }),
                 (None, None) => {}
             }

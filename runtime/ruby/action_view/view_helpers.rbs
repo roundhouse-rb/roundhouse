@@ -258,9 +258,19 @@ module ActionView
     # written in a HELPER body, where the options are a runtime value.
     # See the .rb for what it deliberately does not do.
     def self.form_with: (?Hash[Symbol, untyped] opts) -> String
+    def self.sanitize_id_byte: (Integer b) -> String
     def self.sanitize_to_id: (String name) -> String
     # Schema column union (plus nil). Bodies nil-check and stringify.
-    def self.value_attr: (String | Integer | Float | bool | nil value) -> String
+    def self.name_attr: (String | Symbol | Integer | Float | bool | nil name) -> String
+    def self.value_attr: (String | Symbol | Integer | Float | bool | nil value) -> String
+    type radio_scalar_arg = String | Symbol | Integer | Float | bool | nil
+    type radio_option_value = String | Symbol | Integer | Float | bool | nil | Hash[Symbol, String | Symbol | Integer | Float | bool | nil] | Array[String | Symbol | nil]
+    type radio_dynamic_arg = radio_scalar_arg | Hash[Symbol, radio_option_value]
+    def self.attr_falsy?: (radio_dynamic_arg | Array[String | Symbol | nil] val) -> bool
+    def self.radio_button_tag_build: (radio_scalar_arg name, radio_scalar_arg value, bool is_checked, radio_dynamic_arg opts) -> String
+    def self.radio_button_tag_3: (radio_scalar_arg name, radio_scalar_arg value, radio_dynamic_arg third) -> String
+    def self.radio_button_tag_4: (radio_scalar_arg name, radio_scalar_arg value, radio_dynamic_arg checked, radio_dynamic_arg options) -> String
+    def self.radio_button_tag: (radio_scalar_arg name, radio_scalar_arg value, ?radio_dynamic_arg checked, ?radio_dynamic_arg options) -> String
     def self.optional_value_attr: (String | Integer | Float | bool | nil value) -> String
     def self.color_value_attr: (String | Integer | Float | bool | nil value) -> String
     def self.color_field_value_attr: (String | Integer | Float | bool | nil option, String | Integer | Float | bool | nil value) -> String

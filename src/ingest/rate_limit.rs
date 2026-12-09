@@ -85,6 +85,7 @@ struct Limit {
     method: String,
     to_src: String,
     within_src: String,
+    key_prelude: Option<String>,
     key_src: String,
     with_src: String,
     store: Option<Expr>,
@@ -185,13 +186,18 @@ pub(super) fn initializer_stores(source: &[u8], file: &str) -> Vec<InitializerSt
     writes.stores
 }
 
-pub(super) fn lower_rate_limit(app: &mut crate::App, blocked: std::collections::BTreeSet<Symbol>, resolver: &crate::analyze::ConstResolver) {
+pub(super) fn lower_rate_limit(
+    app: &mut crate::App,
+    blocked: std::collections::BTreeSet<Symbol>,
+    resolver: &crate::analyze::ConstResolver,
+    sources: &[crate::span::SourceFile],
+) {
     let boot_constants: std::collections::BTreeSet<Symbol> = app.library_classes.iter()
         .filter(|class| class.name.0.as_str() == "Object")
         .flat_map(|class| class.constants.iter().map(|(name, _)| name.clone())).collect();
     let contexts = store_contexts(app);
     let bindings = store_bindings(app);
-    let handler_env = HandlerEnv::build(app, &blocked, resolver);
+    let handler_env = HandlerEnv::build(app, &blocked, resolver, sources);
     let boot_values: std::collections::BTreeMap<_, _> = app.library_classes.iter()
         .filter(|class| class.name.0.as_str() == "Object")
         .flat_map(|class| class.constants.iter().cloned()).collect();
@@ -399,6 +405,27 @@ fn controller_defines_controller_path(
                                     }
                                 }
                             }
+                            "prepend" => {
+                                for arg in args {
+                                    let ExprNode::Const { path } = &*arg.node else {
+                                        return true;
+                                    };
+                                    let (_, parts) = constant_segments(path);
+                                    let joined = parts.join("::");
+                                    if joined == "ActiveSupport::Concern" {
+                                        continue;
+                                    }
+                                    let mut visited = std::collections::BTreeSet::new();
+                                    if included_concern_overrides_controller_path(
+                                        &joined,
+                                        Some(controller.name.0.as_str()),
+                                        library_classes,
+                                        &mut visited,
+                                    ) {
+                                        return true;
+                                    }
+                                }
+                            }
                             "extend" => {
                                 for arg in args {
                                     let ExprNode::Const { path } = &*arg.node else {
@@ -409,18 +436,13 @@ fn controller_defines_controller_path(
                                     if joined == "ActiveSupport::Concern" {
                                         continue;
                                     }
-                                    let found: Vec<_> = library_classes
-                                        .iter()
-                                        .filter(|lc| lc.name.0.as_str() == joined)
-                                        .collect();
-                                    if found.is_empty()
-                                        || found.iter().any(|lc| {
-                                            lc.methods.iter().any(|m| {
-                                                m.name.as_str() == "controller_path"
-                                                    && m.receiver == crate::dialect::MethodReceiver::Instance
-                                            })
-                                        })
-                                    {
+                                    let mut visited = std::collections::BTreeSet::new();
+                                    if module_defines_instance_controller_path(
+                                        &joined,
+                                        Some(controller.name.0.as_str()),
+                                        library_classes,
+                                        &mut visited,
+                                    ) {
                                         return true;
                                     }
                                 }
@@ -431,6 +453,263 @@ fn controller_defines_controller_path(
                 }
             }
             _ => {}
+        }
+    }
+    false
+}
+
+fn resolve_library_module_name(
+    raw: &str,
+    enclosing: Option<&str>,
+    library_classes: &[LibraryClass],
+) -> Option<String> {
+    let clean = raw.trim_start_matches("::");
+    if raw.starts_with("::") {
+        return library_classes
+            .iter()
+            .any(|lc| lc.name.0.as_str() == clean)
+            .then(|| clean.to_string());
+    }
+    if let Some(mut scope) = enclosing {
+        while !scope.is_empty() {
+            let candidate = format!("{scope}::{clean}");
+            if library_classes.iter().any(|lc| lc.name.0.as_str() == candidate) {
+                return Some(candidate);
+            }
+            scope = scope.rsplit_once("::").map_or("", |(outer, _)| outer);
+        }
+    }
+    library_classes
+        .iter()
+        .any(|lc| lc.name.0.as_str() == clean)
+        .then(|| clean.to_string())
+}
+
+/// Walk `name` and every module it transitively `include`s to check whether any
+/// ancestor defines an instance-side `controller_path` method. Unknown/external
+/// modules are treated conservatively as potential overrides.
+fn module_defines_instance_controller_path(
+    name: &str,
+    enclosing: Option<&str>,
+    library_classes: &[LibraryClass],
+    visited: &mut std::collections::BTreeSet<String>,
+) -> bool {
+    let Some(resolved) = resolve_library_module_name(name, enclosing, library_classes) else {
+        return true;
+    };
+    if !visited.insert(resolved.clone()) {
+        return false;
+    }
+    let found: Vec<_> = library_classes
+        .iter()
+        .filter(|lc| lc.name.0.as_str() == resolved)
+        .collect();
+    for lc in &found {
+        if lc.methods.iter().any(|m| {
+            m.name.as_str() == "controller_path"
+                && m.receiver == crate::dialect::MethodReceiver::Instance
+        }) {
+            return true;
+        }
+        for inc in &lc.includes {
+            let inc_name = inc.0.as_str();
+            if inc_name.trim_start_matches("::") == "ActiveSupport::Concern" {
+                continue;
+            }
+            if module_defines_instance_controller_path(
+                inc_name,
+                Some(resolved.as_str()),
+                library_classes,
+                visited,
+            ) {
+                return true;
+            }
+        }
+        for expr in &lc.unknown_calls {
+            if let ExprNode::Send { recv, method, args, .. } = &*expr.node
+                && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+            {
+                match method.as_str() {
+                    "prepend" | "include" => {
+                        for arg in args {
+                            let ExprNode::Const { path } = &*arg.node else {
+                                return true;
+                            };
+                            let (_, parts) = constant_segments(path);
+                            let joined = parts.join("::");
+                            if joined == "ActiveSupport::Concern" {
+                                continue;
+                            }
+                            if module_defines_instance_controller_path(
+                                &joined,
+                                Some(resolved.as_str()),
+                                library_classes,
+                                visited,
+                            ) {
+                                return true;
+                            }
+                        }
+                    }
+                    "define_method" => {
+                        if let Some(first) = args.first() {
+                            match &*first.node {
+                                ExprNode::Lit { value: Literal::Sym { value } }
+                                    if value.as_str() == "controller_path" => return true,
+                                ExprNode::Lit { value: Literal::Str { value } }
+                                    if value == "controller_path" => return true,
+                                ExprNode::Lit { .. } => {}
+                                _ => return true,
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Check whether including a concern/module (or its transitive includes) can
+/// supply a class-side `controller_path` override (via `def self.controller_path`
+/// or `ClassMethods#controller_path`).
+fn included_concern_overrides_controller_path(
+    inc: &str,
+    enclosing: Option<&str>,
+    library_classes: &[LibraryClass],
+    visited: &mut std::collections::BTreeSet<String>,
+) -> bool {
+    let clean = inc.trim_start_matches("::");
+    if clean == "ActiveSupport::Concern" {
+        return false;
+    }
+    let resolved = resolve_library_module_name(inc, enclosing, library_classes)
+        .unwrap_or_else(|| clean.to_string());
+    if !visited.insert(resolved.clone()) {
+        return false;
+    }
+    let class_methods_name = format!("{resolved}::ClassMethods");
+    if library_classes
+        .iter()
+        .any(|lc| lc.name.0.as_str() == class_methods_name)
+    {
+        let mut cm_visited = std::collections::BTreeSet::new();
+        if module_defines_instance_controller_path(
+            &class_methods_name,
+            Some(resolved.as_str()),
+            library_classes,
+            &mut cm_visited,
+        ) {
+            return true;
+        }
+    }
+    let found: Vec<_> = library_classes
+        .iter()
+        .filter(|lc| lc.name.0.as_str() == resolved)
+        .collect();
+    for lc in found {
+        if lc.methods.iter().any(|m| {
+            m.name.as_str() == "controller_path"
+                && m.receiver == crate::dialect::MethodReceiver::Class
+        }) {
+            return true;
+        }
+        for sub_inc in &lc.includes {
+            if included_concern_overrides_controller_path(
+                sub_inc.0.as_str(),
+                Some(resolved.as_str()),
+                library_classes,
+                visited,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn library_class_overrides_controller_path(
+    class: &LibraryClass,
+    library_classes: &[LibraryClass],
+) -> bool {
+    if class.methods.iter().any(|m| {
+        m.name.as_str() == "controller_path"
+            && m.receiver == crate::dialect::MethodReceiver::Class
+    }) {
+        return true;
+    }
+    let mut concern_visited = std::collections::BTreeSet::new();
+    for inc in &class.includes {
+        if included_concern_overrides_controller_path(
+            inc.0.as_str(),
+            Some(class.name.0.as_str()),
+            library_classes,
+            &mut concern_visited,
+        ) {
+            return true;
+        }
+    }
+    for expr in &class.unknown_calls {
+        if let ExprNode::Send { recv, method, args, .. } = &*expr.node
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+        {
+            match method.as_str() {
+                "define_singleton_method" => {
+                    if let Some(first) = args.first() {
+                        match &*first.node {
+                            ExprNode::Lit { value: Literal::Sym { value } }
+                                if value.as_str() == "controller_path" => return true,
+                            ExprNode::Lit { value: Literal::Str { value } }
+                                if value == "controller_path" => return true,
+                            ExprNode::Lit { .. } => {}
+                            _ => return true,
+                        }
+                    }
+                }
+                "prepend" => {
+                    for arg in args {
+                        let ExprNode::Const { path } = &*arg.node else {
+                            return true;
+                        };
+                        let (_, parts) = constant_segments(path);
+                        let joined = parts.join("::");
+                        if joined == "ActiveSupport::Concern" {
+                            continue;
+                        }
+                        let mut visited = std::collections::BTreeSet::new();
+                        if included_concern_overrides_controller_path(
+                            &joined,
+                            Some(class.name.0.as_str()),
+                            library_classes,
+                            &mut visited,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                "extend" => {
+                    for arg in args {
+                        let ExprNode::Const { path } = &*arg.node else {
+                            return true;
+                        };
+                        let (_, parts) = constant_segments(path);
+                        let joined = parts.join("::");
+                        if joined == "ActiveSupport::Concern" {
+                            continue;
+                        }
+                        let mut visited = std::collections::BTreeSet::new();
+                        if module_defines_instance_controller_path(
+                            &joined,
+                            Some(class.name.0.as_str()),
+                            library_classes,
+                            &mut visited,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     false
@@ -455,17 +734,14 @@ fn store_contexts(app: &crate::App) -> std::collections::BTreeMap<crate::ident::
     app.controllers.iter().map(|controller| {
         let mut context = StoreContext::default();
         if let Some(surface) = surfaces.controllers.get(&controller.name) {
+            let mut visited = std::collections::BTreeSet::new();
             for inc in &surface.includes {
-                let class_methods_name = format!("{}::ClassMethods", inc.0.as_str());
-                if app.library_classes.iter().any(|lc| {
-                    (lc.name == *inc
-                        && lc.methods.iter().any(|m| {
-                            m.name.as_str() == "controller_path"
-                                && m.receiver == crate::dialect::MethodReceiver::Class
-                        }))
-                        || (lc.name.0.as_str() == class_methods_name
-                            && lc.methods.iter().any(|m| m.name.as_str() == "controller_path"))
-                }) {
+                if included_concern_overrides_controller_path(
+                    inc.0.as_str(),
+                    Some(controller.name.0.as_str()),
+                    &app.library_classes,
+                    &mut visited,
+                ) {
                     context.overrides_controller_path = true;
                 }
             }
@@ -506,10 +782,8 @@ fn store_contexts(app: &crate::App) -> std::collections::BTreeMap<crate::ident::
                     let mut local: std::collections::BTreeMap<Symbol, Vec<Expr>> = std::collections::BTreeMap::new();
                     let mut next_parent = None;
                     for class in matching_libs {
-                        context.overrides_controller_path |= class.methods.iter().any(|m| {
-                            m.name.as_str() == "controller_path"
-                                && m.receiver == crate::dialect::MethodReceiver::Class
-                        });
+                        context.overrides_controller_path |=
+                            library_class_overrides_controller_path(class, &app.library_classes);
                         for (name, value) in &class.constants {
                             local.entry(name.clone()).or_default().push(value.clone());
                         }
@@ -594,14 +868,19 @@ fn depends_on_discarded_configuration(
 /// Ruby puts a file-level constant on Object. Carry only boot stores that
 /// rate_limit actually references, keeping one object shared by controllers.
 /// A conditional, duplicate or compound boot file retains the macro's gap.
-pub(super) fn install_boot_stores(app: &mut crate::App, stores: Vec<InitializerStore>, resolver: &crate::analyze::ConstResolver) -> (std::collections::BTreeSet<Symbol>, Vec<crate::span::Span>) {
+pub(super) fn install_boot_stores(
+    app: &mut crate::App,
+    stores: Vec<InitializerStore>,
+    resolver: &crate::analyze::ConstResolver,
+    sources: &[crate::span::SourceFile],
+) -> (std::collections::BTreeSet<Symbol>, Vec<crate::span::Span>) {
     let mut blocked = std::collections::BTreeSet::new();
     let mut constants = Vec::new();
     let contexts = store_contexts(app);
     let bindings = store_bindings(app);
     let bindings = &bindings;
     let empty_blocked = std::collections::BTreeSet::new();
-    let handler_env = HandlerEnv::build(app, &empty_blocked, resolver);
+    let handler_env = HandlerEnv::build(app, &empty_blocked, resolver, sources);
     let used: std::collections::BTreeSet<Symbol> = app.controllers.iter().enumerate().flat_map(|(ctrl_idx, controller)| {
         let context = &contexts[&controller.name];
         collect_limits(
@@ -686,10 +965,16 @@ fn boot_store_expression(value: &Expr) -> bool {
 ///   end
 /// ```
 fn method_source(l: &Limit) -> String {
-    format!(
-        "  def {}\n    if ActionController::RateLimiter.exceeded?({}, {}, {}, {})\n      {}\n    end\n  end\n",
-        l.method, l.store_src, l.key_src, l.within_src, l.to_src, l.with_src
-    )
+    match &l.key_prelude {
+        Some(prelude) => format!(
+            "  def {}\n{}\n    if ActionController::RateLimiter.exceeded?({}, {}, {}, {})\n      {}\n    end\n  end\n",
+            l.method, prelude, l.store_src, l.key_src, l.within_src, l.to_src, l.with_src
+        ),
+        None => format!(
+            "  def {}\n    if ActionController::RateLimiter.exceeded?({}, {}, {}, {})\n      {}\n    end\n  end\n",
+            l.method, l.store_src, l.key_src, l.within_src, l.to_src, l.with_src
+        ),
+    }
 }
 
 struct HandlerBinding {
@@ -700,10 +985,28 @@ struct HandlerBinding {
     enclosing_locals: std::collections::BTreeSet<Symbol>,
 }
 
+struct UnsafeConstTracker {
+    qualified: std::collections::BTreeSet<String>,
+    leaves: std::collections::BTreeSet<String>,
+    owners: std::collections::BTreeSet<String>,
+}
+
+impl UnsafeConstTracker {
+    fn new() -> Self {
+        Self {
+            qualified: std::collections::BTreeSet::new(),
+            leaves: std::collections::BTreeSet::new(),
+            owners: std::collections::BTreeSet::new(),
+        }
+    }
+}
+
 struct HandlerEnv<'a> {
     resolver: &'a crate::analyze::ConstResolver,
     bindings: std::collections::BTreeMap<String, Vec<HandlerBinding>>,
-    unsafe_consts: std::collections::BTreeSet<String>,
+    parents: std::collections::BTreeMap<crate::ident::ClassId, crate::ident::ClassId>,
+    unsafe_qualified_consts: std::collections::BTreeSet<String>,
+    unsafe_leaf_consts: std::collections::BTreeSet<String>,
     unsafe_owners: std::collections::BTreeSet<String>,
     blocked_boot: &'a std::collections::BTreeSet<Symbol>,
 }
@@ -713,13 +1016,20 @@ impl<'a> HandlerEnv<'a> {
         app: &crate::App,
         blocked_boot: &'a std::collections::BTreeSet<Symbol>,
         resolver: &'a crate::analyze::ConstResolver,
+        sources: &[crate::span::SourceFile],
     ) -> Self {
         let mut bindings: std::collections::BTreeMap<String, Vec<HandlerBinding>> =
             std::collections::BTreeMap::new();
-        let mut unsafe_consts = std::collections::BTreeSet::new();
-        let mut unsafe_owners = std::collections::BTreeSet::new();
+        let mut parents: std::collections::BTreeMap<crate::ident::ClassId, crate::ident::ClassId> =
+            std::collections::BTreeMap::new();
+        let mut tracker = UnsafeConstTracker::new();
+
+        scan_sources_for_conditional_and_duplicate_const_writes(sources, &mut tracker);
 
         for class in &app.library_classes {
+            if let Some(parent) = &class.parent {
+                parents.entry(class.name.clone()).or_insert_with(|| parent.clone());
+            }
             let mut locals = std::collections::BTreeSet::new();
             for expr in &class.unknown_calls {
                 collect_scope_locals(expr, &mut locals);
@@ -740,23 +1050,26 @@ impl<'a> HandlerEnv<'a> {
                         value: value.clone(),
                         enclosing_locals: locals.clone(),
                     });
-                scan_unsafe_const_writes(value, class.name.0.as_str(), &mut unsafe_consts, &mut unsafe_owners);
+                scan_unsafe_const_writes(value, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
             for method in &class.methods {
-                scan_unsafe_const_writes(&method.body, class.name.0.as_str(), &mut unsafe_consts, &mut unsafe_owners);
+                scan_unsafe_const_writes(&method.body, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
             for expr in &class.unknown_calls {
-                scan_unsafe_const_writes(expr, class.name.0.as_str(), &mut unsafe_consts, &mut unsafe_owners);
+                scan_unsafe_const_writes(expr, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
             for expr in &class.class_ivar_initializers {
-                scan_unsafe_const_writes(expr, class.name.0.as_str(), &mut unsafe_consts, &mut unsafe_owners);
+                scan_unsafe_const_writes(expr, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
             for cond in &class.conditional_definitions {
-                scan_conditional_definitions(cond, class.name.0.as_str(), &mut unsafe_consts, &mut unsafe_owners);
+                scan_conditional_definitions(cond, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
         }
 
         for (ctrl_idx, controller) in app.controllers.iter().enumerate() {
+            if let Some(parent) = &controller.parent {
+                parents.entry(controller.name.clone()).or_insert_with(|| parent.clone());
+            }
             let locals = controller_body_locals(controller);
             for (body_idx, item) in controller.body.iter().enumerate() {
                 match item {
@@ -775,8 +1088,8 @@ impl<'a> HandlerEnv<'a> {
                                 scan_unsafe_const_writes(
                                     value,
                                     controller.name.0.as_str(),
-                                    &mut unsafe_consts,
-                                    &mut unsafe_owners,
+                                    Some(resolver),
+                                    &mut tracker,
                                 );
                                 continue;
                             }
@@ -784,32 +1097,32 @@ impl<'a> HandlerEnv<'a> {
                         scan_unsafe_const_writes(
                             expr,
                             controller.name.0.as_str(),
-                            &mut unsafe_consts,
-                            &mut unsafe_owners,
+                            Some(resolver),
+                            &mut tracker,
                         );
                     }
                     ControllerBodyItem::Action { action, .. } => {
                         scan_unsafe_const_writes(
                             &action.body,
                             controller.name.0.as_str(),
-                            &mut unsafe_consts,
-                            &mut unsafe_owners,
+                            Some(resolver),
+                            &mut tracker,
                         );
                     }
                     ControllerBodyItem::ClassMethod { method, .. } => {
                         scan_unsafe_const_writes(
                             &method.body,
                             controller.name.0.as_str(),
-                            &mut unsafe_consts,
-                            &mut unsafe_owners,
+                            Some(resolver),
+                            &mut tracker,
                         );
                     }
                     ControllerBodyItem::ClassIvarInit { expr, .. } => {
                         scan_unsafe_const_writes(
                             expr,
                             controller.name.0.as_str(),
-                            &mut unsafe_consts,
-                            &mut unsafe_owners,
+                            Some(resolver),
+                            &mut tracker,
                         );
                     }
                     ControllerBodyItem::Filter { .. } | ControllerBodyItem::PrivateMarker { .. } => {}
@@ -821,23 +1134,260 @@ impl<'a> HandlerEnv<'a> {
             for item in &model.body {
                 match item {
                     crate::dialect::ModelBodyItem::Method { method, .. } => {
-                        scan_unsafe_const_writes(&method.body, model.name.0.as_str(), &mut unsafe_consts, &mut unsafe_owners);
+                        scan_unsafe_const_writes(&method.body, model.name.0.as_str(), Some(resolver), &mut tracker);
                     }
                     crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
                         if let ExprNode::Assign { target: LValue::Const { path }, value } = &*expr.node {
                             if path.len() == 1 {
-                                scan_unsafe_const_writes(value, model.name.0.as_str(), &mut unsafe_consts, &mut unsafe_owners);
+                                scan_unsafe_const_writes(value, model.name.0.as_str(), Some(resolver), &mut tracker);
                                 continue;
                             }
                         }
-                        scan_unsafe_const_writes(expr, model.name.0.as_str(), &mut unsafe_consts, &mut unsafe_owners);
+                        scan_unsafe_const_writes(expr, model.name.0.as_str(), Some(resolver), &mut tracker);
                     }
                     _ => {}
                 }
             }
         }
 
-        Self { resolver, bindings, unsafe_consts, unsafe_owners, blocked_boot }
+        Self {
+            resolver,
+            bindings,
+            parents,
+            unsafe_qualified_consts: tracker.qualified,
+            unsafe_leaf_consts: tracker.leaves,
+            unsafe_owners: tracker.owners,
+            blocked_boot,
+        }
+    }
+}
+
+/// Scan raw Ruby sources so conditional constant writes (e.g.
+/// `H = -> { head :forbidden } if ENV["STRICT"]`) or duplicate writes that
+/// `library_class` drops before `lower_rate_limit` still mark the binding unsafe.
+fn scan_sources_for_conditional_and_duplicate_const_writes(
+    sources: &[crate::span::SourceFile],
+    tracker: &mut UnsafeConstTracker,
+) {
+    use super::util::{constant_id_str, constant_path_of};
+    use ruby_prism::Visit;
+
+    struct SourceConstScanner<'a> {
+        nesting: Vec<String>,
+        conditional_depth: usize,
+        top_write_counts: std::collections::BTreeMap<String, usize>,
+        tracker: &'a mut UnsafeConstTracker,
+    }
+
+    impl SourceConstScanner<'_> {
+        fn current_owner(&self) -> String {
+            if self.nesting.is_empty() {
+                "Object".to_string()
+            } else {
+                self.nesting.join("::")
+            }
+        }
+
+        fn mark_unqualified_write(&mut self, name: &str, unconditional_plain: bool) {
+            let qualified = format!("{}::{name}", self.current_owner());
+            if self.conditional_depth > 0 || !unconditional_plain {
+                self.tracker.qualified.insert(qualified);
+            } else {
+                let count = self.top_write_counts.entry(qualified.clone()).or_insert(0);
+                *count += 1;
+                if *count > 1 {
+                    self.tracker.qualified.insert(qualified);
+                }
+            }
+        }
+
+        fn mark_path_write(&mut self, target: &ruby_prism::ConstantPathNode<'_>) {
+            let Some(leaf) = target.name().map(|n| constant_id_str(&n).to_string()) else {
+                return;
+            };
+            let rooted = super::util::constant_path_is_rooted(target);
+            if let Some(parts) = constant_path_of(&target.as_node()) {
+                let clean: Vec<&str> = parts.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+                if clean.len() == 1 && rooted {
+                    self.tracker.qualified.insert(format!("Object::{}", clean[0]));
+                    return;
+                } else if clean.len() >= 2 && (rooted || self.nesting.is_empty()) {
+                    self.tracker.qualified.insert(clean.join("::"));
+                    return;
+                }
+            }
+            self.tracker.leaves.insert(leaf);
+        }
+    }
+
+    impl<'pr> Visit<'pr> for SourceConstScanner<'_> {
+        fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+            if let Some(superclass) = node.superclass() {
+                self.visit(&superclass);
+            }
+            let prev = self.nesting.clone();
+            if let Some(parts) = constant_path_of(&node.constant_path()) {
+                let rooted = node
+                    .constant_path()
+                    .as_constant_path_node()
+                    .is_some_and(|p| super::util::constant_path_is_rooted(&p));
+                if rooted {
+                    self.nesting.clear();
+                }
+                self.nesting.extend(parts.into_iter().filter(|s| !s.is_empty()));
+            }
+            if let Some(body) = node.body() {
+                self.visit(&body);
+            }
+            self.nesting = prev;
+        }
+        fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+            let prev = self.nesting.clone();
+            if let Some(parts) = constant_path_of(&node.constant_path()) {
+                let rooted = node
+                    .constant_path()
+                    .as_constant_path_node()
+                    .is_some_and(|p| super::util::constant_path_is_rooted(&p));
+                if rooted {
+                    self.nesting.clear();
+                }
+                self.nesting.extend(parts.into_iter().filter(|s| !s.is_empty()));
+            }
+            if let Some(body) = node.body() {
+                self.visit(&body);
+            }
+            self.nesting = prev;
+        }
+        fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_singleton_class_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_and_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_or_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_for_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_if_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_unless_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_case_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_case_match_node(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_case_match_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_while_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_until_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_def_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_block_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_lambda_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
+            self.conditional_depth += 1;
+            ruby_prism::visit_rescue_node(self, node);
+            self.conditional_depth -= 1;
+        }
+        fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+            let name = constant_id_str(&node.name()).to_string();
+            self.mark_unqualified_write(&name, true);
+            ruby_prism::visit_constant_write_node(self, node);
+        }
+        fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
+            let name = constant_id_str(&node.name()).to_string();
+            self.mark_unqualified_write(&name, false);
+            ruby_prism::visit_constant_or_write_node(self, node);
+        }
+        fn visit_constant_and_write_node(&mut self, node: &ruby_prism::ConstantAndWriteNode<'pr>) {
+            let name = constant_id_str(&node.name()).to_string();
+            self.mark_unqualified_write(&name, false);
+            ruby_prism::visit_constant_and_write_node(self, node);
+        }
+        fn visit_constant_operator_write_node(&mut self, node: &ruby_prism::ConstantOperatorWriteNode<'pr>) {
+            let name = constant_id_str(&node.name()).to_string();
+            self.mark_unqualified_write(&name, false);
+            ruby_prism::visit_constant_operator_write_node(self, node);
+        }
+        fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
+            let name = constant_id_str(&node.name()).to_string();
+            self.mark_unqualified_write(&name, false);
+        }
+        fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+            self.mark_path_write(&node.target());
+            ruby_prism::visit_constant_path_write_node(self, node);
+        }
+        fn visit_constant_path_or_write_node(&mut self, node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
+            self.mark_path_write(&node.target());
+            ruby_prism::visit_constant_path_or_write_node(self, node);
+        }
+        fn visit_constant_path_and_write_node(&mut self, node: &ruby_prism::ConstantPathAndWriteNode<'pr>) {
+            self.mark_path_write(&node.target());
+            ruby_prism::visit_constant_path_and_write_node(self, node);
+        }
+        fn visit_constant_path_operator_write_node(&mut self, node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) {
+            self.mark_path_write(&node.target());
+            ruby_prism::visit_constant_path_operator_write_node(self, node);
+        }
+        fn visit_constant_path_target_node(&mut self, node: &ruby_prism::ConstantPathTargetNode<'pr>) {
+            let name = node.name().map(|n| constant_id_str(&n).to_string());
+            if let Some(leaf) = name {
+                self.tracker.leaves.insert(leaf);
+            }
+            ruby_prism::visit_constant_path_target_node(self, node);
+        }
+    }
+
+    let mut scanner = SourceConstScanner {
+        nesting: Vec::new(),
+        conditional_depth: 0,
+        top_write_counts: std::collections::BTreeMap::new(),
+        tracker,
+    };
+    for sf in sources {
+        let parsed = ruby_prism::parse(sf.text.as_bytes());
+        scanner.nesting.clear();
+        scanner.conditional_depth = 0;
+        scanner.visit(&parsed.node());
     }
 }
 
@@ -912,10 +1462,60 @@ fn controller_body_locals(controller: &Controller) -> std::collections::BTreeSet
     locals
 }
 
-fn record_const_lvalue(target: &LValue, unsafe_consts: &mut std::collections::BTreeSet<String>) {
+fn resolve_const_write_owner(
+    recv: Option<&Expr>,
+    current_owner: &str,
+    resolver: Option<&crate::analyze::ConstResolver>,
+) -> Option<String> {
+    match recv {
+        None => Some(current_owner.to_string()),
+        Some(recv) => match &*recv.node {
+            ExprNode::SelfRef => Some(current_owner.to_string()),
+            ExprNode::Const { path } => {
+                if let Some(resolver) = resolver {
+                    resolver
+                        .namespace(recv.span, path)
+                        .map(|cid| cid.0.as_str().to_string())
+                } else {
+                    let (_, parts) = constant_segments(path);
+                    let joined = parts.join("::");
+                    (joined == current_owner).then_some(joined)
+                }
+            }
+            _ => None,
+        },
+    }
+}
+
+fn record_const_lvalue(
+    target: &LValue,
+    expr_span: crate::span::Span,
+    current_owner: &str,
+    resolver: Option<&crate::analyze::ConstResolver>,
+    tracker: &mut UnsafeConstTracker,
+) {
     if let LValue::Const { path } = target {
-        if let Some(leaf) = path.last() {
-            unsafe_consts.insert(leaf.as_str().to_string());
+        let (rooted, parts) = constant_segments(path);
+        match parts.as_slice() {
+            [leaf] if !rooted => {
+                tracker.qualified.insert(format!("{current_owner}::{leaf}"));
+            }
+            [leaf] if rooted => {
+                tracker.qualified.insert(format!("Object::{leaf}"));
+            }
+            [prefix @ .., leaf] if !prefix.is_empty() => {
+                let mut parent_path = Vec::with_capacity(prefix.len() + usize::from(rooted));
+                if rooted {
+                    parent_path.push(Symbol::from(""));
+                }
+                parent_path.extend(prefix.iter().map(|s| Symbol::from(*s)));
+                if let Some(owner) = resolver.and_then(|r| r.namespace(expr_span, &parent_path)) {
+                    tracker.qualified.insert(format!("{}::{leaf}", owner.0.as_str()));
+                } else {
+                    tracker.leaves.insert((*leaf).to_string());
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -923,18 +1523,18 @@ fn record_const_lvalue(target: &LValue, unsafe_consts: &mut std::collections::BT
 fn scan_conditional_definitions(
     cond: &crate::dialect::ConditionalDefinitions,
     owner: &str,
-    unsafe_consts: &mut std::collections::BTreeSet<String>,
-    unsafe_owners: &mut std::collections::BTreeSet<String>,
+    resolver: Option<&crate::analyze::ConstResolver>,
+    tracker: &mut UnsafeConstTracker,
 ) {
     for arm in &cond.arms {
         if let Some(expr) = &arm.condition {
-            scan_unsafe_const_writes(expr, owner, unsafe_consts, unsafe_owners);
+            scan_unsafe_const_writes(expr, owner, resolver, tracker);
         }
         for expr in &arm.statements {
-            scan_unsafe_const_writes(expr, owner, unsafe_consts, unsafe_owners);
+            scan_unsafe_const_writes(expr, owner, resolver, tracker);
         }
         for nested in &arm.nested {
-            scan_conditional_definitions(nested, owner, unsafe_consts, unsafe_owners);
+            scan_conditional_definitions(nested, owner, resolver, tracker);
         }
     }
 }
@@ -942,16 +1542,16 @@ fn scan_conditional_definitions(
 fn scan_unsafe_const_writes(
     expr: &Expr,
     current_owner: &str,
-    unsafe_consts: &mut std::collections::BTreeSet<String>,
-    unsafe_owners: &mut std::collections::BTreeSet<String>,
+    resolver: Option<&crate::analyze::ConstResolver>,
+    tracker: &mut UnsafeConstTracker,
 ) {
     match &*expr.node {
         ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
-            record_const_lvalue(target, unsafe_consts);
+            record_const_lvalue(target, expr.span, current_owner, resolver, tracker);
         }
         ExprNode::MultiAssign { targets, .. } => {
             for target in targets {
-                record_const_lvalue(target, unsafe_consts);
+                record_const_lvalue(target, expr.span, current_owner, resolver, tracker);
             }
         }
         ExprNode::Send { recv, method, args, .. } => {
@@ -987,27 +1587,56 @@ fn scan_unsafe_const_writes(
                 _ => {}
             }
             if let Some(named) = reflected_name {
+                let resolved_owner = resolve_const_write_owner(recv.as_ref(), current_owner, resolver);
                 if let Some(leaf) = named {
-                    unsafe_consts.insert(leaf);
-                } else if let Some(recv) = recv {
-                    if let ExprNode::Const { path } = &*recv.node {
-                        let (_, parts) = constant_segments(path);
-                        unsafe_owners.insert(parts.join("::"));
-                    } else if matches!(&*recv.node, ExprNode::SelfRef) {
-                        unsafe_owners.insert(current_owner.to_string());
+                    if let Some(owner) = resolved_owner {
+                        tracker.qualified.insert(format!("{owner}::{leaf}"));
                     } else {
-                        unsafe_owners.insert("Object".to_string());
+                        tracker.leaves.insert(leaf);
                     }
+                } else if let Some(owner) = resolved_owner {
+                    tracker.owners.insert(owner);
                 } else {
-                    unsafe_owners.insert(current_owner.to_string());
+                    tracker.owners.insert("Object".to_string());
                 }
             }
         }
         _ => {}
     }
     expr.node.for_each_child(&mut |child| {
-        scan_unsafe_const_writes(child, current_owner, unsafe_consts, unsafe_owners);
+        scan_unsafe_const_writes(child, current_owner, resolver, tracker);
     });
+}
+
+fn lambda_control_flow_is_portable(expr: &Expr, forbid_return: bool, in_inner_block_or_loop: bool) -> bool {
+    match &*expr.node {
+        ExprNode::Return { .. } if forbid_return => return false,
+        ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo
+            if !in_inner_block_or_loop =>
+        {
+            return false;
+        }
+        ExprNode::While { cond, body, .. } => {
+            return lambda_control_flow_is_portable(cond, forbid_return, in_inner_block_or_loop)
+                && lambda_control_flow_is_portable(body, forbid_return, true);
+        }
+        ExprNode::Lambda { extra_params, body, .. } => {
+            for p in extra_params {
+                if let Some(default) = &p.default
+                    && !lambda_control_flow_is_portable(default, forbid_return, in_inner_block_or_loop)
+                {
+                    return false;
+                }
+            }
+            return lambda_control_flow_is_portable(body, forbid_return, true);
+        }
+        _ => {}
+    }
+    let mut ok = true;
+    expr.node.for_each_child(&mut |child| {
+        ok &= lambda_control_flow_is_portable(child, forbid_return, in_inner_block_or_loop);
+    });
+    ok
 }
 
 fn lambda_is_portable(
@@ -1025,10 +1654,20 @@ fn lambda_is_portable(
         captured_outer: &std::collections::BTreeSet<Symbol>,
         same_owner: bool,
         forbid_return: bool,
+        in_inner_block_or_loop: bool,
     ) -> bool {
         match &*expr.node {
             ExprNode::Super { .. } | ExprNode::Yield { .. } => return false,
             ExprNode::Return { .. } if forbid_return => return false,
+            ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo
+                if !in_inner_block_or_loop =>
+            {
+                return false;
+            }
+            ExprNode::While { cond, body, .. } => {
+                return check(cond, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop)
+                    && check(body, bound, captured_outer, same_owner, forbid_return, true);
+            }
             ExprNode::Const { path } if !same_owner => {
                 let (rooted, _) = constant_segments(path);
                 if !rooted {
@@ -1056,16 +1695,16 @@ fn lambda_is_portable(
                         return false;
                     }
                 }
-                if !check(value, bound, captured_outer, same_owner, forbid_return) {
+                if !check(value, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop) {
                     return false;
                 }
                 match target {
                     LValue::Attr { recv, .. } => {
-                        return check(recv, bound, captured_outer, same_owner, forbid_return);
+                        return check(recv, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop);
                     }
                     LValue::Index { recv, index } => {
-                        return check(recv, bound, captured_outer, same_owner, forbid_return)
-                            && check(index, bound, captured_outer, same_owner, forbid_return);
+                        return check(recv, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop)
+                            && check(index, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop);
                     }
                     _ => return true,
                 }
@@ -1083,13 +1722,13 @@ fn lambda_is_portable(
                     }
                     match target {
                         LValue::Attr { recv, .. } => {
-                            if !check(recv, bound, captured_outer, same_owner, forbid_return) {
+                            if !check(recv, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop) {
                                 return false;
                             }
                         }
                         LValue::Index { recv, index } => {
-                            if !check(recv, bound, captured_outer, same_owner, forbid_return)
-                                || !check(index, bound, captured_outer, same_owner, forbid_return)
+                            if !check(recv, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop)
+                                || !check(index, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop)
                             {
                                 return false;
                             }
@@ -1097,10 +1736,10 @@ fn lambda_is_portable(
                         _ => {}
                     }
                 }
-                return check(value, bound, captured_outer, same_owner, forbid_return);
+                return check(value, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop);
             }
             ExprNode::Defined { operand } => {
-                return check(operand, bound, captured_outer, same_owner, forbid_return);
+                return check(operand, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop);
             }
             ExprNode::Lambda {
                 params,
@@ -1113,7 +1752,7 @@ fn lambda_is_portable(
             } => {
                 for p in extra_params {
                     if let Some(default) = &p.default {
-                        if !check(default, bound, captured_outer, same_owner, forbid_return) {
+                        if !check(default, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop) {
                             return false;
                         }
                     }
@@ -1138,21 +1777,22 @@ fn lambda_is_portable(
                     }
                 }
                 // `return` inside a nested block still returns from the enclosing
-                // lambda/method in Ruby, so propagate `forbid_return`.
-                return check(body, &inner_bound, &inner_captured_outer, same_owner, forbid_return);
+                // lambda/method in Ruby, so propagate `forbid_return`, while
+                // `next`/`break`/`redo` target this preserved inner block.
+                return check(body, &inner_bound, &inner_captured_outer, same_owner, forbid_return, true);
             }
             _ => {}
         }
         let mut ok = true;
         expr.node.for_each_child(&mut |child| {
-            ok &= check(child, bound, captured_outer, same_owner, forbid_return);
+            ok &= check(child, bound, captured_outer, same_owner, forbid_return, in_inner_block_or_loop);
         });
         ok
     }
 
     // Any local declared in the enclosing class/module body is captured if
     // read or written inside the lambda body.
-    check(body, &own_locals, enclosing_locals, same_owner, forbid_return)
+    check(body, &own_locals, enclosing_locals, same_owner, forbid_return, false)
 }
 
 /// Resolve a constant reference passed to `with:` or `by:` to its value and
@@ -1169,8 +1809,7 @@ fn resolve_handler_const<'a>(
     let Some(env) = env else {
         // Standalone controller fallback (used by unit tests without an App):
         // resolve a single-segment constant declared once earlier in this body.
-        let mut unsafe_consts = std::collections::BTreeSet::new();
-        let mut unsafe_owners = std::collections::BTreeSet::new();
+        let mut tracker = UnsafeConstTracker::new();
         let mut local_bindings: std::collections::BTreeMap<Symbol, Vec<(usize, &Expr)>> =
             std::collections::BTreeMap::new();
         for (idx, item) in controller.body.iter().enumerate() {
@@ -1182,8 +1821,8 @@ fn resolve_handler_const<'a>(
                             scan_unsafe_const_writes(
                                 value,
                                 controller.name.0.as_str(),
-                                &mut unsafe_consts,
-                                &mut unsafe_owners,
+                                None,
+                                &mut tracker,
                             );
                             continue;
                         }
@@ -1191,38 +1830,38 @@ fn resolve_handler_const<'a>(
                     scan_unsafe_const_writes(
                         expr,
                         controller.name.0.as_str(),
-                        &mut unsafe_consts,
-                        &mut unsafe_owners,
+                        None,
+                        &mut tracker,
                     );
                 }
                 ControllerBodyItem::Action { action, .. } => {
                     scan_unsafe_const_writes(
                         &action.body,
                         controller.name.0.as_str(),
-                        &mut unsafe_consts,
-                        &mut unsafe_owners,
+                        None,
+                        &mut tracker,
                     );
                 }
                 ControllerBodyItem::ClassMethod { method, .. } => {
                     scan_unsafe_const_writes(
                         &method.body,
                         controller.name.0.as_str(),
-                        &mut unsafe_consts,
-                        &mut unsafe_owners,
+                        None,
+                        &mut tracker,
                     );
                 }
                 ControllerBodyItem::ClassIvarInit { expr, .. } => {
                     scan_unsafe_const_writes(
                         expr,
                         controller.name.0.as_str(),
-                        &mut unsafe_consts,
-                        &mut unsafe_owners,
+                        None,
+                        &mut tracker,
                     );
                 }
                 ControllerBodyItem::Filter { .. } | ControllerBodyItem::PrivateMarker { .. } => {}
             }
         }
-        if unsafe_owners.contains("Object") || unsafe_owners.contains(controller.name.0.as_str()) {
+        if tracker.owners.contains("Object") || tracker.owners.contains(controller.name.0.as_str()) {
             return None;
         }
         let enclosing_locals = controller_body_locals(controller);
@@ -1231,7 +1870,11 @@ fn resolve_handler_const<'a>(
         let mut seen = std::collections::BTreeSet::new();
         while let ExprNode::Const { path } = &*current.node {
             let [name] = path.as_slice() else { return None };
-            if !seen.insert(name.clone()) || unsafe_consts.contains(name.as_str()) {
+            let qualified = format!("{}::{}", controller.name.0.as_str(), name.as_str());
+            if !seen.insert(name.clone())
+                || tracker.leaves.contains(name.as_str())
+                || tracker.qualified.contains(&qualified)
+            {
                 return None;
             }
             let [(decl_idx, value)] = local_bindings.get(name)?.as_slice() else {
@@ -1264,8 +1907,40 @@ fn resolve_handler_const<'a>(
         if owner_str == "Object" && env.blocked_boot.contains(&Symbol::from(leaf)) {
             return None;
         }
-        if env.unsafe_consts.contains(leaf) || env.unsafe_owners.contains(owner_str) {
+        if env.unsafe_qualified_consts.contains(name)
+            || env.unsafe_leaf_consts.contains(leaf)
+            || env.unsafe_owners.contains(owner_str)
+        {
             return None;
+        }
+        // For an unqualified constant reference, a dynamic write on `current_owner`,
+        // an enclosing lexical namespace, or an intermediate superclass could shadow
+        // the resolved binding without showing up in the static ConstResolver.
+        let (rooted, parts) = constant_segments(path);
+        if !rooted && parts.len() == 1 {
+            let mut scope = current_owner.0.as_str();
+            while !scope.is_empty() {
+                if env.unsafe_owners.contains(scope)
+                    || env.unsafe_qualified_consts.contains(&format!("{scope}::{leaf}"))
+                {
+                    return None;
+                }
+                scope = scope.rsplit_once("::").map_or("", |(outer, _)| outer);
+            }
+            let mut anc = env.parents.get(&current_owner);
+            let mut visited_anc = std::collections::BTreeSet::new();
+            while let Some(parent_id) = anc {
+                if !visited_anc.insert(parent_id.clone()) {
+                    break;
+                }
+                let p = parent_id.0.as_str();
+                if env.unsafe_owners.contains(p)
+                    || env.unsafe_qualified_consts.contains(&format!("{p}::{leaf}"))
+                {
+                    return None;
+                }
+                anc = env.parents.get(parent_id);
+            }
         }
         let [binding] = env.bindings.get(name)?.as_slice() else {
             return None;
@@ -1295,7 +1970,7 @@ fn collect_limits(
     overrides_controller_path: bool,
     env: Option<&HandlerEnv>,
 ) -> Vec<(usize, Limit)> {
-    let path = crate::naming::underscore(
+    let path = crate::naming::rails_underscore(
         controller.name.0.as_str().strip_suffix("Controller").unwrap_or(controller.name.0.as_str()),
     );
     let mut found: Vec<(usize, Limit)> = Vec::new();
@@ -1393,7 +2068,7 @@ fn limit_from_call(
                         resolve_handler_const(v, controller, ctrl_idx, call_idx, env)?;
                     lambda_body_source_checked(resolved, &enclosing_locals, same_owner, true)?
                 } else {
-                    lambda_body_source(v)?
+                    lambda_body_source(v, true)?
                 });
             }
             "with" => {
@@ -1455,42 +2130,76 @@ fn limit_from_call(
         (None, _) => "rate_limit".to_string(),
     };
     // Rails: ["rate-limit", scope || controller_path, name, by].compact.join(":")
-    let key_src = match scope_src {
-        Some(scope) => {
-            let mut parts = vec![format!(
-                "{} + ({}).to_s",
-                ruby_string_literal("rate-limit:"),
-                scope
-            )];
-            if let Some(n) = &name {
-                parts.push(ruby_string_literal(&format!(":{n}:")));
-            } else {
-                parts.push(ruby_string_literal(":"));
-            }
-            parts.push(format!(
-                "({}).to_s",
-                by_src.unwrap_or_else(|| "request.remote_ip".to_string())
-            ));
-            parts.join(" + ")
+    // When `by:` is provided, evaluate it once and omit the trailing component
+    // only on `nil` so `nil` and `""` stay in distinct buckets.
+    let (key_prelude, key_src) = match by_src {
+        Some(by) => {
+            let (prefix_no_colon, prefix_with_colon) = match scope_src {
+                Some(scope) => {
+                    let head = format!("{} + ({}).to_s", ruby_string_literal("rate-limit:"), scope);
+                    if let Some(n) = &name {
+                        (
+                            format!("{head} + {}", ruby_string_literal(&format!(":{n}"))),
+                            format!("{head} + {}", ruby_string_literal(&format!(":{n}:"))),
+                        )
+                    } else {
+                        (head.clone(), format!("{head} + {}", ruby_string_literal(":")))
+                    }
+                }
+                None => {
+                    let mut base = format!("rate-limit:{controller_path}");
+                    if let Some(n) = &name {
+                        base.push(':');
+                        base.push_str(n);
+                    }
+                    (
+                        ruby_string_literal(&base),
+                        ruby_string_literal(&format!("{base}:")),
+                    )
+                }
+            };
+            let prelude = format!(
+                "    __rh_rl_by = ({by})\n    __rh_rl_key = __rh_rl_by.nil? ? {prefix_no_colon} : {prefix_with_colon} + __rh_rl_by.to_s"
+            );
+            (Some(prelude), "__rh_rl_key".to_string())
         }
         None => {
-            let mut prefix = format!("rate-limit:{controller_path}");
-            if let Some(n) = &name {
-                prefix.push(':');
-                prefix.push_str(n);
-            }
-            prefix.push(':');
-            format!(
-                "{} + ({}).to_s",
-                ruby_string_literal(&prefix),
-                by_src.unwrap_or_else(|| "request.remote_ip".to_string())
-            )
+            let key_src = match scope_src {
+                Some(scope) => {
+                    let mut parts = vec![format!(
+                        "{} + ({}).to_s",
+                        ruby_string_literal("rate-limit:"),
+                        scope
+                    )];
+                    if let Some(n) = &name {
+                        parts.push(ruby_string_literal(&format!(":{n}:")));
+                    } else {
+                        parts.push(ruby_string_literal(":"));
+                    }
+                    parts.push("(request.remote_ip).to_s".to_string());
+                    parts.join(" + ")
+                }
+                None => {
+                    let mut prefix = format!("rate-limit:{controller_path}");
+                    if let Some(n) = &name {
+                        prefix.push(':');
+                        prefix.push_str(n);
+                    }
+                    prefix.push(':');
+                    format!(
+                        "{} + (request.remote_ip).to_s",
+                        ruby_string_literal(&prefix),
+                    )
+                }
+            };
+            (None, key_src)
         }
     };
     Some(Limit {
         method,
         to_src: to_src?,
         within_src: within_src?,
+        key_prelude,
         key_src,
         with_src: with_src.unwrap_or_else(|| "head(:too_many_requests)".to_string()),
         store,
@@ -1526,7 +2235,7 @@ fn handler_source(v: &Expr) -> Option<String> {
     if let ExprNode::Lit { value: Literal::Sym { value } } = &*v.node {
         return symbol_handler_source(value);
     }
-    lambda_body_source(v)
+    lambda_body_source(v, false)
 }
 
 fn symbol_handler_source(value: &Symbol) -> Option<String> {
@@ -1598,11 +2307,14 @@ fn scope_source(v: &Expr, overrides_controller_path: bool) -> Option<ScopeValue>
 /// else. Rails calls `by:` / `with:` without arguments, so a parameter
 /// (a default such as `->(key = request.remote_ip) { key }` included)
 /// has nothing to bind once only the body is inlined.
-fn lambda_body_source(v: &Expr) -> Option<String> {
+fn lambda_body_source(v: &Expr, forbid_return: bool) -> Option<String> {
     let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*v.node else {
         return None;
     };
     if !params.is_empty() || rest_param.is_some() || !extra_params.is_empty() || block_param.is_some() {
+        return None;
+    }
+    if !lambda_control_flow_is_portable(body, forbid_return, false) {
         return None;
     }
     Some(crate::emit::ruby::expr::emit_expr(body))
@@ -1737,7 +2449,11 @@ mod tests {
         let l = &limits[0].1;
         assert_eq!(l.method, "rate_limit_signup");
         assert_eq!(l.within_src, "3600");
-        assert_eq!(l.key_src, "\"rate-limit:api/tokens:signup:\" + (params[:email]).to_s");
+        assert_eq!(l.key_src, "__rh_rl_key");
+        let prelude = l.key_prelude.as_deref().expect("by prelude");
+        assert!(prelude.contains("__rh_rl_by = (params[:email])"), "{prelude}");
+        assert!(prelude.contains("\"rate-limit:api/tokens:signup\""), "{prelude}");
+        assert!(prelude.contains("\"rate-limit:api/tokens:signup:\" + __rh_rl_by.to_s"), "{prelude}");
         assert_eq!(l.with_src, "head(:too_many_requests)");
         assert!(l.only.is_empty());
     }
@@ -1822,7 +2538,8 @@ mod tests {
         assert_eq!(limit.only, vec![Symbol::from("create")]);
         assert!(limit.if_cond_expr.is_some());
         assert_eq!(limit.unless_cond.as_ref().map(|s| s.as_str()), Some("quiet?"));
-        assert!(limit.key_src.contains("@token"), "{}", limit.key_src);
+        let src = method_source(limit);
+        assert!(src.contains("@token"), "{src}");
         let filter = c.body.iter().find_map(|item| match item {
             ControllerBodyItem::Filter { filter, .. } => Some(filter),
             _ => None,

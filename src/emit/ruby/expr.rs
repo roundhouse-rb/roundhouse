@@ -37,6 +37,11 @@ thread_local! {
     /// Spinel tree, which keeps those constants on the class and drops
     /// the statements.
     static BODY_STATEMENTS: Cell<bool> = const { Cell::new(false) };
+    /// True while emitting a Spinel application tree (`BuildTarget::Spinel` or
+    /// direct `emit_spinel`). Off for CRuby/JRuby trees (where `BODY_STATEMENTS`
+    /// is set) and off for standalone expression round-trip emission
+    /// (`roundhouse-ast --round-trip`).
+    static SPINEL_APP_EMIT: Cell<bool> = const { Cell::new(false) };
     /// Direct, locked unknown-gem namespaces admitted by the Ruby project
     /// emitter. Other targets retain their constant refusal.
     static EXTERNAL_GEM_NAMESPACES: RefCell<std::collections::BTreeSet<String>> = const {
@@ -65,6 +70,7 @@ pub(super) struct Settings {
     core_class_reopen: bool,
     futamura_box: bool,
     body_statements: bool,
+    spinel_app_emit: bool,
     external_gem_namespaces: std::collections::BTreeSet<String>,
     external_includes: std::collections::BTreeMap<String, Vec<String>>,
     emitted_file: Option<std::path::PathBuf>,
@@ -76,6 +82,7 @@ impl Settings {
             core_class_reopen: IN_CORE_CLASS_REOPEN.with(Cell::get),
             futamura_box: FUTAMURA_BOX.with(Cell::get),
             body_statements: BODY_STATEMENTS.with(Cell::get),
+            spinel_app_emit: SPINEL_APP_EMIT.with(Cell::get),
             external_gem_namespaces: EXTERNAL_GEM_NAMESPACES.with(|c| c.borrow().clone()),
             external_includes: EXTERNAL_INCLUDES.with(|c| c.borrow().clone()),
             emitted_file: EMITTED_FILE.with(|c| c.borrow().clone()),
@@ -88,6 +95,7 @@ impl Settings {
         IN_CORE_CLASS_REOPEN.with(|c| c.set(self.core_class_reopen));
         FUTAMURA_BOX.with(|c| c.set(self.futamura_box));
         BODY_STATEMENTS.with(|c| c.set(self.body_statements));
+        SPINEL_APP_EMIT.with(|c| c.set(self.spinel_app_emit));
         EXTERNAL_GEM_NAMESPACES.with(|c| *c.borrow_mut() = self.external_gem_namespaces.clone());
         EXTERNAL_ROOT_INDEX.with(|c| *c.borrow_mut() = crate::gems::ExternalRootIndex::new(&self.external_gem_namespaces));
         EXTERNAL_INCLUDES.with(|c| *c.borrow_mut() = self.external_includes.clone());
@@ -163,6 +171,18 @@ pub(crate) fn with_body_statements<R>(f: impl FnOnce() -> R) -> R {
 
 pub(crate) fn carries_body_statements() -> bool {
     BODY_STATEMENTS.with(Cell::get)
+}
+
+/// Run `f` with `SPINEL_APP_EMIT` set to `yes`, restoring the previous value.
+pub(crate) fn with_spinel_app_emit<R>(yes: bool, f: impl FnOnce() -> R) -> R {
+    let prev = SPINEL_APP_EMIT.with(|c| c.replace(yes));
+    let r = f();
+    SPINEL_APP_EMIT.with(|c| c.set(prev));
+    r
+}
+
+fn spinel_app_emit_enabled() -> bool {
+    SPINEL_APP_EMIT.with(Cell::get) && !BODY_STATEMENTS.with(Cell::get)
 }
 
 pub(super) fn with_external_gem_namespaces<R>(
@@ -1468,12 +1488,17 @@ pub(super) fn emit_send_base(
     // `OpenSSL::PKey::RSA.new(pem_or_der)` (or `RSA.new(pem, "")` with empty
     // passphrase): Spinel's `packages/openssl` parses PEM/DER keys via
     // `OpenSSL::PKey.read(pem_or_der)` (its `RSA#initialize` takes raw
-    // modulus/exponent bytes). Only rewrite when arg 0 is typed String (or
-    // a String literal) so integer bit-length generation (`RSA.new(2048)` or
-    // `RSA.new(ENV.fetch("RSA_BITS", 2048))`) stays untouched.
-    let rsa_pem_arg = (args.len() == 1
-        || (args.len() == 2
-            && matches!(&*args[1].node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty())))
+    // modulus/exponent bytes). Only rewrite during Spinel application emission:
+    // CRuby/JRuby handle `RSA.new(pem[, ""])` natively (preserving RSAError for
+    // non-RSA keys and non-prompting empty passphrases on encrypted PEMs), and
+    // expression round-trip (`roundhouse-ast --round-trip`) must preserve IR.
+    // Also restrict to String-typed / String-literal arg 0 so integer bit-length
+    // generation (`RSA.new(2048)` or `RSA.new(ENV.fetch("RSA_BITS", 2048))`)
+    // stays untouched, and verify the decoded key is actually an RSA key.
+    let rsa_pem_arg = spinel_app_emit_enabled()
+        && (args.len() == 1
+            || (args.len() == 2
+                && matches!(&*args[1].node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty())))
         && (matches!(args[0].ty, Some(Ty::Str))
             || matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } }));
     if m == "new" && rsa_pem_arg {
@@ -1485,7 +1510,10 @@ pub(super) fn emit_send_base(
                     && segs.next() == Some("RSA")
                     && segs.next().is_none()
             }) {
-                return format!("OpenSSL::PKey.read({})", args_s[0]);
+                return format!(
+                    "(OpenSSL::PKey.read({}).tap {{ |_rh_k| raise(defined?(OpenSSL::PKey::RSAError) ? OpenSSL::PKey::RSAError : OpenSSL::PKey::PKeyError, \"Neither PUB key nor PRIV key: not an RSA key\") unless _rh_k.is_a?(OpenSSL::PKey::RSA) }})",
+                    args_s[0]
+                );
             }
         }
     }

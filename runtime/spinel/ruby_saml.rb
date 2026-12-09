@@ -206,14 +206,15 @@ module OneLogin
     # namespace map for accurate Exclusive and Inclusive XML Canonicalization.
     class XmlNode
       attr_reader :kind, :raw_name, :prefix, :local_name, :attrs, :ns_decls,
-                  :ns_scope, :children, :text
+                  :ns_scope, :ancestor_xml_attrs, :children, :text
 
-      def initialize(kind, raw_name, attrs, ns_decls, ns_scope, text)
+      def initialize(kind, raw_name, attrs, ns_decls, ns_scope, text, ancestor_xml_attrs = XmlParser::EMPTY_HASH)
         @kind = kind # :element or :text
         @raw_name = raw_name
         @attrs = attrs       # Array of [qname, value]
         @ns_decls = ns_decls # Hash prefix ("" for default) => uri declared on this element
         @ns_scope = ns_scope # Hash prefix => uri active on this element
+        @ancestor_xml_attrs = ancestor_xml_attrs # Hash local_name => [qname, value] inherited from ancestors
         @children = []
         @text = text
         colon = raw_name.index(":")
@@ -245,6 +246,28 @@ module OneLogin
         while i < n
           pair = @attrs[i]
           return pair[1] if pair[0] == target
+          i += 1
+        end
+        nil
+      end
+
+      def attr_ns(local, ns_uri)
+        target_local = local.to_s
+        target_ns = ns_uri.to_s
+        i = 0
+        n = @attrs.length
+        while i < n
+          pair = @attrs[i]
+          qname = pair[0]
+          c = qname.index(":")
+          if c
+            apfx = qname.byteslice(0, c).to_s
+            alocal = qname.byteslice(c + 1, qname.bytesize - c - 1).to_s
+            if alocal == target_local
+              auri = apfx == "xml" ? "http://www.w3.org/XML/1998/namespace" : (@ns_scope[apfx] || "")
+              return pair[1] if auri == target_ns
+            end
+          end
           i += 1
         end
         nil
@@ -322,13 +345,24 @@ module OneLogin
     end
 
     class XmlParser
+      MAX_XML_BYTES  = 1_048_576
+      MAX_DEPTH      = 64
+      MAX_NODES      = 10_000
+      MAX_NAMESPACES = 128
+      MAX_ATTRS      = 256
+      EMPTY_HASH     = {}.freeze
+
       def self.parse(xml)
         new(xml).parse
       end
 
       def initialize(xml)
+        raw = xml.to_s
+        if raw.bytesize > MAX_XML_BYTES
+          raise ValidationError, "XML document exceeds maximum size (#{MAX_XML_BYTES} bytes)"
+        end
         # Normalize CRLF / CR to LF per XML 1.0 section 2.11
-        @src = xml.to_s.gsub("\r\n", "\n").gsub("\r", "\n")
+        @src = raw.gsub("\r\n", "\n").gsub("\r", "\n")
         @pos = 0
         @len = @src.bytesize
       end
@@ -336,6 +370,9 @@ module OneLogin
       def parse
         root = nil
         stack = []
+        xml_scope_stack = []
+        node_count = 0
+        total_ns_decls = 0
         while @pos < @len
           if @src.getbyte(@pos) == 60 # '<'
             if starts_with?("<!--")
@@ -351,7 +388,9 @@ module OneLogin
               raise ValidationError, "unterminated CDATA" if close.nil?
               txt = @src.byteslice(@pos + 9, close - @pos - 9).to_s
               if !stack.empty?
-                stack[stack.length - 1].children << XmlNode.new(:text, "", [], {}, {}, txt)
+                node_count += 1
+                raise ValidationError, "XML node count exceeds limit" if node_count > MAX_NODES
+                stack[stack.length - 1].children << XmlNode.new(:text, "", [], EMPTY_HASH, EMPTY_HASH, txt, EMPTY_HASH)
               end
               @pos = close + 3
             elsif starts_with?("<!DOCTYPE") || starts_with?("<!ENTITY")
@@ -364,16 +403,20 @@ module OneLogin
               @pos += 1
               raise ValidationError, "unexpected closing tag </#{name}>" if stack.empty?
               top = stack.pop
+              xml_scope_stack.pop
               raise ValidationError, "mismatched closing tag </#{name}> for <#{top.raw_name}>" if top.raw_name != name
             else
               @pos += 1
               name = read_name
               raise ValidationError, "empty tag name" if name.empty?
-              parent_ns = stack.empty? ? {} : stack[stack.length - 1].ns_scope
+              node_count += 1
+              raise ValidationError, "XML node count exceeds limit" if node_count > MAX_NODES
+              raise ValidationError, "XML nesting depth exceeds limit" if stack.length >= MAX_DEPTH
+              parent_ns = stack.empty? ? EMPTY_HASH : stack[stack.length - 1].ns_scope
+              parent_xml = xml_scope_stack.empty? ? EMPTY_HASH : xml_scope_stack[xml_scope_stack.length - 1]
               attrs = []
-              ns_decls = {}
-              ns_scope = {}
-              parent_ns.each { |k, v| ns_scope[k] = v }
+              ns_decls = nil
+              local_xml = nil
               self_closing = false
 
               loop do
@@ -396,25 +439,57 @@ module OneLogin
                 skip_ws
                 aval = read_attr_value
                 if aname == "xmlns"
+                  total_ns_decls += 1
+                  raise ValidationError, "XML namespace declaration count exceeds limit" if total_ns_decls > MAX_NAMESPACES
+                  ns_decls ||= {}
                   ns_decls[""] = aval
-                  ns_scope[""] = aval
                 elsif aname.start_with?("xmlns:")
+                  total_ns_decls += 1
+                  raise ValidationError, "XML namespace declaration count exceeds limit" if total_ns_decls > MAX_NAMESPACES
                   pfx = aname.byteslice(6, aname.bytesize - 6).to_s
+                  ns_decls ||= {}
                   ns_decls[pfx] = aval
-                  ns_scope[pfx] = aval
                 else
+                  raise ValidationError, "XML attribute count exceeds limit" if attrs.length >= MAX_ATTRS
                   attrs << [aname, aval]
+                  if aname.start_with?("xml:")
+                    xlocal = aname.byteslice(4, aname.bytesize - 4).to_s
+                    local_xml ||= {}
+                    local_xml[xlocal] = [aname, aval]
+                  end
                 end
               end
 
-              node = XmlNode.new(:element, name, attrs, ns_decls, ns_scope, "")
+              if ns_decls.nil?
+                ns_decls = EMPTY_HASH
+                ns_scope = parent_ns
+              else
+                ns_scope = {}
+                parent_ns.each { |k, v| ns_scope[k] = v }
+                ns_decls.each { |k, v| ns_scope[k] = v }
+                raise ValidationError, "XML active namespace scope exceeds limit" if ns_scope.length > MAX_NAMESPACES
+              end
+
+              if local_xml.nil?
+                active_xml = parent_xml
+              else
+                active_xml = {}
+                parent_xml.each { |k, v| active_xml[k] = v }
+                local_xml.each { |k, v| active_xml[k] = v }
+                raise ValidationError, "XML xml:* attribute scope exceeds limit" if active_xml.length > MAX_NAMESPACES
+              end
+
+              node = XmlNode.new(:element, name, attrs, ns_decls, ns_scope, "", parent_xml)
               if stack.empty?
                 raise ValidationError, "multiple root elements" unless root.nil?
                 root = node
               else
                 stack[stack.length - 1].children << node
               end
-              stack << node unless self_closing
+              unless self_closing
+                stack << node
+                xml_scope_stack << active_xml
+              end
             end
           else
             lt = @src.index("<", @pos)
@@ -422,7 +497,9 @@ module OneLogin
             raw_txt = @src.byteslice(@pos, stop - @pos).to_s
             @pos = stop
             if !stack.empty?
-              stack[stack.length - 1].children << XmlNode.new(:text, "", [], {}, {}, XmlUtil.unescape(raw_txt))
+              node_count += 1
+              raise ValidationError, "XML node count exceeds limit" if node_count > MAX_NODES
+              stack[stack.length - 1].children << XmlNode.new(:text, "", [], EMPTY_HASH, EMPTY_HASH, XmlUtil.unescape(raw_txt), EMPTY_HASH)
             end
           end
         end
@@ -490,19 +567,19 @@ module OneLogin
           inc_set[p == "#default" ? "" : p] = true
           i += 1
         end
-        render_node(node, {}, exclusive, inc_set, exclude_node, parts)
+        render_node(node, XmlParser::EMPTY_HASH, exclusive, inc_set, exclude_node, parts, true)
         parts.join
       end
 
-      def self.render_node(node, rendered_ns, exclusive, inc_set, exclude_node, out)
+      def self.render_node(node, rendered_ns, exclusive, inc_set, exclude_node, out, is_root = false)
         return if !exclude_node.nil? && node.equal?(exclude_node)
         if node.text?
           out << XmlUtil.escape_text(node.text)
           return
         end
 
-        next_rendered = {}
-        rendered_ns.each { |k, v| next_rendered[k] = v }
+        next_rendered = rendered_ns
+        copied_ns = false
 
         ns_to_emit = []
         if exclusive
@@ -528,10 +605,20 @@ module OneLogin
               prev_uri = rendered_ns[""] || ""
               if cur_uri != prev_uri
                 ns_to_emit << ["", cur_uri]
+                unless copied_ns
+                  next_rendered = {}
+                  rendered_ns.each { |k, v| next_rendered[k] = v }
+                  copied_ns = true
+                end
                 next_rendered[""] = cur_uri
               end
             elsif !uri.nil? && !uri.empty? && rendered_ns[pfx] != uri
               ns_to_emit << [pfx, uri]
+              unless copied_ns
+                next_rendered = {}
+                rendered_ns.each { |k, v| next_rendered[k] = v }
+                copied_ns = true
+              end
               next_rendered[pfx] = uri
             end
           end
@@ -541,10 +628,20 @@ module OneLogin
               prev_uri = rendered_ns[""] || ""
               if uri != prev_uri
                 ns_to_emit << ["", uri]
+                unless copied_ns
+                  next_rendered = {}
+                  rendered_ns.each { |k, v| next_rendered[k] = v }
+                  copied_ns = true
+                end
                 next_rendered[""] = uri
               end
             elsif !uri.empty? && rendered_ns[pfx] != uri
               ns_to_emit << [pfx, uri]
+              unless copied_ns
+                next_rendered = {}
+                rendered_ns.each { |k, v| next_rendered[k] = v }
+                copied_ns = true
+              end
               next_rendered[pfx] = uri
             end
           end
@@ -553,7 +650,10 @@ module OneLogin
         ns_to_emit.sort! { |a, b| a[0] <=> b[0] }
 
         # Sort attributes: default/unprefixed (ns="") first by local name, then by (ns_uri, local_name).
+        # For Inclusive C14N 1.0 (REC-xml-c14n-20010315 §2.4), carry inherited ancestor xml:* attributes
+        # onto the canonicalized subtree root unless overridden locally.
         sorted_attrs = []
+        local_xml_keys = nil
         ai = 0
         while ai < node.attrs.length
           pair = node.attrs[ai]
@@ -563,12 +663,26 @@ module OneLogin
           if c
             apfx = qname.byteslice(0, c).to_s
             alocal = qname.byteslice(c + 1, qname.bytesize - c - 1).to_s
-            auri = apfx == "xml" ? "http://www.w3.org/XML/1998/namespace" : (node.ns_scope[apfx] || "")
+            if apfx == "xml"
+              auri = "http://www.w3.org/XML/1998/namespace"
+              if is_root && !exclusive
+                local_xml_keys ||= {}
+                local_xml_keys[alocal] = true
+              end
+            else
+              auri = node.ns_scope[apfx] || ""
+            end
             sorted_attrs << [auri, alocal, qname, val]
           else
             sorted_attrs << ["", qname, qname, val]
           end
           ai += 1
+        end
+        if is_root && !exclusive && !node.ancestor_xml_attrs.empty?
+          node.ancestor_xml_attrs.each do |alocal, pair|
+            next if local_xml_keys && local_xml_keys[alocal]
+            sorted_attrs << ["http://www.w3.org/XML/1998/namespace", alocal, pair[0], pair[1]]
+          end
         end
         sorted_attrs.sort! do |a, b|
           cmp = a[0] <=> b[0]
@@ -596,7 +710,7 @@ module OneLogin
 
         ci = 0
         while ci < node.children.length
-          render_node(node.children[ci], next_rendered, exclusive, inc_set, exclude_node, out)
+          render_node(node.children[ci], next_rendered, exclusive, inc_set, exclude_node, out, false)
           ci += 1
         end
 
@@ -629,8 +743,19 @@ module OneLogin
     end
 
     class Authrequest
+      attr_accessor :uuid
+
+      def initialize
+        @uuid = "_#{SecureRandom.hex(16)}"
+      end
+
+      def request_id
+        @uuid
+      end
+
       def create(settings, params = {})
-        id = "_#{SecureRandom.hex(16)}"
+        id = (@uuid && !@uuid.to_s.empty?) ? @uuid.to_s : "_#{SecureRandom.hex(16)}"
+        @uuid = id
         issue_instant = Time.now.utc.strftime("%Y-%m-%dT%H:%M:%SZ")
         sp_id = settings.effective_sp_entity_id.to_s
         acs = settings.assertion_consumer_service_url.to_s
@@ -730,18 +855,28 @@ module OneLogin
       SAML_NS  = "urn:oasis:names:tc:SAML:2.0:assertion"
       DS_NS    = "http://www.w3.org/2000/09/xmldsig#"
       EC_NS    = "http://www.w3.org/2001/10/xml-exc-c14n#"
+      XSI_NS   = "http://www.w3.org/2001/XMLSchema-instance"
       SUCCESS_STATUS = "urn:oasis:names:tc:SAML:2.0:status:Success"
       BEARER_METHOD  = "urn:oasis:names:tc:SAML:2.0:cm:bearer"
 
-      attr_reader :errors, :nameid, :settings, :attributes
+      attr_reader :errors, :nameid, :settings, :attributes, :in_response_to
 
-      def initialize(response, options = nil, settings: nil, allowed_clock_drift: nil)
+      def initialize(response, options = nil, settings: nil, allowed_clock_drift: nil, matches_request_id: nil)
         @raw_response = response.to_s
         @settings = settings || (options.is_a?(Hash) ? options[:settings] : nil)
         drift = !allowed_clock_drift.nil? ? allowed_clock_drift : (options.is_a?(Hash) ? options[:allowed_clock_drift] : nil)
         @allowed_clock_drift = drift.nil? ? 0 : drift.to_i
+        req_id = if !matches_request_id.nil?
+          matches_request_id
+        elsif options.is_a?(Hash)
+          options.key?(:matches_request_id) ? options[:matches_request_id] : options["matches_request_id"]
+        else
+          nil
+        end
+        @matches_request_id = req_id.nil? ? nil : req_id.to_s
         @errors = []
         @nameid = nil
+        @in_response_to = nil
         @attributes = Attributes.new({})
         @validated = false
         @valid = false
@@ -752,6 +887,7 @@ module OneLogin
         @validated = true
         @errors = []
         @nameid = nil
+        @in_response_to = nil
         @attributes = Attributes.new({})
         @valid = validate_response
       end
@@ -766,9 +902,15 @@ module OneLogin
       def validate_response
         return fail_with("Blank SAMLResponse") if @raw_response.strip.empty?
         return fail_with("Missing SAML settings") if @settings.nil?
+        if @raw_response.bytesize > XmlParser::MAX_XML_BYTES * 2
+          return fail_with("SAMLResponse exceeds maximum size")
+        end
 
         xml_str = decode_base64_clean(@raw_response)
         return fail_with("Empty decoded SAMLResponse") if xml_str.empty?
+        if xml_str.bytesize > XmlParser::MAX_XML_BYTES
+          return fail_with("Decoded SAMLResponse exceeds maximum size")
+        end
 
         doc = nil
         begin
@@ -780,6 +922,7 @@ module OneLogin
         unless doc.local_name == "Response" && doc.namespace_uri == SAMLP_NS
           return fail_with("Root element is not samlp:Response")
         end
+        @in_response_to = doc.attr("InResponseTo")
 
         # 1. Status must be Success
         status = doc.first_child("Status", SAMLP_NS)
@@ -826,6 +969,14 @@ module OneLogin
           end
         end
 
+        # 4c. InResponseTo binding on Response when matches_request_id is supplied
+        unless @matches_request_id.nil?
+          return fail_with("Expected request ID cannot be empty") if @matches_request_id.empty?
+          if @in_response_to.nil? || @in_response_to != @matches_request_id
+            return fail_with("Response InResponseTo '#{@in_response_to}' does not match expected request ID '#{@matches_request_id}'")
+          end
+        end
+
         # 5. Conditions (NotBefore / NotOnOrAfter / AudienceRestriction) on the signed Assertion
         now = Time.now.to_i
         conditions = assertion.first_child("Conditions", SAML_NS)
@@ -842,27 +993,27 @@ module OneLogin
             return fail_with("Invalid NotOnOrAfter timestamp") if noa.nil?
             return fail_with("Assertion expired (NotOnOrAfter #{noa_str})") if now - @allowed_clock_drift >= noa
           end
+        end
 
-          sp_id = @settings.effective_sp_entity_id.to_s
-          unless sp_id.empty?
-            aud_restrictions = conditions.child_elements("AudienceRestriction", SAML_NS)
-            unless aud_restrictions.empty?
-              ri = 0
-              while ri < aud_restrictions.length
-                auds = aud_restrictions[ri].child_elements("Audience", SAML_NS)
-                restriction_matched = false
-                ai = 0
-                while ai < auds.length
-                  if auds[ai].inner_text.strip == sp_id
-                    restriction_matched = true
-                    break
-                  end
-                  ai += 1
-                end
-                return fail_with("Audience mismatch (expected #{sp_id})") unless restriction_matched
-                ri += 1
+        sp_id = @settings.effective_sp_entity_id.to_s
+        unless sp_id.empty?
+          return fail_with("Missing Conditions / AudienceRestriction (expected #{sp_id})") if conditions.nil?
+          aud_restrictions = conditions.child_elements("AudienceRestriction", SAML_NS)
+          return fail_with("Missing AudienceRestriction (expected #{sp_id})") if aud_restrictions.empty?
+          ri = 0
+          while ri < aud_restrictions.length
+            auds = aud_restrictions[ri].child_elements("Audience", SAML_NS)
+            restriction_matched = false
+            ai = 0
+            while ai < auds.length
+              if auds[ai].inner_text.strip == sp_id
+                restriction_matched = true
+                break
               end
+              ai += 1
             end
+            return fail_with("Audience mismatch (expected #{sp_id})") unless restriction_matched
+            ri += 1
           end
         end
 
@@ -871,7 +1022,26 @@ module OneLogin
         return fail_with("Missing Subject in Assertion") if subject.nil?
 
         confirmations = subject.child_elements("SubjectConfirmation", SAML_NS)
+        if !@matches_request_id.nil? && confirmations.empty?
+          return fail_with("Missing SubjectConfirmationData InResponseTo")
+        end
         unless confirmations.empty?
+          unless @matches_request_id.nil?
+            ci = 0
+            while ci < confirmations.length
+              scds = confirmations[ci].child_elements("SubjectConfirmationData", SAML_NS)
+              si = 0
+              while si < scds.length
+                scd_irt = scds[si].attr("InResponseTo")
+                if scd_irt.nil? || scd_irt != @matches_request_id
+                  return fail_with("SubjectConfirmationData InResponseTo '#{scd_irt}' does not match expected request ID '#{@matches_request_id}'")
+                end
+                si += 1
+              end
+              ci += 1
+            end
+          end
+
           valid_bearer = false
           last_err = nil
           ci = 0
@@ -883,7 +1053,20 @@ module OneLogin
               next
             end
             scd = conf.first_child("SubjectConfirmationData", SAML_NS)
+            if !@matches_request_id.nil? && scd.nil?
+              last_err = "Missing SubjectConfirmationData InResponseTo"
+              ci += 1
+              next
+            end
             if scd
+              if !@matches_request_id.nil?
+                scd_irt = scd.attr("InResponseTo")
+                if scd_irt.nil? || scd_irt != @matches_request_id
+                  last_err = "SubjectConfirmationData InResponseTo mismatch"
+                  ci += 1
+                  next
+                end
+              end
               recip = scd.attr("Recipient")
               if !recip.nil? && !recip.empty? && !acs_url.empty? && recip != acs_url
                 last_err = "SubjectConfirmationData Recipient mismatch"
@@ -936,7 +1119,25 @@ module OneLogin
               vnodes = an.child_elements("AttributeValue", SAML_NS)
               vi = 0
               while vi < vnodes.length
-                vals << vnodes[vi].inner_text
+                vnode = vnodes[vi]
+                name_ids = vnode.child_elements("NameID", SAML_NS)
+                if !name_ids.empty?
+                  ni = 0
+                  while ni < name_ids.length
+                    nid = name_ids[ni]
+                    nq = nid.attr("NameQualifier")
+                    ntext = nid.inner_text
+                    vals << (nq && !nq.empty? ? "#{nq}/#{ntext}" : ntext)
+                    ni += 1
+                  end
+                else
+                  nil_attr = vnode.attr_ns("nil", XSI_NS)
+                  if vnode.child_elements.empty? && (nil_attr == "true" || nil_attr == "1")
+                    vals << nil
+                  else
+                    vals << vnode.inner_text
+                  end
+                end
                 vi += 1
               end
               attrs_map[key] = vals
@@ -971,9 +1172,15 @@ module OneLogin
         target = matched_nodes[0]
         return fail_with("Signature does not cover the Response or Assertion") unless target.equal?(expected_target)
 
-        # Verify Transforms and compute Reference DigestValue
-        exclusive_ref = true
+        # Verify Transforms in declared order and compute Reference DigestValue.
+        # Per XMLDSig Core, when a remaining node-set is serialized without a
+        # canonicalization transform, Inclusive Canonical XML 1.0 is the default,
+        # and enveloped-signature removal applies only when explicitly declared
+        # (and before canonicalization turns the node-set into octets).
+        exclusive_ref = false
         inc_prefixes_ref = []
+        exclude_sig = nil
+        c14n_seen = false
         transforms_node = ref.first_child("Transforms", DS_NS)
         if transforms_node
           tlist = transforms_node.child_elements("Transform", DS_NS)
@@ -981,15 +1188,27 @@ module OneLogin
           while ti < tlist.length
             alg = tlist[ti].attr("Algorithm").to_s
             if alg == "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
-              # Handled via exclude_node: sig_node
+              if c14n_seen
+                return fail_with("Invalid XML Transform order: enveloped-signature cannot follow canonicalization")
+              end
+              exclude_sig = sig_node
             elsif alg == "http://www.w3.org/2001/10/xml-exc-c14n#" || alg == "http://www.w3.org/2001/10/xml-exc-c14n#WithComments"
+              if c14n_seen
+                return fail_with("Multiple canonicalization transforms are not supported")
+              end
+              c14n_seen = true
               exclusive_ref = true
               inc_node = tlist[ti].first_child("InclusiveNamespaces", EC_NS)
               if inc_node && inc_node.attr("PrefixList")
                 inc_prefixes_ref = inc_node.attr("PrefixList").to_s.strip.split(/\s+/)
               end
             elsif alg == "http://www.w3.org/TR/2001/REC-xml-c14n-20010315" || alg == "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments"
+              if c14n_seen
+                return fail_with("Multiple canonicalization transforms are not supported")
+              end
+              c14n_seen = true
               exclusive_ref = false
+              inc_prefixes_ref = []
             else
               return fail_with("Unsupported XML Transform algorithm: #{alg}")
             end
@@ -1002,7 +1221,7 @@ module OneLogin
         return fail_with("Missing DigestMethod or DigestValue") if digest_method_node.nil? || digest_value_node.nil?
 
         digest_alg = digest_method_node.attr("Algorithm").to_s
-        canon_target = C14n.canonicalize(target, exclusive: exclusive_ref, inclusive_prefixes: inc_prefixes_ref, exclude_node: sig_node)
+        canon_target = C14n.canonicalize(target, exclusive: exclusive_ref, inclusive_prefixes: inc_prefixes_ref, exclude_node: exclude_sig)
         computed_digest_bin = compute_digest(digest_alg, canon_target)
         return fail_with("Unsupported DigestMethod: #{digest_alg}") if computed_digest_bin.nil?
 

@@ -167,6 +167,11 @@ fn ruby_saml_sqlite_stmt_and_rsa_pem_emit_and_run() {
     assert!(ruby_shim.contains("require \"onelogin/ruby-saml\""), "{ruby_shim}");
     let gemfile = std::fs::read_to_string(out_ruby.join("Gemfile")).unwrap();
     assert!(gemfile.contains("gem \"ruby-saml\""), "{gemfile}");
+    let ruby_svc = std::fs::read_to_string(out_ruby.join("app/models/saml_helper.rb")).unwrap();
+    assert!(
+        ruby_svc.contains("OpenSSL::PKey::RSA.new(pem, \"\")") && !ruby_svc.contains("OpenSSL::PKey.read"),
+        "Ruby target must keep OpenSSL::PKey::RSA.new(pem, \"\") verbatim:\n{ruby_svc}"
+    );
 
     // 3. Non-Ruby targets refuse `OneLogin::RubySaml::*`.
     let (ok_rust, err_rust, _) = app.emit("rust");
@@ -200,27 +205,72 @@ raise "bad login url: #{url}" unless url.start_with?("https://idp.example.test/s
 meta = SamlHelper.metadata_xml(cert_pem)
 raise "bad metadata" unless meta.include?("https://sp.example.test/saml/acs")
 
-# Test OpenSSL::PKey::RSA.new(pem) -> OpenSSL::PKey.read(pem)
+# Test OpenSSL::PKey::RSA.new(pem) -> OpenSSL::PKey.read(pem) + non-RSA rejection
 sig = SamlHelper.sign_jwt_payload(key.to_pem, "roundhouse-jwt")
 raise "jwt verify failed" unless cert.public_key.verify(OpenSSL::Digest.new("SHA256"), sig, "roundhouse-jwt")
+ec_key = OpenSSL::PKey::EC.generate("prime256v1")
+ec_rejected = begin
+  SamlHelper.sign_jwt_payload(ec_key.private_to_pem, "roundhouse-jwt")
+  false
+rescue OpenSSL::PKey::PKeyError
+  true
+end
+raise "expected non-RSA EC key to be rejected" unless ec_rejected
 
-# Build a cryptographically signed SAMLResponse with Exclusive C14N + RSA-SHA256
-def sign_saml(key, cert_pem, nameid:, not_on_or_after:, audience:)
+# Test Authrequest#uuid / #request_id matches the AuthnRequest XML ID
+req = OneLogin::RubySaml::Authrequest.new
+raise "uuid/request_id mismatch" unless req.uuid && req.uuid == req.request_id && req.uuid.start_with?("_")
+req_url = req.create(SamlHelper.settings(cert_pem), { "RelayState" => "/home" })
+encoded_req = req_url[/SAMLRequest=([^&]+)/, 1]
+raw_deflated = Base64.decode64(encoded_req.gsub(/%([0-9A-Fa-f]{2})/) { [$1.hex].pack("C") })
+inflated_xml = Zlib::Inflate.new(-Zlib::MAX_WBITS).inflate(raw_deflated)
+raise "AuthnRequest XML missing uuid #{req.uuid}: #{inflated_xml}" unless inflated_xml.include?(%Q(ID="#{req.uuid}"))
+
+# Build a cryptographically signed SAMLResponse with configurable C14N, transforms, conditions, InResponseTo, and attributes
+def sign_saml(
+  key,
+  cert_pem,
+  nameid:,
+  not_on_or_after:,
+  audience:,
+  include_conditions: true,
+  include_audience_restriction: true,
+  include_authn_statement: true,
+  response_in_response_to: nil,
+  scd_in_response_to: nil,
+  response_extra_attrs: "",
+  assertion_extra_attrs: "",
+  transforms_xml: %Q(<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms>),
+  digest_exclusive: true,
+  extra_attrs_xml: ""
+)
   nb = (Time.now.utc - 60).strftime("%Y-%m-%dT%H:%M:%SZ")
   noa = not_on_or_after.utc.strftime("%Y-%m-%dT%H:%M:%SZ")
   assertion_id = "_assert_123"
-  assertion_no_sig = %Q(<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="#{assertion_id}" IssueInstant="#{nb}" Version="2.0"><saml:Issuer>https://idp.example.test</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">#{nameid}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="#{noa}" Recipient="https://sp.example.test/saml/acs"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="#{nb}" NotOnOrAfter="#{noa}"><saml:AudienceRestriction><saml:Audience>#{audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="#{nb}"/><saml:AttributeStatement><saml:Attribute Name="first_name"><saml:AttributeValue>Alice</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion>)
-  doc_for_digest = OneLogin::RubySaml::XmlParser.parse(assertion_no_sig)
-  c14n_assertion = OneLogin::RubySaml::C14n.canonicalize(doc_for_digest, exclusive: true)
+  resp_irt_attr = response_in_response_to ? %Q( InResponseTo="#{response_in_response_to}") : ""
+  scd_irt_attr = scd_in_response_to ? %Q( InResponseTo="#{scd_in_response_to}") : ""
+  conditions_xml = if !include_conditions
+    ""
+  elsif include_audience_restriction
+    %Q(<saml:Conditions NotBefore="#{nb}" NotOnOrAfter="#{noa}"><saml:AudienceRestriction><saml:Audience>#{audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions>)
+  else
+    %Q(<saml:Conditions NotBefore="#{nb}" NotOnOrAfter="#{noa}"/>)
+  end
+  authn_xml = include_authn_statement ? %Q(<saml:AuthnStatement AuthnInstant="#{nb}"/>) : ""
+  assertion_no_sig = %Q(<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="#{assertion_id}" IssueInstant="#{nb}" Version="2.0"#{assertion_extra_attrs}><saml:Issuer>https://idp.example.test</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">#{nameid}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="#{noa}" Recipient="https://sp.example.test/saml/acs"#{scd_irt_attr}/></saml:SubjectConfirmation></saml:Subject>#{conditions_xml}#{authn_xml}<saml:AttributeStatement><saml:Attribute Name="first_name"><saml:AttributeValue>Alice</saml:AttributeValue></saml:Attribute>#{extra_attrs_xml}</saml:AttributeStatement></saml:Assertion>)
+  envelope_no_sig = %Q(<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_1" Version="2.0" IssueInstant="#{nb}" Destination="https://sp.example.test/saml/acs"#{resp_irt_attr}#{response_extra_attrs}><saml:Issuer>https://idp.example.test</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>#{assertion_no_sig}</samlp:Response>)
+  doc_for_digest = OneLogin::RubySaml::XmlParser.parse(envelope_no_sig)
+  assertion_for_digest = doc_for_digest.child_elements("Assertion", "urn:oasis:names:tc:SAML:2.0:assertion")[0]
+  c14n_assertion = OneLogin::RubySaml::C14n.canonicalize(assertion_for_digest, exclusive: digest_exclusive)
   digest_b64 = Base64.strict_encode64(OpenSSL::Digest.new("SHA256").digest(c14n_assertion))
 
-  signed_info = %Q(<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="##{assertion_id}"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>#{digest_b64}</ds:DigestValue></ds:Reference></ds:SignedInfo>)
+  signed_info = %Q(<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="##{assertion_id}">#{transforms_xml}<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>#{digest_b64}</ds:DigestValue></ds:Reference></ds:SignedInfo>)
   c14n_si = OneLogin::RubySaml::C14n.canonicalize(OneLogin::RubySaml::XmlParser.parse(signed_info), exclusive: true)
   sig_b64 = Base64.strict_encode64(key.sign(OpenSSL::Digest.new("SHA256"), c14n_si))
   sig_xml = %Q(<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">#{signed_info}<ds:SignatureValue>#{sig_b64}</ds:SignatureValue></ds:Signature>)
 
   signed_assertion = assertion_no_sig.sub("<saml:Subject>", "#{sig_xml}<saml:Subject>")
-  response_xml = %Q(<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_1" Version="2.0" IssueInstant="#{nb}" Destination="https://sp.example.test/saml/acs"><saml:Issuer>https://idp.example.test</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>#{signed_assertion}</samlp:Response>)
+  response_xml = %Q(<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_1" Version="2.0" IssueInstant="#{nb}" Destination="https://sp.example.test/saml/acs"#{resp_irt_attr}#{response_extra_attrs}><saml:Issuer>https://idp.example.test</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>#{signed_assertion}</samlp:Response>)
   Base64.strict_encode64(response_xml)
 end
 
@@ -243,6 +293,145 @@ wrong_aud_b64 = sign_saml(key, cert_pem, nameid: "alice@example.test", not_on_or
 res_aud = SamlHelper.verify_response(wrong_aud_b64, cert_pem)
 raise "wrong audience accepted: #{res_aud}" unless res_aud.start_with?("ERR:")
 
+# Missing Conditions or missing AudienceRestriction must be rejected when sp_entity_id is configured
+no_cond_b64 = sign_saml(key, cert_pem, nameid: "alice@example.test", not_on_or_after: Time.now + 300, audience: "https://sp.example.test/saml/metadata", include_conditions: false)
+res_no_cond = SamlHelper.verify_response(no_cond_b64, cert_pem)
+raise "missing Conditions accepted: #{res_no_cond}" unless res_no_cond.start_with?("ERR:")
+
+no_aud_b64 = sign_saml(key, cert_pem, nameid: "alice@example.test", not_on_or_after: Time.now + 300, audience: "https://sp.example.test/saml/metadata", include_audience_restriction: false)
+res_no_aud = SamlHelper.verify_response(no_aud_b64, cert_pem)
+raise "missing AudienceRestriction accepted: #{res_no_aud}" unless res_no_aud.start_with?("ERR:")
+
+# Missing AuthnStatement must be rejected
+no_authn_b64 = sign_saml(key, cert_pem, nameid: "alice@example.test", not_on_or_after: Time.now + 300, audience: "https://sp.example.test/saml/metadata", include_authn_statement: false)
+res_no_authn = SamlHelper.verify_response(no_authn_b64, cert_pem)
+raise "missing AuthnStatement accepted: #{res_no_authn}" unless res_no_authn.start_with?("ERR:")
+
+# Inclusive C14N 1.0 carries inherited xml:* attributes onto the canonicalized subtree root (with local override),
+# while Exclusive C14N does not inherit them.
+xml_doc = OneLogin::RubySaml::XmlParser.parse(%Q(<r xmlns:a="urn:a" xml:lang="en" xml:space="preserve"><c xml:lang="fr"><d/></c></r>))
+c_node = xml_doc.child_elements("c")[0]
+d_node = c_node.child_elements("d")[0]
+raise "ns_scope should be shared when child declares no namespaces" unless c_node.ns_scope.equal?(xml_doc.ns_scope) && d_node.ns_scope.equal?(xml_doc.ns_scope)
+inc_c14n = OneLogin::RubySaml::C14n.canonicalize(c_node, exclusive: false)
+raise "inclusive C14N missing inherited xml:space or local xml:lang: #{inc_c14n}" unless inc_c14n == %Q(<c xmlns:a="urn:a" xml:lang="fr" xml:space="preserve"><d></d></c>)
+exc_c14n = OneLogin::RubySaml::C14n.canonicalize(c_node, exclusive: true)
+raise "exclusive C14N must not inherit xml:space: #{exc_c14n}" unless exc_c14n == %Q(<c xml:lang="fr"><d></d></c>)
+
+# End-to-end signed assertion with inclusive C14N 1.0 + inherited xml:lang on Response
+inc_signed_b64 = sign_saml(
+  key, cert_pem,
+  nameid: "alice@example.test",
+  not_on_or_after: Time.now + 300,
+  audience: "https://sp.example.test/saml/metadata",
+  response_extra_attrs: %Q( xml:lang="en" xmlns:extra="https://extra.example"),
+  transforms_xml: %Q(<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"/></ds:Transforms>),
+  digest_exclusive: false
+)
+res_inc = SamlHelper.verify_response(inc_signed_b64, cert_pem)
+raise "inclusive C14N signed response failed: #{res_inc}" unless res_inc == "alice@example.test|Alice"
+
+# Reference transform chain: enveloped-signature ONLY defaults to Inclusive C14N 1.0
+env_only_b64 = sign_saml(
+  key, cert_pem,
+  nameid: "alice@example.test",
+  not_on_or_after: Time.now + 300,
+  audience: "https://sp.example.test/saml/metadata",
+  response_extra_attrs: %Q( xmlns:extra="https://extra.example"),
+  transforms_xml: %Q(<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/></ds:Transforms>),
+  digest_exclusive: false
+)
+res_env_only = SamlHelper.verify_response(env_only_b64, cert_pem)
+raise "enveloped-only (implicit inclusive C14N) failed: #{res_env_only}" unless res_env_only == "alice@example.test|Alice"
+
+# Missing enveloped-signature transform must NOT silently strip the signature
+no_env_b64 = sign_saml(
+  key, cert_pem,
+  nameid: "alice@example.test",
+  not_on_or_after: Time.now + 300,
+  audience: "https://sp.example.test/saml/metadata",
+  transforms_xml: %Q(<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms>),
+  digest_exclusive: true
+)
+res_no_env = SamlHelper.verify_response(no_env_b64, cert_pem)
+raise "missing enveloped-signature transform accepted: #{res_no_env}" unless res_no_env.start_with?("ERR:")
+
+# Invalid transform order (enveloped-signature after C14N) must be rejected
+bad_order_b64 = sign_saml(
+  key, cert_pem,
+  nameid: "alice@example.test",
+  not_on_or_after: Time.now + 300,
+  audience: "https://sp.example.test/saml/metadata",
+  transforms_xml: %Q(<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/></ds:Transforms>),
+  digest_exclusive: true
+)
+res_bad_order = SamlHelper.verify_response(bad_order_b64, cert_pem)
+raise "out-of-order transforms accepted: #{res_bad_order}" unless res_bad_order.start_with?("ERR:")
+
+# InResponseTo binding (matches_request_id)
+bound_b64 = sign_saml(
+  key, cert_pem,
+  nameid: "alice@example.test",
+  not_on_or_after: Time.now + 300,
+  audience: "https://sp.example.test/saml/metadata",
+  response_in_response_to: req.uuid,
+  scd_in_response_to: req.uuid
+)
+r_ok = OneLogin::RubySaml::Response.new(bound_b64, settings: SamlHelper.settings(cert_pem), matches_request_id: req.uuid)
+raise "matching InResponseTo failed: #{r_ok.errors}" unless r_ok.is_valid? && r_ok.in_response_to == req.uuid
+
+r_wrong = OneLogin::RubySaml::Response.new(bound_b64, settings: SamlHelper.settings(cert_pem), matches_request_id: "_other_req")
+raise "mismatched InResponseTo accepted" if r_wrong.is_valid?
+
+r_missing_irt = OneLogin::RubySaml::Response.new(good_b64, settings: SamlHelper.settings(cert_pem), matches_request_id: req.uuid)
+raise "missing InResponseTo accepted when matches_request_id set" if r_missing_irt.is_valid?
+
+bad_scd_b64 = sign_saml(
+  key, cert_pem,
+  nameid: "alice@example.test",
+  not_on_or_after: Time.now + 300,
+  audience: "https://sp.example.test/saml/metadata",
+  response_in_response_to: req.uuid,
+  scd_in_response_to: "_wrong_scd_id"
+)
+r_bad_scd = OneLogin::RubySaml::Response.new(bad_scd_b64, settings: SamlHelper.settings(cert_pem), matches_request_id: req.uuid)
+raise "mismatched SubjectConfirmationData InResponseTo accepted" if r_bad_scd.is_valid?
+
+# AttributeValue: xsi:nil (by namespace URI), ordinary empty string, and qualified/unqualified nested NameID
+special_attrs = %Q(<saml:Attribute Name="nil_true"><saml:AttributeValue xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true"/></saml:Attribute><saml:Attribute Name="nil_one"><saml:AttributeValue xmlns:nsx="http://www.w3.org/2001/XMLSchema-instance" nsx:nil="1"/></saml:Attribute><saml:Attribute Name="empty_str"><saml:AttributeValue/></saml:Attribute><saml:Attribute Name="fake_nil"><saml:AttributeValue xmlns:xsi="https://not-xsi.example" xsi:nil="true"/></saml:Attribute><saml:Attribute Name="targeted_id"><saml:AttributeValue><saml:NameID NameQualifier="https://idp.example.test">123</saml:NameID></saml:AttributeValue></saml:Attribute><saml:Attribute Name="plain_nid"><saml:AttributeValue><saml:NameID>456</saml:NameID></saml:AttributeValue></saml:Attribute>)
+attrs_b64 = sign_saml(
+  key, cert_pem,
+  nameid: "alice@example.test",
+  not_on_or_after: Time.now + 300,
+  audience: "https://sp.example.test/saml/metadata",
+  extra_attrs_xml: special_attrs
+)
+r_attrs = OneLogin::RubySaml::Response.new(attrs_b64, settings: SamlHelper.settings(cert_pem))
+raise "special attrs response invalid: #{r_attrs.errors}" unless r_attrs.is_valid?
+raise "xsi:nil=true should be nil" unless r_attrs.attributes.include?("nil_true") && r_attrs.attributes.single("nil_true").nil? && r_attrs.attributes.multi("nil_true") == [nil]
+raise "nsx:nil=1 should be nil" unless r_attrs.attributes.single("nil_one").nil? && r_attrs.attributes.multi("nil_one") == [nil]
+raise "empty AttributeValue should be ''" unless r_attrs.attributes.single("empty_str") == ""
+raise "non-XSI nil attr should remain ''" unless r_attrs.attributes.single("fake_nil") == ""
+raise "qualified NameID mismatch: #{r_attrs.attributes.single('targeted_id').inspect}" unless r_attrs.attributes.single("targeted_id") == "https://idp.example.test/123"
+raise "unqualified NameID mismatch: #{r_attrs.attributes.single('plain_nid').inspect}" unless r_attrs.attributes.single("plain_nid") == "456"
+
+# XML parser bounds: nesting depth, namespace declaration count, and document size
+deep_xml = ("<a>" * 70) + ("</a>" * 70)
+r_deep = OneLogin::RubySaml::Response.new(Base64.strict_encode64(deep_xml), settings: SamlHelper.settings(cert_pem))
+raise "deeply nested XML accepted" if r_deep.is_valid?
+raise "unexpected deep error: #{r_deep.errors}" unless r_deep.errors.any? { |e| e.include?("nesting depth") }
+
+many_ns = (0..130).map { |i| %Q(xmlns:p#{i}="urn:p#{i}") }.join(" ")
+ns_xml = "<r #{many_ns}/>"
+r_ns = OneLogin::RubySaml::Response.new(Base64.strict_encode64(ns_xml), settings: SamlHelper.settings(cert_pem))
+raise "excessive namespaces accepted" if r_ns.is_valid?
+raise "unexpected ns error: #{r_ns.errors}" unless r_ns.errors.any? { |e| e.include?("namespace") }
+
+big_xml = "<r>" + ("x" * (1_048_576 + 16)) + "</r>"
+r_big = OneLogin::RubySaml::Response.new(Base64.strict_encode64(big_xml), settings: SamlHelper.settings(cert_pem))
+raise "oversized XML accepted" if r_big.is_valid?
+raise "unexpected size error: #{r_big.errors}" unless r_big.errors.any? { |e| e.include?("maximum size") }
+
 puts "RUBY_SAML_COMPAT_OK"
 "###;
     std::fs::write(out_spinel.join("_probe.rb"), probe).unwrap();
@@ -256,5 +445,70 @@ puts "RUBY_SAML_COMPAT_OK"
     assert!(
         run.status.success() && stdout.contains("RUBY_SAML_COMPAT_OK"),
         "ruby probe failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_only_ruby_saml_emits_gemfile_entry_and_rust_refuses_attributes() {
+    let app = App(scratch::dir("roundhouse-ruby-saml-test-only"));
+    app.write("db/schema.rb", "ActiveRecord::Schema[8.1].define do\nend\n");
+    app.write(
+        "config/routes.rb",
+        "Rails.application.routes.draw do\n  get \"/ok\", to: \"home#index\"\nend\n",
+    );
+    app.write(
+        "app/models/application_record.rb",
+        "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+    );
+    app.write(
+        "app/controllers/application_controller.rb",
+        "class ApplicationController < ActionController::Base\nend\n",
+    );
+    app.write(
+        "app/controllers/home_controller.rb",
+        "class HomeController < ApplicationController\n  def index\n    render plain: \"ok\"\n  end\nend\n",
+    );
+    app.write(
+        "test/models/saml_only_test.rb",
+        "class SamlOnlyTest < ActiveSupport::TestCase\n  def test_attrs\n    a = OneLogin::RubySaml::Attributes.new({ \"k\" => [\"v\"] })\n    assert_equal \"v\", a.single(\"k\")\n  end\nend\n",
+    );
+
+    let (ok_ruby, err_ruby, out_ruby) = app.emit("ruby");
+    assert!(ok_ruby, "ruby emit failed:\n{err_ruby}");
+    let gemfile = std::fs::read_to_string(out_ruby.join("Gemfile")).unwrap();
+    assert!(
+        gemfile.contains("gem \"ruby-saml\""),
+        "test-only OneLogin::RubySaml reference must add ruby-saml to Gemfile:\n{gemfile}"
+    );
+
+    // Direct OneLogin::RubySaml::Attributes reference in app code must be refused on Rust.
+    app.write(
+        "app/services/attrs_only.rb",
+        "class AttrsOnly\n  def self.make\n    OneLogin::RubySaml::Attributes.new({})\n  end\nend\n",
+    );
+    let (ok_rust, err_rust, _) = app.emit("rust");
+    assert!(
+        !ok_rust,
+        "rust target must refuse OneLogin::RubySaml::Attributes:\n{err_rust}"
+    );
+}
+
+#[test]
+fn rsa_new_preserved_in_expression_round_trip() {
+    let parse_and_emit = |src: &str| -> String {
+        let parsed = ruby_prism::parse(src.as_bytes());
+        assert!(parsed.errors().next().is_none(), "parse failed for {src}");
+        let program = parsed.node().as_program_node().unwrap();
+        let stmt = program.statements().body().iter().next().unwrap();
+        let expr = roundhouse::ingest::ingest_expr(&stmt, "<round-trip>").unwrap();
+        roundhouse::emit::ruby::emit_expr(&expr)
+    };
+    assert_eq!(
+        parse_and_emit(r#"OpenSSL::PKey::RSA.new("pem")"#),
+        r#"OpenSSL::PKey::RSA.new("pem")"#
+    );
+    assert_eq!(
+        parse_and_emit(r#"OpenSSL::PKey::RSA.new("pem", "")"#),
+        r#"OpenSSL::PKey::RSA.new("pem", "")"#
     );
 }

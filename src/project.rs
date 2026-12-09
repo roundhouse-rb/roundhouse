@@ -4058,6 +4058,9 @@ fn target_files_lent(
             crate::emit::ruby::expr::with_body_statements(|| target_files_inner(lent, fixture, target))
         });
     }
+    if target == BuildTarget::Spinel {
+        return crate::emit::ruby::expr::with_spinel_app_emit(true, || target_files_inner(lent, fixture, target));
+    }
     target_files_inner(lent, fixture, target)
 }
 
@@ -10387,7 +10390,8 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // `runtime/spinel/ruby_saml.rb` on spinel.
         | "OneLogin" | "OneLogin::RubySaml" | "OneLogin::RubySaml::Settings"
         | "OneLogin::RubySaml::Authrequest" | "OneLogin::RubySaml::Metadata"
-        | "OneLogin::RubySaml::Response" | "OneLogin::RubySaml::ValidationError"
+        | "OneLogin::RubySaml::Attributes" | "OneLogin::RubySaml::Response"
+        | "OneLogin::RubySaml::ValidationError"
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"
@@ -13117,7 +13121,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 7] = [
+    const TEST_GEMS: [(Marker, &str, &str); 8] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -13140,6 +13144,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
         (Marker::Constant("JWT"), "jwt", "jwt"),
         (Marker::Constant("RestClient"), "rest-client", "rest-client"),
         (Marker::Constant("WebAuthn"), "webauthn", "webauthn"),
+        (Marker::Constant("OneLogin"), "ruby-saml", "onelogin/ruby-saml"),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();

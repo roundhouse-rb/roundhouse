@@ -1552,6 +1552,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("new", saml_authreq),
         ], &[
             ("create", Ty::Str),
+            ("uuid", Ty::Str),
+            ("uuid=", Ty::Str),
+            ("request_id", Ty::Str),
         ]);
         register_stdlib_class(classes, "OneLogin::RubySaml::Metadata", &[
             ("new", saml_meta),
@@ -1564,16 +1567,17 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ], &[
             ("single", saml_str_or_nil.clone()),
             ("[]", saml_str_or_nil.clone()),
-            ("multi", Ty::Union { variants: vec![Ty::Array { elem: std::sync::Arc::new(Ty::Str) }, Ty::Nil].into() }),
+            ("multi", Ty::Union { variants: vec![Ty::Array { elem: std::sync::Arc::new(saml_str_or_nil.clone()) }, Ty::Nil].into() }),
             ("include?", Ty::Bool),
-            ("all", Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(Ty::Str) }) }),
+            ("all", Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(saml_str_or_nil.clone()) }) }),
         ]);
         register_stdlib_class(classes, "OneLogin::RubySaml::Response", &[
             ("new", saml_resp),
         ], &[
             ("is_valid?", Ty::Bool),
             ("errors", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
-            ("nameid", saml_str_or_nil),
+            ("nameid", saml_str_or_nil.clone()),
+            ("in_response_to", saml_str_or_nil),
             ("attributes", saml_attrs),
             ("settings", Ty::Union { variants: vec![saml_settings, Ty::Nil].into() }),
         ]);

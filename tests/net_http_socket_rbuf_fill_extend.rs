@@ -190,3 +190,494 @@ end
         conn.content
     );
 }
+
+fn lower_and_emit_spinel(
+    files: Vec<(&str, &str)>,
+) -> (Vec<roundhouse::diagnostic::Diagnostic>, Vec<roundhouse::emit::EmittedFile>) {
+    let tree: HashMap<PathBuf, Vec<u8>> = files
+        .into_iter()
+        .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest tree");
+    let diags = roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Spinel);
+    let emitted = roundhouse::emit::ruby::emit_library(&app);
+    (diags, emitted)
+}
+
+#[test]
+fn rooted_module_ref_resolves_to_root_not_nested_candidate() {
+    let (diags, emitted) = lower_and_emit_spinel(vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/services/rooted_log.rb",
+            r#"
+require "net/http"
+
+module RootedHook
+  private
+  def rbuf_fill(...)
+    result = super
+    RootMark.hit
+    result
+  end
+end
+
+module RootMark
+  def self.hit; nil; end
+end
+
+module NestedMark
+  def self.hit; nil; end
+end
+
+module CallLog
+  module RootedHook
+    private
+    def rbuf_fill(...)
+      result = super
+      NestedMark.hit
+      result
+    end
+  end
+
+  class Connection < Net::HTTP
+    private
+    def connect
+      super
+      @socket.extend(::RootedHook) if @socket
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    _c = CallLog::Connection.new(\"example.com\", 80)\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ]);
+    assert!(diags.iter().all(|d| !d.message.contains("Object#extend")), "{diags:?}");
+    let conn = emitted
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("call_log/connection.rb"))
+        .expect("connection.rb");
+    assert!(
+        conn.content.contains("RootMark.hit") && !conn.content.contains("NestedMark.hit"),
+        "expected ::RootedHook to select root hook:\n{}",
+        conn.content
+    );
+}
+
+#[test]
+fn reopened_module_with_extended_hook_is_rejected() {
+    let (diags, emitted) = lower_and_emit_spinel(vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/services/reopened_hook.rb",
+            r#"
+require "net/http"
+
+module ReopenedHook
+  private
+  def rbuf_fill(...)
+    result = super
+    ReopenedMark.hit
+    result
+  end
+end
+
+module ReopenedHook
+  def self.extended(_base)
+    ReopenedMark.hit
+  end
+end
+
+module ReopenedMark
+  def self.hit; nil; end
+end
+
+class ReopenedConn < Net::HTTP
+  private
+  def connect
+    super
+    @socket.extend(ReopenedHook) if @socket
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    _c = ReopenedConn.new(\"example.com\", 80)\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        diags.iter().any(|d| d.message.contains("Object#extend")),
+        "expected reopened module with self.extended to be rejected: {diags:?}"
+    );
+    let conn = emitted
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("reopened_conn.rb"))
+        .expect("reopened_conn.rb");
+    assert!(
+        !conn.content.contains("def wire_receive"),
+        "expected no wire_receive when module defines self.extended in another opening:\n{}",
+        conn.content
+    );
+}
+
+#[test]
+fn delegated_connect_still_resets_activation_flag() {
+    let (diags, emitted) = lower_and_emit_spinel(vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/services/delegated_conn.rb",
+            r#"
+require "net/http"
+
+module DelegatedMark
+  def self.hit; nil; end
+end
+
+module DelegatedHook
+  private
+  def rbuf_fill(...)
+    result = super
+    DelegatedMark.hit
+    result
+  end
+end
+
+class DelegatedConn < Net::HTTP
+  private
+  def connect
+    super
+    enable_hook if @use_ssl
+  end
+
+  def enable_hook
+    @socket.extend(DelegatedHook) if @socket
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    _c = DelegatedConn.new(\"example.com\", 80)\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ]);
+    assert!(diags.iter().all(|d| !d.message.contains("Object#extend")), "{diags:?}");
+    let conn = emitted
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("delegated_conn.rb"))
+        .expect("delegated_conn.rb");
+    assert!(
+        conn.content.contains("@_rh_rbuf_fill_active = false")
+            && conn.content.contains("@_rh_rbuf_fill_active = true")
+            && conn.content.contains("def wire_receive(n)"),
+        "expected connect to reset @_rh_rbuf_fill_active even when delegating extend:\n{}",
+        conn.content
+    );
+}
+
+#[test]
+fn socket_receiver_dependent_hook_is_rejected() {
+    let (diags, emitted) = lower_and_emit_spinel(vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/services/self_hook.rb",
+            r#"
+require "net/http"
+
+module SelfRecorder
+  def self.record(_obj); nil; end
+end
+
+module SelfHook
+  private
+  def rbuf_fill(...)
+    result = super
+    SelfRecorder.record(self)
+    result
+  end
+end
+
+class SelfConn < Net::HTTP
+  private
+  def connect
+    super
+    @socket.extend(SelfHook) if @socket
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    _c = SelfConn.new(\"example.com\", 80)\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        diags.iter().any(|d| d.message.contains("Object#extend")),
+        "expected self-dependent hook body to be rejected: {diags:?}"
+    );
+    let conn = emitted
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("self_conn.rb"))
+        .expect("self_conn.rb");
+    assert!(
+        !conn.content.contains("def wire_receive"),
+        "expected no wire_receive for self-dependent hook:\n{}",
+        conn.content
+    );
+}
+
+#[test]
+fn fresh_receive_param_avoids_colliding_with_hook_local_n() {
+    let (diags, emitted) = lower_and_emit_spinel(vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/services/collision_conn.rb",
+            r#"
+require "net/http"
+
+module CollisionMark
+  def self.record(_x); nil; end
+end
+
+module CollisionHook
+  private
+  def rbuf_fill(...)
+    n = 0
+    result = super
+    CollisionMark.record(n)
+    result
+  end
+end
+
+class CollisionConn < Net::HTTP
+  private
+  def connect
+    super
+    @socket.extend(CollisionHook) if @socket
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    _c = CollisionConn.new(\"example.com\", 80)\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ]);
+    assert!(diags.iter().all(|d| !d.message.contains("Object#extend")), "{diags:?}");
+    let conn = emitted
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("collision_conn.rb"))
+        .expect("collision_conn.rb");
+    assert!(
+        conn.content.contains("def wire_receive(_rh_wire_n)")
+            && conn.content.contains("super(_rh_wire_n)")
+            && !conn.content.contains("super(n)"),
+        "expected fresh wire_receive param when hook binds local `n`:\n{}",
+        conn.content
+    );
+}
+
+#[test]
+fn chained_setter_value_reader_only_slot_collision_unset_tag_and_dispatch_budget() {
+    // 1. Value-used chained setter preserves RHS value + unset tag runs hook with nil
+    //    + disjoint slots for `:log` (ConstTags) and `:log_tag` (Runtime).
+    let (diags, emitted) = lower_and_emit_spinel(vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/services/rich_conn.rb",
+            r#"
+require "net/http"
+
+module AlphaLog
+  def self.mark(_tag); nil; end
+end
+
+module RichHook
+  attr_accessor :log, :log_tag
+
+  private
+  def rbuf_fill(...)
+    result = super
+    log&.mark(log_tag)
+    result
+  end
+end
+
+class RichConn < Net::HTTP
+  private
+  def connect
+    super
+    if @use_ssl
+      selected = (@socket.extend(RichHook).log = AlphaLog)
+      @socket.extend(RichHook).log_tag = (@port || 0)
+      selected
+    else
+      @socket.extend(RichHook) if @socket
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    _c = RichConn.new(\"example.com\", 80)\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ]);
+    assert!(diags.iter().all(|d| !d.message.contains("Object#extend")), "{diags:?}");
+    let conn = emitted
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("rich_conn.rb"))
+        .expect("rich_conn.rb");
+    assert!(
+        conn.content.contains("@_rh_rbuf_fill_log_tag = 0")
+            && conn.content.contains("@_rh_rbuf_fill_log_tag_val = nil"),
+        "expected distinct ivars for ConstTags :log and Runtime :log_tag:\n{}",
+        conn.content
+    );
+    // Value-used chained setter returns AlphaLog, not 1.
+    assert!(
+        conn.content.contains("selected = (@_rh_rbuf_fill_active = true")
+            && conn.content.contains("AlphaLog)"),
+        "expected value-used chained setter to produce AlphaLog:\n{}",
+        conn.content
+    );
+    // Tag 0 branch runs hook with nil instead of falling back to super(n).
+    assert!(
+        conn.content.contains("= nil) &&") && conn.content.contains(".mark(@_rh_rbuf_fill_log_tag_val)"),
+        "expected tag-0 else branch to run hook with nil accessor:\n{}",
+        conn.content
+    );
+
+    // 2. Reader-only attribute rejects chained setter.
+    let (ro_diags, ro_emitted) = lower_and_emit_spinel(vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/services/ro_conn.rb",
+            r#"
+require "net/http"
+
+module RoLog
+  def self.mark; nil; end
+end
+
+module RoHook
+  attr_reader :call_log
+
+  private
+  def rbuf_fill(...)
+    result = super
+    call_log&.mark
+    result
+  end
+end
+
+class RoConn < Net::HTTP
+  private
+  def connect
+    super
+    @socket.extend(RoHook).call_log = RoLog if @socket
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    _c = RoConn.new(\"example.com\", 80)\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        ro_diags.iter().any(|d| d.message.contains("Object#extend")),
+        "expected reader-only module to reject chained setter: {ro_diags:?}"
+    );
+    let ro_conn = ro_emitted
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("ro_conn.rb"))
+        .expect("ro_conn.rb");
+    assert!(!ro_conn.content.contains("def wire_receive"));
+
+    // 3. Dispatch budget: many read ConstTags accessors exceed budget and decline cleanly.
+    let (budget_diags, budget_emitted) = lower_and_emit_spinel(vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/services/budget_conn.rb",
+            r#"
+require "net/http"
+
+module L1; def self.m; nil; end; end
+module L2; def self.m; nil; end; end
+
+module BudgetHook
+  attr_accessor :a, :b, :c, :d
+
+  private
+  def rbuf_fill(...)
+    result = super
+    a&.m
+    b&.m
+    c&.m
+    d&.m
+    result
+  end
+end
+
+class BudgetConn < Net::HTTP
+  private
+  def connect
+    super
+    if @use_ssl
+      @socket.extend(BudgetHook).a = L1
+      @socket.extend(BudgetHook).b = L1
+      @socket.extend(BudgetHook).c = L1
+      @socket.extend(BudgetHook).d = L1
+    else
+      @socket.extend(BudgetHook).a = L2
+      @socket.extend(BudgetHook).b = L2
+      @socket.extend(BudgetHook).c = L2
+      @socket.extend(BudgetHook).d = L2
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    _c = BudgetConn.new(\"example.com\", 80)\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        budget_diags.iter().any(|d| d.message.contains("Object#extend")),
+        "expected dispatch over budget (3^4 = 81 > 16) to decline cleanly: {budget_diags:?}"
+    );
+    let budget_conn = budget_emitted
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("budget_conn.rb"))
+        .expect("budget_conn.rb");
+    assert!(!budget_conn.content.contains("def wire_receive"));
+}

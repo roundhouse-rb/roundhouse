@@ -177,22 +177,27 @@ module CableSolid
     nil
   end
 
-  # This process's poller, started once per pid. The last id is read
-  # before it returns, so a broadcast after the first socket connects is
-  # never missed.
+  # This process's poller, started once per pid. Opening the cable DB and
+  # reading the initial `MAX(id)` happen inside `SUB_LOCK` so concurrent
+  # upgrades wait until the cursor is established and never miss a broadcast,
+  # and `SUBSCRIBER_PID` is recorded only after startup succeeds so a transient
+  # failure remains retryable.
   def self.ensure_subscriber
     return nil unless enabled?
     pid = Process.pid
-    db = nil
     SUB_LOCK.synchronize do
-      if SUBSCRIBER_PID[0] != pid
-        SUBSCRIBER_PID[0] = pid
+      return nil if SUBSCRIBER_PID[0] == pid
+      db = nil
+      begin
         db = open
+        last_id = db.get_first_value("SELECT MAX(\"id\") FROM \"solid_cable_messages\"").to_i
+        Thread.new { CableSolid.poll_loop(db, last_id) }
+        SUBSCRIBER_PID[0] = pid
+      rescue StandardError
+        db.close if db && !db.closed? rescue nil
+        raise
       end
     end
-    return nil if db.nil?
-    last_id = db.get_first_value("SELECT MAX(\"id\") FROM \"solid_cable_messages\"").to_i
-    Thread.new { CableSolid.poll_loop(db, last_id) }
     nil
   end
 
@@ -216,10 +221,15 @@ module CableSolid
       [last_id]
     ).each do |id, channel, payload|
       last_id = id
-      stream = stream_of(channel.to_s)
-      next if stream.nil?
       begin
-        Cable.deliver_json(stream, payload.to_s)
+        raw_channel = channel.to_s.dup
+        raw_channel.force_encoding(Encoding::UTF_8)
+        next unless raw_channel.valid_encoding?
+        stream = stream_of(raw_channel)
+        next if stream.nil?
+        raw_payload = payload.to_s.dup
+        raw_payload.force_encoding(Encoding::UTF_8)
+        Cable.deliver_json(stream, raw_payload)
       rescue StandardError => e
         $stderr.print "[cable solid_cable] delivery failed: " + e.message + "\n"
       end

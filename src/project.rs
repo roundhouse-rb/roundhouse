@@ -7298,11 +7298,17 @@ fn apply_postgresql_tree(files: &mut Vec<(String, String)>, app: &App, target: R
     }
 
     // The gem, and a fresh lock: the committed one is SQLite's.
+    // Keep `sqlite3` alongside `pg` when CRuby uses Solid Cable over a separate SQLite database.
     let gemfile = files.iter_mut().find(|(p, _)| p == "Gemfile").ok_or("PostgreSQL tree: Gemfile not found")?;
     if !gemfile.1.contains("gem \"sqlite3\"") {
         return Err("PostgreSQL tree: expected `gem \"sqlite3\"` in the scaffold Gemfile".to_string());
     }
-    gemfile.1 = gemfile.1.replace("gem \"sqlite3\"", "gem \"pg\"");
+    let pg_gems = if app.cable_solid.is_some() && matches!(target, RequireTarget::RubyFamily) {
+        "gem \"pg\"\ngem \"sqlite3\""
+    } else {
+        "gem \"pg\""
+    };
+    gemfile.1 = gemfile.1.replace("gem \"sqlite3\"", pg_gems);
 
     const SERVER_POSTGRESQL: &str = "    # PostgreSQL: the server DATABASE_URL names, else libpq's PG*\n    # variables (apply_postgresql_tree).\n    path = ENV.fetch(\"DATABASE_URL\", \"\")\n";
     // `SqliteAdapter.configure` creates a SQLite file's directory first, as Rails' SQLite3Adapter does; for a URL it

@@ -129,25 +129,35 @@ pub fn parse_solid(text: &str) -> (Option<CableSolidConfig>, Vec<String>) {
             }
         }
     };
-    let mut duration = |key: &str, default: f64| -> f64 {
+    let mut duration = |key: &str, default: f64, require_positive: bool| -> f64 {
         match production.get(key) {
             None | Some(Value::Null) => default,
             Some(Value::String(raw)) if raw.is_empty() => default,
-            Some(Value::String(raw)) => parse_duration(raw).unwrap_or_else(|| {
-                warnings.push(format!(
-                    "config/cable.yml's production `{key}:` (`{}`) is not read as `<amount>.<unit>`; the default {default} s is used",
-                    unmark(raw, &tags)
-                ));
-                default
-            }),
+            Some(Value::String(raw)) => match parse_duration(raw) {
+                Some(v) if v.is_finite() && (if require_positive { v > 0.0 } else { v >= 0.0 }) => v,
+                Some(_) => {
+                    warnings.push(format!(
+                        "config/cable.yml's production `{key}:` (`{}`) must be a positive finite duration; the default {default} s is used",
+                        unmark(raw, &tags)
+                    ));
+                    default
+                }
+                None => {
+                    warnings.push(format!(
+                        "config/cable.yml's production `{key}:` (`{}`) is not read as `<amount>.<unit>`; the default {default} s is used",
+                        unmark(raw, &tags)
+                    ));
+                    default
+                }
+            },
             Some(other) => {
                 warnings.push(format!("config/cable.yml's production `{key}:` ({other:?}) is not a String like `0.1.seconds`; the default {default} s is used"));
                 default
             }
         }
     };
-    let polling_interval = duration("polling_interval", 0.1);
-    let message_retention = duration("message_retention", 86_400.0);
+    let polling_interval = duration("polling_interval", 0.1, true);
+    let message_retention = duration("message_retention", 86_400.0, false);
     // `options.trim_batch_size.to_i`, 100 below 2.
     let trim_batch_size = match production.get("trim_batch_size") {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
@@ -316,6 +326,12 @@ mod tests {
     #[test]
     fn solid_cable_what_is_not_read() {
         let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  polling_interval: <%= ENV['POLL'] %>\n");
+        assert_eq!(config.unwrap().polling_interval, 0.1);
+        assert!(warnings[0].contains("polling_interval"), "{warnings:?}");
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  polling_interval: -1.seconds\n");
+        assert_eq!(config.unwrap().polling_interval, 0.1);
+        assert!(warnings[0].contains("polling_interval"), "{warnings:?}");
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  polling_interval: 0.seconds\n");
         assert_eq!(config.unwrap().polling_interval, 0.1);
         assert!(warnings[0].contains("polling_interval"), "{warnings:?}");
         let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  encrypt: true\n");

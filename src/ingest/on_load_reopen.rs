@@ -496,7 +496,14 @@ fn carry_framework_include(call: &ruby_prism::CallNode<'_>, scope: &[String], fi
     let call_span = super::util::node_span(&call.as_node(), file);
     let source = format!("class {class}\n  include {}\nend\n", mixins.join(", "));
     match super::library_class::ingest_library_classes(source.as_bytes(), file) {
-        Ok(classes) => {
+        Ok(mut classes) => {
+            for lc in &mut classes {
+                lc.include_spans = vec![call_span; lc.includes.len()];
+                if !lc.include_statements.is_empty() {
+                    lc.include_statements =
+                        crate::dialect::include_statements::of_spans(&lc.include_spans);
+                }
+            }
             // `top_level_mixins::openings` also records a top-level
             // `Framework::Base.include(M)` statement as an opening of the
             // receiver. Remove that duplicate opening for the same span so the

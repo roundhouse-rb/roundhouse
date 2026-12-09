@@ -936,3 +936,60 @@ fn top_level_rooted_framework_include_not_duplicated() {
     let model = app.models.iter().find(|m| m.name.0.as_str() == "Category").unwrap();
     assert_eq!(model.validations().count(), 1);
 }
+
+#[test]
+fn carried_framework_include_preserves_call_span_for_unresolved_include_diagnostic() {
+    let padding = "# padding line to shift byte offsets well past the synthetic wrapper\n".repeat(6);
+    let call_line = "ActiveRecord::Base.include MissingMarker\n";
+    let hook = format!("{padding}{call_line}");
+    let expected_start = padding.len() as u32;
+    let expected_end = expected_start + "ActiveRecord::Base.include MissingMarker".len() as u32;
+
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("lib/tagging/wire.rb", hook.as_str()),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n"),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    let ar = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "ActiveRecord::Base")
+        .expect("carried ActiveRecord::Base");
+    assert_eq!(ar.include_spans.len(), 1);
+    assert_eq!(ar.include_spans[0].start, expected_start);
+    assert_eq!(ar.include_spans[0].end, expected_end);
+    assert!(
+        ar.include_statements.is_empty()
+            || ar.include_statements
+                == roundhouse::dialect::include_statements::of_spans(&ar.include_spans),
+        "include_statements must stay consistent with include_spans: {:?}",
+        ar.include_statements
+    );
+
+    let mut analyzer = Analyzer::new(&app);
+    analyzer.analyze(&mut app);
+    let ar = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "ActiveRecord::Base")
+        .expect("carried ActiveRecord::Base after analyze");
+    let unresolved = ar
+        .unknown_calls
+        .iter()
+        .find(|call| {
+            matches!(
+                call.diagnostic(),
+                Some(roundhouse::diagnostic::DiagnosticKind::Unsupported { construct, detail, .. })
+                    if construct.as_str() == "include"
+                        && detail.contains("ActiveRecord::Base includes unresolved MissingMarker")
+            )
+        })
+        .expect("expected unresolved-include diagnostic on ActiveRecord::Base");
+    assert_eq!(unresolved.span.start, expected_start);
+    assert_eq!(unresolved.span.end, expected_end);
+}

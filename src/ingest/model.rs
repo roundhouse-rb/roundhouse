@@ -2307,18 +2307,20 @@ fn dispatched_named_constant_write(call: &ruby_prism::CallNode<'_>) -> Option<St
 /// A constant read inside a call to one of these (or inside a string/regex
 /// interpolation) feeds a one-way dependency (`source -> target`), not a
 /// bidirectional mutable alias.
-const VALUE_COPY_METHODS: &[&str] = &[
-    "join", "to_s", "to_sym", "to_i", "to_f", "size", "length", "count", "sum", "inspect",
+pub(super) const VALUE_COPY_METHODS: &[&str] = &[
+    "join", "to_sym", "to_i", "to_f", "size", "length", "count", "sum", "inspect",
     "include?", "member?", "key?", "any?", "all?", "none?", "empty?", "nil?", "frozen?", "is_a?",
     "==", "!=", "<", "<=", ">", ">=", "<=>",
 ];
 
 /// Methods that a dynamic `send`/`public_send`/`__send__` call could invoke to
-/// define, remove, read reflectively, or eval constants on an owner.
+/// define, remove, read reflectively, acquire reflective callables, or eval
+/// constants on an owner.
 const REFLECTION_TARGETS: &[&str] = &[
     "const_set", "remove_const", "const_get", "send", "__send__", "public_send",
     "class_eval", "module_eval", "class_exec", "module_exec", "instance_eval", "instance_exec",
     "eval", "binding", "autoload",
+    "method", "public_method", "singleton_method", "instance_method", "public_instance_method",
 ];
 
 /// True when a `send` / `__send__` / `public_send` call is proven unable to
@@ -2469,7 +2471,12 @@ fn constant_reads_classified(node: &Node<'_>) -> (Vec<String>, Vec<String>) {
                 ruby_prism::visit_call_node(self, node);
                 self.derived_only = prev;
             } else {
+                // A non-copy call inside interpolation (e.g. `"#{BOX << PAT}"`)
+                // can store or mutate its operands, so preserve alias edges.
+                let prev = self.derived_only;
+                self.derived_only = false;
                 ruby_prism::visit_call_node(self, node);
+                self.derived_only = prev;
             }
         }
     }

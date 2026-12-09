@@ -524,3 +524,58 @@ end
         assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(&format!(":{attr},"))), "{attr}: {gaps:?}");
     }
 }
+
+#[test]
+fn const_taint_review_regressions_preserve_soundness() {
+    // 1. String#to_s returns self, so mutating COPY = PAT.to_s must taint PAT.
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/kinds.rb",
+            "module Kinds\n  PAT = '[a-z]+'\n  COPY = PAT.to_s\n  def self.mutate\n    COPY << '0-9'\n  end\nend\n",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  validates :name, format: { with: /\\A#{Kinds::PAT}\\z/ }\nend\n",
+        ),
+    ]);
+    assert!(rules(&app, "Widget", "name").is_empty(), "to_s alias must taint PAT: {gaps:?}");
+
+    // 2. Reflective callable acquisition via send(:method, :const_set).call(...) must mark owner reflected.
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/owner.rb",
+            "class Owner\n  LIMIT = 42\nend\nOwner.send(:method, :const_set).call(:LIMIT, 7)\n",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  validates :text, length: { maximum: Owner::LIMIT }\nend\n",
+        ),
+    ]);
+    assert!(rules(&app, "Widget", "text").is_empty(), "send(:method, :const_set) must reflect Owner: {gaps:?}");
+
+    // 3. Side-effecting call inside string interpolation (`"#{BOX << PAT}"`) must keep alias edge.
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/interp_box.rb",
+            "module InterpBox\n  PAT = '[a-z]+'\n  BOX = []\n  DESCRIPTION = \"#{BOX << PAT}\"\n  def self.mutate\n    BOX.first << '0-9'\n  end\nend\n",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  validates :name, format: { with: /\\A#{InterpBox::PAT}\\z/ }\nend\n",
+        ),
+    ]);
+    assert!(rules(&app, "Widget", "name").is_empty(), "side-effecting call inside interpolation must alias operands: {gaps:?}");
+
+    // 4. Receiverless public_send(field) whose result is mutated must keep owner reflected.
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/mutated_send.rb",
+            "class MutatedSend\n  PAT = '[a-z]+'\n  def pat; PAT; end\n  def tweak(field)\n    public_send(field) << '0-9'\n  end\nend\n",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  validates :name, format: { with: /\\A#{MutatedSend::PAT}\\z/ }\nend\n",
+        ),
+    ]);
+    assert!(rules(&app, "Widget", "name").is_empty(), "mutated public_send result must keep owner reflected: {gaps:?}");
+}

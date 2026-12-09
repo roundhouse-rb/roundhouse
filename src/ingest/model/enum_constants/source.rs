@@ -290,7 +290,11 @@ impl EnumConstants {
                     && let Some(call) = node.as_call_node()
                     && call.receiver().is_none_or(|r| r.as_self_node().is_some())
                     && super::super::REFLECTION_METHODS.contains(&constant_id_str(&call.name()).as_ref())
-                    && !super::super::send_cannot_reflect(&call, in_class_instance_method(&self.parents))
+                    && !super::super::send_cannot_reflect(
+                        &call,
+                        in_class_instance_method(&self.parents)
+                            && !call_result_may_be_mutated(&call, &self.parents),
+                    )
                 {
                     // Outside any body the receiver is `main`, whose
                     // `const_get` reaches every owner, as `Object`'s does;
@@ -783,6 +787,35 @@ fn anonymous_module(target: &Node<'_>, parents: &[Node<'_>]) -> bool {
     ruby_prism::Visit::visit(&mut writes, scope);
     let writes = writes.found;
     !writes.is_empty() && writes.iter().all(|&m| m)
+}
+
+fn call_result_may_be_mutated(call: &ruby_prism::CallNode<'_>, parents: &[Node<'_>]) -> bool {
+    let mut child_start = call.location().start_offset();
+    let mut child_end = call.location().end_offset();
+    for parent in parents.iter().rev() {
+        if let Some(p) = parent.as_parentheses_node() {
+            child_start = p.location().start_offset();
+            child_end = p.location().end_offset();
+            continue;
+        }
+        if let Some(s) = parent.as_statements_node()
+            && s.body().len() == 1
+        {
+            child_start = s.location().start_offset();
+            child_end = s.location().end_offset();
+            continue;
+        }
+        if let Some(outer) = parent.as_call_node()
+            && outer.receiver().is_some_and(|r| {
+                r.location().start_offset() == child_start && r.location().end_offset() == child_end
+            })
+        {
+            let name = constant_id_str(&outer.name());
+            return !super::super::VALUE_COPY_METHODS.contains(&name.as_ref());
+        }
+        break;
+    }
+    false
 }
 
 /// True when `parents` places the call directly inside an instance `def` of a

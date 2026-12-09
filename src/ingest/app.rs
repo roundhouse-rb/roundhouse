@@ -9079,10 +9079,18 @@ fn substitute_params(
         .filter(|(n, _)| !bindings.iter().any(|(b, _)| b == n))
         .collect();
     bindings.extend(extra);
+    // Collect conditionals whose condition reads a parameter that the macro
+    // body reassigns, BEFORE `replace` turns those parameter reads into their
+    // initial/default literals. Folding them here would freeze the pre-reassignment
+    // value before `expand_macro_filters` evaluates the reassignment.
+    let reassigned_locals = collect_assigned_local_names(&body);
+    let blocked_if_spans = collect_ifs_reading_any(&body, &reassigned_locals);
+    let initial_locals: crate::det::HashSet<crate::ident::Symbol> =
+        bindings.iter().map(|(n, _)| n.clone()).collect();
     replace(&mut body, &bindings);
     flatten_literal_keyword_splats(&mut body);
     fold_literal_hash_reads(&mut body);
-    fold_literal_conditionals(&mut body);
+    fold_literal_conditionals(&mut body, &blocked_if_spans, &initial_locals);
     Some(body)
 }
 
@@ -9355,14 +9363,104 @@ fn fold_literal_hash_reads(expr: &mut crate::expr::Expr) {
     });
 }
 
+/// Collect all plain local variable names assigned anywhere in `expr`.
+fn collect_assigned_local_names(expr: &crate::expr::Expr) -> crate::det::HashSet<crate::ident::Symbol> {
+    use crate::expr::{ExprNode, LValue};
+    fn is_plain_local(name: &crate::ident::Symbol) -> bool {
+        let s = name.as_str();
+        !s.starts_with("@@") && !s.starts_with('$')
+    }
+    fn walk(expr: &crate::expr::Expr, out: &mut crate::det::HashSet<crate::ident::Symbol>) {
+        match &*expr.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+                if is_plain_local(name) {
+                    out.insert(name.clone());
+                }
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for target in targets {
+                    if let LValue::Var { name, .. } = target
+                        && is_plain_local(name)
+                    {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+            ExprNode::Let { name, .. } => {
+                if is_plain_local(name) {
+                    out.insert(name.clone());
+                }
+            }
+            _ => {}
+        }
+        expr.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = crate::det::HashSet::default();
+    walk(expr, &mut out);
+    out
+}
+
+/// Collect the spans of `ExprNode::If` nodes whose condition references any
+/// variable in `names`.
+fn collect_ifs_reading_any(
+    expr: &crate::expr::Expr,
+    names: &crate::det::HashSet<crate::ident::Symbol>,
+) -> crate::det::HashSet<crate::span::Span> {
+    use crate::expr::ExprNode;
+    if names.is_empty() {
+        return crate::det::HashSet::default();
+    }
+    fn reads_any(expr: &crate::expr::Expr, names: &crate::det::HashSet<crate::ident::Symbol>) -> bool {
+        if let ExprNode::Var { name, .. } = &*expr.node
+            && names.contains(name)
+        {
+            return true;
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |c| found |= reads_any(c, names));
+        found
+    }
+    fn walk(
+        expr: &crate::expr::Expr,
+        names: &crate::det::HashSet<crate::ident::Symbol>,
+        out: &mut crate::det::HashSet<crate::span::Span>,
+    ) {
+        if let ExprNode::If { cond, .. } = &*expr.node
+            && reads_any(cond, names)
+        {
+            out.insert(expr.span);
+        }
+        expr.node.for_each_child(&mut |c| walk(c, names, out));
+    }
+    let mut out = crate::det::HashSet::default();
+    walk(expr, names, &mut out);
+    out
+}
+
 /// `true ? :a : :b` / `if false; ...; else ...; end` once macro parameters
 /// have been substituted with literals: replace with the statically chosen
 /// branch so filter macros like
 /// `around_action(render_steps ? :a : :b, only: only)` expand cleanly.
-fn fold_literal_conditionals(expr: &mut crate::expr::Expr) {
-    use crate::expr::{ExprNode, Literal};
+///
+/// Any local assigned only in the discarded branch (not yet bound in scope
+/// and not already defined by the kept branch) is declared as `nil` ahead of
+/// the kept expression, matching Ruby's parse-time local scoping without
+/// overwriting existing bindings.
+fn fold_literal_conditionals(
+    expr: &mut crate::expr::Expr,
+    blocked_if_spans: &crate::det::HashSet<crate::span::Span>,
+    initial_locals: &crate::det::HashSet<crate::ident::Symbol>,
+) {
+    use crate::expr::{Expr, ExprNode, LValue, Literal};
+    use crate::ident::{Symbol, VarId};
 
-    fn literal_truthiness(cond: &crate::expr::Expr) -> Option<bool> {
+    fn is_plain_local(name: &Symbol) -> bool {
+        let s = name.as_str();
+        !s.starts_with("@@") && !s.starts_with('$')
+    }
+
+    fn literal_truthiness(cond: &Expr) -> Option<bool> {
         match &*cond.node {
             ExprNode::Lit { value: Literal::Bool { value } } => Some(*value),
             ExprNode::Lit { value: Literal::Nil } => Some(false),
@@ -9378,18 +9476,287 @@ fn fold_literal_conditionals(expr: &mut crate::expr::Expr) {
         }
     }
 
-    expr.node.for_each_child_mut(&mut |c| fold_literal_conditionals(c));
-    let ExprNode::If { cond, then_branch, else_branch } = &*expr.node else {
-        return;
-    };
-    let Some(truthy) = literal_truthiness(cond) else {
-        return;
-    };
-    *expr = if truthy {
-        then_branch.clone()
-    } else {
-        else_branch.clone()
-    };
+    /// Locals declared in the same Ruby scope as `expr` (not descending into
+    /// nested `Lambda` bodies, whose fresh locals do not escape outward).
+    fn same_scope_assigned_locals(expr: &Expr, out: &mut Vec<(VarId, Symbol)>) {
+        let mut push = |id: VarId, name: &Symbol| {
+            if is_plain_local(name) && !out.iter().any(|(_, n)| n == name) {
+                out.push((id, name.clone()));
+            }
+        };
+        match &*expr.node {
+            ExprNode::Lambda { extra_params, .. } => {
+                for p in extra_params {
+                    if let Some(default) = &p.default {
+                        same_scope_assigned_locals(default, out);
+                    }
+                }
+                return;
+            }
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+                if let LValue::Var { id, name } = target {
+                    push(*id, name);
+                }
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for target in targets {
+                    if let LValue::Var { id, name } = target {
+                        push(*id, name);
+                    }
+                }
+            }
+            ExprNode::Let { id, name, .. } => push(*id, name),
+            ExprNode::BeginRescue { rescues, .. } => {
+                for r in rescues {
+                    if let Some(binding) = &r.binding {
+                        push(VarId(0), binding);
+                    }
+                }
+            }
+            ExprNode::CaseMatch { arms, .. } => {
+                let mut bound = Vec::new();
+                for arm in arms {
+                    arm.pattern.bound_names(&mut bound);
+                }
+                for name in bound {
+                    push(VarId(0), &name);
+                }
+            }
+            ExprNode::MatchPredicate { pattern, .. } | ExprNode::MatchRequired { pattern, .. } => {
+                let mut bound = Vec::new();
+                pattern.bound_names(&mut bound);
+                for name in bound {
+                    push(VarId(0), &name);
+                }
+            }
+            _ => {}
+        }
+        expr.node.for_each_child(&mut |c| same_scope_assigned_locals(c, out));
+    }
+
+    fn collect_var_reads(expr: &Expr, out: &mut crate::det::HashSet<Symbol>) {
+        if let ExprNode::Var { name, .. } = &*expr.node
+            && is_plain_local(name)
+        {
+            out.insert(name.clone());
+        }
+        expr.node.for_each_child(&mut |c| collect_var_reads(c, out));
+    }
+
+    fn record_lvalue_locals(target: &LValue, known: &mut crate::det::HashSet<Symbol>) {
+        if let LValue::Var { name, .. } = target
+            && is_plain_local(name)
+        {
+            known.insert(name.clone());
+        }
+    }
+
+    fn fold_inner(
+        expr: &mut Expr,
+        known: &mut crate::det::HashSet<Symbol>,
+        blocked: &crate::det::HashSet<crate::span::Span>,
+        in_loop: bool,
+    ) {
+        let span = expr.span;
+        match &mut *expr.node {
+            ExprNode::Lambda {
+                params,
+                rest_param,
+                extra_params,
+                block_param,
+                block_locals,
+                body,
+                ..
+            } => {
+                for p in extra_params.iter_mut() {
+                    if let Some(default) = &mut p.default {
+                        fold_inner(default, known, blocked, in_loop);
+                    }
+                }
+                let mut inner_known = known.clone();
+                inner_known.extend(params.iter().cloned());
+                inner_known.extend(rest_param.iter().cloned());
+                inner_known.extend(extra_params.iter().map(|p| p.name.clone()));
+                inner_known.extend(block_param.iter().cloned());
+                inner_known.extend(block_locals.iter().cloned());
+                fold_inner(body, &mut inner_known, blocked, false);
+                return;
+            }
+            ExprNode::While { cond, body, .. } => {
+                fold_inner(cond, known, blocked, true);
+                fold_inner(body, known, blocked, true);
+                return;
+            }
+            ExprNode::Assign { target, value } | ExprNode::OpAssign { target, value, .. } => {
+                record_lvalue_locals(target, known);
+                match target {
+                    LValue::Attr { recv, .. } => fold_inner(recv, known, blocked, in_loop),
+                    LValue::Index { recv, index } => {
+                        fold_inner(recv, known, blocked, in_loop);
+                        fold_inner(index, known, blocked, in_loop);
+                    }
+                    _ => {}
+                }
+                fold_inner(value, known, blocked, in_loop);
+                return;
+            }
+            ExprNode::MultiAssign { targets, value } => {
+                for target in targets.iter() {
+                    record_lvalue_locals(target, known);
+                }
+                for target in targets.iter_mut() {
+                    match target {
+                        LValue::Attr { recv, .. } => fold_inner(recv, known, blocked, in_loop),
+                        LValue::Index { recv, index } => {
+                            fold_inner(recv, known, blocked, in_loop);
+                            fold_inner(index, known, blocked, in_loop);
+                        }
+                        _ => {}
+                    }
+                }
+                fold_inner(value, known, blocked, in_loop);
+                return;
+            }
+            ExprNode::Let { name, value, body, .. } => {
+                fold_inner(value, known, blocked, in_loop);
+                if is_plain_local(name) {
+                    known.insert(name.clone());
+                }
+                fold_inner(body, known, blocked, in_loop);
+                return;
+            }
+            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+                fold_inner(body, known, blocked, in_loop);
+                for r in rescues.iter_mut() {
+                    for c in &mut r.classes {
+                        fold_inner(c, known, blocked, in_loop);
+                    }
+                    if let Some(binding) = &r.binding
+                        && is_plain_local(binding)
+                    {
+                        known.insert(binding.clone());
+                    }
+                    fold_inner(&mut r.body, known, blocked, in_loop);
+                }
+                if let Some(eb) = else_branch.as_mut() {
+                    fold_inner(eb, known, blocked, in_loop);
+                }
+                if let Some(en) = ensure.as_mut() {
+                    fold_inner(en, known, blocked, in_loop);
+                }
+                return;
+            }
+            ExprNode::CaseMatch { scrutinee, arms, else_body } => {
+                fold_inner(scrutinee, known, blocked, in_loop);
+                for arm in arms.iter_mut() {
+                    arm.pattern.for_each_expr_mut(&mut |c| fold_inner(c, known, blocked, in_loop));
+                    let mut bound = Vec::new();
+                    arm.pattern.bound_names(&mut bound);
+                    known.extend(bound.into_iter().filter(is_plain_local));
+                    if let Some((_, g)) = arm.guard.as_mut() {
+                        fold_inner(g, known, blocked, in_loop);
+                    }
+                    fold_inner(&mut arm.body, known, blocked, in_loop);
+                }
+                if let Some(eb) = else_body.as_mut() {
+                    fold_inner(eb, known, blocked, in_loop);
+                }
+                return;
+            }
+            ExprNode::MatchPredicate { value, pattern }
+            | ExprNode::MatchRequired { value, pattern } => {
+                fold_inner(value, known, blocked, in_loop);
+                pattern.for_each_expr_mut(&mut |c| fold_inner(c, known, blocked, in_loop));
+                let mut bound = Vec::new();
+                pattern.bound_names(&mut bound);
+                known.extend(bound.into_iter().filter(is_plain_local));
+                return;
+            }
+            ExprNode::If { cond, then_branch, else_branch } => {
+                fold_inner(cond, known, blocked, in_loop);
+                let truthy = (!blocked.contains(&span)).then(|| literal_truthiness(cond)).flatten();
+                let Some(truthy) = truthy else {
+                    fold_inner(then_branch, known, blocked, in_loop);
+                    fold_inner(else_branch, known, blocked, in_loop);
+                    return;
+                };
+                let before_kept = known.clone();
+                let (mut kept, discarded) = if truthy {
+                    (then_branch.clone(), else_branch.clone())
+                } else {
+                    (else_branch.clone(), then_branch.clone())
+                };
+                let mut discarded_locals = Vec::new();
+                same_scope_assigned_locals(&discarded, &mut discarded_locals);
+
+                let mut kept_known = before_kept.clone();
+                fold_inner(&mut kept, &mut kept_known, blocked, in_loop);
+
+                let mut kept_assigned_vec = Vec::new();
+                same_scope_assigned_locals(&kept, &mut kept_assigned_vec);
+                let kept_assigned: crate::det::HashSet<Symbol> =
+                    kept_assigned_vec.into_iter().map(|(_, n)| n).collect();
+                let kept_reads = if truthy {
+                    crate::det::HashSet::default()
+                } else {
+                    let mut reads = crate::det::HashSet::default();
+                    collect_var_reads(&kept, &mut reads);
+                    reads
+                };
+
+                let fresh: Vec<(VarId, Symbol)> = discarded_locals
+                    .iter()
+                    .filter(|(_, name)| {
+                        !before_kept.contains(name)
+                            && if truthy {
+                                !kept_assigned.contains(name)
+                            } else {
+                                !kept_assigned.contains(name) || kept_reads.contains(name)
+                            }
+                    })
+                    .cloned()
+                    .collect();
+
+                if !fresh.is_empty() && in_loop {
+                    // Inside a loop, emitting `x = nil` ahead of `kept` could
+                    // overwrite a value assigned later in an earlier iteration.
+                    // Leave the `if` intact so Ruby's parse-time scoping applies.
+                    fold_inner(then_branch, known, blocked, in_loop);
+                    fold_inner(else_branch, known, blocked, in_loop);
+                    return;
+                }
+
+                known.extend(kept_known);
+                for (_, name) in discarded_locals {
+                    known.insert(name);
+                }
+
+                *expr = if fresh.is_empty() {
+                    kept
+                } else {
+                    let kept_span = kept.span;
+                    let mut exprs: Vec<Expr> = fresh
+                        .into_iter()
+                        .map(|(id, name)| {
+                            let nil = Expr::new(kept_span, ExprNode::Lit { value: Literal::Nil });
+                            Expr::new(
+                                kept_span,
+                                ExprNode::Assign { target: LValue::Var { id, name }, value: nil },
+                            )
+                        })
+                        .collect();
+                    exprs.push(kept);
+                    Expr::new(kept_span, ExprNode::Seq { exprs })
+                };
+                return;
+            }
+            _ => {}
+        }
+        expr.node.for_each_child_mut(&mut |c| fold_inner(c, known, blocked, in_loop));
+    }
+
+    let mut known = initial_locals.clone();
+    fold_inner(expr, &mut known, blocked_if_spans, false);
 }
 
 /// Every filter the macro body declares, or None if any statement in it
@@ -9720,6 +10087,11 @@ fn expand_macro_filters(
             substituted = {
                 let mut s = stmt.clone();
                 substitute_locals(&mut s, &by_name, &by_span);
+                let empty_blocked = crate::det::HashSet::default();
+                let mut initial_locals: crate::det::HashSet<crate::Symbol> =
+                    param_names.iter().cloned().collect();
+                initial_locals.extend(by_name.iter().map(|(n, _)| n.clone()));
+                fold_literal_conditionals(&mut s, &empty_blocked, &initial_locals);
                 s
             };
             &substituted

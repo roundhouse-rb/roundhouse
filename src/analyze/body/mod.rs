@@ -3274,7 +3274,7 @@ impl<'a> BodyTyper<'a> {
                     && ((method.as_str() == "new" && !self.has_declared_constructor(recv_ty.as_ref()))
                         || (method.as_str() == "allocate" && args.is_empty() && !self.defines_class_method(recv_ty.as_ref(), "allocate")))
                     && recv.as_ref().map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
-                    && matches!(recv_ty, Some(Ty::Class { .. }))
+                    && matches!(&recv_ty, Some(Ty::Class { id, args }) if !(id.0.as_str() == "Class" && args.len() == 1))
                 {
                     for a in args.iter_mut() {
                         self.analyze_expr(a, ctx);
@@ -4640,7 +4640,8 @@ impl<'a> BodyTyper<'a> {
                                 local_ctx.lexical_self = local_ctx.self_ty.clone();
                             }
                             local_ctx.self_ty = e.ty.clone();
-                            local_ctx.class_side = e.decisions & crate::expr::SELF_BINDING_CLASS_OBJECT != 0;
+                            local_ctx.class_side = e.decisions & crate::expr::SELF_BINDING_CLASS_OBJECT != 0
+                                || matches!(&e.ty, Some(Ty::Class { id, args }) if id.0.as_str() == "Class" && args.len() == 1);
                             local_ctx.instance_body = !local_ctx.class_side;
                         }
                         if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node {
@@ -5383,21 +5384,31 @@ impl<'a> BodyTyper<'a> {
                 // A class named inside a namespace means the lexically
                 // nearest one (`Capabilities::Charge` in
                 // `Billing::Capability` is
-                // `Billing::Capabilities::Charge`).
-                let resolved = match ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref()) {
-                    Some(Ty::Class { id: scope, .. }) => target_ty.map_class_ids(&|id| {
-                        lexical_class(id, scope.0.as_str(), self.classes).unwrap_or_else(|| id.clone())
-                    }),
-                _ => target_ty.clone(),
+                // `Billing::Capabilities::Charge`). Also lower Tapioca's
+                // per-model relation types (`Model::PrivateRelation`, …)
+                // into `Ty::Relation { of: Model }` and flattened concern
+                // `Concern::ClassMethods` into `Class[Concern]`.
+                let scope = match ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref()) {
+                    Some(Ty::Class { id, args }) if id.0.as_str() == "Class" && args.len() == 1 => match &args[0] {
+                        Ty::Class { id, .. } => Some(id.0.as_str()),
+                        _ => None,
+                    },
+                    Some(Ty::Class { id, .. }) => Some(id.0.as_str()),
+                    _ => None,
                 };
+                let resolved = resolve_declared_type(target_ty, scope, self.classes);
                 let missing = std::cell::RefCell::new(Vec::new());
                 // Lowerers also synthesize casts whose identities were proven
                 // against the full app before a reduced view/runtime registry
                 // retypes them. Resolve source declarations at their boundary.
                 if expr.decisions & crate::expr::SOURCE_TYPE_ASCRIPTION != 0 {
                     resolved.map_class_ids(&|id| {
-                        if !self.classes.contains_key(id) && !RUBY_TOP_LEVEL.contains(&id.0.as_str())
-                            && !self.const_resolver.as_ref().is_some_and(|r| r.has_source_namespace(id.0.as_str())) {
+                        let trimmed = id.0.as_str().trim_start_matches("::");
+                        if !self.classes.contains_key(id)
+                            && !RUBY_TOP_LEVEL.contains(&trimmed)
+                            && !RUBY_CORE_DECLARED_TYPES.contains(&trimmed)
+                            && !self.const_resolver.as_ref().is_some_and(|r| r.has_source_namespace(trimmed))
+                        {
                             missing.borrow_mut().push(id.0.as_str().to_owned());
                         }
                         id.clone()
@@ -9415,6 +9426,122 @@ pub(super) const RUBY_TOP_LEVEL: &[&str] = &[
     "Socket", "StringIO", "Struct", "Tempfile", "Thread", "Time", "Timeout", "URI", "YAML",
     "Zlib",
 ];
+
+// Ruby core classes accepted in source type declarations (`#: Object`,
+// `T.let(x, Numeric)`). Kept separate from `RUBY_TOP_LEVEL` because `include`
+// validation also consults `RUBY_TOP_LEVEL` and these are classes, not modules.
+const RUBY_CORE_DECLARED_TYPES: &[&str] = &[
+    "BasicObject", "Binding", "Class", "Data", "Enumerator",
+    "Method", "Module", "Numeric", "Object", "UnboundMethod",
+];
+
+/// Resolve lexical class names in a declared type (`ExprNode::Cast`, RBS/Sorbet
+/// signatures) and lower two synthetic spellings that have no separate entry in
+/// `classes`:
+/// - Tapioca per-model relation types (`Model::PrivateRelation`,
+///   `Model::PrivateAssociationRelation`, `Model::PrivateCollectionProxy`) →
+///   `Ty::Relation { of: Model }` when `Model` is an indexed ActiveRecord model.
+/// - Flattened `ActiveSupport::Concern` class-method modules
+///   (`Concern::ClassMethods`) → `Class[Concern]` when `Concern` is an indexed
+///   module and no separate `Concern::ClassMethods` class exists.
+pub(crate) fn resolve_declared_type(
+    ty: &Ty,
+    scope: Option<&str>,
+    classes: &HashMap<ClassId, ClassInfo>,
+) -> Ty {
+    let resolve_id = |id: &ClassId| -> Option<ClassId> {
+        let trimmed = id.0.as_str().trim_start_matches("::");
+        let normalized = ClassId(Symbol::from(trimmed));
+        match scope {
+            Some(s) if !id.0.as_str().starts_with("::") => lexical_class(&normalized, s, classes),
+            _ => classes.contains_key(&normalized).then_some(normalized),
+        }
+    };
+    let go = |inner: &Ty| resolve_declared_type(inner, scope, classes);
+    match ty {
+        Ty::Class { id, args } => {
+            if args.is_empty() {
+                let raw = id.0.as_str();
+                let rooted = raw.starts_with("::");
+                let trimmed = raw.trim_start_matches("::");
+                for suffix in ["::PrivateRelation", "::PrivateAssociationRelation", "::PrivateCollectionProxy"] {
+                    if let Some(owner_str) = trimmed.strip_suffix(suffix)
+                        && !owner_str.is_empty()
+                    {
+                        let owner_raw = if rooted {
+                            ClassId(Symbol::from(format!("::{owner_str}").as_str()))
+                        } else {
+                            ClassId(Symbol::from(owner_str))
+                        };
+                        if let Some(owner) = resolve_id(&owner_raw)
+                            && classes.get(&owner).is_some_and(|info| info.active_record_model)
+                        {
+                            let concrete = ClassId(Symbol::from(
+                                format!("{}{suffix}", owner.0.as_str()).as_str(),
+                            ));
+                            if !classes.contains_key(&concrete) {
+                                return Ty::Relation { of: owner };
+                            }
+                        }
+                    }
+                }
+                if resolve_id(id).is_none()
+                    && let Some(owner_str) = trimmed.strip_suffix("::ClassMethods")
+                    && !owner_str.is_empty()
+                {
+                    let owner_raw = if rooted {
+                        ClassId(Symbol::from(format!("::{owner_str}").as_str()))
+                    } else {
+                        ClassId(Symbol::from(owner_str))
+                    };
+                    if let Some(owner) = resolve_id(&owner_raw)
+                        && classes.get(&owner).is_some_and(|info| info.is_module)
+                    {
+                        return Ty::Class {
+                            id: ClassId(Symbol::from("Class")),
+                            args: vec![Ty::Class { id: owner, args: vec![].into() }].into(),
+                        };
+                    }
+                }
+            }
+            let resolved_id = resolve_id(id).unwrap_or_else(|| id.clone());
+            Ty::Class {
+                id: resolved_id,
+                args: args.iter().map(go).collect(),
+            }
+        }
+        Ty::Array { elem } => Ty::Array { elem: std::sync::Arc::new(go(elem)) },
+        Ty::Hash { key, value } => Ty::Hash {
+            key: std::sync::Arc::new(go(key)),
+            value: std::sync::Arc::new(go(value)),
+        },
+        Ty::Tuple { elems } => Ty::Tuple { elems: elems.iter().map(go).collect() },
+        Ty::Record { row } => Ty::Record {
+            row: crate::ty::Row {
+                fields: row.fields.iter().map(|(k, v)| (k.clone(), go(v))).collect::<indexmap::IndexMap<_, _>>().into(),
+                rest: row.rest,
+            },
+        },
+        Ty::Union { variants } => Ty::Union { variants: variants.iter().map(go).collect() },
+        Ty::Fn(fn_ty) => {
+            let crate::ty::FnTy { params, block, ret, effects } = &**fn_ty;
+            Ty::Fn(Box::new(crate::ty::FnTy {
+                params: params
+                    .iter()
+                    .map(|p| crate::ty::Param {
+                        name: p.name.clone(),
+                        ty: go(&p.ty).into(),
+                        kind: p.kind.clone(),
+                    })
+                    .collect(),
+                block: block.as_ref().map(|b| std::sync::Arc::new(go(b))),
+                ret: std::sync::Arc::new(go(ret)),
+                effects: effects.clone(),
+            }))
+        }
+        other => other.clone(),
+    }
+}
 
 /// `Array[String]` — what `ActiveSupport.presence_in(value, list)` declares for its list.
 fn is_string_array(ty: Option<&Ty>) -> bool {

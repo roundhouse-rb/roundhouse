@@ -1307,6 +1307,29 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("add_row", csv.clone()),
         ("string", Ty::Str),
     ]);
+    let csv_row = Ty::Class { id: ClassId(Symbol::from("CSV::Row")), args: vec![].into() };
+    let untyped_or_nil = Ty::Union { variants: vec![Ty::Untyped, Ty::Nil].into() };
+    register_stdlib_class(classes, "CSV::Row", &[("new", csv_row.clone())], &[
+        ("[]", untyped_or_nil.clone()),
+        ("[]=", Ty::Untyped),
+        ("fetch", Ty::Untyped),
+        ("field", untyped_or_nil.clone()),
+        ("fields", Ty::Array { elem: std::sync::Arc::new(untyped_or_nil.clone()) }),
+        ("headers", Ty::Array { elem: std::sync::Arc::new(untyped_or_nil.clone()) }),
+        ("header?", Ty::Bool),
+        ("field?", Ty::Bool),
+        ("key?", Ty::Bool),
+        ("include?", Ty::Bool),
+        ("empty?", Ty::Bool),
+        ("length", Ty::Int),
+        ("size", Ty::Int),
+        ("to_a", untyped_arr()),
+        ("to_h", Ty::Hash { key: std::sync::Arc::new(untyped_or_nil.clone()), value: std::sync::Arc::new(untyped_or_nil.clone()) }),
+        ("to_hash", Ty::Hash { key: std::sync::Arc::new(untyped_or_nil.clone()), value: std::sync::Arc::new(untyped_or_nil) }),
+        ("to_s", Ty::Str),
+        ("to_csv", Ty::Str),
+        ("<<", csv_row),
+    ]);
     // The response. `code` is a String here as it is in CRuby ("200",
     // not 200) — campfire compares `response.code == "200"`, which folds
     // to a constant false against an Int.
@@ -1565,6 +1588,20 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("new", class("DidYouMean::SpellChecker")),
     ], &[("correct", untyped_arr())]);
     register_stdlib_class(classes, "Process", &[], &[]);
+    register_stdlib_class(classes, "Process::Status", &[], &[
+        ("success?", Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() }),
+        ("exited?", Ty::Bool),
+        ("exitstatus", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ("signaled?", Ty::Bool),
+        ("termsig", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ("stopped?", Ty::Bool),
+        ("stopsig", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ("pid", Ty::Int),
+        ("to_i", Ty::Int),
+        ("to_s", Ty::Str),
+        ("inspect", Ty::Str),
+        ("==", Ty::Bool),
+    ]);
     register_stdlib_class(classes, "Process::CLOCK_MONOTONIC", &[], &[]);
     register_stdlib_class(classes, "Process::CLOCK_REALTIME", &[], &[]);
     register_stdlib_class(classes, "Process::CLOCK_PROCESS_CPUTIME_ID", &[], &[]);

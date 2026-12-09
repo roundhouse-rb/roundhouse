@@ -1441,6 +1441,15 @@ impl Analyzer {
             }
         }
 
+        // Mark module declarations before resolving signatures so
+        // `body::resolve_declared_type` sees `is_module` for application
+        // concern `::ClassMethods` types in RBS/Sorbet method signatures.
+        for declaration in &app.library_classes {
+            if let Some(info) = classes.get_mut(&declaration.name) {
+                info.is_module = declaration.is_module;
+            }
+        }
+
         // A class named in a signature means the lexically nearest one
         // (`Capabilities::Charge` inside `ShopifyPayments::Capability`),
         // which is only knowable once every class is registered.
@@ -1449,10 +1458,7 @@ impl Analyzer {
             .iter()
             .flat_map(|(class_id, methods)| {
                 methods.iter().map(|(name, ty)| {
-                    let scoped = ty.map_class_ids(&|id| {
-                        body::lexical_class(id, class_id.0.as_str(), &classes)
-                            .unwrap_or_else(|| id.clone())
-                    });
+                    let scoped = body::resolve_declared_type(ty, Some(class_id.0.as_str()), &classes);
                     (class_id.clone(), name.clone(), ty.clone(), scoped)
                 })
             })
@@ -1473,9 +1479,6 @@ impl Analyzer {
         // source typing; inferred returns converge in the same registry as
         // ordinary application methods.
         test_module::register(&mut classes, app);
-        for declaration in &app.library_classes {
-            if let Some(info) = classes.get_mut(&declaration.name) { info.is_module = declaration.is_module; }
-        }
 
 
         assert!(

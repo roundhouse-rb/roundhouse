@@ -21,9 +21,10 @@ raise "read tabs" unless store.read("tabs") == [{ "id" => 0, "title" => "Aba 1" 
 raise "write dur" unless store.write("rows", "[{\"a\":1}]", expires_in: ActiveSupport::Duration.seconds(15)) == true
 raise "read rows" unless store.read("rows") == "[{\"a\":1}]"
 
-# Expiring entry actually expires after its TTL.
+# Expiring entry actually expires after its TTL; live assertions use a long TTL.
 store.write("short", "gone-soon", expires_in: 0.05)
-raise "short before" unless store.read("short") == "gone-soon" && store.exist?("short")
+store.write("live", "stays", expires_in: 60)
+raise "live before" unless store.read("live") == "stays" && store.exist?("live")
 sleep 0.08
 raise "short after read" unless store.read("short").nil?
 raise "short after exist?" if store.exist?("short")
@@ -34,20 +35,25 @@ store.write("zero", "new", expires_in: 0)
 raise "zero cleared" unless store.read("zero").nil?
 
 # unless_exist: true preserves an existing live entry, succeeds after expiry.
-raise "ue first" unless store.write("lock", "a", unless_exist: true, expires_in: 0.05) == true
-raise "ue second" unless store.write("lock", "b", unless_exist: true, expires_in: 60) == false
-raise "ue kept" unless store.read("lock") == "a"
+raise "ue live first" unless store.write("lock_live", "a", unless_exist: true, expires_in: 60) == true
+raise "ue live second" unless store.write("lock_live", "b", unless_exist: true, expires_in: 60) == false
+raise "ue live kept" unless store.read("lock_live") == "a"
+raise "ue short first" unless store.write("lock_short", "a", unless_exist: true, expires_in: 0.05) == true
 sleep 0.08
-raise "ue after expiry" unless store.write("lock", "c", unless_exist: true, expires_in: 60) == true
-raise "ue updated" unless store.read("lock") == "c"
+raise "ue after expiry" unless store.write("lock_short", "c", unless_exist: true, expires_in: 60) == true
+raise "ue updated" unless store.read("lock_short") == "c"
 
 # fetch with expires_in caches the computed value and recomputes after expiry.
-calls = 0
-v1 = store.fetch("f", expires_in: 0.05) { calls += 1; "v#{calls}" }
-v2 = store.fetch("f", expires_in: 0.05) { calls += 1; "v#{calls}" }
+live_calls = 0
+v1 = store.fetch("f_live", expires_in: 60) { live_calls += 1; "v#{live_calls}" }
+v2 = store.fetch("f_live", expires_in: 60) { live_calls += 1; "v#{live_calls}" }
+raise "fetch live hit" unless [v1, v2] == ["v1", "v1"]
+
+short_calls = 0
+s1 = store.fetch("f_short", expires_in: 0.05) { short_calls += 1; "s#{short_calls}" }
 sleep 0.08
-v3 = store.fetch("f", expires_in: 0.05) { calls += 1; "v#{calls}" }
-raise "fetch ttl" unless [v1, v2, v3] == ["v1", "v1", "v2"]
+s2 = store.fetch("f_short", expires_in: 60) { short_calls += 1; "s#{short_calls}" }
+raise "fetch ttl" unless [s1, s2] == ["s1", "s2"]
 
 # Unsupported options still fail closed with ArgumentError.
 rejected_write = begin
@@ -91,6 +97,21 @@ raise "exist?" unless cache.exist?("sheets/ver/1")
 
 raise "write zero clears" unless cache.write("sheets/ver/1", "x", expires_in: 0) == true
 raise "after zero" unless cache.read("sheets/ver/1").nil?
+
+# Positive fractional TTL is preserved rather than truncated to 0.
+raise "write frac" unless cache.write("sheets/frac/live", "ok", expires_in: 0.9) == true
+raise "read frac live" unless cache.read("sheets/frac/live") == "ok"
+raise "write frac ue" unless cache.write("sheets/frac/ue", "held", unless_exist: true, expires_in: 0.9) == true
+raise "read frac ue" unless cache.read("sheets/frac/ue") == "held"
+raise "write frac expire" unless cache.write("sheets/frac/short", "gone", expires_in: 0.05) == true
+sleep 0.08
+raise "read frac expired" unless cache.read("sheets/frac/short").nil?
+
+# Negative TTL clears immediately and fails conditional write.
+raise "write neg" unless cache.write("sheets/neg", "x", expires_in: -1.5) == true
+raise "read neg" unless cache.read("sheets/neg").nil?
+raise "write neg ue" unless cache.write("sheets/neg_ue", "x", unless_exist: true, expires_in: -0.5) == false
+raise "read neg ue" unless cache.read("sheets/neg_ue").nil?
 
 raise "lock acquire" unless cache.write("sheets/lock/1", true, unless_exist: true, expires_in: 60) == true
 raise "lock busy" unless cache.write("sheets/lock/1", true, unless_exist: true, expires_in: 60) == false

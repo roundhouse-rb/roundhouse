@@ -6354,9 +6354,7 @@ fn rewrite_helper_calls(
             } else if let Some(module) = index.get(method) {
                 Some(module.0.as_str().split("::").map(Symbol::from).collect())
             } else if method.as_str() == "pluralize"
-                && (args.len() == 2
-                    || (args.len() == 3
-                        && crate::lower::view::extract_pluralize_plural_arg(&args[2]).is_some()))
+                && crate::lower::view::pluralize_call_args_valid(args)
             {
                 // Count-labeling `pluralize(count, word [, plural])` and
                 // `pluralize(count, word, plural: expr)` in a helper body —
@@ -6381,9 +6379,7 @@ fn rewrite_helper_calls(
         let ExprNode::Send { method, mut args, block, .. } = node else { unreachable!() };
         if path.len() == 1 && path[0].as_str() == "Inflector"
             && method.as_str() == "pluralize"
-            && (args.len() == 2
-                || (args.len() == 3
-                    && crate::lower::view::extract_pluralize_plural_arg(&args[2]).is_some()))
+            && crate::lower::view::pluralize_call_args_valid(&args)
             && !index.contains_key(&method)
         {
             let plural = if args.len() == 3 {

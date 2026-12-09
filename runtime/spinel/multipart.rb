@@ -40,13 +40,22 @@ module ActionDispatch
       attr_reader :path
 
       def initialize(data, original_filename)
-        @data = data
+        @data = data.dup
         @pos = 0
         @closed = false
-        ext = File.extname(original_filename.to_s)
+        raw_ext = File.extname(original_filename.to_s)
+        prefix = "rh_upload_#{Process.pid}_#{SecureRandom.hex(12)}"
+        max_ext = 255 - prefix.bytesize
+        ext = +""
+        if max_ext > 0
+          raw_ext.each_char do |ch|
+            break if ext.bytesize + ch.bytesize > max_ext
+            ext << ch
+          end
+        end
         tmp_env = ENV["TMPDIR"]
         dir = (tmp_env.nil? || tmp_env.empty?) ? "/tmp" : tmp_env
-        @path = File.join(dir, "rh_upload_#{Process.pid}_#{SecureRandom.hex(12)}#{ext}")
+        @path = File.join(dir, "#{prefix}#{ext}")
         File.open(@path, "wb", 0o600) { |f| f.write(@data) }
       end
 
@@ -116,7 +125,7 @@ module ActionDispatch
       end
 
       def read
-        @data
+        @data.dup
       end
 
       def size

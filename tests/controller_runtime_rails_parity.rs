@@ -69,7 +69,7 @@ end
         );
         app.write(
             "app/views/demo/list.html.erb",
-            "<p><%= pluralize(@count, \"página\", \"páginas\") %> | <%= pluralize(1, \"página\", \"páginas\") %></p>\n",
+            "<p><%= pluralize(@count, \"página\", \"páginas\") %> | <%= pluralize(1, \"página\", \"páginas\") %> | <%= pluralize(nil, \"person\", \"people\") %> | <%= pluralize(false, \"person\", \"people\") %> | <%= pluralize(\"\", \"person\", \"people\") %></p>\n",
         );
         app
     }
@@ -133,8 +133,11 @@ raise "p_nil_irreg" unless Inflector.pluralize_formatted_with("2", "person", nil
 raise "p_false_irreg" unless Inflector.pluralize_formatted_with("2", "person", false) == "2 people"
 raise "p_empty_str" unless Inflector.pluralize_formatted_with("2", "item", "") == "2 "
 
-uf = ActionDispatch::Http::UploadedFile.new("PK\x03\x04hello", "site.zip", "application/zip")
+uf = ActionDispatch::Http::UploadedFile.new(+"PK\x03\x04hello", "site.zip", "application/zip")
 tf = uf.tempfile
+uf.read.clear
+raise "upload.read.clear corrupted tempfile.read" unless tf.read == "PK\x03\x04hello"
+tf.rewind
 raise "missing path" unless File.exist?(tf.path)
 raise "bad disk bytes" unless File.binread(tf.path) == "PK\x03\x04hello"
 z = tf.read(0)
@@ -146,6 +149,27 @@ tf.rewind
 raise "bad rewind" unless tf.read == "PK\x03\x04hello"
 tf.unlink
 raise "unlink failed" if File.exist?(tf.path)
+
+long_ext_upload = ActionDispatch::Http::UploadedFile.new("abc", "report." + ("x" * 220), "application/octet-stream")
+long_tf = long_ext_upload.tempfile
+raise "basename exceeded 255 bytes" unless File.basename(long_tf.path).bytesize <= 255
+raise "long ext file missing" unless File.exist?(long_tf.path)
+long_tf.unlink
+
+require_relative "runtime/action_view/view_helpers"
+module ViewBufferCap
+  def self.alloc(_sym); +""; end
+  def self.store(_sym, _len); end
+end unless defined?(ViewBufferCap)
+module ActiveSupport
+  module Notifications
+    def self.render_start; nil; end
+    def self.render_finish(*); end
+  end
+end unless defined?(ActiveSupport::Notifications)
+require_relative "app/views/demo/list"
+rendered = Views::Demo.list(2)
+raise "expected 0 people for nil/false and empty count preserved: #{rendered.inspect}" unless rendered.include?("2 páginas | 1 página | 0 people | 0 people |  people")
 
 puts "CTRL_PARITY_OK"
 "#;

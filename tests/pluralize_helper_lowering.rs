@@ -53,7 +53,7 @@ end
 "#,
     );
     assert!(
-        out.contains("Inflector.pluralize_formatted_with(n.to_s, \"person\", \"people\")"),
+        out.contains("Inflector.pluralize_formatted_with((n || 0).to_s, \"person\", \"people\")"),
         "3-arg pluralize must ground to Inflector.pluralize_formatted_with:\n{out}"
     );
 }
@@ -69,7 +69,7 @@ end
 "#,
     );
     assert!(
-        out.contains("Inflector.pluralize_formatted_with(n.to_s, \"repositório\", \"repositórios\")"),
+        out.contains("Inflector.pluralize_formatted_with((n || 0).to_s, \"repositório\", \"repositórios\")"),
         "plural: keyword pluralize must ground to Inflector.pluralize_formatted_with:\n{out}"
     );
 }
@@ -84,12 +84,15 @@ fn keyword_option_pluralize_stays_verbatim() {
   def localized_with_plural(n)
     pluralize(n, "person", plural: "people", locale: :en)
   end
+  def splatted_count
+    pluralize(*[2], "person", plural: "people")
+  end
 end
 "#,
     );
     assert!(
         !out.contains("Inflector.pluralize_formatted"),
-        "locale: keyword pluralize is outside the runtime's surface and must stay verbatim:\n{out}"
+        "locale: keyword and splatted-count pluralize must stay verbatim:\n{out}"
     );
 }
 

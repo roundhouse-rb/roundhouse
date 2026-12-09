@@ -56,10 +56,40 @@ pub(crate) fn extract_pluralize_plural_arg(arg: &Expr) -> Option<&Expr> {
     }
 }
 
+pub(crate) fn pluralize_call_args_valid(args: &[Expr]) -> bool {
+    matches!(args.len(), 2 | 3)
+        && !matches!(&*args[0].node, ExprNode::Splat { .. })
+        && !matches!(&*args[1].node, ExprNode::Splat { .. })
+        && (args.len() == 2 || extract_pluralize_plural_arg(&args[2]).is_some())
+}
+
 pub(crate) fn pluralize_helper_call(count: Expr, word: Expr, plural: Option<Expr>) -> Expr {
     let span = count.span;
+    let count_expr = if plural.is_some()
+        && !matches!(
+            &*count.node,
+            ExprNode::Lit {
+                value: Literal::Int { .. }
+                    | Literal::Float { .. }
+                    | Literal::Str { .. }
+                    | Literal::Sym { .. }
+            }
+        )
+    {
+        Expr::new(
+            span,
+            ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::Or,
+                surface: crate::expr::BoolOpSurface::default(),
+                left: count,
+                right: Expr::new(span, ExprNode::Lit { value: Literal::Int { value: 0 } }),
+            },
+        )
+    } else {
+        count
+    };
     let mut label = Expr::new(span, ExprNode::Send {
-        recv: Some(count),
+        recv: Some(count_expr),
         method: crate::ident::Symbol::from("to_s"),
         args: vec![],
         block: None,
@@ -842,12 +872,12 @@ pub fn classify_view_helper<'a>(
             record: &args[0],
             prefix: Some(&args[1]),
         }),
-        ("pluralize", 2) => Some(ViewHelperKind::Pluralize {
+        ("pluralize", 2) if pluralize_call_args_valid(args) => Some(ViewHelperKind::Pluralize {
             count: &args[0],
             word: &args[1],
             plural: None,
         }),
-        ("pluralize", 3) if extract_pluralize_plural_arg(&args[2]).is_some() => {
+        ("pluralize", 3) if pluralize_call_args_valid(args) => {
             Some(ViewHelperKind::Pluralize {
                 count: &args[0],
                 word: &args[1],

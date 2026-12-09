@@ -9086,12 +9086,6 @@ fn expect_hash_arg_ty(recv: Option<&Expr>, recv_ty: Option<&Ty>, method: &str, a
     let [arg] = args else { return None };
     let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
     let [(resource, permitted)] = entries.as_slice() else { return None };
-    // Bare-Symbol and empty-Hash filters (`params.expect(article: :title)`,
-    // `params.expect(article: {})`) still return a permitted Parameters hash,
-    // never a scalar String.
-    if matches!(&*permitted.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } } | ExprNode::Hash { .. }) {
-        return Some(Ty::Hash { key, value });
-    }
     let ExprNode::Array { elements, .. } = &*permitted.node else { return None };
     if let [inner] = elements.as_slice()
         && matches!(&*resource.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })
@@ -9125,53 +9119,56 @@ fn expect_hash_arg_ty(recv: Option<&Expr>, recv_ty: Option<&Ty>, method: &str, a
                 if method.as_str() == "params" && args.is_empty()))
     {
         let mut fields = indexmap::IndexMap::new();
-        let mut exact_record = true;
-        'record: for (index, field) in elements.iter().enumerate() {
+        for (index, field) in elements.iter().enumerate() {
             match &*field.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => { fields.insert(value.clone(), Ty::Str); }
                 ExprNode::Hash { entries, .. } if index + 1 == elements.len() => {
                     for (name, filter) in entries {
                         let name = match &*name.node {
                             ExprNode::Lit { value: Literal::Sym { value } } => value.clone(),
-                            _ => { exact_record = false; break 'record; }
+                            _ => return None,
                         };
-                        let ExprNode::Array { elements: filters, .. } = &*filter.node else {
-                            exact_record = false;
-                            break 'record;
-                        };
-                        let ty = if filters.is_empty() {
-                            let elem = if upload_array_fields.is_some_and(|fields| fields.contains(&name)) {
-                                Ty::Union { variants: vec![Ty::Str,
-                                    Ty::Class { id: crate::lower::controller_to_library::params::uploaded_file_class(), args: vec![].into() }
-                                ].into() }
-                            } else { Ty::Str };
-                            Ty::Array { elem: elem.into() }
-                        } else if let [inner] = filters.as_slice()
-                            && let ExprNode::Array { elements: nested, .. } = &*inner.node
-                            && !nested.is_empty()
-                            && nested.iter().all(|f| matches!(&*f.node, ExprNode::Lit { value: Literal::Sym { .. } }))
-                        {
-                            let record = Ty::Hash { key: Ty::Str.into(), value: send::param_value_ty().into() };
-                            Ty::Union { variants: vec![
-                                Ty::Array { elem: record.clone().into() },
-                                Ty::Hash { key: Ty::Str.into(), value: record.into() },
-                                Ty::Nil,
-                            ].into() }
-                        } else {
-                            exact_record = false;
-                            break 'record;
+                        let record = || Ty::Hash { key: Ty::Str.into(), value: send::param_value_ty().into() };
+                        let ty = match &*filter.node {
+                            ExprNode::Hash { entries, .. } if entries.is_empty() => {
+                                Ty::Union { variants: vec![record(), Ty::Nil].into() }
+                            }
+                            ExprNode::Array { elements: filters, .. } => {
+                                if filters.is_empty() {
+                                    let elem = if upload_array_fields.is_some_and(|fields| fields.contains(&name)) {
+                                        Ty::Union { variants: vec![Ty::Str,
+                                            Ty::Class { id: crate::lower::controller_to_library::params::uploaded_file_class(), args: vec![].into() }
+                                        ].into() }
+                                    } else { Ty::Str };
+                                    Ty::Array { elem: elem.into() }
+                                } else if filters.iter().all(|f| matches!(&*f.node, ExprNode::Lit { value: Literal::Sym { .. } })) {
+                                    Ty::Union { variants: vec![record(), Ty::Nil].into() }
+                                } else if let [inner] = filters.as_slice()
+                                    && let ExprNode::Array { elements: nested, .. } = &*inner.node
+                                    && !nested.is_empty()
+                                    && nested.iter().all(|f| matches!(&*f.node, ExprNode::Lit { value: Literal::Sym { .. } }))
+                                {
+                                    let rec = record();
+                                    Ty::Union { variants: vec![
+                                        Ty::Array { elem: rec.clone().into() },
+                                        Ty::Hash { key: Ty::Str.into(), value: rec.into() },
+                                        Ty::Nil,
+                                    ].into() }
+                                } else {
+                                    return None;
+                                }
+                            }
+                            _ => return None,
                         };
                         fields.insert(name, ty);
                     }
                 }
-                _ => { exact_record = false; break 'record; }
+                _ => return None,
             }
         }
-        if exact_record {
-            return Some(Ty::Record { row: Row { fields: fields.into(), rest: None } });
-        }
+        return Some(Ty::Record { row: Row { fields: fields.into(), rest: None } });
     }
-    if elements.is_empty() {
+    if elements.is_empty() || !elements.iter().all(|e| matches!(&*e.node, ExprNode::Lit { value: crate::expr::Literal::Sym { .. } })) {
         return None;
     }
     Some(Ty::Hash { key, value })

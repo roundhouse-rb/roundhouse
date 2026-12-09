@@ -43,7 +43,12 @@ use crate::dialect::{MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 
-pub(super) fn carry(app: &mut App) {
+/// Returns triggering include origins for synthetic includes added to library
+/// classes: `(lc_index, inc_index) -> (trigger_span, trigger_direct_idx, seq)`
+/// so `library_concern_items::splice` orders hook-added includes at the
+/// triggering include's execution point without moving their synthetic spans
+/// into the source-ordered emitted body.
+pub(super) fn carry(app: &mut App) -> HashMap<(usize, usize), (crate::span::Span, usize, usize)> {
     let mut hops: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
     for lc in app.library_classes.iter().filter(|lc| lc.is_module) {
         // The LAST definition of `self.included` is the live hook: a
@@ -74,7 +79,7 @@ pub(super) fn carry(app: &mut App) {
         hops.insert(lc.name.clone(), included);
     }
     if hops.is_empty() {
-        return;
+        return HashMap::default();
     }
     for model in &mut app.models {
         let mut known: HashSet<ClassId> = crate::analyze::model_includes(model).into_iter().collect();
@@ -111,7 +116,7 @@ pub(super) fn carry(app: &mut App) {
     }
     // A library class keeps its includes as ids, and the concern items a
     // module's block carries are spliced from them.
-    let mut additions: Vec<(usize, ClassId)> = Vec::new();
+    let mut additions: Vec<(usize, ClassId, crate::span::Span, usize, usize)> = Vec::new();
     for (index, lc) in app.library_classes.iter().enumerate() {
         // Not a module's: a concern included by a concern runs the hook on
         // that one's includers. Not a synthesized class's either: it has no
@@ -119,28 +124,56 @@ pub(super) fn carry(app: &mut App) {
         if lc.is_module || lc.origin.is_some() {
             continue;
         }
+        let has_spans = lc.include_spans.len() == lc.includes.len();
+        let mut ordered_indices: Vec<usize> = (0..lc.includes.len()).collect();
+        if has_spans {
+            ordered_indices.sort_by_key(|&idx| {
+                let s = lc.include_spans[idx];
+                if s.is_synthetic() {
+                    (1u8, u32::MAX, std::cmp::Reverse(0usize), idx)
+                } else {
+                    (0u8, s.start, std::cmp::Reverse(idx), idx)
+                }
+            });
+        }
         let mut known: HashSet<ClassId> = lc.includes.iter().cloned().collect();
-        let mut queue: Vec<ClassId> = lc.includes.iter().filter_map(|id| hops.get(id)).flatten().cloned().collect();
-        let mut next = 0;
-        while next < queue.len() {
-            let id = queue[next].clone();
-            next += 1;
-            if !known.insert(id.clone()) {
+        let mut seen_direct: HashSet<ClassId> = HashSet::default();
+        for direct_idx in ordered_indices {
+            let direct_mod = &lc.includes[direct_idx];
+            if !seen_direct.insert(direct_mod.clone()) {
                 continue;
             }
-            queue.extend(hops.get(&id).cloned().unwrap_or_default());
-            additions.push((index, id));
+            let trigger_span = if has_spans { lc.include_spans[direct_idx] } else { crate::span::Span::synthetic() };
+            let mut stack: Vec<ClassId> = hops.get(direct_mod).cloned().unwrap_or_default();
+            stack.reverse();
+            let mut seq = 0usize;
+            while let Some(id) = stack.pop() {
+                if !known.insert(id.clone()) {
+                    continue;
+                }
+                additions.push((index, id.clone(), trigger_span, direct_idx, seq));
+                seq += 1;
+                if let Some(next_hops) = hops.get(&id) {
+                    for next in next_hops.iter().rev() {
+                        stack.push(next.clone());
+                    }
+                }
+            }
         }
     }
-    for (index, module) in additions {
+    let mut origins: HashMap<(usize, usize), (crate::span::Span, usize, usize)> = HashMap::default();
+    for (index, module, trigger_span, trigger_idx, seq) in additions {
         let lc = &mut app.library_classes[index];
         // The include's span is the statement that reached the hook; the
         // include is not written in this file, so a synthetic one keeps it
         // out of the source-ordered body.
-        crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, lc.includes.len(), crate::span::Span::synthetic());
+        let new_inc_idx = lc.includes.len();
+        crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, new_inc_idx, crate::span::Span::synthetic());
         lc.includes.push(module);
         lc.include_spans.push(crate::span::Span::synthetic());
+        origins.insert((index, new_inc_idx), (trigger_span, trigger_idx, seq));
     }
+    origins
 }
 
 /// The modules an `include X, Y` model body item names, in the order

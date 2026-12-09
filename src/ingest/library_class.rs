@@ -4344,6 +4344,12 @@ fn walk_decl_body_hosted<'pr>(
             }
             if visibility.names_inherited(&statement) {
                 out.unknown_calls.push(ingest_expr(&statement, file)?);
+            } else if !mode.is_class_side()
+                && visibility::is_direct_named_visibility_marker(&statement)
+            {
+                let mut expr = ingest_expr(&statement, file)?;
+                expr.decisions |= crate::expr::LOCAL_VISIBILITY_MARKER;
+                out.unknown_calls.push(expr);
             }
             continue;
         }
@@ -8975,7 +8981,8 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         // concern wins over an includer's own, and an includer-only one
         // is a NameError there): the module body's constants, under the
         // class-body folding rules.
-        let concern_consts = super::model::ClassConsts::collect(&flatten_statements(module.body().unwrap()), file);
+        let concern_consts = super::model::ClassConsts::collect(&flatten_statements(module.body().unwrap()), file)
+            .for_deferred_hook();
         let block_visibility = super::visibility::Visibility::resolve(Some(&body), file, Some(&id)).ok();
         let _constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(&id, &flatten_statements(module.body().unwrap())));
         let mut items: Vec<ModelBodyItem> = Vec::new();
@@ -9189,6 +9196,44 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     && is_direct
                     && inner.as_singleton_class_node().is_some_and(|sc| sc.expression().as_self_node().is_some() && only_defs(sc.body()))
                 {
+                    continue;
+                }
+                // Direct named visibility marker (`private :assoc=, :assoc_ids=`)
+                // naming a generated or inherited method: carry it to every
+                // includer with `INHERITED_VISIBILITY` so model lowering and
+                // private-call analysis enforce it on the includer.
+                if is_concern
+                    && is_direct
+                    && !prepended
+                    && super::visibility::is_direct_named_visibility_marker(&inner)
+                {
+                    let unresolved: Vec<&str> = block_visibility
+                        .as_ref()
+                        .map(|v| v.included_inherited_names(&inner))
+                        .unwrap_or_default();
+                    if !unresolved.is_empty()
+                        && let Ok(mut expr) = super::expr::ingest_expr(&inner, file)
+                    {
+                        if let crate::expr::ExprNode::Send { args, .. } = &mut *expr.node {
+                            args.retain(|arg| match &*arg.node {
+                                crate::expr::ExprNode::Lit {
+                                    value: crate::expr::Literal::Sym { value },
+                                } => unresolved.contains(&value.as_str()),
+                                crate::expr::ExprNode::Lit {
+                                    value: crate::expr::Literal::Str { value },
+                                } => unresolved.contains(&value.as_str()),
+                                _ => false,
+                            });
+                        }
+                        expr.decisions |= crate::expr::INHERITED_VISIBILITY;
+                        items.push(ModelBodyItem::Unknown {
+                            expr,
+                            leading_comments: Vec::new(),
+                            leading_blank_line: false,
+                        });
+                    } else {
+                        unclaimed = true;
+                    }
                     continue;
                 }
                 match super::model::ingest_model_body_items(&inner, &id, file, Vec::new(), None, &concern_consts) {

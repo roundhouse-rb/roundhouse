@@ -798,7 +798,9 @@ pub fn lower_model_to_library_class(model: &Model, schema: &Schema) -> LibraryCl
 /// Canonical class envelope for both production lowering and ownership
 /// observation. Typing and method selection remain the caller's job.
 fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>) -> LibraryClass {
-    apply_inherited_visibility(model, &mut methods);
+    let unmatched_visibility = apply_inherited_visibility(model, &mut methods);
+    let mut unknown_calls = replayed_class_body(model);
+    unknown_calls.extend(unmatched_visibility);
     LibraryClass {
         name: model.name.clone(),
         is_module: false,
@@ -822,7 +824,7 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
             constants
         },
         conditional_definitions: Vec::new(),
-        unknown_calls: replayed_class_body(model),
+        unknown_calls,
         class_ivar_initializers: collect_class_attr_initializers(model),
     }
 }
@@ -856,20 +858,93 @@ fn collect_class_attr_initializers(model: &Model) -> Vec<Expr> {
     out
 }
 
-/// `private :comments` on a method the lowering synthesizes; a name it does not synthesize (a gem's) has no method here to mark.
-fn apply_inherited_visibility(model: &Model, methods: &mut [MethodDef]) {
-    for (class_side, name, visibility) in inherited_visibility(model) {
-        let side = if class_side { MethodReceiver::Class } else { MethodReceiver::Instance };
-        for m in methods.iter_mut().filter(|m| m.name.as_str() == name && m.receiver == side) {
-            m.visibility = visibility;
+/// `private :comments` on a method the lowering synthesizes or inherits from
+/// an ancestor/concern. Methods redefined later in `model.body` keep their own
+/// visibility; ancestor-only targets that have no local `MethodDef` in
+/// `methods` are returned as narrowed `INHERITED_VISIBILITY` calls so the
+/// emitted subclass still applies them locally without altering the ancestor.
+fn apply_inherited_visibility(model: &Model, methods: &mut [MethodDef]) -> Vec<Expr> {
+    let mut unmatched_calls: Vec<Expr> = Vec::new();
+    let mut last_include_span: Option<crate::span::Span> = None;
+    for (idx, item) in model.body.iter().enumerate() {
+        let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        if let ExprNode::Send { recv: None, method, block: None, .. } = &*expr.node
+            && method.as_str() == "include"
+            && !expr.span.is_synthetic()
+            && expr.span.file == model.span.file
+        {
+            last_include_span = Some(expr.span);
+        }
+        if expr.decisions & crate::expr::INHERITED_VISIBILITY == 0 {
+            continue;
+        }
+        let ExprNode::Send { method: marker, args, .. } = &*expr.node else { continue };
+        let visibility = match marker.as_str() {
+            "public" | "public_class_method" => crate::dialect::MethodVisibility::Public,
+            "protected" => crate::dialect::MethodVisibility::Protected,
+            _ => crate::dialect::MethodVisibility::Private,
+        };
+        let side = if marker.as_str().ends_with("_class_method") {
+            MethodReceiver::Class
+        } else {
+            MethodReceiver::Instance
+        };
+        let mut unmatched_args: Vec<Expr> = Vec::new();
+        for arg in args {
+            let name = match &*arg.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                _ => continue,
+            };
+            let later_methods: Vec<crate::span::Span> = model.body[idx + 1..]
+                .iter()
+                .filter_map(|later| match later {
+                    crate::dialect::ModelBodyItem::Method { method, .. }
+                        if method.receiver == side && method.name.as_str() == name =>
+                    {
+                        Some(method.name_span)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let has_later_synthetic = later_methods.iter().any(|s| s.is_synthetic());
+            let mut matched = false;
+            for m in methods.iter_mut().filter(|m| m.name.as_str() == name && m.receiver == side) {
+                if (m.name_span.is_synthetic() && has_later_synthetic)
+                    || (!m.name_span.is_synthetic() && later_methods.contains(&m.name_span))
+                {
+                    continue;
+                }
+                m.visibility = visibility;
+                matched = true;
+            }
+            if !matched && later_methods.is_empty() {
+                unmatched_args.push(arg.clone());
+            }
+        }
+        if !unmatched_args.is_empty() {
+            let mut carried = expr.clone();
+            if carried.span.is_synthetic() || carried.span.file != model.span.file {
+                if let Some(inc_span) = last_include_span {
+                    carried.span = inc_span;
+                }
+            }
+            if let ExprNode::Send { args: ref mut carried_args, .. } = *carried.node {
+                *carried_args = unmatched_args;
+            }
+            carried.decisions |= crate::expr::INHERITED_VISIBILITY;
+            unmatched_calls.push(carried);
         }
     }
+    unmatched_calls
 }
 
-/// `(class side, name, visibility)` per name a model's `private :x` gives a method its body does not define.
+/// `(class side, name, visibility)` per name a model's `private :x` gives a
+/// method its body does not define (excluding markers superseded by a later
+/// `def` of the same name in `model.body`).
 pub(crate) fn inherited_visibility(model: &Model) -> Vec<(bool, &str, crate::dialect::MethodVisibility)> {
     let mut out = Vec::new();
-    for item in &model.body {
+    for (idx, item) in model.body.iter().enumerate() {
         let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
         if expr.decisions & crate::expr::INHERITED_VISIBILITY == 0 {
             continue;
@@ -881,13 +956,23 @@ pub(crate) fn inherited_visibility(model: &Model) -> Vec<(bool, &str, crate::dia
             _ => crate::dialect::MethodVisibility::Private,
         };
         let class_side = marker.as_str().ends_with("_class_method");
+        let side = if class_side { MethodReceiver::Class } else { MethodReceiver::Instance };
         for arg in args {
             let name = match &*arg.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
                 ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
                 _ => continue,
             };
-            out.push((class_side, name, visibility));
+            let redefined_later = model.body[idx + 1..].iter().any(|later| {
+                matches!(
+                    later,
+                    crate::dialect::ModelBodyItem::Method { method, .. }
+                        if method.receiver == side && method.name.as_str() == name
+                )
+            });
+            if !redefined_later {
+                out.push((class_side, name, visibility));
+            }
         }
     }
     out

@@ -12,8 +12,10 @@ use std::process::Command;
 
 use roundhouse::analyze::{diagnose, Analyzer};
 use roundhouse::diagnostic::Severity;
+use roundhouse::ident::Symbol;
 use roundhouse::ingest::ingest_app;
 use roundhouse::project::{self, BuildTarget};
+use roundhouse::ty::Ty;
 
 fn write_file(root: &Path, rel: &str, content: &str) {
     let path = root.join(rel);
@@ -35,6 +37,7 @@ fn transitive_controller_helper_ivars_seed_views_and_run_end_to_end() {
         r#"Rails.application.routes.draw do
   get "/probe", to: "probes#show"
   get "/cycle", to: "probes#cycle"
+  get "/inherited", to: "probes#inherited_show"
 end
 "#,
     );
@@ -56,8 +59,19 @@ end
     );
     write_file(
         &root,
+        "app/controllers/base_probes_controller.rb",
+        r#"class BaseProbesController < ApplicationController
+  def inherited_show
+    load_parent_chain
+    render :inherited_show
+  end
+end
+"#,
+    );
+    write_file(
+        &root,
         "app/controllers/probes_controller.rb",
-        r#"class ProbesController < ApplicationController
+        r#"class ProbesController < BaseProbesController
   def show
     render_listing if editor?
     @priority = 7
@@ -114,10 +128,24 @@ end
         "app/views/probes/cycle.html.erb",
         "<%= @cycled.upcase %>",
     );
+    write_file(
+        &root,
+        "app/views/probes/inherited_show.html.erb",
+        "<%= @parent_tag.upcase %>",
+    );
 
     let app = ingest_app(&root).expect("ingest");
     let mut checked = app.clone();
     Analyzer::new(&checked).analyze(&mut checked);
+    let inherited_ivars = checked
+        .view_ivar_types
+        .get(&Symbol::from("probes/inherited_show"))
+        .expect("inherited action view should have folded ivars");
+    assert_eq!(
+        inherited_ivars.get(&Symbol::from("parent_tag")),
+        Some(&Ty::Str),
+        "inherited action should fold transitive parent helper ivars: {inherited_ivars:?}"
+    );
     let errors: Vec<String> = diagnose(&checked)
         .into_iter()
         .filter(|d| d.severity == Severity::Error)
@@ -152,6 +180,9 @@ raise "probe failed: #{s1} #{t1.inspect}" unless s1 == 200 && t1 == "7|true|true
 s2, _h2, b2 = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/cycle", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
 t2 = b2.join.strip
 raise "cycle failed: #{s2} #{t2.inspect}" unless s2 == 200 && t2 == "OK"
+s3, _h3, b3 = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/inherited", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+t3 = b3.join.strip
+raise "inherited failed: #{s3} #{t3.inspect}" unless s3 == 200 && t3 == "FROM-PARENT"
 puts "PASS"
 "##,
         )

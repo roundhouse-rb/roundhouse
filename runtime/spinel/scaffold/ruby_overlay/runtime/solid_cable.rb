@@ -34,6 +34,7 @@
 # `enabled?` is false and broadcasts stay in the process that made them,
 # as Rails' `async` adapter keeps them.
 require "digest"
+require "fileutils"
 
 module CableSolid
   # >>> generated: solid-cable
@@ -127,7 +128,7 @@ module CableSolid
     require "sqlite3"
     path = database_file
     dir = File.dirname(path)
-    Dir.mkdir(dir) unless dir.empty? || File.directory?(dir)
+    FileUtils.mkdir_p(dir) unless dir.empty? || File.directory?(dir)
     db = SQLite3::Database.new(path)
     db.busy_timeout = BUSY_TIMEOUT_MS
     db.execute("PRAGMA journal_mode = WAL")

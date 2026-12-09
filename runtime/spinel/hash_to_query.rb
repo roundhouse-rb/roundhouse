@@ -75,9 +75,15 @@ module ActionView
         value.each { |v| parts << button_to_params_value("#{name}[]", v) }
         parts.join("")
       when nil
-        "<input type=\"hidden\" name=\"#{html_escape(name)}\" autocomplete=\"off\" />"
+        "<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\" autocomplete=\"off\" />"
       else
-        "<input type=\"hidden\" name=\"#{html_escape(name)}\" value=\"#{html_escape(value.to_s)}\" autocomplete=\"off\" />"
+        param_val = value.respond_to?(:to_param) ? value.to_param : ActiveSupport.to_param(value)
+        escaped_name = button_to_attr_escape(name)
+        if param_val.nil?
+          "<input type=\"hidden\" name=\"#{escaped_name}\" autocomplete=\"off\" />"
+        else
+          "<input type=\"hidden\" name=\"#{escaped_name}\" value=\"#{button_to_attr_escape(param_val.to_s)}\" autocomplete=\"off\" />"
+        end
       end
     end
   end

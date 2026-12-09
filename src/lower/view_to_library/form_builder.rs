@@ -9,7 +9,7 @@
 //! ..."` shape; no per-target FormBuilder runtime needs to handle
 //! the heterogeneous opts hash that motivated this work.
 
-use crate::expr::{Expr, ExprNode, InterpPart, Literal};
+use crate::expr::{Expr, ExprNode, InterpPart, LValue, Literal};
 use crate::ident::{Symbol, VarId};
 use crate::span::Span;
 
@@ -2242,7 +2242,7 @@ fn emit_valueless_input_field(
         // Action View 8.1 consumes `include_hidden` on `file_field` (never emits it
         // as an HTML attribute). `multiple_file_field_include_hidden` defaults to
         // false in Rails 8.1, so only an explicit truthy `include_hidden:` alongside
-        // `multiple: true` prepends the empty hidden input.
+        // truthy `multiple:` prepends the empty hidden input.
         let mut include_hidden: Option<Expr> = None;
         opts.retain(|(k, v)| {
             let is_include_hidden = match &*k.node {
@@ -2257,22 +2257,78 @@ fn emit_valueless_input_field(
                 true
             }
         });
-        let multiple = opts.iter().any(|(k, v)| {
-            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "multiple")
-                && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: true } })
-        });
-        if multiple
-            && let Some(flag) = include_hidden
-            && !matches!(&*flag.node, ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil })
-        {
-            let name = match (opt_value(&opts, "name"), name_id_attrs_for(binding, field_sym.as_str(), &opts).find(" name=\"")) {
-                (Some(given), _) => Some(given),
-                (None, Some(start)) => {
-                    let name_id = name_id_attrs_for(binding, field_sym.as_str(), &opts);
-                    let end = name_id[start + 7..].find('"').map(|i| start + 7 + i).unwrap_or(name_id.len());
-                    Some(lit_str(format!("{}[]", &name_id[start + 7..end])))
+        let is_key = |k: &Expr, target: &str| match &*k.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == target,
+            ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == target,
+            _ => false,
+        };
+        let is_lit_falsy = |e: &Expr| {
+            matches!(&*e.node, ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil })
+        };
+        // Evaluate dynamic `multiple:` once so the rendered `multiple` attribute,
+        // the `[]` name suffix, and the companion hidden input all agree.
+        let mult_pos = opts.iter().position(|(k, _)| is_key(k, "multiple"));
+        let mult_cond: Option<Option<Expr>> = match mult_pos {
+            None => None,
+            Some(idx) => {
+                let v = opts[idx].1.clone();
+                if is_lit_falsy(&v) {
+                    None
+                } else if matches!(&*v.node, ExprNode::Lit { .. }) {
+                    Some(None) // statically truthy
+                } else if matches!(&*v.node, ExprNode::Var { .. }) {
+                    Some(Some(v))
+                } else {
+                    let tmp = Symbol::from(format!("__rh_ff_mult_{}", v.span.start));
+                    let var_expr = Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Var { id: VarId(0), name: tmp.clone() },
+                    );
+                    out.push(Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Assign {
+                            target: LValue::Var { id: VarId(0), name: tmp },
+                            value: v,
+                        },
+                    ));
+                    opts[idx].1 = var_expr.clone();
+                    Some(Some(var_expr))
                 }
-                (None, None) => None,
+            }
+        };
+        if let Some(mult_dyn) = mult_cond
+            && let Some(flag) = include_hidden
+            && !is_lit_falsy(&flag)
+        {
+            // Bind any dynamic explicit `name:` once so the hidden input and
+            // the file input share the exact same evaluated value.
+            let name_pos = opts.iter().position(|(k, _)| is_key(k, "name"));
+            let name = if let Some(idx) = name_pos {
+                let given = opts[idx].1.clone();
+                if matches!(&*given.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
+                    Some(given)
+                } else {
+                    let tmp = Symbol::from(format!("__rh_ff_name_{}", given.span.start));
+                    let var_expr = Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Var { id: VarId(0), name: tmp.clone() },
+                    );
+                    out.push(Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Assign {
+                            target: LValue::Var { id: VarId(0), name: tmp },
+                            value: given,
+                        },
+                    ));
+                    opts[idx].1 = var_expr.clone();
+                    Some(var_expr)
+                }
+            } else {
+                let name_id = name_id_attrs_for(binding, field_sym.as_str(), &opts);
+                name_id.find(" name=\"").map(|start| {
+                    let end = name_id[start + 7..].find('"').map(|i| start + 7 + i).unwrap_or(name_id.len());
+                    lit_str(format!("{}[]", &name_id[start + 7..end]))
+                })
             };
             if let Some(name) = name {
                 let sym = |s: &str| lit_sym(Symbol::from(s));
@@ -2287,13 +2343,20 @@ fn emit_valueless_input_field(
                 append_attr_parts(&mut hidden, &hidden_opts);
                 hidden.push(InterpPart::Text { value: " />".to_string() });
                 let append = accumulator_append_call(string_interp(hidden), ctx);
-                out.push(if matches!(&*flag.node, ExprNode::Lit { .. }) {
-                    append
-                } else {
-                    Expr::new(
+                let flag_dyn = (!matches!(&*flag.node, ExprNode::Lit { .. })).then_some(flag);
+                let guarded = match flag_dyn {
+                    None => append,
+                    Some(cond) => Expr::new(
                         Span::synthetic(),
-                        ExprNode::If { cond: flag, then_branch: append, else_branch: super::nil_lit() },
-                    )
+                        ExprNode::If { cond, then_branch: append, else_branch: super::nil_lit() },
+                    ),
+                };
+                out.push(match mult_dyn {
+                    None => guarded,
+                    Some(cond) => Expr::new(
+                        Span::synthetic(),
+                        ExprNode::If { cond, then_branch: guarded, else_branch: super::nil_lit() },
+                    ),
                 });
             }
         }
@@ -2629,20 +2692,52 @@ fn push_input_tail(
     if let Some(value) = value {
         parts.push(InterpPart::Expr { expr: value });
     }
-    let mut name_id = name_id_attrs_for(binding, field, opts);
-    if ty == "file"
-        && !opts_have_key(opts, "name")
-        && opts.iter().any(|(k, v)| {
-            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "multiple")
-                && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: true } })
+    let name_id = name_id_attrs_for(binding, field, opts);
+    let has_explicit_name = opts.iter().any(|(k, _)| match &*k.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == "name",
+        ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == "name",
+        _ => false,
+    });
+    let mult_val = (ty == "file" && !has_explicit_name).then(|| {
+        opts.iter().find_map(|(k, v)| {
+            let is_mult = match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == "multiple",
+                ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == "multiple",
+                _ => false,
+            };
+            is_mult.then(|| v.clone())
         })
+    }).flatten();
+    if let Some(mv) = mult_val
+        && !matches!(&*mv.node, ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil })
         && let Some(start) = name_id.find(" name=\"")
     {
         let end = name_id[start + 7..].find('"').map(|i| start + 7 + i).unwrap_or(name_id.len());
-        let name = format!("{}[]", &name_id[start + 7..end]);
-        name_id = format!("{} name=\"{name}\"{}", &name_id[..start], &name_id[end + 1..]);
+        let base_name = &name_id[start + 7..end];
+        if matches!(&*mv.node, ExprNode::Lit { .. }) {
+            let updated = format!("{} name=\"{base_name}[]\"{}", &name_id[..start], &name_id[end + 1..]);
+            parts.push(InterpPart::Text { value: format!("{updated} />") });
+        } else {
+            parts.push(InterpPart::Text {
+                value: format!("{} name=\"{base_name}", &name_id[..start]),
+            });
+            parts.push(InterpPart::Expr {
+                expr: Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond: mv,
+                        then_branch: lit_str("[]".to_string()),
+                        else_branch: lit_str(String::new()),
+                    },
+                ),
+            });
+            parts.push(InterpPart::Text {
+                value: format!("\"{} />", &name_id[end + 1..]),
+            });
+        }
+    } else {
+        parts.push(InterpPart::Text { value: format!("{name_id} />") });
     }
-    parts.push(InterpPart::Text { value: format!("{name_id} />") });
 }
 
 /// The options with `key` set to `value` where the caller's stood, or after

@@ -1465,24 +1465,6 @@ pub(super) fn emit_send_base(
             }
         }
     }
-    // `IO.copy_stream(src, dst)` on Spinel/Ruby: Spinel's builtin only accepts
-    // String paths, IO, and StringIO, raising NoMethodError on
-    // `ActionDispatch::Http::UploadedFile`. Route through the runtime helper
-    // so uploaded files stream cleanly while plain IO/StringIO/paths keep
-    // native `IO.copy_stream`.
-    if m == "copy_stream" && args.len() == 2 {
-        if let Some(r) = recv {
-            if matches!(&*r.node, ExprNode::Const { path }
-                if path.last().is_some_and(|s| s.as_str() == "IO")
-                    && path.iter().rev().skip(1).all(|s| s.as_str().is_empty()))
-            {
-                return format!(
-                    "ActionDispatch::Http::UploadedFile.copy_stream({}, {})",
-                    args_s[0], args_s[1]
-                );
-            }
-        }
-    }
     // Indexing a statically string-keyed hash (`Hash[String, _]`, e.g.
     // request `params`) with a Ruby symbol/dynamic key: coerce the key to
     // a string here, the single emit chokepoint, so no `h[:sym]` survives

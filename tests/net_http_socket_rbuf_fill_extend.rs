@@ -180,14 +180,45 @@ end
         "expected no Object#extend stub:\n{}",
         conn.content
     );
+    let (connect_src, wire_receive_src) = conn
+        .content
+        .split_once("def wire_receive(n)")
+        .unwrap_or_else(|| panic!("expected wire_receive(n) in connection.rb:\n{}", conn.content));
     assert!(
-        conn.content.contains("@_rh_rbuf_fill_call_log_tag = 0")
-            && conn.content.contains("@_rh_rbuf_fill_call_log_tag = 1")
-            && conn.content.contains("@_rh_rbuf_fill_call_log_tag = 2")
-            && conn.content.contains("AlphaLog.mark")
-            && conn.content.contains("BetaLog.mark"),
-        "expected static tag dispatch in wire_receive(n):\n{}",
-        conn.content
+        connect_src.contains("@_rh_rbuf_fill_call_log_tag = 0"),
+        "expected connect to reset call_log tag to 0:\n{connect_src}"
+    );
+    let (ssl_branch, plain_branch) = connect_src
+        .split_once("if @use_ssl")
+        .and_then(|(_, rest)| rest.split_once("else"))
+        .unwrap_or_else(|| panic!("expected if @use_ssl / else branches in connect:\n{connect_src}"));
+    assert!(
+        ssl_branch.contains("@_rh_rbuf_fill_call_log_tag = 1")
+            && !ssl_branch.contains("@_rh_rbuf_fill_call_log_tag = 2"),
+        "expected @use_ssl branch to store tag 1 for AlphaLog:\n{connect_src}"
+    );
+    assert!(
+        plain_branch.contains("@_rh_rbuf_fill_call_log_tag = 2")
+            && !plain_branch.contains("@_rh_rbuf_fill_call_log_tag = 1"),
+        "expected else branch to store tag 2 for BetaLog:\n{connect_src}"
+    );
+
+    let (_, after_tag1) = wire_receive_src
+        .split_once("@_rh_rbuf_fill_call_log_tag == 1")
+        .unwrap_or_else(|| panic!("expected tag 1 branch in wire_receive:\n{wire_receive_src}"));
+    let (tag1_branch, after_tag2) = after_tag1
+        .split_once("@_rh_rbuf_fill_call_log_tag == 2")
+        .unwrap_or_else(|| panic!("expected tag 2 branch after tag 1 in wire_receive:\n{wire_receive_src}"));
+    let (tag2_branch, _) = after_tag2
+        .split_once("else")
+        .unwrap_or_else(|| panic!("expected unset tag else branch after tag 2 in wire_receive:\n{wire_receive_src}"));
+    assert!(
+        tag1_branch.contains("AlphaLog.mark") && !tag1_branch.contains("BetaLog.mark"),
+        "expected tag 1 branch in wire_receive to call AlphaLog.mark:\n{wire_receive_src}"
+    );
+    assert!(
+        tag2_branch.contains("BetaLog.mark") && !tag2_branch.contains("AlphaLog.mark"),
+        "expected tag 2 branch in wire_receive to call BetaLog.mark:\n{wire_receive_src}"
     );
 }
 

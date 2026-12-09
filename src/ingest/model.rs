@@ -2193,6 +2193,27 @@ struct ConstTaint {
     /// define. A call on one, or a variable holding one, is not a change
     /// to a constant (`Gadget.count`); see [`ConstTaint::names_boot_namespace`].
     boot_namespaces: Option<crate::det::HashSet<String>>,
+    /// For a whole input file ([`ConstTaint::scan_tree`]): the class and
+    /// module bodies around the node being visited, innermost last. `None`
+    /// outside that scan, where every taint is by name.
+    lexical: Option<Vec<LexicalScope>>,
+    /// `Owner::NAME`: a constant a bare `NAME` in `Owner`'s own body
+    /// mutates or lets a variable hold, after the body's one plain
+    /// `NAME = …` ([`ConstTaint::scan_tree`] only).
+    owned: crate::det::HashSet<String>,
+}
+
+/// A class or module body [`ConstTaint::scan_tree`] is inside.
+struct LexicalScope {
+    /// The owner's name as the constant prepass records it (the enclosing
+    /// owner's name, then the path), or `None` where a bare name's owner
+    /// is not certain: a singleton class, a qualified path inside another
+    /// body (`module W; class A::B`, which may reopen `::A::B`), or
+    /// anything inside one of those.
+    owner: Option<String>,
+    /// The body's plain top-level `NAME = …` writes: each name with the
+    /// offset where its write ends.
+    writes: crate::det::HashMap<String, usize>,
 }
 
 /// Calls on an owner that can write or remove its constants, run code in
@@ -2336,6 +2357,8 @@ impl ConstTaint {
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            lexical: None,
+            owned: Default::default(),
         };
         for stmt in stmts {
             ruby_prism::Visit::visit(&mut scan, stmt);
@@ -2366,12 +2389,30 @@ impl ConstTaint {
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            lexical: Some(Vec::new()),
+            owned: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
-        let ConstTaint { mut tainted, aliases, snapshot_aliases, reflected, named_writes, .. } = scan;
+        let ConstTaint { mut tainted, aliases, snapshot_aliases, reflected, named_writes, owned, .. } = scan;
+        // A constant whose value names an owned one (`ALIAS = KINDS`) may
+        // be that object, whatever owner it is read through: its name is
+        // tainted, and the closure takes it from there.
+        for qualified in &owned {
+            let member = qualified.rsplit("::").next().unwrap_or(qualified);
+            for (a, b) in &aliases {
+                if a == member {
+                    tainted.insert(b.clone());
+                }
+                if b == member {
+                    tainted.insert(a.clone());
+                }
+            }
+        }
         let mut snapshot_taint = tainted.clone();
         snapshot_taint.extend(named_writes);
+        snapshot_taint.extend(owned.iter().cloned());
         Self::alias_closure(&mut tainted, &aliases);
+        tainted.extend(owned);
         (tainted, reflected, snapshot_taint, snapshot_aliases)
     }
 
@@ -2396,6 +2437,8 @@ impl ConstTaint {
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: Some(namespaces),
+            lexical: None,
+            owned: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
         let ConstTaint { mut tainted, aliases, named_writes, .. } = scan;
@@ -2453,8 +2496,54 @@ impl ConstTaint {
         if self.names_boot_namespace(value) {
             return;
         }
-        if let Some(root) = chain_root(value) {
-            self.tainted.insert(root);
+        self.taint_root(value);
+    }
+
+    /// Taint the constant `chain`'s receiver chain is rooted at. A bare
+    /// `NAME` read in a body whose own plain `NAME = …` came before it is
+    /// Ruby's lexical lookup of that owner's constant, nothing else's
+    /// (Ruby reads the innermost lexical scope first): in a whole-file
+    /// scan it taints `Owner::NAME`, and another owner's `NAME` still
+    /// folds. Every other root taints the name.
+    fn taint_root(&mut self, chain: &Node<'_>) {
+        let Some(root) = chain_root(chain) else { return };
+        if let Some(scopes) = &self.lexical
+            && chain_root_path(chain).is_some_and(|path| path == root)
+            && let Some(scope) = scopes.last()
+            && let Some(owner) = &scope.owner
+            && scope.writes.get(&root).is_some_and(|end| *end <= chain.location().start_offset())
+        {
+            self.owned.insert(format!("{owner}::{root}"));
+            return;
+        }
+        self.tainted.insert(root);
+    }
+
+    /// Enter a class or module body for [`ConstTaint::lexical`].
+    fn enter_scope(&mut self, path: Option<Node<'_>>, body: Option<Node<'_>>) {
+        let Some(scopes) = &self.lexical else { return };
+        let outer = scopes.last().map(|scope| scope.owner.clone());
+        let owner = match (path.and_then(|p| enum_constants::EnumConstants::path(&p)), outer) {
+            (Some(path), None) => Some(path.trim_start_matches("::").to_string()),
+            (Some(path), Some(Some(outer))) if !path.contains("::") => Some(format!("{outer}::{path}")),
+            _ => None,
+        };
+        let mut writes = crate::det::HashMap::default();
+        for stmt in body.map(flatten_statements).unwrap_or_default() {
+            if let Some(cw) = stmt.as_constant_write_node()
+                && self.top_level.contains(&cw.location().start_offset())
+            {
+                writes.entry(constant_id_str(&cw.name()).to_string()).or_insert(cw.location().end_offset());
+            }
+        }
+        if let Some(scopes) = &mut self.lexical {
+            scopes.push(LexicalScope { owner, writes });
+        }
+    }
+
+    fn leave_scope(&mut self) {
+        if let Some(scopes) = &mut self.lexical {
+            scopes.pop();
         }
     }
 
@@ -2466,6 +2555,21 @@ impl ConstTaint {
 }
 
 impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        self.enter_scope(Some(node.constant_path()), node.body());
+        ruby_prism::visit_class_node(self, node);
+        self.leave_scope();
+    }
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        self.enter_scope(Some(node.constant_path()), node.body());
+        ruby_prism::visit_module_node(self, node);
+        self.leave_scope();
+    }
+    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+        self.enter_scope(None, None);
+        ruby_prism::visit_singleton_class_node(self, node);
+        self.leave_scope();
+    }
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
         let name = constant_id_str(&node.name()).to_string();
         if self.top_level.contains(&node.location().start_offset()) {
@@ -2549,9 +2653,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
         if let Some(recv) = node.receiver() {
             let method = constant_id_str(&node.name());
             if !READ_ONLY_CONST_METHODS.contains(&method.as_ref()) && !self.names_boot_namespace(&recv) {
-                if let Some(root) = chain_root(&recv) {
-                    self.tainted.insert(root);
-                }
+                self.taint_root(&recv);
             }
             if REFLECTION_METHODS.contains(&method.as_ref()) {
                 if let Some(root) = chain_root(&recv) {

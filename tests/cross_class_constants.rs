@@ -379,3 +379,51 @@ end
     assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
     assert!(matches!(rules(&app, "Widget", "name").as_slice(), [ValidationRule::Format { pattern, .. }] if pattern == r"\A[a-z]+\z"));
 }
+
+/// A bare `KINDS` in a body that wrote its own `KINDS = …` before it is
+/// Ruby's lexical lookup of that owner's constant: a variable holding it
+/// (`fields = KINDS.fetch(kind)`) or a mutation of it may change that one
+/// only, and another owner's `KINDS` still folds. Every other shape keeps
+/// tainting the name: a body without its own write, a read before the
+/// body's write, a singleton class, a qualified class inside another
+/// body, a path, and a constant that aliases the owned one.
+#[test]
+fn a_bare_read_after_the_bodys_own_write_taints_only_that_owner() {
+    let operation = "class Operation\n  KINDS = %w[tool form].freeze\nend\n";
+    let model = "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Operation::KINDS }\nend\n";
+    let folds = |text: &str| {
+        let (app, gaps) = ingest(&[
+            ("app/models/operation.rb", operation),
+            ("app/models/config_text.rb", text),
+            ("app/models/widget.rb", model),
+        ]);
+        let folded = !rules(&app, "Widget", "kind").is_empty();
+        assert_eq!(folded, !gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")), "{gaps:?}");
+        folded
+    };
+    let owned = [
+        "class ConfigText\n  KINDS = { a: { fields: %w[x] } }.freeze\n\n  def fields(kind)\n    fields = KINDS.fetch(kind).fetch(:fields)\n    fields\n  end\nend\n",
+        "module Admin\n  class ConfigText\n    KINDS = %w[a]\n\n    def self.add(kind) = KINDS << kind\n  end\nend\n",
+    ];
+    for text in owned {
+        assert!(folds(text), "{text}");
+    }
+    let by_name = [
+        // No write of its own: `KINDS` may be an ancestor's, or the top level's.
+        "class ConfigText\n  def self.add(kind) = KINDS << kind\nend\n",
+        // Read before the body's write: Ruby has not defined the body's yet.
+        "class ConfigText\n  KINDS.push(\"a\")\n  KINDS = %w[a]\nend\n",
+        // A singleton class's own lookup.
+        "class ConfigText\n  KINDS = %w[a]\n\n  class << self\n    def add(kind) = KINDS << kind\n  end\nend\n",
+        // A qualified class inside another body may reopen another owner.
+        "module Wrapper\n  class Admin::ConfigText\n    KINDS = %w[a]\n\n    def self.add(kind) = KINDS << kind\n  end\nend\n",
+        // A path is not resolved here.
+        "class ConfigText\n  KINDS = %w[a]\n\n  def self.add(kind) = ConfigText::KINDS << kind\nend\n",
+        // A constant whose value may be the owned one: a mutation through
+        // it is a mutation of whatever it aliases.
+        "class ConfigText\n  KINDS = Operation::KINDS\n\n  def self.add(kind) = KINDS << kind\nend\n",
+    ];
+    for text in by_name {
+        assert!(!folds(text), "{text}");
+    }
+}

@@ -122,7 +122,9 @@ pub(in crate::ingest) struct EnumConstants {
     write_counts: crate::det::HashMap<String, usize>,
     /// Constant names some input file writes outside one plain top-level
     /// `NAME = …`, mutates, or lets a variable hold ([`super::ConstTaint`]
-    /// over the whole file). By name, whatever owner the write names.
+    /// over the whole file). By name, whatever owner the write names;
+    /// or `Owner::NAME` for a bare `NAME` read in `Owner`'s own body after
+    /// the body's one write of it, which Ruby resolves to that owner only.
     foreign_taint: crate::det::HashSet<String>,
     snapshot_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
@@ -447,6 +449,7 @@ impl EnumConstants {
             return None;
         }
         if self.foreign_taint.contains(member)
+            || self.foreign_taint.contains(&name)
             || self.reflected.contains("Object")
             || owner.split("::").any(|segment| self.reflected.contains(segment))
             || self.write_counts.get(&name) != Some(&1)
@@ -466,6 +469,7 @@ impl EnumConstants {
             && self.write_counts.get(&name) == Some(&1)
             && self.owner_consts.get(owner).is_some_and(Option::is_some)
             && !tainted.contains(member)
+            && !tainted.contains(&name)
             && !self.reflected.contains("Object")
             && !owner.split("::").any(|segment| self.reflected.contains(segment))
             && !self.snapshot_reflected.contains("Object")

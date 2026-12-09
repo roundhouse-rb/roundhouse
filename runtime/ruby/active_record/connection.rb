@@ -3168,6 +3168,8 @@ module ActiveRecord
     # leaves it as the row holds it and a later write is noted afresh.
     def restore_attributes(attributes = nil)
       pending = changes_to_save.keys
+      wrote = @__unloaded_writes
+      wrote = wrote.dup unless wrote.nil?
       requested =
         if attributes.nil?
           pending
@@ -3181,7 +3183,6 @@ module ActiveRecord
           restored.push(name)
         end
       end
-      wrote = @__unloaded_writes
       unless wrote.nil?
         unloaded = @__unloaded_columns
         unloaded = [] if unloaded.nil?

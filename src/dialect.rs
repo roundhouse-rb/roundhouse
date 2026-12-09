@@ -2301,6 +2301,8 @@ pub enum RouteSpec {
         target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         as_name: Option<Symbol>,
+        #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+        constraints: IndexMap<Symbol, String>,
     },
     /// `resources :name [, only: [...]] [, except: [...]] [do ... end]`.
     /// `only` and `except` are empty-on-default (an empty `only` means

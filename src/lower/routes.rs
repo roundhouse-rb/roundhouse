@@ -949,7 +949,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
         // hand-built or deserialized table from emitting `:` as a
         // controller symbol.
         RouteSpec::Root { target, .. } if target.is_empty() => {}
-        RouteSpec::Root { target, as_name } => {
+        RouteSpec::Root { target, as_name, constraints } => {
             let (controller_name, action_name) = target
                 .split_once('#')
                 .map(|(c, a)| (c.to_string(), a.to_string()))
@@ -985,6 +985,8 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             let variants = expand_optional_paths(&path);
             let shortest = variants.last().cloned().unwrap_or_else(|| path.clone());
             let optional = variants.len() > 1;
+            let (seg_patterns, refused) =
+                with_format_requirement(constraints, (vec![], ctx.guard_refusal()));
             for (i, vpath) in variants.into_iter().enumerate() {
                 let mut path_params = path_ordered_params(&vpath, &[]);
                 if i == 0 && optional {
@@ -1010,8 +1012,8 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     required_path: (i == 0 && optional).then(|| shortest.clone()),
                     int_params: vec![],
                     constraints: vec![],
-                    seg_patterns: vec![],
-                    refused: ctx.guard_refusal(),
+                    seg_patterns: seg_patterns.clone(),
+                    refused: refused.clone(),
                     format_required: false,
                     guards: ctx.guards.clone(),
                 });

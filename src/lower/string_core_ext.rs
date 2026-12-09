@@ -177,6 +177,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "upcase_first",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     StringCoreExt {
         name: "downcase_first",
@@ -186,6 +187,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "downcase_first",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     StringCoreExt {
         name: "dasherize",

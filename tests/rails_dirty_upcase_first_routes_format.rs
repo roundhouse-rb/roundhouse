@@ -5,6 +5,9 @@
 //!    and `ActiveSupport` runtime wrappers.
 //! 3. `format: false` on `scope`, `namespace`, and `resources` route blocks.
 
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -87,9 +90,19 @@ Rails.application.routes.draw do
     get "raw", to: "sites#raw", format: "json"
   end
   namespace :api, format: false do
+    root "sites#show"
     get "ping", to: "sites#show"
   end
+  scope "/v2", format: false do
+    root "sites#show"
+  end
   resources :sites, only: [:show], format: false
+  resources :posts, only: [:index], format: false, constraints: { format: /json/ } do
+    collection do
+      get "raw", to: "sites#raw", format: "json"
+    end
+  end
+  resources :items, only: [:index], constraints: { format: /json/ }, format: false
 end
 "##,
         ),
@@ -158,8 +171,17 @@ end
         Some(NEVER),
         "explicit inner format: \"json\" should override outer format: false"
     );
+    assert_eq!(fmt_pattern("/api").as_deref(), Some(NEVER));
     assert_eq!(fmt_pattern("/api/ping").as_deref(), Some(NEVER));
+    assert_eq!(fmt_pattern("/v2").as_deref(), Some(NEVER));
     assert_eq!(fmt_pattern("/sites/:id").as_deref(), Some(NEVER));
+    assert_eq!(fmt_pattern("/posts").as_deref(), Some(NEVER));
+    assert_ne!(
+        fmt_pattern("/posts/raw").as_deref(),
+        Some(NEVER),
+        "explicit inner format on resource route should still override resource format: false"
+    );
+    assert_eq!(fmt_pattern("/items").as_deref(), Some(NEVER));
 }
 
 #[test]
@@ -224,4 +246,153 @@ end
         has_call(&format_pair.body, "ActiveSupport", "downcase_first"),
         "expected ActiveSupport.downcase_first call in lowered body"
     );
+}
+
+#[test]
+fn included_restore_attributes_override_is_not_hidden_by_seed() {
+    let app = app_from_files(&[
+        (
+            "db/schema.rb",
+            r##"
+ActiveRecord::Schema[8.0].define(version: 1) do
+  create_table "sites" do |t|
+    t.string "slug", null: false
+  end
+end
+"##,
+        ),
+        (
+            "app/models/concerns/custom_restore.rb",
+            r##"
+module CustomRestore
+  def restore_attributes
+    41
+  end
+end
+"##,
+        ),
+        (
+            "app/models/site.rb",
+            r##"
+class Site < ApplicationRecord
+  include CustomRestore
+
+  def next_restore_count
+    restore_attributes + 1
+  end
+end
+"##,
+        ),
+    ]);
+    assert_eq!(
+        error_messages(&app),
+        Vec::<String>::new(),
+        "included restore_attributes returning Integer must not be shadowed by Array[String] seed"
+    );
+}
+
+#[test]
+fn restore_attributes_unloaded_writes_and_root_format_false_emit_and_run() {
+    emit_and_run::empty_app()
+        .write(
+            "db/schema.rb",
+            r##"
+ActiveRecord::Schema[8.0].define(version: 1) do
+  create_table "sites" do |t|
+    t.string "slug", null: false
+    t.string "token"
+    t.string "title"
+  end
+end
+"##,
+        )
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\nend\n",
+        )
+        .write(
+            "app/models/site.rb",
+            "class Site < ApplicationRecord\nend\n",
+        )
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "app/controllers/api/sites_controller.rb",
+            r##"
+module Api
+  class SitesController < ApplicationController
+    def index
+      render plain: "api-root"
+    end
+  end
+end
+"##,
+        )
+        .write(
+            "app/controllers/sites_controller.rb",
+            r##"
+class SitesController < ApplicationController
+  def index
+    render plain: "v2-root"
+  end
+end
+"##,
+        )
+        .write(
+            "config/routes.rb",
+            r##"
+Rails.application.routes.draw do
+  namespace :api, format: false do
+    root "sites#index"
+  end
+  scope "/v2", format: false do
+    root "sites#index"
+  end
+end
+"##,
+        )
+        .run_ruby(
+            r##"
+require "stringio"
+
+# 1. Partial record selective restore_attributes keeps unloaded-write tracking intact
+Site.create!(slug: "s1", token: "orig-tok", title: "orig-title")
+partial = Site.select(:id, :slug).find_by!(slug: "s1")
+partial.token = "draft"
+partial.title = "keep"
+restored = partial.restore_attributes([:token])
+raise "expected restored == ['token'], got #{restored.inspect}" unless restored == ["token"]
+partial.token = nil
+partial.save!
+reloaded = Site.find_by!(slug: "s1")
+raise "expected token nil after restore+nil write, got #{reloaded.token.inspect}" unless reloaded.token.nil?
+raise "expected unselected title write to persist, got #{reloaded.title.inspect}" unless reloaded.title == "keep"
+
+# 2. Partial record 0-arg restore_attributes re-unloads written columns too
+partial2 = Site.select(:id, :slug).find_by!(slug: "s1")
+partial2.title = "draft2"
+restored2 = partial2.restore_attributes
+raise "expected restored2 == ['title'], got #{restored2.inspect}" unless restored2 == ["title"]
+partial2.title = nil
+partial2.save!
+reloaded2 = Site.find_by!(slug: "s1")
+raise "expected title nil after 0-arg restore+nil write, got #{reloaded2.title.inspect}" unless reloaded2.title.nil?
+
+# 3. Root routes inside namespace/scope with format: false accept bare path, reject .json
+s_ok, _h1, b_ok = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /api, got #{s_ok} #{b_ok.join.inspect}" unless s_ok == 200 && b_ok.join.strip == "api-root"
+s_rej, _h2, _b_rej = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /api.json, got #{s_rej}" unless s_rej == 404
+
+s_v2_ok, _h3, b_v2_ok = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/v2", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /v2, got #{s_v2_ok} #{b_v2_ok.join.inspect}" unless s_v2_ok == 200 && b_v2_ok.join.strip == "v2-root"
+s_v2_rej, _h4, _b_v2_rej = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/v2.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /v2.json, got #{s_v2_rej}" unless s_v2_rej == 404
+
+puts "PASS"
+"##,
+        )
+        .assert_passes();
 }

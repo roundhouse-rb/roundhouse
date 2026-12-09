@@ -1983,7 +1983,12 @@ fn merge_outer_constraints(entries: &mut [RouteSpec], outer: &IndexMap<Symbol, S
             RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Guarded { entries, .. } => {
                 merge_outer_constraints(entries, outer);
             }
-            RouteSpec::Root { .. } | RouteSpec::RackMount { .. } => {}
+            RouteSpec::Root { constraints, .. } => {
+                for (k, v) in outer {
+                    constraints.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            RouteSpec::RackMount { .. } => {}
             RouteSpec::Deferred { constraints, .. } => {
                 for (k, v) in outer {
                     constraints.entry(k.clone()).or_insert_with(|| v.clone());
@@ -4528,6 +4533,8 @@ fn ingest_root_route(
     let mut action_kwarg: Option<String> = None;
     let mut controller_kwarg: Option<String> = None;
     let mut as_name: Option<Symbol> = None;
+    let mut constraints: IndexMap<Symbol, String> = IndexMap::new();
+    let mut format_false = false;
     if let Some(args_node) = call.arguments() {
         for arg in args_node.arguments().iter() {
             if let Some(s) = rstring(&arg) {
@@ -4556,11 +4563,31 @@ fn ingest_root_route(
                             as_name = symbol_or_string_value(&assoc.value())
                                 .map(|s| Symbol::from(s.as_str()));
                         }
+                        "constraints" => {
+                            if let Some(h) = assoc.value().as_hash_node() {
+                                constraints.extend(read_param_regex_constraints(
+                                    h.elements().iter(),
+                                    file,
+                                    "root",
+                                )?);
+                            }
+                        }
+                        "format" => {
+                            if assoc.value().as_false_node().is_some() {
+                                format_false = true;
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
         }
+    }
+    if format_false {
+        constraints.insert(
+            Symbol::from(crate::dialect::FORMAT_REQUIREMENT),
+            crate::dialect::FORMAT_NONE.to_string(),
+        );
     }
     if let Some(redirect) = redirect_target {
         // `root to: redirect("/scan")` — served by a synthesized action
@@ -4578,7 +4605,7 @@ fn ingest_root_route(
             controller: ClassId(Symbol::from(REDIRECT_CONTROLLER)),
             action,
             as_name: Some(as_name.unwrap_or_else(|| Symbol::from("root"))),
-            constraints: IndexMap::new(),
+            constraints,
             scope: ResourceScope::default(),
             action_symbol: false,
         }));
@@ -4597,7 +4624,7 @@ fn ingest_root_route(
                     controller: ClassId(Symbol::from(MODULE_CONTROLLER)),
                     action: Symbol::from(action),
                     as_name: Some(as_name.unwrap_or_else(|| Symbol::from("root"))),
-                    constraints: IndexMap::new(),
+                    constraints,
                     scope: ResourceScope::default(),
                     action_symbol: false,
                 }));
@@ -4616,7 +4643,7 @@ fn ingest_root_route(
             controller: ClassId(Symbol::from(UNMODELED_ENDPOINT_CONTROLLER)),
             action: Symbol::from(kind),
             as_name: Some(as_name.unwrap_or_else(|| Symbol::from("root"))),
-            constraints: IndexMap::new(),
+            constraints,
             scope: ResourceScope::default(),
             action_symbol: false,
         }));
@@ -4625,6 +4652,7 @@ fn ingest_root_route(
         Some(target) if !target.is_empty() => Ok(Some(RouteSpec::Root {
             target,
             as_name,
+            constraints,
         })),
         // Same contract as `mount` and the explicit verbs' redirect
         // drop: not an error, but never silent.
@@ -4683,6 +4711,7 @@ fn ingest_resources_route(
     // and into this node's own `constraints` field below, once the
     // block body has been ingested.
     let mut constraints: IndexMap<Symbol, String> = IndexMap::new();
+    let mut format_false = false;
     let mut path_names: IndexMap<Symbol, String> = IndexMap::new();
     for arg in iter {
         let Some(kh) = arg.as_keyword_hash_node() else { continue };
@@ -4820,10 +4849,7 @@ fn ingest_resources_route(
                 }
                 "format" => {
                     if value.as_false_node().is_some() {
-                        constraints.insert(
-                            Symbol::from(crate::dialect::FORMAT_REQUIREMENT),
-                            crate::dialect::FORMAT_NONE.to_string(),
-                        );
+                        format_false = true;
                     }
                 }
                 // `path_names: { new: "sign_up" }` renames the `new` and `edit` segments. Rails also names a block's own action by it (`get :cancel`), which is read only where the name is the action's own.
@@ -4847,6 +4873,13 @@ fn ingest_resources_route(
                 _ => {}
             }
         }
+    }
+
+    if format_false {
+        constraints.insert(
+            Symbol::from(crate::dialect::FORMAT_REQUIREMENT),
+            crate::dialect::FORMAT_NONE.to_string(),
+        );
     }
 
     if only_none {

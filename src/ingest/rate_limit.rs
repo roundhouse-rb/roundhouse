@@ -584,7 +584,7 @@ fn collect_limits(controller: &Controller) -> Vec<(usize, Limit)> {
             },
             _ => None,
         }).collect();
-    let mut scope_consts = super::controller::ScopeConsts::for_owner(controller.name.clone());
+    let mut scope_consts = super::controller::ScopeConsts::for_controller(controller);
     for (i, item) in controller.body.iter().enumerate() {
         let ControllerBodyItem::Unknown { expr, .. } = item else {
             continue;

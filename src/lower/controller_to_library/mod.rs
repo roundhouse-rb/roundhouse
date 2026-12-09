@@ -2347,7 +2347,7 @@ fn build_filter_preamble(
     let mut prepends: Vec<PreambleStmt> = Vec::new();
     let bodies = chain.iter().map(|c| (*c, false)).chain(std::iter::once((controller, true)));
     for (c, is_own) in bodies {
-        let mut scope_consts = crate::ingest::controller::ScopeConsts::for_owner(c.name.clone());
+        let mut scope_consts = crate::ingest::controller::ScopeConsts::for_controller(c);
         for item in &c.body {
             if let ControllerBodyItem::Unknown { expr, .. } = item {
                 crate::ingest::controller::record_expr_scope_const(expr, Some(&c.name), &mut scope_consts);

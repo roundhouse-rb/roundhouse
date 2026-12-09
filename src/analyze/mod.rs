@@ -9481,7 +9481,7 @@ fn build_sourced_filter_chain(
     let mut chain: Vec<(Filter, ClassId)> = Vec::new();
     let mut block_bindings: Vec<(Symbol, HashMap<Symbol, Ty>)> = Vec::new();
 
-    let mut scope_consts = crate::ingest::controller::ScopeConsts::for_owner(own_id.clone());
+    let mut scope_consts = crate::ingest::controller::ScopeConsts::for_controller(controller);
     for (idx, item) in controller.body.iter().enumerate() {
         match item {
             ControllerBodyItem::Filter { filter, .. } => {
@@ -13451,6 +13451,8 @@ mod concern_method_snapshot_tests {
             layout: crate::dialect::LayoutDecl::Inherit,
             sibling_classes: vec![],
             csp_header: false,
+            enclosing_nesting: vec![],
+            scope_const_barriers: vec![],
         }
     }
 

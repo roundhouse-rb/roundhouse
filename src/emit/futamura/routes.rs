@@ -1895,6 +1895,8 @@ mod tests {
             layout: LayoutDecl::Inherit,
             sibling_classes: Vec::new(),
             csp_header: false,
+            enclosing_nesting: Vec::new(),
+            scope_const_barriers: Vec::new(),
         }
     }
 

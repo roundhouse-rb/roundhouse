@@ -135,11 +135,16 @@ pub fn ingest_controller(source: &[u8], file: &str) -> IngestResult<Option<Contr
     // synthesized method names — bumped once per successfully LOWERED
     // (never a refused) block-form `around_action`, in source order.
     let mut around_block_seq: u32 = 0;
-    let mut class_consts = ScopeConsts::for_owner_in_nesting(owner.clone(), nesting);
+    let mut class_consts = ScopeConsts::for_owner_in_nesting(owner.clone(), nesting.clone());
+    let mut scope_const_barriers: Vec<crate::dialect::ScopeConstBarrier> = Vec::new();
     if let Some(class_body) = class.body() {
         let mut prev_end: Option<usize> = None;
         for stmt in flatten_statements(class_body) {
+            let barrier_span = super::util::node_span(&stmt, file);
+            class_consts.begin_barrier_capture();
             record_prism_scope_const(&stmt, &mut class_consts);
+            let pending_barrier = class_consts.finish_barrier_capture(barrier_span);
+            let body_len_before = body_items.len();
             let stmt_start = stmt.location().start_offset();
             let leading_area_start =
                 comments.first().map(|(off, _)| *off).filter(|off| *off < stmt_start)
@@ -148,296 +153,292 @@ pub fn ingest_controller(source: &[u8], file: &str) -> IngestResult<Option<Contr
             let leading_blank = prev_end
                 .map(|pe| source_has_blank_line(source, pe, leading_area_start))
                 .unwrap_or(false);
-            // Recognize `layout :name` / `layout "name"` / `layout false`
-            // at the controller class level. Last declaration wins
-            // (matches Rails: a later `layout` call overrides an earlier
-            // one). The call still falls through to Unknown for source
-            // round-trip; the side-channel `Controller.layout` is what
-            // `controller_layout` resolves each action's layout from. A
-            // non-literal `only:`/`except:` is a located gap (survey) or a
-            // strict error, as a filter's is, and leaves `layout` as it was.
-            // `alias :new :old` is the keyword spelling of `alias_method :new, :old`, which the lowering copies the method for.
-            if let Some(alias) = stmt.as_alias_method_node()
-                && let (Some(to), Some(from)) = (alias.new_name().as_symbol_node(), alias.old_name().as_symbol_node())
-            {
-                let span = crate::span::Span { file: super::sources::file_id(file), start: stmt_start as u32, end: stmt.location().end_offset() as u32 };
-                let sym = |s: &ruby_prism::SymbolNode<'_>| crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: Symbol::from(String::from_utf8_lossy(s.unescaped()).as_ref()) } });
-                body_items.push(ControllerBodyItem::Unknown {
-                    expr: crate::expr::Expr::new(span, crate::expr::ExprNode::Send { recv: None, method: Symbol::from("alias_method"), args: vec![sym(&to), sym(&from)], block: None, parenthesized: false }),
-                    leading_comments: std::mem::take(&mut leading),
-                    leading_blank_line: leading_blank,
-                });
-                prev_end = Some(stmt.location().end_offset());
-                continue;
-            }
-            match parse_layout_call(&stmt, file, &class_consts) {
-                Ok(Some(decl)) => layout = decl,
-                Ok(None) => {}
-                Err(err) if super::survey::is_active() => super::survey::record(&err),
-                Err(err) => return Err(err),
-            }
-            // A `before_action :a, :b` line declares one filter per leading
-            // symbol; expand to one `Filter` body item each so every target's
-            // ivar assignments seed the actions it guards (the single-target
-            // parse only ever captured the first symbol). Block-form filters
-            // (`before_action { ... }`, no symbol target) return `Ok(None)`
-            // here, fall through to `Unknown`, and round-trip verbatim —
-            // analyze harvests their ivars separately. A non-literal `only:`/
-            // `except:` is `Err` instead — a located gap (survey) or a strict
-            // error, round-tripped as `Unknown` on the gap path rather than
-            // silently applied to every action (`parse_filter_call`'s doc
-            // comment).
-            match parse_filter_call_with_consts(&stmt, file, None, &class_consts) {
-                Ok(Some(filters)) => {
-                    for (i, filter) in filters.into_iter().enumerate() {
-                        body_items.push(ControllerBodyItem::Filter {
-                            filter,
-                            leading_comments: if i == 0 {
-                                std::mem::take(&mut leading)
-                            } else {
-                                Vec::new()
-                            },
-                            leading_blank_line: i == 0 && leading_blank,
-                        });
-                    }
-                    prev_end = Some(stmt.location().end_offset());
-                    continue;
-                }
-                Ok(None) => {}
-                Err(err) if super::survey::is_active() => {
-                    super::survey::record(&err);
-                    let expr = match ingest_expr(&stmt, file) {
-                        Ok(expr) => expr,
-                        Err(err2) if super::survey::is_active() => {
-                            super::survey::record(&err2);
-                            prev_end = Some(stmt.location().end_offset());
-                            continue;
-                        }
-                        Err(err2) => return Err(err2),
-                    };
+            'stmt: {
+                // Recognize `layout :name` / `layout "name"` / `layout false`
+                // at the controller class level. Last declaration wins
+                // (matches Rails: a later `layout` call overrides an earlier
+                // one). The call still falls through to Unknown for source
+                // round-trip; the side-channel `Controller.layout` is what
+                // `controller_layout` resolves each action's layout from. A
+                // non-literal `only:`/`except:` is a located gap (survey) or a
+                // strict error, as a filter's is, and leaves `layout` as it was.
+                // `alias :new :old` is the keyword spelling of `alias_method :new, :old`, which the lowering copies the method for.
+                if let Some(alias) = stmt.as_alias_method_node()
+                    && let (Some(to), Some(from)) = (alias.new_name().as_symbol_node(), alias.old_name().as_symbol_node())
+                {
+                    let span = crate::span::Span { file: super::sources::file_id(file), start: stmt_start as u32, end: stmt.location().end_offset() as u32 };
+                    let sym = |s: &ruby_prism::SymbolNode<'_>| crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: Symbol::from(String::from_utf8_lossy(s.unescaped()).as_ref()) } });
                     body_items.push(ControllerBodyItem::Unknown {
-                        expr,
+                        expr: crate::expr::Expr::new(span, crate::expr::ExprNode::Send { recv: None, method: Symbol::from("alias_method"), args: vec![sym(&to), sym(&from)], block: None, parenthesized: false }),
                         leading_comments: std::mem::take(&mut leading),
                         leading_blank_line: leading_blank,
                     });
-                    prev_end = Some(stmt.location().end_offset());
-                    continue;
+                    break 'stmt;
                 }
-                Err(err) => return Err(err),
-            }
-            // Block-form `around_action(...) { |controller, block| ... }`
-            // — `parse_filter_call` only recognizes a Symbol target, so a
-            // block attached with no leading symbol falls through to
-            // here untouched. Lowered when possible (see
-            // `around_block_filter`'s doc comment); refused shapes
-            // record a survey gap and keep the call whole as `Unknown`,
-            // rather than vanishing with no trace (rubys/roundhouse#778).
-            if let Some(call) = stmt.as_call_node() {
-                if call.receiver().is_none()
-                    && constant_id_str(&call.name()) == "around_action"
-                    && call.block().as_ref().is_some_and(|b| b.as_block_node().is_some())
-                {
-                    let expr = match ingest_expr(&stmt, file) {
-                        Ok(expr) => expr,
-                        Err(err) if super::survey::is_active() => {
-                            super::survey::record(&err);
-                            prev_end = Some(stmt.location().end_offset());
-                            continue;
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    let loc = stmt.location();
-                    let raw_text = std::str::from_utf8(&source[loc.start_offset()..loc.end_offset()])
-                        .unwrap_or("");
-                    match around_block_filter_with_consts(
-                        &expr,
-                        Some(raw_text),
-                        &around_block_owner_ident,
-                        &mut around_block_seq,
-                        Some(&owner),
-                        &class_consts,
-                    ) {
-                        Some(Ok((filter, action))) => {
+                match parse_layout_call(&stmt, file, &class_consts) {
+                    Ok(Some(decl)) => layout = decl,
+                    Ok(None) => {}
+                    Err(err) if super::survey::is_active() => super::survey::record(&err),
+                    Err(err) => return Err(err),
+                }
+                // A `before_action :a, :b` line declares one filter per leading
+                // symbol; expand to one `Filter` body item each so every target's
+                // ivar assignments seed the actions it guards (the single-target
+                // parse only ever captured the first symbol). Block-form filters
+                // (`before_action { ... }`, no symbol target) return `Ok(None)`
+                // here, fall through to `Unknown`, and round-trip verbatim —
+                // analyze harvests their ivars separately. A non-literal `only:`/
+                // `except:` is `Err` instead — a located gap (survey) or a strict
+                // error, round-tripped as `Unknown` on the gap path rather than
+                // silently applied to every action (`parse_filter_call`'s doc
+                // comment).
+                match parse_filter_call_with_consts(&stmt, file, None, &class_consts) {
+                    Ok(Some(filters)) => {
+                        for (i, filter) in filters.into_iter().enumerate() {
                             body_items.push(ControllerBodyItem::Filter {
                                 filter,
-                                leading_comments: std::mem::take(&mut leading),
-                                leading_blank_line: leading_blank,
+                                leading_comments: if i == 0 {
+                                    std::mem::take(&mut leading)
+                                } else {
+                                    Vec::new()
+                                },
+                                leading_blank_line: i == 0 && leading_blank,
                             });
-                            body_items.push(ControllerBodyItem::Action {
-                                action,
-                                leading_comments: Vec::new(),
-                                leading_blank_line: false,
-                            });
-                            prev_end = Some(stmt.location().end_offset());
-                            continue;
                         }
-                        Some(Err(reason)) => {
-                            if super::survey::is_active() {
-                                super::survey::record(&IngestError::Unsupported {
-                                    file: file.to_string(),
-                                    message: reason,
-                                });
-                            }
-                            body_items.push(ControllerBodyItem::Unknown {
-                                expr,
-                                leading_comments: std::mem::take(&mut leading),
-                                leading_blank_line: leading_blank,
-                            });
-                            prev_end = Some(stmt.location().end_offset());
-                            continue;
-                        }
-                        None => {
-                            // Not actually this shape (shouldn't happen
-                            // given the raw check above) — keep it
-                            // whole rather than lose it.
-                            body_items.push(ControllerBodyItem::Unknown {
-                                expr,
-                                leading_comments: std::mem::take(&mut leading),
-                                leading_blank_line: leading_blank,
-                            });
-                            prev_end = Some(stmt.location().end_offset());
-                            continue;
-                        }
+                        break 'stmt;
                     }
-                }
-            }
-            // `with_options unless: :signed_in? do before_action …; end` —
-            // composed the same way `config/routes.rb`'s `with_options`
-            // is: every receiverless, block-free call inside gets the
-            // options merged into its own (the call's keys win), then is
-            // ingested as if it had been spelled that way. ALL-OR-NOTHING,
-            // same reasoning `expand_class_body_macros` documents for a
-            // concern macro's own body: a with_options block with one
-            // statement this can't compose stays `Unknown`, WHOLE, and
-            // round-trips verbatim — partially composing it would drop
-            // just that one statement's filter silently, the very bug
-            // this fix exists for, so a decline anywhere inside declines
-            // the whole statement rather than the one call. Recorded as a
-            // located survey gap, never a silent drop — see
-            // `ingest_controller_with_options`. `with_options` is in
-            // `CONSUMED_CONTROLLER_MACROS` so a declined block doesn't
-            // ALSO earn the generic "class-body block not recognized"
-            // gap on top of this one's specific reason.
-            if is_with_options_call(&stmt) {
-                let call = stmt.as_call_node().expect("is_with_options_call checked");
-                let expr = match ingest_expr(&stmt, file) {
-                    Ok(expr) => expr,
+                    Ok(None) => {}
                     Err(err) if super::survey::is_active() => {
                         super::survey::record(&err);
-                        prev_end = Some(stmt.location().end_offset());
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-                match ingest_controller_with_options(&call, &[], file, &class_consts) {
-                    Ok(items) => {
-                        for (i, mut item) in items.into_iter().enumerate() {
-                            if i == 0 {
-                                *item.leading_comments_mut() = std::mem::take(&mut leading);
-                                item.set_leading_blank_line(leading_blank);
+                        let expr = match ingest_expr(&stmt, file) {
+                            Ok(expr) => expr,
+                            Err(err2) if super::survey::is_active() => {
+                                super::survey::record(&err2);
+                                break 'stmt;
                             }
-                            body_items.push(item);
-                        }
-                    }
-                    Err(err) if super::survey::is_active() => {
-                        super::survey::record(&err);
+                            Err(err2) => return Err(err2),
+                        };
                         body_items.push(ControllerBodyItem::Unknown {
                             expr,
                             leading_comments: std::mem::take(&mut leading),
                             leading_blank_line: leading_blank,
                         });
+                        break 'stmt;
                     }
                     Err(err) => return Err(err),
                 }
-                prev_end = Some(stmt.location().end_offset());
-                continue;
-            }
-            // Class-side methods: `def self.x`, and every `def` in a
-            // `class << self`. They are methods of the controller CLASS,
-            // not actions — read as actions (as a `def self.x` used to
-            // be) they became instance methods, and a `class << self`
-            // block reached the expression ingester, which refused it.
-            let class_side = if let Some(def) = stmt.as_def_node() {
-                def.receiver()
-                    .is_some_and(|r| r.as_self_node().is_some())
-                    .then(|| super::library_class::ingest_library_method(&def, &owner, file))
-                    .map(|m| m.map(|m| (vec![m], Vec::new())))
-            } else if let Some(sc) = stmt.as_singleton_class_node() {
-                Some(
-                    super::singleton_class::ingest_singleton_body(&sc, &owner, file, &|def| {
-                        super::library_class::ingest_library_method(def, &owner, file)
-                    }, false)
-                    .map(|b| (b.methods, b.class_body)),
-                )
-            } else {
-                None
-            };
-            if let Some(result) = class_side {
-                match result {
-                    Ok((methods, class_body)) => {
-                        let mut leading = leading;
-                        let mut blank = leading_blank;
-                        let items = methods
-                            .into_iter()
-                            .map(|method| ControllerBodyItem::ClassMethod {
-                                configuration_slot: None,
-                                configuration_role: None,
-                                method,
-                                leading_comments: Vec::new(),
-                                leading_blank_line: false,
-                            })
-                            .chain(class_body.into_iter().map(|expr| ControllerBodyItem::Unknown {
-                                expr,
-                                leading_comments: Vec::new(),
-                                leading_blank_line: false,
-                            }));
-                        for mut item in items {
-                            *item.leading_comments_mut() = std::mem::take(&mut leading);
-                            item.set_leading_blank_line(std::mem::take(&mut blank));
-                            body_items.push(item);
+                // Block-form `around_action(...) { |controller, block| ... }`
+                // — `parse_filter_call` only recognizes a Symbol target, so a
+                // block attached with no leading symbol falls through to
+                // here untouched. Lowered when possible (see
+                // `around_block_filter`'s doc comment); refused shapes
+                // record a survey gap and keep the call whole as `Unknown`,
+                // rather than vanishing with no trace (rubys/roundhouse#778).
+                if let Some(call) = stmt.as_call_node() {
+                    if call.receiver().is_none()
+                        && constant_id_str(&call.name()) == "around_action"
+                        && call.block().as_ref().is_some_and(|b| b.as_block_node().is_some())
+                    {
+                        let expr = match ingest_expr(&stmt, file) {
+                            Ok(expr) => expr,
+                            Err(err) if super::survey::is_active() => {
+                                super::survey::record(&err);
+                                break 'stmt;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        let loc = stmt.location();
+                        let raw_text = std::str::from_utf8(&source[loc.start_offset()..loc.end_offset()])
+                            .unwrap_or("");
+                        match around_block_filter_with_consts(
+                            &expr,
+                            Some(raw_text),
+                            &around_block_owner_ident,
+                            &mut around_block_seq,
+                            Some(&owner),
+                            &class_consts,
+                        ) {
+                            Some(Ok((filter, action))) => {
+                                body_items.push(ControllerBodyItem::Filter {
+                                    filter,
+                                    leading_comments: std::mem::take(&mut leading),
+                                    leading_blank_line: leading_blank,
+                                });
+                                body_items.push(ControllerBodyItem::Action {
+                                    action,
+                                    leading_comments: Vec::new(),
+                                    leading_blank_line: false,
+                                });
+                                break 'stmt;
+                            }
+                            Some(Err(reason)) => {
+                                if super::survey::is_active() {
+                                    super::survey::record(&IngestError::Unsupported {
+                                        file: file.to_string(),
+                                        message: reason,
+                                    });
+                                }
+                                body_items.push(ControllerBodyItem::Unknown {
+                                    expr,
+                                    leading_comments: std::mem::take(&mut leading),
+                                    leading_blank_line: leading_blank,
+                                });
+                                break 'stmt;
+                            }
+                            None => {
+                                // Not actually this shape (shouldn't happen
+                                // given the raw check above) — keep it
+                                // whole rather than lose it.
+                                body_items.push(ControllerBodyItem::Unknown {
+                                    expr,
+                                    leading_comments: std::mem::take(&mut leading),
+                                    leading_blank_line: leading_blank,
+                                });
+                                break 'stmt;
+                            }
                         }
                     }
-                    Err(err) if super::survey::is_active() => super::survey::record(&err),
+                }
+                // `with_options unless: :signed_in? do before_action …; end` —
+                // composed the same way `config/routes.rb`'s `with_options`
+                // is: every receiverless, block-free call inside gets the
+                // options merged into its own (the call's keys win), then is
+                // ingested as if it had been spelled that way. ALL-OR-NOTHING,
+                // same reasoning `expand_class_body_macros` documents for a
+                // concern macro's own body: a with_options block with one
+                // statement this can't compose stays `Unknown`, WHOLE, and
+                // round-trips verbatim — partially composing it would drop
+                // just that one statement's filter silently, the very bug
+                // this fix exists for, so a decline anywhere inside declines
+                // the whole statement rather than the one call. Recorded as a
+                // located survey gap, never a silent drop — see
+                // `ingest_controller_with_options`. `with_options` is in
+                // `CONSUMED_CONTROLLER_MACROS` so a declined block doesn't
+                // ALSO earn the generic "class-body block not recognized"
+                // gap on top of this one's specific reason.
+                if is_with_options_call(&stmt) {
+                    let call = stmt.as_call_node().expect("is_with_options_call checked");
+                    let expr = match ingest_expr(&stmt, file) {
+                        Ok(expr) => expr,
+                        Err(err) if super::survey::is_active() => {
+                            super::survey::record(&err);
+                            break 'stmt;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    match ingest_controller_with_options(&call, &[], file, &class_consts) {
+                        Ok(items) => {
+                            for (i, mut item) in items.into_iter().enumerate() {
+                                if i == 0 {
+                                    *item.leading_comments_mut() = std::mem::take(&mut leading);
+                                    item.set_leading_blank_line(leading_blank);
+                                }
+                                body_items.push(item);
+                            }
+                        }
+                        Err(err) if super::survey::is_active() => {
+                            super::survey::record(&err);
+                            body_items.push(ControllerBodyItem::Unknown {
+                                expr,
+                                leading_comments: std::mem::take(&mut leading),
+                                leading_blank_line: leading_blank,
+                            });
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    break 'stmt;
+                }
+                // Class-side methods: `def self.x`, and every `def` in a
+                // `class << self`. They are methods of the controller CLASS,
+                // not actions — read as actions (as a `def self.x` used to
+                // be) they became instance methods, and a `class << self`
+                // block reached the expression ingester, which refused it.
+                let class_side = if let Some(def) = stmt.as_def_node() {
+                    def.receiver()
+                        .is_some_and(|r| r.as_self_node().is_some())
+                        .then(|| super::library_class::ingest_library_method(&def, &owner, file))
+                        .map(|m| m.map(|m| (vec![m], Vec::new())))
+                } else if let Some(sc) = stmt.as_singleton_class_node() {
+                    Some(
+                        super::singleton_class::ingest_singleton_body(&sc, &owner, file, &|def| {
+                            super::library_class::ingest_library_method(def, &owner, file)
+                        }, false)
+                        .map(|b| (b.methods, b.class_body)),
+                    )
+                } else {
+                    None
+                };
+                if let Some(result) = class_side {
+                    match result {
+                        Ok((methods, class_body)) => {
+                            let mut leading = leading;
+                            let mut blank = leading_blank;
+                            let items = methods
+                                .into_iter()
+                                .map(|method| ControllerBodyItem::ClassMethod {
+                                    configuration_slot: None,
+                                    configuration_role: None,
+                                    method,
+                                    leading_comments: Vec::new(),
+                                    leading_blank_line: false,
+                                })
+                                .chain(class_body.into_iter().map(|expr| ControllerBodyItem::Unknown {
+                                    expr,
+                                    leading_comments: Vec::new(),
+                                    leading_blank_line: false,
+                                }));
+                            for mut item in items {
+                                *item.leading_comments_mut() = std::mem::take(&mut leading);
+                                item.set_leading_blank_line(std::mem::take(&mut blank));
+                                body_items.push(item);
+                            }
+                        }
+                        Err(err) if super::survey::is_active() => super::survey::record(&err),
+                        Err(err) => return Err(err),
+                    }
+                    break 'stmt;
+                }
+                // Survey mode: an unsupported item costs itself, not the whole
+                // controller — record the gap and keep walking (same gate as
+                // the model walk; see ingest/model.rs). Strict mode aborts.
+                // A nested class or module is a class of its own, not a body
+                // item: `class Row < T::Struct` inside a model or controller
+                // is the same declaration it would be in `app/services`, and
+                // the library-class pass over this very file registers it
+                // under its qualified name. Reaching the expression ingester
+                // with it aborted the whole file.
+                if stmt.as_class_node().is_some() || stmt.as_module_node().is_some() {
+                    break 'stmt;
+                }
+                // `Failures = T.type_alias { … }` in a controller body is
+                // the same type-only constant it is in a class body, and
+                // goes the same way — here rather than in the item
+                // ingester, which has no variant for "nothing".
+                if stmt
+                    .as_constant_write_node()
+                    .is_some_and(|cw| super::library_class::is_sorbet_type_alias(&cw.value()))
+                {
+                    break 'stmt;
+                }
+                let mut item = match ingest_controller_body_item(&stmt, file, leading) {
+                    Ok(item) => item,
+                    Err(err) if super::survey::is_active() => {
+                        super::survey::record(&err);
+                        break 'stmt;
+                    }
                     Err(err) => return Err(err),
+                };
+                item.set_leading_blank_line(leading_blank);
+                body_items.push(item);
+            }
+            if let Some(barrier) = pending_barrier {
+                let kept_as_unknown = body_items[body_len_before..]
+                    .iter()
+                    .any(|item| matches!(item, ControllerBodyItem::Unknown { .. }));
+                if !kept_as_unknown {
+                    scope_const_barriers.push(barrier);
                 }
-                prev_end = Some(stmt.location().end_offset());
-                continue;
             }
-            // Survey mode: an unsupported item costs itself, not the whole
-            // controller — record the gap and keep walking (same gate as
-            // the model walk; see ingest/model.rs). Strict mode aborts.
-            // A nested class or module is a class of its own, not a body
-            // item: `class Row < T::Struct` inside a model or controller
-            // is the same declaration it would be in `app/services`, and
-            // the library-class pass over this very file registers it
-            // under its qualified name. Reaching the expression ingester
-            // with it aborted the whole file.
-            if stmt.as_class_node().is_some() || stmt.as_module_node().is_some() {
-                prev_end = Some(stmt.location().end_offset());
-                continue;
-            }
-            // `Failures = T.type_alias { … }` in a controller body is
-            // the same type-only constant it is in a class body, and
-            // goes the same way — here rather than in the item
-            // ingester, which has no variant for "nothing".
-            if stmt
-                .as_constant_write_node()
-                .is_some_and(|cw| super::library_class::is_sorbet_type_alias(&cw.value()))
-            {
-                prev_end = Some(stmt.location().end_offset());
-                continue;
-            }
-            let mut item = match ingest_controller_body_item(&stmt, file, leading) {
-                Ok(item) => item,
-                Err(err) if super::survey::is_active() => {
-                    super::survey::record(&err);
-                    prev_end = Some(stmt.location().end_offset());
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            item.set_leading_blank_line(leading_blank);
-            body_items.push(item);
             prev_end = Some(stmt.location().end_offset());
         }
     }
@@ -450,6 +451,8 @@ pub fn ingest_controller(source: &[u8], file: &str) -> IngestResult<Option<Contr
         layout,
         sibling_classes,
         csp_header: false,
+        enclosing_nesting: nesting,
+        scope_const_barriers,
     }))
 }
 
@@ -796,6 +799,24 @@ impl ScopeBinding {
     }
 }
 
+/// Cap expanded scope-constant array size so chained exponential splats
+/// (`A2 = [*A1, *A1]`, ...) cannot exhaust memory during ingest.
+const MAX_SCOPE_CONST_LEN: usize = 256;
+
+#[derive(Default)]
+struct BarrierCapture {
+    local_names: Vec<Symbol>,
+    removed: Vec<Symbol>,
+    mutated: Vec<Symbol>,
+    clear_all: bool,
+}
+
+fn push_unique_symbol(list: &mut Vec<Symbol>, sym: Symbol) {
+    if !list.contains(&sym) {
+        list.push(sym);
+    }
+}
+
 /// Source-order table of static controller class-body constants eligible for
 /// `only:` / `except:` scope resolution.
 #[derive(Default)]
@@ -810,16 +831,22 @@ pub(crate) struct ScopeConsts {
     local_const_names: HashSet<Symbol>,
     entries: HashMap<Symbol, ScopeConstEntry>,
     next_group: u64,
+    barriers: Vec<crate::dialect::ScopeConstBarrier>,
+    next_barrier: usize,
+    capture: Option<BarrierCapture>,
 }
 
 impl ScopeConsts {
-    pub(crate) fn for_owner(owner: ClassId) -> Self {
+    pub(crate) fn for_controller(controller: &Controller) -> Self {
         Self {
-            owner: Some(owner),
-            enclosing_nesting: None,
+            owner: Some(controller.name.clone()),
+            enclosing_nesting: Some(controller.enclosing_nesting.clone()),
             local_const_names: HashSet::default(),
             entries: HashMap::default(),
             next_group: 0,
+            barriers: controller.scope_const_barriers.clone(),
+            next_barrier: 0,
+            capture: None,
         }
     }
 
@@ -830,6 +857,57 @@ impl ScopeConsts {
             local_const_names: HashSet::default(),
             entries: HashMap::default(),
             next_group: 0,
+            barriers: Vec::new(),
+            next_barrier: 0,
+            capture: None,
+        }
+    }
+
+    fn begin_barrier_capture(&mut self) {
+        self.capture = Some(BarrierCapture::default());
+    }
+
+    fn finish_barrier_capture(&mut self, span: Span) -> Option<crate::dialect::ScopeConstBarrier> {
+        let cap = self.capture.take()?;
+        if cap.local_names.is_empty()
+            && cap.removed.is_empty()
+            && cap.mutated.is_empty()
+            && !cap.clear_all
+        {
+            return None;
+        }
+        Some(crate::dialect::ScopeConstBarrier {
+            span,
+            local_names: cap.local_names,
+            removed: cap.removed,
+            mutated: cap.mutated,
+            clear_all: cap.clear_all,
+        })
+    }
+
+    fn apply_barriers_before(&mut self, span: Span) {
+        if span.is_synthetic() {
+            return;
+        }
+        while self.next_barrier < self.barriers.len() {
+            let b = &self.barriers[self.next_barrier];
+            if b.span.file != span.file || b.span.start >= span.start {
+                break;
+            }
+            let barrier = self.barriers[self.next_barrier].clone();
+            self.next_barrier += 1;
+            for name in barrier.local_names {
+                self.record_local_name(name);
+            }
+            if barrier.clear_all {
+                self.clear_entries();
+            }
+            for name in barrier.mutated {
+                self.invalidate_if_mutable(&name);
+            }
+            for name in barrier.removed {
+                self.remove(&name);
+            }
         }
     }
 
@@ -843,11 +921,24 @@ impl ScopeConsts {
     }
 
     fn record_local_name(&mut self, name: Symbol) {
+        if let Some(cap) = self.capture.as_mut() {
+            push_unique_symbol(&mut cap.local_names, name.clone());
+        }
         self.local_const_names.insert(name);
     }
 
     fn remove(&mut self, name: &Symbol) {
+        if let Some(cap) = self.capture.as_mut() {
+            push_unique_symbol(&mut cap.removed, name.clone());
+        }
         self.entries.remove(name);
+    }
+
+    fn clear_entries(&mut self) {
+        if let Some(cap) = self.capture.as_mut() {
+            cap.clear_all = true;
+        }
+        self.entries.clear();
     }
 
     fn invalidate_if_mutable(&mut self, name: &Symbol) {
@@ -857,6 +948,9 @@ impl ScopeConsts {
         if groups.is_empty() {
             return;
         }
+        if let Some(cap) = self.capture.as_mut() {
+            push_unique_symbol(&mut cap.mutated, name.clone());
+        }
         self.entries
             .retain(|_, e| !e.mutable_groups.iter().any(|g| groups.contains(g)));
     }
@@ -865,11 +959,12 @@ impl ScopeConsts {
 enum OwnerMatch<'a> {
     /// Definitely refers to a constant owned by `owner`.
     Exact(&'a Symbol),
-    /// Could refer to `owner` (e.g. lexical suffix without known nesting, or
-    /// locally shadowed/aliased prefix) — must invalidate on writes/mutations
-    /// rather than keeping stale cached bindings, and never resolves on reads.
+    /// Could refer to `owner` (e.g. outer lexical prefix that an enclosing
+    /// module might shadow, or locally shadowed/aliased prefix) — must
+    /// invalidate on writes/mutations rather than keeping stale cached
+    /// bindings, and never resolves on reads.
     Uncertain(&'a Symbol),
-    /// Refers to a different owner (e.g. `::Top::X`, `OtherController::X`).
+    /// Refers to a different owner (e.g. `::Top::X`, `::X`, `OtherController::X`).
     Other,
 }
 
@@ -901,19 +996,33 @@ fn classify_const_owner<'a>(
             }
             if let Some(nesting) = enclosing_nesting {
                 let rel = prefix_strs.join("::");
-                for enc in nesting {
-                    if !enc.is_empty() && format!("{enc}::{rel}") == owner.0.as_str() {
-                        return OwnerMatch::Exact(name);
-                    }
-                }
-                if prefix_strs == owner_parts {
+                // Only the innermost enclosing module is guaranteed to bind
+                // the controller's relative path without an intermediate
+                // lexical scope shadowing `prefix[0]`.
+                if let Some(inner) = nesting.first()
+                    && !inner.is_empty()
+                    && format!("{inner}::{rel}") == owner.0.as_str()
+                {
                     return OwnerMatch::Exact(name);
                 }
+                if nesting.iter().skip(1).any(|enc| {
+                    !enc.is_empty() && format!("{enc}::{rel}") == owner.0.as_str()
+                }) {
+                    return OwnerMatch::Uncertain(name);
+                }
+                if prefix_strs == owner_parts {
+                    return if nesting.is_empty() {
+                        OwnerMatch::Exact(name)
+                    } else {
+                        // Inside an enclosing module (e.g. `module Admin`),
+                        // unrooted `Admin::WidgetsController::ACTIONS` could
+                        // resolve to `::Admin::Admin::WidgetsController::ACTIONS`.
+                        OwnerMatch::Uncertain(name)
+                    };
+                }
                 OwnerMatch::Other
-            } else if prefix_strs == owner_parts {
-                OwnerMatch::Exact(name)
-            } else if prefix_strs.len() < owner_parts.len()
-                && owner_parts.ends_with(&prefix_strs)
+            } else if prefix_strs == owner_parts
+                || (prefix_strs.len() < owner_parts.len() && owner_parts.ends_with(&prefix_strs))
             {
                 OwnerMatch::Uncertain(name)
             } else {
@@ -921,6 +1030,43 @@ fn classify_const_owner<'a>(
             }
         }
         _ => OwnerMatch::Other,
+    }
+}
+
+/// True when a constant path naming a class/module (without a trailing member
+/// constant) could refer to `owner` (used for `Owner.const_set` /
+/// `Owner.send(:remove_const, ...)`).
+fn const_path_may_target_owner(
+    path: &[Symbol],
+    owner: Option<&ClassId>,
+    enclosing_nesting: Option<&[String]>,
+    local_const_names: &HashSet<Symbol>,
+) -> bool {
+    let Some(owner) = owner else {
+        return false;
+    };
+    let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
+    let segs = crate::lower::rooted_constants::const_segments(path);
+    if segs.is_empty() {
+        return false;
+    }
+    let owner_parts: Vec<&str> = owner.0.as_str().split("::").collect();
+    let seg_strs: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
+    if rooted {
+        return seg_strs == owner_parts;
+    }
+    if local_const_names.contains(&segs[0]) {
+        return true;
+    }
+    if let Some(nesting) = enclosing_nesting {
+        let rel = seg_strs.join("::");
+        seg_strs == owner_parts
+            || nesting
+                .iter()
+                .any(|enc| !enc.is_empty() && format!("{enc}::{rel}") == owner.0.as_str())
+    } else {
+        seg_strs == owner_parts
+            || (seg_strs.len() < owner_parts.len() && owner_parts.ends_with(&seg_strs))
     }
 }
 
@@ -1093,14 +1239,23 @@ fn resolve_prism_scope_binding(node: &Node<'_>, consts: &ScopeConsts) -> Option<
             if let Some(splat) = el.as_splat_node() {
                 let inner = splat.expression()?;
                 let inner_b = resolve_prism_scope_binding(&inner, consts)?;
+                if out.len().saturating_add(inner_b.syms.len()) > MAX_SCOPE_CONST_LEN {
+                    return None;
+                }
                 out.extend(inner_b.syms);
                 for g in inner_b.elem_groups {
                     push_unique_group(&mut elem_groups, g);
                 }
                 fresh_elem |= inner_b.fresh_elem;
             } else if let Some(name) = symbol_value(&el) {
+                if out.len() >= MAX_SCOPE_CONST_LEN {
+                    return None;
+                }
                 out.push(Symbol::from(name.as_str()));
             } else if let Some(name) = string_value(&el) {
+                if out.len() >= MAX_SCOPE_CONST_LEN {
+                    return None;
+                }
                 out.push(Symbol::from(name.as_str()));
                 fresh_elem = true;
             } else if let Some(call) = el.as_call_node()
@@ -1108,6 +1263,9 @@ fn resolve_prism_scope_binding(node: &Node<'_>, consts: &ScopeConsts) -> Option<
                 && let Some(recv) = call.receiver()
                 && let Some(name) = symbol_or_string_value(&recv)
             {
+                if out.len() >= MAX_SCOPE_CONST_LEN {
+                    return None;
+                }
                 out.push(Symbol::from(name.as_str()));
             } else {
                 return None;
@@ -1154,6 +1312,12 @@ struct PrismScopeInvalidator<'a> {
     /// so bare constant arguments stay valid while nested non-pure calls still
     /// switch to `true` and owned constant writes always remove the binding.
     invalidate_reads: bool,
+    /// Depth inside nested `module` / `class` bodies within the controller.
+    /// When `> 0`, unqualified constant writes and bare/`self` `remove_const`/
+    /// `const_set` target the nested namespace rather than the controller,
+    /// while qualified writes (`::WidgetsController::ACTIONS = ...`) and
+    /// mutations of outer mutable constants still invalidate controller entries.
+    nested_depth: usize,
 }
 
 impl<'pr> PrismScopeInvalidator<'_> {
@@ -1184,6 +1348,55 @@ impl<'pr> PrismScopeInvalidator<'_> {
         }
     }
 
+    fn handle_const_mutation_call(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        let method = constant_id_str(&node.name());
+        let args: Vec<Node<'pr>> = node
+            .arguments()
+            .map(|a| a.arguments().iter().collect())
+            .unwrap_or_default();
+        let (is_const_set, target_arg) = match method {
+            "remove_const" => (false, args.first()),
+            "const_set" => (true, args.first()),
+            "send" | "__send__" | "public_send" => match args.first().and_then(symbol_or_string_value) {
+                Some(ref m) if m == "remove_const" => (false, args.get(1)),
+                Some(ref m) if m == "const_set" => (true, args.get(1)),
+                _ => return,
+            },
+            _ => return,
+        };
+        let targets_controller = match node.receiver() {
+            None => self.nested_depth == 0,
+            Some(r) if r.as_self_node().is_some() => self.nested_depth == 0,
+            Some(r) if r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some() => {
+                prism_const_path(&r).map_or(true, |path| {
+                    const_path_may_target_owner(
+                        &path,
+                        self.consts.owner.as_ref(),
+                        self.consts.enclosing_nesting.as_deref(),
+                        &self.consts.local_const_names,
+                    )
+                })
+            }
+            Some(_) => true,
+        };
+        if !targets_controller {
+            return;
+        }
+        if let Some(arg) = target_arg
+            && let Some(name) = symbol_or_string_value(arg)
+        {
+            let sym = Symbol::from(name.as_str());
+            if is_const_set && self.nested_depth == 0 {
+                self.consts.record_local_name(sym.clone());
+            }
+            // Replacing or removing a binding does not mutate the old array,
+            // so aliases to that array stay valid.
+            self.consts.remove(&sym);
+        } else {
+            self.consts.clear_entries();
+        }
+    }
+
     fn visit_invoked_callable(&mut self, expr: &Node<'pr>) {
         if let Some(parens) = expr.as_parentheses_node()
             && let Some(body) = parens.body()
@@ -1195,6 +1408,9 @@ impl<'pr> PrismScopeInvalidator<'_> {
             }
         }
         if let Some(lambda) = expr.as_lambda_node() {
+            if let Some(params) = lambda.parameters() {
+                ruby_prism::Visit::visit(self, &params);
+            }
             if let Some(body) = lambda.body() {
                 ruby_prism::Visit::visit(self, &body);
             }
@@ -1206,6 +1422,12 @@ impl<'pr> PrismScopeInvalidator<'_> {
             && let Some(block) = call.block()
             && let Some(block_node) = block.as_block_node()
         {
+            if let Some(args) = call.arguments() {
+                ruby_prism::Visit::visit(self, &args.as_node());
+            }
+            if let Some(params) = block_node.parameters() {
+                ruby_prism::Visit::visit(self, &params);
+            }
             if let Some(body) = block_node.body() {
                 ruby_prism::Visit::visit(self, &body);
             }
@@ -1218,14 +1440,59 @@ impl<'pr> PrismScopeInvalidator<'_> {
 impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
     fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
     fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        if let Some(name) = prism_decl_local_name(&node.constant_path()) {
-            self.consts.record_local_name(name);
+        let cp = node.constant_path();
+        if self.nested_depth == 0 {
+            if let Some(name) = prism_decl_local_name(&cp) {
+                self.consts.record_local_name(name.clone());
+                self.consts.remove(&name);
+            } else {
+                self.invalidate_write_path(&cp, false);
+            }
+        } else if cp.as_constant_path_node().is_some() {
+            self.invalidate_write_path(&cp, false);
         }
+        let prev_reads = self.invalidate_reads;
+        self.invalidate_reads = true;
+        if let Some(cp_node) = cp.as_constant_path_node()
+            && let Some(parent) = cp_node.parent()
+        {
+            ruby_prism::Visit::visit(self, &parent);
+        }
+        if let Some(superclass) = node.superclass() {
+            ruby_prism::Visit::visit(self, &superclass);
+        }
+        self.nested_depth += 1;
+        if let Some(body) = node.body() {
+            ruby_prism::Visit::visit(self, &body);
+        }
+        self.nested_depth -= 1;
+        self.invalidate_reads = prev_reads;
     }
     fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        if let Some(name) = prism_decl_local_name(&node.constant_path()) {
-            self.consts.record_local_name(name);
+        let cp = node.constant_path();
+        if self.nested_depth == 0 {
+            if let Some(name) = prism_decl_local_name(&cp) {
+                self.consts.record_local_name(name.clone());
+                self.consts.remove(&name);
+            } else {
+                self.invalidate_write_path(&cp, false);
+            }
+        } else if cp.as_constant_path_node().is_some() {
+            self.invalidate_write_path(&cp, false);
         }
+        let prev_reads = self.invalidate_reads;
+        self.invalidate_reads = true;
+        if let Some(cp_node) = cp.as_constant_path_node()
+            && let Some(parent) = cp_node.parent()
+        {
+            ruby_prism::Visit::visit(self, &parent);
+        }
+        self.nested_depth += 1;
+        if let Some(body) = node.body() {
+            ruby_prism::Visit::visit(self, &body);
+        }
+        self.nested_depth -= 1;
+        self.invalidate_reads = prev_reads;
     }
     fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
 
@@ -1264,9 +1531,13 @@ impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
             return;
         }
         if !self.invalidate_reads && !is_pure_scope_macro_call(node) && !is_freeze_call(node) {
-            invalidate_prism_mutable_refs(&node.as_node(), self.consts);
+            let prev = self.invalidate_reads;
+            self.invalidate_reads = true;
+            self.visit_call_node(node);
+            self.invalidate_reads = prev;
             return;
         }
+        self.handle_const_mutation_call(node);
         if !is_deferred_block_name(node)
             && let Some(block) = node.block()
             && let Some(block_arg) = block.as_block_argument_node()
@@ -1297,23 +1568,29 @@ impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
     }
 
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
-        let name = Symbol::from(constant_id_str(&node.name()));
-        self.consts.record_local_name(name.clone());
-        self.consts.remove(&name);
+        if self.nested_depth == 0 {
+            let name = Symbol::from(constant_id_str(&node.name()));
+            self.consts.record_local_name(name.clone());
+            self.consts.remove(&name);
+        }
         ruby_prism::visit_constant_write_node(self, node);
     }
 
     fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
-        let name = Symbol::from(constant_id_str(&node.name()));
-        self.consts.record_local_name(name.clone());
-        self.consts.remove(&name);
+        if self.nested_depth == 0 {
+            let name = Symbol::from(constant_id_str(&node.name()));
+            self.consts.record_local_name(name.clone());
+            self.consts.remove(&name);
+        }
         ruby_prism::visit_constant_or_write_node(self, node);
     }
 
     fn visit_constant_and_write_node(&mut self, node: &ruby_prism::ConstantAndWriteNode<'pr>) {
-        let name = Symbol::from(constant_id_str(&node.name()));
-        self.consts.record_local_name(name.clone());
-        self.consts.remove(&name);
+        if self.nested_depth == 0 {
+            let name = Symbol::from(constant_id_str(&node.name()));
+            self.consts.record_local_name(name.clone());
+            self.consts.remove(&name);
+        }
         ruby_prism::visit_constant_and_write_node(self, node);
     }
 
@@ -1322,16 +1599,22 @@ impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
         node: &ruby_prism::ConstantOperatorWriteNode<'pr>,
     ) {
         let name = Symbol::from(constant_id_str(&node.name()));
-        self.consts.record_local_name(name.clone());
+        // Even inside a nested module, `ACTIONS <<= :x` reads and mutates the
+        // outer constant before binding the result in the nested namespace.
         self.consts.invalidate_if_mutable(&name);
-        self.consts.remove(&name);
+        if self.nested_depth == 0 {
+            self.consts.record_local_name(name.clone());
+            self.consts.remove(&name);
+        }
         ruby_prism::visit_constant_operator_write_node(self, node);
     }
 
     fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
-        let name = Symbol::from(constant_id_str(&node.name()));
-        self.consts.record_local_name(name.clone());
-        self.consts.remove(&name);
+        if self.nested_depth == 0 {
+            let name = Symbol::from(constant_id_str(&node.name()));
+            self.consts.record_local_name(name.clone());
+            self.consts.remove(&name);
+        }
     }
 
     fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
@@ -1370,12 +1653,12 @@ impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
 }
 
 fn invalidate_prism_mutable_refs(node: &Node<'_>, consts: &mut ScopeConsts) {
-    let mut visitor = PrismScopeInvalidator { consts, invalidate_reads: true };
+    let mut visitor = PrismScopeInvalidator { consts, invalidate_reads: true, nested_depth: 0 };
     ruby_prism::Visit::visit(&mut visitor, node);
 }
 
 fn invalidate_prism_call_receivers(node: &Node<'_>, consts: &mut ScopeConsts) {
-    let mut visitor = PrismScopeInvalidator { consts, invalidate_reads: false };
+    let mut visitor = PrismScopeInvalidator { consts, invalidate_reads: false, nested_depth: 0 };
     ruby_prism::Visit::visit(&mut visitor, node);
 }
 
@@ -1448,16 +1731,8 @@ fn record_prism_scope_const(stmt: &Node<'_>, consts: &mut ScopeConsts) {
         }
         return;
     }
-    if let Some(class_node) = stmt.as_class_node() {
-        if let Some(name) = prism_decl_local_name(&class_node.constant_path()) {
-            consts.record_local_name(name);
-        }
-        return;
-    }
-    if let Some(module_node) = stmt.as_module_node() {
-        if let Some(name) = prism_decl_local_name(&module_node.constant_path()) {
-            consts.record_local_name(name);
-        }
+    if stmt.as_class_node().is_some() || stmt.as_module_node().is_some() {
+        invalidate_prism_mutable_refs(stmt, consts);
         return;
     }
     if stmt.as_def_node().is_some() || stmt.as_alias_method_node().is_some() {
@@ -1537,20 +1812,34 @@ fn resolve_expr_scope_binding(
                 match &*el.node {
                     ExprNode::Splat { value } => {
                         let inner_b = resolve_expr_scope_binding(value, owner, consts)?;
+                        if out.len().saturating_add(inner_b.syms.len()) > MAX_SCOPE_CONST_LEN {
+                            return None;
+                        }
                         out.extend(inner_b.syms);
                         for g in inner_b.elem_groups {
                             push_unique_group(&mut elem_groups, g);
                         }
                         fresh_elem |= inner_b.fresh_elem;
                     }
-                    ExprNode::Lit { value: Literal::Sym { value } } => out.push(value.clone()),
+                    ExprNode::Lit { value: Literal::Sym { value } } => {
+                        if out.len() >= MAX_SCOPE_CONST_LEN {
+                            return None;
+                        }
+                        out.push(value.clone());
+                    }
                     ExprNode::Lit { value: Literal::Str { value } } => {
+                        if out.len() >= MAX_SCOPE_CONST_LEN {
+                            return None;
+                        }
                         out.push(Symbol::from(value.as_str()));
                         fresh_elem = true;
                     }
                     ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
                         if method.as_str() == "freeze" && args.is_empty() =>
                     {
+                        if out.len() >= MAX_SCOPE_CONST_LEN {
+                            return None;
+                        }
                         match &*recv.node {
                             ExprNode::Lit { value: Literal::Sym { value } } => {
                                 out.push(value.clone());
@@ -1613,6 +1902,90 @@ fn is_deferred_block_expr_call(
         && block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. }))
 }
 
+fn expr_sym_or_str(expr: &Expr) -> Option<&str> {
+    match &*expr.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+fn handle_expr_const_mutation_call(
+    recv: &Option<Expr>,
+    method: &Symbol,
+    args: &[Expr],
+    owner: Option<&ClassId>,
+    consts: &mut ScopeConsts,
+) {
+    let (is_const_set, target_arg) = match method.as_str() {
+        "remove_const" => (false, args.first()),
+        "const_set" => (true, args.first()),
+        "send" | "__send__" | "public_send" => match args.first().and_then(expr_sym_or_str) {
+            Some("remove_const") => (false, args.get(1)),
+            Some("const_set") => (true, args.get(1)),
+            _ => return,
+        },
+        _ => return,
+    };
+    let targets_controller = match recv {
+        None => true,
+        Some(r) => match &*r.node {
+            ExprNode::SelfRef => true,
+            ExprNode::Const { path } => const_path_may_target_owner(
+                path,
+                owner.or(consts.owner.as_ref()),
+                consts.enclosing_nesting.as_deref(),
+                &consts.local_const_names,
+            ),
+            _ => true,
+        },
+    };
+    if !targets_controller {
+        return;
+    }
+    if let Some(arg) = target_arg
+        && let Some(name) = expr_sym_or_str(arg)
+    {
+        let sym = Symbol::from(name);
+        if is_const_set {
+            consts.record_local_name(sym.clone());
+        }
+        consts.remove(&sym);
+    } else {
+        consts.clear_entries();
+    }
+}
+
+fn visit_invoked_expr_callable(
+    expr: &Expr,
+    owner: Option<&ClassId>,
+    consts: &mut ScopeConsts,
+    invalidate_reads: bool,
+) {
+    match &*expr.node {
+        ExprNode::Seq { exprs } if exprs.len() == 1 => {
+            visit_invoked_expr_callable(&exprs[0], owner, consts, invalidate_reads);
+        }
+        ExprNode::Lambda { .. } => {
+            expr.node.for_each_child(&mut |child| {
+                invalidate_expr_scope_refs(child, owner, consts, invalidate_reads);
+            });
+        }
+        ExprNode::Send { recv: None, method, args, block: Some(b), .. }
+            if matches!(method.as_str(), "proc" | "lambda")
+                && matches!(&*b.node, ExprNode::Lambda { .. }) =>
+        {
+            for a in args {
+                invalidate_expr_scope_refs(a, owner, consts, invalidate_reads);
+            }
+            b.node.for_each_child(&mut |child| {
+                invalidate_expr_scope_refs(child, owner, consts, invalidate_reads);
+            });
+        }
+        _ => invalidate_expr_scope_refs(expr, owner, consts, invalidate_reads),
+    }
+}
+
 fn invalidate_expr_scope_refs(
     expr: &Expr,
     owner: Option<&ClassId>,
@@ -1655,6 +2028,7 @@ fn invalidate_expr_scope_refs(
                 }
                 return;
             }
+            handle_expr_const_mutation_call(recv, method, args, owner, consts);
             let is_pure = recv.is_none() && PURE_SCOPE_CONTROLLER_MACROS.contains(&method.as_str());
             let is_freeze = recv.is_some()
                 && method.as_str() == "freeze"
@@ -1662,12 +2036,8 @@ fn invalidate_expr_scope_refs(
                 && block.is_none();
             let next_reads = invalidate_reads || (!is_pure && !is_freeze);
             if let Some(r) = recv {
-                if matches!(method.as_str(), "call" | "[]" | "yield" | "===")
-                    && matches!(&*r.node, ExprNode::Lambda { .. })
-                {
-                    r.node.for_each_child(&mut |child| {
-                        invalidate_expr_scope_refs(child, owner, consts, next_reads);
-                    });
+                if matches!(method.as_str(), "call" | "[]" | "yield" | "===") {
+                    visit_invoked_expr_callable(r, owner, consts, next_reads);
                 } else {
                     invalidate_expr_scope_refs(r, owner, consts, next_reads);
                 }
@@ -1676,14 +2046,7 @@ fn invalidate_expr_scope_refs(
                 invalidate_expr_scope_refs(a, owner, consts, next_reads);
             }
             if let Some(b) = block {
-                match &*b.node {
-                    ExprNode::Lambda { .. } => {
-                        b.node.for_each_child(&mut |child| {
-                            invalidate_expr_scope_refs(child, owner, consts, next_reads);
-                        });
-                    }
-                    _ => invalidate_expr_scope_refs(b, owner, consts, next_reads),
-                }
+                visit_invoked_expr_callable(b, owner, consts, next_reads);
             }
             return;
         }
@@ -1700,6 +2063,7 @@ pub(crate) fn record_expr_scope_const(
     owner: Option<&ClassId>,
     consts: &mut ScopeConsts,
 ) {
+    consts.apply_barriers_before(expr.span);
     let eff_owner = owner.or(consts.owner.as_ref()).cloned();
     match &*expr.node {
         ExprNode::Assign { target: LValue::Const { path }, value } => {

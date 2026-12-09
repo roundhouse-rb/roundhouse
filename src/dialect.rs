@@ -1643,6 +1643,33 @@ pub struct Controller {
     /// controller sets one (`ingest::controller_csp`). `process_action` then writes the header after the chain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub csp_header: bool,
+    /// Enclosing lexical module/class nesting from source (`Module.nesting`,
+    /// innermost enclosing namespace first, excluding the controller itself).
+    /// Preserved separately from `name` because `class Admin::WidgetsController`
+    /// and `module Admin; class WidgetsController` have different constant
+    /// lookup rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enclosing_nesting: Vec<String>,
+    /// Source-ordered constant invalidation barriers captured during Prism
+    /// ingest for statements not kept as `ControllerBodyItem::Unknown` (such as
+    /// nested `module`/`class` bodies), replayed by IR passes walking `body`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_const_barriers: Vec<ScopeConstBarrier>,
+}
+
+/// Side-channel constant invalidations from a controller statement that does
+/// not appear as `ControllerBodyItem::Unknown` in `Controller.body`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScopeConstBarrier {
+    pub span: Span,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_names: Vec<Symbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<Symbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mutated: Vec<Symbol>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_all: bool,
 }
 
 /// An empty-bodied class beside a controller (`class X < Parent; end`).

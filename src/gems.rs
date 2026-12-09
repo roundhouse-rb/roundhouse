@@ -2472,7 +2472,11 @@ pub(crate) fn spinel_runtime_constants() -> &'static crate::det::HashSet<String>
 pub(crate) fn spinel_carried_constants() -> &'static crate::det::HashSet<String> {
     static NAMES: std::sync::OnceLock<crate::det::HashSet<String>> = std::sync::OnceLock::new();
     // Not every runtime/ruby port: `timeout` and the like stay unqualified on Spinel (tests/stdlib_gem_fates.rs).
-    const QUALIFIED_SHARED_PORTS: &[&str] = &["runtime/ruby/typeid.rb"];
+    const QUALIFIED_SHARED_PORTS: &[&str] = &[
+        "runtime/ruby/typeid.rb",
+        "runtime/ruby/rack_utils.rb",
+        "runtime/ruby/rack_body_proxy.rb",
+    ];
     NAMES.get_or_init(|| {
         let mut out = spinel_runtime_constants().clone();
         out.extend(declared_constants_of(QUALIFIED_SHARED_PORTS.iter().filter_map(|path| {

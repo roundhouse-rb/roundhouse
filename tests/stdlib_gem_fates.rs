@@ -168,3 +168,43 @@ fn rack_is_framework_and_stays_out_of_auto_source_gems() {
         }
     }
 }
+
+#[test]
+fn unported_rack_constants_stay_refused_on_spinel_while_ported_rack_utils_stays_clean() {
+    use roundhouse::project::BuildTarget;
+    use std::path::Path;
+
+    let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (3.1.0)\n\nDEPENDENCIES\n  rack\n";
+    let unported = "require \"rack\"\nclass Probe\n  def self.value\n    Rack::Builder.new\n  end\nend\n";
+    let files = HashMap::from([
+        (PathBuf::from("Gemfile.lock"), lock.as_bytes().to_vec()),
+        (PathBuf::from("app/services/probe.rb"), unported.as_bytes().to_vec()),
+    ]);
+    let mut app = ingest_app_from_tree(files).expect("ingest rack builder");
+    roundhouse::session::analyze_and_lower(&mut app);
+    let (_, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
+        roundhouse::project::target_files(&app, Path::new("."), BuildTarget::Spinel)
+    });
+    assert!(
+        diagnostics.iter().any(|d| d.severity == roundhouse::diagnostic::Severity::Error
+            && d.message.contains("Rack::Builder")
+            && d.message.contains("rack")),
+        "expected Spinel unsupported-constant diagnostic for Rack::Builder; got: {diagnostics:#?}"
+    );
+
+    let ported = "require \"rack\"\nclass Probe\n  def self.value\n    Rack::Utils.escape(\"a b\")\n  end\nend\n";
+    let files = HashMap::from([
+        (PathBuf::from("Gemfile.lock"), lock.as_bytes().to_vec()),
+        (PathBuf::from("app/services/probe.rb"), ported.as_bytes().to_vec()),
+    ]);
+    let mut app = ingest_app_from_tree(files).expect("ingest rack utils");
+    roundhouse::session::analyze_and_lower(&mut app);
+    let (_, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
+        roundhouse::project::target_files(&app, Path::new("."), BuildTarget::Spinel)
+    });
+    assert!(
+        !diagnostics.iter().any(|d| d.severity == roundhouse::diagnostic::Severity::Error
+            && d.message.contains("Rack::Utils")),
+        "did not expect Rack::Utils diagnostic on Spinel; got: {diagnostics:#?}"
+    );
+}

@@ -2638,7 +2638,10 @@ pub(super) fn eval_block_is_def_only(call: &ruby_prism::CallNode<'_>) -> bool {
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             let name = constant_id_str(&node.name());
             if REFLECTION_METHODS.contains(&name.as_ref())
-                || matches!(name.as_ref(), "constantize" | "safe_constantize")
+                || matches!(
+                    name.as_ref(),
+                    "eval" | "constantize" | "safe_constantize" | "method" | "public_method" | "singleton_method"
+                )
             {
                 self.found = true;
                 return;
@@ -2677,6 +2680,12 @@ pub(super) fn eval_block_is_def_only(call: &ruby_prism::CallNode<'_>) -> bool {
         }
     }
     let mut scan = HasReflection { found: false };
+    if let Some(params) = block.parameters() {
+        ruby_prism::Visit::visit(&mut scan, &params);
+        if scan.found {
+            return false;
+        }
+    }
     for stmt in &stmts {
         ruby_prism::Visit::visit(&mut scan, stmt);
         if scan.found {

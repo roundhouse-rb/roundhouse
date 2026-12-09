@@ -395,11 +395,14 @@ fn def_only_class_eval_block_keeps_owner_constants_folding_while_reflecting_eval
     assert_eq!(rules(&app, "Widget", "kind").len(), 1, "{gaps:?}");
     assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
 
-    // Any constant write, reflection inside a def, string eval, or block-pass still taints.
+    // Any constant write, reflection inside a def, eval inside a def, block parameter
+    // default reflection, string eval, or block-pass still taints.
     for (case, ext) in [
         ("string eval", "Comment.class_eval(\"AUTHOR_KINDS = []\")\n"),
         ("const write in block", "Comment.class_eval { AUTHOR_KINDS = [] }\n"),
         ("reflection inside def", "Comment.class_eval { def sneak; const_set(:AUTHOR_KINDS, []); end }\n"),
+        ("binding.eval inside def", "Comment.class_eval do\n  def self.reset_kinds\n    binding.eval('self.const_set(:AUTHOR_KINDS, [])')\n  end\nend\nComment.reset_kinds\n"),
+        ("block param default reflection", "module Ext\n  Comment.class_exec { |unused = const_set(:AUTHOR_KINDS, [])| def human_name; 'comment'; end }\nend\n"),
         ("block pass", "blk = -> {}; Comment.class_eval(&blk)\n"),
     ] {
         let (app, gaps) = ingest(&[

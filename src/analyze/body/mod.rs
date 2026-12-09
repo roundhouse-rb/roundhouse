@@ -8912,7 +8912,7 @@ fn current_set_block_ret(body: &Expr) -> Ty {
             ExprNode::Next { value } | ExprNode::Break { value } => match value {
                 None => out.push(Ty::Nil),
                 Some(v) => {
-                    out.push(super::Analyzer::class_object_return_ty(v).unwrap_or(Ty::Untyped));
+                    out.push(super::Analyzer::class_object_expr_ty(v).unwrap_or(Ty::Untyped));
                     collect_jumps(v, out);
                 }
             },
@@ -8922,7 +8922,7 @@ fn current_set_block_ret(body: &Expr) -> Ty {
     }
     let mut exits = Vec::new();
     collect_jumps(body, &mut exits);
-    if let Some(ty) = super::Analyzer::class_object_return_ty(body)
+    if let Some(ty) = super::Analyzer::class_object_expr_ty(body)
         && !matches!(ty, Ty::Bottom)
     {
         exits.push(ty);

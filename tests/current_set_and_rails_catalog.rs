@@ -310,6 +310,19 @@ fn current_set_break_custom_set_class_object_and_nested_indifferent_regressions(
     val = Current.set(tenant: "x") { break 42 }
     ok = val.positive?
 
+    # Nonlocal return inside Current.set must NOT leak singleton(Widget) into the call type,
+    # whereas a direct Widget tail still preserves singleton(Widget).
+    stop = params[:stop] == "1"
+    short = params[:short] == "1"
+    nonlocal_num = Current.set(tenant: "x") do
+      return Widget if stop
+      break 42 if short
+      7
+    end
+    ok2 = nonlocal_num.positive?
+    cls_tail = Current.set(tenant: "x") { Widget }
+    built = cls_tail.build
+
     # Class object harvested from Current.set preserves singleton identity.
     Current.set(factory: Widget) { Current.factory&.build }
 
@@ -321,7 +334,7 @@ fn current_set_break_custom_set_class_object_and_nested_indifferent_regressions(
     # Nested bare HashWithIndifferentAccess vs user-defined nested class.
     a = Reports::Reader.label(HashWithIndifferentAccess.new("label" => "hi"))
     b = CustomNs::Reader.read(CustomNs::HashWithIndifferentAccess.new)
-    render plain: "#{ok}|#{up}|#{a}|#{b}"
+    render plain: "#{ok}|#{ok2}|#{built}|#{up}|#{a}|#{b}"
   end
 end
 "##,

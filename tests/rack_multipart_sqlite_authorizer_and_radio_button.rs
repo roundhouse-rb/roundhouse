@@ -3,6 +3,9 @@
 //! 2. `SQLite3::AuthorizationException` and `SQLite3::Database#authorizer=`.
 //! 3. `radio_button_tag` view helper lowering (inline HTML, no runtime helper dispatch).
 
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -35,7 +38,11 @@ fn error_messages(app: &roundhouse::App) -> Vec<String> {
 
 #[test]
 fn rack_multipart_errors_and_sqlite3_authorizer_check_and_emit_cleanly() {
-    let mut app = app_from_files(&[
+    let files = [
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n",
+        ),
         (
             "config/routes.rb",
             r##"
@@ -43,6 +50,10 @@ Rails.application.routes.draw do
   get "/check", to: "checks#show"
 end
 "##,
+        ),
+        (
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
         ),
         (
             "app/services/multipart_guard.rb",
@@ -90,8 +101,9 @@ end
             r##"
 class ChecksController < ApplicationController
   def show
-    @chosen = "app"
-    @replacing = true
+    @chosen = params[:chosen].to_s
+    @chosen = "app" if @chosen.empty?
+    @replacing = params[:replacing].to_s != "0"
     _guard = MultipartGuard.classify
     _db = RoDatabase.run(":memory:", "SELECT 1")
   end
@@ -107,7 +119,9 @@ end
 </div>
 "##,
         ),
-    ]);
+    ];
+
+    let mut app = app_from_files(&files);
 
     assert_eq!(
         error_messages(&app),
@@ -135,6 +149,46 @@ end
         !rendered.contains("radio_button_tag"),
         "expected radio_button_tag not to survive lowering: {rendered}"
     );
+
+    let overlay = files
+        .iter()
+        .fold(emit_and_run::empty_app(), |o, (path, content)| o.write(path, content));
+    overlay
+        .run_ruby(
+            r##"
+require "stringio"
+
+status, _headers, body = Main.run_rack(
+  "REQUEST_METHOD" => "GET",
+  "PATH_INFO" => "/check",
+  "QUERY_STRING" => "",
+  "rack.input" => StringIO.new("")
+)
+html = body.join
+raise "expected 200, got #{status}: #{html.inspect}" unless status == 200
+
+checked_input = '<input type="radio" name="github_mode" id="github_mode_app_swap" value="app" checked="checked">'
+unchecked_input = '<input type="radio" name="color" id="color_blue" value="blue" class="pick">'
+raise "missing checked github_mode input:\n#{html}" unless html.include?(checked_input)
+raise "missing unchecked color input:\n#{html}" unless html.include?(unchecked_input)
+raise "expected exactly one checked input:\n#{html}" unless html.scan('checked="checked"').length == 1
+
+status2, _headers2, body2 = Main.run_rack(
+  "REQUEST_METHOD" => "GET",
+  "PATH_INFO" => "/check",
+  "QUERY_STRING" => "chosen=other&replacing=0",
+  "rack.input" => StringIO.new("")
+)
+html2 = body2.join
+raise "expected 200 on unchecked branch, got #{status2}: #{html2.inspect}" unless status2 == 200
+
+unchecked_github = '<input type="radio" name="github_mode" id="github_mode_app_new" value="app">'
+raise "missing unchecked github_mode input with new id:\n#{html2}" unless html2.include?(unchecked_github)
+raise "missing unchecked color input on second request:\n#{html2}" unless html2.include?(unchecked_input)
+raise "expected zero checked inputs on second request:\n#{html2}" if html2.include?('checked="checked"')
+"##,
+        )
+        .assert_passes();
 }
 
 #[test]

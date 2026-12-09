@@ -6317,6 +6317,15 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
+    // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
+    // keeps the façade and broadcasts stay in each process there.
+    if let (Some(config), RubyFlavor::CRuby) = (&app.cable_solid, flavor) {
+        let Some((_, content)) = files.iter_mut().find(|(p, _)| p == "runtime/solid_cable.rb") else {
+            return Err("ruby_overlay lost runtime/solid_cable.rb".to_string());
+        };
+        *content = apply_solid_cable(content, config)?;
+    }
     // The middleware the app's gems' Railties `use`, outermost first, as Rails stacks them.
     if !app.gem_middlewares.is_empty() {
         let stacked = stack_middlewares(&app.gem_middlewares, &app.gem_middleware_blocks, &app.gem_middleware_args, "app");
@@ -8628,6 +8637,32 @@ fn worker_defaults_source(defaults: &crate::app::SidekiqWorkerDefaults) -> Strin
         method("sidekiq_worker_scheduled_poll_interval", float(defaults.average_scheduled_poll_interval)),
     ]
     .concat()
+}
+
+/// `runtime/solid_cable.rb`'s generated block for an app whose
+/// config/cable.yml names `adapter: solid_cable` for production
+/// (`App::cable_solid`): the cable database's file and solid_cable's
+/// settings, in place of the façade's `configured? false`.
+fn apply_solid_cable(content: &str, config: &crate::app::CableSolidConfig) -> Result<String, String> {
+    use crate::emit::ruby::expr::ruby_str_literal;
+    const HEAD: &str = "  # >>> generated: solid-cable\n";
+    const TAIL: &str = "  # <<< generated: solid-cable\n";
+    let (Some(start), Some(end)) = (content.find(HEAD), content.find(TAIL)) else {
+        return Err("runtime/solid_cable.rb lost its generated: solid-cable markers".to_string());
+    };
+    let float = |v: f64| if v.fract() == 0.0 { format!("{v:.1}") } else { format!("{v}") };
+    let method = |name: &str, body: String| format!("  def self.{name}\n    {body}\n  end\n");
+    let body = [
+        method("configured?", "true".to_string()),
+        method("database_file", ruby_str_literal(&config.database_file)),
+        method("polling_interval", float(config.polling_interval)),
+        method("message_retention", float(config.message_retention)),
+        method("trim_batch_size", config.trim_batch_size.to_string()),
+        method("autotrim?", config.autotrim.to_string()),
+        method("channel_prefix", ruby_str_literal(&config.channel_prefix)),
+    ]
+    .join("\n");
+    Ok(format!("{}{HEAD}{body}{}", &content[..start], &content[end..]))
 }
 
 /// Whether the tree sends broadcasts through Redis: on `:sidekiq`

@@ -449,6 +449,14 @@ pub struct App {
     /// worker makes reaches the web processes' sockets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cable_redis: Option<CableRedisConfig>,
+    /// `config/cable.yml`'s production `adapter: solid_cable`, read at
+    /// ingest by `ingest::cable_yml::parse_solid`, with the SQLite file of
+    /// the database it writes (config/database.yml's production
+    /// configuration that `connects_to` names, else the primary). The
+    /// Ruby tree then sends every broadcast through that file, so one a
+    /// Puma worker makes reaches the sockets of the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cable_solid: Option<CableSolidConfig>,
     /// Model names whose attachment sgid the app resolves even when
     /// its SIGNATURE fails — campfire's `%w[ User ]`, read by
     /// [`crate::ingest::on_load_reopen`] from the `from_node` reopen
@@ -1544,6 +1552,7 @@ impl App {
             sidekiq_redis: SidekiqRedisConfig::default(),
             sidekiq_worker: SidekiqWorkerDefaults::default(),
             cable_redis: None,
+            cable_solid: None,
             attachable_unsigned_models: Vec::new(),
             pending_attachment_on_load: Vec::new(),
             load_hook_class_macros: Vec::new(),
@@ -1786,6 +1795,28 @@ impl SidekiqRedisConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CableRedisConfig {
     pub url: RedisSetting,
+    pub channel_prefix: String,
+}
+
+/// `config/cable.yml`'s production `adapter: solid_cable` settings, as
+/// solid_cable 4.1's `SolidCable::Configuration` reads them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CableSolidConfig {
+    /// `connects_to: { database: { writing: <name> } }`, or `None` for
+    /// the primary (`SolidCable::Record` without `connects_to`).
+    pub database: Option<String>,
+    /// The SQLite file that configuration names in production, resolved
+    /// at ingest once config/database.yml is read (empty until then).
+    pub database_file: String,
+    /// Seconds between polls (`polling_interval`, default 0.1).
+    pub polling_interval: f64,
+    /// Seconds a message is kept (`message_retention`, default 1 day).
+    pub message_retention: f64,
+    /// Rows a trim deletes at once (`trim_batch_size`, default 100).
+    pub trim_batch_size: i64,
+    /// Whether writes trim old messages (`autotrim`, default true).
+    pub autotrim: bool,
+    /// Action Cable's `channel_prefix` (`""` for none).
     pub channel_prefix: String,
 }
 

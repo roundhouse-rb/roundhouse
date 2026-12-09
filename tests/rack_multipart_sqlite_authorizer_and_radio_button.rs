@@ -136,3 +136,102 @@ end
         "expected radio_button_tag not to survive lowering: {rendered}"
     );
 }
+
+#[test]
+fn rack_multipart_rbs_and_ancestry_match_rack_3() {
+    let rbs = std::fs::read_to_string("runtime/ruby/rack_utils.rbs").expect("read rack_utils.rbs");
+    ruby_rbs::node::parse(&rbs).expect("rack_utils.rbs must parse as valid RBS");
+
+    let app = app_from_files(&[
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw { get '/x', to: 'x#show' }\n",
+        ),
+        (
+            "app/controllers/x_controller.rb",
+            r##"
+class XController < ApplicationController
+  def show
+    _a = begin
+      raise Rack::Multipart::Error, "x"
+    rescue Rack::Multipart::BoundaryTooLongError => e
+      e.message
+    end
+    _b = begin
+      raise Rack::Multipart::MultipartPartLimitError, "y"
+    rescue Errno::EMFILE => e
+      e.message
+    end
+  end
+end
+"##,
+        ),
+    ]);
+    assert_eq!(error_messages(&app), Vec::<String>::new());
+}
+
+#[test]
+fn radio_button_tag_evaluates_dynamic_args_once_and_applies_option_overrides() {
+    let mut app = app_from_files(&[
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw { get '/radios', to: 'radios#show' }\n",
+        ),
+        (
+            "app/controllers/radios_controller.rb",
+            r##"
+class RadiosController < ApplicationController
+  def show
+    @names = ["color", "size"]
+    @values = ["blue", "red"]
+  end
+end
+"##,
+        ),
+        (
+            "app/views/radios/show.html.erb",
+            r##"
+<%= radio_button_tag :color, @values.shift %>
+<%= radio_button_tag @names.shift, @values.shift %>
+<%= radio_button_tag :color, "blue", value: "red", name: "shade", type: "hidden", id: "pick_red" %>
+"##,
+        ),
+    ]);
+
+    assert_eq!(error_messages(&app), Vec::<String>::new());
+    roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Spinel);
+    let view_lcs = roundhouse::lower::lower_views_to_library_classes(&app.views, &app, Vec::new());
+    let rendered = view_lcs
+        .iter()
+        .map(|lc| format!("{lc:?}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // 1st radio evaluates @values.shift once; 2nd radio evaluates @names.shift
+    // once and @values.shift once => total 3 `method: Symbol("shift")` occurrences,
+    // never duplicated between id= and name=/value=.
+    let shift_count = rendered.matches("method: Symbol(\"shift\")").count();
+    assert_eq!(
+        shift_count, 3,
+        "expected each dynamic radio_button_tag argument to be evaluated exactly once (3 shifts total), got {shift_count}:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("rh_radio_name") && rendered.contains("rh_radio_value"),
+        "expected dynamic radio_button_tag args to bind once to local temps:\n{rendered}"
+    );
+
+    // Option overrides replace defaults in place (no duplicate type/name/id/value attrs).
+    assert!(
+        rendered.contains("type=\\\"hidden\\\" name=\\\"shade\\\" id=\\\"pick_red\\\" value=\\\"red\\\"")
+            || rendered.contains("type=\"hidden\" name=\"shade\" id=\"pick_red\" value=\"red\""),
+        "expected type/name/id/value overrides to replace defaults in place:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("value=\\\"blue\\\"") && !rendered.contains("value=\"blue\""),
+        "expected overridden default value=\"blue\" not to be emitted:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("color_blue"),
+        "expected overridden default id=\"color_blue\" not to be emitted:\n{rendered}"
+    );
+}

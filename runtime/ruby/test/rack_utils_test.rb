@@ -83,6 +83,21 @@ class RackUtilsTest < Minitest::Test
       assert_kind_of StandardError, err
       assert_kind_of Rack::BadRequest, err
     end
-    assert_kind_of Rack::Multipart::Error, Rack::Multipart::BoundaryTooLongError.new("too long")
+
+    assert_same Rack::Multipart::BoundaryTooLongError, Rack::Multipart::Error
+    caught_by_boundary = false
+    begin
+      raise Rack::Multipart::Error, "too long"
+    rescue Rack::Multipart::BoundaryTooLongError
+      caught_by_boundary = true
+    end
+    assert caught_by_boundary
+
+    part_limit = Rack::Multipart::MultipartPartLimitError.new("too many parts")
+    assert_kind_of Errno::EMFILE, part_limit
+    assert_kind_of SystemCallError, part_limit
+
+    total_limit = Rack::Multipart::MultipartTotalPartLimitError.new("too many total parts")
+    refute_kind_of SystemCallError, total_limit
   end
 end

@@ -91,14 +91,13 @@ module Rack
   end
 
   module Multipart
-    class Error < StandardError
+    class BoundaryTooLongError < StandardError
       include BadRequest
     end
 
-    class BoundaryTooLongError < Error
-    end
+    Error = BoundaryTooLongError
 
-    class MultipartPartLimitError < StandardError
+    class MultipartPartLimitError < Errno::EMFILE
       include BadRequest
     end
 

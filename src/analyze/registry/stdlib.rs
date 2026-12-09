@@ -1101,9 +1101,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         // `SQLite3::Database#authorizer=` raises this on `SQLITE_AUTH` (23).
         ("SQLite3::AuthorizationException", "SQLite3::Exception"),
         // rack 3.2's `Rack::Multipart` error classes (each includes `Rack::BadRequest`).
+        // `Rack::Multipart::Error` is an alias of `BoundaryTooLongError`.
+        ("Rack::Multipart::BoundaryTooLongError", "StandardError"),
         ("Rack::Multipart::Error", "StandardError"),
-        ("Rack::Multipart::BoundaryTooLongError", "Rack::Multipart::Error"),
-        ("Rack::Multipart::MultipartPartLimitError", "StandardError"),
+        ("Rack::Multipart::MultipartPartLimitError", "Errno::EMFILE"),
         ("Rack::Multipart::MultipartTotalPartLimitError", "StandardError"),
     ] {
         register_stdlib_class(classes, exc, &[], &exception_surface);
@@ -1114,7 +1115,18 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // query-parser errors (`rescue Rack::BadRequest => error`).
     register_stdlib_class(classes, "Rack::BadRequest", &[], &exception_surface);
     classes.entry(ClassId(Symbol::from("Rack::BadRequest"))).or_default().is_module = true;
-    classes.entry(ClassId(Symbol::from("Rack::Multipart"))).or_default().is_module = true;
+    {
+        let multipart = classes.entry(ClassId(Symbol::from("Rack::Multipart"))).or_default();
+        multipart.is_module = true;
+        multipart.gem_boundary = true;
+        multipart.constants.insert(
+            Symbol::from("Error"),
+            Ty::Class {
+                id: ClassId(Symbol::from("Rack::Multipart::BoundaryTooLongError")),
+                args: vec![].into(),
+            },
+        );
+    }
     for exc in [
         "Rack::Multipart::Error",
         "Rack::Multipart::BoundaryTooLongError",

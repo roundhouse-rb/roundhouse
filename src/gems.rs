@@ -839,7 +839,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("telebugs", GemFate::Modeled),    // catalog/gems: Telebugs
     ("useragent", GemFate::Modeled),   // useragent port (runtime/ruby)
     ("web-push", GemFate::Modeled),    // WebPush pool (runtime/ruby)
-    ("rubyzip", GemFate::Modeled),     // Zip::{File, Entry, OutputStream, Error}: pure-Ruby port over Zlib on spinel, real rubyzip gem on the ruby family
+    ("rubyzip", GemFate::Modeled),     // Zip::{File, Entry, InputStream, OutputStream, Error}: pure-Ruby port over Zlib on spinel, real rubyzip gem on the ruby family
     ("webpush", GemFate::Modeled),     // the gem's former name; same surface
     ("webmock", GemFate::Modeled),     // webmock double (runtime/ruby)
     ("webauthn", GemFate::Modeled),    // catalog/gems: WebAuthn; the real gem on ruby and jruby, the spinel-webauthn spin package on spinel, lower/ruby_family_gems refuses every other target

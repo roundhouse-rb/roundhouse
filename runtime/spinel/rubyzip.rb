@@ -81,7 +81,7 @@ module Zip
       end
       return nil if @pos >= total
       n = length.to_i
-      return "" if n <= 0
+      return +"" if n <= 0
       rem = total - @pos
       take = n < rem ? n : rem
       chunk = @data.byteslice(@pos, take)
@@ -225,7 +225,6 @@ module Zip
       ensure
         zf.close
       end
-      nil
     end
 
     def initialize(path)
@@ -236,7 +235,7 @@ module Zip
       rescue StandardError => e
         raise Zip::Error, "cannot read zip #{@path}: #{e.message}"
       end
-      @entries = parse_central_directory(@data)
+      @entries = Zip::File.parse_entries(@data)
     end
 
     def entries
@@ -275,9 +274,7 @@ module Zip
       nil
     end
 
-    private
-
-    def parse_central_directory(buf)
+    def self.parse_entries(buf)
       total = buf.bytesize
       if total < 22
         raise Zip::Error, "zip file too short"
@@ -374,6 +371,169 @@ module Zip
     end
   end
 
+  class BufferIO
+    def initialize(initial = nil)
+      @buf = initial.nil? ? (+"".b) : initial.to_s.dup.b
+      @pos = 0
+      @closed = false
+    end
+
+    def write(chunk)
+      s = chunk.to_s.b
+      @buf << s
+      @pos = @buf.bytesize
+      s.bytesize
+    end
+
+    def <<(chunk)
+      write(chunk)
+      self
+    end
+
+    def string
+      @buf
+    end
+
+    def bytesize
+      @buf.bytesize
+    end
+
+    def size
+      @buf.bytesize
+    end
+
+    def pos
+      @pos
+    end
+
+    def pos=(n)
+      @pos = n.to_i
+    end
+
+    def rewind
+      @pos = 0
+      0
+    end
+
+    def eof?
+      @pos >= @buf.bytesize
+    end
+
+    def read(length = nil)
+      total = @buf.bytesize
+      if length.nil?
+        return "" if @pos >= total
+        out = @buf.byteslice(@pos, total - @pos).to_s
+        @pos = total
+        return out
+      end
+      return nil if @pos >= total
+      n = length.to_i
+      return +"" if n <= 0
+      rem = total - @pos
+      take = n < rem ? n : rem
+      out = @buf.byteslice(@pos, take).to_s
+      @pos += take
+      out
+    end
+
+    def close
+      @closed = true
+      nil
+    end
+
+    def closed?
+      @closed
+    end
+  end
+
+  class InputStream
+    def self.open(filename_or_io, offset = 0)
+      io = new(filename_or_io, offset)
+      return io unless block_given?
+      begin
+        yield(io)
+      ensure
+        io.close
+      end
+    end
+
+    def self.open_buffer(io_or_string, offset = 0)
+      buf = io_or_string.is_a?(String) ? BufferIO.new(io_or_string) : io_or_string
+      io = new(buf, offset)
+      return io unless block_given?
+      begin
+        yield(io)
+      ensure
+        io.close
+      end
+    end
+
+    def initialize(context, offset = 0)
+      @closed = false
+      @index = 0
+      @current_stream = nil
+      raw = if context.is_a?(BufferIO)
+        context.string.dup.b
+      elsif context.is_a?(String)
+        begin
+          RoundhouseZipIO.read_bytes(context).to_s.b
+        rescue StandardError => e
+          raise Zip::Error, "cannot read zip #{context}: #{e.message}"
+        end
+      else
+        begin
+          context.read.to_s.b
+        rescue StandardError => e
+          raise Zip::Error, "cannot read zip stream: #{e.message}"
+        end
+      end
+      off = offset.to_i
+      raw = raw.byteslice(off, raw.bytesize - off).to_s if off > 0 && off < raw.bytesize
+      @entries = Zip::File.parse_entries(raw)
+    end
+
+    def get_next_entry
+      raise Zip::Error, "input stream is closed" if @closed
+      @current_stream.close unless @current_stream.nil?
+      @current_stream = nil
+      return nil if @index >= @entries.length
+      entry = @entries[@index]
+      @index += 1
+      @current_stream = entry.get_input_stream
+      entry
+    end
+
+    def read(length = nil)
+      return nil if @closed || @current_stream.nil?
+      @current_stream.read(length)
+    end
+
+    def eof?
+      return true if @closed || @current_stream.nil?
+      @current_stream.eof?
+    end
+
+    def rewind
+      raise Zip::Error, "input stream is closed" if @closed
+      @current_stream.close unless @current_stream.nil?
+      @current_stream = nil
+      @index = 0
+      0
+    end
+
+    def close
+      @current_stream.close unless @current_stream.nil?
+      @current_stream = nil
+      @closed = true
+      nil
+    end
+
+    def closed?
+      @closed
+    end
+  end
+
   class OutputEntryRecord
     attr_reader :name, :method, :crc, :comp_size, :uncomp_size, :local_offset
 
@@ -388,6 +548,8 @@ module Zip
   end
 
   class OutputStream
+    MAX_NON_ZIP64_ENTRIES = 0xFFFE
+
     def self.open(path)
       os = new(path)
       return os unless block_given?
@@ -396,12 +558,42 @@ module Zip
       ensure
         os.close
       end
-      nil
     end
 
-    def initialize(path)
-      @path = path.to_s
-      @io = RoundhouseZipIO.open_write(@path)
+    def self.write_buffer(io = nil)
+      target = io.nil? ? BufferIO.new : io
+      os = new(target, true)
+      if block_given?
+        begin
+          yield(os)
+        ensure
+          os.close
+        end
+      else
+        os.close
+      end
+      if target.is_a?(BufferIO)
+        target.rewind
+      else
+        begin
+          target.rewind
+        rescue NoMethodError
+          nil
+        end
+      end
+      target
+    end
+
+    def initialize(path, stream = false)
+      if stream
+        @path = ""
+        @io = path
+        @owns_io = false
+      else
+        @path = path.to_s
+        @io = RoundhouseZipIO.open_write(@path)
+        @owns_io = true
+      end
       @offset = 0
       @records = []
       @current_name = nil
@@ -412,6 +604,9 @@ module Zip
     def put_next_entry(entry_name)
       raise Zip::Error, "output stream is closed" if @closed
       flush_current_entry
+      if @records.length >= MAX_NON_ZIP64_ENTRIES
+        raise Zip::Error, "ZIP64 archives (>=65535 entries) are not supported by OutputStream"
+      end
       @current_name = entry_name.to_s.dup
       @current_chunks = []
       nil
@@ -437,7 +632,7 @@ module Zip
         write_central_directory
       ensure
         @closed = true
-        @io.close
+        @io.close if @owns_io
       end
       nil
     end
@@ -465,6 +660,9 @@ module Zip
       end
       comp_size = compressed.bytesize
       local_offset = @offset
+      if local_offset >= 0xFFFFFFFF || comp_size >= 0xFFFFFFFF || uncomp_size >= 0xFFFFFFFF
+        raise Zip::Error, "ZIP64 archives (>=4 GiB) are not supported by OutputStream"
+      end
 
       header = +"".b
       header << Binary.pack_u32(0x04034B50) # Local file header signature
@@ -493,8 +691,11 @@ module Zip
       cd_size = 0
       i = 0
       n = @records.length
-      if n > 0xFFFF
-        raise Zip::Error, "ZIP64 archives (>65535 entries) are not supported by OutputStream"
+      if n > MAX_NON_ZIP64_ENTRIES
+        raise Zip::Error, "ZIP64 archives (>=65535 entries) are not supported by OutputStream"
+      end
+      if cd_offset >= 0xFFFFFFFF
+        raise Zip::Error, "ZIP64 archives (>=4 GiB central directory offset) are not supported by OutputStream"
       end
       while i < n
         rec = @records[i]
@@ -521,6 +722,9 @@ module Zip
         @io.write(entry)
         cd_size += entry.bytesize
         i += 1
+      end
+      if cd_size >= 0xFFFFFFFF
+        raise Zip::Error, "ZIP64 archives (>=4 GiB central directory) are not supported by OutputStream"
       end
 
       eocd = +"".b

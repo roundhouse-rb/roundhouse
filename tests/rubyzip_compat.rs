@@ -65,6 +65,28 @@ end
   rescue Zip::Error => e
     { "_error" => e.message }
   end
+
+  def self.roundtrip_buffer(name, body)
+    buffer = Zip::OutputStream.write_buffer do |zip|
+      zip.put_next_entry(name)
+      zip.write(body)
+    end
+    stream = Zip::InputStream.new(buffer)
+    entry = stream.get_next_entry
+    out = [entry.name, stream.read, stream.get_next_entry]
+    stream.close
+    out
+  end
+
+  def self.stream_names(path)
+    names = []
+    Zip::InputStream.open(path) do |io|
+      while (entry = io.get_next_entry)
+        names << [entry.name, io.read]
+      end
+    end
+    names
+  end
 end
 "#,
         );
@@ -147,6 +169,34 @@ bad_path = File.join(__dir__, "bad.zip")
 File.write(bad_path, "not a zip")
 bad = ZipBundle.unpack(bad_path)
 raise "expected error hash, got #{bad.inspect}" unless bad.key?("_error")
+
+# Zip::OutputStream.write_buffer + Zip::InputStream.new / .open / .open_buffer
+buf_res = ZipBundle.roundtrip_buffer("nested/synthetic.txt", "ZIP payload\n")
+raise "roundtrip_buffer mismatch: #{buf_res.inspect}" unless buf_res == ["nested/synthetic.txt", "ZIP payload\n", nil]
+
+streamed = ZipBundle.stream_names(zip_path)
+raise "stream_names mismatch: #{streamed.inspect}" unless streamed == [
+  ["index.html", "<h1>Hello Roundhouse!</h1>"],
+  ["nested/long.txt", "Roundhouse+Spinel " * 200],
+  ["empty.txt", ""]
+]
+
+# Reject 65,535th entry before EOCD 16-bit sentinel / wrap while allowing 65,534 entries
+limit_path = File.join(__dir__, "limit.zip")
+os = Zip::OutputStream.new(limit_path)
+begin
+  os.instance_variable_set(:@records, Array.new(65534))
+  raised = false
+  begin
+    os.put_next_entry("overflow.txt")
+  rescue Zip::Error => e
+    raised = e.message.include?("65535")
+  end
+  raise "expected Zip::Error on 65535th entry" unless raised
+ensure
+  os.instance_variable_set(:@records, [])
+  os.close
+end
 
 puts "RUBYZIP_COMPAT_OK"
 "#;

@@ -1502,6 +1502,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         let zip_file = Ty::Class { id: ClassId(Symbol::from("Zip::File")), args: vec![].into() };
         let zip_entry = Ty::Class { id: ClassId(Symbol::from("Zip::Entry")), args: vec![].into() };
         let zip_in = Ty::Class { id: ClassId(Symbol::from("Zip::EntryInputStream")), args: vec![].into() };
+        let zip_input = Ty::Class { id: ClassId(Symbol::from("Zip::InputStream")), args: vec![].into() };
+        let zip_buf = Ty::Class { id: ClassId(Symbol::from("Zip::BufferIO")), args: vec![].into() };
         let zip_out = Ty::Class { id: ClassId(Symbol::from("Zip::OutputStream")), args: vec![].into() };
         let str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
 
@@ -1516,9 +1518,39 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             }
         }
 
+        register_stdlib_class(classes, "Zip::BufferIO", &[
+            ("new", zip_buf.clone()),
+        ], &[
+            ("write", Ty::Int),
+            ("<<", zip_buf.clone()),
+            ("string", Ty::Str),
+            ("bytesize", Ty::Int),
+            ("size", Ty::Int),
+            ("pos", Ty::Int),
+            ("pos=", Ty::Int),
+            ("rewind", Ty::Int),
+            ("eof?", Ty::Bool),
+            ("read", str_or_nil.clone()),
+            ("close", Ty::Nil),
+            ("closed?", Ty::Bool),
+        ]);
+
         register_stdlib_class(classes, "Zip::EntryInputStream", &[], &[
             ("read", str_or_nil.clone()),
             ("eof?", Ty::Bool),
+            ("close", Ty::Nil),
+            ("closed?", Ty::Bool),
+        ]);
+
+        register_stdlib_class(classes, "Zip::InputStream", &[
+            ("new", zip_input.clone()),
+            ("open", yielding(Ty::Untyped, zip_input.clone())),
+            ("open_buffer", yielding(Ty::Untyped, zip_input.clone())),
+        ], &[
+            ("get_next_entry", Ty::Union { variants: vec![zip_entry.clone(), Ty::Nil].into() }),
+            ("read", str_or_nil.clone()),
+            ("eof?", Ty::Bool),
+            ("rewind", Ty::Int),
             ("close", Ty::Nil),
             ("closed?", Ty::Bool),
         ]);
@@ -1550,6 +1582,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         register_stdlib_class(classes, "Zip::OutputStream", &[
             ("new", zip_out.clone()),
             ("open", yielding(Ty::Untyped, zip_out.clone())),
+            ("write_buffer", yielding(zip_buf, zip_out.clone())),
         ], &[
             ("put_next_entry", Ty::Nil),
             ("write", Ty::Int),

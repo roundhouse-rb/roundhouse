@@ -64,3 +64,52 @@ fn a_gemfile_require_false_keeps_the_package_out() {
     let boot = std::fs::read_to_string(emitted.join("boot.rb")).unwrap();
     assert!(!boot.contains("require_relative \"runtime/gems/rails_pulse"), "{boot}");
 }
+
+#[test]
+fn rails_pulse_configure_block_is_carried_into_boot_initializers() {
+    let (emitted, errors) = app(true)
+        .write(
+            "config/initializers/rails_pulse.rb",
+            "RailsPulse.configure do |config|\n  config.enabled = false\n  config.ignored_routes = [\"/up\"]\nend\n",
+        )
+        .emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let initializers = std::fs::read_to_string(emitted.join("config/initializers.rb"))
+        .expect("config/initializers.rb should exist");
+    assert!(
+        initializers.contains("RailsPulse.configure") && initializers.contains("config.enabled = false"),
+        "expected RailsPulse.configure block in config/initializers.rb:\n{initializers}"
+    );
+    assert!(
+        initializers.contains("config.ignored_routes"),
+        "expected ignored_routes setting in config/initializers.rb:\n{initializers}"
+    );
+    let boot = std::fs::read_to_string(emitted.join("boot.rb")).unwrap();
+    let pkg = boot.find("require_relative \"runtime/gems/rails_pulse/rails_pulse\"").expect("package load");
+    let init = boot.find("config/initializers").expect("initializers load");
+    assert!(pkg < init, "rails_pulse package must load before config/initializers.rb:\n{boot}");
+}
+
+#[test]
+fn ruby_target_loads_rails_pulse_when_referenced_and_skips_it_otherwise() {
+    let (with_ref, errors) = app(true)
+        .write(
+            "app/controllers/health_controller.rb",
+            "class HealthController < ApplicationController\n  def show\n    render plain: RailsPulse.enabled?.to_s\n  end\nend\n",
+        )
+        .write("config/routes.rb", "Rails.application.routes.draw { get '/health', to: 'health#show' }\n")
+        .emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let facades = std::fs::read_to_string(with_ref.join("runtime/gem_facades.rb")).unwrap();
+    let gemfile = std::fs::read_to_string(with_ref.join("Gemfile")).unwrap();
+    assert!(facades.contains("\"rails_pulse\""), "expected ruby gem_facades.rb to require rails_pulse:\n{facades}");
+    assert!(gemfile.contains("rails_pulse"), "expected ruby Gemfile to declare rails_pulse:\n{gemfile}");
+
+    let (without_ref, errors) = app(false).emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let facades_unused = std::fs::read_to_string(without_ref.join("runtime/gem_facades.rb")).unwrap();
+    assert!(
+        !facades_unused.contains("\"rails_pulse\""),
+        "expected unused app not to require rails_pulse:\n{facades_unused}"
+    );
+}

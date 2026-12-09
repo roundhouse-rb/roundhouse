@@ -35,6 +35,14 @@ module ActiveSupport
       value.is_a?(Duration) ? value.seconds : value
     end
 
+    def self.add(receiver, duration)
+      receiver.is_a?(Time) ? receiver + duration.value : receiver + duration
+    end
+
+    def self.sub(receiver, duration)
+      receiver.is_a?(Time) ? receiver - duration.value : receiver - duration
+    end
+
     def self.seconds(n)
       new(n)
     end

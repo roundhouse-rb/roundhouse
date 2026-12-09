@@ -67,7 +67,7 @@ module ActionDispatch
     def subdomains: () -> Array[String]
     def subdomain: () -> String
     def named_host_parts: () -> Array[String]
-    def format=: (untyped value) -> untyped
+    def format=: (untyped value) -> String
     def body: () -> RequestBody
     def body=: (String) -> String
     def raw_post: () -> String

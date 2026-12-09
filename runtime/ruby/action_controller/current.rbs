@@ -5,6 +5,7 @@ module ActionController
   class Base
     def request: () -> ActionDispatch::Request?
     def request=: (ActionDispatch::Request?) -> ActionDispatch::Request?
+    def request_format=: (Symbol value) -> Symbol
     def request_host_for_redirect: () -> String
     def request_protocol_for_url: () -> String
     def request_for_csrf: () -> ActionDispatch::Request?

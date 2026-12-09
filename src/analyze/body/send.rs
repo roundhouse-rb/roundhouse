@@ -1338,7 +1338,7 @@ impl<'a> BodyTyper<'a> {
     }
 
     /// Whether source defines `method` on `of`'s instances (own, included or inherited), harvested or not.
-    fn declares_instance_method(&self, of: &ClassId, method: &Symbol) -> bool {
+    pub(super) fn declares_instance_method(&self, of: &ClassId, method: &Symbol) -> bool {
         let mut stack = vec![of];
         let mut seen = crate::det::HashSet::default();
         while let Some(id) = stack.pop() {

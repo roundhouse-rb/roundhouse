@@ -255,6 +255,12 @@ pub struct ClassInfo {
     /// The modules a mixin hook `extend`s this class with (version_gem's `base.extend(Api)`): their methods run
     /// with this class as self. Not in `class_method_extensions`: what the hook installs is `class_side_hook_methods`.
     pub hook_extensions: Vec<ClassId>,
+    /// Explicit and hook-installed class extensions in Ruby execution order (earliest first;
+    /// LIFO lookups pop from the end so later extensions win). Populated when order is known.
+    pub ordered_class_extensions: Vec<ClassId>,
+    /// True when both explicit and hook-installed class extensions exist and their relative
+    /// Ruby execution order cannot be determined from source spans.
+    pub class_extension_order_unknown: bool,
     pub primary_key: Option<Symbol>,
     /// The model declares a `default_scope` the runtime Relation applies
     /// (`lower::default_scope`): a query on it must not be folded to SQL
@@ -453,7 +459,8 @@ impl ClassInfo {
             if methods.contains(method) { return false; }
             pending.extend(class.parent.iter().map(|id| (id, side)));
             if side == Class {
-                pending.extend(class.class_method_extensions.iter().chain(&class.hook_extensions).map(|id| (id, Instance)));
+                if class.class_extension_order_unknown { return true; }
+                pending.extend(class.ordered_class_extensions.iter().map(|id| (id, Instance)));
             } else {
                 pending.extend(class.includes.iter().map(|id| (id, Instance)));
             }
@@ -514,7 +521,8 @@ impl ClassInfo {
             }
             pending.extend(class.parent.iter().map(|id| (id, side)));
             if side == Class {
-                pending.extend(class.class_method_extensions.iter().chain(&class.hook_extensions).map(|id| (id, Instance)));
+                if class.class_extension_order_unknown { return None; }
+                pending.extend(class.ordered_class_extensions.iter().map(|id| (id, Instance)));
             } else {
                 pending.extend(class.includes.iter().map(|id| (id, Instance)));
             }
@@ -1978,8 +1986,14 @@ impl<'a> BodyTyper<'a> {
             let Some(cls) = self.classes().get(&id) else { return false };
             if fallbacks.iter().any(|m| cls.class_methods.contains_key(m) || cls.source_class_methods.contains(m))
                 || cls.unknown_class_side_hook
-                || cls.class_side_hook_methods.contains(method)
-                || cls.class_method_extensions.iter().chain(&cls.hook_extensions).any(|m| self.classes().get(m).is_none() || self.lookup_in_module(m, method).is_some())
+                || fallbacks.iter().any(|m| cls.class_side_hook_methods.contains(m))
+                || cls.class_method_extensions.iter().chain(&cls.hook_extensions).any(|ext| {
+                    self.classes().get(ext).is_none()
+                        || fallbacks.iter().any(|m| {
+                            self.lookup_in_module(ext, m).is_some()
+                                || self.declares_instance_method(ext, m)
+                        })
+                })
             {
                 return false;
             }

@@ -395,13 +395,26 @@ impl EnumConstants {
                                 .and_then(|class| class.body())
                                 .or_else(|| node.as_module_node().and_then(|module| module.body()));
                             let body_stmts = body.map(flatten_statements).unwrap_or_default();
-                            let table = super::super::ClassConsts::collect(&body_stmts, self.file);
                             let local_tainted = super::super::ConstTaint::scan(&body_stmts);
-                            for stmt in &body_stmts {
-                                let Some(cw) = stmt.as_constant_write_node() else { continue };
-                                let member = constant_id_str(&cw.name()).to_string();
-                                if local_tainted.contains(&member)
-                                    || table.scalars.contains_key(&member)
+                            let defined_heads: Vec<Option<String>> = body_stmts
+                                .iter()
+                                .map(top_level_defined_const_head)
+                                .collect();
+                            let mut table = super::super::ClassConsts::default();
+                            for (idx, stmt) in body_stmts.iter().enumerate() {
+                                let candidate = stmt.as_constant_write_node().and_then(|cw| {
+                                    let member = constant_id_str(&cw.name()).to_string();
+                                    if local_tainted.contains(&member) {
+                                        return None;
+                                    }
+                                    // Capture recipe against the constants already defined
+                                    // BEFORE this assignment (Ruby evaluates RHS first).
+                                    let recipe = extract_owner_const_recipe(&cw.value(), &table)?;
+                                    Some((member, recipe))
+                                });
+                                table.collect_stmt(stmt, &local_tainted, self.file);
+                                let Some((member, recipe)) = candidate else { continue };
+                                if table.scalars.contains_key(&member)
                                     || table.atoms.contains_key(&member)
                                     || table.lists.contains_key(&member)
                                     || table.ranges.contains_key(&member)
@@ -411,16 +424,21 @@ impl EnumConstants {
                                 {
                                     continue;
                                 }
-                                if let Some(recipe) = extract_owner_const_recipe(&cw.value(), &table) {
-                                    self.constants.pending_owner_consts.push(
-                                        super::PendingOwnerConst {
-                                            owner: name.clone(),
-                                            member,
-                                            owners: owners.clone(),
-                                            recipe,
-                                        },
-                                    );
+                                // Leave forward local dependencies unresolved: if this owner
+                                // defines the same leaf at or after this assignment, resolving
+                                // the path later against the completed owner table would pick
+                                // the later local instead of an enclosing-scope constant.
+                                if recipe_reads_later_local(&recipe, &defined_heads[idx..]) {
+                                    continue;
                                 }
+                                self.constants.pending_owner_consts.push(
+                                    super::PendingOwnerConst {
+                                        owner: name.clone(),
+                                        member,
+                                        owners: owners.clone(),
+                                        recipe,
+                                    },
+                                );
                             }
                             table
                         });
@@ -800,6 +818,47 @@ fn anonymous_module(target: &Node<'_>, parents: &[Node<'_>]) -> bool {
     ruby_prism::Visit::visit(&mut writes, scope);
     let writes = writes.found;
     !writes.is_empty() && writes.iter().all(|&m| m)
+}
+
+fn top_level_defined_const_head(stmt: &Node<'_>) -> Option<String> {
+    if let Some(cw) = stmt.as_constant_write_node() {
+        return Some(constant_id_str(&cw.name()).to_string());
+    }
+    let path = stmt
+        .as_module_node()
+        .map(|m| m.constant_path())
+        .or_else(|| stmt.as_class_node().map(|c| c.constant_path()))?;
+    crate::ingest::util::constant_path_of(&path).and_then(|p| p.into_iter().next())
+}
+
+fn path_reads_later_local(path: &str, later_heads: &[Option<String>]) -> bool {
+    if path.starts_with("::") {
+        return false;
+    }
+    let head = path.split("::").next().unwrap_or("");
+    !head.is_empty()
+        && later_heads
+            .iter()
+            .any(|name| name.as_deref() == Some(head))
+}
+
+fn recipe_reads_later_local(
+    recipe: &super::OwnerConstRecipe,
+    later_heads: &[Option<String>],
+) -> bool {
+    match recipe {
+        super::OwnerConstRecipe::Alias(path) => path_reads_later_local(path, later_heads),
+        super::OwnerConstRecipe::List(parts) => parts.iter().any(|part| match part {
+            super::ListRecipePart::Literals(_) => false,
+            super::ListRecipePart::ListPath(path)
+            | super::ListRecipePart::HashKeysPath(path)
+            | super::ListRecipePart::AtomPath(path) => path_reads_later_local(path, later_heads),
+        }),
+        super::OwnerConstRecipe::InterpRegex { parts, .. } => parts.iter().any(|part| match part {
+            super::RegexRecipePart::Literal(_) => false,
+            super::RegexRecipePart::Const(path) => path_reads_later_local(path, later_heads),
+        }),
+    }
 }
 
 fn unwrap_const_wrapper<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {

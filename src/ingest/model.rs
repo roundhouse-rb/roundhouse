@@ -2753,76 +2753,85 @@ impl ClassConsts {
         // wrong one: the validation stays the reported gap.
         let tainted = ConstTaint::scan(stmts);
         for stmt in stmts {
-            let defined = if let Some(m) = stmt.as_module_node() {
-                Some(m.constant_path())
-            } else {
-                stmt.as_class_node().map(|c| c.constant_path())
-            };
-            if let Some(path) = defined
-                && let Some(first) = constant_path_of(&path).and_then(|p| p.into_iter().next())
-            {
-                self.defined_names.insert(first);
+            self.collect_stmt(stmt, &tainted, file);
+        }
+    }
+
+    pub(super) fn collect_stmt(
+        &mut self,
+        stmt: &Node<'_>,
+        tainted: &crate::det::HashSet<String>,
+        file: &str,
+    ) {
+        let defined = if let Some(m) = stmt.as_module_node() {
+            Some(m.constant_path())
+        } else {
+            stmt.as_class_node().map(|c| c.constant_path())
+        };
+        if let Some(path) = defined
+            && let Some(first) = constant_path_of(&path).and_then(|p| p.into_iter().next())
+        {
+            self.defined_names.insert(first);
+        }
+        let Some(cw) = stmt.as_constant_write_node() else { return };
+        self.defined_names.insert(constant_id_str(&cw.name()).to_string());
+        let name = constant_id_str(&cw.name()).to_string();
+        if tainted.contains(&name) {
+            return;
+        }
+        // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
+        let value = make_shareable_value(&cw.value()).unwrap_or_else(|| cw.value());
+        if let Some(truth) = self.truthiness(&value) {
+            self.truth_values.insert(name.clone(), truth);
+        }
+        // The right-hand side reads the constants as they stand
+        // before this write (Ruby evaluates it first). A tainted one
+        // is in no map, so nothing derived from it folds either.
+        let regex = self.regex(&value);
+        let list = self.list(&value);
+        let range = self.range(&value);
+        let keys = self.hash_keys_of(&value);
+        let atom = self.atom(&value);
+        let scalar = self.scalar(&value);
+        let integer = self.int_expr(&value);
+        let labels = if scalar.is_none() { label_list(&value) } else { None };
+        // A failure to ingest a value is not this pass's to report:
+        // the constant is simply not usable as a mapping, and the
+        // enum that names it says so.
+        let mapping = if scalar.is_none() {
+            enum_label_values(&value, file, self, &|_| None).ok().flatten()
+        } else {
+            None
+        };
+        if let Some(n) = integer {
+            self.integers.insert(name.clone(), n);
+        }
+        if let Some(re) = regex {
+            if self.reads_union(&value) {
+                self.from_union.insert(name.clone());
             }
-            let Some(cw) = stmt.as_constant_write_node() else { continue };
-            self.defined_names.insert(constant_id_str(&cw.name()).to_string());
-            let name = constant_id_str(&cw.name()).to_string();
-            if tainted.contains(&name) {
-                continue;
-            }
-            // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
-            let value = make_shareable_value(&cw.value()).unwrap_or_else(|| cw.value());
-            if let Some(truth) = self.truthiness(&value) {
-                self.truth_values.insert(name.clone(), truth);
-            }
-            // The right-hand side reads the constants as they stand
-            // before this write (Ruby evaluates it first). A tainted one
-            // is in no map, so nothing derived from it folds either.
-            let regex = self.regex(&value);
-            let list = self.list(&value);
-            let range = self.range(&value);
-            let keys = self.hash_keys_of(&value);
-            let atom = self.atom(&value);
-            let scalar = self.scalar(&value);
-            let integer = self.int_expr(&value);
-            let labels = if scalar.is_none() { label_list(&value) } else { None };
-            // A failure to ingest a value is not this pass's to report:
-            // the constant is simply not usable as a mapping, and the
-            // enum that names it says so.
-            let mapping = if scalar.is_none() {
-                enum_label_values(&value, file, self, &|_| None).ok().flatten()
-            } else {
-                None
-            };
-            if let Some(n) = integer {
-                self.integers.insert(name.clone(), n);
-            }
-            if let Some(re) = regex {
-                if self.reads_union(&value) {
-                    self.from_union.insert(name.clone());
-                }
-                self.regexes.insert(name.clone(), re);
-            }
-            if let Some(list) = list {
-                self.lists.insert(name.clone(), list);
-            }
-            if let Some(range) = range {
-                self.ranges.insert(name.clone(), range);
-            }
-            if let Some(keys) = keys {
-                self.hash_keys.insert(name.clone(), keys);
-            }
-            if let Some(atom) = atom {
-                self.atoms.insert(name.clone(), atom);
-            }
-            if let Some(lit) = scalar {
-                self.scalars.insert(name.clone(), lit);
-            }
-            if let Some(labels) = labels {
-                self.labels.insert(name.clone(), labels);
-            }
-            if let Some(mapping) = mapping {
-                self.mappings.insert(name, mapping);
-            }
+            self.regexes.insert(name.clone(), re);
+        }
+        if let Some(list) = list {
+            self.lists.insert(name.clone(), list);
+        }
+        if let Some(range) = range {
+            self.ranges.insert(name.clone(), range);
+        }
+        if let Some(keys) = keys {
+            self.hash_keys.insert(name.clone(), keys);
+        }
+        if let Some(atom) = atom {
+            self.atoms.insert(name.clone(), atom);
+        }
+        if let Some(lit) = scalar {
+            self.scalars.insert(name.clone(), lit);
+        }
+        if let Some(labels) = labels {
+            self.labels.insert(name.clone(), labels);
+        }
+        if let Some(mapping) = mapping {
+            self.mappings.insert(name, mapping);
         }
     }
 

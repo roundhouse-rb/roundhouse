@@ -490,3 +490,87 @@ fn cyclic_cross_owner_aliases_terminate_and_stay_a_gap() {
     assert!(rules(&app, "Widget", "text").is_empty());
     assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":text,")), "{gaps:?}");
 }
+
+#[test]
+fn recipe_does_not_capture_later_local_constant_over_enclosing_module() {
+    let other = "module Other\n  LIST = %w[x].freeze\nend\n";
+    let widget = "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Outer::Limits::ALL }\nend\n";
+
+    // Forward local `LIMIT = 9` defined AFTER `ALL = [*Other::LIST, LIMIT]` must not
+    // replace enclosing `Outer::LIMIT = 3` with `9`.
+    let forward_shadow = r#"
+module Outer
+  LIMIT = 3
+  module Limits
+    ALL = [*Other::LIST, LIMIT]
+    LIMIT = 9
+  end
+end
+"#;
+    let (app, gaps) = ingest(&[
+        ("app/models/other.rb", other),
+        ("app/models/outer.rb", forward_shadow),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert!(
+        rules(&app, "Widget", "kind").is_empty(),
+        "must not fold wrong later local value into ALL: {:?}",
+        rules(&app, "Widget", "kind")
+    );
+    assert!(gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+
+    // A local constant defined BEFORE `ALL` still folds cleanly.
+    let prior_local = r#"
+module Outer
+  LIMIT = 3
+  module Limits
+    LIMIT = 9
+    ALL = [*Other::LIST, LIMIT]
+  end
+end
+"#;
+    let (app, gaps) = ingest(&[
+        ("app/models/other.rb", other),
+        ("app/models/outer.rb", prior_local),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+    assert!(
+        matches!(
+            rules(&app, "Widget", "kind").as_slice(),
+            [ValidationRule::Inclusion { values, .. }]
+                if values.len() == 2
+                    && matches!(&values[0], Literal::Str { value } if value == "x")
+                    && matches!(&values[1], Literal::Int { value } if *value == 9)
+        ),
+        "expected [\"x\", 9], got: {:?}",
+        rules(&app, "Widget", "kind")
+    );
+
+    // Enclosing `Outer::LIMIT = 3` without a shadowing local folds to `["x", 3]`.
+    let enclosing_only = r#"
+module Outer
+  LIMIT = 3
+  module Limits
+    ALL = [*Other::LIST, LIMIT]
+  end
+end
+"#;
+    let (app, gaps) = ingest(&[
+        ("app/models/other.rb", other),
+        ("app/models/outer.rb", enclosing_only),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+    assert!(
+        matches!(
+            rules(&app, "Widget", "kind").as_slice(),
+            [ValidationRule::Inclusion { values, .. }]
+                if values.len() == 2
+                    && matches!(&values[0], Literal::Str { value } if value == "x")
+                    && matches!(&values[1], Literal::Int { value } if *value == 3)
+        ),
+        "expected [\"x\", 3], got: {:?}",
+        rules(&app, "Widget", "kind")
+    );
+}

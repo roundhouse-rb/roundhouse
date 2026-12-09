@@ -1548,8 +1548,9 @@ fn build_methods(
                 && m.name.as_str() == "process_action"
         }) {
             let user_method = methods.remove(user_idx);
-            let wrapped = wrap_user_process_action(&mut methods[dispatcher_at], user_method);
-            methods.insert(dispatcher_at, wrapped);
+            let disp_idx = if user_idx < dispatcher_at { dispatcher_at - 1 } else { dispatcher_at };
+            let wrapped = wrap_user_process_action(&mut methods[disp_idx], user_method);
+            methods.insert(disp_idx, wrapped);
         }
     }
 

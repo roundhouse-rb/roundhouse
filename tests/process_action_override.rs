@@ -142,8 +142,175 @@ end
     );
     assert_eq!(rb.matches("def process_action(").count(), 1, "{rb}");
     assert!(rb.contains("args = [action_name]"), "rest array materialized when body reads it:\n{rb}");
-    assert!(rb.contains("_roundhouse_process_action(action_name)"), "{rb}");
+    assert!(rb.contains("_roundhouse_process_action(args.first)"), "{rb}");
     assert_eq!(rbs.matches("def process_action:").count(), 1, "{rbs}");
+}
+
+#[test]
+fn process_action_rest_capture_optional_defaults_and_splat_forwarding_run_end_to_end() {
+    let files: HashMap<PathBuf, Vec<u8>> = [
+        (
+            PathBuf::from("db/schema.rb"),
+            b"ActiveRecord::Schema.define do\n  create_table \"posts\", force: :cascade do |t|\n    t.string \"body\", null: false\n  end\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/models/post.rb"),
+            b"class Post < ApplicationRecord\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("config/routes.rb"),
+            b"Rails.application.routes.draw do\n  get \"/cap\", to: \"capture#index\"\n  get \"/opt\", to: \"optional_default#index\"\n  get \"/mut\", to: \"mutating_splat#index\"\n  get \"/mut_show\", to: \"mutating_splat#show\"\n  get \"/tail\", to: \"tail_splat#index\"\nend\n".to_vec(),
+        ),
+        // Finding 1: `*action_name` collides with default dispatcher param name `action_name`.
+        (
+            PathBuf::from("app/controllers/capture_controller.rb"),
+            br#"class CaptureController < ActionController::API
+  def index
+    render plain: "captured:#{request.get_header("custom.first")}"
+  end
+
+  private
+
+  def process_action(*action_name)
+    request.set_header("custom.first", action_name.first.to_s)
+    super
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // Finding 2: optional parameter default (`enabled = true`) materialized before body.
+        (
+            PathBuf::from("app/controllers/optional_default_controller.rb"),
+            br#"class OptionalDefaultController < ActionController::API
+  def index
+    render plain: "enabled:#{request.get_header("custom.enabled")}"
+  end
+
+  private
+
+  def process_action(method_name, enabled = true)
+    request.set_header("custom.enabled", enabled.to_s)
+    super
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // Finding 3a: `*args` mutated before explicit `super(*args)` dispatches to new action.
+        (
+            PathBuf::from("app/controllers/mutating_splat_controller.rb"),
+            br#"class MutatingSplatController < ActionController::API
+  def index
+    render plain: "ran:index"
+  end
+
+  def show
+    render plain: "ran:show"
+  end
+
+  private
+
+  def process_action(*args)
+    args[0] = :show
+    super(*args)
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // Finding 3b: `(method_name, *args)` rest does NOT include routed action; `super(*args)` keeps forwarding `method_name`.
+        (
+            PathBuf::from("app/controllers/tail_splat_controller.rb"),
+            br#"class TailSplatController < ActionController::API
+  def index
+    render plain: "tail:index"
+  end
+
+  private
+
+  def process_action(method_name, *args)
+    super(*args)
+  end
+end
+"#
+            .to_vec(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let src_dir = std::env::temp_dir().join(format!("rh_proc_action_edge_src_{}", std::process::id()));
+    let out_dir = std::env::temp_dir().join(format!("rh_proc_action_edge_out_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&src_dir);
+    let _ = std::fs::remove_dir_all(&out_dir);
+    for (rel, bytes) in &files {
+        let full = src_dir.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, bytes).unwrap();
+    }
+
+    let mut app = ingest_app_from_tree(files).expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+
+    let (emitted_res, diags) = roundhouse::emit::diagnostics::scope(|| {
+        roundhouse::project::target_files(&app, &src_dir, roundhouse::project::BuildTarget::Ruby)
+    });
+    let errors: Vec<_> = diags
+        .into_iter()
+        .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(errors.is_empty(), "unexpected emit errors: {errors:?}");
+    let emitted = emitted_res.expect("target_files");
+    roundhouse::project::write_to_dir(&emitted, &out_dir).expect("write_to_dir");
+
+    let script = r##"
+require_relative "runtime/action_controller"
+require_relative "runtime/action_dispatch_request"
+require_relative "app/controllers/capture_controller"
+require_relative "app/controllers/optional_default_controller"
+require_relative "app/controllers/mutating_splat_controller"
+require_relative "app/controllers/tail_splat_controller"
+
+def run(klass, action)
+  c = klass.new
+  c.request = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/" }, {})
+  c.params = {}
+  c.process_action(action)
+  c.response.body
+end
+
+cap = run(CaptureController, :index)
+raise "capture failed: #{cap.inspect}" unless cap == "captured:index"
+
+opt = run(OptionalDefaultController, :index)
+raise "optional default failed: #{opt.inspect}" unless opt == "enabled:true"
+
+mut = run(MutatingSplatController, :index)
+raise "mutating splat failed: #{mut.inspect}" unless mut == "ran:show"
+
+tail = run(TailSplatController, :index)
+raise "tail splat failed: #{tail.inspect}" unless tail == "tail:index"
+
+puts "ALL_EDGE_CASES_OK"
+"##;
+
+    let out = std::process::Command::new("ruby")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&out_dir)
+        .output()
+        .expect("run ruby");
+    let _ = std::fs::remove_dir_all(&src_dir);
+    let _ = std::fs::remove_dir_all(&out_dir);
+    assert!(
+        out.status.success(),
+        "ruby edge-case script failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ALL_EDGE_CASES_OK"));
 }
 
 #[test]

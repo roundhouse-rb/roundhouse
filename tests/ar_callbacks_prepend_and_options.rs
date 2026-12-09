@@ -183,3 +183,33 @@ end
         );
     }
 }
+
+#[test]
+fn condition_lambda_capturing_outer_local_stays_declined() {
+    let source = r#"class CapturedCond < ApplicationRecord
+  enabled = true
+  before_save(if: -> { enabled }) { self.name = "x" }
+  after_save(if: ->(r) { enabled && r.name == "x" }) { self.name = "y" }
+end
+"#;
+    let schema = r#"ActiveRecord::Schema[8.0].define(version: 1) do
+  create_table "captured_conds" do |t|
+    t.string "name"
+  end
+end
+"#;
+    let (_, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", schema)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write("app/models/captured_cond.rb", source)
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    for hook in ["before_save", "after_save"] {
+        assert!(
+            errors.iter().any(|e| e.contains(&format!("`{hook}`"))),
+            "expected `{hook}` with captured outer local in condition lambda to stay declined; got: {errors:#?}"
+        );
+    }
+}

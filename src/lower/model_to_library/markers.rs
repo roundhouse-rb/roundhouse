@@ -2030,13 +2030,69 @@ fn block_callback_on_value(value: &Expr, hook: &str) -> Option<BlockCallbackOn> 
 }
 
 fn block_callback_condition_expr(value: &Expr) -> Option<Expr> {
-    fn has_jump(e: &Expr) -> bool {
-        if matches!(&*e.node, ExprNode::Return { .. } | ExprNode::Next { .. } | ExprNode::Break { .. }) {
-            return true;
+    fn has_escape_or_jump(e: &Expr, bound: &mut Vec<Symbol>) -> bool {
+        match &*e.node {
+            ExprNode::Return { .. }
+            | ExprNode::Next { .. }
+            | ExprNode::Break { .. }
+            | ExprNode::Redo
+            | ExprNode::Retry => return true,
+            ExprNode::Var { name, .. } => return !bound.iter().any(|b| b == name),
+            ExprNode::Assign { target: LValue::Var { .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Var { .. }, .. } => return true,
+            ExprNode::MultiAssign { targets, .. }
+                if targets.iter().any(|t| matches!(t, LValue::Var { .. })) =>
+            {
+                return true;
+            }
+            ExprNode::BeginRescue { rescues, .. }
+                if rescues.iter().any(|r| r.binding.is_some()) =>
+            {
+                return true;
+            }
+            ExprNode::CaseMatch { .. }
+            | ExprNode::MatchPredicate { .. }
+            | ExprNode::MatchRequired { .. }
+            | ExprNode::Let { .. } => return true,
+            ExprNode::Lambda {
+                params,
+                extra_params,
+                rest_param,
+                block_param,
+                block_locals,
+                body,
+                ..
+            } => {
+                for p in extra_params {
+                    if let Some(d) = &p.default
+                        && has_escape_or_jump(d, bound)
+                    {
+                        return true;
+                    }
+                }
+                let mark = bound.len();
+                bound.extend(params.iter().cloned());
+                bound.extend(extra_params.iter().map(|p| p.name.clone()));
+                if let Some(r) = rest_param {
+                    bound.push(r.clone());
+                }
+                if let Some(b) = block_param {
+                    bound.push(b.clone());
+                }
+                bound.extend(block_locals.iter().cloned());
+                let bad = has_escape_or_jump(body, bound);
+                bound.truncate(mark);
+                return bad;
+            }
+            _ => {}
         }
-        let mut found = false;
-        e.node.for_each_child(&mut |c| found = found || has_jump(c));
-        found
+        let mut bad = false;
+        e.node.for_each_child(&mut |c| {
+            if !bad && has_escape_or_jump(c, bound) {
+                bad = true;
+            }
+        });
+        bad
     }
     match &*value.node {
         ExprNode::Lit { value: Literal::Sym { value: method } } => Some(Expr::new(
@@ -2050,11 +2106,17 @@ fn block_callback_condition_expr(value: &Expr) -> Option<Expr> {
             },
         )),
         ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. }
-            if extra_params.is_empty() && !has_jump(body) =>
+            if extra_params.is_empty() =>
         {
             match params.as_slice() {
-                [] => Some(body.clone()),
-                [record] if !rebinds(body, record) => Some(record_as_self(body, record)),
+                [] => {
+                    let mut bound = Vec::new();
+                    (!has_escape_or_jump(body, &mut bound)).then(|| body.clone())
+                }
+                [record] if !rebinds(body, record) => {
+                    let mut bound = vec![record.clone()];
+                    (!has_escape_or_jump(body, &mut bound)).then(|| record_as_self(body, record))
+                }
                 _ => None,
             }
         }

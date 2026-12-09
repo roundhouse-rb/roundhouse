@@ -107,13 +107,21 @@ class ViewHelpersExtTest < Minitest::Test
     assert_equal %(<input type="radio" name="" id="_blue" value="blue">),
                  ViewHelpers.radio_button_tag("", "blue")
 
-    # String "false" in boolean option is truthy in Ruby/Rails; false/nil are falsy.
+    # String "false" and Symbols :false / :FALSE are truthy in Ruby/Rails; false/nil are falsy.
     assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" checked="checked">),
                  ViewHelpers.radio_button_tag(:color, "blue", { checked: "false" })
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" checked="checked">),
+                 ViewHelpers.radio_button_tag(:color, "blue", :false)
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" checked="checked">),
+                 ViewHelpers.radio_button_tag(:color, "blue", :FALSE)
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" checked="checked">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { checked: :false })
     assert_equal %(<input type="radio" name="color" id="color_blue" value="blue">),
                  ViewHelpers.radio_button_tag(:color, "blue", { checked: false })
     assert_equal %(<input type="radio" name="color" id="color_blue" value="blue">),
                  ViewHelpers.radio_button_tag(:color, "blue", { :disabled => true, "disabled" => false })
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" x_y="v">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { " " => "v", "x\"y" => "v" })
   end
   # `capture` answers the block's own value — Rails' `buffer.presence ||
   # value`, and the only half an emitted block can reach (a `concat`

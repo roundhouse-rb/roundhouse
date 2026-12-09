@@ -1727,13 +1727,11 @@ module ActionView
     end
 
     # Ruby falsiness for dynamic attribute/checked values (`nil` and boolean
-    # `false` only; the String `"false"` is truthy). Using a concrete union
-    # parameter keeps `render_attrs` at one read of its untyped value while
-    # preserving Ruby truthiness across all strict targets.
+    # `false` only; `"false"`, `:false`, and `:FALSE` are truthy). Using a
+    # concrete union parameter keeps `render_attrs` at one read of its
+    # untyped value while preserving Ruby truthiness across all strict targets.
     def self.attr_falsy?(val)
-      return true if val.nil?
-      return true if !val.is_a?(String) && val.to_s.downcase == "false"
-      false
+      val.nil? || val.is_a?(FalseClass)
     end
 
     # Shared radio_button_tag dynamic fallback across all targets (Ruby, Spinel,

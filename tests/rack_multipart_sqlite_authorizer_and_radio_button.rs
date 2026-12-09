@@ -311,6 +311,8 @@ class RadiosEdgeController < ApplicationController
     @dyn_empty = ""
     @emoji = "🍎"
     @amt = 1.0
+    @sym_false = :false
+    @sym_upper_false = :FALSE
   end
 end
 "##,
@@ -356,6 +358,12 @@ P:<%= radio_button_tag :color, "🍎" %>|<%= radio_button_tag :color, @emoji %>
 Q:<%= radio_button_tag :color, "blue", Choices.options? %>|<%= radio_button_tag :color, "blue", Choices.checked? %>
 R:<%= radio_button_tag :amount, 1.0 %>|<%= radio_button_tag :amount, @amt %>
 S:<%= radio_button_tag :color, "blue", { :disabled => true, "disabled" => false } %>
+<% sym_false_opts = { checked: :false } %>
+T:<%= radio_button_tag :color, "blue", :false %>|<%= radio_button_tag :color, "blue", @sym_false %>|<%= radio_button_tag :color, "blue", @sym_upper_false %>|<%= radio_button_tag :color, "blue", sym_false_opts %>
+<% weird_opts = { " " => "v", "x\"y" => "v" } %>
+U:<%= radio_button_tag :color, "blue", { " " => "v", "x\"y" => "v" } %>|<%= radio_button_tag :color, "blue", weird_opts %>|<%= radio_button_tag :color, "blue", data: { "x\"y" => "v" } %>
+<% n = 1; s = "blue" %>
+V:<%= radio_button_tag :a, n %>|<%= radio_button_tag :b, s %>
 "##,
         );
 
@@ -427,6 +435,18 @@ raise "literal and dynamic 1.0 float values must match Ruby text: #{r.inspect}" 
 
 s = html[/^S:(.*)/, 1]
 raise "mixed symbol/string duplicate option keys must keep final value: #{s.inspect}" unless s == '<input type="radio" name="color" id="color_blue" value="blue">'
+
+t = html[/^T:(.*)/, 1]
+expected_checked = '<input type="radio" name="color" id="color_blue" value="blue" checked="checked">'
+raise ":false / :FALSE must remain truthy on both inline and fallback paths: #{t.inspect}" unless t == [expected_checked, expected_checked, expected_checked, expected_checked].join("|")
+
+u = html[/^U:(.*)/, 1]
+expected_weird = '<input type="radio" name="color" id="color_blue" value="blue" x_y="v">'
+expected_nested_weird = '<input type="radio" name="color" id="color_blue" value="blue" data-x_y="v">'
+raise "blank/quoted attribute names must match runtime xml_name_escape rules: #{u.inspect}" unless u == [expected_weird, expected_weird, expected_nested_weird].join("|")
+
+v = html[/^V:(.*)/, 1]
+raise "sequential mixed-type radio_button_tag calls failed: #{v.inspect}" unless v == '<input type="radio" name="a" id="a_1" value="1">|<input type="radio" name="b" id="b_blue" value="blue">'
 "##,
     )
     .assert_passes();
@@ -497,7 +517,7 @@ fn dynamic_radio_button_tag_provides_sanitize_to_id_and_fallback_on_rust_and_ts_
             )
             .write(
                 "app/views/radios_rust/show.html.erb",
-                "<% opts = { id: \"custom\" } %>\n<%= radio_button_tag @field, @opt %>\n<%= radio_button_tag :color, @emoji %>\n<%= radio_button_tag :color, \"blue\", opts %>\n",
+                "<% opts = { id: \"custom\" }; n = 1; s = \"blue\" %>\n<%= radio_button_tag @field, @opt %>\n<%= radio_button_tag :color, @emoji %>\n<%= radio_button_tag :color, \"blue\", opts %>\n<%= radio_button_tag :a, n %>\n<%= radio_button_tag :b, s %>\n",
             )
     };
 
@@ -560,6 +580,29 @@ fn dynamic_radio_button_tag_provides_sanitize_to_id_and_fallback_on_rust_and_ts_
         rs_view.contains("serde_json::Value::Object("),
         "expected Rust view to coerce HashMap opts into serde_json::Value::Object:\n{rs_view}"
     );
+    // Sequential radio_button_tag calls in the same render method must mint
+    // distinct temporary names so mixed-type values (i64 then String) never
+    // reuse one Rust binding.
+    let value_temp_decls: Vec<&str> = rs_view
+        .lines()
+        .filter(|l| l.contains("let ") && l.contains("rh_radio_value_"))
+        .collect();
+    assert!(
+        value_temp_decls.len() >= 4,
+        "expected distinct `let rh_radio_value_*` bindings for each dynamic radio value:\n{rs_view}"
+    );
+    let mut distinct_names = std::collections::HashSet::new();
+    for decl in &value_temp_decls {
+        let name = decl
+            .split("rh_radio_value_")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next())
+            .unwrap_or("");
+        assert!(
+            distinct_names.insert(name.to_string()),
+            "duplicate rh_radio_value temp binding `{name}` in same Rust render method:\n{rs_view}"
+        );
+    }
 
     let (tree_ts, errors_ts) = make_ov().emit(BuildTarget::Typescript);
     assert!(errors_ts.is_empty(), "ts emit failed:\n{}", errors_ts.join("\n"));

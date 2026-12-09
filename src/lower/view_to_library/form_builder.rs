@@ -1636,16 +1636,47 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
         _ => unreachable!(),
     };
 
+    fn is_safe_xml_attr_name(name: &str) -> bool {
+        let bytes = name.as_bytes();
+        !bytes.is_empty()
+            && matches!(bytes[0], b'@' | b':' | b'A'..=b'Z' | b'_' | b'a'..=b'z')
+            && bytes[1..].iter().all(|b| {
+                matches!(
+                    b,
+                    b'@' | b':' | b'A'..=b'Z' | b'_' | b'a'..=b'z' | b'.' | b'0'..=b'9' | b'-'
+                )
+            })
+    }
+
+    fn is_safe_xml_attr_tail(name: &str) -> bool {
+        let bytes = name.as_bytes();
+        !bytes.is_empty()
+            && bytes.iter().all(|b| {
+                matches!(
+                    b,
+                    b'@' | b':' | b'A'..=b'Z' | b'_' | b'a'..=b'z' | b'.' | b'0'..=b'9' | b'-'
+                )
+            })
+    }
+
     // Every option key (and nested data:/aria: key) must be a literal Symbol or
-    // String for compile-time lowering; dynamic keys fall back to the runtime helper.
+    // String whose name passes `xml_name_escape` unchanged; dynamic, blank, or
+    // escapable keys fall back to the runtime helper so `render_attrs` omits
+    // blank names and escapes unsafe characters consistently.
     for (k, v) in raw_opts {
         let Some(k_str) = key_of(k) else {
             return fallback_runtime(args, ctx);
         };
+        if !is_safe_xml_attr_name(k_str) {
+            return fallback_runtime(args, ctx);
+        }
         if matches!(k_str, "data" | "aria") {
             match &*v.node {
                 ExprNode::Hash { entries, .. } => {
-                    if entries.iter().any(|(dk, _)| key_of(dk).is_none()) {
+                    if entries
+                        .iter()
+                        .any(|(dk, _)| !key_of(dk).is_some_and(is_safe_xml_attr_tail))
+                    {
                         return fallback_runtime(args, ctx);
                     }
                 }
@@ -1665,19 +1696,17 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
         _ => None,
     };
 
-    let mut used_temps: Vec<String> = Vec::new();
-    let mut fresh = |base: &str| {
-        let mut temp = base.to_string();
-        while ctx.is_local(&temp)
-            || ctx.assigned_locals.contains(&temp)
-            || ctx.nested_assigned_locals.contains(&temp)
-            || used_temps.contains(&temp)
-            || args.iter().any(|e| super::walker::reads_name(e, &temp))
+    let mut fresh = |base: &str| loop {
+        let n = ctx.temp_seq.get() + 1;
+        ctx.temp_seq.set(n);
+        let temp = format!("{base}_{n}");
+        if !ctx.is_local(&temp)
+            && !ctx.assigned_locals.contains(&temp)
+            && !ctx.nested_assigned_locals.contains(&temp)
+            && !args.iter().any(|e| super::walker::reads_name(e, &temp))
         {
-            temp.push('_');
+            return Symbol::from(temp.as_str());
         }
-        used_temps.push(temp.clone());
-        Symbol::from(temp.as_str())
     };
 
     let mut out: Vec<Expr> = Vec::new();

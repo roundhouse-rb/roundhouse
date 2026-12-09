@@ -362,14 +362,14 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
         if let ExprNode::Hash { entries, .. } = &*arg.node {
             return hash_literal_into_value(entries);
         }
-        let unwrapped = match &*arg.node {
-            ExprNode::Send { recv: Some(r), method, args, .. }
-                if method.as_str() == "clone" && args.is_empty() =>
-            {
-                r
+        let mut unwrapped = arg;
+        while let ExprNode::Send { recv: Some(r), method, args, .. } = &*unwrapped.node {
+            if matches!(method.as_str(), "clone" | "dup") && args.is_empty() {
+                unwrapped = r;
+            } else {
+                break;
             }
-            _ => arg,
-        };
+        }
         let already_value_var = matches!(
             &*unwrapped.node,
             ExprNode::Var { name, .. }

@@ -961,6 +961,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         ivar_locals: std::rc::Rc::new(ivar_locals),
         own_flash,
         held_ivars,
+        temp_seq: std::rc::Rc::new(std::cell::Cell::new(0)),
     };
 
     // A partial that receives a form builder as a local re-derives the
@@ -5924,6 +5925,11 @@ pub(super) struct ViewCtx {
     /// these may stand for the ivar a partial it renders reads
     /// (`caller_record_ivar`).
     pub(super) held_ivars: Vec<String>,
+    /// Per-render-method counter for synthetic helper temps (e.g.
+    /// `radio_button_tag` single-eval bindings). Shared via `Rc<Cell>` across
+    /// cloned sub-contexts of the same render method so sequential or nested
+    /// expansions never reuse the same local binding with a different Rust type.
+    pub(super) temp_seq: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 /// The app's html-safe-marked definitions (`App::html_safe_method_defs`)

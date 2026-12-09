@@ -195,3 +195,194 @@ puts "OK"
     run.assert_passes();
     assert_eq!(run.stdout, "OK\n", "stderr:\n{}", run.stderr);
 }
+
+#[test]
+fn class_method_factory_review_regressions_run_under_ruby_overlay() {
+    let run = emit_and_run::empty_app()
+        .write(
+            "app/services/factory_cases.rb",
+            r#"
+class Base
+  ARG = 999
+  class String; end
+
+  def self.setting
+    :default
+  end
+
+  def self.first(val) = Class.new(self) { define_singleton_method(:setting) { val } }
+  def self.second(val) = Class.new(self) { define_singleton_method(:setting) { val } }
+
+  def value
+    self.class.setting
+  end
+
+  def conditional_local(flag)
+    x = self.class.setting if flag
+    x
+  end
+
+  def tail_assign
+    @seen = true
+    x = self.class.setting
+  end
+
+  def seen?
+    @seen == true
+  end
+end
+
+module AlphaVal
+  def self.tag = :alpha
+end
+
+module BetaVal
+  def self.tag = :beta
+end
+
+module Owner
+  ARG = 42
+  One = ::Base.first(AlphaVal)
+  Two = ::Base.second(BetaVal)
+  WithOwnerArg = ::Base.first(ARG)
+  WithRootedString = ::Base.first(::String)
+  DynamicCustom = ::Base.first("custom")
+  Overwritten = ::Base.first(AlphaVal)
+  Overwritten = nil
+end
+
+class ChildOverride < Owner::One
+  def self.setting
+    :child_override
+  end
+end
+
+class PlainChild < Owner::One
+end
+
+module Nest
+  class Base
+    def self.make_top(val) = Class.new(::Base) { define_singleton_method(:setting) { val } }
+  end
+end
+
+module NestOwner
+  FromTop = Nest::Base.make_top(AlphaVal)
+end
+"#,
+        )
+        .run_ruby(
+            r#"
+# 1. Dynamic non-materialized factory call preserved on Ruby.
+raise "dynamic setting" unless Owner::DynamicCustom.setting == "custom"
+raise "dynamic value" unless Owner::DynamicCustom.new.value == "custom"
+
+# 2. Both factories on Base specialize instance dispatch.
+raise "one value" unless Owner::One.new.value == AlphaVal
+raise "two value" unless Owner::Two.new.value == BetaVal
+
+# 3. Plain Base instance keeps its original getter value.
+raise "base value" unless Base.new.value == :default
+
+# 4. Descendant overriding self.setting is not hijacked; plain descendant inherits.
+raise "child override" unless ChildOverride.new.value == :child_override
+raise "plain child" unless PlainChild.new.value == AlphaVal
+
+# 5. Multiple writes to a constant decline materialization and preserve final write.
+raise "overwritten should be nil" unless Owner::Overwritten.nil?
+
+# 6. Class.new(::Base) inside Nest::Base inherits from ::Base, not Nest::Base.
+raise "nest top superclass" unless NestOwner::FromTop.superclass == ::Base
+
+# 7. Constant argument resolves in Owner scope and preserves :: root marker.
+raise "owner arg" unless Owner::WithOwnerArg.new.value == 42
+raise "rooted string" unless Owner::WithRootedString.new.value == ::String
+
+# 8. Conditional local assignment returns nil when condition is false.
+one = Owner::One.new
+raise "cond false" unless one.conditional_local(false).nil?
+raise "cond true" unless one.conditional_local(true) == AlphaVal
+
+# 9. Tail assignment preserves the assigned value instead of dropping the statement.
+raise "tail assign" unless one.tail_assign == AlphaVal
+raise "tail seen" unless one.seen?
+
+puts "ALL_OK"
+"#,
+        );
+    run.assert_passes();
+    assert_eq!(run.stdout, "ALL_OK\n", "stderr:\n{}", run.stderr);
+}
+
+#[test]
+fn class_method_factory_multi_factory_and_base_fallback_on_spinel() {
+    let files: Vec<(&str, &str)> = vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/services/multi.rb",
+            r#"
+class Base
+  def self.setting
+    :default
+  end
+
+  def self.first(val) = Class.new(self) { define_singleton_method(:setting) { val } }
+  def self.second(val) = Class.new(self) { define_singleton_method(:setting) { val } }
+
+  def value
+    self.class.setting
+  end
+end
+
+module A
+  def self.tag = :a
+end
+
+module B
+  def self.tag = :b
+end
+
+module Holder
+  One = Base.first(A)
+  Two = Base.second(B)
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ];
+
+    let tree: HashMap<PathBuf, Vec<u8>> = files
+        .into_iter()
+        .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    let diags = roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Spinel);
+    let errors: Vec<_> = diags
+        .iter()
+        .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "unexpected errors: {errors:#?}");
+
+    let emitted = roundhouse::emit::ruby::emit_library(&app);
+    let base = emitted
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("base.rb"))
+        .expect("base.rb");
+    assert!(
+        base.content.contains("instance_of?(::Holder::One)")
+            && base.content.contains("instance_of?(::Holder::Two)"),
+        "expected exact-class dispatch for both factories:\n{}",
+        base.content
+    );
+    assert!(
+        base.content.contains("self.class.setting"),
+        "expected Base#value fallback to preserve self.class.setting when Base defines it:\n{}",
+        base.content
+    );
+}

@@ -312,6 +312,34 @@ pub(crate) fn is_core_value_constant(name: &str) -> bool {
     core_value_type(name).is_some()
 }
 
+/// Whether `name` is a built-in Ruby core class or module declared in `core_rbs()`.
+pub(crate) fn is_core_runtime_namespace(name: &str) -> bool {
+    matches!(
+        name,
+        "BasicObject"
+            | "Object"
+            | "Module"
+            | "Class"
+            | "Kernel"
+            | "Numeric"
+            | "Integer"
+            | "String"
+            | "Array"
+            | "Hash"
+            | "Symbol"
+            | "Data"
+            | "TrueClass"
+            | "FalseClass"
+            | "NilClass"
+            | "Regexp"
+            | "Exception"
+            | "StandardError"
+            | "LocalJumpError"
+            | "Enumerator"
+    ) || CORE_VALUE_CLASSES.iter().any(|(c, _)| *c == name)
+        || CORE_VALUE_MODULES.iter().any(|m| *m == name)
+}
+
 /// The type of a value constant `core_rbs()` declares (`Math::PI`), for a reference no source document answers.
 pub(crate) fn core_value_constant_type(name: &str) -> Option<Ty> {
     core_value_type(name)

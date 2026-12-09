@@ -857,6 +857,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
             table.remove(name);
         }
     }
+    crate::ingest::class_new_factory::restore_runtime_fallbacks(app, target);
     debug_assert!(
         post_analyze_pass_order_is_sound(),
         "POST_ANALYZE_PASS_ORDER violates a declared runs_after constraint",

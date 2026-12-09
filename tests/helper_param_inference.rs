@@ -5,6 +5,9 @@
 //! stamp writes the discovered signature onto the helper `MethodDef`
 //! so the emitted RBS carries it.
 
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
 use roundhouse::analyze::Analyzer;
 use roundhouse::dialect::View;
 use roundhouse::expr::{Expr, ExprNode, Literal};
@@ -414,4 +417,197 @@ end
         errors.is_empty(),
         "chained `@inbox = inbox = BoardInbox.build` must bind local `inbox` as well as `@inbox`: {errors:?}"
     );
+}
+
+#[test]
+fn chained_class_object_assignment_preserves_class_side_dispatch() {
+    use roundhouse::analyze::{diagnose, Analyzer};
+    use roundhouse::diagnostic::Severity;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let widget = r#"
+class Widget
+  def self.pick
+    "picked"
+  end
+
+  def pick
+    42
+  end
+end
+"#;
+    let probe = r#"
+class WidgetProbe
+  def check
+    @klass = klass = Widget
+    from_class = klass.pick + "!"
+    @inst = inst = Widget.new
+    from_inst = inst.pick + 1
+    [from_class, from_inst]
+  end
+end
+"#;
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/models/widget.rb", widget),
+        ("app/models/widget_probe.rb", probe),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "chained `@klass = klass = Widget` must preserve class-object dispatch and keep instance path separate: {errors:?}"
+    );
+}
+
+#[test]
+fn branch_join_flow_accounts_for_writes_inside_attr_assignment_receiver() {
+    use roundhouse::analyze::Analyzer;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use roundhouse::ty::Ty;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let code = r#"
+class Holder
+  attr_accessor :attr
+end
+
+class FlowProbe
+  def check(c, pair)
+    x = 0
+    if c
+      x = 1
+      (x = Holder.new).attr, *rest = pair
+    end
+    x
+  end
+end
+"#;
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/models/flow_probe.rb", code),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+    let cls = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "FlowProbe")
+        .unwrap();
+    let method = cls.methods.iter().find(|m| m.name.as_str() == "check").unwrap();
+    assert_ne!(
+        method.body.ty.as_ref(),
+        Some(&Ty::Int),
+        "write `(x = Holder.new).attr` inside branch must prevent exporting bare Int for `x`: {:?}",
+        method.body.ty
+    );
+}
+
+#[test]
+fn chained_assignment_bindings_and_post_conditional_flow_run_under_cruby() {
+    let model = r#"
+class BoardInbox
+  def self.build(label)
+    new(label)
+  end
+
+  def initialize(label)
+    @label = label
+  end
+
+  def items
+    [@label, "b"]
+  end
+end
+
+class Widget
+  def self.pick
+    "picked"
+  end
+
+  def pick
+    42
+  end
+end
+"#;
+    let controller = r#"
+class InboxController < ActionController::API
+  def show
+    @inbox = inbox = BoardInbox.build("main")
+    @items = inbox.items
+    if params[:extra].present?
+      @alt = alt = BoardInbox.build("alt")
+    end
+    after_items = alt ? alt.items : []
+    @klass = klass = Widget
+    picked_class = klass.pick + "!"
+    @inst = inst = Widget.new
+    picked_inst = inst.pick + 1
+    render json: {
+      items: @items,
+      after_items: after_items,
+      picked_class: picked_class,
+      picked_inst: picked_inst,
+    }
+  end
+end
+"#;
+    let routes = "Rails.application.routes.draw do\n  get \"/inbox\", to: \"inbox#show\"\nend\n";
+
+    emit_and_run::empty_app()
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::API\nend\n",
+        )
+        .write("app/models/board_inbox.rb", model)
+        .write("app/controllers/inbox_controller.rb", controller)
+        .write("config/routes.rb", routes)
+        .run_ruby(
+            r#"
+require "json"
+def get_inbox(query)
+  status, _h, body = Main.run_rack({
+    "REQUEST_METHOD" => "GET",
+    "PATH_INFO" => "/inbox",
+    "QUERY_STRING" => query,
+    "rack.input" => StringIO.new(""),
+  })
+  raise "expected 200, got #{status}: #{body.join}" unless status == 200
+  JSON.parse(body.join)
+end
+
+plain = get_inbox("")
+raise "plain: #{plain.inspect}" unless plain == {
+  "items" => ["main", "b"],
+  "after_items" => [],
+  "picked_class" => "picked!",
+  "picked_inst" => 43,
+}
+
+extra = get_inbox("extra=1")
+raise "extra: #{extra.inspect}" unless extra == {
+  "items" => ["main", "b"],
+  "after_items" => ["alt", "b"],
+  "picked_class" => "picked!",
+  "picked_inst" => 43,
+}
+"#,
+        )
+        .assert_passes();
 }

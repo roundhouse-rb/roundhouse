@@ -328,9 +328,21 @@ module Turbo
       Broadcasts.record(action: :remove, stream: stream, target: target, html: "", attributes: attributes)
     end
 
+    def self.stream_name_part(part)
+      if part.is_a?(Array)
+        part.map { |item| stream_name_part(item) }.join(":")
+      elsif part.respond_to?(:to_gid_param)
+        part.to_gid_param.to_s
+      elsif part.respond_to?(:to_param)
+        part.to_param.to_s
+      else
+        part.to_s
+      end
+    end
+
     def self.broadcast_refresh_to(*streamables, request_id: nil)
-      stream = streamables.map { |s| s.to_s }.join(":")
-      attrs = request_id.nil? ? "" : %( request-id="#{request_id}")
+      stream = streamables.map { |s| stream_name_part(s) }.join(":")
+      attrs = ActionView::ViewHelpers.tag_attr("request-id", request_id)
       Broadcasts.record(action: :refresh, stream: stream, target: "", html: "", attributes: attrs)
     end
   end

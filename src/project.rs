@@ -10273,9 +10273,10 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // Ported for spinel (`runtime/ruby/rack_utils.rb`), the gem's own on
         // the ruby family; no strict target loads either.
         | "Rack::Utils" | "Rack::BodyProxy"
-        // `runtime/ruby/active_support_ext.rb` ships to the ruby family
-        // and spinel only.
+        // `runtime/ruby/active_support_ext.rb` and `runtime/ruby/active_support_digest.rb`
+        // ship to the ruby family and spinel only.
         | "ActiveSupport::JSON" | "ActiveSupport::Deprecation" | "ActiveSupport::Deprecation::DeprecatedConstantAccessor"
+        | "ActiveSupport::Digest"
         // `runtime/ruby/action_controller/metal.rb`.
         | "ActionController::Metal" | "ActionController::UrlFor" | "ActionController::Redirecting" | "AbstractController::Callbacks"
         | "ActionView::Rendering"
@@ -12356,6 +12357,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool) -> Result<(Vec<(St
         "active_support_configuration_file",
         "hash_deep_merge",
         "security_utils",
+        "active_support_digest",
         "params",
         "action_text",
         "active_storage",

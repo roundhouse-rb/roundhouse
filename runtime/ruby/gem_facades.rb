@@ -548,16 +548,6 @@ module Marcel
       GemFacade.fail!("Marcel::MimeType.for")
       "application/octet-stream"
     end
-
-    def self.for_declared_type(_declared_type)
-      GemFacade.fail!("Marcel::MimeType.for_declared_type")
-      "application/octet-stream"
-    end
-
-    def self.for_extension(_extension)
-      GemFacade.fail!("Marcel::MimeType.for_extension")
-      "application/octet-stream"
-    end
   end
 end
 

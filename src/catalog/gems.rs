@@ -390,8 +390,6 @@ pub const GEM_CATALOG: &[GemClass] = &[
         name: "Marcel::MimeType",
         class_methods: &[
             ("for", GemTy::Str),
-            ("for_declared_type", GemTy::Str),
-            ("for_extension", GemTy::Str),
         ],
         instance_methods: &[],
     },

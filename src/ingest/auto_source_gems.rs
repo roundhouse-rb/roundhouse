@@ -75,8 +75,10 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
         let needed_by_source = from_gem && sourced.iter().any(|s| lock.spec_deps.get(*s).is_some_and(|deps| deps.iter().any(|d| d == gem)));
         match crate::gems::fate_of(gem) {
             GemFate::Unknown if direct || needed_by_source => {}
-            // Not left to its façade: rotp's `ROTP` raises there, so two-factor sign-in failed on Spinel while the installed gem is plain Ruby.
-            GemFate::Modeled if direct && crate::gems::stub_facade_namespaces().contains(&crate::gems::namespace_of(gem)) => {}
+            // Not left to its façade: raising façades like rotp's `ROTP` or marcel's `Marcel`
+            // fail on Spinel while the installed gem is plain Ruby — admit both direct and
+            // sourced-gem transitive dependencies.
+            GemFate::Modeled if (direct || needed_by_source) && crate::gems::stub_facade_namespaces().contains(&crate::gems::namespace_of(gem)) => {}
             // Not Ruby's standard library, gem-packaged or not: the Spinel side supplies that (a package or a port), not the app's tree.
             _ => return,
         }
@@ -423,6 +425,87 @@ mod tests {
             ..App::default()
         };
         assert_eq!(mounted_gems(&app, &lock).into_iter().collect::<Vec<_>>(), ["nokogiri", "solid_queue"]);
+    }
+
+    /// A raising-façade `GemFate::Modeled` gem (such as `marcel`) depended on
+    /// transitively by a sourced gem must be admitted for auto-sourcing even
+    /// when the app does not declare it directly in its Gemfile.
+    #[test]
+    fn transitive_raising_facade_dependency_of_sourced_gem_is_admitted() {
+        struct TransitiveMarcelVfs;
+        impl Vfs for TransitiveMarcelVfs {
+            fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+                self.read_to_string(path).map(String::into_bytes)
+            }
+            fn read_to_string(&self, path: &Path) -> io::Result<String> {
+                match path.to_str() {
+                    Some("/app/.bundle/config") => Ok("---\nBUNDLE_PATH: \"vendor/bundle\"\n".into()),
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems/marcel-1.0.4/lib/marcel.rb") => {
+                        Ok("module Marcel\n  class MimeType\n    def self.for(*); 'text/plain'; end\n  end\nend\n".into())
+                    }
+                    _ => Err(io::ErrorKind::NotFound.into()),
+                }
+            }
+            fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+                match path.to_str() {
+                    Some("/app/vendor/bundle/ruby") => Ok(vec![PathBuf::from("/app/vendor/bundle/ruby/4.0.0")]),
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems") => {
+                        Ok(vec![PathBuf::from("/app/vendor/bundle/ruby/4.0.0/gems/marcel-1.0.4")])
+                    }
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems/marcel-1.0.4/lib") => {
+                        Ok(vec![PathBuf::from("/app/vendor/bundle/ruby/4.0.0/gems/marcel-1.0.4/lib/marcel.rb")])
+                    }
+                    _ => Err(io::ErrorKind::NotFound.into()),
+                }
+            }
+            fn exists(&self, path: &Path) -> bool {
+                self.is_dir(path) || self.read_to_string(path).is_ok()
+            }
+            fn is_dir(&self, path: &Path) -> bool {
+                matches!(
+                    path.to_str(),
+                    Some(
+                        "/app"
+                            | "/app/.bundle"
+                            | "/app/vendor"
+                            | "/app/vendor/bundle"
+                            | "/app/vendor/bundle/ruby"
+                            | "/app/vendor/bundle/ruby/4.0.0"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems/marcel-1.0.4"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems/marcel-1.0.4/lib"
+                    )
+                )
+            }
+            fn is_symlink(&self, _path: &Path) -> bool {
+                false
+            }
+            fn canonical(&self, path: &Path) -> Option<PathBuf> {
+                Some(path.to_path_buf())
+            }
+        }
+
+        let mut lock = crate::gems::Lockfile::parse(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    marcel (1.0.4)\n    wrapper_gem (1.0.0)\n      marcel (~> 1.0)\n\nDEPENDENCIES\n  wrapper_gem\n",
+        );
+        lock.source.push("wrapper_gem".to_string());
+        let app = App {
+            gem_lock: Some(lock),
+            sources: vec![crate::span::SourceFile {
+                path: "/app/.roundhouse/source_gems/wrapper_gem-1.0.0/lib/wrapper_gem.rb".to_string(),
+                text: String::new(),
+            }],
+            file_programs: vec![crate::app::FileProgram {
+                source: "/app/.roundhouse/source_gems/wrapper_gem-1.0.0/lib/wrapper_gem.rb".to_string(),
+                items: vec![crate::app::ProgramItem::Require {
+                    feature: "marcel".to_string(),
+                    relative: false,
+                    span: crate::span::Span::synthetic(),
+                }],
+            }],
+            ..App::default()
+        };
+        assert_eq!(candidates(&app, &TransitiveMarcelVfs, Path::new("/app")), vec!["marcel"]);
     }
 }
 

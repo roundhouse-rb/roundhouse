@@ -2517,10 +2517,10 @@ impl<'a> BodyTyper<'a> {
                         // is the call.
                         if cid == id
                             && !source_here
-                            && let Some(defined) = source_ancestor
+                            && let Some(ref defined) = source_ancestor
                             && let Some(ancestor_ty) = self
                                 .classes()
-                                .get(&defined)
+                                .get(defined)
                                 .and_then(|ancestor| ancestor.class_methods.get(method))
                             && !gradual_array(ancestor_ty)
                         {
@@ -2529,6 +2529,16 @@ impl<'a> BodyTyper<'a> {
                         // Not Time: `TimeWithOffset.at` builds the subclass, which a seed of Time contradicts on Spinel.
                         if cid.0.as_str() == "Time" && cid != id && matches!(ty, Ty::Time) && time_subclass_constructor(method) {
                             return Ty::Class { id: id.clone(), args: args.clone() };
+                        }
+                        if cid == id
+                            && !source_here
+                            && source_ancestor.is_none()
+                            && cid.0.as_str() == "Tempfile"
+                            && matches!(method.as_str(), "create" | "open")
+                            && let Some(ret) = block_ret
+                            && !matches!(ret, Ty::Var { .. })
+                        {
+                            return ret.clone();
                         }
                         return unwrap_fn_ret(&subst(ty));
                     }
@@ -2665,13 +2675,6 @@ impl<'a> BodyTyper<'a> {
                         ]
                         .into(),
                     };
-                }
-                if matches!(method.as_str(), "create" | "open") && id.0.as_str() == "Tempfile" {
-                    if let Some(ret) = block_ret {
-                        if !matches!(ret, Ty::Var { .. }) {
-                            return ret.clone();
-                        }
-                    }
                 }
                 // Module/Class introspection built-ins — fall through
                 // when no user-defined method shadows them. `name` on

@@ -135,7 +135,5 @@ end
 module Marcel
   class MimeType
     def self.for: (?untyped io, ?name: String?, ?extension: String?, ?declared_type: String?) -> String
-    def self.for_declared_type: (String? declared_type) -> String
-    def self.for_extension: (String? extension) -> String
   end
 end

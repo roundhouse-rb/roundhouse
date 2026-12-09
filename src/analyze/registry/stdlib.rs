@@ -321,6 +321,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "ActiveSupport::Digest", &[
         ("hexdigest", Ty::Str),
         ("hash_digest_class", Ty::Untyped),
+        ("hash_digest_class=", Ty::Untyped),
     ], &[]);
     register_stdlib_class(classes, "ActionController::HttpAuthentication::Basic", &[
         ("user_name_and_password", str_arr()),

@@ -2627,8 +2627,11 @@ pub(super) fn eval_block_is_def_only(call: &ruby_prism::CallNode<'_>) -> bool {
     let Some(block) = call.block().and_then(|b| b.as_block_node()) else {
         return false;
     };
+    // An empty block defines nothing: it stays the reflection the call
+    // names (`Gadget.class_eval { }` is no evidence the receiver is left
+    // alone), so only a block with at least one `def` is exempt.
     let stmts = block.body().map(flatten_statements).unwrap_or_default();
-    if !stmts.iter().all(|s| s.as_def_node().is_some()) {
+    if stmts.is_empty() || !stmts.iter().all(|s| s.as_def_node().is_some()) {
         return false;
     }
     struct HasReflection {

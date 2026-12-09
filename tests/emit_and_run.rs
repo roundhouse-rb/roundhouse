@@ -129,6 +129,8 @@ mod splatted_accessor_params;
 mod active_model_superclass;
 #[path = "emit_and_run/arel_nodes.rs"]
 mod arel_nodes;
+#[path = "emit_and_run/destructured_params.rs"]
+mod destructured_params;
 #[path = "emit_and_run/permit_private_writer.rs"]
 mod permit_private_writer;
 #[path = "emit_and_run/database_tasks.rs"]

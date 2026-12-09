@@ -604,7 +604,10 @@ fn ingest_controller_body_item(
             for opt in pn.optionals().iter() {
                 if let Some(op) = opt.as_optional_parameter_node() {
                     let name = Symbol::from(constant_id_str(&op.name()));
-                    let default = ingest_expr(&op.value(), file)?;
+                    let default = super::expr::bind_destructured_locals_in_default(
+                        &pn,
+                        ingest_expr(&op.value(), file)?,
+                    );
                     opt_params.push((name, default));
                 }
             }
@@ -618,7 +621,10 @@ fn ingest_controller_body_item(
                     kw_params.push((Symbol::from(constant_id_str(&req.name())), None));
                 } else if let Some(opt) = kw.as_optional_keyword_parameter_node() {
                     let name = Symbol::from(constant_id_str(&opt.name()));
-                    let default = ingest_expr(&opt.value(), file)?;
+                    let default = super::expr::bind_destructured_locals_in_default(
+                        &pn,
+                        ingest_expr(&opt.value(), file)?,
+                    );
                     kw_params.push((name, Some(default)));
                 }
             }

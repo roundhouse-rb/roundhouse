@@ -4420,6 +4420,119 @@ pub(super) fn destructured_param_temp(req: &Node<'_>) -> Option<Symbol> {
     req.as_multi_target_node().map(|_| nested_temp(req, Span::synthetic()))
 }
 
+fn collect_multi_target_locals(
+    mt: &ruby_prism::MultiTargetNode<'_>,
+    out: &mut std::collections::BTreeSet<Symbol>,
+) {
+    for node in mt.lefts().iter().chain(mt.rights().iter()) {
+        if let Some(rp) = node.as_required_parameter_node() {
+            out.insert(Symbol::from(constant_id_str(&rp.name())));
+        } else if let Some(lv) = node.as_local_variable_target_node() {
+            out.insert(Symbol::from(constant_id_str(&lv.name())));
+        } else if let Some(inner) = node.as_multi_target_node() {
+            collect_multi_target_locals(&inner, out);
+        }
+    }
+    if let Some(rest) = mt.rest() {
+        if let Some(sp) = rest.as_splat_node()
+            && let Some(expr) = sp.expression()
+        {
+            if let Some(rp) = expr.as_required_parameter_node() {
+                out.insert(Symbol::from(constant_id_str(&rp.name())));
+            } else if let Some(lv) = expr.as_local_variable_target_node() {
+                out.insert(Symbol::from(constant_id_str(&lv.name())));
+            }
+        } else if let Some(rp) = rest.as_rest_parameter_node()
+            && let Some(loc) = rp.name()
+            && let Ok(s) = std::str::from_utf8(loc.as_slice())
+        {
+            out.insert(Symbol::from(s));
+        }
+    }
+}
+
+fn collect_referenced_destructured_locals(
+    e: &Expr,
+    destructured: &std::collections::BTreeSet<Symbol>,
+    out: &mut std::collections::BTreeSet<Symbol>,
+) {
+    match &*e.node {
+        ExprNode::Var { name, .. } if destructured.contains(name) => {
+            out.insert(name.clone());
+        }
+        ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. }
+        | ExprNode::OpAssign { target: crate::expr::LValue::Var { name, .. }, .. }
+            if destructured.contains(name) =>
+        {
+            out.insert(name.clone());
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for t in targets {
+                if let crate::expr::LValue::Var { name, .. } = t
+                    && destructured.contains(name)
+                {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        ExprNode::Defined { operand } => {
+            collect_referenced_destructured_locals(operand, destructured, out);
+        }
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| {
+        collect_referenced_destructured_locals(c, destructured, out)
+    });
+}
+
+/// Preserve Ruby's parameter-default scope when a method desugars a
+/// destructured positional parameter (`def f((a, b), c = a)` or `c: a`):
+/// in Ruby, every destructured local exists as a `nil`-initialized local
+/// variable while defaults evaluate, before destructuring runs in the body.
+/// Replacing `(a, b)` with `__mt_N` removes `a` from the signature, so a
+/// default reading `a` would otherwise raise `NameError`. Prepending a dead
+/// `a = nil if false` inside the default declares the Ruby local without
+/// clobbering any earlier default's assignment or changing runtime order.
+pub(super) fn bind_destructured_locals_in_default(
+    pn: &ruby_prism::ParametersNode<'_>,
+    default: Expr,
+) -> Expr {
+    let mut destructured = std::collections::BTreeSet::new();
+    for req in pn.requireds().iter().chain(pn.posts().iter()) {
+        if let Some(mt) = req.as_multi_target_node() {
+            collect_multi_target_locals(&mt, &mut destructured);
+        }
+    }
+    if destructured.is_empty() {
+        return default;
+    }
+    let mut referenced = std::collections::BTreeSet::new();
+    collect_referenced_destructured_locals(&default, &destructured, &mut referenced);
+    if referenced.is_empty() {
+        return default;
+    }
+    let span = default.span;
+    let mut exprs: Vec<Expr> = Vec::with_capacity(referenced.len() + 1);
+    for name in referenced {
+        exprs.push(Expr::new(
+            span,
+            ExprNode::If {
+                cond: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),
+                then_branch: Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name },
+                        value: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                    },
+                ),
+                else_branch: Expr::new(span, ExprNode::Seq { exprs: vec![] }),
+            },
+        ));
+    }
+    exprs.push(default);
+    Expr::new(span, ExprNode::Seq { exprs })
+}
+
 /// Prepend destructuring assignments for any `MultiTargetNode` positional
 /// parameters (`def f((a, b, c))`) ahead of a method body, mirroring
 /// `destructure_block_params`.

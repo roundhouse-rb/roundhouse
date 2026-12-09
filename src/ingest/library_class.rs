@@ -6361,6 +6361,13 @@ pub(super) fn ingest_library_method_with_keywords(
     use crate::dialect::{MethodDef, MethodReceiver};
 
     let formals = super::forwarding::parse(def);
+    // The forwarded `*` is a named rest on library methods: compute the
+    // effective support decision once so positional destructuring temporaries
+    // and body unpacking stay in sync with `unsupported_formals`.
+    let unsupported_formals = match formals.unsupported {
+        Some(crate::dialect::UnsupportedFormal::AnonymousRest) if formals.forwarded_rest_name.is_some() => None,
+        other => other,
+    };
     let name = Symbol::from(constant_id_str(&def.name()));
     let receiver = if def.receiver().is_some() {
         MethodReceiver::Class
@@ -6379,7 +6386,7 @@ pub(super) fn ingest_library_method_with_keywords(
         for req in pn.requireds().iter() {
             if let Some(rp) = req.as_required_parameter_node() {
                 params.push(Param::positional(Symbol::from(constant_id_str(&rp.name()))));
-            } else if formals.unsupported.is_none()
+            } else if unsupported_formals.is_none()
                 && let Some(tmp) = super::expr::destructured_param_temp(&req)
             {
                 params.push(Param::positional(tmp));
@@ -6395,7 +6402,10 @@ pub(super) fn ingest_library_method_with_keywords(
                 // omitting `opts` see `undefined`, breaking
                 // downstream `Object.entries(opts)` /
                 // `opts.merge(...)` chains in framework code.
-                let default = ingest_expr(&op.value(), file)?;
+                let mut default = ingest_expr(&op.value(), file)?;
+                if unsupported_formals.is_none() {
+                    default = super::expr::bind_destructured_locals_in_default(&pn, default);
+                }
                 params.push(Param::with_default(name, default));
             }
         }
@@ -6415,7 +6425,7 @@ pub(super) fn ingest_library_method_with_keywords(
         for post in pn.posts().iter() {
             if let Some(pp) = post.as_required_parameter_node() {
                 params.push(Param::positional(Symbol::from(constant_id_str(&pp.name()))));
-            } else if formals.unsupported.is_none()
+            } else if unsupported_formals.is_none()
                 && let Some(tmp) = super::expr::destructured_param_temp(&post)
             {
                 params.push(Param::positional(tmp));
@@ -6482,7 +6492,10 @@ pub(super) fn ingest_library_method_with_keywords(
                     // status: :found)` is the load-bearing case —
                     // without the default, every redirect loses
                     // its 302 status and the test client sees 200.
-                    let default = ingest_expr(&okp.value(), file)?;
+                    let mut default = ingest_expr(&okp.value(), file)?;
+                    if unsupported_formals.is_none() {
+                        default = super::expr::bind_destructured_locals_in_default(&pn, default);
+                    }
                     params.push(if keeps_keywords {
                         Param::keyword(Symbol::from(s), Some(default))
                     } else {
@@ -6566,18 +6579,13 @@ pub(super) fn ingest_library_method_with_keywords(
         None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
     };
     let body = match def.parameters() {
-        Some(pn) if formals.unsupported.is_none() => {
+        Some(pn) if unsupported_formals.is_none() => {
             super::expr::destructure_method_params(&pn, body, file)?
         }
         _ => body,
     };
 
     params.extend(formals.anonymous.map(super::forwarding::AnonymousFormal::into_param));
-    // The forwarded `*` is a named rest now: nothing about it is refused.
-    let unsupported_formals = match formals.unsupported {
-        Some(crate::dialect::UnsupportedFormal::AnonymousRest) if formals.forwarded_rest_name.is_some() => None,
-        other => other,
-    };
 
     Ok(MethodDef {
         name_span: super::util::def_name_span(def, file),

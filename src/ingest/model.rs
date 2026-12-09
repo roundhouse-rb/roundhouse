@@ -3755,7 +3755,10 @@ pub(super) fn ingest_method(
         }
         for opt in pn.optionals().iter() {
             if let Some(op) = opt.as_optional_parameter_node() {
-                let default = ingest_expr(&op.value(), file)?;
+                let mut default = ingest_expr(&op.value(), file)?;
+                if formals.unsupported.is_none() {
+                    default = super::expr::bind_destructured_locals_in_default(&pn, default);
+                }
                 params.push(crate::dialect::Param::with_default(
                     Symbol::from(constant_id_str(&op.name())),
                     default,
@@ -3794,7 +3797,10 @@ pub(super) fn ingest_method(
         // `for_user` — an ArgumentError at every kwarg call site.
         for kw in pn.keywords().iter() {
             if let Some(okw) = kw.as_optional_keyword_parameter_node() {
-                let default = ingest_expr(&okw.value(), file)?;
+                let mut default = ingest_expr(&okw.value(), file)?;
+                if formals.unsupported.is_none() {
+                    default = super::expr::bind_destructured_locals_in_default(&pn, default);
+                }
                 params.push(crate::dialect::Param::keyword(
                     Symbol::from(constant_id_str(&okw.name())),
                     Some(default),

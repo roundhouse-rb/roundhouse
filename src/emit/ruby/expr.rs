@@ -635,7 +635,11 @@ fn emit_node(n: &ExprNode) -> String {
         ExprNode::KeywordSplat { value } => format!("**{}", paren_multiline(emit_arg(value))),
         ExprNode::MultiAssign { targets, value } => {
             let lhs: Vec<String> = targets.iter().map(emit_lvalue).collect();
-            format!("{} = {}", lhs.join(", "), emit_expr(value))
+            if lhs.len() == 1 {
+                format!("{}, = {}", lhs[0], emit_expr(value))
+            } else {
+                format!("{} = {}", lhs.join(", "), emit_expr(value))
+            }
         }
         ExprNode::While { cond, body, until_form } => {
             let kw = if *until_form { "until" } else { "while" };

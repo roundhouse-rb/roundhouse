@@ -4090,8 +4090,26 @@ impl Analyzer {
                 // its `render :show` to a private helper (`github_failure` →
                 // `render_listing` → `render :show`) still feeds the ivars it
                 // assigns into that template. Walk same-controller and
-                // inherited helper bodies via cycle-safe BFS (depth-bounded).
+                // inherited helper bodies via cycle-safe BFS (depth-bounded),
+                // restricted to receiverless and explicit-`self` instance calls
+                // so class-side calls (`self.class.audit`, `Ctrl.audit`) are
+                // excluded and inherited helpers dispatching `self.helper`
+                // resolve in the child controller's context.
                 {
+                    fn collect_self_instance_calls(e: &Expr, out: &mut Vec<Symbol>) {
+                        if let ExprNode::Send { recv, method, .. } = &*e.node {
+                            let on_self_instance = match recv {
+                                None => true,
+                                Some(r) => matches!(&*r.node, ExprNode::SelfRef),
+                            };
+                            if on_self_instance {
+                                out.push(method.clone());
+                            }
+                        }
+                        e.node
+                            .for_each_child(&mut |c| collect_self_instance_calls(c, out));
+                    }
+
                     const MAX_RENDER_HELPER_DEPTH: usize = 8;
                     let own_bodies: HashMap<Symbol, &Expr> = controller
                         .actions()
@@ -4099,35 +4117,27 @@ impl Analyzer {
                         .collect();
                     let mut visited: BTreeSet<Symbol> = BTreeSet::new();
                     visited.insert(action.name.clone());
-                    let mut queue: std::collections::VecDeque<(&Expr, &ClassId, usize)> =
+                    let mut queue: std::collections::VecDeque<(&Expr, usize)> =
                         std::collections::VecDeque::new();
-                    queue.push_back((&action.body, &ctrl_name, 0));
+                    queue.push_back((&action.body, 0));
                     let mut helper_targets: Vec<Symbol> = Vec::new();
-                    while let Some((body, owner, depth)) = queue.pop_front() {
+                    while let Some((body, depth)) = queue.pop_front() {
                         if depth >= MAX_RENDER_HELPER_DEPTH {
                             continue;
                         }
-                        let mut sites: Vec<SendSite> = Vec::new();
-                        self.collect_send_sites(
-                            body,
-                            Some(owner),
-                            false,
-                            &HashMap::default(),
-                            &[],
-                            &mut sites,
-                        );
-                        for (class_id, method, _, _, _) in sites {
-                            if class_id != *owner || !visited.insert(method.clone()) {
+                        let mut calls: Vec<Symbol> = Vec::new();
+                        collect_self_instance_calls(body, &mut calls);
+                        for method in calls {
+                            if !visited.insert(method.clone()) {
                                 continue;
                             }
-                            let next = if let Some(callee) = own_bodies.get(&method).copied() {
-                                Some((callee, &ctrl_name))
-                            } else {
-                                chained_bodies.get(&method).copied().map(|callee| (callee, owner))
-                            };
-                            if let Some((callee_body, callee_owner)) = next {
+                            let next = own_bodies
+                                .get(&method)
+                                .copied()
+                                .or_else(|| chained_bodies.get(&method).copied());
+                            if let Some(callee_body) = next {
                                 collect_action_render_views(callee_body, &prefix, &mut helper_targets);
-                                queue.push_back((callee_body, callee_owner, depth + 1));
+                                queue.push_back((callee_body, depth + 1));
                             }
                         }
                     }

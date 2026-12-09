@@ -204,3 +204,107 @@ end
         "expected @cred_failure and @cred_typed to seed site_editor/show and _form"
     );
 }
+
+#[test]
+fn class_side_calls_do_not_contaminate_instance_helper_render_views() {
+    let app = app_from_files(&[
+        (
+            "config/routes.rb",
+            r#"
+Rails.application.routes.draw do
+  get "/items/details", to: "items#details"
+  post "/items/ping", to: "items#ping"
+end
+"#,
+        ),
+        (
+            "app/controllers/items_controller.rb",
+            r#"
+class ItemsController < ApplicationController
+  def details
+    @payload = "ok"
+    audit
+  end
+
+  def ping
+    @payload = 1
+    self.class.audit
+    head :ok
+  end
+
+  private
+
+  def audit
+    render :details
+  end
+end
+"#,
+        ),
+        (
+            "app/views/items/details.html.erb",
+            r#"<%= @payload.upcase %>"#,
+        ),
+    ]);
+
+    let view = app
+        .views
+        .iter()
+        .find(|v| v.name.as_str() == "items/details")
+        .expect("items/details view");
+    let view_debug = format!("{:#?}", view.body);
+    assert!(
+        !view_debug.contains("Int"),
+        "expected self.class.audit in ping not to contaminate items/details @payload with Int:\n{view_debug}"
+    );
+}
+
+#[test]
+fn inherited_helper_explicit_self_call_seeds_child_render_view() {
+    let app = app_from_files(&[
+        (
+            "config/routes.rb",
+            r#"
+Rails.application.routes.draw do
+  get "/child/details", to: "child#show"
+end
+"#,
+        ),
+        (
+            "app/controllers/base_pages_controller.rb",
+            r#"
+class BasePagesController < ApplicationController
+  private
+
+  def delegate_render
+    self.finish_page
+  end
+
+  def finish_page
+    render :details
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/child_controller.rb",
+            r#"
+class ChildController < BasePagesController
+  def show
+    @notice = "hello"
+    delegate_render
+  end
+end
+"#,
+        ),
+        (
+            "app/views/child/details.html.erb",
+            r#"<%= @notice %>"#,
+        ),
+    ]);
+
+    assert_eq!(
+        ivar_unresolved_names(&app),
+        Vec::<String>::new(),
+        "expected inherited helper calling self.finish_page to seed child/details with @notice"
+    );
+}

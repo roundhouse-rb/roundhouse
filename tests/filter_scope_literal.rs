@@ -492,3 +492,124 @@ fn rooted_owner_qualified_compound_and_mutated_scope_constants_behave_soundly() 
     );
     assert!(err.contains("`before_action` `only:`"), "{err}");
 }
+
+#[test]
+fn append_and_prepend_callback_aliases_preserve_unfrozen_constant_scopes() {
+    let body = r#"
+  ACTIONS = %i[show]
+
+  append_before_action :reject1, only: ACTIONS
+  append_after_action :log_it, only: ACTIONS
+  append_around_action :wrap1, only: ACTIONS
+  prepend_around_action :wrap2, only: ACTIONS
+  before_action :reject2, only: ACTIONS
+
+  def reject1; head :unauthorized; end
+  def reject2; head :unauthorized; end
+  def log_it; end
+  def wrap1; yield; end
+  def wrap2; yield; end
+"#;
+    let fs = filters(body);
+    assert_eq!(fs.len(), 5, "{fs:#?}");
+    for f in &fs {
+        assert_eq!(
+            f.only.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            vec!["show"],
+            "{f:#?}"
+        );
+    }
+}
+
+#[test]
+fn request_time_filter_block_bodies_do_not_invalidate_class_body_constants() {
+    let body = r#"
+  ACTIONS = %i[show]
+
+  before_action only: ACTIONS do
+    ACTIONS.clear
+  end
+  around_action only: ACTIONS do |_controller, block|
+    ACTIONS.clear
+    block.call
+  end
+  before_action :reject, only: ACTIONS, if: proc { ACTIONS.clear }
+  rate_limit to: 2, within: 1.minute, only: ACTIONS
+
+  def reject; head :unauthorized; end
+"#;
+    let fs = filters(body);
+    // 1 lowered around_action block + 1 named before_action + 1 expanded rate_limit.
+    assert_eq!(fs.len(), 3, "{fs:#?}");
+    for f in &fs {
+        assert_eq!(
+            f.only.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            vec!["show"],
+            "{f:#?}"
+        );
+    }
+
+    // Class-body-time blocks (such as `with_options` or `1.times`) DO execute
+    // during class definition and must still invalidate mutated/rebound constants.
+    for body in [
+        "  ACTIONS = %i[show]\n  1.times { ACTIONS.clear }\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+        "  ACTIONS = %i[show].freeze\n  1.times { ACTIONS = %i[index].freeze }\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+    ] {
+        let err = strict_error(body);
+        assert!(err.contains("`before_action` `only:`"), "{body}\n=> {err}");
+    }
+
+    // In survey mode (where a non-composable `with_options` falls through as
+    // Unknown), mutations or constant writes inside `with_options` still
+    // invalidate `ACTIONS` for later filters and IR passes.
+    for body in [
+        "  ACTIONS = %i[show]\n  with_options only: ACTIONS do\n    ACTIONS.clear\n  end\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+        "  ACTIONS = %i[show].freeze\n  with_options only: ACTIONS do\n    ACTIONS = %i[index].freeze\n  end\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+    ] {
+        let gaps = survey_gaps(body);
+        assert!(
+            gaps.iter().any(|g| g.contains("`before_action` `only:`")),
+            "{body}\n=> {gaps:#?}"
+        );
+    }
+}
+
+#[test]
+fn conditional_and_composite_constant_writes_invalidate_prior_bindings_in_prism_and_ir() {
+    for body in [
+        "  ACTIONS = %i[show].freeze\n  if true\n    ACTIONS = %i[index].freeze\n  end\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+        "  ACTIONS = %i[show].freeze\n  if true\n    WidgetsController::ACTIONS = %i[index].freeze\n  end\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+        "  ACTIONS = %i[show].freeze\n  if true\n    ACTIONS, OTHER = %i[index].freeze, %i[show].freeze\n  end\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+        "  ACTIONS = %i[show].freeze\n  if true\n    ACTIONS ||= %i[index].freeze\n  end\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+    ] {
+        let err = strict_error(body);
+        assert!(
+            err.contains("`before_action` `only:`"),
+            "Prism path should refuse conditionally reassigned constant:\n{body}\n=> {err}"
+        );
+    }
+
+    // IR path (`rate_limit` walking `Controller.body`): conditional reassignment
+    // must invalidate `ACTIONS` rather than reusing the stale `[:show]` binding.
+    for body in [
+        "  ACTIONS = %i[show].freeze\n  if true\n    ACTIONS = %i[index].freeze\n  end\n  rate_limit to: 2, within: 1.minute, only: ACTIONS\n",
+        "  ACTIONS = %i[show].freeze\n  if true\n    WidgetsController::ACTIONS = %i[index].freeze\n  end\n  rate_limit to: 2, within: 1.minute, only: ACTIONS\n",
+        "  ACTIONS = %i[show]\n  1.times { ACTIONS.clear }\n  rate_limit to: 2, within: 1.minute, only: ACTIONS\n",
+    ] {
+        let fs = filters(body);
+        assert!(
+            fs.is_empty(),
+            "IR path must not expand `rate_limit` with stale constant binding:\n{body}\n=> {fs:#?}"
+        );
+    }
+
+    // Writing to another class's constant inside a conditional does NOT
+    // invalidate this controller's own `ACTIONS`.
+    let other_const = filters(
+        "  ACTIONS = %i[show].freeze\n  if true\n    OtherController::ACTIONS = %i[index].freeze\n  end\n  before_action :reject, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+    );
+    assert_eq!(
+        other_const[0].only.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        vec!["show"],
+    );
+}

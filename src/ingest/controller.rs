@@ -784,6 +784,10 @@ const PURE_SCOPE_CONTROLLER_MACROS: &[&str] = &[
     "after_action",
     "around_action",
     "prepend_before_action",
+    "append_before_action",
+    "append_after_action",
+    "append_around_action",
+    "prepend_around_action",
     "skip_before_action",
     "skip_after_action",
     "skip_around_action",
@@ -800,6 +804,26 @@ const PURE_SCOPE_CONTROLLER_MACROS: &[&str] = &[
     "extend",
     "prepend",
     "alias_method",
+];
+
+/// Calls whose attached `do ... end` / `{ ... }` block executes later
+/// (per-request or when called) rather than during class-body evaluation.
+/// Matches the `LambdaNode` exclusion while still visiting class-body-time
+/// blocks such as `with_options`.
+const DEFERRED_BLOCK_MACROS: &[&str] = &[
+    "before_action",
+    "after_action",
+    "around_action",
+    "prepend_before_action",
+    "append_before_action",
+    "append_after_action",
+    "append_around_action",
+    "prepend_around_action",
+    "skip_before_action",
+    "skip_after_action",
+    "skip_around_action",
+    "proc",
+    "lambda",
 ];
 
 fn prism_const_path(node: &Node<'_>) -> Option<Vec<Symbol>> {
@@ -886,54 +910,151 @@ fn resolve_prism_scope_binding(
     None
 }
 
-fn invalidate_prism_mutable_refs(node: &Node<'_>, consts: &mut ScopeConsts) {
-    struct Invalidate<'a> {
-        consts: &'a mut ScopeConsts,
+fn is_deferred_block_call(node: &ruby_prism::CallNode<'_>) -> bool {
+    node.receiver().is_none()
+        && DEFERRED_BLOCK_MACROS.contains(&constant_id_str(&node.name()))
+        && node.block().as_ref().is_some_and(|b| b.as_block_node().is_some())
+}
+
+fn is_pure_scope_macro_call(node: &ruby_prism::CallNode<'_>) -> bool {
+    node.receiver().is_none() && PURE_SCOPE_CONTROLLER_MACROS.contains(&constant_id_str(&node.name()))
+}
+
+fn is_freeze_call(node: &ruby_prism::CallNode<'_>) -> bool {
+    node.receiver().is_some()
+        && constant_id_str(&node.name()) == "freeze"
+        && node.arguments().is_none()
+        && node.block().is_none()
+}
+
+struct PrismScopeInvalidator<'a> {
+    consts: &'a mut ScopeConsts,
+    /// `true` for arbitrary/composite statements and non-pure calls (any owned
+    /// constant read invalidates mutable array bindings); `false` inside pure
+    /// controller macros (`before_action`, `with_options`, `rate_limit`, ...)
+    /// so bare constant arguments stay valid while nested non-pure calls still
+    /// switch to `true` and owned constant writes always remove the binding.
+    invalidate_reads: bool,
+}
+
+impl PrismScopeInvalidator<'_> {
+    fn remove_own_path(&mut self, node: &Node<'_>) {
+        if let Some(path) = prism_const_path(node)
+            && let Some(name) = own_const_name(&path, self.consts.owner.as_ref()).cloned()
+        {
+            self.consts.remove(&name);
+        }
     }
-    impl<'pr> ruby_prism::Visit<'pr> for Invalidate<'_> {
-        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
-        fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {}
-        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
-        fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
-        fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for PrismScopeInvalidator<'_> {
+    fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
+    fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {}
+    fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
+    fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
+
+    fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+        if self.invalidate_reads {
             let name = Symbol::from(constant_id_str(&node.name()));
             self.consts.invalidate_if_mutable(&name);
         }
-        fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
+    }
+
+    fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
+        if self.invalidate_reads {
             let n = node.as_node();
             if let Some(path) = prism_const_path(&n)
                 && let Some(name) = own_const_name(&path, self.consts.owner.as_ref()).cloned()
             {
                 self.consts.invalidate_if_mutable(&name);
             }
-            ruby_prism::visit_constant_path_node(self, node);
         }
+        ruby_prism::visit_constant_path_node(self, node);
     }
-    let mut visitor = Invalidate { consts };
+
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        if is_deferred_block_call(node) {
+            if let Some(args) = node.arguments() {
+                ruby_prism::Visit::visit(self, &args.as_node());
+            }
+            return;
+        }
+        if !self.invalidate_reads && !is_pure_scope_macro_call(node) && !is_freeze_call(node) {
+            invalidate_prism_mutable_refs(&node.as_node(), self.consts);
+            return;
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+
+    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        self.consts.remove(&Symbol::from(constant_id_str(&node.name())));
+        ruby_prism::visit_constant_write_node(self, node);
+    }
+
+    fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
+        self.consts.remove(&Symbol::from(constant_id_str(&node.name())));
+        ruby_prism::visit_constant_or_write_node(self, node);
+    }
+
+    fn visit_constant_and_write_node(&mut self, node: &ruby_prism::ConstantAndWriteNode<'pr>) {
+        self.consts.remove(&Symbol::from(constant_id_str(&node.name())));
+        ruby_prism::visit_constant_and_write_node(self, node);
+    }
+
+    fn visit_constant_operator_write_node(
+        &mut self,
+        node: &ruby_prism::ConstantOperatorWriteNode<'pr>,
+    ) {
+        self.consts.remove(&Symbol::from(constant_id_str(&node.name())));
+        ruby_prism::visit_constant_operator_write_node(self, node);
+    }
+
+    fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
+        self.consts.remove(&Symbol::from(constant_id_str(&node.name())));
+    }
+
+    fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+        self.remove_own_path(&node.target().as_node());
+        ruby_prism::visit_constant_path_write_node(self, node);
+    }
+
+    fn visit_constant_path_or_write_node(
+        &mut self,
+        node: &ruby_prism::ConstantPathOrWriteNode<'pr>,
+    ) {
+        self.remove_own_path(&node.target().as_node());
+        ruby_prism::visit_constant_path_or_write_node(self, node);
+    }
+
+    fn visit_constant_path_and_write_node(
+        &mut self,
+        node: &ruby_prism::ConstantPathAndWriteNode<'pr>,
+    ) {
+        self.remove_own_path(&node.target().as_node());
+        ruby_prism::visit_constant_path_and_write_node(self, node);
+    }
+
+    fn visit_constant_path_operator_write_node(
+        &mut self,
+        node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>,
+    ) {
+        self.remove_own_path(&node.target().as_node());
+        ruby_prism::visit_constant_path_operator_write_node(self, node);
+    }
+
+    fn visit_constant_path_target_node(&mut self, node: &ruby_prism::ConstantPathTargetNode<'pr>) {
+        self.remove_own_path(&node.as_node());
+        ruby_prism::visit_constant_path_target_node(self, node);
+    }
+}
+
+fn invalidate_prism_mutable_refs(node: &Node<'_>, consts: &mut ScopeConsts) {
+    let mut visitor = PrismScopeInvalidator { consts, invalidate_reads: true };
     ruby_prism::Visit::visit(&mut visitor, node);
 }
 
 fn invalidate_prism_call_receivers(node: &Node<'_>, consts: &mut ScopeConsts) {
-    struct MutCall<'a> {
-        consts: &'a mut ScopeConsts,
-    }
-    impl<'pr> ruby_prism::Visit<'pr> for MutCall<'_> {
-        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
-        fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {}
-        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
-        fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
-        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-            if let Some(recv) = node.receiver()
-                && constant_id_str(&node.name()) != "freeze"
-                && let Some(path) = prism_const_path(&recv)
-                && let Some(name) = own_const_name(&path, self.consts.owner.as_ref()).cloned()
-            {
-                self.consts.invalidate_if_mutable(&name);
-            }
-            ruby_prism::visit_call_node(self, node);
-        }
-    }
-    let mut visitor = MutCall { consts };
+    let mut visitor = PrismScopeInvalidator { consts, invalidate_reads: false };
     ruby_prism::Visit::visit(&mut visitor, node);
 }
 
@@ -941,7 +1062,8 @@ fn invalidate_prism_call_receivers(node: &Node<'_>, consts: &mut ScopeConsts) {
 /// statements are scanned in source order:
 /// - plain `NAME = rhs` and same-owner `Owner::NAME = rhs` update on static RHS
 ///   and remove on dynamic RHS;
-/// - compound writes (`||=`, `&&=`, `+=`, multi-assign) invalidate targets;
+/// - compound writes (`||=`, `&&=`, `+=`, multi-assign) and constant writes
+///   inside conditional/composite statements invalidate owned targets;
 /// - arbitrary statements referencing an unfrozen array constant (or any of its
 ///   aliases) invalidate that mutable group so later filters never read stale
 ///   entries after in-place mutations (`ACTIONS << :x`, `ALIAS.push(:x)`).
@@ -990,61 +1112,6 @@ fn record_prism_scope_const(stmt: &Node<'_>, consts: &mut ScopeConsts) {
         }
         return;
     }
-    if let Some(w) = stmt.as_constant_or_write_node() {
-        consts.remove(&Symbol::from(constant_id_str(&w.name())));
-        invalidate_prism_mutable_refs(&w.value(), consts);
-        return;
-    }
-    if let Some(w) = stmt.as_constant_and_write_node() {
-        consts.remove(&Symbol::from(constant_id_str(&w.name())));
-        invalidate_prism_mutable_refs(&w.value(), consts);
-        return;
-    }
-    if let Some(w) = stmt.as_constant_operator_write_node() {
-        consts.remove(&Symbol::from(constant_id_str(&w.name())));
-        invalidate_prism_mutable_refs(&w.value(), consts);
-        return;
-    }
-    if let Some(w) = stmt.as_constant_path_or_write_node() {
-        if let Some(path) = prism_const_path(&w.target().as_node())
-            && let Some(name) = own_const_name(&path, consts.owner.as_ref()).cloned()
-        {
-            consts.remove(&name);
-        }
-        invalidate_prism_mutable_refs(&w.value(), consts);
-        return;
-    }
-    if let Some(w) = stmt.as_constant_path_and_write_node() {
-        if let Some(path) = prism_const_path(&w.target().as_node())
-            && let Some(name) = own_const_name(&path, consts.owner.as_ref()).cloned()
-        {
-            consts.remove(&name);
-        }
-        invalidate_prism_mutable_refs(&w.value(), consts);
-        return;
-    }
-    if let Some(w) = stmt.as_constant_path_operator_write_node() {
-        if let Some(path) = prism_const_path(&w.target().as_node())
-            && let Some(name) = own_const_name(&path, consts.owner.as_ref()).cloned()
-        {
-            consts.remove(&name);
-        }
-        invalidate_prism_mutable_refs(&w.value(), consts);
-        return;
-    }
-    if let Some(multi) = stmt.as_multi_write_node() {
-        for target in multi.lefts().iter().chain(multi.rights().iter()) {
-            if let Some(c) = target.as_constant_target_node() {
-                consts.remove(&Symbol::from(constant_id_str(&c.name())));
-            } else if let Some(path) = prism_const_path(&target)
-                && let Some(name) = own_const_name(&path, consts.owner.as_ref()).cloned()
-            {
-                consts.remove(&name);
-            }
-        }
-        invalidate_prism_mutable_refs(&multi.value(), consts);
-        return;
-    }
     if stmt.as_def_node().is_some()
         || stmt.as_class_node().is_some()
         || stmt.as_module_node().is_some()
@@ -1053,8 +1120,7 @@ fn record_prism_scope_const(stmt: &Node<'_>, consts: &mut ScopeConsts) {
         return;
     }
     if let Some(call) = stmt.as_call_node()
-        && call.receiver().is_none()
-        && PURE_SCOPE_CONTROLLER_MACROS.contains(&constant_id_str(&call.name()))
+        && is_pure_scope_macro_call(&call)
     {
         invalidate_prism_call_receivers(stmt, consts);
         return;
@@ -1133,32 +1199,88 @@ fn resolve_expr_scope_binding(
     }
 }
 
-fn invalidate_expr_mutable_refs(expr: &Expr, owner: Option<&ClassId>, consts: &mut ScopeConsts) {
+fn invalidate_expr_const_target(
+    target: &LValue,
+    owner: Option<&ClassId>,
+    consts: &mut ScopeConsts,
+) {
+    if let LValue::Const { path } = target
+        && let Some(name) = own_const_name(path, owner.or(consts.owner.as_ref())).cloned()
+    {
+        consts.remove(&name);
+    }
+}
+
+fn is_deferred_block_expr_call(
+    recv: &Option<Expr>,
+    method: &Symbol,
+    block: &Option<Expr>,
+) -> bool {
+    recv.is_none()
+        && DEFERRED_BLOCK_MACROS.contains(&method.as_str())
+        && block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. }))
+}
+
+fn invalidate_expr_scope_refs(
+    expr: &Expr,
+    owner: Option<&ClassId>,
+    consts: &mut ScopeConsts,
+    invalidate_reads: bool,
+) {
     match &*expr.node {
         ExprNode::Lambda { .. } => return,
         ExprNode::Const { path } => {
-            if let Some(name) = own_const_name(path, owner.or(consts.owner.as_ref())).cloned() {
-                consts.invalidate_if_mutable(&name);
-            }
-        }
-        _ => {}
-    }
-    expr.node.for_each_child(&mut |child| invalidate_expr_mutable_refs(child, owner, consts));
-}
-
-fn invalidate_expr_call_receivers(expr: &Expr, owner: Option<&ClassId>, consts: &mut ScopeConsts) {
-    match &*expr.node {
-        ExprNode::Lambda { .. } => return,
-        ExprNode::Send { recv: Some(recv), method, .. } if method.as_str() != "freeze" => {
-            if let ExprNode::Const { path } = &*recv.node
+            if invalidate_reads
                 && let Some(name) = own_const_name(path, owner.or(consts.owner.as_ref())).cloned()
             {
                 consts.invalidate_if_mutable(&name);
             }
+            return;
+        }
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+            invalidate_expr_const_target(target, owner, consts);
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for target in targets {
+                invalidate_expr_const_target(target, owner, consts);
+            }
+        }
+        ExprNode::Send { recv, method, args, block, .. } => {
+            if is_deferred_block_expr_call(recv, method, block) {
+                for a in args {
+                    invalidate_expr_scope_refs(a, owner, consts, invalidate_reads);
+                }
+                return;
+            }
+            let is_pure = recv.is_none() && PURE_SCOPE_CONTROLLER_MACROS.contains(&method.as_str());
+            let is_freeze = recv.is_some()
+                && method.as_str() == "freeze"
+                && args.is_empty()
+                && block.is_none();
+            let next_reads = invalidate_reads || (!is_pure && !is_freeze);
+            if let Some(r) = recv {
+                invalidate_expr_scope_refs(r, owner, consts, next_reads);
+            }
+            for a in args {
+                invalidate_expr_scope_refs(a, owner, consts, next_reads);
+            }
+            if let Some(b) = block {
+                match &*b.node {
+                    ExprNode::Lambda { .. } => {
+                        b.node.for_each_child(&mut |child| {
+                            invalidate_expr_scope_refs(child, owner, consts, next_reads);
+                        });
+                    }
+                    _ => invalidate_expr_scope_refs(b, owner, consts, next_reads),
+                }
+            }
+            return;
         }
         _ => {}
     }
-    expr.node.for_each_child(&mut |child| invalidate_expr_call_receivers(child, owner, consts));
+    expr.node.for_each_child(&mut |child| {
+        invalidate_expr_scope_refs(child, owner, consts, invalidate_reads);
+    });
 }
 
 /// IR twin of [`record_prism_scope_const`] for passes walking `Controller.body`.
@@ -1181,36 +1303,20 @@ pub(crate) fn record_expr_scope_const(
                         consts.entries.insert(name, ScopeConstEntry { syms, mutable_group });
                     }
                     None => {
-                        invalidate_expr_mutable_refs(value, eff_owner.as_ref(), consts);
+                        invalidate_expr_scope_refs(value, eff_owner.as_ref(), consts, true);
                         consts.remove(&name);
                     }
                 }
             } else {
-                invalidate_expr_mutable_refs(value, eff_owner.as_ref(), consts);
+                invalidate_expr_scope_refs(value, eff_owner.as_ref(), consts, true);
             }
-        }
-        ExprNode::OpAssign { target: LValue::Const { path }, value, .. } => {
-            if let Some(name) = own_const_name(path, eff_owner.as_ref()).cloned() {
-                consts.remove(&name);
-            }
-            invalidate_expr_mutable_refs(value, eff_owner.as_ref(), consts);
-        }
-        ExprNode::MultiAssign { targets, value } => {
-            for target in targets {
-                if let LValue::Const { path } = target
-                    && let Some(name) = own_const_name(path, eff_owner.as_ref()).cloned()
-                {
-                    consts.remove(&name);
-                }
-            }
-            invalidate_expr_mutable_refs(value, eff_owner.as_ref(), consts);
         }
         ExprNode::Send { recv: None, method, .. }
             if PURE_SCOPE_CONTROLLER_MACROS.contains(&method.as_str()) =>
         {
-            invalidate_expr_call_receivers(expr, eff_owner.as_ref(), consts);
+            invalidate_expr_scope_refs(expr, eff_owner.as_ref(), consts, false);
         }
-        _ => invalidate_expr_mutable_refs(expr, eff_owner.as_ref(), consts),
+        _ => invalidate_expr_scope_refs(expr, eff_owner.as_ref(), consts, true),
     }
 }
 

@@ -4411,17 +4411,19 @@ module ActiveRecord
         else
           dumped = []
           given.each do |v|
-            d = @model._coded_where_value(col, v)
-            dumped << d unless d.nil?
+            dumped.concat(@model._coded_where_values(col, v))
           end
+          dumped = dumped.uniq
           # (HomogeneousIn keeps `IN (NULL)` when every value dumps to nil; an empty list would read as 1=0 and flip under NOT)
           dumped.empty? && !given.empty? ? "#{qcol} IN (NULL)" : list_predicate(col, qcol, dumped)
         end
         return values_sql if given.length == val.length
         return "(#{values_sql} OR #{qcol} IS NULL)"
       end
-      dumped = @model._coded_where_value(col, val)
-      dumped.nil? ? "#{qcol} IS NULL" : "#{qcol} = #{bind_literal(dumped)}"
+      dumped = @model._coded_where_values(col, val)
+      return "#{qcol} IS NULL" if dumped.empty?
+      return "#{qcol} = #{bind_literal(dumped[0])}" if dumped.length == 1
+      list_predicate(col, qcol, dumped)
     end
 
     # `tasks.arguments` on Task's own relation is its `arguments`; a column of another table keeps its name.

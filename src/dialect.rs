@@ -149,6 +149,12 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_class_macros: Vec<crate::span::Span>,
 
+    /// Spans of `encrypts` calls in `body` that `lower::encrypts::stamp_declined_encrypts`
+    /// declined because the model inherits/extends an app-defined `encrypts` or because a
+    /// named column is missing from the table or has an unsupported column type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declined_encrypts: Vec<crate::span::Span>,
+
     /// The catalog entries this model's messages can reach, its i18n
     /// scope and lookup keys; stamped by `i18n::stamp_models`. Default
     /// (no app locale) answers Rails' own English.

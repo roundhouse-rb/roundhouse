@@ -81,6 +81,7 @@ module ActiveRecord
       return nil if value.nil?
       plain = value.to_s
       plain = plain.downcase if downcase
+      enc_name = plain.encoding.name
 
       cfg = config
       should_compress = compress && cfg.compress
@@ -111,11 +112,33 @@ module ActiveRecord
       p_b64 = Base64.strict_encode64(ct)
       iv_b64 = Base64.strict_encode64(iv)
       at_b64 = Base64.strict_encode64(tag)
-      if compressed
-        "{\"p\":\"#{p_b64}\",\"h\":{\"iv\":\"#{iv_b64}\",\"at\":\"#{at_b64}\",\"c\":true}}"
-      else
-        "{\"p\":\"#{p_b64}\",\"h\":{\"iv\":\"#{iv_b64}\",\"at\":\"#{at_b64}\"}}"
+      headers = "\"iv\":\"#{iv_b64}\",\"at\":\"#{at_b64}\""
+      if !deterministic && enc_name != "UTF-8"
+        e_b64 = Base64.strict_encode64(enc_name)
+        headers = "#{headers},\"e\":\"#{e_b64}\""
       end
+      if compressed
+        headers = "#{headers},\"c\":true"
+      end
+      "{\"p\":\"#{p_b64}\",\"h\":{#{headers}}}"
+    end
+
+    # Values a deterministic `where` query compares against. Always includes the
+    # deterministic ciphertext; when `extend_queries` and `support_unencrypted_data`
+    # are both enabled, also includes the legacy plaintext value so unmigrated
+    # rows continue to match.
+    def self.encrypt_query_values(value, downcase, compress, compression_threshold, support_unencrypted)
+      return [] if value.nil?
+      encrypted = encrypt_column(value, true, downcase, compress, compression_threshold)
+      return [] if encrypted.nil?
+      cfg = config
+      allow_plain = support_unencrypted.nil? ? cfg.support_unencrypted_data : (support_unencrypted ? true : false)
+      if cfg.extend_queries && allow_plain
+        plain = value.to_s
+        plain = plain.downcase if downcase
+        return plain == encrypted ? [encrypted] : [encrypted, plain]
+      end
+      [encrypted]
     end
 
     # `support_unencrypted` is `true`, `false`, or `nil` (inherit config).
@@ -151,10 +174,32 @@ module ActiveRecord
         raise Errors::Decryption, "invalid encrypted payload"
       end
 
-      ct = Base64.strict_decode64(p_val.to_s)
-      iv = Base64.strict_decode64(iv_val.to_s)
-      tag = Base64.strict_decode64(at_val.to_s)
+      encoding_name = "UTF-8"
+      e_val = h_val["e"]
+      unless e_val.nil?
+        unless e_val.is_a?(String)
+          return raw_str if allow_plain
+          raise Errors::Decryption, "invalid encryption header"
+        end
+      end
+
+      ct = ""
+      iv = ""
+      tag = ""
+      begin
+        ct = Base64.strict_decode64(p_val.to_s)
+        iv = Base64.strict_decode64(iv_val.to_s)
+        tag = Base64.strict_decode64(at_val.to_s)
+        unless e_val.nil?
+          encoding_name = Base64.strict_decode64(e_val.to_s)
+        end
+      rescue ArgumentError
+        return raw_str if allow_plain
+        raise Errors::Decryption, "invalid encrypted payload"
+      end
+
       if iv.bytesize != IV_LEN || tag.bytesize != TAG_LEN
+        return raw_str if allow_plain
         raise Errors::Decryption, "invalid encryption header"
       end
 
@@ -173,13 +218,20 @@ module ActiveRecord
           if h_val["c"] == true
             plain = Zlib.inflate(plain)
           end
-          return plain.dup.force_encoding("UTF-8")
+          return plain.dup.force_encoding(encoding_name)
         rescue OpenSSL::OpenSSLError
           # Try older key when key rotation is configured.
+        rescue Zlib::Error
+          return raw_str if allow_plain
+          raise Errors::Decryption, "invalid compressed payload"
+        rescue ArgumentError
+          return raw_str if allow_plain
+          raise Errors::Decryption, "invalid encryption header"
         end
         i -= 1
       end
 
+      return raw_str if allow_plain
       raise Errors::Decryption, "failed to decrypt encrypted attribute"
     end
 
@@ -195,6 +247,9 @@ module ActiveRecord
       list = raw.is_a?(Array) ? raw : [raw]
       if list.empty?
         raise Errors::Configuration, "ActiveRecord::Encryption key list cannot be empty"
+      end
+      if deterministic && list.length > 1
+        raise Errors::Configuration, "ActiveRecord::Encryption deterministic_key does not support multiple keys"
       end
       @derived_cache ||= {}
       out = []

@@ -585,15 +585,17 @@ module ActiveRecord
       []
     end
 
-    # The `serialize … coder:` columns, whose `where` value Rails serializes through the coder (`_coded_where_value`).
+    # The `serialize … coder:` and deterministic `encrypts` columns, whose
+    # `where` value Rails serializes through the coder (`_coded_where_values`).
     def self.schema_coded_columns
       []
     end
 
-    # A `where` value on coded column `col` as the coder dumps it. Only a column `schema_coded_columns` names reaches
-    # it, and a model with one overrides both, so this default never dumps.
-    def self._coded_where_value(_col, _value)
-      nil
+    # The candidate database values a `where` predicate on coded/encrypted
+    # column `col` compares against. Only a column `schema_coded_columns` names
+    # reaches it, and a model with one overrides both, so this default is empty.
+    def self._coded_where_values(_col, _value)
+      []
     end
 
     # A `where` value on enum column `col` as its stored value. Only a

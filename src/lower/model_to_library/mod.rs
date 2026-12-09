@@ -426,7 +426,10 @@ pub(crate) fn lower_models_inner_with_ruby_values(
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
     // Every target's lowering holds a NOT NULL integer that `presence:`
     // checks unset until assigned, as Rails reads it nil until then.
-    let unset_schema = crate::lower::validations::hold_unset_presence_columns(models, schema);
+    // Encrypted NOT NULL columns also stay nil until assigned so reading
+    // an unassigned record does not try to decrypt `""`.
+    let mut unset_schema = crate::lower::validations::hold_unset_presence_columns(models, schema);
+    crate::lower::encrypts::allow_unset_encrypted_columns(models, &mut unset_schema);
     let schema = &unset_schema;
     let mut all_methods: Vec<(Vec<MethodDef>, ClassId, Option<&Table>, &Model)> = Vec::new();
     let string_enums = if ruby_read_values { crate::lower::arel::StringEnums::of_models(models, schema) } else { Default::default() };
@@ -1103,6 +1106,40 @@ pub(crate) fn encrypts_diagnostics(app: &crate::App) -> Vec<crate::diagnostic::D
                 continue;
             }
             out.push(refuse(expr.span));
+        }
+        // Case-insensitive uniqueness on an encrypted column compares ciphertext
+        // in SQL, so it works only when the column is deterministically encrypted
+        // with `downcase: true`. Refuse unsupported schemes rather than silently
+        // comparing `LOWER(ciphertext) = LOWER(plaintext)`.
+        let decls = crate::lower::encrypts::encrypts_decls(model);
+        if !decls.is_empty() {
+            for item in &model.body {
+                let crate::dialect::ModelBodyItem::Validation { validation: v, .. } = item else { continue };
+                let column = model
+                    .associations()
+                    .find_map(|a| match a {
+                        crate::dialect::Association::BelongsTo { name, foreign_key, polymorphic: false, .. }
+                            if name == &v.attribute => Some(foreign_key.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| v.attribute.clone());
+                let Some(decl) = decls.iter().find(|d| d.column == column) else { continue };
+                if decl.opts.deterministic && decl.opts.downcase {
+                    continue;
+                }
+                if v.rules.iter().any(|r| matches!(r, crate::dialect::ValidationRule::Uniqueness { case_sensitive: false, .. })) {
+                    out.push(crate::diagnostic::Diagnostic::unsupported(
+                        item.span(),
+                        None,
+                        "uniqueness",
+                        format!(
+                            "case-insensitive uniqueness validation on encrypted column `{}` in `{}` requires `deterministic: true, downcase: true`",
+                            column.as_str(),
+                            model.name.0.as_str()
+                        ),
+                    ));
+                }
+            }
         }
     }
     out

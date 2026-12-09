@@ -2127,6 +2127,11 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
                 return true;
             }
         }
+        if let crate::expr::ExprNode::Defined { operand } = &*expr.node
+            && mentions_ar_encryption(operand)
+        {
+            return true;
+        }
         let mut found = false;
         expr.node.for_each_child(&mut |c| {
             if !found && mentions_ar_encryption(c) {
@@ -2135,7 +2140,87 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
         });
         found
     }
-    app.boot_program.iter().any(mentions_ar_encryption)
+    fn method_mentions(m: &crate::dialect::MethodDef) -> bool {
+        mentions_ar_encryption(&m.body)
+            || m.params.iter().filter_map(|p| p.default.as_ref()).any(mentions_ar_encryption)
+    }
+    fn class_mentions(lc: &crate::dialect::LibraryClass) -> bool {
+        lc.methods.iter().any(method_mentions)
+            || lc.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+            || lc.unknown_calls.iter().any(mentions_ar_encryption)
+    }
+    if app.boot_program.iter().any(mentions_ar_encryption) {
+        return true;
+    }
+    let mut found = false;
+    crate::lower::for_each_hook_body_ref(app, &mut |e| {
+        if !found && mentions_ar_encryption(e) {
+            found = true;
+        }
+    });
+    if found {
+        return true;
+    }
+    for view in &app.views {
+        if mentions_ar_encryption(&view.body)
+            || view.strict_locals.iter().flatten().filter_map(|p| p.default.as_ref()).any(mentions_ar_encryption)
+        {
+            return true;
+        }
+    }
+    for model in &app.models {
+        for item in &model.body {
+            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+                && method_mentions(method)
+            {
+                return true;
+            }
+        }
+    }
+    if app.library_classes.iter().chain(app.rails_application.iter()).any(class_mentions) {
+        return true;
+    }
+    for controller in &app.controllers {
+        for item in &controller.body {
+            if let crate::dialect::ControllerBodyItem::Action { action, .. } = item
+                && action.kw_params.iter().filter_map(|(_, e)| e.as_ref()).any(mentions_ar_encryption)
+            {
+                return true;
+            }
+        }
+    }
+    for tm in &app.test_modules {
+        if tm.setup.as_ref().is_some_and(mentions_ar_encryption)
+            || tm.tests.iter().any(|t| mentions_ar_encryption(&t.body))
+            || tm.helpers.iter().any(method_mentions)
+            || tm.inner_classes.iter().any(class_mentions)
+            || tm.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+        {
+            return true;
+        }
+    }
+    for fixture in &app.fixtures {
+        if fixture.preamble.iter().any(mentions_ar_encryption)
+            || fixture.records.values().flat_map(|r| r.values()).any(|value| {
+                matches!(value, crate::dialect::FixtureValue::Ruby(e) if mentions_ar_encryption(e))
+            })
+        {
+            return true;
+        }
+    }
+    if app.routes.direct_helpers.iter().any(|h| mentions_ar_encryption(&h.body)) {
+        return true;
+    }
+    for function in &app.sql_functions {
+        let hit = match &function.kind {
+            crate::app::SqlFunctionKind::Scalar { method } => method_mentions(method),
+            crate::app::SqlFunctionKind::Aggregate { step, finalize } => method_mentions(step) || method_mentions(finalize),
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
 }
 
 /// `boot.rb` requires `runtime/active_record_encryption` after the JSON-column

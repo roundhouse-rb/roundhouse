@@ -173,6 +173,15 @@ pub(super) fn push_validate_method(
                             read_through_reader(check, &v.attribute);
                         }
                     }
+                    if let ValidationRule::Uniqueness { scope, .. } = rule {
+                        for scope_attr in scope {
+                            if encrypted_attrs.contains(scope_attr) {
+                                for check in &mut produced {
+                                    read_through_reader(check, scope_attr);
+                                }
+                            }
+                        }
+                    }
                     // A column held unset for its presence check is validated
                     // in its nilable slot, as Rails validates the nil an
                     // unassigned attribute holds (its reader answers 0) —
@@ -999,7 +1008,16 @@ fn inline_uniqueness_check(
         Some(Ty::Union { variants }) => variants.iter().any(|v| matches!(v, Ty::Str)),
         _ => false,
     };
-    let mut relation = if case_sensitive || (association && !string_key) {
+    // Encrypted columns store ciphertext in SQL, so `LOWER(col) = LOWER(?)`
+    // would compare ciphertext against plaintext. With `deterministic: true,
+    // downcase: true`, encrypted equality already enforces case-insensitive
+    // uniqueness (and respects `extend_queries`). Other encrypted columns with
+    // `case_sensitive: false` are refused by `encrypts_diagnostics` and also
+    // avoid emitting `LOWER(...)` here.
+    let encrypted_decl = crate::lower::encrypts::encrypts_decls(model)
+        .into_iter()
+        .find(|d| d.column == column);
+    let mut relation = if case_sensitive || (association && !string_key) || encrypted_decl.is_some() {
         send(finder, "where", vec![hash(column.as_str(), value.clone())])
     } else {
         let lowered = Expr::new(

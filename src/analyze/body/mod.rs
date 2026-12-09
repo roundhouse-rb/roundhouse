@@ -9460,7 +9460,7 @@ pub(crate) fn resolve_declared_type(
     let go = |inner: &Ty| resolve_declared_type(inner, scope, classes);
     match ty {
         Ty::Class { id, args } => {
-            if args.is_empty() && resolve_id(id).is_none() {
+            if args.is_empty() {
                 let raw = id.0.as_str();
                 let rooted = raw.starts_with("::");
                 let trimmed = raw.trim_start_matches("::");
@@ -9476,11 +9476,17 @@ pub(crate) fn resolve_declared_type(
                         if let Some(owner) = resolve_id(&owner_raw)
                             && classes.get(&owner).is_some_and(|info| info.active_record_model)
                         {
-                            return Ty::Relation { of: owner };
+                            let concrete = ClassId(Symbol::from(
+                                format!("{}{suffix}", owner.0.as_str()).as_str(),
+                            ));
+                            if !classes.contains_key(&concrete) {
+                                return Ty::Relation { of: owner };
+                            }
                         }
                     }
                 }
-                if let Some(owner_str) = trimmed.strip_suffix("::ClassMethods")
+                if resolve_id(id).is_none()
+                    && let Some(owner_str) = trimmed.strip_suffix("::ClassMethods")
                     && !owner_str.is_empty()
                 {
                     let owner_raw = if rooted {

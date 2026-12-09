@@ -403,6 +403,8 @@ fn def_only_class_eval_block_keeps_owner_constants_folding_while_reflecting_eval
         ("reflection inside def", "Comment.class_eval { def sneak; const_set(:AUTHOR_KINDS, []); end }\n"),
         ("binding.eval inside def", "Comment.class_eval do\n  def self.reset_kinds\n    binding.eval('self.const_set(:AUTHOR_KINDS, [])')\n  end\nend\nComment.reset_kinds\n"),
         ("block param default reflection", "module Ext\n  Comment.class_exec { |unused = const_set(:AUTHOR_KINDS, [])| def human_name; 'comment'; end }\nend\n"),
+        ("unbound instance_method lookup", "Comment.class_eval do\n  def self.reset_kinds\n    Module.instance_method(:const_set).bind_call(self, :AUTHOR_KINDS, [])\n  end\nend\nComment.reset_kinds\n"),
+        ("unbound public_instance_method lookup", "Comment.class_eval do\n  def self.reset_kinds\n    Module.public_instance_method(:const_set).bind_call(self, :AUTHOR_KINDS, [])\n  end\nend\nComment.reset_kinds\n"),
         ("block pass", "blk = -> {}; Comment.class_eval(&blk)\n"),
     ] {
         let (app, gaps) = ingest(&[

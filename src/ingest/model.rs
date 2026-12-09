@@ -2643,7 +2643,14 @@ pub(super) fn eval_block_is_def_only(call: &ruby_prism::CallNode<'_>) -> bool {
             if REFLECTION_METHODS.contains(&name.as_ref())
                 || matches!(
                     name.as_ref(),
-                    "eval" | "constantize" | "safe_constantize" | "method" | "public_method" | "singleton_method"
+                    "eval"
+                        | "constantize"
+                        | "safe_constantize"
+                        | "method"
+                        | "public_method"
+                        | "singleton_method"
+                        | "instance_method"
+                        | "public_instance_method"
                 )
             {
                 self.found = true;

@@ -192,7 +192,7 @@ fn unported_rack_constants_stay_refused_on_spinel_while_ported_rack_utils_stays_
         "expected Spinel unsupported-constant diagnostic for Rack::Builder; got: {diagnostics:#?}"
     );
 
-    let ported = "require \"rack\"\nclass Probe\n  def self.value\n    Rack::Utils.escape(\"a b\")\n  end\nend\n";
+    let ported = "require \"rack\"\nclass Probe\n  def self.value\n    [Rack::Utils.escape(\"a b\"), Rack::Utils::HTTP_STATUS_CODES[200], Rack::RACK_SESSION_OPTIONS]\n  end\nend\n";
     let files = HashMap::from([
         (PathBuf::from("Gemfile.lock"), lock.as_bytes().to_vec()),
         (PathBuf::from("app/services/probe.rb"), ported.as_bytes().to_vec()),
@@ -204,7 +204,7 @@ fn unported_rack_constants_stay_refused_on_spinel_while_ported_rack_utils_stays_
     });
     assert!(
         !diagnostics.iter().any(|d| d.severity == roundhouse::diagnostic::Severity::Error
-            && d.message.contains("Rack::Utils")),
-        "did not expect Rack::Utils diagnostic on Spinel; got: {diagnostics:#?}"
+            && d.message.contains("Rack::")),
+        "did not expect ported Rack::Utils / Rack value constant diagnostics on Spinel; got: {diagnostics:#?}"
     );
 }

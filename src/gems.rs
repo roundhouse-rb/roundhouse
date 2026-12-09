@@ -2550,6 +2550,25 @@ fn declared_constants_of(files: impl IntoIterator<Item = (String, String)>) -> c
             ruby_prism::visit_class_node(self, node);
             self.nesting.pop();
         }
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {}
+        fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+            let name = String::from_utf8_lossy(node.name().as_slice()).to_string();
+            if self.nesting.is_empty() {
+                self.out.insert(name);
+            } else {
+                self.out.insert(format!("{}::{name}", self.nesting.join("::")));
+            }
+        }
+        fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+            let path = String::from_utf8_lossy(node.target().location().as_slice()).to_string();
+            if let Some(rooted) = path.strip_prefix("::") {
+                self.out.insert(rooted.to_string());
+            } else if self.nesting.is_empty() {
+                self.out.insert(path);
+            } else {
+                self.out.insert(format!("{}::{path}", self.nesting.join("::")));
+            }
+        }
     }
     let mut declared = Declared { nesting: Vec::new(), out: crate::det::HashSet::default() };
     for (path, source) in files {

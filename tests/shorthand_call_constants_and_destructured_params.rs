@@ -531,3 +531,172 @@ puts "ALL OK"
         String::from_utf8_lossy(&out.stderr),
     );
 }
+
+#[test]
+fn shorthand_call_resolves_basic_object_qualified_ancestor_and_blocks_singleton_ancestors() {
+    let app = app_from_files(&[
+        (
+            "config/routes.rb",
+            r##"
+Rails.application.routes.draw do
+  get "/check", to: "probes#show"
+end
+"##,
+        ),
+        (
+            "app/services/basic_lookup.rb",
+            r##"
+class BasicObject
+  BASIC_MARK = "from_basic"
+end
+
+class BareSub < BasicObject
+end
+
+class BasicLookup
+  def self.fetch
+    id = ->(v) { v }
+    id.(BareSub::BASIC_MARK)
+  end
+end
+"##,
+        ),
+        (
+            "app/controllers/probes_controller.rb",
+            r##"
+class ProbesController < ApplicationController
+  def show
+    render plain: BasicLookup.fetch
+  end
+end
+"##,
+        ),
+    ]);
+    assert_eq!(error_messages(&app), Vec::<String>::new());
+
+    let singleton_app = app_from_files(&[
+        (
+            "config/routes.rb",
+            r##"
+Rails.application.routes.draw do
+  get "/check", to: "child_holders#show"
+end
+"##,
+        ),
+        (
+            "app/controllers/base_holders_controller.rb",
+            r##"
+class BaseHoldersController < ApplicationController
+  class InheritedErr < StandardError; end
+  ONLY_BASE = 42
+end
+"##,
+        ),
+        (
+            "app/controllers/child_holders_controller.rb",
+            r##"
+class ChildHoldersController < BaseHoldersController
+  def self.ordinary_read(fn)
+    fn.(ONLY_BASE)
+  end
+
+  class << self
+    def singleton_read_val(fn)
+      fn.(ONLY_BASE)
+    end
+
+    def singleton_read_err(fn)
+      fn.(InheritedErr)
+    end
+  end
+
+  def show
+    id = ->(v) { v }
+    _a = self.class.ordinary_read(id)
+    _b = self.class.singleton_read_val(id)
+    _c = self.class.singleton_read_err(id)
+    render plain: "ok"
+  end
+end
+"##,
+        ),
+    ]);
+    let child = singleton_app
+        .controllers
+        .iter()
+        .find(|c| c.name.0.as_str() == "ChildHoldersController")
+        .expect("ChildHoldersController");
+    let ordinary = child
+        .class_methods()
+        .find(|m| m.name.as_str() == "ordinary_read")
+        .expect("ordinary_read");
+    let ordinary_arg_ty = match &*ordinary.body.node {
+        roundhouse::expr::ExprNode::Send { args, .. } => args[0].ty.clone(),
+        other => panic!("expected Send body for ordinary_read, got {other:#?}"),
+    };
+    assert_eq!(
+        ordinary_arg_ty,
+        Some(roundhouse::ty::Ty::Int),
+        "expected def self.ordinary_read outside class << self to resolve BaseHoldersController::ONLY_BASE as Int"
+    );
+    let singleton_val = child
+        .class_methods()
+        .find(|m| m.name.as_str() == "singleton_read_val")
+        .expect("singleton_read_val");
+    let singleton_arg_ty = match &*singleton_val.body.node {
+        roundhouse::expr::ExprNode::Send { args, .. } => args[0].ty.clone(),
+        other => panic!("expected Send body for singleton_read_val, got {other:#?}"),
+    };
+    assert_ne!(
+        singleton_arg_ty,
+        Some(roundhouse::ty::Ty::Int),
+        "expected ONLY_BASE inside class << self shorthand call not to resolve via BaseHoldersController::ONLY_BASE"
+    );
+    let singleton_err = child
+        .class_methods()
+        .find(|m| m.name.as_str() == "singleton_read_err")
+        .expect("singleton_read_err");
+    let err_debug = format!("{:#?}", singleton_err.body);
+    assert!(
+        err_debug.contains("uninitialized constant #<Class:ChildHoldersController>::InheritedErr"),
+        "expected InheritedErr inside class << self shorthand call to trigger SINGLETON_NAME_ERROR:\n{err_debug}"
+    );
+}
+
+#[test]
+fn nested_destructured_method_param_with_reordered_duplicate_underscore_is_refused() {
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/check\", to: \"probes#show\"\nend\n",
+        ),
+        (
+            "app/services/dup_unpack.rb",
+            "class DupUnpack\n  def self.bad(((_a, _b), _a))\n    _a\n  end\nend\n",
+        ),
+        (
+            "app/controllers/probes_controller.rb",
+            "class ProbesController < ApplicationController\n  def show\n    render plain: DupUnpack.bad([[1, 2], 3]).to_s\n  end\nend\n",
+        ),
+    ]
+    .into_iter()
+    .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+    .collect();
+
+    let res = roundhouse::ingest::ingest_app_from_tree(tree);
+    let refused = match res {
+        Err(e) => e.to_string().contains("out of source order"),
+        Ok(mut app) => {
+            Analyzer::new(&app).analyze(&mut app);
+            app.routes
+                .diagnostics
+                .iter()
+                .chain(diagnose(&app).iter())
+                .any(|d| d.message.contains("out of source order"))
+        }
+    };
+    assert!(
+        refused,
+        "expected def self.bad(((_a, _b), _a)) to be refused as out-of-source-order nested rewrite"
+    );
+}

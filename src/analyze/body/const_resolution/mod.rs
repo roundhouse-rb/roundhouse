@@ -1220,7 +1220,7 @@ fn lookup_in_namespace_and_ancestors<'g>(
         }
         let Some(anc_decl) = graph.declarations().get(anc_id) else { continue };
         let anc_name = anc_decl.name();
-        if matches!(anc_name, "Object" | "BasicObject") && !include_object && !owner_is_object {
+        if anc_name == "Object" && !include_object && !owner_is_object {
             continue;
         }
         let lookup_name = if anc_name == "Object" {
@@ -1243,7 +1243,7 @@ fn lookup_in_namespace_and_ancestors<'g>(
 /// receiver, arguments, or block and drops every constant reference inside
 /// them. Collect those constant references directly from Prism so `answer_file`
 /// can supply their resolution against `graph`.
-fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool)> {
+fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool, bool)> {
     fn static_const_path(node: &ruby_prism::Node<'_>) -> Option<(Vec<String>, bool)> {
         if let Some(read) = node.as_constant_read_node() {
             let name = std::str::from_utf8(read.name().as_slice()).ok()?.to_string();
@@ -1265,10 +1265,47 @@ fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool)> {
 
     struct Collector {
         inside: usize,
-        refs: Vec<(u32, Vec<String>, bool)>,
+        scope_is_singleton: Vec<bool>,
+        refs: Vec<(u32, Vec<String>, bool, bool)>,
+    }
+
+    impl Collector {
+        fn in_singleton(&self) -> bool {
+            self.scope_is_singleton.last().copied().unwrap_or(false)
+        }
     }
 
     impl<'pr> ruby_prism::Visit<'pr> for Collector {
+        fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+            ruby_prism::Visit::visit(self, &node.constant_path());
+            if let Some(superclass) = node.superclass() {
+                ruby_prism::Visit::visit(self, &superclass);
+            }
+            self.scope_is_singleton.push(false);
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.scope_is_singleton.pop();
+        }
+
+        fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+            ruby_prism::Visit::visit(self, &node.constant_path());
+            self.scope_is_singleton.push(false);
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.scope_is_singleton.pop();
+        }
+
+        fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+            ruby_prism::Visit::visit(self, &node.expression());
+            self.scope_is_singleton.push(true);
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.scope_is_singleton.pop();
+        }
+
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             let shorthand = node.message_loc().is_none() && node.call_operator_loc().is_some();
             if shorthand {
@@ -1288,6 +1325,7 @@ fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool)> {
                     node.location().start_offset() as u32,
                     vec![name.to_string()],
                     false,
+                    self.in_singleton(),
                 ));
             }
         }
@@ -1295,8 +1333,12 @@ fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool)> {
         fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
             if self.inside > 0 {
                 if let Some((parts, rooted)) = static_const_path(&node.as_node()) {
-                    self.refs
-                        .push((node.name_loc().start_offset() as u32, parts, rooted));
+                    self.refs.push((
+                        node.name_loc().start_offset() as u32,
+                        parts,
+                        rooted,
+                        self.in_singleton(),
+                    ));
                     return;
                 }
             }
@@ -1307,6 +1349,7 @@ fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool)> {
     let parsed = ruby_prism::parse(text.as_bytes());
     let mut collector = Collector {
         inside: 0,
+        scope_is_singleton: Vec::new(),
         refs: Vec::new(),
     };
     if parsed.errors().next().is_none() {
@@ -1677,7 +1720,7 @@ fn answer_file(
     // any constant references omitted by Rubydex so both app declarations and
     // modeled stdlib classes resolve the same way as inside `fn.call(...)`.
     if has_shorthand_call_syntax(&source.text) {
-        for (key, parts, rooted) in shorthand_call_const_refs(&source.text) {
+        for (key, parts, rooted, in_singleton) in shorthand_call_const_refs(&source.text) {
             if answers.references.contains_key(&key) {
                 continue;
             }
@@ -1723,8 +1766,11 @@ fn answer_file(
                 }
                 // Check the innermost enclosing namespace's ancestors before
                 // falling back to a top-level namesake (`Child < Base` reading
-                // `Base::MARK` instead of `::MARK`).
+                // `Base::MARK` instead of `::MARK`), unless we are inside a
+                // `class << self` singleton scope whose ancestors are `Class`,
+                // not the ordinary class hierarchy.
                 if head.is_none()
+                    && !in_singleton
                     && let Some(inner) = crefs.first()
                     && !inner.starts_with(load_order::UNKNOWN)
                 {

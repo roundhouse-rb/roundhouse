@@ -193,6 +193,23 @@ fn destructure_target(
 /// Ruby and would leave it at 1 here — so that shape is refused rather
 /// than answered wrong.
 fn reject_reordered_rewrite(mw: &ruby_prism::MultiWriteNode<'_>, file: &str) -> IngestResult<()> {
+    let lefts: Vec<Node<'_>> = mw.lefts().iter().collect();
+    let rights: Vec<Node<'_>> = mw.rights().iter().collect();
+    reject_reordered_slots(&lefts, mw.rest(), &rights, file)
+}
+
+fn reject_reordered_multi_target(mt: &ruby_prism::MultiTargetNode<'_>, file: &str) -> IngestResult<()> {
+    let lefts: Vec<Node<'_>> = mt.lefts().iter().collect();
+    let rights: Vec<Node<'_>> = mt.rights().iter().collect();
+    reject_reordered_slots(&lefts, mt.rest(), &rights, file)
+}
+
+fn reject_reordered_slots<'pr>(
+    lefts: &[Node<'pr>],
+    rest: Option<Node<'pr>>,
+    rights: &[Node<'pr>],
+    file: &str,
+) -> IngestResult<()> {
     fn name_of(node: &Node<'_>) -> Option<String> {
         if let Some(t) = node.as_local_variable_target_node() {
             return Some(constant_id_str(&t.name()).to_string());
@@ -234,44 +251,38 @@ fn reject_reordered_rewrite(mw: &ruby_prism::MultiWriteNode<'_>, file: &str) -> 
     // Depth first, in source order: each parenthesized group, then the
     // splat target, then targets after the splat. An anonymous `*` is
     // not a write.
-    fn ruby_slots<'pr>(
-        lefts: impl Iterator<Item = Node<'pr>>,
-        rest: Option<Node<'pr>>,
-        rights: impl Iterator<Item = Node<'pr>>,
-        writes: &mut Vec<(String, usize)>,
-        targets: &mut Vec<usize>,
-    ) {
-        for slot in lefts.chain(rest).chain(rights) {
-            ruby_node(slot, writes, targets);
-        }
-    }
     fn ruby_node<'pr>(
-        node: Node<'pr>,
+        node: &Node<'pr>,
         writes: &mut Vec<(String, usize)>,
         targets: &mut Vec<usize>,
     ) {
         if let Some(group) = node.as_multi_target_node() {
-            ruby_slots(group.lefts().iter(), group.rest(), group.rights().iter(), writes, targets);
+            let gl: Vec<Node<'pr>> = group.lefts().iter().collect();
+            let gr: Vec<Node<'pr>> = group.rights().iter().collect();
+            let grest = group.rest();
+            for slot in gl.iter().chain(grest.as_ref()).chain(gr.iter()) {
+                ruby_node(slot, writes, targets);
+            }
         } else if let Some(splat) = node.as_splat_node() {
             if let Some(expr) = splat.expression() {
-                ruby_node(expr, writes, targets);
+                ruby_node(&expr, writes, targets);
             }
         } else {
-            record(&node, writes, targets);
+            record(node, writes, targets);
         }
     }
     // The desugar's order: this level's plain targets (including the
     // splat and post-splat names), then each group. A group is one slot
     // here; its leaves are written after the level that contains it.
     fn desugar_slots<'pr>(
-        lefts: impl Iterator<Item = Node<'pr>>,
-        rest: Option<Node<'pr>>,
-        rights: impl Iterator<Item = Node<'pr>>,
+        lefts: &[Node<'pr>],
+        rest: Option<&Node<'pr>>,
+        rights: &[Node<'pr>],
         writes: &mut Vec<(String, usize)>,
         targets: &mut Vec<usize>,
     ) {
         let mut groups = Vec::new();
-        for slot in lefts.chain(rest).chain(rights) {
+        for slot in lefts.iter().chain(rest).chain(rights.iter()) {
             if let Some(group) = slot.as_multi_target_node() {
                 groups.push(group);
             } else if let Some(splat) = slot.as_splat_node() {
@@ -283,11 +294,14 @@ fn reject_reordered_rewrite(mw: &ruby_prism::MultiWriteNode<'_>, file: &str) -> 
                     }
                 }
             } else {
-                record(&slot, writes, targets);
+                record(slot, writes, targets);
             }
         }
         for group in groups {
-            desugar_slots(group.lefts().iter(), group.rest(), group.rights().iter(), writes, targets);
+            let gl: Vec<Node<'pr>> = group.lefts().iter().collect();
+            let gr: Vec<Node<'pr>> = group.rights().iter().collect();
+            let grest = group.rest();
+            desugar_slots(&gl, grest.as_ref(), &gr, writes, targets);
         }
     }
     fn has_setter_target(node: &Node<'_>) -> bool {
@@ -295,10 +309,12 @@ fn reject_reordered_rewrite(mw: &ruby_prism::MultiWriteNode<'_>, file: &str) -> 
     }
     let mut ruby_targets = Vec::new();
     let mut ruby = Vec::new();
-    ruby_slots(mw.lefts().iter(), mw.rest(), mw.rights().iter(), &mut ruby, &mut ruby_targets);
+    for slot in lefts.iter().chain(rest.as_ref()).chain(rights.iter()) {
+        ruby_node(slot, &mut ruby, &mut ruby_targets);
+    }
     let mut ours_targets = Vec::new();
     let mut ours = Vec::new();
-    desugar_slots(mw.lefts().iter(), mw.rest(), mw.rights().iter(), &mut ours, &mut ours_targets);
+    desugar_slots(lefts, rest.as_ref(), rights, &mut ours, &mut ours_targets);
     let last = |writes: &[(String, usize)], name: &str| {
         writes.iter().rev().find(|(n, _)| n == name).map(|(_, at)| *at)
     };
@@ -308,7 +324,7 @@ fn reject_reordered_rewrite(mw: &ruby_prism::MultiWriteNode<'_>, file: &str) -> 
             message: "nested multi-write that writes one variable twice out of source order is not modeled".into(),
         });
     }
-    let has_setter = mw.lefts().iter().chain(mw.rest()).chain(mw.rights().iter()).any(|n| has_setter_target(&n));
+    let has_setter = lefts.iter().chain(rest.as_ref()).chain(rights.iter()).any(has_setter_target);
     if has_setter && ruby_targets != ours_targets {
         return Err(IngestError::Unsupported {
             file: file.into(),
@@ -4391,6 +4407,7 @@ fn destructure_block_params(params_node: Option<Node<'_>>, body: Expr, file: &st
         };
         let tmp = nested_temp(&req, span);
         let read = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp });
+        reject_reordered_multi_target(&mt, file)?;
         prelude.extend(destructure_target(&mt, read, span, file)?);
     }
     if prelude.is_empty() {
@@ -4552,6 +4569,7 @@ pub(super) fn destructure_method_params(
         };
         let tmp = nested_temp(&req, span);
         let read = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp });
+        reject_reordered_multi_target(&mt, file)?;
         prelude.extend(destructure_target(&mt, read, span, file)?);
     }
     if prelude.is_empty() {

@@ -2158,8 +2158,8 @@ impl Analyzer {
         for (partial, locals) in helper_sites {
             let entry = app.partial_local_types.entry(partial).or_default();
             for (k, ty) in locals {
-                if !ty.is_unknown() {
-                    entry.entry(k).or_insert(ty);
+                if !ty.is_unknown() && entry.get(&k).is_none_or(|prev| prev.is_unknown()) {
+                    entry.insert(k, ty);
                 }
             }
         }
@@ -5120,14 +5120,6 @@ impl Analyzer {
             if let Some(locals) = locals_by_name.get(&view.name) {
                 view_ctx.local_bindings = locals.clone();
             }
-            // Strict locals (`<%# locals: (notice:, index: 0) -%>`) are always
-            // lexical locals inside the partial and shadow ActionView helpers
-            // (`notice`, `alert`, `request`, …) even when no caller typed them.
-            if let Some(strict) = &view.strict_locals {
-                for param in strict {
-                    view_ctx.local_bindings.entry(param.name.clone()).or_insert(Ty::Untyped);
-                }
-            }
             // Partials the FRAMEWORK renders, so no site in the app seeds
             // them: `action_text:install` copies `active_storage/blobs/
             // _blob.html.erb` into every app and Action Text renders it
@@ -5160,6 +5152,15 @@ impl Analyzer {
                     .local_bindings
                     .entry(Symbol::from(binding.local.as_str()))
                     .or_insert(Ty::Class { id: binding.class.clone(), args: vec![].into() });
+            }
+            // Strict locals (`<%# locals: (notice:, index: 0) -%>`) are always
+            // lexical locals inside the partial and shadow ActionView helpers
+            // (`notice`, `alert`, `request`, …) even when neither callers nor
+            // framework bindings typed them.
+            if let Some(strict) = &view.strict_locals {
+                for param in strict {
+                    view_ctx.local_bindings.entry(param.name.clone()).or_insert(Ty::Untyped);
+                }
             }
             if let Some(ivars) = partial_ivars_by_name.get(&view.name) {
                 view_ctx.ivar_bindings = ivars.clone();

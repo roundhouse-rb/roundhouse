@@ -8,6 +8,7 @@ mod emit_and_run;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::Command;
 
 use roundhouse::project::BuildTarget;
 
@@ -130,9 +131,8 @@ end
     );
 }
 
-#[test]
-fn class_method_subclass_factory_runs_under_ruby_overlay() {
-    let run = emit_and_run::empty_app()
+fn subclass_factory_overlay() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
         .write(
             "app/services/log_line.rb",
             r#"
@@ -178,8 +178,12 @@ module Beta
 end
 "#,
         )
-        .run_ruby(
-            r#"
+}
+
+#[test]
+fn class_method_subclass_factory_runs_under_ruby_overlay() {
+    let run = subclass_factory_overlay().run_ruby(
+        r#"
 a = Alpha::CallLog::Connection.new("example.com", 80)
 b = Beta::CallLog::Connection.new("example.com", 80)
 raise "a tag" unless a.tag_name == "alpha"
@@ -191,9 +195,84 @@ raise "for beta" unless LogLine::Connection.for(Beta::CallLog) == Beta::CallLog:
 raise "is_a" unless a.is_a?(LogLine::Connection) && a.is_a?(Net::HTTP)
 puts "OK"
 "#,
-        );
+    );
     run.assert_passes();
     assert_eq!(run.stdout, "OK\n", "stderr:\n{}", run.stderr);
+}
+
+const SUBCLASS_START_SCRIPT: &str = r#"
+alpha_init = Alpha::CallLog::Connection.new("example.com", 80)
+alpha_seen = alpha_init
+alpha_started_inside = false
+alpha_res = Alpha::CallLog::Connection.start("example.com", 80) do |http|
+  alpha_seen = http
+  alpha_started_inside = http.started?
+  raise "alpha class: #{http.class}" unless http.instance_of?(Alpha::CallLog::Connection)
+  raise "alpha is_a" unless http.is_a?(LogLine::Connection) && http.is_a?(Net::HTTP)
+  raise "alpha tag: #{http.tag_name.inspect}" unless http.tag_name == "alpha"
+  http.tag_name
+end
+raise "alpha result: #{alpha_res.inspect}" unless alpha_res == "alpha"
+raise "alpha block did not assign seen" if alpha_seen.equal?(alpha_init)
+raise "alpha started inside" unless alpha_started_inside
+raise "alpha finished after" if alpha_seen.started?
+
+beta_init = Beta::CallLog::Connection.new("example.com", 80)
+beta_seen = beta_init
+beta_started_inside = false
+beta_res = Beta::CallLog::Connection.start("example.com", 80) do |http|
+  beta_seen = http
+  beta_started_inside = http.started?
+  raise "beta class: #{http.class}" unless http.instance_of?(Beta::CallLog::Connection)
+  raise "beta tag: #{http.tag_name.inspect}" unless http.tag_name == "beta"
+  http.tag_name
+end
+raise "beta result: #{beta_res.inspect}" unless beta_res == "beta"
+raise "beta block did not assign seen" if beta_seen.equal?(beta_init)
+raise "beta started inside" unless beta_started_inside
+raise "beta finished after" if beta_seen.started?
+
+puts "START_OK"
+"#;
+
+#[test]
+fn class_method_subclass_factory_start_runs_spinel_emitted_runtime_under_ruby() {
+    let (emitted, errors) = subclass_factory_overlay().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "unexpected Spinel emit errors:\n{}", errors.join("\n"));
+
+    let script = format!(
+        r#"require_relative "runtime/net_http"
+require_relative "app/models/alpha/call_log"
+require_relative "app/models/beta/call_log"
+require_relative "app/models/log_line/connection"
+require_relative "app/models/alpha/call_log/connection"
+require_relative "app/models/beta/call_log/connection"
+{SUBCLASS_START_SCRIPT}"#
+    );
+    let output = Command::new("ruby")
+        .args(["-e", &script])
+        .current_dir(&emitted)
+        .env_remove("BUNDLE_GEMFILE")
+        .env_remove("RUBYOPT")
+        .output()
+        .expect("run ruby against emitted Spinel runtime");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout) == "START_OK\n",
+        "emitted Spinel runtime failed under Ruby:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn class_method_subclass_factory_start_runs_natively_on_spinel() {
+    let run = subclass_factory_overlay().run_spinel_slim(
+        &["runtime/net_http"],
+        SUBCLASS_START_SCRIPT,
+    );
+    run.assert_passes();
+    assert_eq!(run.stdout, "START_OK\n", "stderr:\n{}", run.stderr);
 }
 
 #[test]

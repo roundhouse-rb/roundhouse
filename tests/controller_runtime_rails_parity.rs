@@ -40,7 +40,11 @@ end
             "app/controllers/demo_controller.rb",
             r#"class DemoController < ApplicationController
   def meta
-    render xml: "<root><ok/></root>"
+    render xml: build_xml
+  end
+
+  def build_xml
+    "<root><ok/></root>"
   end
 
   def sso
@@ -125,11 +129,18 @@ require_relative "runtime/action_controller_send_data"
 raise "p2" unless Inflector.pluralize_formatted_with("2", "página", "páginas") == "2 páginas"
 raise "p1" unless Inflector.pluralize_formatted_with("1", "página", "páginas") == "1 página"
 raise "p0" unless Inflector.pluralize_formatted_with("0", "página", "páginas") == "0 páginas"
+raise "p_nil_irreg" unless Inflector.pluralize_formatted_with("2", "person", nil) == "2 people"
+raise "p_false_irreg" unless Inflector.pluralize_formatted_with("2", "person", false) == "2 people"
+raise "p_empty_str" unless Inflector.pluralize_formatted_with("2", "item", "") == "2 "
 
 uf = ActionDispatch::Http::UploadedFile.new("PK\x03\x04hello", "site.zip", "application/zip")
 tf = uf.tempfile
 raise "missing path" unless File.exist?(tf.path)
 raise "bad disk bytes" unless File.binread(tf.path) == "PK\x03\x04hello"
+z = tf.read(0)
+raise "read(0) must be mutable empty string" unless z == "" && !z.frozen?
+z << "ok"
+raise "read(0) mutate failed" unless z == "ok"
 raise "bad read" unless tf.read(2) == "PK" && tf.read == "\x03\x04hello"
 tf.rewind
 raise "bad rewind" unless tf.read == "PK\x03\x04hello"
@@ -149,5 +160,29 @@ puts "CTRL_PARITY_OK"
     assert!(
         run.status.success() && stdout.contains("CTRL_PARITY_OK"),
         "probe failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn render_xml_refuses_non_string_values() {
+    let app = App::new();
+    app.write(
+        "app/controllers/demo_controller.rb",
+        r#"class DemoController < ApplicationController
+  def meta
+    render xml: { ok: true }
+  end
+
+  def list
+    @count = 2
+  end
+end
+"#,
+    );
+    let (ok, err, _out) = app.emit("spinel");
+    assert!(!ok, "non-String render xml: must refuse rather than pass object as body");
+    assert!(
+        err.contains("`render xml:` with a non-String value is not lowered"),
+        "expected render xml non-String diagnostic, got:\n{err}"
     );
 }

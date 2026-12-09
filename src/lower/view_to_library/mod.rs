@@ -1931,7 +1931,10 @@ pub(crate) fn insert_framework_stubs(
             vec![
                 (Symbol::from("count"), Ty::Str),
                 (Symbol::from("singular"), Ty::Str),
-                (Symbol::from("plural"), Ty::Str),
+                (
+                    Symbol::from("plural"),
+                    Ty::Union { variants: vec![Ty::Str, Ty::Bool, Ty::Nil].into() },
+                ),
             ],
             Ty::Str,
         ),

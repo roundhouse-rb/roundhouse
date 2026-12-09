@@ -57,7 +57,7 @@ module ActionDispatch
           @pos = @data.bytesize
           out
         else
-          return "" if length == 0
+          return +"" if length == 0
           return nil if @pos >= @data.bytesize
           out = @data.byteslice(@pos, length).to_s
           @pos += out.bytesize

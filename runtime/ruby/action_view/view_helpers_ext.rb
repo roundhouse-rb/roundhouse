@@ -276,7 +276,7 @@ module ActionView
 
     def self.mark_option_tags(html)
       return html if html.is_a?(SafeOptionTags)
-      html.respond_to?(:html_safe) ? html.html_safe : SafeOptionTags.new(html)
+      html.respond_to?(:html_safe) ? html.html_safe : SafeOptionTags.new(html).freeze
     end
 
     # Rails' `options_for_select(container, selected = nil)`: renders an

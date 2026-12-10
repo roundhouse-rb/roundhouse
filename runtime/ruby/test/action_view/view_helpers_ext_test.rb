@@ -107,6 +107,9 @@ class ViewHelpersExtTest < Minitest::Test
     opts = ViewHelpers.options_for_select([["Editor", "editor"], ["Reader", "reader"]], "editor")
     assert_equal %(<select name="degree" id="db-degree"><option selected="selected" value="editor">Editor</option>\n<option value="reader">Reader</option></select>),
                  ViewHelpers.select_tag("degree", opts, id: "db-degree")
+    assert_raises(FrozenError) { opts << "</select><script>alert(1)</script>" }
+    assert_equal %(<select name="x" id="x">&lt;option selected=&quot;selected&quot; value=&quot;editor&quot;&gt;Editor&lt;/option&gt;\n&lt;option value=&quot;reader&quot;&gt;Reader&lt;/option&gt;&lt;script&gt;alert(1)&lt;/script&gt;</select>),
+                 ViewHelpers.select_tag("x", opts + "<script>alert(1)</script>")
     assert_equal %(<select name="degree" id="db-degree"><option selected="selected" value="editor">Editor</option>\n<option value="reader">Reader</option></select>),
                  ViewHelpers.select_tag_html("degree", opts, id: "db-degree")
     assert_equal %(<select name="x" id="x">&lt;b&gt;</select>),

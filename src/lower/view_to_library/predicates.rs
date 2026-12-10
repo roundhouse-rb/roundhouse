@@ -244,5 +244,8 @@ pub(super) fn rewrite_predicates(
         }
         other => other.clone(),
     };
-    Expr::new(cond.span, new_node)
+    let mut out = Expr::new(cond.span, new_node);
+    out.ty = cond.ty.clone();
+    out.set_hint(*cond.hint());
+    out
 }

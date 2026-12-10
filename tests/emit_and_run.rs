@@ -119,6 +119,8 @@ mod cookie_jar_each;
 mod create_block;
 #[path = "emit_and_run/active_model_attribute_alias.rs"]
 mod active_model_attribute_alias;
+#[path = "emit_and_run/frozen_view_literals.rs"]
+mod frozen_view_literals;
 #[path = "emit_and_run/active_model_attributes.rs"]
 mod active_model_attributes;
 #[path = "emit_and_run/active_model_attributes_form.rs"]

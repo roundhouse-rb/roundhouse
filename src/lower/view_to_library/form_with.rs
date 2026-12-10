@@ -1712,7 +1712,10 @@ pub(super) fn rewrite_errors_each_body(body: &Expr, var_name: &str) -> Expr {
         },
         other => other.clone(),
     };
-    Expr::new(body.span, new_node)
+    let mut out = Expr::new(body.span, new_node);
+    out.ty = body.ty.clone();
+    out.set_hint(*body.hint());
+    out
 }
 
 /// Find the `model:` kwarg in a Hash arg of a form_with call and

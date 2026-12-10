@@ -39,6 +39,32 @@ module ActionView
       CGI.escapeHTML(s)
     end
 
+    # CGI.escapeURIComponent is the C-accelerated RFC 3986 percent-encoder
+    # Rails' own ERB::Util.url_encode rides (unreserved A-Za-z0-9._~- kept,
+    # spaces as %20, UTF-8 bytes uppercase %XX). Replaces the shared runtime's
+    # byte-by-byte O(N^2) pure-Ruby loop on CRuby/JRuby.
+    def self.erb_url_encode(s)
+      CGI.escapeURIComponent(s.to_s)
+    end
+
+    # Single-pass C-regexp replacement for `Journey::Router::Utils.escape_segment`:
+    # unreserved bytes plus sub-delims, `:` and `@` stay verbatim, every other
+    # byte is percent-encoded as uppercase `%XX`, returning a UTF-8 String.
+    ESCAPE_SEGMENT_MAP = (0..255).each_with_object({}) do |b, map|
+      unless (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+             b == 45 || b == 46 || b == 95 || b == 126 || b == 33 || b == 36 ||
+             (b >= 38 && b <= 44) || b == 58 || b == 59 || b == 61 || b == 64
+        map[b.chr.b.freeze] = format("%%%02X", b).freeze
+      end
+    end.freeze
+    ESCAPE_SEGMENT_RE = /[^A-Za-z0-9\-._~!$&'()*+,;=:@]/n.freeze
+
+    def self.escape_segment(s)
+      bytes = s.to_s.b
+      out = ESCAPE_SEGMENT_RE.match?(bytes) ? bytes.gsub(ESCAPE_SEGMENT_RE, ESCAPE_SEGMENT_MAP) : bytes
+      out.force_encoding(Encoding::UTF_8)
+    end
+
     # `raw(x)` marks — it must return a SafeString (the shared default
     # returns a plain `to_s`) so the mark survives into helpers that
     # escape their text arguments.

@@ -830,9 +830,24 @@ pub fn emit_lowered_views(app: &App) -> Vec<EmittedFile> {
         .zip(lcs.iter())
         .flat_map(|(v, lc)| {
             let out_path = view_output_path(&crate::lower::view::view_output_stem(v));
-            library::emit_library_class_pair(lc, app, out_path)
+            emit_view_pair(lc, app, out_path)
         })
         .collect()
+}
+
+/// Emit a view's `.rb`/`.rbs` pair with `# frozen_string_literal: true` on the
+/// `.rb` file. Matches Rails' Erubi freezing of static template text so CRuby
+/// does not allocate fresh mutable Strings for every HTML chunk and helper
+/// literal on each request; mutable literals in non-frozen ERB snippets carry
+/// `IrHint::MutableStringLiteral` (`+"…"`) from ingest.
+fn emit_view_pair(lc: &LibraryClass, app: &App, out_path: PathBuf) -> Vec<EmittedFile> {
+    let mut pair = library::emit_library_class_pair(lc, app, out_path);
+    for file in &mut pair {
+        if file.path.extension().and_then(|e| e.to_str()) == Some("rb") {
+            file.content.insert_str(0, "# frozen_string_literal: true\n");
+        }
+    }
+    pair
 }
 
 /// The html view classes `emit_lowered_views` writes, paired with their
@@ -961,7 +976,7 @@ fn emit_jbuilder_view_files(
         .zip(lcs.iter())
         .flat_map(|(v, lc)| {
             let out_path = jbuilder_view_output_path(v.name.as_str());
-            library::emit_library_class_pair(lc, app, out_path)
+            emit_view_pair(lc, app, out_path)
         })
         .collect()
 }
@@ -1010,7 +1025,7 @@ pub(crate) fn emit_lowered_views_and_jbuilder(app: &App) -> Vec<EmittedFile> {
         .zip(html_lcs.iter())
         .flat_map(|(v, lc)| {
             let out_path = view_output_path(&crate::lower::view::view_output_stem(v));
-            library::emit_library_class_pair(lc, app, out_path)
+            emit_view_pair(lc, app, out_path)
         })
         .collect();
     files.extend(emit_jbuilder_view_files(&jbuilder_views, &jbuilder_lcs, app));

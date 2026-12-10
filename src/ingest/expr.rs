@@ -365,6 +365,60 @@ fn assigned_literal(mut value: Expr, file: &str) -> Expr {
     value
 }
 
+/// A bare String literal directly mutated in place (`"".concat(x)`,
+/// `"a" << "b"`, `"a"[0] = "b"`) in a file without
+/// `# frozen_string_literal: true`: keep it unfrozen when emitted into a
+/// frozen file (`Views::*`) or Spinel.
+fn mutated_literal(recv: Option<Expr>, method: &str, file: &str) -> Option<Expr> {
+    let mut recv = recv?;
+    if is_string_mutator(method)
+        && matches!(&*recv.node, ExprNode::Lit { value: Literal::Str { .. } })
+        && recv.hint().is_none()
+        && super::sources::with_text(file, |text| !freezes_literals(text)).unwrap_or(false)
+    {
+        recv.set_hint(Some(crate::expr::IrHint::MutableStringLiteral));
+    }
+    Some(recv)
+}
+
+fn is_string_mutator(method: &str) -> bool {
+    matches!(
+        method,
+        "<<" | "concat"
+            | "prepend"
+            | "replace"
+            | "insert"
+            | "[]="
+            | "clear"
+            | "force_encoding"
+            | "encode!"
+            | "scrub!"
+            | "unicode_normalize!"
+            | "sub!"
+            | "gsub!"
+            | "tr!"
+            | "tr_s!"
+            | "delete!"
+            | "delete_prefix!"
+            | "delete_suffix!"
+            | "slice!"
+            | "chomp!"
+            | "chop!"
+            | "strip!"
+            | "lstrip!"
+            | "rstrip!"
+            | "downcase!"
+            | "upcase!"
+            | "capitalize!"
+            | "swapcase!"
+            | "succ!"
+            | "next!"
+            | "reverse!"
+            | "squeeze!"
+            | "squish!"
+    )
+}
+
 /// Does the source's leading comment block say `frozen_string_literal: true`?
 pub(crate) fn freezes_literals(text: &str) -> bool {
     // Not a bare prefix test: `=endnotes` neither opens nor closes an embedded document.
@@ -1436,6 +1490,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                     },
                 ));
             }
+            let recv = mutated_literal(recv, &method, file);
             let send = ExprNode::Send {
                 recv: recv.clone(),
                 method: Symbol::from(method),

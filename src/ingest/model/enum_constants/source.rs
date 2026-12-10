@@ -153,7 +153,7 @@ impl EnumConstants {
                     matches!(name, "Array" | "Enumerable" | "Symbol")
                 };
                 let is_guard_predicate_method = |name: &str| {
-                    matches!(name, "include?" | "member?" | "exclude?" | "==" | "eql?")
+                    matches!(name, "include?" | "member?" | "exclude?" | "==" | "eql?" | "freeze")
                 };
                 let mark_guarded_target = |receiver: Option<Node<'_>>,
                                            owner: &Option<String>,
@@ -452,10 +452,14 @@ impl EnumConstants {
                         | "singleton_method"
                         | "instance_method"
                         | "public_instance_method"
-                ) && let Some(o) = &owner
-                    && !is_core_owner(o)
-                {
-                    constants.guarded_send_uncertain_owners.insert(o.clone());
+                ) {
+                    if in_eval {
+                        constants.unknown_guarded_send_methods = true;
+                    } else if let Some(o) = &owner
+                        && !is_core_owner(o)
+                    {
+                        constants.guarded_send_uncertain_owners.insert(o.clone());
+                    }
                 }
                 if matches!(method.as_str(), "alias_method" | "define_method" | "define_singleton_method") {
                     if let Some(name) = args.first().and_then(symbol_or_string_value) {

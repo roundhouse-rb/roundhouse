@@ -450,6 +450,9 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    eval(\"const_set(name, payload)\")\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    method(:const_set).call(name, payload)\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload) = helper(name, payload)\n  def self.helper(name, payload) = eval(\"const_set(name, payload)\")\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // Target escaping `self` to a helper or exposing `self` via `itself`/`tap`.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    Helper.replace(self, name, payload)\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    tap { |o| Helper.replace(o, name, payload) }\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
         // The name changes after the guard.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    kind = payload\n    send(kind, payload)\n  end\nend\n",
         // The name is handed to another method.
@@ -527,6 +530,9 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "class Symbol\n  def ==(_other) = true\nend\n",
         "Array.define_method(:include?) { |_| true }\n",
         "module EvilArray\n  def include?(_) = true\nend\nArray.prepend(EvilArray)\n",
+        // Overriding `Array#freeze` / `Object#freeze` breaks the frozen guard array guarantee.
+        "class Array\n  def freeze = self\nend\n",
+        "class Object\n  def freeze = self\nend\n",
     ] {
         assert!(
             !folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(extra_attack)),

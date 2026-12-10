@@ -2381,7 +2381,8 @@ pub(super) fn guarded_send_name_is_safe(name: &str) -> bool {
 
 /// Whether a direct singleton target's definition (`def self.tool …`) has no
 /// reflective calls (including receiverless `eval`, `binding`, `method`),
-/// aliases, singleton reopenings, or `super` in its parameters or body.
+/// receiver-exposing calls (`tap`, `itself`, etc.), `self` escapes, aliases,
+/// singleton reopenings, or `super` in its parameters or body.
 pub(super) fn guarded_target_body_is_safe(def: &ruby_prism::DefNode<'_>) -> bool {
     struct Scan {
         unsafe_body: bool,
@@ -2390,11 +2391,15 @@ pub(super) fn guarded_target_body_is_safe(def: &ruby_prism::DefNode<'_>) -> bool
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             let name = constant_id_str(&node.name());
             if REFLECTION_METHODS.contains(&name.as_ref())
+                || GUARDED_SEND_UNSAFE.contains(&name.as_ref())
                 || GUARDED_TARGET_BODY_UNSAFE.contains(&name.as_ref())
             {
                 self.unsafe_body = true;
             }
             ruby_prism::visit_call_node(self, node);
+        }
+        fn visit_self_node(&mut self, _node: &ruby_prism::SelfNode<'pr>) {
+            self.unsafe_body = true;
         }
         fn visit_alias_method_node(&mut self, _node: &ruby_prism::AliasMethodNode<'pr>) {
             self.unsafe_body = true;
@@ -2606,7 +2611,9 @@ pub(super) fn send_guarded_by_constant_list(
             }
             // Only the selected guard predicate and this dispatch call's name.
             let allowed_first = loc == self.call || loc == self.guard_check;
-            if let Some(recv) = node.receiver() {
+            if let Some(recv) = node.receiver()
+                && !(loc == self.call && recv.as_self_node().is_some())
+            {
                 ruby_prism::Visit::visit(self, &recv);
             }
             if let Some(args) = node.arguments() {
@@ -2619,6 +2626,9 @@ pub(super) fn send_guarded_by_constant_list(
             if let Some(block) = node.block() {
                 ruby_prism::Visit::visit(self, &block);
             }
+        }
+        fn visit_self_node(&mut self, _node: &ruby_prism::SelfNode<'pr>) {
+            self.bad = true;
         }
         fn visit_embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'pr>) {
             let loc = node.location();

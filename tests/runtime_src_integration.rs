@@ -1492,7 +1492,11 @@ fn every_runtime_method_body_concretely_typed() {
     // `Arel::Attribute` arm reads the value once, as its String, where the
     // shared node arm read it untyped (-1 in active_record/relation.rb).
     // The ceiling is the measure.
-    const CEILING: usize = 1159;
+    // MEASURED 1161 on button_to runtime `params:` extraction (1159):
+    // `button_to_params_opt` reads the untyped `:params` entry from
+    // `Hash[Symbol, untyped]` opts and checks `is_a?(Hash)` (+2 in
+    // action_view/view_helpers.rb).
+    const CEILING: usize = 1161;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

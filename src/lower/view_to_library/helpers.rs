@@ -3,8 +3,8 @@
 //! `ViewHelpers.*` / `RouteHelpers.*` / `Inflector.*` Sends, and
 //! handles URL-position argument lowering.
 
-use crate::expr::{Expr, ExprNode, InterpPart, Literal};
-use crate::ident::Symbol;
+use crate::expr::{Expr, ExprNode, InterpPart, LValue, Literal};
+use crate::ident::{Symbol, VarId};
 use crate::naming::{singularize, snake_case};
 use crate::span::Span;
 
@@ -851,7 +851,7 @@ fn emit_button_to_inline(
     opts: Option<&Expr>,
     ctx: &ViewCtx,
 ) -> Option<Expr> {
-    let (prefix, suffix) = button_to_wrapper_parts(url, opts, ctx, inert_label(text, ctx))?;
+    let (_prelude, prefix, suffix) = button_to_wrapper_parts(url, opts, ctx, inert_label(text, ctx), false)?;
     let mut parts = prefix;
     parts.push(InterpPart::Expr { expr: escaped_label(text, ctx) });
     parts.extend(suffix);
@@ -886,14 +886,18 @@ pub(super) fn emit_inline_helper_block(
     // second; the block replaces the positional form's leading label.
     let url = args.first()?;
     let opts = args.get(1);
-    let (prefix, suffix) = match method {
-        // The url is evaluated before the block's content, as the
-        // markup writes them.
-        "button_to" => button_to_wrapper_parts(url, opts, ctx, true)?,
-        "link_to" => link_to_wrapper_parts(url, opts, ctx, true)?,
+    let (prelude, prefix, suffix) = match method {
+        // The url and options (including `params:`) are evaluated before the
+        // block's content, matching Ruby call argument order.
+        "button_to" => button_to_wrapper_parts(url, opts, ctx, true, true)?,
+        "link_to" => {
+            let (p, s) = link_to_wrapper_parts(url, opts, ctx, true)?;
+            (Vec::new(), p, s)
+        }
         _ => return None,
     };
     let mut out = vec![super::accumulator_append_call(string_interp(prefix), ctx)];
+    out.extend(prelude);
     let inner_ctx = ctx.with_locals(block_params.iter().map(|p| p.as_str().to_string()));
     out.extend(super::walker::walk_body(body, &inner_ctx));
     out.push(super::accumulator_append_call(string_interp(suffix), ctx));
@@ -909,9 +913,10 @@ fn button_to_wrapper_parts(
     opts: Option<&Expr>,
     ctx: &ViewCtx,
     string_ok: bool,
-) -> Option<(Vec<InterpPart>, Vec<InterpPart>)> {
+    bind_params_before_block: bool,
+) -> Option<(Vec<Expr>, Vec<InterpPart>, Vec<InterpPart>)> {
     let url_expr = emit_url_arg(url, ctx, string_ok)?;
-    Some(button_to_wrapper_markup(url_expr, hash_entries(opts)))
+    Some(button_to_wrapper_markup(url_expr, hash_entries(opts), bind_params_before_block))
 }
 
 /// The markup itself, with the URL already resolved — everything in
@@ -926,10 +931,12 @@ fn button_to_wrapper_parts(
 pub(crate) fn button_to_wrapper_markup(
     url_expr: Expr,
     mut opts_entries: Vec<(Expr, Expr)>,
-) -> (Vec<InterpPart>, Vec<InterpPart>) {
+    bind_params_before_block: bool,
+) -> (Vec<Expr>, Vec<InterpPart>, Vec<InterpPart>) {
     let method_expr = take_opt(&mut opts_entries, "method").unwrap_or_else(default_method_sym);
     let form_class_expr =
         take_opt(&mut opts_entries, "form_class").unwrap_or_else(default_form_class);
+    let params_expr = take_opt(&mut opts_entries, "params");
     // Remaining entries become `<button>` attributes.
     let button_opts = opts_entries;
 
@@ -967,10 +974,35 @@ pub(crate) fn button_to_wrapper_markup(
     });
     let mut suffix = vec![InterpPart::Text { value: "</button>".to_string() }];
     if !get {
+        // CSRF authenticity_token hidden input.
         suffix.push(InterpPart::Expr { expr: token_input });
     }
+    // Hidden `<input>` fields from `button_to ..., params: { ... }`, matching
+    // Rails' `UrlHelper#to_form_params`. For block forms, bind `params:` into a
+    // temporary before the block runs so Ruby call-argument order is preserved.
+    let mut prelude = Vec::new();
+    if let Some(params_expr) = params_expr {
+        let params_arg = if bind_params_before_block
+            && !matches!(&*params_expr.node, ExprNode::Lit { .. } | ExprNode::Var { .. })
+        {
+            let tmp = Symbol::from(format!("__rh_bt_params_{}", params_expr.span.start));
+            prelude.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: LValue::Var { id: VarId(0), name: tmp.clone() },
+                    value: params_expr,
+                },
+            ));
+            Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: tmp })
+        } else {
+            params_expr
+        };
+        suffix.push(InterpPart::Expr {
+            expr: view_helpers_call("button_to_params_inputs", vec![params_arg]),
+        });
+    }
     suffix.push(InterpPart::Text { value: "</form>".to_string() });
-    (parts, suffix)
+    (prelude, parts, suffix)
 }
 
 /// Extract the entries Vec from a `Hash` literal opts arg, or empty

@@ -85,7 +85,8 @@ pub(super) fn emit_form_tag_inline(args: &[Expr], block: &Expr, ctx: &ViewCtx) -
     };
     let mut out: Vec<Expr> = Vec::new();
     let comps = bind_action(&mut out, comps, "tag_form_action_rh");
-    out.push(emit_open_form_tag(&comps, ctx, false));
+    let multipart = explicit_multipart(&comps.opts_entries);
+    out.push(emit_open_form_tag(&comps, ctx, multipart));
     out.push(accumulator_append_call(csrf_token_input_for(&comps.action, &comps.method), ctx));
     out.extend(walk_body(body, &ctx.inlined()));
     out.push(accumulator_append_call(lit_str("</form>".to_string()), ctx));
@@ -185,7 +186,8 @@ pub(super) fn emit_form_with_blockless(args: &[Expr], ctx: &ViewCtx) -> Option<V
     };
     let mut out: Vec<Expr> = form_with_entry(ctx).into_iter().collect();
     let comps = bind_action(&mut out, comps, "form_action_rh");
-    out.push(emit_open_form_tag(&comps, ctx, false));
+    let multipart = explicit_multipart(&comps.opts_entries);
+    out.push(emit_open_form_tag(&comps, ctx, multipart));
     if !is_get(&comps.method) {
         // (bound once: the override and the token read one evaluation of `method:`)
         let method_var = Symbol::from("form_method_rh");
@@ -343,7 +345,12 @@ fn emit_form_inline(
     //    flow through `_method` override below), "get" for a GET form.
     let comps = bind_action(&mut out, comps, &format!("{form_param_str}_action"));
     let lead = form_for.map(|html| form_for_lead(&comps, &record_var, html)).unwrap_or_default();
-    out.push(emit_open_form_tag_led(&comps, ctx, block_has_file_field(body, form_param_str, ctx), &lead));
+    let multipart = if block_has_file_field(body, form_param_str, ctx) {
+        MultipartAttr::True
+    } else {
+        explicit_multipart(&comps.opts_entries)
+    };
+    out.push(emit_open_form_tag_led(&comps, ctx, multipart, &lead));
 
     // 2. Method override: `<input type="hidden" name="_method"
     //    value="patch">` for non-get/post methods, empty string
@@ -581,12 +588,36 @@ fn sends_token(entries: &[(Expr, Expr)]) -> bool {
     !matches!(tag_option(entries, "authenticity_token").map(|v| v.node), Some(n) if matches!(&*n, ExprNode::Lit { value: Literal::Bool { value: false } }))
 }
 
-fn emit_open_form_tag(comps: &FormWithComponents, ctx: &ViewCtx, multipart: bool) -> Expr {
+enum MultipartAttr {
+    False,
+    True,
+    Dynamic(Expr),
+}
+
+fn explicit_multipart(entries: &[(Expr, Expr)]) -> MultipartAttr {
+    match tag_option(entries, "multipart") {
+        None => MultipartAttr::False,
+        Some(v) => match &*v.node {
+            ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil } => {
+                MultipartAttr::False
+            }
+            ExprNode::Lit { value: Literal::Bool { value: true } } => MultipartAttr::True,
+            _ => MultipartAttr::Dynamic(v),
+        },
+    }
+}
+
+fn emit_open_form_tag(comps: &FormWithComponents, ctx: &ViewCtx, multipart: MultipartAttr) -> Expr {
     emit_open_form_tag_led(comps, ctx, multipart, &[])
 }
 
 /// `lead` renders before `action`: form_for's html options, which Rails merges its defaults under.
-fn emit_open_form_tag_led(comps: &FormWithComponents, ctx: &ViewCtx, multipart: bool, lead: &[(Expr, Expr)]) -> Expr {
+fn emit_open_form_tag_led(
+    comps: &FormWithComponents,
+    ctx: &ViewCtx,
+    multipart: MultipartAttr,
+    lead: &[(Expr, Expr)],
+) -> Expr {
     let mut parts: Vec<InterpPart> = vec![InterpPart::Text { value: "<form".to_string() }];
     append_attr_parts(&mut parts, lead);
     parts.push(InterpPart::Text {
@@ -598,14 +629,29 @@ fn emit_open_form_tag_led(comps: &FormWithComponents, ctx: &ViewCtx, multipart: 
     parts.push(InterpPart::Text {
         value: format!("\" accept-charset=\"UTF-8\" method=\"{}\"", if is_get(&comps.method) { "get" } else { "post" }),
     });
-    // `enctype`: what Rails renders for `multipart: true`, which a
-    // `file_field` in the block sets for it (`block_has_file_field`).
-    // Without it the browser posts the file INPUT's value — the bare
-    // filename — and nothing uploads.
-    if multipart {
-        parts.push(InterpPart::Text {
-            value: " enctype=\"multipart/form-data\"".to_string(),
-        });
+    // `enctype`: what Rails renders for `multipart: true` (top-level or under
+    // `html:`), or when a `file_field` in the block sets it on the builder
+    // (`block_has_file_field`). Without it the browser posts the file INPUT's
+    // value — the bare filename — and nothing uploads.
+    match multipart {
+        MultipartAttr::True => {
+            parts.push(InterpPart::Text {
+                value: " enctype=\"multipart/form-data\"".to_string(),
+            });
+        }
+        MultipartAttr::Dynamic(cond) => {
+            parts.push(InterpPart::Expr {
+                expr: Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond,
+                        then_branch: lit_str(" enctype=\"multipart/form-data\"".to_string()),
+                        else_branch: lit_str(String::new()),
+                    },
+                ),
+            });
+        }
+        MultipartAttr::False => {}
     }
     // The user's opts go through the SHARED attribute renderer — the
     // one link_to, button_to, the tag builder and the form builder all

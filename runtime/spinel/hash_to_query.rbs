@@ -4,5 +4,8 @@ module ActionView
   module ViewHelpers
     def self.to_query_pairs: (Hash[untyped, untyped] params, String namespace) -> String
     def self.to_query_value: (String name, untyped value) -> String
+    def self.button_to_params_inputs: (untyped params) -> String
+    def self.button_to_params_pairs: (untyped params, String namespace) -> String
+    def self.button_to_params_value: (String name, untyped value) -> String
   end
 end

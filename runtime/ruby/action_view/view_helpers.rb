@@ -440,6 +440,41 @@ module ActionView
       pairs.join("&")
     end
 
+    # Attribute-context escape for `button_to ..., params:` hidden inputs:
+    # `html_escape` passes `SafeString` (`raw(...)`) through unchanged on CRuby,
+    # so always escape double quotes afterwards to prevent attribute breakout.
+    def self.button_to_attr_escape(s)
+      html_escape(s).gsub("\"", "&quot;")
+    end
+
+    # Hidden `<input>` fields for `button_to ..., params: { ... }`, matching
+    # Rails' `ActionView::Helpers::UrlHelper#to_form_params`. Same shared-vs-
+    # ruby-family split as `to_query` above: the shared version handles flat
+    # scalar hashes on every target, and `runtime/spinel/hash_to_query.rb`
+    # reopens it with full nested Hash/Array support for CRuby and Spinel.
+    def self.button_to_params_inputs(params)
+      button_to_params_pairs(params, "")
+    end
+
+    def self.button_to_params_pairs(params, namespace)
+      inputs = []
+      params.each do |key, value|
+        name = namespace.empty? ? key.to_s : "#{namespace}[#{key.to_s}]"
+        escaped_name = button_to_attr_escape(name)
+        inputs << (value.nil? ? "<input type=\"hidden\" name=\"#{escaped_name}\" autocomplete=\"off\" />" : "<input type=\"hidden\" name=\"#{escaped_name}\" value=\"#{button_to_attr_escape(ActiveSupport.to_param(value))}\" autocomplete=\"off\" />")
+      end
+      inputs.join("")
+    end
+
+    def self.button_to_params_opt(opts)
+      raw_params = opts.fetch(:params, nil)
+      if raw_params.is_a?(Hash)
+        button_to_params_inputs(raw_params)
+      else
+        ""
+      end
+    end
+
     # The SECOND url encoding. `URL_ESCAPES` above is `CGI.escape` —
     # FORM encoding, what `Hash#to_query` runs, where a space is `+`. A
     # `mailto:` URI is a URI COMPONENT, which Rails encodes with
@@ -1012,6 +1047,7 @@ module ActionView
       inner_opts = opts.to_h.dup
       inner_opts.delete(:method)
       inner_opts.delete(:form_class)
+      inner_opts.delete(:params)
       # `.to_h` makes form_attrs a Hash (Ruby no-op; Crystal converts
        # the NamedTuple literal). Subsequent `[:class] = ...` mutation
       # would fail on Crystal's immutable NamedTuple.
@@ -1037,7 +1073,8 @@ module ActionView
       # Through the one choke point, so the broadcast-render omission
       # above covers button_to forms too.
       auth_token_input = csrf_token_hidden_input_for(href.to_s, method_text)
-      %(<form#{render_attrs(form_attrs)}>#{method_input}<button#{button_attrs}>#{html_escape(text)}</button>#{auth_token_input}</form>)
+      params_inputs = button_to_params_opt(opts)
+      %(<form#{render_attrs(form_attrs)}>#{method_input}<button#{button_attrs}>#{html_escape(text)}</button>#{auth_token_input}#{params_inputs}</form>)
     end
   
     # ── Asset / meta tag helpers (stubs for now) ─────────────────────
@@ -1366,10 +1403,12 @@ module ActionView
       attrs = opts.to_h.dup
       attrs.delete(:method)
       attrs.delete(:form_class)
+      attrs.delete(:params)
       # Rails' GET form carries neither a method override nor the token.
       form_method = method == "get" ? "get" : "post"
       token = method == "get" ? "" : csrf_token_hidden_input_for(url.to_s, method)
-      "<form action=\"#{html_escape(url.to_s)}\" method=\"#{form_method}\" class=\"#{html_escape(form_class)}\">#{method_override_input(method)}<button type=\"submit\"#{render_attrs(attrs)}>#{html}</button>#{token}</form>"
+      params_inputs = button_to_params_opt(opts)
+      "<form action=\"#{html_escape(url.to_s)}\" method=\"#{form_method}\" class=\"#{html_escape(form_class)}\">#{method_override_input(method)}<button type=\"submit\"#{render_attrs(attrs)}>#{html}</button>#{token}#{params_inputs}</form>"
     end
 
     # Rails' `ensure_valid_html5_tag_name` (`/\A[a-zA-Z][^\s\/>]*\z/`):

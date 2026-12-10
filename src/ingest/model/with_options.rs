@@ -43,15 +43,16 @@ pub(in crate::ingest) fn is_with_options(call: &CallNode<'_>) -> bool {
     call.receiver().is_none() && constant_id_str(&call.name()) == "with_options"
 }
 
-/// The body items the block expands to, or the decline that names what
-/// blocked it.
-pub(in crate::ingest) fn expand(
+/// Replay each effective merged call inside `call`, yielding its original
+/// inner `(start, end)` byte span and the effective (original or reparsed)
+/// AST node.
+fn walk_merged(
     call: &CallNode<'_>,
     outer: &[MergedOption],
-    owner: &ClassId,
     file: &str,
-    class_consts: &ClassConsts,
-) -> IngestResult<Vec<ModelBodyItem>> {
+    silent: bool,
+    on_call: &mut impl FnMut((usize, usize), &Node<'_>) -> IngestResult<()>,
+) -> IngestResult<()> {
     let Some(block) = call.block().and_then(|b| b.as_block_node()) else {
         return Err(merge::gap(file, "only the block form is composed"));
     };
@@ -62,8 +63,7 @@ pub(in crate::ingest) fn expand(
         })?),
     };
     let merged = merge::block_options(call, outer, file)?;
-    let Some(body) = block.body() else { return Ok(Vec::new()) };
-    let mut items = Vec::new();
+    let Some(body) = block.body() else { return Ok(()) };
     for stmt in flatten_statements(body) {
         let Some(inner) = stmt.as_call_node() else {
             return Err(merge::gap(file, "only calls inside the block are composed"));
@@ -88,7 +88,7 @@ pub(in crate::ingest) fn expand(
             if receiver_len != 0 {
                 return Err(merge::gap(file, "a nested `with_options` on the block parameter is not composed"));
             }
-            items.extend(expand(&inner, options, owner, file, class_consts)?);
+            walk_merged(&inner, options, file, silent, on_call)?;
             continue;
         }
         if inner.block().is_some() {
@@ -97,37 +97,72 @@ pub(in crate::ingest) fn expand(
                 &format!("`{name}` with a block is not composed (Rails merges the options into its nested calls too)"),
             ));
         }
-        let comments: Vec<Comment> = Vec::new();
-        let no_defaults: Option<&mut IndexMap<Symbol, Expr>> = None;
-        let inner_span = crate::span::Span {
-            file: super::super::sources::file_id(file),
-            start: inner.location().start_offset() as u32,
-            end: inner.location().end_offset() as u32,
-        };
+        let orig = (inner.location().start_offset(), inner.location().end_offset());
         match merge::merged_call_source(&inner, options, receiver_len, true, file)? {
-            None => items.extend(super::ingest_model_body_items(&stmt, owner, file, comments, no_defaults, class_consts)?),
+            None => on_call(orig, &stmt)?,
             Some(source) => {
-                let result = super::super::prism::parse(&source, file);
+                let result = if silent {
+                    super::super::prism::parse_silent(&source)
+                } else {
+                    super::super::prism::parse(&source, file)
+                };
                 let root = result.node();
                 let Some(reparsed) = root.as_program_node().and_then(|p| p.statements().body().iter().next()) else {
                     return Err(merge::gap(file, "merged call did not re-parse"));
                 };
-                let mut expanded = super::ingest_model_body_items(&reparsed, owner, file, comments, no_defaults, class_consts)?;
-                // Keep the original inner call's span: `merged_call_source`
-                // extends past `inner`'s end (and can extend past the enclosing
-                // `with_options` call), so post-ingest span checks against the
-                // original AST (`folded_enum_validation_lists`) need the
-                // unexpanded span.
-                for item in &mut expanded {
-                    if let ModelBodyItem::Validation { span: at, .. } = item {
-                        *at = inner_span;
-                    }
-                }
-                items.extend(expanded);
+                on_call(orig, &reparsed)?;
             }
         }
     }
+    Ok(())
+}
+
+/// The body items the block expands to, or the decline that names what
+/// blocked it.
+pub(in crate::ingest) fn expand(
+    call: &CallNode<'_>,
+    outer: &[MergedOption],
+    owner: &ClassId,
+    file: &str,
+    class_consts: &ClassConsts,
+) -> IngestResult<Vec<ModelBodyItem>> {
+    let mut items = Vec::new();
+    let file_id = super::super::sources::file_id(file);
+    walk_merged(call, outer, file, false, &mut |orig, node| {
+        let comments: Vec<Comment> = Vec::new();
+        let no_defaults: Option<&mut IndexMap<Symbol, Expr>> = None;
+        let inner_span = crate::span::Span {
+            file: file_id,
+            start: orig.0 as u32,
+            end: orig.1 as u32,
+        };
+        let mut expanded = super::ingest_model_body_items(node, owner, file, comments, no_defaults, class_consts)?;
+        // Keep the original inner call's span: `merged_call_source` extends
+        // past `inner`'s end (and can extend past the enclosing `with_options`
+        // call), so post-ingest span checks against the original AST need the
+        // unexpanded span.
+        for item in &mut expanded {
+            if let ModelBodyItem::Validation { span: at, .. } = item {
+                *at = inner_span;
+            }
+        }
+        items.extend(expanded);
+        Ok(())
+    })?;
     Ok(items)
+}
+
+/// Silently walk the effective merged calls of a `with_options` block for
+/// post-ingest dependency rechecks (`folded_enum_validation_lists`).
+pub(super) fn visit_merged_calls(
+    call: &CallNode<'_>,
+    file: &str,
+    on_call: &mut impl FnMut((usize, usize), &Node<'_>),
+) {
+    let _ = walk_merged(call, &[], file, true, &mut |orig, node| {
+        on_call(orig, node);
+        Ok(())
+    });
 }
 
 /// The one plain required parameter of `|o|`, or `None` for anything else.

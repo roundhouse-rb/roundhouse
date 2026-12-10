@@ -1799,7 +1799,7 @@ fn folded_enum_validation_lists(
     model: &Model,
     source: &crate::span::SourceFile,
     constants: &EnumConstants,
-) -> crate::det::HashMap<Span, Vec<Literal>> {
+) -> crate::det::HashMap<((usize, usize), Span), Vec<Literal>> {
     let validations: Vec<_> = model.body.iter().filter_map(|item| match item {
         ModelBodyItem::Validation { span, .. } if !span.is_synthetic() && span.file == model.span.file => {
             Some((span.start as usize, span.end as usize))
@@ -1824,8 +1824,9 @@ fn folded_enum_validation_lists(
         owners: &'a [String],
         validations: &'a [(usize, usize)],
         file: crate::span::FileId,
+        origin: (usize, usize),
         inside: bool,
-        uses: &'a mut crate::det::HashMap<Span, Vec<Literal>>,
+        uses: &'a mut crate::det::HashMap<((usize, usize), Span), Vec<Literal>>,
     }
     impl Reads<'_> {
         fn record(&mut self, node: &Node<'_>) {
@@ -1835,7 +1836,17 @@ fn folded_enum_validation_lists(
                     .derived_enum_list(node)
                     .or_else(|| self.table.imported_validation_value(node, self.constants, self.owners))
             {
-                self.uses.insert(Span { file: self.file, start: node.location().start_offset() as u32, end: node.location().end_offset() as u32 }, values);
+                self.uses.insert(
+                    (
+                        self.origin,
+                        Span {
+                            file: self.file,
+                            start: node.location().start_offset() as u32,
+                            end: node.location().end_offset() as u32,
+                        },
+                    ),
+                    values,
+                );
             }
         }
     }
@@ -1860,10 +1871,31 @@ fn folded_enum_validation_lists(
         owners: &owners,
         validations: &validations,
         file: model.span.file,
+        origin: (0, 0),
         inside: false,
         uses: &mut uses,
     };
-    for stmt in &stmts { ruby_prism::Visit::visit(&mut reads, stmt); }
+    for stmt in &stmts {
+        if let Some(call) = stmt.as_call_node()
+            && with_options::is_with_options(&call)
+        {
+            // Replay effective merged calls so constants overridden by an
+            // inner validation (`with_options inclusion: ... { validates :k, inclusion: ... }`)
+            // or sitting on non-validation siblings are not treated as
+            // dependencies of the validation.
+            with_options::visit_merged_calls(&call, &source.path, &mut |orig, merged_node| {
+                if validations.contains(&orig) {
+                    reads.origin = orig;
+                    reads.inside = true;
+                    ruby_prism::Visit::visit(&mut reads, merged_node);
+                    reads.inside = false;
+                }
+            });
+            continue;
+        }
+        reads.origin = (0, 0);
+        ruby_prism::Visit::visit(&mut reads, stmt);
+    }
     uses
 }
 
@@ -2322,6 +2354,7 @@ pub(super) fn send_guarded_by_constant_list(
         body.as_statements_node()?.body().iter().collect()
     };
     let start = call.location().start_offset();
+    let call_span = (start, call.location().end_offset());
     let holder = stmts
         .iter()
         .position(|s| s.location().start_offset() <= start && start < s.location().end_offset())?;
@@ -2349,9 +2382,9 @@ pub(super) fn send_guarded_by_constant_list(
 
     struct Uses<'a> {
         var: &'a str,
-        guard_check: usize,
+        guard_check: (usize, usize),
         guard_span: (usize, usize),
-        call: usize,
+        call: (usize, usize),
         depth: u32,
         bad: bool,
     }
@@ -2392,13 +2425,15 @@ pub(super) fn send_guarded_by_constant_list(
             ruby_prism::Visit::visit(self, &node.expression());
         }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-            let at = node.location().start_offset();
+            // Compare full `(start, end)` spans so chained calls sharing a
+            // start offset (`send(kind, …).send(:eval, …)`) are distinguished.
+            let loc = (node.location().start_offset(), node.location().end_offset());
             // Calls that can read or rewrite locals in this frame without an
             // AST write node (`binding`, `eval`, string `*_eval`,
             // `local_variable_set`, or dynamic dispatch / method lookup that
             // can reach them on `self`, `Kernel`, procs, etc.), regardless of
             // receiver.
-            if at != self.call
+            if loc != self.call
                 && matches!(
                     constant_id_str(&node.name()).as_ref(),
                     "binding"
@@ -2418,7 +2453,7 @@ pub(super) fn send_guarded_by_constant_list(
                 self.bad = true;
             }
             // Only the selected guard predicate and this dispatch call's name.
-            let allowed_first = at == self.call || at == self.guard_check;
+            let allowed_first = loc == self.call || loc == self.guard_check;
             if let Some(recv) = node.receiver() {
                 ruby_prism::Visit::visit(self, &recv);
             }
@@ -2470,7 +2505,7 @@ pub(super) fn send_guarded_by_constant_list(
             self.written(node.name(), node.depth());
         }
     }
-    let mut uses = Uses { var: &var, guard_check, guard_span, call: start, depth: 0, bad: false };
+    let mut uses = Uses { var: &var, guard_check, guard_span, call: call_span, depth: 0, bad: false };
     // Parameter defaults run in the same local scope and may capture `var` in a closure.
     if let Some(params) = def.parameters() {
         ruby_prism::Visit::visit(&mut uses, &params.as_node());
@@ -2481,9 +2516,9 @@ pub(super) fn send_guarded_by_constant_list(
 
 /// Keyword `return …` under `unless LIST.include?(var)` (or `member?`), or
 /// under `if LIST.exclude?(var)`: the constant `LIST` and the predicate call's
-/// start offset. `raise`/`fail` are not accepted because an owner or ancestor
-/// can override them and return normally into `send`.
-fn list_guard(stmt: &Node<'_>, var: &str) -> Option<(String, usize)> {
+/// `(start, end)` span. `raise`/`fail` are not accepted because an owner or
+/// ancestor can override them and return normally into `send`.
+fn list_guard(stmt: &Node<'_>, var: &str) -> Option<(String, (usize, usize))> {
     let (predicate, statements, negated) = if let Some(unless) = stmt.as_unless_node() {
         if unless.else_clause().is_some() {
             return None;
@@ -2515,7 +2550,7 @@ fn list_guard(stmt: &Node<'_>, var: &str) -> Option<(String, usize)> {
     let [arg] = args.as_slice() else { return None };
     arg.as_local_variable_read_node()
         .is_some_and(|r| r.depth() == 0 && constant_id_str(&r.name()) == var)
-        .then_some((constant, check.location().start_offset()))
+        .then_some((constant, (check.location().start_offset(), check.location().end_offset())))
 }
 
 /// Methods whose result is a new object, never the receiver or one of its

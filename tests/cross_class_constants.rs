@@ -433,6 +433,8 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    self.eval(\"kind = :const_set\")\n    send(kind, name, payload)\n  end\nend\n",
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    Kernel.binding.local_variable_set(:kind, :const_set)\n    send(kind, name, payload)\n  end\nend\n",
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    Kernel.public_send(:eval, \"kind = :const_set\")\n    send(kind, name, payload)\n  end\nend\n",
+        // Chained `.send(:eval, ...)` shares `start_offset` with the guarded `send`.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    2.times do\n      send(kind, name, payload).send(:eval, \"kind = :const_set\")\n    end\n  end\n\n  def self.tool(_name, _payload) = nil\nend\n",
         // The name changes after the guard.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    kind = payload\n    send(kind, payload)\n  end\nend\n",
         // The name is handed to another method.
@@ -518,5 +520,30 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     assert!(
         gaps_with_opts_mut.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
         "expected consumed controller mutation of with_options Operation::MODES to raise validation invalidation gap: {gaps_with_opts_mut:?}"
+    );
+
+    // When an inner validation overrides the outer `with_options` key, mutating
+    // the overridden constant must NOT falsely invalidate the validation.
+    let overridden_with_opts_model = "class Widget < ApplicationRecord\n  with_options inclusion: { in: Operation::MODES }, allow_nil: true do\n    validates :kind, inclusion: %w[x y]\n  end\nend\n";
+    let (app_overridden, gaps_overridden) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", overridden_with_opts_model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation::MODES << \"c\"\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        matches!(
+            rules(&app_overridden, "Widget", "kind").as_slice(),
+            [ValidationRule::Inclusion { values, .. }]
+                if *values == vec![Literal::Str { value: "x".into() }, Literal::Str { value: "y".into() }]
+        ),
+        "expected overridden with_options validation to keep %w[x y]: {:?} {gaps_overridden:?}",
+        rules(&app_overridden, "Widget", "kind")
+    );
+    assert!(
+        !gaps_overridden.iter().any(|g| g.contains("widget.rb")),
+        "mutating overridden outer with_options constant must not raise a gap: {gaps_overridden:?}"
     );
 }

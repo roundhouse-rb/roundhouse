@@ -539,9 +539,11 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     // Caller chaining reflection on `Operation.run(:tool)` also keeps reflection.
     let returns_self = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool = self\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind)\n  end\nend\n";
     assert!(!folds(returns_self, Some("class Caller\n  def self.go = Operation.run(:tool).const_get(:MODES) << \"c\"\nend\n")));
-    // Immutable Symbol guard lists stay eligible even across blocks or trailing calls.
-    let sym_in_block = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payloads)\n    return unless KINDS.include?(kind)\n    payloads.each { |p| send(kind, p.to_s) }\n  end\n\n  def self.tool(p) = p\n  def self.form(p) = p\nend\n";
-    assert!(folds(sym_in_block, None), "{sym_in_block}");
+    // Dispatch inside a block is rejected: a custom iterator (`items.each`) can
+    // execute the block with `Other.instance_exec(&block)`, rebinding `self`
+    // away from `Operation`.
+    let sym_in_block = "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, items)\n    return unless KINDS.include?(kind)\n    items.each { send(kind) << \"c\" }\n  end\n\n  def self.tool = []\nend\n";
+    assert!(!folds(sym_in_block, None), "{sym_in_block}");
 
     // The list itself changed elsewhere, or an external file aliases/extends
     // the owner's singleton methods: the guard proves nothing.
@@ -570,9 +572,10 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "class Object\n  def send(_kind, *_args) = nil\nend\n",
         // Removing a guard predicate with call-form `undef_method`.
         "class Array\n  undef_method :include?\n  def method_missing(*) = true\nend\n",
-        // Dynamic reflection on predicate classes (direct or via constant alias).
+        // Dynamic reflection on predicate classes (direct, via alias, or via unresolved receiver).
         "module Setup\n  def self.install(op)\n    Array.send(op, :include?) { true }\n  end\nend\n",
         "Arr = Array\nmodule Setup\n  def self.install(op)\n    Arr.send(op, :include?) { true }\n  end\nend\n",
+        "module Setup\n  def self.install(klass, op)\n    klass.send(op, :include?) { |*| true }\n  end\nend\n",
     ] {
         assert!(
             !folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(extra_attack)),
@@ -581,9 +584,10 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     }
 
     // Unrelated concerns, instance-table aliases (even sharing `:tool`),
-    // unrelated `include?` methods on user classes, and removing unrelated
-    // methods from `Array` keep `Operation.tool` eligible.
-    let unrelated = "module UnrelatedConcern\n  extend ActiveSupport::Concern\n  def bar = 1\n  alias_method :tool, :bar\nend\nclass CustomSet\n  def include?(_) = true\nend\nclass Array\n  def unrelated_helper = 1\n  undef_method :unrelated_helper\nend\n";
+    // unrelated `include?` methods on user classes, removing unrelated
+    // methods from `Array`, and dynamic `send` on a known unrelated class
+    // keep `Operation.tool` eligible.
+    let unrelated = "module UnrelatedConcern\n  extend ActiveSupport::Concern\n  def bar = 1\n  alias_method :tool, :bar\nend\nclass CustomSet\n  def include?(_) = true\nend\nclass Array\n  def unrelated_helper = 1\n  undef_method :unrelated_helper\nend\nclass OtherBox\n  def self.run(op) = OtherBox.send(op)\nend\n";
     assert!(folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(unrelated)));
 
     // `def self.tool` inside `class << self` defines on `Operation.singleton_class`,

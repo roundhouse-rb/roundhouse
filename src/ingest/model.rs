@@ -2637,20 +2637,23 @@ pub(super) fn send_guarded_by_constant_list(
     {
         return None;
     }
-    // The dispatch must share `self` with the `def` and read the `def`'s own
-    // binding of `var`, not a block parameter shadowing it.
-    let mut call_block_depth: u32 = 0;
+    // The dispatch must run directly in the `def` (never inside a block or
+    // lambda whose callee could rebind `self` via `instance_exec`), and read
+    // the `def`'s own binding of `var`.
     for parent in &parents[at + 1..] {
-        match parent {
-            Node::BlockNode { .. } | Node::LambdaNode { .. } => call_block_depth += 1,
-            Node::ClassNode { .. }
-            | Node::ModuleNode { .. }
-            | Node::SingletonClassNode { .. }
-            | Node::DefNode { .. } => return None,
-            _ => {}
+        if matches!(
+            parent,
+            Node::BlockNode { .. }
+                | Node::LambdaNode { .. }
+                | Node::ClassNode { .. }
+                | Node::ModuleNode { .. }
+                | Node::SingletonClassNode { .. }
+                | Node::DefNode { .. }
+        ) {
+            return None;
         }
     }
-    if first_read.depth() != call_block_depth {
+    if first_read.depth() != 0 {
         return None;
     }
     let def = parents[at].as_def_node()?;

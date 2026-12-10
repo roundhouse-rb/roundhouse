@@ -492,7 +492,7 @@ impl EnumConstants {
                     Some(r) if r.as_self_node().is_some() => in_eval || owner.as_deref().is_some_and(is_guard_predicate_owner),
                     Some(r) => EnumConstants::path(&r)
                         .and_then(|p| p.rsplit("::").next().map(is_guard_predicate_owner))
-                        .unwrap_or(false),
+                        .unwrap_or(true),
                 };
                 let touches_predicate_or_core = touches_predicate_owner
                     || match call.receiver() {

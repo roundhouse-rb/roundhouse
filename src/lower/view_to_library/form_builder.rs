@@ -1636,47 +1636,42 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
         _ => unreachable!(),
     };
 
-    fn is_safe_xml_attr_name(name: &str) -> bool {
-        let bytes = name.as_bytes();
-        !bytes.is_empty()
-            && matches!(bytes[0], b'@' | b':' | b'A'..=b'Z' | b'_' | b'a'..=b'z')
-            && bytes[1..].iter().all(|b| {
+    // Mirror `ActionView::ViewHelpers.xml_name_escape` so literal option keys
+    // omit blank names and escape unsafe characters while staying on the inline
+    // attribute path (preserving `class:` array normalization on strict targets).
+    fn xml_name_escape_static(name: &str) -> String {
+        if name.is_empty()
+            || name
+                .bytes()
+                .all(|b| matches!(b, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' '))
+        {
+            return String::new();
+        }
+        let mut out = String::with_capacity(name.len());
+        for (i, ch) in name.chars().enumerate() {
+            let valid = if i == 0 {
+                matches!(ch, '@' | ':' | 'A'..='Z' | '_' | 'a'..='z')
+            } else {
                 matches!(
-                    b,
-                    b'@' | b':' | b'A'..=b'Z' | b'_' | b'a'..=b'z' | b'.' | b'0'..=b'9' | b'-'
+                    ch,
+                    '@' | ':' | 'A'..='Z' | '_' | 'a'..='z' | '.' | '0'..='9' | '-'
                 )
-            })
-    }
-
-    fn is_safe_xml_attr_tail(name: &str) -> bool {
-        let bytes = name.as_bytes();
-        !bytes.is_empty()
-            && bytes.iter().all(|b| {
-                matches!(
-                    b,
-                    b'@' | b':' | b'A'..=b'Z' | b'_' | b'a'..=b'z' | b'.' | b'0'..=b'9' | b'-'
-                )
-            })
+            };
+            out.push(if valid { ch } else { '_' });
+        }
+        out
     }
 
     // Every option key (and nested data:/aria: key) must be a literal Symbol or
-    // String whose name passes `xml_name_escape` unchanged; dynamic, blank, or
-    // escapable keys fall back to the runtime helper so `render_attrs` omits
-    // blank names and escapes unsafe characters consistently.
+    // String for compile-time lowering; dynamic keys fall back to the runtime helper.
     for (k, v) in raw_opts {
         let Some(k_str) = key_of(k) else {
             return fallback_runtime(args, ctx);
         };
-        if !is_safe_xml_attr_name(k_str) {
-            return fallback_runtime(args, ctx);
-        }
         if matches!(k_str, "data" | "aria") {
             match &*v.node {
                 ExprNode::Hash { entries, .. } => {
-                    if entries
-                        .iter()
-                        .any(|(dk, _)| !key_of(dk).is_some_and(is_safe_xml_attr_tail))
-                    {
+                    if entries.iter().any(|(dk, _)| key_of(dk).is_none()) {
                         return fallback_runtime(args, ctx);
                     }
                 }
@@ -1763,7 +1758,7 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
     let mut explicit_id: Option<Expr> = None;
     let mut explicit_value: Option<Expr> = None;
     let mut explicit_checked: Option<Expr> = None;
-    let mut attr_opts: Vec<(Expr, Expr)> = Vec::new();
+    let mut raw_attr_opts: Vec<(Expr, Expr)> = Vec::new();
     for (k, v) in raw_opts {
         let norm_k = normalize_key(k).expect("validated literal key");
         let k_str = key_of(&norm_k).expect("normalized symbol key");
@@ -1831,13 +1826,59 @@ pub(super) fn emit_radio_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
             "value" => explicit_value = Some(bound_v),
             "checked" if checked_bound.is_some() => explicit_checked = Some(bound_v),
             _ => {
-                if let Some((_, slot)) = attr_opts.iter_mut().find(|(ek, _)| key_of(ek) == Some(k_str)) {
+                if let Some((_, slot)) =
+                    raw_attr_opts.iter_mut().find(|(ek, _)| key_of(ek) == Some(k_str))
+                {
                     *slot = bound_v;
                 } else {
-                    attr_opts.push((norm_k, bound_v));
+                    raw_attr_opts.push((norm_k, bound_v));
                 }
             }
         }
+    }
+
+    // Apply `xml_name_escape` to every remaining option key (and flatten
+    // nested `data:`/`aria:` entries with escaped `prefix-subkey` names) so
+    // blank keys vanish and unsafe names escape without leaving the inline path.
+    let mut attr_opts: Vec<(Expr, Expr)> = Vec::new();
+    for (norm_k, bound_v) in raw_attr_opts {
+        let k_str = key_of(&norm_k).expect("normalized symbol key");
+        if matches!(k_str, "data" | "aria") {
+            if let ExprNode::Hash { entries, .. } = &*bound_v.node {
+                for (dk, dv) in entries {
+                    let dk_str = key_of(dk).expect("normalized inner key");
+                    let escaped =
+                        xml_name_escape_static(&format!("{k_str}-{}", dk_str.replace('_', "-")));
+                    if !escaped.is_empty() {
+                        attr_opts.push((
+                            Expr::new(
+                                dk.span,
+                                ExprNode::Lit {
+                                    value: Literal::Sym { value: Symbol::from(escaped.as_str()) },
+                                },
+                            ),
+                            dv.clone(),
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+        let escaped = xml_name_escape_static(k_str);
+        if escaped.is_empty() {
+            continue;
+        }
+        let key_expr = if escaped == k_str {
+            norm_k
+        } else {
+            Expr::new(
+                norm_k.span,
+                ExprNode::Lit {
+                    value: Literal::Sym { value: Symbol::from(escaped.as_str()) },
+                },
+            )
+        };
+        attr_opts.push((key_expr, bound_v));
     }
 
     let push_explicit_attr = |parts: &mut Vec<InterpPart>, attr: &str, v: Expr| {

@@ -361,7 +361,7 @@ S:<%= radio_button_tag :color, "blue", { :disabled => true, "disabled" => false 
 <% sym_false_opts = { checked: :false } %>
 T:<%= radio_button_tag :color, "blue", :false %>|<%= radio_button_tag :color, "blue", @sym_false %>|<%= radio_button_tag :color, "blue", @sym_upper_false %>|<%= radio_button_tag :color, "blue", sym_false_opts %>
 <% weird_opts = { " " => "v", "x\"y" => "v" } %>
-U:<%= radio_button_tag :color, "blue", { " " => "v", "x\"y" => "v" } %>|<%= radio_button_tag :color, "blue", weird_opts %>|<%= radio_button_tag :color, "blue", data: { "x\"y" => "v" } %>
+U:<%= radio_button_tag :color, "blue", { " " => "v", "x\"y" => "v" } %>|<%= radio_button_tag :color, "blue", weird_opts %>|<%= radio_button_tag :color, "blue", data: { "x\"y" => "v" } %>|<%= radio_button_tag :color, "blue", { class: ["a", "b"], "x y" => "v", " " => "drop" } %>
 <% n = 1; s = "blue" %>
 V:<%= radio_button_tag :a, n %>|<%= radio_button_tag :b, s %>
 "##,
@@ -443,7 +443,8 @@ raise ":false / :FALSE must remain truthy on both inline and fallback paths: #{t
 u = html[/^U:(.*)/, 1]
 expected_weird = '<input type="radio" name="color" id="color_blue" value="blue" x_y="v">'
 expected_nested_weird = '<input type="radio" name="color" id="color_blue" value="blue" data-x_y="v">'
-raise "blank/quoted attribute names must match runtime xml_name_escape rules: #{u.inspect}" unless u == [expected_weird, expected_weird, expected_nested_weird].join("|")
+expected_class_array_weird = '<input type="radio" name="color" id="color_blue" value="blue" class="a b" x_y="v">'
+raise "blank/quoted attribute names must match runtime xml_name_escape rules: #{u.inspect}" unless u == [expected_weird, expected_weird, expected_nested_weird, expected_class_array_weird].join("|")
 
 v = html[/^V:(.*)/, 1]
 raise "sequential mixed-type radio_button_tag calls failed: #{v.inspect}" unless v == '<input type="radio" name="a" id="a_1" value="1">|<input type="radio" name="b" id="b_blue" value="blue">'
@@ -517,7 +518,7 @@ fn dynamic_radio_button_tag_provides_sanitize_to_id_and_fallback_on_rust_and_ts_
             )
             .write(
                 "app/views/radios_rust/show.html.erb",
-                "<% opts = { id: \"custom\" }; n = 1; s = \"blue\" %>\n<%= radio_button_tag @field, @opt %>\n<%= radio_button_tag :color, @emoji %>\n<%= radio_button_tag :color, \"blue\", opts %>\n<%= radio_button_tag :a, n %>\n<%= radio_button_tag :b, s %>\n",
+                "<% opts = { id: \"custom\" }; n = 1; s = \"blue\" %>\n<%= radio_button_tag @field, @opt %>\n<%= radio_button_tag :color, @emoji %>\n<%= radio_button_tag :color, \"blue\", opts %>\n<%= radio_button_tag :a, n %>\n<%= radio_button_tag :b, s %>\n<%= radio_button_tag :color, \"blue\", { class: [\"a\", \"b\"], \"x y\" => \"v\", \" \" => \"drop\" } %>\n",
             )
     };
 
@@ -579,6 +580,16 @@ fn dynamic_radio_button_tag_provides_sanitize_to_id_and_fallback_on_rust_and_ts_
     assert!(
         rs_view.contains("serde_json::Value::Object("),
         "expected Rust view to coerce HashMap opts into serde_json::Value::Object:\n{rs_view}"
+    );
+    // Unsafe option names escape inline without dropping `class:` array normalization on Rust.
+    assert!(
+        rs_view.contains("class=\\\"{}\\\" x_y=\\\"{}\\\">\", \"a b\", \"v\"")
+            || (rs_view.contains("class=\\\"a b\\\"") && rs_view.contains("x_y=\\\"v\\\"")),
+        "expected Rust view to preserve inline class-array normalization alongside escaped attr names:\n{rs_view}"
+    );
+    assert!(
+        !rs_view.contains("drop"),
+        "expected blank-name attribute to be omitted inline on Rust:\n{rs_view}"
     );
     // Sequential radio_button_tag calls in the same render method must mint
     // distinct temporary names so mixed-type values (i64 then String) never

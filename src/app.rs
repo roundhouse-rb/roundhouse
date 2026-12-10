@@ -130,6 +130,7 @@ pub struct App {
     /// True when the target natively supports runtime `Object#extend` on any
     /// live object (CRuby / JRuby), so `lower::object_extend` leaves instance
     /// `extend` calls in place instead of replacing them with raise stubs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_object_extend: bool,
     /// Each gem-source file whose top level runs more than declarations
     /// when Ruby loads it (`ingest::library_class::file_program`): its

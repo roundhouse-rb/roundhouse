@@ -570,6 +570,9 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "class Object\n  def send(_kind, *_args) = nil\nend\n",
         // Removing a guard predicate with call-form `undef_method`.
         "class Array\n  undef_method :include?\n  def method_missing(*) = true\nend\n",
+        // Dynamic reflection on predicate classes (direct or via constant alias).
+        "module Setup\n  def self.install(op)\n    Array.send(op, :include?) { true }\n  end\nend\n",
+        "Arr = Array\nmodule Setup\n  def self.install(op)\n    Arr.send(op, :include?) { true }\n  end\nend\n",
     ] {
         assert!(
             !folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(extra_attack)),

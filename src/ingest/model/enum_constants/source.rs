@@ -515,7 +515,17 @@ impl EnumConstants {
                     constants.guard_predicate_overridden = true;
                 } else if matches!(
                     method.as_str(),
-                    "include" | "prepend" | "class_eval" | "module_eval" | "class_exec" | "module_exec" | "instance_eval" | "instance_exec"
+                    "send"
+                        | "__send__"
+                        | "public_send"
+                        | "include"
+                        | "prepend"
+                        | "class_eval"
+                        | "module_eval"
+                        | "class_exec"
+                        | "module_exec"
+                        | "instance_eval"
+                        | "instance_exec"
                 ) && touches_predicate_owner
                 {
                     constants.guard_predicate_overridden = true;

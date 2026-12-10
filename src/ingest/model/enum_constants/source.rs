@@ -162,11 +162,26 @@ impl EnumConstants {
                 let is_dispatch_method = |name: &str| {
                     matches!(name, "send" | "__send__" | "public_send")
                 };
+                // Inside `x.instance_eval do … end` (or `class_eval`, …)
+                // `self` is whatever `x` is: a definition there may land
+                // on any owner, so it is known by name only.
+                let in_eval = self.parents.windows(2).any(|pair| {
+                    matches!(&pair[1], Node::BlockNode { .. })
+                        && pair[0].as_call_node().is_some_and(|call| {
+                            super::derived::EVAL_METHODS.contains(&constant_id_str(&call.name()).as_ref())
+                        })
+                });
+                let nested_in_callable = self
+                    .parents
+                    .iter()
+                    .rev()
+                    .take_while(|p| !matches!(p, Node::ClassNode { .. } | Node::ModuleNode { .. }))
+                    .any(|p| matches!(p, Node::DefNode { .. } | Node::BlockNode { .. } | Node::LambdaNode { .. }));
                 let mark_guarded_target = |receiver: Option<Node<'_>>,
                                            owner: &Option<String>,
                                            in_eval: bool,
                                            constants: &mut EnumConstants| {
-                    if in_eval && receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+                    if (in_eval || nested_in_callable) && receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
                         constants.unknown_guarded_send_methods = true;
                         return;
                     }
@@ -204,15 +219,6 @@ impl EnumConstants {
                     _ => None,
                 }).flatten();
                 let on_self = |expression: &Node<'_>| expression.as_self_node().is_some();
-                // Inside `x.instance_eval do … end` (or `class_eval`, …)
-                // `self` is whatever `x` is: a definition there may land
-                // on any owner, so it is known by name only.
-                let in_eval = self.parents.windows(2).any(|pair| {
-                    matches!(&pair[1], Node::BlockNode { .. })
-                        && pair[0].as_call_node().is_some_and(|call| {
-                            super::derived::EVAL_METHODS.contains(&constant_id_str(&call.name()).as_ref())
-                        })
-                });
                 if let Some(def) = node.as_def_node() {
                     let method = constant_id_str(&def.name()).to_string();
                     if (is_guard_predicate_method(&method)
@@ -240,12 +246,6 @@ impl EnumConstants {
                         self.parents.as_slice(),
                         [.., Node::ClassNode { .. } | Node::ModuleNode { .. }, Node::StatementsNode { .. }, Node::SingletonClassNode { .. }, Node::StatementsNode { .. }]
                     );
-                    let nested_in_callable = self
-                        .parents
-                        .iter()
-                        .rev()
-                        .take_while(|p| !matches!(p, Node::ClassNode { .. } | Node::ModuleNode { .. }))
-                        .any(|p| matches!(p, Node::DefNode { .. } | Node::BlockNode { .. } | Node::LambdaNode { .. }));
                     match (def.receiver(), &singleton, &owner) {
                         // Inside `class << self`, `def self.m` defines a method on the
                         // singleton-class object (`Owner.singleton_class.m`), not on
@@ -347,7 +347,7 @@ impl EnumConstants {
                                               in_singleton: Option<&ruby_prism::SingletonClassNode<'_>>,
                                               constants: &mut EnumConstants| {
                     let is_singleton_op = method_kind == "define_singleton_method";
-                    if in_eval && receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+                    if (in_eval || nested_in_callable) && receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
                         constants.global_aliased_methods.insert(target_name);
                         return;
                     }
@@ -554,18 +554,40 @@ impl EnumConstants {
                     } else {
                         mark_guarded_target(call.receiver(), &owner, in_eval, constants);
                     }
-                } else if matches!(method.as_str(), "extend" | "remove_method" | "undef_method") {
+                } else if matches!(method.as_str(), "remove_method" | "undef_method") {
+                    if !args.is_empty() && args.iter().all(|a| symbol_or_string_value(a).is_some()) {
+                        for arg in &args {
+                            if let Some(name) = symbol_or_string_value(arg) {
+                                record_alias_or_define(&method, name, call.receiver(), &owner, in_eval, in_singleton_class.as_ref(), constants);
+                            }
+                        }
+                    } else {
+                        mark_guarded_target(call.receiver(), &owner, in_eval, constants);
+                    }
+                } else if method == "extend" {
                     mark_guarded_target(call.receiver(), &owner, in_eval, constants);
                 } else if matches!(method.as_str(), "private_class_method" | "private" | "protected") {
                     let is_singleton_vis = method == "private_class_method";
-                    let affects_singleton = is_singleton_vis
-                        || in_singleton_class.is_some()
-                        || in_eval
-                        || call.receiver().is_some()
-                        || owner.as_deref().is_none_or(is_core_owner);
+                    // A receiverless, argument-free `private` / `protected` outside
+                    // `class << …` and `*_eval` sets only the lexical default for
+                    // subsequent instance `def`s in that table, never existing
+                    // singleton methods on another owner.
+                    let lexical_section_default = !is_singleton_vis
+                        && args.is_empty()
+                        && !in_eval
+                        && in_singleton_class.is_none()
+                        && call.receiver().is_none();
+                    let affects_singleton = !lexical_section_default
+                        && (is_singleton_vis
+                            || in_singleton_class.is_some()
+                            || in_eval
+                            || call.receiver().is_some()
+                            || owner.as_deref().is_none_or(is_core_owner));
                     if affects_singleton {
                         let mark_non_public_owner = |receiver: Option<Node<'_>>, constants: &mut EnumConstants| {
-                            if in_eval && receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+                            if (in_eval || nested_in_callable)
+                                && receiver.as_ref().is_none_or(|r| r.as_self_node().is_some())
+                            {
                                 constants.unknown_non_public_methods = true;
                                 return;
                             }
@@ -604,7 +626,9 @@ impl EnumConstants {
                                     any_dynamic = true;
                                     continue;
                                 };
-                                if in_eval && call.receiver().as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+                                if (in_eval || nested_in_callable)
+                                    && call.receiver().as_ref().is_none_or(|r| r.as_self_node().is_some())
+                                {
                                     constants.global_non_public_methods.insert(name);
                                 } else if call.receiver().as_ref().is_none_or(|r| r.as_self_node().is_some()) {
                                     if is_singleton_vis {

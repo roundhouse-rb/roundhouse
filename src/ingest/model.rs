@@ -2433,16 +2433,91 @@ pub(super) fn guarded_target_body_is_safe(def: &ruby_prism::DefNode<'_>) -> bool
         fn visit_constant_read_node(&mut self, _node: &ruby_prism::ConstantReadNode<'pr>) {
             self.unsafe_body = true;
         }
+        fn visit_constant_write_node(&mut self, _node: &ruby_prism::ConstantWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_or_write_node(&mut self, _node: &ruby_prism::ConstantOrWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_and_write_node(&mut self, _node: &ruby_prism::ConstantAndWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_operator_write_node(&mut self, _node: &ruby_prism::ConstantOperatorWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_target_node(&mut self, _node: &ruby_prism::ConstantTargetNode<'pr>) {
+            self.unsafe_body = true;
+        }
         fn visit_constant_path_node(&mut self, _node: &ruby_prism::ConstantPathNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_path_write_node(&mut self, _node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_path_or_write_node(&mut self, _node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_path_and_write_node(&mut self, _node: &ruby_prism::ConstantPathAndWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_path_operator_write_node(&mut self, _node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_path_target_node(&mut self, _node: &ruby_prism::ConstantPathTargetNode<'pr>) {
             self.unsafe_body = true;
         }
         fn visit_instance_variable_read_node(&mut self, _node: &ruby_prism::InstanceVariableReadNode<'pr>) {
             self.unsafe_body = true;
         }
+        fn visit_instance_variable_write_node(&mut self, _node: &ruby_prism::InstanceVariableWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_instance_variable_or_write_node(&mut self, _node: &ruby_prism::InstanceVariableOrWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_instance_variable_and_write_node(&mut self, _node: &ruby_prism::InstanceVariableAndWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_instance_variable_operator_write_node(&mut self, _node: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_instance_variable_target_node(&mut self, _node: &ruby_prism::InstanceVariableTargetNode<'pr>) {
+            self.unsafe_body = true;
+        }
         fn visit_class_variable_read_node(&mut self, _node: &ruby_prism::ClassVariableReadNode<'pr>) {
             self.unsafe_body = true;
         }
+        fn visit_class_variable_write_node(&mut self, _node: &ruby_prism::ClassVariableWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_variable_or_write_node(&mut self, _node: &ruby_prism::ClassVariableOrWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_variable_and_write_node(&mut self, _node: &ruby_prism::ClassVariableAndWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_variable_operator_write_node(&mut self, _node: &ruby_prism::ClassVariableOperatorWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_variable_target_node(&mut self, _node: &ruby_prism::ClassVariableTargetNode<'pr>) {
+            self.unsafe_body = true;
+        }
         fn visit_global_variable_read_node(&mut self, _node: &ruby_prism::GlobalVariableReadNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_global_variable_write_node(&mut self, _node: &ruby_prism::GlobalVariableWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_global_variable_or_write_node(&mut self, _node: &ruby_prism::GlobalVariableOrWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_global_variable_and_write_node(&mut self, _node: &ruby_prism::GlobalVariableAndWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_global_variable_operator_write_node(&mut self, _node: &ruby_prism::GlobalVariableOperatorWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_global_variable_target_node(&mut self, _node: &ruby_prism::GlobalVariableTargetNode<'pr>) {
             self.unsafe_body = true;
         }
         fn visit_x_string_node(&mut self, _node: &ruby_prism::XStringNode<'pr>) {
@@ -2740,16 +2815,91 @@ pub(super) fn send_guarded_by_constant_list(
         fn visit_constant_read_node(&mut self, _node: &ruby_prism::ConstantReadNode<'pr>) {
             self.bad = true;
         }
+        fn visit_constant_write_node(&mut self, _node: &ruby_prism::ConstantWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_or_write_node(&mut self, _node: &ruby_prism::ConstantOrWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_and_write_node(&mut self, _node: &ruby_prism::ConstantAndWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_operator_write_node(&mut self, _node: &ruby_prism::ConstantOperatorWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_target_node(&mut self, _node: &ruby_prism::ConstantTargetNode<'pr>) {
+            self.bad = true;
+        }
         fn visit_constant_path_node(&mut self, _node: &ruby_prism::ConstantPathNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_path_write_node(&mut self, _node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_path_or_write_node(&mut self, _node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_path_and_write_node(&mut self, _node: &ruby_prism::ConstantPathAndWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_path_operator_write_node(&mut self, _node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_path_target_node(&mut self, _node: &ruby_prism::ConstantPathTargetNode<'pr>) {
             self.bad = true;
         }
         fn visit_instance_variable_read_node(&mut self, _node: &ruby_prism::InstanceVariableReadNode<'pr>) {
             self.bad = true;
         }
+        fn visit_instance_variable_write_node(&mut self, _node: &ruby_prism::InstanceVariableWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_instance_variable_or_write_node(&mut self, _node: &ruby_prism::InstanceVariableOrWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_instance_variable_and_write_node(&mut self, _node: &ruby_prism::InstanceVariableAndWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_instance_variable_operator_write_node(&mut self, _node: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_instance_variable_target_node(&mut self, _node: &ruby_prism::InstanceVariableTargetNode<'pr>) {
+            self.bad = true;
+        }
         fn visit_class_variable_read_node(&mut self, _node: &ruby_prism::ClassVariableReadNode<'pr>) {
             self.bad = true;
         }
+        fn visit_class_variable_write_node(&mut self, _node: &ruby_prism::ClassVariableWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_class_variable_or_write_node(&mut self, _node: &ruby_prism::ClassVariableOrWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_class_variable_and_write_node(&mut self, _node: &ruby_prism::ClassVariableAndWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_class_variable_operator_write_node(&mut self, _node: &ruby_prism::ClassVariableOperatorWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_class_variable_target_node(&mut self, _node: &ruby_prism::ClassVariableTargetNode<'pr>) {
+            self.bad = true;
+        }
         fn visit_global_variable_read_node(&mut self, _node: &ruby_prism::GlobalVariableReadNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_global_variable_write_node(&mut self, _node: &ruby_prism::GlobalVariableWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_global_variable_or_write_node(&mut self, _node: &ruby_prism::GlobalVariableOrWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_global_variable_and_write_node(&mut self, _node: &ruby_prism::GlobalVariableAndWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_global_variable_operator_write_node(&mut self, _node: &ruby_prism::GlobalVariableOperatorWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_global_variable_target_node(&mut self, _node: &ruby_prism::GlobalVariableTargetNode<'pr>) {
             self.bad = true;
         }
         fn visit_embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'pr>) {

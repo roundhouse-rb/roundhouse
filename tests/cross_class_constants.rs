@@ -428,11 +428,40 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool const_set].freeze\n\n  def self.run(kind, payload)\n    raise ArgumentError unless KINDS.include?(kind)\n    send(kind, :KINDS, payload)\n  end\nend\n",
         // A singleton class has a constant lookup of its own.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool form].freeze\n\n  class << self\n    def run(kind, payload)\n      raise ArgumentError unless KINDS.include?(kind)\n      send(kind, payload)\n    end\n  end\nend\n",
+        // Receiver-exposing methods (such as `tap` / `itself`) or blocks on send.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tap].freeze\n\n  def self.run(kind, name, payload)\n    raise ArgumentError unless KINDS.include?(kind)\n    send(kind) { |owner| owner.const_set(name, payload) }\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[itself].freeze\n\n  def self.run(kind, name, payload)\n    raise ArgumentError unless KINDS.include?(kind)\n    send(kind).const_set(name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool].freeze\n\n  def self.run(kind, payload)\n    raise ArgumentError unless KINDS.include?(kind)\n    send(kind, payload) { |x| x }\n  end\nend\n",
+        // Shadowed block parameter binding (`|kind|`) must not inherit the outer guard.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    [:const_set].each { |kind| send(kind, :MODES, payload) }\n  end\nend\n",
+        // Another `.include?(kind)` call between the guard and dispatch can mutate an unfrozen String.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool].freeze\n\n  def self.run(kind, payload)\n    raise ArgumentError unless KINDS.include?(kind)\n    MutatorProbe.include?(kind)\n    send(kind, :MODES, payload)\n  end\nend\n",
     ];
     for operation in unguarded {
         assert!(!folds(operation, None), "{operation}");
     }
+    // Unshadowed guarded `kind` inside a block still stays eligible.
+    let in_block = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool form].freeze\n\n  def self.run(kind, payloads)\n    raise ArgumentError unless KINDS.include?(kind)\n    payloads.each { |p| send(kind, p) }\n  end\n\n  def self.tool(p) = p\n  def self.form(p) = p\nend\n";
+    assert!(folds(in_block, None), "{in_block}");
+
     // The list itself changed elsewhere: the guard proves nothing.
     let mutated = "class Loader\n  def self.add(name) = Operation::KINDS << name\nend\n";
     assert!(!folds(&guarded("raise ArgumentError unless KINDS.include?(kind)", "%w[tool form]"), Some(mutated)));
+
+    // A later consumed non-input source (e.g. a controller) mutating the guard
+    // list after initial settlement must invalidate the folded validation list
+    // during `validate_consumed_sources`.
+    let (app_after_ctrl, gaps_after_ctrl) = ingest(&[
+        ("app/models/operation.rb", &guarded("raise ArgumentError unless KINDS.include?(kind)", "%w[tool form]")),
+        ("app/models/widget.rb", model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation::KINDS << \"const_set\"\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    let _ = app_after_ctrl;
+    assert!(
+        gaps_after_ctrl.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
+        "expected consumed controller mutation of guard list to raise validation invalidation gap: {gaps_after_ctrl:?}"
+    );
 }

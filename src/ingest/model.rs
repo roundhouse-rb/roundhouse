@@ -1825,7 +1825,12 @@ fn folded_enum_validation_lists(
     }
     impl Reads<'_> {
         fn record(&mut self, node: &Node<'_>) {
-            if self.inside && let Some(values) = self.table.derived_enum_list(node) {
+            if self.inside
+                && let Some(values) = self
+                    .table
+                    .derived_enum_list(node)
+                    .or_else(|| self.table.imported_validation_value(node))
+            {
                 self.uses.insert(Span { file: self.file, start: node.location().start_offset() as u32, end: node.location().end_offset() as u32 }, values);
             }
         }
@@ -2206,11 +2211,18 @@ const REFLECTION_METHODS: &[&str] = &[
 
 /// Method names a guarded `send(name, …)` must not reach: the
 /// [`REFLECTION_METHODS`], the other ways to run code in or reach into
-/// the receiver's scope, and the ones that open a singleton.
+/// the receiver's scope, methods that expose `self` to a block or caller,
+/// and the ones that open a singleton or alter constants/methods.
 const GUARDED_SEND_UNSAFE: &[&str] = &[
-    "eval", "binding", "autoload", "method", "public_method", "singleton_method", "define_method",
-    "define_singleton_method", "singleton_class", "instance_variable_get", "instance_variable_set", "include",
-    "extend", "prepend", "method_missing",
+    "eval", "binding", "autoload", "require", "require_relative", "load",
+    "method", "public_method", "singleton_method", "instance_method", "public_instance_method",
+    "define_method", "define_singleton_method", "alias_method", "remove_method", "undef_method",
+    "singleton_class", "instance_variable_get", "instance_variable_set", "remove_instance_variable",
+    "class_variable_get", "class_variable_set", "remove_class_variable",
+    "private_constant", "public_constant", "deprecate_constant", "module_function",
+    "include", "extend", "prepend", "method_missing",
+    "tap", "then", "yield_self", "itself", "dup", "clone", "try", "try!", "with", "with_options",
+    "to_enum", "enum_for",
 ];
 
 /// Whether a method a guarded `send` may call by name is one that cannot
@@ -2240,21 +2252,25 @@ pub(super) fn guarded_send_name_is_safe(name: &str) -> bool {
 /// reach an owner's constants. Returns the list's constant (`KINDS`),
 /// a bare name Ruby reads from the innermost class or module around the
 /// `def`; the caller checks its folded value once every source is
-/// recorded. `None` unless every condition holds: the guard is a
-/// statement of the `def`'s own body before the one holding the call
-/// (`raise`/`fail`/`return` under `unless KINDS.include?(kind)` or
-/// `if KINDS.exclude?(kind)`), the variable is never written in the
-/// `def`, and it is read nowhere but in the guard, as the call's name,
-/// or interpolated into a String.
+/// recorded. `None` unless every condition holds: the call carries no
+/// block, the guard is a statement of the `def`'s own body before the
+/// one holding the call (`raise`/`fail`/`return` under
+/// `unless KINDS.include?(kind)` or `if KINDS.exclude?(kind)`), the
+/// call's first argument refers to the `def`'s own binding of `kind`
+/// (not a shadowed block parameter), that binding is never written in
+/// the `def`, and it is read nowhere but in the selected guard
+/// predicate, as the call's name, or interpolated inside the guard
+/// statement.
 pub(super) fn send_guarded_by_constant_list(call: &ruby_prism::CallNode<'_>, parents: &[Node<'_>]) -> Option<String> {
     if !matches!(constant_id_str(&call.name()).as_ref(), "send" | "__send__" | "public_send") {
         return None;
     }
-    if call.receiver().is_some_and(|r| r.as_self_node().is_none()) {
+    if call.receiver().is_some_and(|r| r.as_self_node().is_none()) || call.block().is_some() {
         return None;
     }
     let first = call.arguments()?.arguments().iter().next()?;
-    let var = constant_id_str(&first.as_local_variable_read_node()?.name()).to_string();
+    let first_read = first.as_local_variable_read_node()?;
+    let var = constant_id_str(&first_read.name()).to_string();
     // The innermost `def`, directly in a class or module body (a
     // singleton class has a lookup of its own).
     let at = parents.iter().rposition(|p| p.as_def_node().is_some())?;
@@ -2264,6 +2280,22 @@ pub(super) fn send_guarded_by_constant_list(call: &ruby_prism::CallNode<'_>, par
         .find(|p| matches!(p, Node::ClassNode { .. } | Node::ModuleNode { .. } | Node::SingletonClassNode { .. }))
         .is_none_or(|p| p.as_singleton_class_node().is_some())
     {
+        return None;
+    }
+    // The dispatch must share `self` with the `def` and read the `def`'s own
+    // binding of `var`, not a block parameter shadowing it.
+    let mut call_block_depth: u32 = 0;
+    for parent in &parents[at + 1..] {
+        match parent {
+            Node::BlockNode { .. } | Node::LambdaNode { .. } => call_block_depth += 1,
+            Node::ClassNode { .. }
+            | Node::ModuleNode { .. }
+            | Node::SingletonClassNode { .. }
+            | Node::DefNode { .. } => return None,
+            _ => {}
+        }
+    }
+    if first_read.depth() != call_block_depth {
         return None;
     }
     let def = parents[at].as_def_node()?;
@@ -2277,32 +2309,58 @@ pub(super) fn send_guarded_by_constant_list(call: &ruby_prism::CallNode<'_>, par
     let holder = stmts
         .iter()
         .position(|s| s.location().start_offset() <= start && start < s.location().end_offset())?;
-    let (constant, guard) = stmts[..holder].iter().find_map(|s| list_guard(s, &var).map(|c| (c, s.location().start_offset())))?;
+    let (constant, guard_check, guard_span) = stmts[..holder].iter().find_map(|s| {
+        list_guard(s, &var).map(|(c, check)| (c, check, (s.location().start_offset(), s.location().end_offset())))
+    })?;
 
     struct Uses<'a> {
         var: &'a str,
-        guard: usize,
+        guard_check: usize,
+        guard_span: (usize, usize),
         call: usize,
+        depth: u32,
         bad: bool,
     }
     impl Uses<'_> {
         fn is_var(&self, node: &Node<'_>) -> bool {
-            node.as_local_variable_read_node().is_some_and(|r| constant_id_str(&r.name()) == self.var)
+            node.as_local_variable_read_node()
+                .is_some_and(|r| r.depth() == self.depth && constant_id_str(&r.name()) == self.var)
         }
-        fn written(&mut self, name: ruby_prism::ConstantId<'_>) {
-            if constant_id_str(&name) == self.var {
+        fn written(&mut self, name: ruby_prism::ConstantId<'_>, depth: u32) {
+            if depth == self.depth && constant_id_str(&name) == self.var {
                 self.bad = true;
             }
         }
     }
     impl<'pr> ruby_prism::Visit<'pr> for Uses<'_> {
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            self.depth += 1;
+            ruby_prism::visit_block_node(self, node);
+            self.depth -= 1;
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            self.depth += 1;
+            ruby_prism::visit_lambda_node(self, node);
+            self.depth -= 1;
+        }
+        fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+            if let Some(recv) = node.receiver() {
+                ruby_prism::Visit::visit(self, &recv);
+            }
+        }
+        fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+            if let Some(superclass) = node.superclass() {
+                ruby_prism::Visit::visit(self, &superclass);
+            }
+        }
+        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
+        fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+            ruby_prism::Visit::visit(self, &node.expression());
+        }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             let at = node.location().start_offset();
-            // The guard's `KINDS.include?(kind)` and this call's name.
-            let allowed_first = at == self.call
-                || (matches!(constant_id_str(&node.name()).as_ref(), "include?" | "member?" | "exclude?")
-                    && node.receiver().is_some_and(|r| r.as_constant_read_node().is_some())
-                    && at >= self.guard);
+            // Only the selected guard predicate and this dispatch call's name.
+            let allowed_first = at == self.call || at == self.guard_check;
             if let Some(recv) = node.receiver() {
                 ruby_prism::Visit::visit(self, &recv);
             }
@@ -2318,8 +2376,11 @@ pub(super) fn send_guarded_by_constant_list(call: &ruby_prism::CallNode<'_>, par
             }
         }
         fn visit_embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'pr>) {
+            let loc = node.location();
+            let in_guard = loc.start_offset() >= self.guard_span.0 && loc.end_offset() <= self.guard_span.1;
             let only: Vec<Node<'pr>> = node.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
-            if let [one] = only.as_slice()
+            if in_guard
+                && let [one] = only.as_slice()
                 && self.is_var(one)
             {
                 return;
@@ -2327,38 +2388,39 @@ pub(super) fn send_guarded_by_constant_list(call: &ruby_prism::CallNode<'_>, par
             ruby_prism::visit_embedded_statements_node(self, node);
         }
         fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
-            if constant_id_str(&node.name()) == self.var {
+            if node.depth() == self.depth && constant_id_str(&node.name()) == self.var {
                 self.bad = true;
             }
         }
         fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
-            self.written(node.name());
+            self.written(node.name(), node.depth());
             ruby_prism::visit_local_variable_write_node(self, node);
         }
         fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
-            self.written(node.name());
+            self.written(node.name(), node.depth());
             ruby_prism::visit_local_variable_operator_write_node(self, node);
         }
         fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
-            self.written(node.name());
+            self.written(node.name(), node.depth());
             ruby_prism::visit_local_variable_or_write_node(self, node);
         }
         fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
-            self.written(node.name());
+            self.written(node.name(), node.depth());
             ruby_prism::visit_local_variable_and_write_node(self, node);
         }
         fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
-            self.written(node.name());
+            self.written(node.name(), node.depth());
         }
     }
-    let mut uses = Uses { var: &var, guard, call: start, bad: false };
+    let mut uses = Uses { var: &var, guard_check, guard_span, call: start, depth: 0, bad: false };
     ruby_prism::Visit::visit(&mut uses, &body);
     (!uses.bad).then_some(constant)
 }
 
 /// `raise …` / `fail …` / `return …` under `unless LIST.include?(var)`
-/// (or `member?`), or under `if LIST.exclude?(var)`: the constant `LIST`.
-fn list_guard(stmt: &Node<'_>, var: &str) -> Option<String> {
+/// (or `member?`), or under `if LIST.exclude?(var)`: the constant `LIST`
+/// and the predicate call's start offset.
+fn list_guard(stmt: &Node<'_>, var: &str) -> Option<(String, usize)> {
     let (predicate, statements, negated) = if let Some(unless) = stmt.as_unless_node() {
         if unless.else_clause().is_some() {
             return None;
@@ -2381,6 +2443,9 @@ fn list_guard(stmt: &Node<'_>, var: &str) -> Option<String> {
         return None;
     }
     let check = predicate.as_call_node()?;
+    if check.block().is_some() {
+        return None;
+    }
     let method = constant_id_str(&check.name());
     let expected: &[&str] = if negated { &["exclude?"] } else { &["include?", "member?"] };
     if !expected.contains(&method.as_ref()) {
@@ -2390,8 +2455,8 @@ fn list_guard(stmt: &Node<'_>, var: &str) -> Option<String> {
     let args: Vec<Node<'_>> = check.arguments()?.arguments().iter().collect();
     let [arg] = args.as_slice() else { return None };
     arg.as_local_variable_read_node()
-        .is_some_and(|r| constant_id_str(&r.name()) == var)
-        .then_some(constant)
+        .is_some_and(|r| r.depth() == 0 && constant_id_str(&r.name()) == var)
+        .then_some((constant, check.location().start_offset()))
 }
 
 /// Methods whose result is a new object, never the receiver or one of its
@@ -2908,6 +2973,10 @@ pub(super) struct ClassConsts {
     enum_labels: crate::det::HashMap<String, Vec<String>>,
     enum_key_lists: crate::det::HashMap<(usize, usize), Vec<Literal>>,
     enum_key_constants: crate::det::HashSet<String>,
+    /// Keys copied from another owner by [`ClassConsts::import`], so the
+    /// post-load recheck (`validate_consumed_sources`) detects when a
+    /// consumed source invalidates a folded cross-class validation constant.
+    imported_keys: crate::det::HashSet<String>,
 }
 
 /// The operators [`ClassConsts::int_expr`] folds.
@@ -3239,25 +3308,35 @@ impl ClassConsts {
             if Some(owner.as_str()) == own {
                 continue;
             }
+            let mut imported = false;
             if let Some(value) = table.scalars.get(&member) {
                 self.scalars.insert(key.clone(), value.clone());
+                imported = true;
             }
             if let Some(value) = table.truth_values.get(&member) {
                 self.truth_values.insert(key.clone(), *value);
+                imported = true;
             }
             if let Some(value) = table.lists.get(&member) {
                 self.lists.insert(key.clone(), value.clone());
+                imported = true;
             }
             if let Some(value) = table.hash_keys.get(&member) {
                 self.hash_keys.insert(key.clone(), value.clone());
+                imported = true;
             }
             if let Some(value) = table.integers.get(&member) {
                 self.integers.insert(key.clone(), *value);
+                imported = true;
             }
             if let Some(value) = table.regexes.get(&member)
                 && !(self.regexp_shadowed && table.from_union.contains(&member))
             {
                 self.regexes.insert(key.clone(), value.clone());
+                imported = true;
+            }
+            if imported {
+                self.imported_keys.insert(key);
             }
         }
         self.import_enum_key_lists(stmts, constants, owners);
@@ -3311,6 +3390,35 @@ impl ClassConsts {
             return self.lists.get(&key).cloned();
         }
         self.enum_key_lists.get(&(node.location().start_offset(), node.location().end_offset())).cloned()
+    }
+
+    fn imported_validation_value(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.imported_validation_value(&inner);
+        }
+        let key = const_key(node)?;
+        if !self.imported_keys.contains(&key) {
+            return None;
+        }
+        if let Some(list) = self.lists.get(&key) {
+            return Some(list.clone());
+        }
+        if let Some(keys) = self.hash_keys.get(&key) {
+            return Some(keys.clone());
+        }
+        if let Some(lit) = self.scalars.get(&key) {
+            return Some(vec![lit.clone()]);
+        }
+        if let Some((pat, flags)) = self.regexes.get(&key) {
+            return Some(vec![
+                Literal::Str { value: pat.clone() },
+                Literal::Str { value: flags.clone() },
+            ]);
+        }
+        if let Some(n) = self.integers.get(&key) {
+            return Some(vec![Literal::Str { value: n.to_string() }]);
+        }
+        self.truth_values.get(&key).map(|b| vec![Literal::Bool { value: *b }])
     }
 
     /// `/pattern#{CONST}pattern/flags` — folds when the embedded part

@@ -6,10 +6,16 @@ use super::{EnumConstant, EnumConstants, SourceFact, SurfaceUse, ValueContext};
 impl EnumConstants {
     pub(in crate::ingest) fn finish(&mut self) {
         super::super::ConstTaint::close_aliases(&mut self.foreign_taint, &self.boot_aliases);
-        for (owner, list) in std::mem::take(&mut self.guarded_sends) {
-            if !self.guard_list_is_safe(&owner, &list) {
-                let last = owner.rsplit("::").next().unwrap_or(&owner).to_string();
-                self.reflected.insert(last);
+        // Retain `guarded_sends` across `finish` calls so a later consumed
+        // source that mutates or reflects on a guard list invalidates the
+        // owner during `validate_consumed_sources`.
+        let mut snapshot_tainted = self.snapshot_taint.clone();
+        super::super::ConstTaint::close_aliases(&mut snapshot_tainted, &self.snapshot_aliases);
+        for (owner, list) in &self.guarded_sends {
+            if !self.guard_list_is_safe(owner, list, &snapshot_tainted) {
+                let last = owner.rsplit("::").next().unwrap_or(owner).to_string();
+                self.reflected.insert(last.clone());
+                self.snapshot_reflected.insert(last);
             }
         }
         let facts = std::mem::take(&mut self.facts);
@@ -231,10 +237,22 @@ impl EnumConstants {
     /// `kind` against, is the one list its single plain write folds to,
     /// unchanged anywhere, of Strings and Symbols none of which names a
     /// method that reaches an owner's constants.
-    fn guard_list_is_safe(&self, owner: &str, list: &str) -> bool {
+    fn guard_list_is_safe(
+        &self,
+        owner: &str,
+        list: &str,
+        snapshot_tainted: &crate::det::HashSet<String>,
+    ) -> bool {
         use crate::expr::Literal;
         let name = format!("{owner}::{list}");
-        if self.write_counts.get(&name) != Some(&1) || self.foreign_taint.contains(list) || self.foreign_taint.contains(&name) {
+        if self.write_counts.get(&name) != Some(&1)
+            || self.foreign_taint.contains(list)
+            || self.foreign_taint.contains(&name)
+            || snapshot_tainted.contains(list)
+            || snapshot_tainted.contains(&name)
+            || self.snapshot_reflected.contains("Object")
+            || owner.split("::").any(|segment| self.snapshot_reflected.contains(segment))
+        {
             return false;
         }
         let Some(Some(table)) = self.owner_consts.get(owner) else { return false };

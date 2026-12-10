@@ -438,7 +438,9 @@ impl EnumConstants {
                 // Untracked reflection inside an owner's own body (e.g.
                 // `def self.helper; eval('const_set(...)'); end` called by a
                 // guarded target) disqualifies that owner from guarded-send
-                // exemption.
+                // exemption; inside a core ancestor (`Module`, `Object`, …),
+                // `*_eval`, or a top-level `def`, it can be inherited by any
+                // guarded owner.
                 if matches!(
                     method.as_str(),
                     "eval"
@@ -453,11 +455,17 @@ impl EnumConstants {
                         | "instance_method"
                         | "public_instance_method"
                 ) {
-                    if in_eval {
-                        constants.unknown_guarded_send_methods = true;
-                    } else if let Some(o) = &owner
-                        && !is_core_owner(o)
+                    let top_level_def = owner.is_none()
+                        && self.parents.iter().any(|p| p.as_def_node().is_some());
+                    let top_level_non_require = owner.is_none()
+                        && !matches!(method.as_str(), "require" | "require_relative" | "load" | "autoload");
+                    if in_eval
+                        || top_level_def
+                        || top_level_non_require
+                        || owner.as_deref().is_some_and(is_core_owner)
                     {
+                        constants.unknown_guarded_send_methods = true;
+                    } else if let Some(o) = &owner {
                         constants.guarded_send_uncertain_owners.insert(o.clone());
                     }
                 }

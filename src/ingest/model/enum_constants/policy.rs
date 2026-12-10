@@ -264,6 +264,7 @@ impl EnumConstants {
     ) -> bool {
         use crate::expr::Literal;
         let name = format!("{owner}::{list}");
+        const CORE_ANCESTORS: &[&str] = &["Object", "Module", "Class", "Kernel", "BasicObject"];
         if self.singletons_unknown
             || self.unknown_guarded_send_methods
             || self.guard_predicate_overridden
@@ -273,9 +274,8 @@ impl EnumConstants {
             || self.foreign_taint.contains(&name)
             || snapshot_tainted.contains(list)
             || snapshot_tainted.contains(&name)
-            || reflected_closed.contains("Object")
+            || CORE_ANCESTORS.iter().any(|c| reflected_closed.contains(*c) || uncertain_owners.contains(*c))
             || owner.split("::").any(|segment| reflected_closed.contains(segment))
-            || uncertain_owners.contains("Object")
             || owner.split("::").any(|segment| uncertain_owners.contains(segment))
         {
             return false;

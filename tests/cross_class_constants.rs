@@ -453,6 +453,8 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         // Target escaping `self` to a helper or exposing `self` via `itself`/`tap`.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    Helper.replace(self, name, payload)\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    tap { |o| Helper.replace(o, name, payload) }\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // Implicit receiver escape inside the guarded dispatcher itself (`tap`).
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name, _payload) = nil\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    tap { |o| Helper.replace(o, name, payload) }\n    send(kind, name, payload)\n  end\nend\n",
         // The name changes after the guard.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    kind = payload\n    send(kind, payload)\n  end\nend\n",
         // The name is handed to another method.
@@ -533,6 +535,9 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         // Overriding `Array#freeze` / `Object#freeze` breaks the frozen guard array guarantee.
         "class Array\n  def freeze = self\nend\n",
         "class Object\n  def freeze = self\nend\n",
+        // Unsafe helper defined on core ancestor (`Module#helper` using `eval` or `const_set`).
+        "class Module\n  def helper(name, payload) = eval(\"const_set(name, payload)\")\nend\n",
+        "class Module\n  def helper(name, payload) = const_set(name, payload)\nend\n",
     ] {
         assert!(
             !folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(extra_attack)),

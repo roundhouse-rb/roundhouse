@@ -2589,23 +2589,15 @@ pub(super) fn send_guarded_by_constant_list(
             // Compare full `(start, end)` spans so chained calls sharing a
             // start offset (`send(kind, …).send(:eval, …)`) are distinguished.
             let loc = (node.location().start_offset(), node.location().end_offset());
-            // Calls that can rewrite locals without an AST write node OR
-            // reflect on a receiver returned by the guarded dispatch (e.g.
-            // `send(kind).const_get(:MODES) << "c"` when `tool` returns `self`).
+            // Calls that can rewrite locals without an AST write node, expose
+            // `self` implicitly (`tap`, `itself`, etc.), or reflect on a
+            // receiver returned by the guarded dispatch (e.g.
+            // `send(kind).const_get(:MODES) << "c"`).
             let call_name = constant_id_str(&node.name());
             if loc != self.call
                 && (REFLECTION_METHODS.contains(&call_name.as_ref())
-                    || matches!(
-                        call_name.as_ref(),
-                        "binding"
-                            | "eval"
-                            | "local_variable_set"
-                            | "method"
-                            | "public_method"
-                            | "singleton_method"
-                            | "singleton_class"
-                            | "define_singleton_method"
-                    ))
+                    || GUARDED_SEND_UNSAFE.contains(&call_name.as_ref())
+                    || GUARDED_TARGET_BODY_UNSAFE.contains(&call_name.as_ref()))
             {
                 self.bad = true;
             }

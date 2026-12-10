@@ -427,3 +427,88 @@ fn a_bare_read_after_the_bodys_own_write_taints_only_that_owner() {
         assert!(!folds(text), "{text}");
     }
 }
+
+/// Reopening a class or module through a namespace alias (`ConfigText =
+/// Operation; class ConfigText; KINDS = …; end`) writes and mutates the
+/// target owner's constants, so neither the alias's own write nor its bare
+/// read stays isolated to `ConfigText::KINDS`. Distinct non-aliased owners
+/// (even when another namespace defines a constant with the same short name)
+/// still keep narrowed taint.
+#[test]
+fn a_namespace_alias_keeps_name_wide_taint() {
+    let operation = "class Operation\n  KINDS = %w[tool form].freeze\nend\n";
+    let model = "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Operation::KINDS }\nend\n";
+    let folds = |extra: &[(&str, &str)]| {
+        let mut files = vec![
+            ("app/models/operation.rb", operation),
+            ("app/models/widget.rb", model),
+        ];
+        files.extend_from_slice(extra);
+        let (app, gaps) = ingest(&files);
+        let folded = !rules(&app, "Widget", "kind").is_empty();
+        assert_eq!(folded, !gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")), "{gaps:?}");
+        folded
+    };
+
+    // Same-file namespace alias with bare-read mutation.
+    assert!(!folds(&[(
+        "app/models/config_text.rb",
+        "ConfigText = Operation\nclass ConfigText\n  KINDS = %w[changed]\n  def self.add(kind) = KINDS << kind\nend\n",
+    )]));
+    // Same-file namespace alias rewriting KINDS even without a mutation method.
+    assert!(!folds(&[(
+        "app/models/config_text.rb",
+        "ConfigText = Operation\nclass ConfigText\n  KINDS = %w[changed].freeze\nend\n",
+    )]));
+    // Cross-file namespace alias written in another file.
+    assert!(!folds(&[
+        (
+            "app/models/config_text.rb",
+            "class ConfigText\n  KINDS = %w[changed]\n  def self.add(kind) = KINDS << kind\nend\n",
+        ),
+        ("app/models/aliases.rb", "ConfigText = Operation\n"),
+    ]));
+    // Unresolvable path alias (`Object::ConfigText = Operation`).
+    assert!(!folds(&[
+        (
+            "app/models/config_text.rb",
+            "class ConfigText\n  KINDS = %w[changed]\n  def self.add(kind) = KINDS << kind\nend\n",
+        ),
+        ("app/models/aliases.rb", "Object::ConfigText = Operation\n"),
+    ]));
+    // Reflective alias (`Object.const_set(:ConfigText, Operation)`).
+    assert!(!folds(&[
+        (
+            "app/models/config_text.rb",
+            "class ConfigText\n  KINDS = %w[changed]\n  def self.add(kind) = KINDS << kind\nend\n",
+        ),
+        ("app/models/aliases.rb", "Object.const_set(:ConfigText, Operation)\n"),
+    ]));
+    // Enclosing namespace alias (`AliasOuter = Outer`).
+    let (app_enclosing, gaps_enclosing) = ingest(&[
+        ("app/models/outer.rb", "module Outer\n  class Operation\n    KINDS = %w[tool form].freeze\n  end\nend\n"),
+        (
+            "app/models/alias_outer.rb",
+            "AliasOuter = Outer\nmodule AliasOuter\n  class Operation\n    KINDS = %w[changed]\n    def self.add(kind) = KINDS << kind\n  end\nend\n",
+        ),
+        ("app/models/widget.rb", "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Outer::Operation::KINDS }\nend\n"),
+    ]);
+    assert!(rules(&app_enclosing, "Widget", "kind").is_empty(), "{gaps_enclosing:?}");
+    // Qualified open inheriting an intermediate namespace through a superclass (`C < P`).
+    let (app_inherited, gaps_inherited) = ingest(&[
+        ("app/models/p.rb", "class P\n  module Sub\n    class Leaf\n      KINDS = %w[tool form].freeze\n    end\n  end\nend\n"),
+        ("app/models/c.rb", "class C < P\nend\nclass C::Sub::Leaf\n  KINDS = %w[changed]\n  def self.add(kind) = KINDS << kind\nend\n"),
+        ("app/models/widget.rb", "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: P::Sub::Leaf::KINDS }\nend\n"),
+    ]);
+    assert!(rules(&app_inherited, "Widget", "kind").is_empty(), "{gaps_inherited:?}");
+
+    // Control: an unrelated constant with the same short name in another
+    // namespace does not alias `Admin::ConfigText`, so `Operation::KINDS` folds.
+    assert!(folds(&[
+        ("app/models/other.rb", "module Other\n  ConfigText = 42\nend\n"),
+        (
+            "app/models/admin_config_text.rb",
+            "module Admin\n  class ConfigText\n    KINDS = %w[a]\n    def self.add(kind) = KINDS << kind\n  end\nend\n",
+        ),
+    ]));
+}

@@ -312,6 +312,7 @@ impl EnumConstants {
                     let name = EnumConstants::qualify(owner, &path);
                     let qualified = path.contains("::");
                     if qualified {
+                        self.constants.qualified_owners.insert(name.clone());
                         self.constants.facts.push(SourceFact::Reopen {
                             subject: self.scoped(path),
                             collected: name.clone(),
@@ -461,18 +462,23 @@ impl EnumConstants {
             let direct_writes = collector.direct_writes;
             match kind {
                 SourceKind::Inputs => {
-                    let (tainted, reflected, snapshot_taint, aliases) = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
-                    self.foreign_taint.extend(tainted);
-                    self.reflected.extend(reflected);
-                    self.snapshot_taint.extend(snapshot_taint);
-                    self.snapshot_aliases.extend(aliases);
+                    let tree = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
+                    self.foreign_taint.extend(tree.tainted);
+                    self.owned_taint.extend(tree.owned.iter().cloned());
+                    self.snapshot_owned_taint.extend(tree.owned);
+                    self.reflected.extend(tree.reflected);
+                    self.uncertain_written_constants.extend(tree.named_writes);
+                    self.taint_aliases.extend(tree.aliases);
+                    self.snapshot_taint.extend(tree.snapshot_taint);
+                    self.snapshot_aliases.extend(tree.snapshot_aliases);
                 }
                 // A boot source calls the app's classes freely (`Gadget.count`):
                 // the scan skips a receiver rooted at a class or module
                 // (`ConstTaint::names_boot_namespace`).
                 SourceKind::Boot => {
-                    let (_, reflected, _, _) = super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
-                    self.snapshot_reflected.extend(reflected);
+                    let tree = super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
+                    self.snapshot_reflected.extend(tree.reflected);
+                    self.uncertain_written_constants.extend(tree.named_writes);
                     let namespaces: crate::det::HashSet<String> = self
                         .values
                         .iter()
@@ -484,13 +490,15 @@ impl EnumConstants {
                     self.snapshot_taint.extend(tainted.iter().cloned());
                     self.snapshot_aliases.extend(aliases.iter().cloned());
                     self.foreign_taint.extend(tainted);
-                    self.boot_aliases.extend(aliases);
+                    self.taint_aliases.extend(aliases);
                 }
                 SourceKind::Mutations => {
-                    let (_, reflected, tainted, aliases) = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
-                    self.snapshot_taint.extend(tainted);
-                    self.snapshot_aliases.extend(aliases);
-                    self.snapshot_reflected.extend(reflected);
+                    let tree = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
+                    self.snapshot_taint.extend(tree.snapshot_taint);
+                    self.snapshot_owned_taint.extend(tree.owned);
+                    self.snapshot_aliases.extend(tree.snapshot_aliases);
+                    self.snapshot_reflected.extend(tree.reflected);
+                    self.uncertain_written_constants.extend(tree.named_writes);
                 }
             }
         }
@@ -582,6 +590,7 @@ impl EnumConstants {
         if let Some(write) = node.as_constant_write_node() {
             let name = Self::qualify(owner, constant_id_str(&write.name()));
             *self.write_counts.entry(name.clone()).or_default() += 1;
+            self.written_constants.insert(name.clone());
             let value = write.value();
             let literal = match value.as_call_node() {
                 Some(call)
@@ -620,8 +629,10 @@ impl EnumConstants {
                 .or_else(|| node.as_constant_operator_write_node().map(|w| w.name()))
                 .or_else(|| node.as_constant_target_node().map(|w| w.name()));
             if let Some(name) = bare {
+                let qualified = Self::qualify(owner, constant_id_str(&name));
+                self.written_constants.insert(qualified.clone());
                 self.values.insert(
-                    Self::qualify(owner, constant_id_str(&name)),
+                    qualified,
                     EnumConstant::Unsupported,
                 );
             }
@@ -642,11 +653,18 @@ impl EnumConstants {
                         .map(|w| w.target().as_node())
                 })
                 .or_else(|| node.as_constant_path_target_node().map(|w| w.as_node()));
-            if let Some(path) = target.and_then(|target| Self::path(&target)) {
+            if let Some(path) = target.as_ref().and_then(Self::path) {
                 self.facts.push(SourceFact::Write(ScopedName {
                     path,
                     owners: nesting.iter().rev().cloned().collect(),
                 }));
+            } else if let Some(name) = target.as_ref().and_then(|target| {
+                target
+                    .as_constant_path_node()
+                    .and_then(|p| p.name())
+                    .or_else(|| target.as_constant_path_target_node().and_then(|p| p.name()))
+            }) {
+                self.uncertain_written_constants.insert(constant_id_str(&name).to_string());
             }
         }
     }

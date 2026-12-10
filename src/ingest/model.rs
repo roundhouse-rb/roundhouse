@@ -2203,6 +2203,17 @@ struct ConstTaint {
     owned: crate::det::HashSet<String>,
 }
 
+/// Output of [`ConstTaint::scan_tree`] for one file.
+pub(super) struct TreeTaint {
+    pub(super) tainted: crate::det::HashSet<String>,
+    pub(super) owned: crate::det::HashSet<String>,
+    pub(super) reflected: crate::det::HashSet<String>,
+    pub(super) named_writes: crate::det::HashSet<String>,
+    pub(super) aliases: Vec<(String, String)>,
+    pub(super) snapshot_taint: crate::det::HashSet<String>,
+    pub(super) snapshot_aliases: Vec<(String, String)>,
+}
+
 /// A class or module body [`ConstTaint::scan_tree`] is inside.
 struct LexicalScope {
     /// The owner's name as the constant prepass records it (the enclosing
@@ -2378,7 +2389,7 @@ impl ConstTaint {
     fn scan_tree(
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
-    ) -> (crate::det::HashSet<String>, crate::det::HashSet<String>, crate::det::HashSet<String>, Vec<(String, String)>) {
+    ) -> TreeTaint {
         let mut scan = ConstTaint {
             proven_reads: Default::default(),
             top_level: direct_writes,
@@ -2409,11 +2420,19 @@ impl ConstTaint {
             }
         }
         let mut snapshot_taint = tainted.clone();
-        snapshot_taint.extend(named_writes);
+        snapshot_taint.extend(named_writes.iter().cloned());
         snapshot_taint.extend(owned.iter().cloned());
         Self::alias_closure(&mut tainted, &aliases);
-        tainted.extend(owned);
-        (tainted, reflected, snapshot_taint, snapshot_aliases)
+        tainted.extend(owned.iter().cloned());
+        TreeTaint {
+            tainted,
+            owned,
+            reflected,
+            named_writes,
+            aliases,
+            snapshot_taint,
+            snapshot_aliases,
+        }
     }
 
     /// The names a source that runs at boot may leave with another value:

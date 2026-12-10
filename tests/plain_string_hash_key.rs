@@ -242,6 +242,38 @@ fn params_to_unsafe_h_service_ivar_and_mixed_helper_preserve_rails_semantics() {
     raw = flag ? ActionController::Parameters.new({ "a" => "b" }) : nil
     raw.to_unsafe_hash
   end
+
+  def self.nil_key_check(flag)
+    raw = flag ? ActionController::Parameters.new({ "a" => "b" }) : nil
+    raw.key?(:a)
+  end
+end
+"#,
+        )
+        .write(
+            "app/services/a_split_owner.rb",
+            r#"class SplitOwner
+  LATER = 7
+  def self.ready
+    42
+  end
+end
+"#,
+        )
+        .write(
+            "app/services/split_owner.rb",
+            r#"class SplitOwner
+  FROM_METHOD = SplitOwner.ready
+  def self.build(x = LATER, y)
+    x + y
+  end
+  FROM_TRAILING_REQ = build(1)
+  def self.two_calls(x = LATER)
+    x
+  end
+  FROM_SECOND_CALL = two_calls(10) + two_calls()
+  GUARDED_OTHER = defined?(::Integer) ? LATER : 0
+  STORED_PROC = ::Proc.new { 99 }
 end
 "#,
         )
@@ -263,18 +295,26 @@ end
         .write(
             "app/controllers/widgets_controller.rb",
             r#"class WidgetsController < ApplicationController
+  DEGREES = { editor: :editor_col, reader: :reader_col }.freeze
+
   def create
     raw = params.to_unsafe_h
     has_int_key = params.key?(1)
     has_str_key = params.key?("1")
     from_params = SymbolParamsService.extract_col(params[:nested])
     from_sym_hash = SymbolParamsService.extract_col({ col: "sym" })
+    scopes = params[:db_scope]
+    degree_enabled = DEGREES.keys.to_h do |degree|
+      fields = scopes[degree] if scopes.respond_to?(:key?)
+      [degree, fields.respond_to?(:key?) && fields[:enabled] == "1"]
+    end
     render json: {
       raw_label: raw[:label],
       has_int_key: has_int_key,
       has_str_key: has_str_key,
       from_params: from_params,
-      from_sym_hash: from_sym_hash
+      from_sym_hash: from_sym_hash,
+      degree_enabled: degree_enabled
     }
   end
 end
@@ -287,6 +327,11 @@ require_relative "app/controllers/widgets_controller"
 raise "service @params broken" unless SymbolParamsService.new.read_val == "ok"
 raise "same-file defined? broken" unless SameFileOwner::VALUE == 1
 raise "same-file default broken" unless SameFileOwner::BUILT == 10 && SameFileOwner::SECOND == 20
+raise "cross-file method dep broken" unless SplitOwner::FROM_METHOD == 42
+raise "trailing required default dep broken" unless SplitOwner::FROM_TRAILING_REQ == 8
+raise "second-call default dep broken" unless SplitOwner::FROM_SECOND_CALL == 17
+raise "unrelated guarded const dep broken" unless SplitOwner::GUARDED_OTHER == 7
+raise "rooted ::Proc.new broken" unless SplitOwner::STORED_PROC.call == 99
 
 nil_raised = false
 begin
@@ -296,8 +341,21 @@ rescue NoMethodError
 end
 raise "nil.to_unsafe_hash should raise NoMethodError" unless nil_raised
 
+nil_key_raised = false
+begin
+  SymbolParamsService.nil_key_check(false)
+rescue NoMethodError
+  nil_key_raised = true
+end
+raise "nil.key?(:a) should raise NoMethodError" unless nil_key_raised
+
 controller = WidgetsController.new
-controller.params = { "label" => "hi", "1" => "one", "nested" => { "col" => "from_req" } }
+controller.params = {
+  "label" => "hi",
+  "1" => "one",
+  "nested" => { "col" => "from_req" },
+  "db_scope" => { "editor" => { "enabled" => "1" } }
+}
 controller.create
 puts controller.response_body
 "#,
@@ -305,6 +363,6 @@ puts controller.response_body
     run.assert_passes();
     assert_eq!(
         run.stdout.trim(),
-        r#"{"raw_label":"hi","has_int_key":false,"has_str_key":true,"from_params":"from_req","from_sym_hash":"sym"}"#
+        r#"{"raw_label":"hi","has_int_key":false,"has_str_key":true,"from_params":"from_req","from_sym_hash":"sym","degree_enabled":{"editor":true,"reader":false}}"#
     );
 }

@@ -1326,8 +1326,9 @@ fn recv_needs_parens(r: &Expr) -> bool {
 /// indifferent — rewriting `h[:read] || h["read"]` to `h["read"] || h["read"]`
 /// breaks callers that pass Symbol-keyed Hashes.
 fn is_indifferent_params(recv: &Expr) -> bool {
+    let ty = recv.ty.as_ref().map(Ty::peel_nilable);
     match &*recv.node {
-        ExprNode::Ivar { name } if name.as_str() == "params" => match recv.ty.as_ref() {
+        ExprNode::Ivar { name } if name.as_str() == "params" => match ty {
             Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
             Some(Ty::Class { id, .. }) => {
                 id.0.as_str() == crate::analyze::PARAM_VALUE
@@ -1335,11 +1336,14 @@ fn is_indifferent_params(recv: &Expr) -> bool {
             }
             _ => false,
         },
-        _ => match recv.ty.as_ref() {
-            Some(Ty::Class { id, .. }) => id.0.as_str() == crate::analyze::PARAM_VALUE,
+        _ => match ty {
+            Some(Ty::Class { id, .. }) => {
+                id.0.as_str() == crate::analyze::PARAM_VALUE
+                    || id.0.as_str() == "ActionController::Parameters"
+            }
             Some(Ty::Hash { key, value }) => {
                 matches!(key.as_ref(), Ty::Str)
-                    && matches!(value.as_ref(), Ty::Class { id, .. } if id.0.as_str() == crate::analyze::PARAM_VALUE)
+                    && matches!(value.as_ref().peel_nilable(), Ty::Class { id, .. } if id.0.as_str() == crate::analyze::PARAM_VALUE)
             }
             _ => false,
         },
@@ -1402,8 +1406,10 @@ fn coerce_str_sym_key(key: &Expr) -> String {
 fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<String> {
     let recv_s = emit_expr(recv);
     let indifferent = is_indifferent_params(recv);
-    let param_value = matches!(recv.ty.as_ref(), Some(Ty::Class { id, .. })
-        if id.0.as_str() == crate::analyze::PARAM_VALUE);
+    let param_value = matches!(
+        recv.ty.as_ref().map(Ty::peel_nilable),
+        Some(Ty::Class { id, .. }) if id.0.as_str() == crate::analyze::PARAM_VALUE
+    );
     match method {
         "[]" if args.len() == 1 => {
             let key = &args[0];

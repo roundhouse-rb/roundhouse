@@ -1153,13 +1153,23 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
     }
     // Not a String read of a value that may be either: Parameters hold String keys here, the Hash beside them Symbols.
     let value_holder = !matches!(&*r.node, ExprNode::Send { method, .. } if method.as_str() == "params");
-    // A Symbol read of a request value that may be Parameters among scalars (Devise's `attributes[:reset_password_token]`
-    // over `params.fetch(resource_name, {})`): only Parameters answer it, a String or an Array raising as in Rails.
-    let symbol_read = matches!(method.as_str(), "[]" | "delete") && matches!(args.as_slice(), [k] if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } }));
+    // A Symbol (or dynamic key that may be a Symbol at run time) read of a request value that may be Parameters among
+    // scalars (Devise's `attributes[:reset_password_token]` over `params.fetch(resource_name, {})`, or
+    // `raw = params[:db_scope]; raw[degree]` where `degree` is a Symbol): Parameters answer by Symbol or String key,
+    // while Strings, Arrays, and non-Symbol keys keep their native indexing semantics.
+    let may_be_sym_key = |k: &Expr| {
+        !matches!(
+            &*k.node,
+            ExprNode::Lit {
+                value: Literal::Str { .. } | Literal::Int { .. } | Literal::Float { .. } | Literal::Bool { .. } | Literal::Nil
+            }
+        ) && !matches!(k.ty, Some(Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil))
+    };
+    let symbol_read = matches!(method.as_str(), "[]" | "delete")
+        && matches!(args.as_slice(), [k] if may_be_sym_key(k));
     if value_holder && (may_be_parameters(r.ty.as_ref()) || (symbol_read && holds_parameters(r.ty.as_ref()))) && !is_parameters(r.ty.as_ref()) {
-        // Not a literal String key, which reads alike either way.
-        let symbol_key = |k: &Expr| !matches!(&*k.node, ExprNode::Lit { value: Literal::Str { .. } }) && !matches!(k.ty, Some(Ty::Str | Ty::Int));
-        if matches!(method.as_str(), "[]" | "delete") && let [key] = args.as_slice() && symbol_key(key) {
+        // Not a literal String or non-Symbol scalar key, which reads alike either way.
+        if matches!(method.as_str(), "[]" | "delete") && let [key] = args.as_slice() && may_be_sym_key(key) {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
             let ty = expr.ty.clone();
             let via = if method.as_str() == "delete" { "indifferent_delete" } else { "indifferent_read" };

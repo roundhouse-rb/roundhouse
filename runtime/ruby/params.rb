@@ -389,18 +389,17 @@ module Params
     return nil if hash.nil?
     return hash.delete(key) unless hash.is_a?(Hash)
     return hash.delete(key) if hash.key?(key)
-    hash.delete(key.to_s)
+    key.is_a?(Symbol) ? hash.delete(key.to_s) : nil
   end
 
   def self.indifferent_read(hash, key)
     return nil if hash.nil?
     return hash[key] unless hash.is_a?(Hash)
     return hash[key] if hash.key?(key)
-    hash[key.to_s]
+    key.is_a?(Symbol) ? hash[key.to_s] : hash[key]
   end
 
   def self.indifferent_key?(hash, key)
-    return false if hash.nil?
     return hash.key?(key) unless hash.is_a?(Hash)
     hash.key?(key) || hash.key?(key.to_s)
   end

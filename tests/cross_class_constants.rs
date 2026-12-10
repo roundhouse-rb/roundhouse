@@ -483,6 +483,20 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     assert!(!folds(subclassable_class, Some(child_override)));
     assert!(!folds(subclassable_class, None));
 
+    // A nested `def self.run` (or `def self.tool`) inside an instance method or
+    // block is not directly in the module body: extending/including the module
+    // into another class can install `Other.run` with `Other` as `self`.
+    let nested_run = "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n  def self.tool(_name) = []\n\n  def install\n    def self.run(kind, name)\n      return unless KINDS.include?(kind)\n      send(kind, name) << \"c\"\n    end\n  end\nend\n";
+    let other_installer = "class Other\n  include Operation\n  extend Operation\n  def self.tool(name) = const_get(name)\nend\n";
+    assert!(!folds(nested_run, Some(other_installer)));
+    assert!(!folds(nested_run, None));
+
+    let nested_tool = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def install\n    def self.tool(p) = p\n  end\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
+    assert!(!folds(nested_tool, None));
+
+    let block_run = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n  def self.tool(p) = p\n\n  included do\n    def self.run(kind, payload)\n      return unless KINDS.include?(kind)\n      send(kind, payload)\n    end\n  end\nend\n";
+    assert!(!folds(block_run, None));
+
     // Frozen guard list aliased through another frozen constant stays eligible.
     let frozen_alias = "module Operation\n  MODES = %w[a b].freeze\n  BASE = %i[tool form].freeze\n  KINDS = BASE\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\n\n  def self.tool(p) = p\n  def self.form(p) = p\nend\n";
     assert!(folds(frozen_alias, None));

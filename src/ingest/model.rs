@@ -2412,16 +2412,20 @@ pub(super) fn send_guarded_by_constant_list(
     let first = call.arguments()?.arguments().iter().next()?;
     let first_read = first.as_local_variable_read_node()?;
     let var = constant_id_str(&first_read.name()).to_string();
-    // The innermost `def`, directly in a `module` body: Ruby forbids
-    // subclassing a module (so `def self.…` cannot execute with a subclass as
-    // `self`, unlike a `class` whose descendants can override singleton
-    // methods), and a singleton class has a constant lookup of its own.
+    // The innermost `def`, directly in a `module` body (no intervening `def`,
+    // block, call, or conditional that could change `self` when defining the
+    // singleton method): Ruby forbids subclassing a module, and a singleton
+    // class has a constant lookup of its own.
     let at = parents.iter().rposition(|p| p.as_def_node().is_some())?;
-    let owner_node = parents[..at]
+    let owner_idx = parents[..at]
         .iter()
-        .rev()
-        .find(|p| matches!(p, Node::ClassNode { .. } | Node::ModuleNode { .. } | Node::SingletonClassNode { .. }))?;
-    if owner_node.as_module_node().is_none() {
+        .rposition(|p| matches!(p, Node::ClassNode { .. } | Node::ModuleNode { .. } | Node::SingletonClassNode { .. }))?;
+    let owner_node = &parents[owner_idx];
+    if owner_node.as_module_node().is_none()
+        || !parents[owner_idx + 1..at]
+            .iter()
+            .all(|p| matches!(p, Node::StatementsNode { .. } | Node::BeginNode { .. }))
+    {
         return None;
     }
     // The dispatch must share `self` with the `def` and read the `def`'s own

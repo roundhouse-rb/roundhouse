@@ -206,10 +206,20 @@ impl EnumConstants {
                         constants.uncertain_singleton_methods.insert(method);
                         return;
                     }
+                    let direct_in_owner = matches!(
+                        self.parents.as_slice(),
+                        [.., Node::ClassNode { .. } | Node::ModuleNode { .. }, Node::StatementsNode { .. }]
+                    );
+                    let direct_in_own_singleton = matches!(
+                        self.parents.as_slice(),
+                        [.., Node::ClassNode { .. } | Node::ModuleNode { .. }, Node::StatementsNode { .. }, Node::SingletonClassNode { .. }, Node::StatementsNode { .. }]
+                    );
                     match (def.receiver(), &singleton, &owner) {
                         (Some(receiver), _, Some(owner)) if receiver.as_self_node().is_some() => {
                             if matches!(self.kind, SourceKind::Inputs) {
-                                if let Some(full) = &full_owner {
+                                if direct_in_owner
+                                    && let Some(full) = &full_owner
+                                {
                                     constants.full_singleton_methods.insert((full.clone(), method.clone()));
                                 }
                             } else {
@@ -223,7 +233,9 @@ impl EnumConstants {
                         }
                         (None, Some(class), Some(owner)) if on_self(&class.expression()) => {
                             if matches!(self.kind, SourceKind::Inputs) {
-                                if let Some(full) = &full_owner {
+                                if direct_in_own_singleton
+                                    && let Some(full) = &full_owner
+                                {
                                     constants.full_singleton_methods.insert((full.clone(), method.clone()));
                                 }
                             } else {

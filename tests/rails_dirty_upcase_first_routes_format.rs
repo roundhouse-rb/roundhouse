@@ -337,6 +337,14 @@ class SitesController < ApplicationController
   def index
     render plain: "v2-root"
   end
+
+  def ping
+    render plain: "ping"
+  end
+
+  def feed
+    render plain: "feed"
+  end
 end
 "##,
         )
@@ -344,11 +352,24 @@ end
             "config/routes.rb",
             r##"
 Rails.application.routes.draw do
+  root "sites#index", format: false
   namespace :api, format: false do
     root "sites#index"
+    get "ping", to: "sites#index", constraints: { format: /json/ }
   end
   scope "/v2", format: false do
     root "sites#index"
+  end
+  constraints(->(_req) { true }) do
+    scope "/guarded", format: false do
+      root "sites#index"
+    end
+  end
+  resources :sites, only: [:index], format: false do
+    collection do
+      get :ping, constraints: { format: /json/ }
+      get :feed, format: "json"
+    end
   end
 end
 "##,
@@ -390,6 +411,30 @@ s_v2_ok, _h3, b_v2_ok = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => 
 raise "expected 200 for /v2, got #{s_v2_ok} #{b_v2_ok.join.inspect}" unless s_v2_ok == 200 && b_v2_ok.join.strip == "v2-root"
 s_v2_rej, _h4, _b_v2_rej = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/v2.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
 raise "expected 404 for /v2.json, got #{s_v2_rej}" unless s_v2_rej == 404
+
+# 4. Direct root with format: false, and guarded scope root with format: false
+s_root_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /, got #{s_root_ok}" unless s_root_ok == 200
+s_root_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /.json, got #{s_root_rej}" unless s_root_rej == 404
+
+s_guard_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/guarded", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /guarded, got #{s_guard_ok}" unless s_guard_ok == 200
+s_guard_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/guarded.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /guarded.json, got #{s_guard_rej}" unless s_guard_rej == 404
+
+# 5. Child constraints: { format: /json/ } must NOT override enclosing format: false,
+#    while explicit child format: "json" DOES override it.
+s_ping_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/sites/ping", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /sites/ping, got #{s_ping_ok}" unless s_ping_ok == 200
+s_ping_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/sites/ping.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /sites/ping.json under format: false, got #{s_ping_rej}" unless s_ping_rej == 404
+s_api_ping_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api/ping.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /api/ping.json under format: false, got #{s_api_ping_rej}" unless s_api_ping_rej == 404
+s_feed_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/sites/feed.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /sites/feed.json with explicit format: 'json', got #{s_feed_ok}" unless s_feed_ok == 200
+s_feed_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/sites/feed.xml", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /sites/feed.xml, got #{s_feed_rej}" unless s_feed_rej == 404
 
 puts "PASS"
 "##,

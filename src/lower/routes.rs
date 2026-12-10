@@ -227,6 +227,16 @@ fn with_format_requirement(
     constraints: &indexmap::IndexMap<Symbol, String>,
     (mut seg_patterns, refused): (Vec<(String, String)>, Option<(String, String)>),
 ) -> (Vec<(String, String)>, Option<(String, String)>) {
+    if constraints
+        .get(&Symbol::from(crate::dialect::FORMAT_DISABLED))
+        .is_some_and(|v| v == "true")
+    {
+        if refused.is_some() {
+            return (seg_patterns, refused);
+        }
+        seg_patterns.push(("format".to_string(), crate::lower::segment_pattern::NEVER.to_string()));
+        return (seg_patterns, None);
+    }
     let Some(src) = constraints.get(&Symbol::from(crate::dialect::FORMAT_REQUIREMENT)) else {
         return (seg_patterns, refused);
     };
@@ -985,8 +995,9 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             let variants = expand_optional_paths(&path);
             let shortest = variants.last().cloned().unwrap_or_else(|| path.clone());
             let optional = variants.len() > 1;
-            let (seg_patterns, refused) =
-                with_format_requirement(constraints, (vec![], ctx.guard_refusal()));
+            let (seg_patterns, fmt_refused) =
+                with_format_requirement(constraints, (vec![], None));
+            let refused = fmt_refused.or_else(|| ctx.guard_refusal());
             for (i, vpath) in variants.into_iter().enumerate() {
                 let mut path_params = path_ordered_params(&vpath, &[]);
                 if i == 0 && optional {

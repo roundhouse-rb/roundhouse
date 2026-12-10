@@ -1624,7 +1624,7 @@ fn route_options_kept(call: &ruby_prism::CallNode<'_>, method: &str) -> bool {
                     && (http_method_from(method).is_some()
                         || pair.value().as_true_node().is_some()
                         || pair.value().as_regular_expression_node().is_some()
-                        || (matches!(method, "scope" | "namespace" | "resources" | "resource")
+                        || (matches!(method, "root" | "scope" | "namespace" | "resources" | "resource")
                             && pair.value().as_false_node().is_some())),
                 Some(key) if key != "defaults" && pair.value().as_regular_expression_node().is_some() => true,
                 Some(key) if key == "defaults" => !std::mem::replace(&mut defaults_seen, true)
@@ -3193,8 +3193,8 @@ fn ingest_namespace_route(
     if format_false {
         let mut outer = IndexMap::new();
         outer.insert(
-            Symbol::from(crate::dialect::FORMAT_REQUIREMENT),
-            crate::dialect::FORMAT_NONE.to_string(),
+            Symbol::from(crate::dialect::FORMAT_DISABLED),
+            "true".to_string(),
         );
         merge_outer_constraints(&mut entries, &outer);
     }
@@ -3279,7 +3279,7 @@ fn ingest_scope_route(
                     "constraints" => match value.as_hash_node() {
                         Some(h) => for el in h.elements().iter() {
                             let Some(k) = el.as_assoc_node().and_then(|a| symbol_value(&a.key())) else { mask_all = true; continue; };
-                            if !matches!(k.as_str(), "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY) && !k.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&k.as_str()) {
+                            if !matches!(k.as_str(), "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY) && !k.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&k.as_str()) {
                                 let sym = Symbol::from(k.as_str());
                                 frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| read_scope_constraint(el, &sym, file));
                             }
@@ -3292,7 +3292,7 @@ fn ingest_scope_route(
                         }
                     }
                     // Router/lowering internal keys and other scope options are not segment requirements.
-                    "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "shallow" | "shallow_path" | "shallow_prefix" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
+                    "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "shallow" | "shallow_path" | "shallow_prefix" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
                     _ if !key.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&key.as_str()) => {
                         let sym = Symbol::from(key.as_str());
                         frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| value.as_regular_expression_node().and_then(|_| read_scope_constraint(el, &sym, file)));
@@ -3309,8 +3309,8 @@ fn ingest_scope_route(
     if format_false {
         let mut outer = IndexMap::new();
         outer.insert(
-            Symbol::from(crate::dialect::FORMAT_REQUIREMENT),
-            crate::dialect::FORMAT_NONE.to_string(),
+            Symbol::from(crate::dialect::FORMAT_DISABLED),
+            "true".to_string(),
         );
         merge_outer_constraints(&mut entries, &outer);
     }
@@ -4309,6 +4309,7 @@ fn ingest_explicit_route(
                                 });
                             };
                             constraints.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), src);
+                            constraints.insert(Symbol::from(crate::dialect::FORMAT_DISABLED), "false".to_string());
                             constraints.insert(Symbol::from("format"), v);
                         } else if let Some(b) = bool_value(value) {
                             if b {
@@ -4320,7 +4321,7 @@ fn ingest_explicit_route(
                                     ),
                                 });
                             }
-                            constraints.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), crate::dialect::FORMAT_NONE.to_string());
+                            constraints.insert(Symbol::from(crate::dialect::FORMAT_DISABLED), "true".to_string());
                         }
                     }
                     // `get "login" => "static#show", :id => "login"`: Rails' `normalize_defaults` takes every option that is not a Regexp as a default.
@@ -4585,8 +4586,8 @@ fn ingest_root_route(
     }
     if format_false {
         constraints.insert(
-            Symbol::from(crate::dialect::FORMAT_REQUIREMENT),
-            crate::dialect::FORMAT_NONE.to_string(),
+            Symbol::from(crate::dialect::FORMAT_DISABLED),
+            "true".to_string(),
         );
     }
     if let Some(redirect) = redirect_target {
@@ -4877,8 +4878,8 @@ fn ingest_resources_route(
 
     if format_false {
         constraints.insert(
-            Symbol::from(crate::dialect::FORMAT_REQUIREMENT),
-            crate::dialect::FORMAT_NONE.to_string(),
+            Symbol::from(crate::dialect::FORMAT_DISABLED),
+            "true".to_string(),
         );
     }
 

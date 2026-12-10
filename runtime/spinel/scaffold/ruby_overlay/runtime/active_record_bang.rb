@@ -78,7 +78,7 @@ module ActiveRecord
           kind = message.to_s
           @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind && d.optionless }
         else
-          @record.error_details.any? { |d| d.attribute == attr && d.message == message.to_s && d.optionless }
+          @record.error_messages_for(attr).include?(message.to_s)
         end
       end
     end

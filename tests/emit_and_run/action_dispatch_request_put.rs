@@ -34,6 +34,8 @@ raise "body cursor moved: #{req2.body.read.inspect}" unless req2.body.read == " 
 
 req3 = ActionDispatch::Request.new("rack.input" => StringIO.new("from rack"))
 raise "rack.input raw_post mismatch" unless req3.raw_post == "from rack"
+raise "rack.input body mismatch" unless req3.body.read == "from rack"
+raise "rack.input raw_post after body mismatch" unless req3.raw_post == "from rack"
 
 req4 = ActionDispatch::Request.new({})
 raise "empty raw_post mismatch" unless req4.raw_post == ""

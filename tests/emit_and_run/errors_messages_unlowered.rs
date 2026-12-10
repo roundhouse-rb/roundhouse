@@ -35,7 +35,7 @@ end
 "##)
 }
 
-const SCRIPT: &str = "def check(label, ok)\n  raise \"#{label} differs from Rails\" unless ok\nend\nblank = Memo.new(body: \"\")\nblank.valid?\nlong = Memo.new(heading: \"h\", body: \"toolong\")\nlong.valid?\n# Rails: {body: [\"can't be blank\"], base: [\"needs a heading\"]}, [\"is too long (maximum is 5 characters)\"], [], true\ncheck(\"messages\", blank.errors.messages == { body: [\"can't be blank\"], base: [\"needs a heading\"] })\ncheck(\"messages dig\", long.errors.messages.dig(:body) == [\"is too long (maximum is 5 characters)\"])\ncheck(\"messages of a clean attribute\", long.errors.messages[:heading] == [])\ncheck(\"messages frozen\", long.errors.messages.frozen?)\ncheck(\"of_kind? symbol hit\", blank.errors.of_kind?(:body, :blank))\ncheck(\"of_kind? symbol miss\", !blank.errors.of_kind?(:body, :taken))\ncheck(\"of_kind? string hit\", blank.errors.of_kind?(:base, \"needs a heading\"))\ncheck(\"of_kind? string miss\", !blank.errors.of_kind?(:base, \"other\"))\ncheck(\"added? symbol hit\", blank.errors.added?(:body, :blank))\ncheck(\"added? string hit\", blank.errors.added?(:base, \"needs a heading\"))\ncheck(\"added? with options is not optionless\", !long.errors.added?(:body, :too_long))\ncheck(\"of_kind? ignores options\", long.errors.of_kind?(:body, :too_long))\nputs \"probe passed\"\n";
+const SCRIPT: &str = "def check(label, ok)\n  raise \"#{label} differs from Rails\" unless ok\nend\nblank = Memo.new(body: \"\")\nblank.valid?\nlong = Memo.new(heading: \"h\", body: \"toolong\")\nlong.valid?\n# Rails: {body: [\"can't be blank\"], base: [\"needs a heading\"]}, [\"is too long (maximum is 5 characters)\"], [], true\ncheck(\"messages\", blank.errors.messages == { body: [\"can't be blank\"], base: [\"needs a heading\"] })\ncheck(\"messages dig\", long.errors.messages.dig(:body) == [\"is too long (maximum is 5 characters)\"])\ncheck(\"messages of a clean attribute\", long.errors.messages[:heading] == [])\ncheck(\"messages frozen\", long.errors.messages.frozen?)\ncheck(\"of_kind? symbol hit\", blank.errors.of_kind?(:body, :blank))\ncheck(\"of_kind? symbol miss\", !blank.errors.of_kind?(:body, :taken))\ncheck(\"of_kind? string hit\", blank.errors.of_kind?(:base, \"needs a heading\"))\ncheck(\"of_kind? string miss\", !blank.errors.of_kind?(:base, \"other\"))\ncheck(\"added? symbol hit\", blank.errors.added?(:body, :blank))\ncheck(\"added? string hit\", blank.errors.added?(:base, \"needs a heading\"))\ncheck(\"added? string hit with options\", long.errors.added?(:body, \"is too long (maximum is 5 characters)\"))\ncheck(\"added? with options is not optionless\", !long.errors.added?(:body, :too_long))\ncheck(\"of_kind? ignores options\", long.errors.of_kind?(:body, :too_long))\nputs \"probe passed\"\n";
 
 #[test]
 fn errors_messages_read_from_unlowered_code_answers_rails_hash() {
@@ -61,6 +61,16 @@ fn record_invalid_errors_of_kind_lowers_and_runs_in_emitted_code() {
     rows = [ { "tag" => "<b>&</b>" } ]
     rows.to_json(escape: false)
   end
+
+  def self.encode_nan_hash
+    h = { x: Float::NAN, y: 1.5 }
+    h.to_json(escape: false)
+  end
+
+  def self.encode_time_hash
+    h = { at: Time.utc(2026, 1, 2, 3, 4, 5) }
+    h.to_json(escape: false)
+  end
 end
 "##,
         )
@@ -69,6 +79,10 @@ end
 raise "expected blank, got #{kind.inspect}" unless kind == "blank"
 json = MemoSaver.encode_unescaped
 raise "expected unescaped json, got #{json.inspect}" unless json == '[{"tag":"<b>&</b>"}]'
+nan_json = MemoSaver.encode_nan_hash
+raise "expected null for NaN, got #{nan_json.inspect}" unless nan_json == '{"x":null,"y":1.5}'
+time_json = MemoSaver.encode_time_hash
+raise "expected ISO-8601 time json, got #{time_json.inspect}" unless time_json.include?("2026-01-02T03:04:05")
 puts "record_invalid and to_json(escape: false) passed"
 "##,
         );

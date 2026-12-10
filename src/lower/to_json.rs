@@ -104,19 +104,23 @@ fn holds_object(ty: &Ty) -> bool {
     }
 }
 
-/// `value` with each Float leaf a literal or a typed Array reaches wrapped in `JsonBuilder.finite_float`, so `JSON.generate` writes NaN and the infinities `null`, as Rails does.
+/// `value` with each Float leaf a literal, typed Array, or typed Hash reaches wrapped in `JsonBuilder.finite_float`, so `JSON.generate` writes NaN and the infinities `null`, as Rails does.
 pub(crate) fn finite_floats(value: Expr) -> Expr {
+    finite_floats_at(value, 0)
+}
+
+fn finite_floats_at(value: Expr, depth: usize) -> Expr {
     let span = value.span;
     let ty = value.ty.clone();
     match *value.node {
         ExprNode::Hash { entries, kwargs } => {
-            let entries = entries.into_iter().map(|(k, v)| (k, finite_floats(v))).collect();
+            let entries = entries.into_iter().map(|(k, v)| (k, finite_floats_at(v, depth))).collect();
             let mut out = Expr::new(span, ExprNode::Hash { entries, kwargs });
             out.ty = ty.as_ref().map(nullable_floats);
             out
         }
         ExprNode::Array { elements, style } => {
-            let elements = elements.into_iter().map(finite_float_element).collect();
+            let elements = elements.into_iter().map(|e| finite_float_element(e, depth)).collect();
             let mut out = Expr::new(span, ExprNode::Array { elements, style });
             // Not the literal's own type: its Float elements are `Float?` now, and Go builds the slice from this type.
             out.ty = ty.as_ref().map(nullable_floats);
@@ -124,21 +128,24 @@ pub(crate) fn finite_floats(value: Expr) -> Expr {
         }
         node => {
             let value = Expr { node: Box::new(node), ..value };
+            let item_name = if depth == 0 { Symbol::from("item") } else { Symbol::from(format!("item_{depth}")) };
             match ty.as_ref() {
                 // A literal too, though finite: a Hash of `Float?` and bare `Float` values has no one value type on Rust.
                 Some(t) if float_leaf(t) => finite_float_call(value),
-                Some(Ty::Array { elem }) if float_leaf(elem) => {
-                    let item = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("item") });
+                Some(t) if mixed_float_union(t) && matches!(&*value.node, ExprNode::Var { .. }) => guarded_finite_float(value),
+                Some(Ty::Array { elem }) if contains_float(elem) => {
+                    let item = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: item_name.clone() });
                     let item = Expr { ty: Some((**elem).clone()), ..item };
+                    let body = finite_floats_at(item, depth + 1);
                     let block = Expr::new(
                         span,
                         ExprNode::Lambda {
                             extra_params: Vec::new(),
                             rest_param: None,
-                            params: vec![Symbol::from("item")],
+                            params: vec![item_name],
                             block_param: None,
                             block_locals: Vec::new(),
-                            body: finite_float_call(item),
+                            body,
                             block_style: crate::expr::BlockStyle::Brace,
                         },
                     );
@@ -146,7 +153,30 @@ pub(crate) fn finite_floats(value: Expr) -> Expr {
                         span,
                         ExprNode::Send { recv: Some(value), method: Symbol::from("map"), args: vec![], block: Some(block), parenthesized: true },
                     );
-                    mapped.ty = Some(Ty::Array { elem: std::sync::Arc::new(nullable_float()) });
+                    mapped.ty = Some(Ty::Array { elem: std::sync::Arc::new(nullable_floats(elem)) });
+                    mapped
+                }
+                Some(Ty::Hash { key, value: val }) if contains_float(val) => {
+                    let item = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: item_name.clone() });
+                    let item = Expr { ty: Some((**val).clone()), ..item };
+                    let body = finite_floats_at(item, depth + 1);
+                    let block = Expr::new(
+                        span,
+                        ExprNode::Lambda {
+                            extra_params: Vec::new(),
+                            rest_param: None,
+                            params: vec![item_name],
+                            block_param: None,
+                            block_locals: Vec::new(),
+                            body,
+                            block_style: crate::expr::BlockStyle::Brace,
+                        },
+                    );
+                    let mut mapped = Expr::new(
+                        span,
+                        ExprNode::Send { recv: Some(value), method: Symbol::from("transform_values"), args: vec![], block: Some(block), parenthesized: true },
+                    );
+                    mapped.ty = Some(Ty::Hash { key: key.clone(), value: std::sync::Arc::new(nullable_floats(val)) });
                     mapped
                 }
                 _ => value,
@@ -156,17 +186,66 @@ pub(crate) fn finite_floats(value: Expr) -> Expr {
 }
 
 /// An element of an Array literal; a splat's operand, not the splat itself, is what holds the Floats.
-fn finite_float_element(e: Expr) -> Expr {
+fn finite_float_element(e: Expr, depth: usize) -> Expr {
     let span = e.span;
     let ty = e.ty.clone();
     match *e.node {
         ExprNode::Splat { value } => {
-            let mut out = Expr::new(span, ExprNode::Splat { value: finite_floats(value) });
+            let mut out = Expr::new(span, ExprNode::Splat { value: finite_floats_at(value, depth) });
             out.ty = ty.as_ref().map(nullable_floats);
             out
         }
-        node => finite_floats(Expr { node: Box::new(node), ..e }),
+        node => finite_floats_at(Expr { node: Box::new(node), ..e }, depth),
     }
+}
+
+fn contains_float(ty: &Ty) -> bool {
+    match ty {
+        Ty::Float => true,
+        Ty::Array { elem } => contains_float(elem),
+        Ty::Hash { value, .. } => contains_float(value),
+        Ty::Union { variants } => variants.iter().any(contains_float),
+        _ => false,
+    }
+}
+
+fn mixed_float_union(ty: &Ty) -> bool {
+    match ty {
+        Ty::Union { variants } => {
+            variants.iter().any(|v| matches!(v, Ty::Float)) && !variants.iter().all(|v| matches!(v, Ty::Float | Ty::Nil))
+        }
+        _ => false,
+    }
+}
+
+fn guarded_finite_float(value: Expr) -> Expr {
+    let span = value.span;
+    let ty = value.ty.as_ref().map(nullable_floats);
+    let float_const = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Float")] });
+    let mut cond = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(value.clone()),
+            method: Symbol::from("is_a?"),
+            args: vec![float_const],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    cond.ty = Some(Ty::Bool);
+    let mut as_float = value.clone();
+    as_float.ty = Some(Ty::Float);
+    let then_branch = finite_float_call(as_float);
+    let mut out = Expr::new(
+        span,
+        ExprNode::If {
+            cond,
+            then_branch,
+            else_branch: value,
+        },
+    );
+    out.ty = ty;
+    out
 }
 
 /// `ty` with each Float a payload can hold made `Float?`, as `finite_floats` leaves its values.

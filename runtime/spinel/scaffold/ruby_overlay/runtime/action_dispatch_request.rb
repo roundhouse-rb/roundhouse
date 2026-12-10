@@ -400,7 +400,15 @@ module ActionDispatch
     end
 
     def body
-      @body ||= StringIO.new(@env["RAW_POST_DATA"].to_s)
+      @body ||= begin
+        if @env.key?("RAW_POST_DATA")
+          StringIO.new(@env["RAW_POST_DATA"].to_s)
+        elsif (rack_in = @env["rack.input"]).respond_to?(:read)
+          rack_in
+        else
+          StringIO.new("")
+        end
+      end
     end
 
     # Rails' `request.raw_post`: the raw request body as a String, without

@@ -19,9 +19,21 @@ module ActiveSupport
     class << self
       # The generated document is fresh and unfrozen, as `gsub`'s copy of it
       # would be: with none of the three characters in it, it is the answer.
+      UNSUPPORTED_ENCODE_OPTIONS = %i[only except methods include root].freeze
+
       def encode(value, options = nil)
+        escape = true
+        unless options.nil?
+          raise ArgumentError, "options must be a Hash" unless options.is_a?(Hash)
+          UNSUPPORTED_ENCODE_OPTIONS.each do |opt|
+            if options.key?(opt) || options.key?(opt.to_s)
+              raise ArgumentError, "ActiveSupport::JSON.encode does not support #{opt.inspect}"
+            end
+          end
+          escape = false if options[:escape] == false
+        end
         json = encode_without_escape(value)
-        return json if options.is_a?(Hash) && (options[:escape] == false || options["escape"] == false)
+        return json unless escape
         json.match?(JsonBuilder::JSON_HTML_ESCAPE_PATTERN) ? JsonBuilder.escape_html_entities(json) : json
       end
 

@@ -19,7 +19,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/frozen-probe\", to: \"frozen_probes#show\"\n  get \"/frozen-probe/clean\", to: \"frozen_probes#clean\"\n  get \"/frozen-probe/mutable-json\", to: \"frozen_probes#mutable_json\"\n  get \"/frozen-probe/seg/:name\", to: \"frozen_probes#seg\", as: :frozen_seg\n",
+            "  root \"articles#index\"\n  get \"/frozen-probe\", to: \"frozen_probes#show\"\n  get \"/frozen-probe/clean\", to: \"frozen_probes#clean\"\n  get \"/frozen-probe/erb-header\", to: \"frozen_probes#erb_header\"\n  get \"/frozen-probe/mutable-json\", to: \"frozen_probes#mutable_json\"\n  get \"/frozen-probe/seg/:name\", to: \"frozen_probes#seg\", as: :frozen_seg\n",
         )
         .write(
             "app/helpers/frozen_probes_helper.rb",
@@ -41,6 +41,9 @@ end
 
   def clean
     @names = [ "doc-01.html", "a b/ü&~x", "josé" ]
+  end
+
+  def erb_header
   end
 
   def mutable_json
@@ -79,12 +82,16 @@ end
 "#,
         )
         .write(
+            "app/views/frozen_probes/erb_header.html.erb",
+            "# frozen_string_literal: true\n<p id=\"erb-header-escape\"><%= [\"a\"].first << \"b\" %></p>\n",
+        )
+        .write(
             "app/views/frozen_probes/show.json.jbuilder",
             "# frozen_string_literal: true\njson.frozen \"jbuilder-probe\".frozen?\n",
         )
         .write(
             "app/views/frozen_probes/mutable_json.json.jbuilder",
-            "json.escaped([\"a\"].first << \"b\")\n",
+            "# prose frozen_string_literal: true\njson.escaped([\"a\"].first << \"b\")\n",
         )
         .write(
             "test/controllers/frozen_probes_controller_test.rb",
@@ -116,6 +123,11 @@ class FrozenProbesControllerTest < ActionDispatch::IntegrationTest
     assert_includes response.body, "<p id=\"encoded\">doc-01.html|a%20b%2F%C3%BC%26~x|jos%C3%A9|</p>"
     assert_includes response.body, "<p id=\"short-u\">a%20b%2F%C3%BC%26~x</p>"
     assert_includes response.body, "<p id=\"seg\">/frozen-probe/seg/a%2Fb%3Fc%23d%20jos%C3%A9</p>"
+
+    get "/frozen-probe/erb-header"
+    assert_response :success
+    assert_includes response.body, "# frozen_string_literal: true"
+    assert_includes response.body, "<p id=\"erb-header-escape\">ab</p>"
 
     get "/frozen-probe.json"
     assert_response :success
@@ -170,15 +182,25 @@ fn emitted_views_carry_frozen_string_literal_pragma() {
         "expected non-frozen HTML view with escaping literals to omit pragma:\n{html_rb}"
     );
     assert!(
-        html_rb.contains(r#"<p id=\"static-chunk\">hello static</p>"#)
-            && html_rb.contains(".freeze"),
-        "expected frozen static HTML chunk in mixed view:\n{html_rb}"
+        html_rb.lines().any(|line| {
+            line.contains(r#"<p id=\"static-chunk\">hello static</p>"#)
+                && line.trim_end().ends_with(".freeze")
+        }),
+        "expected frozen static-chunk literal in mixed view:\n{html_rb}"
     );
     assert!(
         html_rb.contains(r#"File.basename("doc-01.html".freeze, ".*".freeze)"#),
         "expected frozen File.basename literals:\n{html_rb}"
     );
     assert!(html_rb.contains("erb_url_encode("), "{html_rb}");
+
+    // ERB template starting with `# frozen_string_literal: true` text must NOT be treated as a Ruby pragma.
+    let erb_header_rb = std::fs::read_to_string(ruby_out.join("app/views/frozen_probes/erb_header.rb"))
+        .expect("app/views/frozen_probes/erb_header.rb");
+    assert!(
+        !erb_header_rb.starts_with("# frozen_string_literal: true\n"),
+        "expected ERB template starting with pragma text to omit pragma:\n{erb_header_rb}"
+    );
 
     // Jbuilder with `# frozen_string_literal: true`: file-wide pragma.
     let json_rb = std::fs::read_to_string(ruby_out.join("app/views/frozen_probes/show_json.rb"))

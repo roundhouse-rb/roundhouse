@@ -867,26 +867,27 @@ fn emit_view_pair(lc: &LibraryClass, app: &App, out_path: PathBuf) -> Vec<Emitte
 fn analyze_and_freeze_safe_view_literals(lc: &LibraryClass, app: &App) -> (LibraryClass, bool) {
     let mut lc = lc.clone();
     let mut has_escaping = false;
+    let mut frozen_cache = crate::det::HashMap::default();
     for m in &mut lc.methods {
         for p in &mut m.params {
             if let Some(d) = &mut p.default {
-                visit_view_literals(d, app, false, &mut has_escaping);
+                visit_view_literals(d, app, false, &mut has_escaping, &mut frozen_cache);
             }
         }
-        visit_view_literals(&mut m.body, app, false, &mut has_escaping);
+        visit_view_literals(&mut m.body, app, false, &mut has_escaping, &mut frozen_cache);
     }
     for init in &mut lc.class_ivar_initializers {
-        visit_view_literals(init, app, false, &mut has_escaping);
+        visit_view_literals(init, app, false, &mut has_escaping, &mut frozen_cache);
     }
     for call in &mut lc.unknown_calls {
-        visit_view_literals(call, app, false, &mut has_escaping);
+        visit_view_literals(call, app, false, &mut has_escaping, &mut frozen_cache);
     }
     for cd in &mut lc.conditional_definitions {
-        visit_view_literals_in_cond_defs(cd, app, &mut has_escaping);
+        visit_view_literals_in_cond_defs(cd, app, &mut has_escaping, &mut frozen_cache);
     }
     for (name, val) in &mut lc.constants {
         if !name.as_str().starts_with("HOISTED_") {
-            visit_view_literals(val, app, false, &mut has_escaping);
+            visit_view_literals(val, app, false, &mut has_escaping, &mut frozen_cache);
         }
     }
     (lc, has_escaping)
@@ -896,25 +897,62 @@ fn visit_view_literals_in_cond_defs(
     cd: &mut crate::dialect::ConditionalDefinitions,
     app: &App,
     has_escaping: &mut bool,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
 ) {
     for arm in &mut cd.arms {
         if let Some(cond) = &mut arm.condition {
-            visit_view_literals(cond, app, false, has_escaping);
+            visit_view_literals(cond, app, false, has_escaping, frozen_cache);
         }
         for stmt in &mut arm.statements {
-            visit_view_literals(stmt, app, false, has_escaping);
+            visit_view_literals(stmt, app, false, has_escaping, frozen_cache);
         }
         for nested in &mut arm.nested {
-            visit_view_literals_in_cond_defs(nested, app, has_escaping);
+            visit_view_literals_in_cond_defs(nested, app, has_escaping, frozen_cache);
         }
     }
 }
 
-fn source_freezes_literals(app: &App, file: crate::span::FileId) -> bool {
-    (file.0 as usize)
+/// Only plain Ruby view sources (`.jbuilder`, `.rb`, `.ruby`) honor a leading
+/// `# frozen_string_literal: true` magic comment. Text templates (`.erb`,
+/// `.haml`, `.slim`, etc.) render a leading `# frozen_string_literal: true`
+/// line as output rather than a Ruby directive.
+fn is_ruby_view_source_path(path: &str) -> bool {
+    path.ends_with(".jbuilder") || path.ends_with(".rb") || path.ends_with(".ruby")
+}
+
+fn source_freezes_literals(
+    app: &App,
+    file: crate::span::FileId,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
+) -> bool {
+    if let Some(&cached) = frozen_cache.get(&file) {
+        return cached;
+    }
+    let freezes = (file.0 as usize)
         .checked_sub(1)
         .and_then(|i| app.sources.get(i))
-        .is_some_and(|f| crate::ingest::expr::freezes_literals(&f.text))
+        .is_some_and(|f| {
+            if !is_ruby_view_source_path(&f.path) {
+                return false;
+            }
+            let parsed = ruby_prism::parse(f.text.as_bytes());
+            parsed
+                .magic_comments()
+                .filter(|comment| {
+                    let key = String::from_utf8_lossy(comment.key())
+                        .to_ascii_lowercase()
+                        .replace('-', "_");
+                    key == "frozen_string_literal"
+                })
+                .last()
+                .is_some_and(|comment| {
+                    String::from_utf8_lossy(comment.value())
+                        .trim()
+                        .eq_ignore_ascii_case("true")
+                })
+        });
+    frozen_cache.insert(file, freezes);
+    freezes
 }
 
 fn recv_const_path_is(recv: &Option<Expr>, expected: &[&str]) -> bool {
@@ -1017,23 +1055,25 @@ fn visit_safe_helper_arg(
     app: &App,
     allow_options_hash: bool,
     has_escaping: &mut bool,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
 ) {
     if allow_options_hash && let ExprNode::Hash { entries, .. } = &mut *arg.node {
         for (k, v) in entries {
             if !matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
-                visit_view_literals(k, app, false, has_escaping);
+                visit_view_literals(k, app, false, has_escaping, frozen_cache);
             }
-            visit_safe_helper_arg(v, app, true, has_escaping);
+            visit_safe_helper_arg(v, app, true, has_escaping, frozen_cache);
         }
         return;
     }
-    visit_view_literals(arg, app, true, has_escaping);
+    visit_view_literals(arg, app, true, has_escaping, frozen_cache);
 }
 
 fn visit_pattern_literals(
     pattern: &mut crate::expr::Pattern,
     app: &App,
     has_escaping: &mut bool,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
 ) {
     match pattern {
         crate::expr::Pattern::Wildcard
@@ -1041,24 +1081,25 @@ fn visit_pattern_literals(
         | crate::expr::Pattern::Lit { .. } => {}
         crate::expr::Pattern::Array { elems, .. } => {
             for e in elems {
-                visit_pattern_literals(e, app, has_escaping);
+                visit_pattern_literals(e, app, has_escaping, frozen_cache);
             }
         }
         crate::expr::Pattern::Record { fields, .. } => {
             for (_, p) in fields {
-                visit_pattern_literals(p, app, has_escaping);
+                visit_pattern_literals(p, app, has_escaping, frozen_cache);
             }
         }
         crate::expr::Pattern::Expr { expr } => {
-            visit_view_literals(expr, app, false, has_escaping);
+            visit_view_literals(expr, app, false, has_escaping, frozen_cache);
         }
     }
 }
 
 /// Walk a view expression tree in a single pass:
 /// - Proven-safe `Literal::Str` nodes (`safe_context`, synthetic spans, or
-///   sources with `# frozen_string_literal: true`) are wrapped in `.freeze` so
-///   the fallback non-pragma file still gets zero-allocation `opt_str_freeze`.
+///   Ruby sources with a real `# frozen_string_literal: true` magic comment)
+///   are wrapped in `.freeze` so the fallback non-pragma file still gets
+///   zero-allocation `opt_str_freeze`.
 /// - Any non-frozen `Literal::Str` outside a proven-safe position sets
 ///   `*has_escaping = true` and is left untouched.
 fn visit_view_literals(
@@ -1066,6 +1107,7 @@ fn visit_view_literals(
     app: &App,
     safe_context: bool,
     has_escaping: &mut bool,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
 ) {
     if matches!(&*expr.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
         if expr.decisions & crate::expr::SOURCE_FILE_PATH != 0 {
@@ -1074,7 +1116,10 @@ fn visit_view_literals(
         if expr.hint() == &Some(crate::expr::IrHint::MutableStringLiteral) {
             return;
         }
-        if safe_context || expr.span.is_synthetic() || source_freezes_literals(app, expr.span.file) {
+        if safe_context
+            || expr.span.is_synthetic()
+            || source_freezes_literals(app, expr.span.file, frozen_cache)
+        {
             wrap_literal_freeze(expr);
         } else {
             *has_escaping = true;
@@ -1086,13 +1131,13 @@ fn visit_view_literals(
         && let ExprNode::Send { recv, args, block, .. } = &mut *expr.node
     {
         if let Some(r) = recv {
-            visit_view_literals(r, app, false, has_escaping);
+            visit_view_literals(r, app, false, has_escaping, frozen_cache);
         }
         for arg in args {
-            visit_view_literals(arg, app, true, has_escaping);
+            visit_view_literals(arg, app, true, has_escaping, frozen_cache);
         }
         if let Some(b) = block {
-            visit_view_literals(b, app, false, has_escaping);
+            visit_view_literals(b, app, false, has_escaping, frozen_cache);
         }
         return;
     }
@@ -1103,9 +1148,9 @@ fn visit_view_literals(
             for (k, v) in entries {
                 // Ruby freezes bare String hash keys even without `frozen_string_literal: true`.
                 if !matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
-                    visit_view_literals(k, app, false, has_escaping);
+                    visit_view_literals(k, app, false, has_escaping, frozen_cache);
                 }
-                visit_view_literals(v, app, false, has_escaping);
+                visit_view_literals(v, app, false, has_escaping, frozen_cache);
             }
         }
         ExprNode::StringInterp { parts } => {
@@ -1113,7 +1158,7 @@ fn visit_view_literals(
                 if let crate::expr::InterpPart::Expr { expr: inner } = part
                     && !matches!(&*inner.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } })
                 {
-                    visit_view_literals(inner, app, false, has_escaping);
+                    visit_view_literals(inner, app, false, has_escaping, frozen_cache);
                 }
             }
         }
@@ -1121,29 +1166,29 @@ fn visit_view_literals(
             let last = exprs.len().saturating_sub(1);
             for (i, stmt) in exprs.iter_mut().enumerate() {
                 if i == last {
-                    visit_view_literals(stmt, app, safe_context, has_escaping);
+                    visit_view_literals(stmt, app, safe_context, has_escaping, frozen_cache);
                 } else if !matches!(&*stmt.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
-                    visit_view_literals(stmt, app, false, has_escaping);
+                    visit_view_literals(stmt, app, false, has_escaping, frozen_cache);
                 }
             }
         }
         ExprNode::If { cond, then_branch, else_branch } => {
-            visit_view_literals(cond, app, false, has_escaping);
-            visit_view_literals(then_branch, app, safe_context, has_escaping);
-            visit_view_literals(else_branch, app, safe_context, has_escaping);
+            visit_view_literals(cond, app, false, has_escaping, frozen_cache);
+            visit_view_literals(then_branch, app, safe_context, has_escaping, frozen_cache);
+            visit_view_literals(else_branch, app, safe_context, has_escaping, frozen_cache);
         }
         ExprNode::BoolOp { left, right, .. } => {
-            visit_view_literals(left, app, safe_context, has_escaping);
-            visit_view_literals(right, app, safe_context, has_escaping);
+            visit_view_literals(left, app, safe_context, has_escaping, frozen_cache);
+            visit_view_literals(right, app, safe_context, has_escaping, frozen_cache);
         }
         ExprNode::Case { scrutinee, arms } => {
-            visit_view_literals(scrutinee, app, false, has_escaping);
+            visit_view_literals(scrutinee, app, false, has_escaping, frozen_cache);
             for arm in arms {
-                visit_pattern_literals(&mut arm.pattern, app, has_escaping);
+                visit_pattern_literals(&mut arm.pattern, app, has_escaping, frozen_cache);
                 if let Some(g) = arm.guard.as_mut() {
-                    visit_view_literals(g, app, false, has_escaping);
+                    visit_view_literals(g, app, false, has_escaping, frozen_cache);
                 }
-                visit_view_literals(&mut arm.body, app, safe_context, has_escaping);
+                visit_view_literals(&mut arm.body, app, safe_context, has_escaping, frozen_cache);
             }
         }
         ExprNode::Send { recv, method, args, block, .. } => {
@@ -1157,35 +1202,35 @@ fn visit_view_literals(
             let is_file_path = recv_const_path_is(recv, &["File"])
                 && matches!(m, "basename" | "extname" | "dirname" | "join");
             let is_instrumentation = recv_const_path_is(recv, &["ActiveSupport", "Notifications"])
-                && matches!(m, "instrument" | "render_finish");
+                && m == "render_finish";
             let is_route_or_json = recv_const_path_is(recv, &["RouteHelpers"])
                 || recv_const_path_is(recv, &["JsonBuilder"]);
 
             if is_view_helper || is_inflector || is_file_path || is_instrumentation || is_route_or_json {
-                let allow_opts = is_instrumentation
-                    || recv_const_path_is(recv, &["RouteHelpers"])
+                let allow_opts = recv_const_path_is(recv, &["RouteHelpers"])
                     || (is_view_helper && is_options_hash_view_helper(m));
                 for arg in args {
-                    visit_safe_helper_arg(arg, app, allow_opts, has_escaping);
+                    visit_safe_helper_arg(arg, app, allow_opts, has_escaping, frozen_cache);
                 }
                 if let Some(b) = block {
-                    visit_view_literals(b, app, false, has_escaping);
+                    visit_view_literals(b, app, false, has_escaping, frozen_cache);
                 }
                 return;
             }
 
             if let Some(r) = recv {
-                visit_view_literals(r, app, false, has_escaping);
+                visit_view_literals(r, app, false, has_escaping, frozen_cache);
             }
             for arg in args {
-                visit_view_literals(arg, app, false, has_escaping);
+                visit_view_literals(arg, app, false, has_escaping, frozen_cache);
             }
             if let Some(b) = block {
-                visit_view_literals(b, app, false, has_escaping);
+                visit_view_literals(b, app, false, has_escaping, frozen_cache);
             }
         }
         _ => {
-            expr.node.for_each_child_mut(&mut |c| visit_view_literals(c, app, false, has_escaping));
+            expr.node
+                .for_each_child_mut(&mut |c| visit_view_literals(c, app, false, has_escaping, frozen_cache));
         }
     }
 }

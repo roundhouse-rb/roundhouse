@@ -11,8 +11,8 @@ impl EnumConstants {
         // owner during `validate_consumed_sources`.
         let mut snapshot_tainted = self.snapshot_taint.clone();
         super::super::ConstTaint::close_aliases(&mut snapshot_tainted, &self.snapshot_aliases);
-        for (owner, list, pure_dispatch) in &self.guarded_sends {
-            if !self.guard_list_is_safe(owner, list, *pure_dispatch, &snapshot_tainted) {
+        for (owner, list) in &self.guarded_sends {
+            if !self.guard_list_is_safe(owner, list, &snapshot_tainted) {
                 let last = owner.rsplit("::").next().unwrap_or(owner).to_string();
                 self.reflected.insert(last.clone());
                 self.snapshot_reflected.insert(last);
@@ -237,20 +237,28 @@ impl EnumConstants {
     /// `kind` against, is the one list its single plain write folds to,
     /// unchanged anywhere, of Strings and Symbols none of which names a
     /// method that reaches an owner's constants.
+    /// Whether `owner::list`, the constant a `send(kind, …)` guard checks
+    /// `kind` against, is the one list its single plain write folds to,
+    /// unchanged anywhere, of immutable Symbols none of which names a
+    /// method that reaches an owner's constants. String lists are rejected
+    /// because `String#==` delegates to non-String objects (`==` / `to_str`)
+    /// and mutable Strings can be mutated through aliases.
     fn guard_list_is_safe(
         &self,
         owner: &str,
         list: &str,
-        pure_dispatch: bool,
         snapshot_tainted: &crate::det::HashSet<String>,
     ) -> bool {
         use crate::expr::Literal;
         let name = format!("{owner}::{list}");
-        if self.write_counts.get(&name) != Some(&1)
+        if !self.namespace_chain_valid(&name)
+            || self.write_counts.get(&name) != Some(&1)
             || self.foreign_taint.contains(list)
             || self.foreign_taint.contains(&name)
             || snapshot_tainted.contains(list)
             || snapshot_tainted.contains(&name)
+            || self.reflected.contains("Object")
+            || owner.split("::").any(|segment| self.reflected.contains(segment))
             || self.snapshot_reflected.contains("Object")
             || owner.split("::").any(|segment| self.snapshot_reflected.contains(segment))
         {
@@ -259,11 +267,10 @@ impl EnumConstants {
         let Some(Some(table)) = self.owner_consts.get(owner) else { return false };
         let Some(values) = table.lists.get(list) else { return false };
         values.iter().all(|value| match value {
-            // Symbols are immutable and `Symbol#==` matches only identical Symbols.
+            // Only immutable Symbols guarantee dispatch identity: `Symbol#==`
+            // matches only the identical Symbol (immune to `DispatchName#==`/
+            // `#to_str` spoofing and aliased String mutation).
             Literal::Sym { value } => super::super::guarded_send_name_is_safe(value.as_str()),
-            // Strings may be mutated through an alias if any code executes between
-            // the guard and dispatch (`payload.replace("const_set")`).
-            Literal::Str { value } => pure_dispatch && super::super::guarded_send_name_is_safe(value),
             _ => false,
         })
     }

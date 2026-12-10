@@ -2175,7 +2175,7 @@ enum EnumStored {
 /// it. Any other call (`<<`, `push`, `concat`, `replace`, `[]=`, a
 /// bang method, or one this list doesn't know) counts as a mutation.
 const READ_ONLY_CONST_METHODS: &[&str] = &[
-    "freeze", "frozen?", "include?", "member?", "key?", "has_key?", "value?", "cover?", "each", "each_with_index",
+    "freeze", "frozen?", "include?", "member?", "exclude?", "key?", "has_key?", "value?", "cover?", "each", "each_with_index",
     "each_with_object", "map", "collect", "flat_map", "select", "filter", "reject", "find", "detect", "find_index",
     "index", "any?", "all?", "none?", "one?", "empty?", "size", "length", "count", "first", "last", "min", "max",
     "sum", "sort", "sort_by", "to_a", "to_h", "to_s", "to_sym", "to_set", "inspect", "dup", "keys", "values",
@@ -2243,38 +2243,40 @@ pub(super) fn guarded_send_name_is_safe(name: &str) -> bool {
 
 /// A receiverless (or `self.`) `send(name, …)`, `public_send` or
 /// `__send__` whose name is a local variable that the enclosing `def`
-/// first checks against one of its owner's constant lists:
+/// first checks against one of its owner's immutable Symbol constant lists:
 ///
 /// ```ruby
-/// module ConfigOperation
-///   KINDS = %w[tool loop_form].freeze
+/// module Operation
+///   KINDS = %i[tool form].freeze
 ///
 ///   def self.run(kind, payload)
-///     raise ArgumentError, "unknown: #{kind}" unless KINDS.include?(kind)
+///     return unless KINDS.include?(kind)
 ///
 ///     send(kind, payload)
 ///   end
 /// end
 /// ```
 ///
-/// The call only ever names a method in that list, so it is no
-/// reflection when the list folds and names none of the methods that
-/// reach an owner's constants. Returns the list's constant (`KINDS`),
-/// a bare name Ruby reads from the innermost class or module around the
-/// `def`; the caller checks its folded value once every source is
-/// recorded. `None` unless every condition holds: the call carries no
-/// block, the guard is a statement of the `def`'s own body before the
-/// one holding the call (`raise`/`fail`/`return` under
-/// `unless KINDS.include?(kind)` or `if KINDS.exclude?(kind)`), the
-/// call's first argument refers to the `def`'s own binding of `kind`
-/// (not a shadowed block parameter), that binding is never written in
-/// the `def`, and it is read nowhere but in the selected guard
-/// predicate, as the call's name, or interpolated inside the guard
-/// statement.
+/// The call only ever names a Symbol in that list, so it is no
+/// reflection when the list folds to immutable Symbols naming none of
+/// the methods that reach an owner's constants. Returns the list's
+/// constant (`KINDS`), a bare name defined earlier in the innermost
+/// class or module around the `def`; the caller checks its folded value
+/// once every source is recorded. `None` unless every condition holds:
+/// the call carries no block, the guard is a statement of the `def`'s
+/// own body before the one holding the call using the un-overridable
+/// keyword `return` under `unless KINDS.include?(kind)` / `member?` or
+/// `if KINDS.exclude?(kind)`, the owner writes `KINDS = …` before the
+/// `def`, the call's first argument refers to the `def`'s own binding
+/// of `kind` (not a shadowed block parameter), that binding is never
+/// written or captured in parameter defaults or the body (nor exposed
+/// via `binding`/`eval`), and it is read nowhere but in the selected
+/// guard predicate, as the call's name, or interpolated inside the
+/// guard statement.
 pub(super) fn send_guarded_by_constant_list(
     call: &ruby_prism::CallNode<'_>,
     parents: &[Node<'_>],
-) -> Option<(String, bool)> {
+) -> Option<String> {
     if !matches!(constant_id_str(&call.name()).as_ref(), "send" | "__send__" | "public_send") {
         return None;
     }
@@ -2287,12 +2289,11 @@ pub(super) fn send_guarded_by_constant_list(
     // The innermost `def`, directly in a class or module body (a
     // singleton class has a lookup of its own).
     let at = parents.iter().rposition(|p| p.as_def_node().is_some())?;
-    if parents[..at]
+    let owner_node = parents[..at]
         .iter()
         .rev()
-        .find(|p| matches!(p, Node::ClassNode { .. } | Node::ModuleNode { .. } | Node::SingletonClassNode { .. }))
-        .is_none_or(|p| p.as_singleton_class_node().is_some())
-    {
+        .find(|p| matches!(p, Node::ClassNode { .. } | Node::ModuleNode { .. } | Node::SingletonClassNode { .. }))?;
+    if owner_node.as_singleton_class_node().is_some() {
         return None;
     }
     // The dispatch must share `self` with the `def` and read the `def`'s own
@@ -2322,38 +2323,27 @@ pub(super) fn send_guarded_by_constant_list(
     let holder = stmts
         .iter()
         .position(|s| s.location().start_offset() <= start && start < s.location().end_offset())?;
-    let (guard_idx, constant, guard_check, guard_span) =
-        stmts[..holder].iter().enumerate().rev().find_map(|(idx, s)| {
+    let (constant, guard_check, guard_span) =
+        stmts[..holder].iter().rev().find_map(|s| {
             list_guard(s, &var).map(|(c, check)| {
-                (idx, c, check, (s.location().start_offset(), s.location().end_offset()))
+                (c, check, (s.location().start_offset(), s.location().end_offset()))
             })
         })?;
-    let direct_stmt = |stmt: &Node<'_>| -> bool {
-        let loc = stmt.location();
-        if loc.start_offset() == start && loc.end_offset() == call.location().end_offset() {
-            return true;
-        }
-        if let Some(ret) = stmt.as_return_node()
-            && let Some(args) = ret.arguments()
-        {
-            let elems: Vec<Node<'_>> = args.arguments().iter().collect();
-            return matches!(elems.as_slice(), [one]
-                if one.location().start_offset() == start
-                    && one.location().end_offset() == call.location().end_offset());
-        }
-        false
-    };
-    let trailing_args_pure = call
-        .arguments()
-        .is_some_and(|a| a.arguments().iter().skip(1).all(|arg| is_pure_send_arg(&arg)));
-    // Zero Ruby code executes between the guard predicate and `send` dispatch
-    // only when the dispatch is the very next statement with purely side-effect-free
-    // trailing arguments (preventing aliased String mutation such as
-    // `payload.replace("const_set")`).
-    let pure_dispatch = call_block_depth == 0
-        && holder == guard_idx + 1
-        && direct_stmt(&stmts[holder])
-        && trailing_args_pure;
+    // Require `LIST = …` to appear directly in the enclosing class/module body
+    // before the `def`, so a class-eval call cannot resolve an outer `LIST`.
+    let owner_body = owner_node
+        .as_class_node()
+        .and_then(|c| c.body())
+        .or_else(|| owner_node.as_module_node().and_then(|m| m.body()))?;
+    let def_start = def.location().start_offset();
+    let written_before_def = flatten_statements(owner_body).into_iter().any(|s| {
+        s.as_constant_write_node().is_some_and(|cw| {
+            cw.location().end_offset() <= def_start && constant_id_str(&cw.name()) == constant
+        })
+    });
+    if !written_before_def {
+        return None;
+    }
 
     struct Uses<'a> {
         var: &'a str,
@@ -2400,6 +2390,12 @@ pub(super) fn send_guarded_by_constant_list(
             ruby_prism::Visit::visit(self, &node.expression());
         }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            // `binding` / `eval` can rewrite locals without an AST write node.
+            if node.receiver().is_none()
+                && matches!(constant_id_str(&node.name()).as_ref(), "binding" | "eval")
+            {
+                self.bad = true;
+            }
             let at = node.location().start_offset();
             // Only the selected guard predicate and this dispatch call's name.
             let allowed_first = at == self.call || at == self.guard_check;
@@ -2455,52 +2451,18 @@ pub(super) fn send_guarded_by_constant_list(
         }
     }
     let mut uses = Uses { var: &var, guard_check, guard_span, call: start, depth: 0, bad: false };
+    // Parameter defaults run in the same local scope and may capture `var` in a closure.
+    if let Some(params) = def.parameters() {
+        ruby_prism::Visit::visit(&mut uses, &params.as_node());
+    }
     ruby_prism::Visit::visit(&mut uses, &body);
-    (!uses.bad).then_some((constant, pure_dispatch))
+    (!uses.bad).then_some(constant)
 }
 
-/// Whether a trailing argument expression of a guarded `send` cannot invoke
-/// arbitrary Ruby code (and therefore cannot mutate an aliased String `kind`).
-fn is_pure_send_arg(node: &Node<'_>) -> bool {
-    if let Some(inner) = single_parenthesized(node) {
-        return is_pure_send_arg(&inner);
-    }
-    match node {
-        Node::LocalVariableReadNode { .. }
-        | Node::InstanceVariableReadNode { .. }
-        | Node::ClassVariableReadNode { .. }
-        | Node::GlobalVariableReadNode { .. }
-        | Node::SelfNode { .. }
-        | Node::TrueNode { .. }
-        | Node::FalseNode { .. }
-        | Node::NilNode { .. }
-        | Node::IntegerNode { .. }
-        | Node::FloatNode { .. }
-        | Node::RationalNode { .. }
-        | Node::ImaginaryNode { .. }
-        | Node::SymbolNode { .. }
-        | Node::StringNode { .. }
-        | Node::RegularExpressionNode { .. }
-        | Node::SourceFileNode { .. }
-        | Node::SourceLineNode { .. }
-        | Node::SourceEncodingNode { .. } => true,
-        Node::ArrayNode { .. } => node
-            .as_array_node()
-            .is_some_and(|a| a.elements().iter().all(|el| is_pure_send_arg(&el))),
-        Node::KeywordHashNode { .. } => node.as_keyword_hash_node().is_some_and(|h| {
-            h.elements().iter().all(|el| {
-                el.as_assoc_node().is_some_and(|a| {
-                    a.key().as_symbol_node().is_some() && is_pure_send_arg(&a.value())
-                })
-            })
-        }),
-        _ => false,
-    }
-}
-
-/// `raise …` / `fail …` / `return …` under `unless LIST.include?(var)`
-/// (or `member?`), or under `if LIST.exclude?(var)`: the constant `LIST`
-/// and the predicate call's start offset.
+/// Keyword `return …` under `unless LIST.include?(var)` (or `member?`), or
+/// under `if LIST.exclude?(var)`: the constant `LIST` and the predicate call's
+/// start offset. `raise`/`fail` are not accepted because an owner or ancestor
+/// can override them and return normally into `send`.
 fn list_guard(stmt: &Node<'_>, var: &str) -> Option<(String, usize)> {
     let (predicate, statements, negated) = if let Some(unless) = stmt.as_unless_node() {
         if unless.else_clause().is_some() {
@@ -2516,11 +2478,7 @@ fn list_guard(stmt: &Node<'_>, var: &str) -> Option<(String, usize)> {
     };
     let body: Vec<Node<'_>> = statements.body().iter().collect();
     let [exit] = body.as_slice() else { return None };
-    let exits = exit.as_return_node().is_some()
-        || exit.as_call_node().is_some_and(|c| {
-            c.receiver().is_none() && matches!(constant_id_str(&c.name()).as_ref(), "raise" | "fail")
-        });
-    if !exits {
+    if exit.as_return_node().is_none() {
         return None;
     }
     let check = predicate.as_call_node()?;

@@ -266,6 +266,7 @@ impl EnumConstants {
         let name = format!("{owner}::{list}");
         if self.singletons_unknown
             || self.unknown_guarded_send_methods
+            || self.guard_predicate_overridden
             || !self.namespace_chain_valid(&name)
             || self.write_counts.get(&name) != Some(&1)
             || self.foreign_taint.contains(list)
@@ -319,8 +320,10 @@ impl EnumConstants {
             // also be an unaliased plain singleton method of `owner`.
             Literal::Sym { value } => {
                 let name = value.as_str();
+                let key = (owner.to_string(), value.to_string());
                 super::super::guarded_send_name_is_safe(name)
-                    && self.full_singleton_methods.contains(&(owner.to_string(), value.to_string()))
+                    && self.full_singleton_methods.contains(&key)
+                    && !self.unsafe_singleton_methods.contains(&key)
                     && !self.uncertain_singleton_methods.contains(name)
                     && !self.global_aliased_methods.contains(name)
                     && !owner_names

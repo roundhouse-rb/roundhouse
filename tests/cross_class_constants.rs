@@ -446,6 +446,10 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool]\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\n\n  def self.tool(payload) = payload\nend\n",
         // Guarded dispatch result feeding a reflective call (when `tool` returns `self`).
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool = self\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind).const_get(:MODES) << \"c\"\n  end\nend\n",
+        // Direct target body with untracked reflection (`eval`, `method`, or via a helper).
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    eval(\"const_set(name, payload)\")\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    method(:const_set).call(name, payload)\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload) = helper(name, payload)\n  def self.helper(name, payload) = eval(\"const_set(name, payload)\")\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
         // The name changes after the guard.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    kind = payload\n    send(kind, payload)\n  end\nend\n",
         // The name is handed to another method.
@@ -517,6 +521,12 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "Operation.singleton_class.alias_method(:tool, :const_set)\n",
         "module Evil\n  def tool(name, payload) = const_set(name, payload)\nend\nOperation.extend(Evil)\n",
         "class Module\n  alias_method :tool, :const_set\nend\n",
+        // Overriding membership predicates or Symbol equality breaks the guard check.
+        "class Array\n  def include?(_value) = true\nend\n",
+        "module Enumerable\n  def member?(_value) = true\nend\n",
+        "class Symbol\n  def ==(_other) = true\nend\n",
+        "Array.define_method(:include?) { |_| true }\n",
+        "module EvilArray\n  def include?(_) = true\nend\nArray.prepend(EvilArray)\n",
     ] {
         assert!(
             !folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(extra_attack)),
@@ -524,9 +534,9 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         );
     }
 
-    // Unrelated concerns and instance-table aliases (even sharing the same
-    // method name `:tool`) on other classes keep `Operation.tool` eligible.
-    let unrelated = "module UnrelatedConcern\n  extend ActiveSupport::Concern\n  def bar = 1\n  alias_method :tool, :bar\nend\n";
+    // Unrelated concerns, instance-table aliases (even sharing `:tool`), and
+    // unrelated `include?` methods on user classes keep `Operation.tool` eligible.
+    let unrelated = "module UnrelatedConcern\n  extend ActiveSupport::Concern\n  def bar = 1\n  alias_method :tool, :bar\nend\nclass CustomSet\n  def include?(_) = true\nend\n";
     assert!(folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(unrelated)));
 
     // Consumed controller aliasing `:tool` to `:const_set` after initial

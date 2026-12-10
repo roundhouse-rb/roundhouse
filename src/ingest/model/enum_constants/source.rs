@@ -149,6 +149,12 @@ impl EnumConstants {
                 let is_core_owner = |name: &str| {
                     matches!(name, "Object" | "Module" | "Class" | "Kernel" | "BasicObject")
                 };
+                let is_guard_predicate_owner = |name: &str| {
+                    matches!(name, "Array" | "Enumerable" | "Symbol")
+                };
+                let is_guard_predicate_method = |name: &str| {
+                    matches!(name, "include?" | "member?" | "exclude?" | "==" | "eql?")
+                };
                 let mark_guarded_target = |receiver: Option<Node<'_>>,
                                            owner: &Option<String>,
                                            in_eval: bool,
@@ -202,6 +208,15 @@ impl EnumConstants {
                 });
                 if let Some(def) = node.as_def_node() {
                     let method = constant_id_str(&def.name()).to_string();
+                    if is_guard_predicate_method(&method)
+                        && (in_eval
+                            || (def.receiver().is_none()
+                                && owner
+                                    .as_deref()
+                                    .is_none_or(|o| is_guard_predicate_owner(o) || is_core_owner(o))))
+                    {
+                        constants.guard_predicate_overridden = true;
+                    }
                     if in_eval {
                         constants.uncertain_singleton_methods.insert(method);
                         return;
@@ -220,7 +235,11 @@ impl EnumConstants {
                                 if direct_in_owner
                                     && let Some(full) = &full_owner
                                 {
-                                    constants.full_singleton_methods.insert((full.clone(), method.clone()));
+                                    if super::super::guarded_target_body_is_safe(&def) {
+                                        constants.full_singleton_methods.insert((full.clone(), method.clone()));
+                                    } else {
+                                        constants.unsafe_singleton_methods.insert((full.clone(), method.clone()));
+                                    }
                                 }
                             } else {
                                 constants.guarded_send_uncertain_owners.insert(owner.clone());
@@ -236,7 +255,11 @@ impl EnumConstants {
                                 if direct_in_own_singleton
                                     && let Some(full) = &full_owner
                                 {
-                                    constants.full_singleton_methods.insert((full.clone(), method.clone()));
+                                    if super::super::guarded_target_body_is_safe(&def) {
+                                        constants.full_singleton_methods.insert((full.clone(), method.clone()));
+                                    } else {
+                                        constants.unsafe_singleton_methods.insert((full.clone(), method.clone()));
+                                    }
                                 }
                             } else {
                                 constants.guarded_send_uncertain_owners.insert(owner.clone());
@@ -332,6 +355,11 @@ impl EnumConstants {
                     {
                         constants.open_singletons.insert(owner.clone());
                     }
+                    if in_eval || owner.as_deref().is_none_or(|o| is_guard_predicate_owner(o) || is_core_owner(o)) {
+                        if symbol_value(&alias.new_name()).as_deref().is_none_or(is_guard_predicate_method) {
+                            constants.guard_predicate_overridden = true;
+                        }
+                    }
                     if let Some(name) = symbol_value(&alias.new_name()) {
                         record_alias_or_define("alias", name, None, &owner, in_eval, in_singleton_class.as_ref(), constants);
                     } else {
@@ -368,6 +396,66 @@ impl EnumConstants {
                 {
                     method = sent;
                     args.remove(0);
+                }
+                let touches_predicate_owner = match call.receiver() {
+                    None => in_eval || owner.as_deref().is_some_and(is_guard_predicate_owner),
+                    Some(r) if r.as_self_node().is_some() => in_eval || owner.as_deref().is_some_and(is_guard_predicate_owner),
+                    Some(r) => EnumConstants::path(&r)
+                        .and_then(|p| p.rsplit("::").next().map(is_guard_predicate_owner))
+                        .unwrap_or(false),
+                };
+                let touches_predicate_or_core = touches_predicate_owner
+                    || match call.receiver() {
+                        None => owner.as_deref().is_none_or(is_core_owner),
+                        Some(r) if r.as_self_node().is_some() => owner.as_deref().is_none_or(is_core_owner),
+                        Some(r) => EnumConstants::path(&r)
+                            .and_then(|p| p.rsplit("::").next().map(is_core_owner))
+                            .unwrap_or(true),
+                    };
+                if matches!(method.as_str(), "alias_method" | "define_method")
+                    && touches_predicate_or_core
+                    && args.first().and_then(symbol_or_string_value).as_deref().is_none_or(is_guard_predicate_method)
+                {
+                    constants.guard_predicate_overridden = true;
+                } else if matches!(
+                    method.as_str(),
+                    "include" | "prepend" | "class_eval" | "module_eval" | "class_exec" | "module_exec" | "instance_eval" | "instance_exec"
+                ) && touches_predicate_owner
+                {
+                    constants.guard_predicate_overridden = true;
+                } else if method == "refine" {
+                    let refines_predicate_or_core = args
+                        .first()
+                        .and_then(EnumConstants::path)
+                        .is_none_or(|p| {
+                            let last = p.rsplit("::").next().unwrap_or(&p);
+                            is_guard_predicate_owner(last) || is_core_owner(last)
+                        });
+                    if refines_predicate_or_core {
+                        constants.guard_predicate_overridden = true;
+                    }
+                }
+                // Untracked reflection inside an owner's own body (e.g.
+                // `def self.helper; eval('const_set(...)'); end` called by a
+                // guarded target) disqualifies that owner from guarded-send
+                // exemption.
+                if matches!(
+                    method.as_str(),
+                    "eval"
+                        | "binding"
+                        | "autoload"
+                        | "require"
+                        | "require_relative"
+                        | "load"
+                        | "method"
+                        | "public_method"
+                        | "singleton_method"
+                        | "instance_method"
+                        | "public_instance_method"
+                ) && let Some(o) = &owner
+                    && !is_core_owner(o)
+                {
+                    constants.guarded_send_uncertain_owners.insert(o.clone());
                 }
                 if matches!(method.as_str(), "alias_method" | "define_method" | "define_singleton_method") {
                     if let Some(name) = args.first().and_then(symbol_or_string_value) {

@@ -2361,10 +2361,62 @@ const GUARDED_SEND_UNSAFE: &[&str] = &[
     "to_enum", "enum_for",
 ];
 
+/// Method names a guarded `send` target's own body must not call (in addition
+/// to [`REFLECTION_METHODS`]): runtime code evaluation, binding/method
+/// reflection, dynamic loading, or method/constant table mutation.
+const GUARDED_TARGET_BODY_UNSAFE: &[&str] = &[
+    "eval", "binding", "autoload", "require", "require_relative", "load",
+    "method", "public_method", "singleton_method", "instance_method", "public_instance_method",
+    "define_method", "define_singleton_method", "alias_method", "remove_method", "undef_method",
+    "singleton_class", "include", "extend", "prepend", "module_function",
+    "private_constant", "public_constant", "deprecate_constant",
+    "constantize", "safe_constantize", "local_variable_set",
+];
+
 /// Whether a method a guarded `send` may call by name is one that cannot
 /// reach an owner's constants by itself.
 pub(super) fn guarded_send_name_is_safe(name: &str) -> bool {
     !REFLECTION_METHODS.contains(&name) && !GUARDED_SEND_UNSAFE.contains(&name)
+}
+
+/// Whether a direct singleton target's definition (`def self.tool …`) has no
+/// reflective calls (including receiverless `eval`, `binding`, `method`),
+/// aliases, singleton reopenings, or `super` in its parameters or body.
+pub(super) fn guarded_target_body_is_safe(def: &ruby_prism::DefNode<'_>) -> bool {
+    struct Scan {
+        unsafe_body: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Scan {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            let name = constant_id_str(&node.name());
+            if REFLECTION_METHODS.contains(&name.as_ref())
+                || GUARDED_TARGET_BODY_UNSAFE.contains(&name.as_ref())
+            {
+                self.unsafe_body = true;
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+        fn visit_alias_method_node(&mut self, _node: &ruby_prism::AliasMethodNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_singleton_class_node(&mut self, _node: &ruby_prism::SingletonClassNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_super_node(&mut self, _node: &ruby_prism::SuperNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_forwarding_super_node(&mut self, _node: &ruby_prism::ForwardingSuperNode<'pr>) {
+            self.unsafe_body = true;
+        }
+    }
+    let mut scan = Scan { unsafe_body: false };
+    if let Some(params) = def.parameters() {
+        ruby_prism::Visit::visit(&mut scan, &params.as_node());
+    }
+    if let Some(body) = def.body() {
+        ruby_prism::Visit::visit(&mut scan, &body);
+    }
+    !scan.unsafe_body
 }
 
 /// A receiverless (or `self.`) `send(name, …)`, `public_send` or

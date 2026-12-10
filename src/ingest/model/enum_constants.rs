@@ -152,8 +152,17 @@ pub(in crate::ingest) struct EnumConstants {
     /// self; def m` in an owner's body.
     singleton_methods: crate::det::HashSet<(String, String)>,
     /// `(full owner path, method)` for plain `def self.m` / `class << self;
-    /// def m` in input sources, used to confirm guarded `send` targets.
+    /// def m` in input sources with safe non-reflective bodies, used to confirm
+    /// guarded `send` targets.
     full_singleton_methods: crate::det::HashSet<(String, String)>,
+    /// `(full owner path, method)` for any direct singleton `def` whose body
+    /// contains untracked reflection (`eval`, `binding`, `method`, etc.).
+    unsafe_singleton_methods: crate::det::HashSet<(String, String)>,
+    /// Whether any source overrides or mixes into the membership predicates
+    /// (`include?`, `member?`, `exclude?`, `==`, `eql?`) on `Array`,
+    /// `Enumerable`, `Symbol`, or a core base class (`Object`, `Kernel`,
+    /// `BasicObject`).
+    guard_predicate_overridden: bool,
     /// Method names aliased or dynamically defined on core classes
     /// (`Object`, `Module`, `Class`, `Kernel`, `BasicObject`), inside `*_eval`,
     /// at top level, or on an unidentifiable receiver.

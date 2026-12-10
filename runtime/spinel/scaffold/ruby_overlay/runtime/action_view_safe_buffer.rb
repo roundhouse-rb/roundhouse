@@ -41,10 +41,12 @@ module ActionView
 
     # CGI.escapeURIComponent is the C-accelerated RFC 3986 percent-encoder
     # Rails' own ERB::Util.url_encode rides (unreserved A-Za-z0-9._~- kept,
-    # spaces as %20, UTF-8 bytes uppercase %XX). Replaces the shared runtime's
-    # byte-by-byte O(N^2) pure-Ruby loop on CRuby/JRuby.
+    # spaces as %20, uppercase %XX). Replaces the shared runtime's byte-by-byte
+    # O(N^2) pure-Ruby loop on CRuby/JRuby. The escaped output is ASCII-only, so
+    # tagging it as UTF-8 matches the shared encoder without copying bytes and
+    # avoids Encoding::CompatibilityError when appended to UTF-8 markup.
     def self.erb_url_encode(s)
-      CGI.escapeURIComponent(s.to_s)
+      CGI.escapeURIComponent(s.to_s).force_encoding(Encoding::UTF_8)
     end
 
     # Single-pass C-regexp replacement for `Journey::Router::Utils.escape_segment`:

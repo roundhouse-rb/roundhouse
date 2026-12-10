@@ -416,6 +416,8 @@ fn is_string_mutator(method: &str) -> bool {
             | "reverse!"
             | "squeeze!"
             | "squish!"
+            | "setbyte"
+            | "bytesplice"
     )
 }
 

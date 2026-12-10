@@ -1327,7 +1327,14 @@ fn recv_needs_parens(r: &Expr) -> bool {
 /// breaks callers that pass Symbol-keyed Hashes.
 fn is_indifferent_params(recv: &Expr) -> bool {
     match &*recv.node {
-        ExprNode::Ivar { name } if name.as_str() == "params" => true,
+        ExprNode::Ivar { name } if name.as_str() == "params" => match recv.ty.as_ref() {
+            Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
+            Some(Ty::Class { id, .. }) => {
+                id.0.as_str() == crate::analyze::PARAM_VALUE
+                    || id.0.as_str() == "ActionController::Parameters"
+            }
+            _ => false,
+        },
         _ => match recv.ty.as_ref() {
             Some(Ty::Class { id, .. }) => id.0.as_str() == crate::analyze::PARAM_VALUE,
             Some(Ty::Hash { key, value }) => {
@@ -1344,17 +1351,34 @@ fn is_string_keyed_hash(recv: &Expr) -> bool {
 }
 
 /// Coerce a key indexing an indifferent params hash: a symbol literal `:id` →
-/// `"id"`, an already-string key unchanged, and a dynamic key wrapped
-/// with `.to_s`.
+/// `"id"`, an already-string or non-Symbol scalar literal/type unchanged, a
+/// Symbol-typed expression via `.to_s`, and an untyped dynamic key via
+/// `ActiveSupport.indifferent_key` so Symbols normalize to Strings while
+/// Integers and other key types stay intact.
 fn coerce_str_key(key: &Expr, indifferent: bool) -> String {
     match &*key.node {
         ExprNode::Lit { value: Literal::Sym { value } } => ruby_quoted(value.as_str()),
-        ExprNode::Lit { value: Literal::Str { .. } } => emit_expr(key),
-        _ if !indifferent && !matches!(key.ty, Some(Ty::Sym)) => emit_expr(key),
-        _ => {
+        ExprNode::Lit {
+            value:
+                Literal::Str { .. }
+                | Literal::Int { .. }
+                | Literal::Float { .. }
+                | Literal::Bool { .. }
+                | Literal::Nil,
+        } => emit_expr(key),
+        _ if matches!(key.ty, Some(Ty::Sym)) => {
             let k = emit_expr(key);
             if recv_needs_parens(key) { format!("({k}).to_s") } else { format!("{k}.to_s") }
         }
+        _ if !indifferent
+            || matches!(
+                key.ty,
+                Some(Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil)
+            ) =>
+        {
+            emit_expr(key)
+        }
+        _ => format!("ActiveSupport.indifferent_key({})", emit_arg(key)),
     }
 }
 

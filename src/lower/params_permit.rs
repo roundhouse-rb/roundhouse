@@ -282,6 +282,10 @@ fn is_param_value(ty: Option<&Ty>) -> bool {
     matches!(ty, Some(Ty::Class { id, .. }) if id.0.as_str() == crate::analyze::PARAM_VALUE)
 }
 
+fn is_non_nil_parameters(ty: Option<&Ty>) -> bool {
+    matches!(ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActionController::Parameters" || id.0.as_str() == crate::analyze::PARAM_VALUE)
+}
+
 /// Rails' `ActionController::Parameters`, which a gem's code names (Devise's `ParameterSanitizer`), or a value read
 /// out of one: on the emitted program both are the request's String-keyed Hash.
 fn is_parameters(ty: Option<&Ty>) -> bool {
@@ -592,7 +596,7 @@ fn rewrite(expr: &mut Expr, lists: &HelperLists) {
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return };
     let nested = is_param_value(r.ty.as_ref());
     let replacement = match (method.as_str(), args.as_slice()) {
-        ("permit!" | "to_unsafe_h" | "to_unsafe_hash", []) if is_parameters(r.ty.as_ref()) || is_request_params(r) => Some(r.clone()),
+        ("permit!" | "to_unsafe_h" | "to_unsafe_hash", []) if is_non_nil_parameters(r.ty.as_ref()) || is_request_params(r) => Some(r.clone()),
         ("permit", keys) if nested && !keys.is_empty() => match filter_names(keys) {
             // The all-Symbol spelling, as main lowers it.
             Some(names) if keys.iter().all(|k| sym_name(k).is_some()) => {
@@ -1176,15 +1180,36 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
             *expr = test;
             true
         }
-        // A Symbol literal read or removed on Parameters a method is handed (Devise's `update_with_password(params)`,
-        // a plain class's `initialize(params)`): either key, as Rails' Parameters answer, since the request's Hash holds
-        // the String and a `permit` the emit lowered the Symbol. Not a controller's own `params`, which the emit's
-        // coercion writes as Rails reads it.
+        // A Symbol literal read, presence check, fetch, or removal on Parameters a method is handed
+        // (Devise's `update_with_password(params)`, a plain class's `initialize(params)`, or a helper
+        // branch narrowed by `is_a?(ActionController::Parameters)`): either key, as Rails' Parameters
+        // answer, since the request's Hash holds the String and an ordinary Hash or lowered `permit`
+        // may hold the Symbol.
         ("[]" | "delete", [key]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
             let ty = expr.ty.clone();
             let via = if method.as_str() == "delete" { "indifferent_delete" } else { "indifferent_read" };
             *expr = send(span, Some(params), via, vec![r.clone(), key.clone()]);
+            expr.ty = ty;
+            true
+        }
+        ("key?" | "has_key?", [key]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+            let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
+            *expr = send(span, Some(params), "indifferent_key?", vec![r.clone(), key.clone()]);
+            expr.ty = Some(Ty::Bool);
+            true
+        }
+        ("fetch", [key]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+            let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
+            let ty = expr.ty.clone();
+            *expr = send(span, Some(params), "indifferent_fetch", vec![r.clone(), key.clone()]);
+            expr.ty = ty;
+            true
+        }
+        ("fetch", [key, default]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+            let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
+            let ty = expr.ty.clone();
+            *expr = send(span, Some(params), "indifferent_fetch_or", vec![r.clone(), key.clone(), default.clone()]);
             expr.ty = ty;
             true
         }

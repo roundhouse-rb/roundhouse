@@ -202,3 +202,109 @@ end
     run.assert_passes();
     assert_eq!(run.stdout, "token_invalid\n");
 }
+
+#[test]
+fn params_to_unsafe_h_service_ivar_and_mixed_helper_preserve_rails_semantics() {
+    let run = emit_and_run::empty_app()
+        .write("config/environments/development.rb", CONFIG)
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "db/schema.rb",
+            "ActiveRecord::Schema.define do\n  create_table \"widgets\" do |t|\n    t.string \"name\"\n  end\nend\n",
+        )
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  post \"/widgets\", to: \"widgets#create\"\nend\n",
+        )
+        .write(
+            "app/services/symbol_params_service.rb",
+            r#"class SymbolParamsService
+  def initialize
+    @params = { read: "ok" }
+  end
+
+  def read_val
+    @params[:read]
+  end
+
+  def self.extract_col(raw)
+    if raw.is_a?(ActionController::Parameters)
+      raw.fetch(:col)
+    else
+      raw.fetch(:col, "fallback")
+    end
+  end
+
+  def self.nil_to_unsafe(flag)
+    raw = flag ? ActionController::Parameters.new({ "a" => "b" }) : nil
+    raw.to_unsafe_hash
+  end
+end
+"#,
+        )
+        .write(
+            "app/services/same_file_owner.rb",
+            r#"class SameFileOwner
+  VALUE = defined?(LATER) ? LATER : 1
+  def self.build(x = LATER)
+    x
+  end
+  BUILT = build(10)
+end
+class SameFileOwner
+  LATER = 2
+  SECOND = SameFileOwner.build(20)
+end
+"#,
+        )
+        .write(
+            "app/controllers/widgets_controller.rb",
+            r#"class WidgetsController < ApplicationController
+  def create
+    raw = params.to_unsafe_h
+    has_int_key = params.key?(1)
+    has_str_key = params.key?("1")
+    from_params = SymbolParamsService.extract_col(params[:nested])
+    from_sym_hash = SymbolParamsService.extract_col({ col: "sym" })
+    render json: {
+      raw_label: raw[:label],
+      has_int_key: has_int_key,
+      has_str_key: has_str_key,
+      from_params: from_params,
+      from_sym_hash: from_sym_hash
+    }
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r#"
+require_relative "app/controllers/widgets_controller"
+
+raise "service @params broken" unless SymbolParamsService.new.read_val == "ok"
+raise "same-file defined? broken" unless SameFileOwner::VALUE == 1
+raise "same-file default broken" unless SameFileOwner::BUILT == 10 && SameFileOwner::SECOND == 20
+
+nil_raised = false
+begin
+  SymbolParamsService.nil_to_unsafe(false)
+rescue NoMethodError
+  nil_raised = true
+end
+raise "nil.to_unsafe_hash should raise NoMethodError" unless nil_raised
+
+controller = WidgetsController.new
+controller.params = { "label" => "hi", "1" => "one", "nested" => { "col" => "from_req" } }
+controller.create
+puts controller.response_body
+"#,
+        );
+    run.assert_passes();
+    assert_eq!(
+        run.stdout.trim(),
+        r#"{"raw_label":"hi","has_int_key":false,"has_str_key":true,"from_params":"from_req","from_sym_hash":"sym"}"#
+    );
+}

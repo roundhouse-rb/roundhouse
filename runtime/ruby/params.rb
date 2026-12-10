@@ -399,6 +399,24 @@ module Params
     hash[key.to_s]
   end
 
+  def self.indifferent_key?(hash, key)
+    return false if hash.nil?
+    return hash.key?(key) unless hash.is_a?(Hash)
+    hash.key?(key) || hash.key?(key.to_s)
+  end
+
+  def self.indifferent_fetch(hash, key)
+    return hash.fetch(key) unless hash.is_a?(Hash)
+    return hash[key] if hash.key?(key)
+    hash.fetch(key.to_s)
+  end
+
+  def self.indifferent_fetch_or(hash, key, default)
+    return hash.fetch(key, default) unless hash.is_a?(Hash)
+    return hash[key] if hash.key?(key)
+    hash.fetch(key.to_s, default)
+  end
+
   # `params.permit(*names)` over names a program computes (Symbols or Strings): the scalars under them.
   def self.permitted_names(hash, names)
     Params.allowed_scalars(hash, names.map { |name| name.to_s })

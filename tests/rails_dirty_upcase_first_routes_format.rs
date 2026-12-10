@@ -1,0 +1,443 @@
+//! Tests for:
+//! 1. `ActiveModel::Dirty#restore_attributes` (both 0-arg and selective attribute
+//!    list) in analysis and the Ruby/Spinel runtime.
+//! 2. `String#upcase_first` and `String#downcase_first` in analysis, lowering,
+//!    and `ActiveSupport` runtime wrappers.
+//! 3. `format: false` on `scope`, `namespace`, and `resources` route blocks.
+
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use roundhouse::analyze::{diagnose, Analyzer};
+use roundhouse::build_target::BuildTarget;
+use roundhouse::diagnostic::Severity;
+use roundhouse::expr::{Expr, ExprNode};
+use roundhouse::lower::routes::flatten_routes;
+use roundhouse::lower::segment_pattern::NEVER;
+
+fn app_from_files(files: &[(&str, &str)]) -> roundhouse::App {
+    let tree: HashMap<PathBuf, Vec<u8>> = files
+        .iter()
+        .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest tree");
+    Analyzer::new(&app).analyze(&mut app);
+    app
+}
+
+fn error_messages(app: &roundhouse::App) -> Vec<String> {
+    let mut msgs: Vec<String> = app
+        .routes
+        .diagnostics
+        .iter()
+        .chain(diagnose(app).iter())
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message.clone())
+        .collect();
+    msgs.sort();
+    msgs
+}
+
+fn has_call(expr: &Expr, const_name: &str, method_name: &str) -> bool {
+    if let ExprNode::Send {
+        recv: Some(r),
+        method,
+        ..
+    } = &*expr.node
+    {
+        if method.as_str() == method_name {
+            if let ExprNode::Const { path } = &*r.node {
+                if path.last().map(|s| s.as_str()) == Some(const_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| {
+        if has_call(c, const_name, method_name) {
+            found = true;
+        }
+    });
+    found
+}
+
+#[test]
+fn restore_attributes_upcase_first_and_scope_format_false_analyze_cleanly() {
+    let app = app_from_files(&[
+        (
+            "db/schema.rb",
+            r##"
+ActiveRecord::Schema[8.0].define(version: 1) do
+  create_table "sites" do |t|
+    t.string "slug", null: false
+    t.string "token"
+    t.string "title"
+  end
+end
+"##,
+        ),
+        (
+            "config/routes.rb",
+            r##"
+Rails.application.routes.draw do
+  scope "github/repos/:owner/:repo", format: false,
+        constraints: { owner: /[A-Za-z0-9-]+/, repo: /[A-Za-z0-9._-]+/ } do
+    get "commit", to: "sites#show"
+    get "raw", to: "sites#raw", format: "json"
+  end
+  namespace :api, format: false do
+    root "sites#show"
+    get "ping", to: "sites#show"
+  end
+  scope "/v2", format: false do
+    root "sites#show"
+  end
+  resources :sites, only: [:show], format: false
+  resources :posts, only: [:index], format: false, constraints: { format: /json/ } do
+    collection do
+      get "raw", to: "sites#raw", format: "json"
+    end
+  end
+  resources :items, only: [:index], constraints: { format: /json/ }, format: false
+end
+"##,
+        ),
+        (
+            "app/models/site.rb",
+            r##"
+class Site < ApplicationRecord
+  def reset_some
+    restore_attributes([:token])
+  end
+
+  def reset_all
+    restore_attributes
+  end
+end
+"##,
+        ),
+        (
+            "app/controllers/sites_controller.rb",
+            r##"
+class SitesController < ApplicationController
+  def show
+    site = Site.find_by(slug: params[:repo].to_s)
+    if site
+      site.restore_attributes([:token])
+      site.restore_attributes
+    end
+    label = "token inválido".upcase_first
+    lower = "Token".downcase_first
+    render plain: "#{label} / #{lower}"
+  end
+
+  def raw
+    render json: { ok: true }
+  end
+end
+"##,
+        ),
+    ]);
+
+    assert_eq!(
+        error_messages(&app),
+        Vec::<String>::new(),
+        "expected 0 errors for restore_attributes, upcase_first/downcase_first, and format: false"
+    );
+
+    let flat = flatten_routes(&app);
+    let fmt_pattern = |path_needle: &str| {
+        let route = flat
+            .iter()
+            .find(|r| r.path == path_needle)
+            .unwrap_or_else(|| panic!("missing flattened route {path_needle}"));
+        route
+            .seg_patterns
+            .iter()
+            .find(|(k, _)| k == "format")
+            .map(|(_, v)| v.clone())
+    };
+
+    assert_eq!(
+        fmt_pattern("/github/repos/:owner/:repo/commit").as_deref(),
+        Some(NEVER)
+    );
+    assert_ne!(
+        fmt_pattern("/github/repos/:owner/:repo/raw").as_deref(),
+        Some(NEVER),
+        "explicit inner format: \"json\" should override outer format: false"
+    );
+    assert_eq!(fmt_pattern("/api").as_deref(), Some(NEVER));
+    assert_eq!(fmt_pattern("/api/ping").as_deref(), Some(NEVER));
+    assert_eq!(fmt_pattern("/v2").as_deref(), Some(NEVER));
+    assert_eq!(fmt_pattern("/sites/:id").as_deref(), Some(NEVER));
+    assert_eq!(fmt_pattern("/posts").as_deref(), Some(NEVER));
+    assert_ne!(
+        fmt_pattern("/posts/raw").as_deref(),
+        Some(NEVER),
+        "explicit inner format on resource route should still override resource format: false"
+    );
+    assert_eq!(fmt_pattern("/items").as_deref(), Some(NEVER));
+}
+
+#[test]
+fn upcase_first_and_downcase_first_lower_to_active_support_runtime() {
+    let mut app = app_from_files(&[
+        (
+            "db/schema.rb",
+            r##"
+ActiveRecord::Schema[8.0].define(version: 1) do
+  create_table "sites" do |t|
+    t.string "slug", null: false
+  end
+end
+"##,
+        ),
+        (
+            "config/routes.rb",
+            r##"
+Rails.application.routes.draw do
+  get "/ping", to: "sites#show"
+end
+"##,
+        ),
+        (
+            "app/models/formatter.rb",
+            r##"
+class Formatter
+  def self.format_pair
+    ["hello".upcase_first, "WORLD".downcase_first]
+  end
+end
+"##,
+        ),
+        (
+            "app/controllers/sites_controller.rb",
+            r##"
+class SitesController < ApplicationController
+  def show
+    render plain: Formatter.format_pair.join("/")
+  end
+end
+"##,
+        ),
+    ]);
+
+    roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Spinel);
+    let formatter = app
+        .library_classes
+        .iter()
+        .find(|lc| lc.name.0.as_str() == "Formatter")
+        .expect("lowered Formatter library class");
+    let format_pair = formatter
+        .methods
+        .iter()
+        .find(|m| m.name.as_str() == "format_pair")
+        .expect("format_pair method");
+    assert!(
+        has_call(&format_pair.body, "ActiveSupport", "upcase_first"),
+        "expected ActiveSupport.upcase_first call in lowered body"
+    );
+    assert!(
+        has_call(&format_pair.body, "ActiveSupport", "downcase_first"),
+        "expected ActiveSupport.downcase_first call in lowered body"
+    );
+}
+
+#[test]
+fn included_restore_attributes_override_is_not_hidden_by_seed() {
+    let app = app_from_files(&[
+        (
+            "db/schema.rb",
+            r##"
+ActiveRecord::Schema[8.0].define(version: 1) do
+  create_table "sites" do |t|
+    t.string "slug", null: false
+  end
+end
+"##,
+        ),
+        (
+            "app/models/concerns/custom_restore.rb",
+            r##"
+module CustomRestore
+  def restore_attributes
+    41
+  end
+end
+"##,
+        ),
+        (
+            "app/models/site.rb",
+            r##"
+class Site < ApplicationRecord
+  include CustomRestore
+
+  def next_restore_count
+    restore_attributes + 1
+  end
+end
+"##,
+        ),
+    ]);
+    assert_eq!(
+        error_messages(&app),
+        Vec::<String>::new(),
+        "included restore_attributes returning Integer must not be shadowed by Array[String] seed"
+    );
+}
+
+#[test]
+fn restore_attributes_unloaded_writes_and_root_format_false_emit_and_run() {
+    emit_and_run::empty_app()
+        .write(
+            "db/schema.rb",
+            r##"
+ActiveRecord::Schema[8.0].define(version: 1) do
+  create_table "sites" do |t|
+    t.string "slug", null: false
+    t.string "token"
+    t.string "title"
+  end
+end
+"##,
+        )
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\nend\n",
+        )
+        .write(
+            "app/models/site.rb",
+            "class Site < ApplicationRecord\nend\n",
+        )
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "app/controllers/api/sites_controller.rb",
+            r##"
+module Api
+  class SitesController < ApplicationController
+    def index
+      render plain: "api-root"
+    end
+  end
+end
+"##,
+        )
+        .write(
+            "app/controllers/sites_controller.rb",
+            r##"
+class SitesController < ApplicationController
+  def index
+    render plain: "v2-root"
+  end
+
+  def ping
+    render plain: "ping"
+  end
+
+  def feed
+    render plain: "feed"
+  end
+end
+"##,
+        )
+        .write(
+            "config/routes.rb",
+            r##"
+Rails.application.routes.draw do
+  root "sites#index", format: false
+  namespace :api, format: false do
+    root "sites#index"
+    get "ping", to: "sites#index", constraints: { format: /json/ }
+  end
+  scope "/v2", format: false do
+    root "sites#index"
+  end
+  constraints(->(_req) { true }) do
+    scope "/guarded", format: false do
+      root "sites#index"
+    end
+  end
+  resources :sites, only: [:index], format: false do
+    collection do
+      get :ping, constraints: { format: /json/ }
+      get :feed, format: "json"
+    end
+  end
+end
+"##,
+        )
+        .run_ruby(
+            r##"
+require "stringio"
+
+# 1. Partial record selective restore_attributes keeps unloaded-write tracking intact
+Site.create!(slug: "s1", token: "orig-tok", title: "orig-title")
+partial = Site.select(:id, :slug).find_by!(slug: "s1")
+partial.token = "draft"
+partial.title = "keep"
+restored = partial.restore_attributes([:token])
+raise "expected restored == ['token'], got #{restored.inspect}" unless restored == ["token"]
+partial.token = nil
+partial.save!
+reloaded = Site.find_by!(slug: "s1")
+raise "expected token nil after restore+nil write, got #{reloaded.token.inspect}" unless reloaded.token.nil?
+raise "expected unselected title write to persist, got #{reloaded.title.inspect}" unless reloaded.title == "keep"
+
+# 2. Partial record 0-arg restore_attributes re-unloads written columns too
+partial2 = Site.select(:id, :slug).find_by!(slug: "s1")
+partial2.title = "draft2"
+restored2 = partial2.restore_attributes
+raise "expected restored2 == ['title'], got #{restored2.inspect}" unless restored2 == ["title"]
+partial2.title = nil
+partial2.save!
+reloaded2 = Site.find_by!(slug: "s1")
+raise "expected title nil after 0-arg restore+nil write, got #{reloaded2.title.inspect}" unless reloaded2.title.nil?
+
+# 3. Root routes inside namespace/scope with format: false accept bare path, reject .json
+s_ok, _h1, b_ok = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /api, got #{s_ok} #{b_ok.join.inspect}" unless s_ok == 200 && b_ok.join.strip == "api-root"
+s_rej, _h2, _b_rej = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /api.json, got #{s_rej}" unless s_rej == 404
+
+s_v2_ok, _h3, b_v2_ok = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/v2", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /v2, got #{s_v2_ok} #{b_v2_ok.join.inspect}" unless s_v2_ok == 200 && b_v2_ok.join.strip == "v2-root"
+s_v2_rej, _h4, _b_v2_rej = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/v2.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /v2.json, got #{s_v2_rej}" unless s_v2_rej == 404
+
+# 4. Direct root with format: false, and guarded scope root with format: false
+s_root_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /, got #{s_root_ok}" unless s_root_ok == 200
+s_root_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /.json, got #{s_root_rej}" unless s_root_rej == 404
+
+s_guard_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/guarded", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /guarded, got #{s_guard_ok}" unless s_guard_ok == 200
+s_guard_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/guarded.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /guarded.json, got #{s_guard_rej}" unless s_guard_rej == 404
+
+# 5. Child constraints: { format: /json/ } must NOT override enclosing format: false,
+#    while explicit child format: "json" DOES override it.
+s_ping_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/sites/ping", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /sites/ping, got #{s_ping_ok}" unless s_ping_ok == 200
+s_ping_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/sites/ping.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /sites/ping.json under format: false, got #{s_ping_rej}" unless s_ping_rej == 404
+s_api_ping_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api/ping.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /api/ping.json under format: false, got #{s_api_ping_rej}" unless s_api_ping_rej == 404
+s_feed_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/sites/feed.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /sites/feed.json with explicit format: 'json', got #{s_feed_ok}" unless s_feed_ok == 200
+s_feed_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/sites/feed.xml", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /sites/feed.xml, got #{s_feed_rej}" unless s_feed_rej == 404
+
+puts "PASS"
+"##,
+        )
+        .assert_passes();
+}

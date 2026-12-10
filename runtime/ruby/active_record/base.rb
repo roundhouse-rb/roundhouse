@@ -1269,9 +1269,9 @@ module ActiveRecord
       nil
     end
 
-    # Rails' `restore_attributes`: every pending change written back, the
-    # names it restored. None here, for the same reason.
-    def restore_attributes
+    # Rails' `restore_attributes`: every pending change (or the named subset)
+    # written back, answering the names it restored. None here, for the same reason.
+    def restore_attributes(attributes = nil)
       changes_to_save.keys
     end
 

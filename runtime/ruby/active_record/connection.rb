@@ -3159,28 +3159,47 @@ module ActiveRecord
       nil
     end
 
-    # Rails' `restore_attributes`: every pending change written back, as
+    # Rails' `restore_attributes(attributes = changed)`: every pending change
+    # (or only the named attributes, when given) written back, as
     # `restore_attribute!` writes one, answering the names it restored. A
     # write to a column the row's `select` left out is pending too, though
     # the diff may not show it (nil over the unloaded nil): restoring it
     # drops the write and leaves the column unloaded again, so a save
     # leaves it as the row holds it and a later write is noted afresh.
-    def restore_attributes
-      names = changes_to_save.keys
-      names.each { |name| restore_attribute!(name) }
+    def restore_attributes(attributes = nil)
+      pending = changes_to_save.keys
       wrote = @__unloaded_writes
+      wrote = wrote.dup unless wrote.nil?
+      requested =
+        if attributes.nil?
+          pending
+        else
+          attributes.map(&:to_s)
+        end
+      restored = []
+      requested.each do |name|
+        if pending.include?(name)
+          restore_attribute!(name)
+          restored.push(name)
+        end
+      end
       unless wrote.nil?
         unloaded = @__unloaded_columns
         unloaded = [] if unloaded.nil?
+        remaining = []
         wrote.each do |name|
-          names.push(name) unless names.include?(name)
-          column = name.to_sym
-          unloaded.push(column) unless unloaded.include?(column)
+          if attributes.nil? || requested.include?(name)
+            restored.push(name) unless restored.include?(name)
+            column = name.to_sym
+            unloaded.push(column) unless unloaded.include?(column)
+          else
+            remaining.push(name)
+          end
         end
         @__unloaded_columns = unloaded
-        @__unloaded_writes = nil
+        @__unloaded_writes = remaining.empty? ? nil : remaining
       end
-      names
+      restored
     end
 
     # ---- cache_key / cache_version / cache_key_with_version ---------

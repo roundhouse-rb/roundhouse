@@ -220,7 +220,7 @@ module ActiveRecord
     def attribute_will_change!: (Symbol | String name) -> nil
     def clear_attribute_change: (String name) -> nil
     def restore_attribute!: (String name) -> nil
-    def restore_attributes: () -> Array[String]
+    def restore_attributes: (?Array[String | Symbol]? attributes) -> Array[String]
     def id_previously_changed?: () -> bool
     def previously_new_record?: () -> bool
 

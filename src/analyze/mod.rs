@@ -874,6 +874,21 @@ impl Analyzer {
             cls.instance_methods
                 .entry(Symbol::from("to_param"))
                 .or_insert(Ty::Str);
+            // Dispatch checks the model's own table before its includes and
+            // parent, so a seed here would hide an override that lives in
+            // an included module or a parent class (Ruby's ancestor order
+            // puts those ahead of the framework). Seed only when no app
+            // source above the model defines the method; the catalog is
+            // the fallback for the framework's own definition.
+            let inherited = |name: &str| {
+                model
+                    .parent
+                    .as_ref()
+                    .is_some_and(|parent| source_methods.instance_method(parent, name))
+                    || model_includes_in(model, &source_methods.classes)
+                        .iter()
+                        .any(|include| source_methods.instance_method(include, name))
+            };
             // Core AR instance methods every model gets. Sourced
             // from the shared catalog — same mechanism as class
             // methods above. Covers mutation (save/update/destroy),
@@ -884,21 +899,6 @@ impl Analyzer {
                     continue;
                 }
                 let Some(kind) = entry.return_kind else { continue };
-                // Dispatch checks the model's own table before its includes and
-                // parent, so a seed here would hide an override that lives in
-                // an included module or a parent class (Ruby's ancestor order
-                // puts those ahead of the framework). Seed only when no app
-                // source above the model defines the method; the catalog is
-                // the fallback for the framework's own definition.
-                let inherited = |name: &str| {
-                    model
-                        .parent
-                        .as_ref()
-                        .is_some_and(|parent| source_methods.instance_method(parent, name))
-                        || model_includes_in(model, &source_methods.classes)
-                            .iter()
-                            .any(|include| source_methods.instance_method(include, name))
-                };
                 // Rails' `lock!` calls `reload`, so an override of either hides the seed.
                 if inherited(entry.name) || (entry.name == "lock!" && inherited("reload")) {
                     continue;
@@ -944,6 +944,7 @@ impl Analyzer {
                 ("previous_changes", crate::analyze::indifferent::of(Ty::Untyped)),
                 ("changed_attributes", Ty::Untyped),
                 ("changed", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+                ("restore_attributes", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
                 // Turbo::Broadcastable, which turbo-rails mixes into
                 // `ActiveRecord::Base` — so every model answers these,
                 // and `lower::model_to_library::broadcasts` rewrites
@@ -961,6 +962,9 @@ impl Analyzer {
                 ("broadcast_update_to", Ty::Nil),
                 ("broadcast_remove_to", Ty::Nil),
             ] {
+                if name == "restore_attributes" && inherited(name) {
+                    continue;
+                }
                 cls.instance_methods.entry(Symbol::from(name)).or_insert(ty);
             }
             // Not the catalog's `Str`: a key that is not a literal reads whatever its column holds.

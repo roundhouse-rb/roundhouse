@@ -2235,6 +2235,13 @@ pub const FORMAT_REQUIREMENT: &str = "(.:format)";
 /// accepted. Not a regex source; the route lowering knows it by name.
 pub const FORMAT_NONE: &str = "";
 
+/// Internal constraint key tracking whether an explicit `format:` option
+/// disabled (`"true"`) or re-enabled (`"false"`) the `(.:format)` extension
+/// segment, kept separate from `FORMAT_REQUIREMENT` (`constraints: { format:
+/// /.../ }`) so a child regex constraint cannot override an enclosing
+/// `format: false`.
+pub const FORMAT_DISABLED: &str = "(.:format:disabled)";
+
 // Schema-v1 scope defaults were strings before their source spans were kept.
 fn deserialize_scope_defaults<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -2301,6 +2308,8 @@ pub enum RouteSpec {
         target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         as_name: Option<Symbol>,
+        #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+        constraints: IndexMap<Symbol, String>,
     },
     /// `resources :name [, only: [...]] [, except: [...]] [do ... end]`.
     /// `only` and `except` are empty-on-default (an empty `only` means

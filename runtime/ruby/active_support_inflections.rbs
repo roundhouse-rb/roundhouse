@@ -17,6 +17,8 @@ module ActiveSupport
   def self.dasherize: (String? text) -> String
   def self.deconstantize: (String? text) -> String
   def self.foreign_key: (String? text) -> String
+  def self.upcase_first: (String? text) -> String
+  def self.downcase_first: (String? text) -> String
 
   module Inflector
     def self.pluralize: (String | Symbol word) -> String

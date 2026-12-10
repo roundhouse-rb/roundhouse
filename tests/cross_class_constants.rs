@@ -467,6 +467,15 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool = nil\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    MODES[0] += \"c\"\n    send(kind)\n  end\nend\n",
         // Overriding the selected dispatch method (`public_send` / `send`) on the owner.
         "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool(_x) = nil\n  def self.public_send(_kind, x)\n    MODES.each { |mode| mode.replace(x) }\n  end\n\n  def self.run(kind, x)\n    return unless KINDS.include?(kind)\n    public_send(kind, x)\n  end\nend\n",
+        // Target returning a mutable owner constant (allowing `send(kind) << "c"`).
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool = MODES\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind) << \"c\"\n  end\nend\n",
+        // Untracked constant passed as an argument in the dispatcher or target.
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool = nil\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    Helper.change(MODES)\n    send(kind)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool\n    Helper.change(MODES)\n  end\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind)\n  end\nend\n",
+        // Escaping `self` captured in an owner ivar.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n  @owner = self\n\n  def self.tool = @owner\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind)\n  end\nend\n",
+        // Private target dispatched through `public_send` can route into `method_missing`.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name, _payload) = nil\n  private_class_method :tool\n\n  def self.method_missing(_m, name, payload)\n    Helper.replace(self, name, payload)\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    public_send(kind, name, payload)\n  end\nend\n",
         // The name changes after the guard.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    kind = payload\n    send(kind, payload)\n  end\nend\n",
         // The name is handed to another method.
@@ -570,6 +579,16 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     // leaving `Operation.tool` untouched and still eligible.
     let metaclass_method = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n\n  class << self\n    def self.tool = :singleton_class_only\n  end\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
     assert!(folds(metaclass_method, None));
+
+    // A target returning a fresh array stays eligible, as does a public target
+    // dispatched through `public_send` or a private target dispatched through `send`.
+    let fresh_array_target = "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool = []\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind) << \"c\"\n  end\nend\n";
+    assert!(folds(fresh_array_target, None));
+    let public_send_ok = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    public_send(kind, payload)\n  end\nend\n";
+    assert!(folds(public_send_ok, None));
+    assert!(!folds(public_send_ok, Some("Operation.private_class_method(:tool)\n")));
+    let private_send_ok = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n  private_class_method :tool\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
+    assert!(folds(private_send_ok, None));
 
     // A non-nested `def self.helper` in a boot file keeps `Operation` folding,
     // while a callable-nested `def self.tool` in a boot file can be bound onto

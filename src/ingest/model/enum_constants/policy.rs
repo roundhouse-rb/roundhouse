@@ -157,6 +157,8 @@ impl EnumConstants {
         let mut uncertain_owners = self.open_singletons.clone();
         uncertain_owners.extend(self.guarded_send_uncertain_owners.iter().cloned());
         super::super::ConstTaint::close_aliases(&mut uncertain_owners, &self.snapshot_aliases);
+        let mut non_public_owners = self.non_public_owners.clone();
+        super::super::ConstTaint::close_aliases(&mut non_public_owners, &self.snapshot_aliases);
         loop {
             let mut reflected_closed = self.reflected.clone();
             reflected_closed.extend(self.snapshot_reflected.iter().cloned());
@@ -169,6 +171,7 @@ impl EnumConstants {
                     dispatch_method,
                     &snapshot_tainted,
                     &uncertain_owners,
+                    &non_public_owners,
                     &reflected_closed,
                 ) {
                     let last = owner.rsplit("::").next().unwrap_or(owner).to_string();
@@ -268,6 +271,7 @@ impl EnumConstants {
         dispatch_method: &str,
         snapshot_tainted: &crate::det::HashSet<String>,
         uncertain_owners: &crate::det::HashSet<String>,
+        non_public_owners: &crate::det::HashSet<String>,
         reflected_closed: &crate::det::HashSet<String>,
     ) -> bool {
         use crate::expr::Literal;
@@ -333,15 +337,33 @@ impl EnumConstants {
         {
             return false;
         }
+        let is_public_send = dispatch_method == "public_send";
+        if is_public_send
+            && (self.unknown_non_public_methods
+                || owner_names.iter().any(|o| non_public_owners.contains(o))
+                || self.global_non_public_methods.contains(dispatch_method)
+                || owner_names
+                    .iter()
+                    .any(|o| self.non_public_singleton_methods.contains(&(o.clone(), dispatch_method.to_string()))))
+        {
+            return false;
+        }
         values.iter().all(|value| match value {
             // Only immutable Symbols guarantee dispatch identity: `Symbol#==`
             // matches only the identical Symbol (immune to `DispatchName#==`/
             // `#to_str` spoofing and aliased String mutation). Each target must
-            // also be an unaliased plain singleton method of `owner`.
+            // also be an unaliased plain singleton method of `owner`, and
+            // proven public when invoked via `public_send`.
             Literal::Sym { value } => {
                 let name = value.as_str();
                 let key = (owner.to_string(), value.to_string());
+                let public_ok = !is_public_send
+                    || (!self.global_non_public_methods.contains(name)
+                        && !owner_names
+                            .iter()
+                            .any(|o| self.non_public_singleton_methods.contains(&(o.clone(), value.to_string()))));
                 super::super::guarded_send_name_is_safe(name)
+                    && public_ok
                     && self.full_singleton_methods.contains(&key)
                     && !self.unsafe_singleton_methods.contains(&key)
                     && !self.uncertain_singleton_methods.contains(name)

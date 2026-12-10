@@ -186,6 +186,20 @@ pub(in crate::ingest) struct EnumConstants {
     /// and an enum's class method declared in a body whose owner is not
     /// certain.
     uncertain_singleton_methods: crate::det::HashSet<String>,
+    /// `(owner's last segment, method)` made non-public on an owner's
+    /// singleton class (`private_class_method :m`, `class << self; private :m`),
+    /// disqualifying `public_send` dispatch to `m`.
+    non_public_singleton_methods: crate::det::HashSet<(String, String)>,
+    /// Method names made non-public on a core class, inside `*_eval`, or on an
+    /// unidentifiable receiver (`Owner.singleton_class.private(:m)`).
+    global_non_public_methods: crate::det::HashSet<String>,
+    /// Owners (last segment) whose singleton method visibility was altered
+    /// dynamically or section-wide (`private_class_method(dyn)`,
+    /// `class << self; private`), disqualifying `public_send`.
+    non_public_owners: crate::det::HashSet<String>,
+    /// A dynamic or section-wide visibility change whose target owner cannot
+    /// be isolated, disqualifying `public_send`.
+    unknown_non_public_methods: bool,
     /// Owners (last segment) whose singleton class something opens:
     /// `singleton_class`, `define_singleton_method`, a non-`def` statement
     /// inside `class << self`.

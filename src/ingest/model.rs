@@ -2430,6 +2430,21 @@ pub(super) fn guarded_target_body_is_safe(def: &ruby_prism::DefNode<'_>) -> bool
         fn visit_index_target_node(&mut self, _node: &ruby_prism::IndexTargetNode<'pr>) {
             self.unsafe_body = true;
         }
+        fn visit_constant_read_node(&mut self, _node: &ruby_prism::ConstantReadNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_path_node(&mut self, _node: &ruby_prism::ConstantPathNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_instance_variable_read_node(&mut self, _node: &ruby_prism::InstanceVariableReadNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_variable_read_node(&mut self, _node: &ruby_prism::ClassVariableReadNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_global_variable_read_node(&mut self, _node: &ruby_prism::GlobalVariableReadNode<'pr>) {
+            self.unsafe_body = true;
+        }
         fn visit_x_string_node(&mut self, _node: &ruby_prism::XStringNode<'pr>) {
             self.unsafe_body = true;
         }
@@ -2704,6 +2719,7 @@ pub(super) fn send_guarded_by_constant_list(
             let allowed_first = loc == self.call || loc == self.guard_check;
             if let Some(recv) = node.receiver()
                 && !(loc == self.call && recv.as_self_node().is_some())
+                && !(loc == self.guard_check && recv.as_constant_read_node().is_some())
             {
                 ruby_prism::Visit::visit(self, &recv);
             }
@@ -2719,6 +2735,21 @@ pub(super) fn send_guarded_by_constant_list(
             }
         }
         fn visit_self_node(&mut self, _node: &ruby_prism::SelfNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_read_node(&mut self, _node: &ruby_prism::ConstantReadNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_path_node(&mut self, _node: &ruby_prism::ConstantPathNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_instance_variable_read_node(&mut self, _node: &ruby_prism::InstanceVariableReadNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_class_variable_read_node(&mut self, _node: &ruby_prism::ClassVariableReadNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_global_variable_read_node(&mut self, _node: &ruby_prism::GlobalVariableReadNode<'pr>) {
             self.bad = true;
         }
         fn visit_embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'pr>) {

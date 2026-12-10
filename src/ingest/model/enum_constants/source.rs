@@ -556,6 +556,110 @@ impl EnumConstants {
                     }
                 } else if matches!(method.as_str(), "extend" | "remove_method" | "undef_method") {
                     mark_guarded_target(call.receiver(), &owner, in_eval, constants);
+                } else if matches!(method.as_str(), "private_class_method" | "private" | "protected") {
+                    let is_singleton_vis = method == "private_class_method";
+                    let affects_singleton = is_singleton_vis
+                        || in_singleton_class.is_some()
+                        || in_eval
+                        || call.receiver().is_some()
+                        || owner.as_deref().is_none_or(is_core_owner);
+                    if affects_singleton {
+                        let mark_non_public_owner = |receiver: Option<Node<'_>>, constants: &mut EnumConstants| {
+                            if in_eval && receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+                                constants.unknown_non_public_methods = true;
+                                return;
+                            }
+                            match receiver {
+                                None => match &owner {
+                                    Some(o) if !is_core_owner(o) => {
+                                        constants.non_public_owners.insert(o.clone());
+                                    }
+                                    _ => constants.unknown_non_public_methods = true,
+                                },
+                                Some(r) if r.as_self_node().is_some() => match &owner {
+                                    Some(o) if !is_core_owner(o) => {
+                                        constants.non_public_owners.insert(o.clone());
+                                    }
+                                    _ => constants.unknown_non_public_methods = true,
+                                },
+                                Some(r) => match EnumConstants::path(&r) {
+                                    Some(path) => {
+                                        let last = path.rsplit("::").next().unwrap_or(&path);
+                                        if is_core_owner(last) {
+                                            constants.unknown_non_public_methods = true;
+                                        } else {
+                                            constants.non_public_owners.insert(last.to_string());
+                                        }
+                                    }
+                                    None => constants.unknown_non_public_methods = true,
+                                },
+                            }
+                        };
+                        if args.is_empty() {
+                            mark_non_public_owner(call.receiver(), constants);
+                        } else {
+                            let mut any_dynamic = false;
+                            for arg in &args {
+                                let Some(name) = symbol_or_string_value(arg) else {
+                                    any_dynamic = true;
+                                    continue;
+                                };
+                                if in_eval && call.receiver().as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+                                    constants.global_non_public_methods.insert(name);
+                                } else if call.receiver().as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+                                    if is_singleton_vis {
+                                        match &owner {
+                                            Some(o) if !is_core_owner(o) => {
+                                                constants.non_public_singleton_methods.insert((o.clone(), name));
+                                            }
+                                            _ => {
+                                                constants.global_non_public_methods.insert(name);
+                                            }
+                                        }
+                                    } else if let Some(sc) = &in_singleton_class {
+                                        if on_self(&sc.expression()) {
+                                            match &owner {
+                                                Some(o) if !is_core_owner(o) => {
+                                                    constants.non_public_singleton_methods.insert((o.clone(), name));
+                                                }
+                                                _ => {
+                                                    constants.global_non_public_methods.insert(name);
+                                                }
+                                            }
+                                        } else if let Some(path) = EnumConstants::path(&sc.expression()) {
+                                            let last = path.rsplit("::").next().unwrap_or(&path);
+                                            if is_core_owner(last) {
+                                                constants.global_non_public_methods.insert(name);
+                                            } else {
+                                                constants.non_public_singleton_methods.insert((last.to_string(), name));
+                                            }
+                                        } else {
+                                            constants.global_non_public_methods.insert(name);
+                                        }
+                                    } else if owner.as_deref().is_none_or(is_core_owner) {
+                                        constants.global_non_public_methods.insert(name);
+                                    }
+                                } else if let Some(r) = call.receiver() {
+                                    match EnumConstants::path(&r) {
+                                        Some(path) => {
+                                            let last = path.rsplit("::").next().unwrap_or(&path);
+                                            if is_core_owner(last) {
+                                                constants.global_non_public_methods.insert(name);
+                                            } else if is_singleton_vis {
+                                                constants.non_public_singleton_methods.insert((last.to_string(), name));
+                                            }
+                                        }
+                                        None => {
+                                            constants.global_non_public_methods.insert(name);
+                                        }
+                                    }
+                                }
+                            }
+                            if any_dynamic {
+                                mark_non_public_owner(call.receiver(), constants);
+                            }
+                        }
+                    }
                 } else if matches!(method.as_str(), "include" | "prepend") {
                     let touches_core = match call.receiver() {
                         None => in_eval || owner.as_deref().is_none_or(is_core_owner),

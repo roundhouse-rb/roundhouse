@@ -5705,6 +5705,7 @@ fn is_view_helper_element(method: &str) -> bool {
                 | "check_box_tag"
                 | "radio_button_tag"
                 | "select_tag"
+                | "select_tag_html"
                 | "button_tag"
                 | "field_set_tag"
                 | "file_field_tag"
@@ -6555,6 +6556,13 @@ fn rewrite_helper_calls(
         // `content_tag(:a, how_long_ago_label(t), href: url)`: the same for an element's content.
         if method.as_str() == "content_tag" && is_view_helpers_const(r) && args.len() >= 2 && is_html_safe_text(&args[1], index) {
             *method = Symbol::from("content_tag_html");
+            let inner = strip_to_s(&args[1]).clone();
+            args[1] = inner;
+        }
+        // `select_tag(name, options_for_select(...))`: pass trusted option markup unescaped;
+        // ordinary String option_tags stay on `select_tag`, which HTML-escapes them.
+        if method.as_str() == "select_tag" && is_view_helpers_const(r) && args.len() >= 2 && is_html_safe_text(&args[1], index) {
+            *method = Symbol::from("select_tag_html");
             let inner = strip_to_s(&args[1]).clone();
             args[1] = inner;
         }

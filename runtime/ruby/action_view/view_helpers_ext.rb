@@ -257,9 +257,11 @@ module ActionView
     end
 
     # Rails' `options_for_select(container, selected = nil)`: renders an
-    # `<option>` per element, passing a pre-built String through untouched.
+    # `<option>` per element. Ordinary String input is HTML-escaped so callers
+    # that emit the result as markup cannot inject raw HTML; a SafeString
+    # (`raw(...)` / `.html_safe`) passes through `html_escape` untouched.
     def self.options_for_select(container, selected = nil)
-      return container if container.is_a?(String)
+      return html_escape(container) if container.is_a?(String)
       return "" if container.nil?
 
       selected_val = selected
@@ -300,13 +302,25 @@ module ActionView
         html_attrs[:value] = value
         out << "<option#{render_attrs(html_attrs)}>#{html_escape(text)}</option>"
       end
-      out.join("\n")
+      rendered = out.join("\n")
+      rendered.respond_to?(:html_safe) ? rendered.html_safe : rendered
     end
 
     # Rails' `select_tag(name, option_tags = nil, options = {})`: renders a
     # `<select>` with derived `id`, optional `prompt`/`include_blank` leading
     # `<option>`s, and `[]` appended to `name` when `multiple: true`.
+    # Escapes ordinary String `option_tags`; a SafeString passes through
+    # `html_escape` untouched, and statically trusted option builders lower to
+    # `select_tag_html` (mirroring `content_tag` / `content_tag_html`).
     def self.select_tag(name, option_tags = nil, opts = {})
+      build_select_tag(name, option_tags, opts, false)
+    end
+
+    def self.select_tag_html(name, option_tags = nil, opts = {})
+      build_select_tag(name, option_tags, opts, true)
+    end
+
+    def self.build_select_tag(name, option_tags, opts, trusted_options)
       if option_tags.is_a?(Hash) && opts.empty?
         opts = option_tags
         option_tags = nil
@@ -344,8 +358,11 @@ module ActionView
           body = body + "<option value=\"\" label=\" \"></option>"
         end
       end
-      body = body + option_tags.to_s unless option_tags.nil?
-      "<select#{render_attrs(attrs)}>#{body}</select>"
+      unless option_tags.nil?
+        body = body + (trusted_options ? option_tags.to_s : html_escape(option_tags.to_s))
+      end
+      rendered = "<select#{render_attrs(attrs)}>#{body}</select>"
+      rendered.respond_to?(:html_safe) ? rendered.html_safe : rendered
     end
 
     def self.number_with_precision(value, options = {})

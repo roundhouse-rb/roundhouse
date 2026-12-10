@@ -26,6 +26,7 @@ fn select_tag_with_options_for_select_renders_unescaped_in_erb_view() {
             r#"class WidgetsController < ApplicationController
   def index
     @selected = params[:degree]
+    @untrusted = params[:untrusted]
   end
 end
 "#,
@@ -33,6 +34,9 @@ end
         .write(
             "app/views/widgets/index.html.erb",
             r#"<%= select_tag "check_degree", options_for_select([ [ "Editor & <Admin>", "editor" ], [ "Reader", "reader" ] ], @selected), id: "db-scope-check-degree" %>
+<%= options_for_select(@untrusted) %>
+<%= select_tag "raw_input", @untrusted %>
+<%= options_for_select(raw("<option value=\"ok\">OK</option>")) %>
 "#,
         )
         .run_ruby(
@@ -40,11 +44,15 @@ end
 require_relative "app/controllers/widgets_controller"
 
 controller = WidgetsController.new
-controller.params = { "degree" => "reader" }
+controller.params = { "degree" => "reader", "untrusted" => "</select><script>alert(1)</script>" }
 controller.index
-html = controller.response_body.strip
-want = '<select name="check_degree" id="db-scope-check-degree"><option value="editor">Editor &amp; &lt;Admin&gt;</option>' + "\n" + '<option selected="selected" value="reader">Reader</option></select>'
-raise "unexpected html:\n#{html}\nwant:\n#{want}" unless html == want
+lines = controller.response_body.strip.split("\n")
+want_select = '<select name="check_degree" id="db-scope-check-degree"><option value="editor">Editor &amp; &lt;Admin&gt;</option>' + "\n" + '<option selected="selected" value="reader">Reader</option></select>'
+actual_select = lines[0..1].join("\n")
+raise "unexpected select html:\n#{actual_select}\nwant:\n#{want_select}" unless actual_select == want_select
+raise "options_for_select did not escape untrusted string: #{lines[2]}" unless lines[2] == "&lt;/select&gt;&lt;script&gt;alert(1)&lt;/script&gt;"
+raise "select_tag did not escape untrusted string: #{lines[3]}" unless lines[3] == '<select name="raw_input" id="raw_input">&lt;/select&gt;&lt;script&gt;alert(1)&lt;/script&gt;</select>'
+raise "options_for_select did not preserve raw SafeString: #{lines[4]}" unless lines[4] == '<option value="ok">OK</option>'
 puts "select_tag ok"
 "#,
         );

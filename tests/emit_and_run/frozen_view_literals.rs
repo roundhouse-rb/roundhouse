@@ -87,11 +87,11 @@ end
         )
         .write(
             "app/views/frozen_probes/show.json.jbuilder",
-            "# frozen_string_literal: true\njson.frozen \"jbuilder-probe\".frozen?\n",
+            "# frozen_string_literal: true\njson.frozen \"jbuilder-probe\".frozen?\njson.unfrozen((+\"a\") << \"b\")\n",
         )
         .write(
             "app/views/frozen_probes/mutable_json.json.jbuilder",
-            "# prose frozen_string_literal: true\njson.escaped([\"a\"].first << \"b\")\n",
+            "# prose frozen_string_literal: true\njson.first 1\n# frozen_string_literal: true\njson.escaped([\"a\"].first << \"b\")\n",
         )
         .write(
             "test/controllers/frozen_probes_controller_test.rb",
@@ -132,9 +132,11 @@ class FrozenProbesControllerTest < ActionDispatch::IntegrationTest
     get "/frozen-probe.json"
     assert_response :success
     assert_includes response.body, "\"frozen\":true"
+    assert_includes response.body, "\"unfrozen\":\"ab\""
 
     get "/frozen-probe/mutable-json.json"
     assert_response :success
+    assert_includes response.body, "\"first\":1"
     assert_includes response.body, "\"escaped\":\"ab\""
 
     assert_equal Encoding::UTF_8, ActionView::ViewHelpers.erb_url_encode("josé").encoding

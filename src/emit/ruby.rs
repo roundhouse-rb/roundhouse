@@ -935,21 +935,7 @@ fn source_freezes_literals(
             if !is_ruby_view_source_path(&f.path) {
                 return false;
             }
-            let parsed = ruby_prism::parse(f.text.as_bytes());
-            parsed
-                .magic_comments()
-                .filter(|comment| {
-                    let key = String::from_utf8_lossy(comment.key())
-                        .to_ascii_lowercase()
-                        .replace('-', "_");
-                    key == "frozen_string_literal"
-                })
-                .last()
-                .is_some_and(|comment| {
-                    String::from_utf8_lossy(comment.value())
-                        .trim()
-                        .eq_ignore_ascii_case("true")
-                })
+            ruby_prism::parse(f.text.as_bytes()).frozen_string_literals()
         });
     frozen_cache.insert(file, freezes);
     freezes

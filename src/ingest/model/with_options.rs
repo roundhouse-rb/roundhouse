@@ -99,6 +99,11 @@ pub(in crate::ingest) fn expand(
         }
         let comments: Vec<Comment> = Vec::new();
         let no_defaults: Option<&mut IndexMap<Symbol, Expr>> = None;
+        let inner_span = crate::span::Span {
+            file: super::super::sources::file_id(file),
+            start: inner.location().start_offset() as u32,
+            end: inner.location().end_offset() as u32,
+        };
         match merge::merged_call_source(&inner, options, receiver_len, true, file)? {
             None => items.extend(super::ingest_model_body_items(&stmt, owner, file, comments, no_defaults, class_consts)?),
             Some(source) => {
@@ -107,7 +112,18 @@ pub(in crate::ingest) fn expand(
                 let Some(reparsed) = root.as_program_node().and_then(|p| p.statements().body().iter().next()) else {
                     return Err(merge::gap(file, "merged call did not re-parse"));
                 };
-                items.extend(super::ingest_model_body_items(&reparsed, owner, file, comments, no_defaults, class_consts)?);
+                let mut expanded = super::ingest_model_body_items(&reparsed, owner, file, comments, no_defaults, class_consts)?;
+                // Keep the original inner call's span: `merged_call_source`
+                // extends past `inner`'s end (and can extend past the enclosing
+                // `with_options` call), so post-ingest span checks against the
+                // original AST (`folded_enum_validation_lists`) need the
+                // unexpanded span.
+                for item in &mut expanded {
+                    if let ModelBodyItem::Validation { span: at, .. } = item {
+                        *at = inner_span;
+                    }
+                }
+                items.extend(expanded);
             }
         }
     }

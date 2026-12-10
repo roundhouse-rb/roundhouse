@@ -1801,7 +1801,9 @@ fn folded_enum_validation_lists(
     constants: &EnumConstants,
 ) -> crate::det::HashMap<Span, Vec<Literal>> {
     let validations: Vec<_> = model.body.iter().filter_map(|item| match item {
-        ModelBodyItem::Validation { span, .. } if !span.is_synthetic() => Some((span.start as usize, span.end as usize)),
+        ModelBodyItem::Validation { span, .. } if !span.is_synthetic() && span.file == model.span.file => {
+            Some((span.start as usize, span.end as usize))
+        }
         _ => None,
     }).collect();
     let mut uses = crate::det::HashMap::default();
@@ -2390,13 +2392,31 @@ pub(super) fn send_guarded_by_constant_list(
             ruby_prism::Visit::visit(self, &node.expression());
         }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-            // `binding` / `eval` can rewrite locals without an AST write node.
-            if node.receiver().is_none()
-                && matches!(constant_id_str(&node.name()).as_ref(), "binding" | "eval")
+            let at = node.location().start_offset();
+            // Calls that can read or rewrite locals in this frame without an
+            // AST write node (`binding`, `eval`, string `*_eval`,
+            // `local_variable_set`, or dynamic dispatch / method lookup that
+            // can reach them on `self`, `Kernel`, procs, etc.), regardless of
+            // receiver.
+            if at != self.call
+                && matches!(
+                    constant_id_str(&node.name()).as_ref(),
+                    "binding"
+                        | "eval"
+                        | "instance_eval"
+                        | "class_eval"
+                        | "module_eval"
+                        | "local_variable_set"
+                        | "send"
+                        | "__send__"
+                        | "public_send"
+                        | "method"
+                        | "public_method"
+                        | "singleton_method"
+                )
             {
                 self.bad = true;
             }
-            let at = node.location().start_offset();
             // Only the selected guard predicate and this dispatch call's name.
             let allowed_first = at == self.call || at == self.guard_check;
             if let Some(recv) = node.receiver() {

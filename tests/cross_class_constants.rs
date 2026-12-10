@@ -425,8 +425,14 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n",
         // Parameter default capturing and mutating `kind`.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload, mutate = -> { kind = :const_set })\n    return unless KINDS.include?(kind)\n    mutate.call\n    send(kind, name, payload)\n  end\nend\n",
-        // Exposing `binding` lets a helper rewrite `kind` without an AST write.
+        // Exposing `binding` or calling `eval` (receiverless, on `self`, on
+        // `Kernel`, or through dynamic dispatch) can rewrite `kind` without an
+        // AST write node.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload, hook)\n    return unless KINDS.include?(kind)\n    hook.call(binding)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    self.binding.local_variable_set(:kind, :const_set)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    self.eval(\"kind = :const_set\")\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    Kernel.binding.local_variable_set(:kind, :const_set)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    Kernel.public_send(:eval, \"kind = :const_set\")\n    send(kind, name, payload)\n  end\nend\n",
         // The name changes after the guard.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    kind = payload\n    send(kind, payload)\n  end\nend\n",
         // The name is handed to another method.
@@ -487,5 +493,30 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     assert!(
         gaps_after_modes.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
         "expected consumed controller mutation of validated Operation::MODES to raise validation invalidation gap: {gaps_after_modes:?}"
+    );
+
+    // The same post-ingest invalidation must catch validations expanded from
+    // `with_options`, whose outer options carry the imported constant.
+    let with_options_model = "class Widget < ApplicationRecord\n  with_options inclusion: { in: Operation::MODES } do\n    validates :kind\n  end\nend\n";
+    let (app_with_opts_ok, gaps_with_opts_ok) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", with_options_model),
+    ]);
+    assert!(
+        !rules(&app_with_opts_ok, "Widget", "kind").is_empty()
+            && !gaps_with_opts_ok.iter().any(|g| g.contains("widget.rb")),
+        "expected unmutated with_options validation to fold cleanly: {gaps_with_opts_ok:?}"
+    );
+    let (_app_with_opts_mut, gaps_with_opts_mut) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", with_options_model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation::MODES << \"c\"\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        gaps_with_opts_mut.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
+        "expected consumed controller mutation of with_options Operation::MODES to raise validation invalidation gap: {gaps_with_opts_mut:?}"
     );
 }

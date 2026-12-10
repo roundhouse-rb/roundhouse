@@ -96,9 +96,23 @@ json = MemoSaver.encode_unescaped
 raise "expected unescaped json, got #{json.inspect}" unless json == '[{"tag":"<b>&</b>"}]'
 untyped_json = MemoSaver.encode_untyped([{ "html" => "<a>&</a>" }])
 raise "expected untyped unescaped json, got #{untyped_json.inspect}" unless untyped_json == '[{"html":"<a>&</a>"}]'
-custom_obj = Class.new { def to_json(*); '{"custom":true}'; end }.new
+custom_obj = Class.new { def ==(_); true; end; def to_json(*); '{"custom":true}'; end }.new
 custom_json = MemoSaver.encode_untyped(custom_obj)
 raise "expected custom to_json, got #{custom_json.inspect}" unless custom_json == '{"custom":true}'
+nested_custom_json = MemoSaver.encode_untyped([custom_obj, Float::NAN])
+raise "expected nested custom to_json, got #{nested_custom_json.inspect}" unless nested_custom_json == '[{"custom":true},null]'
+zero_arg_obj = Class.new { def to_json; '{"zero":1}'; end }.new
+raise "expected zero-arg custom to_json" unless MemoSaver.encode_untyped(zero_arg_obj) == '{"zero":1}'
+raising_calls = 0
+raising_obj = Class.new do
+  define_method(:to_json) { |*| raising_calls += 1; raise ArgumentError, "inner boom" }
+end.new
+begin
+  MemoSaver.encode_untyped(raising_obj)
+  raise "expected inner ArgumentError to propagate"
+rescue ArgumentError => e
+  raise "wrong error: #{e.message}" unless e.message == "inner boom" && raising_calls == 1
+end
 nan_json = MemoSaver.encode_nan_hash
 raise "expected null for NaN, got #{nan_json.inspect}" unless nan_json == '{"x":null,"y":1.5}'
 union_json = MemoSaver.encode_nan_nested_union

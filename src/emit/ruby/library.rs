@@ -233,7 +233,8 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
             children[at].push(kid);
         }
     }
-    let roots: Vec<(&LibraryClass, Vec<&LibraryClass>)> = roots.into_iter().zip(children).collect();
+    let mut roots: Vec<(&LibraryClass, Vec<&LibraryClass>)> = roots.into_iter().zip(children).collect();
+    order_unranked_openings(&mut roots, app);
     super::par_render::map(app, classes, &roots, |(lc, kids)| {
         let lc: &LibraryClass = lc;
         // `underscore`, not `snake_case`: a namespaced reopen
@@ -312,6 +313,131 @@ fn order_openings_by_load(lcs: &mut [LibraryClass], app: &App) {
         let ordered: Vec<LibraryClass> = keyed.iter().map(|&(_, at)| lcs[group[at]].clone()).collect();
         for (slot, lc) in group.iter().zip(ordered) {
             lcs[*slot] = lc;
+        }
+    }
+}
+
+/// Order openings of a class split across autoloaded app files (e.g.
+/// `app/services/site_deployer.rb` and `app/services/site_deployer/call_log.rb`)
+/// that have no explicit `require` order in `file_load_ranks`.
+///
+/// Under Zeitwerk, the class's own canonical file (`…/<underscore(name)>.rb`)
+/// loads before any nested file that reopens it, and any opening whose
+/// load-time expressions or nested classes reference a nested class or
+/// constant defined in another opening loads after it.
+fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryClass>)], app: &App) {
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (at, (lc, _)) in roots.iter().enumerate() {
+        by_name.entry(lc.name.0.as_str()).or_default().push(at);
+    }
+    let groups: Vec<(&str, Vec<usize>)> = by_name.into_iter().filter(|(_, g)| g.len() > 1).collect();
+    if groups.is_empty() {
+        return;
+    }
+    let ranks = file_load_ranks(app);
+    let root_lcs: Vec<&LibraryClass> = roots.iter().map(|(lc, _)| *lc).collect();
+    let root_files = opening_files(&root_lcs, app);
+    for (name, group) in groups {
+        // Groups participating in explicit gem `require` graphs were already ordered
+        // (or deliberately left alone on conditional requires) by `order_openings_by_load`.
+        if group.iter().any(|&at| root_files[at].as_ref().is_some_and(|f| ranks.contains_key(f))) {
+            continue;
+        }
+        let canonical = format!("{}.rb", crate::naming::underscore(name));
+        let canonical_suffix = format!("/{canonical}");
+        let is_canonical = |at: usize| {
+            root_files[at]
+                .as_deref()
+                .is_some_and(|f| f == canonical || f.ends_with(&canonical_suffix))
+        };
+        let mut initial: Vec<usize> = group.clone();
+        initial.sort_by_key(|&at| !is_canonical(at));
+
+        let all_kids: Vec<&LibraryClass> = group.iter().flat_map(|&at| roots[at].1.iter().copied()).collect();
+        let all_kid_names: BTreeSet<String> = all_kids.iter().map(|k| k.name.0.as_str().to_string()).collect();
+        let mut kid_owner: HashMap<&str, usize> = HashMap::default();
+        let mut const_owner: HashMap<&str, usize> = HashMap::default();
+        for &at in &group {
+            for kid in &roots[at].1 {
+                kid_owner.entry(kid.name.0.as_str()).or_insert(at);
+            }
+            for (cname, _) in &roots[at].0.constants {
+                const_owner.entry(cname.as_str()).or_insert(at);
+            }
+        }
+        let owner_prefix = format!("{name}::");
+        let const_dep = |path: &[String]| -> Option<usize> {
+            let rooted = path.first().is_some_and(String::is_empty);
+            let trimmed: Vec<&str> = path.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+            if !rooted && trimmed.len() == 1 {
+                const_owner.get(trimmed[0]).copied()
+            } else {
+                let joined = trimmed.join("::");
+                joined.strip_prefix(&owner_prefix).and_then(|rest| {
+                    let first = rest.split("::").next()?;
+                    const_owner.get(first).copied()
+                })
+            }
+        };
+        let mut deps_by_at: HashMap<usize, Vec<String>> = HashMap::default();
+        for &at in &group {
+            let mut deps: BTreeSet<usize> = BTreeSet::new();
+            let (lc, kids) = &roots[at];
+            let mut own_paths = BTreeSet::new();
+            for value in lc.constants.iter().map(|(_, v)| v)
+                .chain(&lc.class_ivar_initializers)
+                .chain(&lc.unknown_calls)
+            {
+                walk_load_time_paths(value, lc, &mut BTreeSet::new(), &mut own_paths);
+            }
+            for class in lc.parent.iter().chain(&lc.includes) {
+                own_paths.insert(class.0.as_str().split("::").map(str::to_string).collect());
+            }
+            for req in nested_names_in_paths(lc, &own_paths, &all_kid_names) {
+                if let Some(&target) = kid_owner.get(req.as_str()) && target != at {
+                    deps.insert(target);
+                }
+            }
+            for path in &own_paths {
+                if let Some(target) = const_dep(path) && target != at {
+                    deps.insert(target);
+                }
+            }
+            for kid in kids {
+                for req in nested_dependencies(kid, &all_kids) {
+                    if let Some(&target) = kid_owner.get(req.as_str()) && target != at {
+                        deps.insert(target);
+                    }
+                }
+                let mut kid_paths = BTreeSet::new();
+                for value in kid.constants.iter().map(|(_, v)| v)
+                    .chain(&kid.class_ivar_initializers)
+                    .chain(&kid.unknown_calls)
+                {
+                    walk_load_time_paths(value, kid, &mut BTreeSet::new(), &mut kid_paths);
+                }
+                let kid_local: BTreeSet<&str> = kid.constants.iter().map(|(c, _)| c.as_str()).collect();
+                for path in &kid_paths {
+                    if path.len() == 1 && kid_local.contains(path[0].as_str()) {
+                        continue;
+                    }
+                    if let Some(target) = const_dep(path) && target != at {
+                        deps.insert(target);
+                    }
+                }
+            }
+            deps_by_at.insert(at, deps.into_iter().map(|d| d.to_string()).collect());
+        }
+        let keyed: Vec<(usize, String)> = initial.into_iter().map(|at| (at, at.to_string())).collect();
+        let ordered = crate::library_class_order::order_by_deps(
+            keyed,
+            |(_, key)| key.as_str(),
+            |&(at, _)| deps_by_at.get(&at).cloned().unwrap_or_default(),
+        );
+        let reordered: Vec<(&LibraryClass, Vec<&LibraryClass>)> =
+            ordered.into_iter().map(|(at, _)| roots[at].clone()).collect();
+        for (&slot, item) in group.iter().zip(reordered) {
+            roots[slot] = item;
         }
     }
 }

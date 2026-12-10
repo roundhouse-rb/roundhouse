@@ -238,6 +238,82 @@ impl EnumConstants {
                     }
                     return;
                 }
+                // Whether `node` sits inside any `class << …` without an
+                // intervening class/module boundary (so even an `alias_method`
+                // inside a `def` in `class << self` targets the singleton table).
+                let in_singleton_class = self.parents.iter().rev().find_map(|parent| match parent {
+                    Node::SingletonClassNode { .. } => Some(Some(parent.as_singleton_class_node().unwrap())),
+                    Node::ClassNode { .. } | Node::ModuleNode { .. } => Some(None),
+                    _ => None,
+                }).flatten();
+                let record_alias_or_define = |method_kind: &str,
+                                              target_name: String,
+                                              receiver: Option<Node<'_>>,
+                                              owner: &Option<String>,
+                                              in_eval: bool,
+                                              in_singleton: Option<&ruby_prism::SingletonClassNode<'_>>,
+                                              constants: &mut EnumConstants| {
+                    let is_singleton_op = method_kind == "define_singleton_method";
+                    if in_eval && receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+                        constants.global_aliased_methods.insert(target_name);
+                        return;
+                    }
+                    if receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+                        if is_singleton_op {
+                            match owner {
+                                Some(o) if !is_core_owner(o) => {
+                                    constants.singleton_aliased_methods.insert((o.clone(), target_name));
+                                }
+                                _ => {
+                                    constants.global_aliased_methods.insert(target_name);
+                                }
+                            }
+                        } else if let Some(sc) = in_singleton {
+                            if on_self(&sc.expression()) {
+                                match owner {
+                                    Some(o) if !is_core_owner(o) => {
+                                        constants.singleton_aliased_methods.insert((o.clone(), target_name));
+                                    }
+                                    _ => {
+                                        constants.global_aliased_methods.insert(target_name);
+                                    }
+                                }
+                            } else if let Some(path) = EnumConstants::path(&sc.expression()) {
+                                let last = path.rsplit("::").next().unwrap_or(&path);
+                                if is_core_owner(last) {
+                                    constants.global_aliased_methods.insert(target_name);
+                                } else {
+                                    constants.singleton_aliased_methods.insert((last.to_string(), target_name));
+                                }
+                            } else {
+                                constants.global_aliased_methods.insert(target_name);
+                            }
+                        } else {
+                            // Instance-method table of the enclosing class/module:
+                            // only core classes sit on a module/class singleton's
+                            // ancestor chain; unrelated non-core instance tables do not.
+                            if owner.as_deref().is_none_or(is_core_owner) {
+                                constants.global_aliased_methods.insert(target_name);
+                            }
+                        }
+                    } else if let Some(r) = receiver {
+                        match EnumConstants::path(&r) {
+                            Some(path) => {
+                                let last = path.rsplit("::").next().unwrap_or(&path);
+                                if is_core_owner(last) {
+                                    constants.global_aliased_methods.insert(target_name);
+                                } else if is_singleton_op {
+                                    constants.singleton_aliased_methods.insert((last.to_string(), target_name));
+                                }
+                            }
+                            None => {
+                                // Unknown receiver (e.g. `Operation.singleton_class.alias_method`
+                                // or `x.alias_method`): conservatively record globally.
+                                constants.global_aliased_methods.insert(target_name);
+                            }
+                        }
+                    }
+                };
                 if let Some(alias) = node.as_alias_method_node() {
                     if let [.., Node::SingletonClassNode { .. }, Node::StatementsNode { .. }] = self.parents.as_slice()
                         && let Some(owner) = &owner
@@ -245,7 +321,7 @@ impl EnumConstants {
                         constants.open_singletons.insert(owner.clone());
                     }
                     if let Some(name) = symbol_value(&alias.new_name()) {
-                        constants.aliased_methods.insert(name);
+                        record_alias_or_define("alias", name, None, &owner, in_eval, in_singleton_class.as_ref(), constants);
                     } else {
                         mark_guarded_target(None, &owner, in_eval, constants);
                     }
@@ -283,7 +359,7 @@ impl EnumConstants {
                 }
                 if matches!(method.as_str(), "alias_method" | "define_method" | "define_singleton_method") {
                     if let Some(name) = args.first().and_then(symbol_or_string_value) {
-                        constants.aliased_methods.insert(name);
+                        record_alias_or_define(&method, name, call.receiver(), &owner, in_eval, in_singleton_class.as_ref(), constants);
                     } else {
                         mark_guarded_target(call.receiver(), &owner, in_eval, constants);
                     }

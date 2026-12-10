@@ -154,9 +154,14 @@ pub(in crate::ingest) struct EnumConstants {
     /// `(full owner path, method)` for plain `def self.m` / `class << self;
     /// def m` in input sources, used to confirm guarded `send` targets.
     full_singleton_methods: crate::det::HashSet<(String, String)>,
-    /// Method names defined or redirected via `alias`, `alias_method`,
-    /// `define_method`, or `define_singleton_method` anywhere.
-    aliased_methods: crate::det::HashSet<String>,
+    /// Method names aliased or dynamically defined on core classes
+    /// (`Object`, `Module`, `Class`, `Kernel`, `BasicObject`), inside `*_eval`,
+    /// at top level, or on an unidentifiable receiver.
+    global_aliased_methods: crate::det::HashSet<String>,
+    /// `(owner's last segment, method)` for `alias`, `alias_method`,
+    /// `define_method`, or `define_singleton_method` targeting an identifiable
+    /// owner's singleton method table.
+    singleton_aliased_methods: crate::det::HashSet<(String, String)>,
     /// Owners (last segment) whose singleton method table may be altered
     /// outside plain input `def self.…` declarations (`extend`, `remove_method`,
     /// `undef_method`, dynamic `alias_method`/`define_method`, or non-input

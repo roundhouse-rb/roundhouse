@@ -300,17 +300,32 @@ impl EnumConstants {
             }
         }
         let Some(Some(table)) = self.owner_consts.get(owner) else { return false };
+        if !table.frozen_lists.contains(list) {
+            return false;
+        }
         let Some(values) = table.lists.get(list) else { return false };
+        // Close `owner`'s last segment across `snapshot_aliases` (plus
+        // superclasses already verified above) when checking owner-scoped
+        // singleton aliases.
+        let mut owner_names = crate::det::HashSet::default();
+        for seg in owner.split("::") {
+            owner_names.insert(seg.to_string());
+        }
+        super::super::ConstTaint::close_aliases(&mut owner_names, &self.snapshot_aliases);
         values.iter().all(|value| match value {
             // Only immutable Symbols guarantee dispatch identity: `Symbol#==`
             // matches only the identical Symbol (immune to `DispatchName#==`/
             // `#to_str` spoofing and aliased String mutation). Each target must
             // also be an unaliased plain singleton method of `owner`.
             Literal::Sym { value } => {
-                super::super::guarded_send_name_is_safe(value.as_str())
+                let name = value.as_str();
+                super::super::guarded_send_name_is_safe(name)
                     && self.full_singleton_methods.contains(&(owner.to_string(), value.to_string()))
-                    && !self.uncertain_singleton_methods.contains(value.as_str())
-                    && !self.aliased_methods.contains(value.as_str())
+                    && !self.uncertain_singleton_methods.contains(name)
+                    && !self.global_aliased_methods.contains(name)
+                    && !owner_names
+                        .iter()
+                        .any(|o| self.singleton_aliased_methods.contains(&(o.clone(), value.to_string())))
             }
             _ => false,
         })

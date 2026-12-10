@@ -442,8 +442,10 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name, _payload) = nil\n\n  class << self\n    alias_method :tool, :const_set\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
         // Guard target not defined as a plain singleton method on the owner.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[missing].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n",
-        // Instance `def` with an alias to `eval` is not a singleton guarded dispatch.
-        "class Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  alias_method :tool, :eval\n\n  def run(kind, code)\n    return unless KINDS.include?(kind)\n    send(kind, code)\n  end\nend\n",
+        // Unfrozen guard array can be mutated when passed as a call argument.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool]\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\n\n  def self.tool(payload) = payload\nend\n",
+        // Guarded dispatch result feeding a reflective call (when `tool` returns `self`).
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool = self\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind).const_get(:MODES) << \"c\"\n  end\nend\n",
         // The name changes after the guard.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    kind = payload\n    send(kind, payload)\n  end\nend\n",
         // The name is handed to another method.
@@ -466,6 +468,21 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     for operation in unguarded {
         assert!(!folds(operation, None), "{operation}");
     }
+
+    // Isolate the singleton-only dispatch gate: two identical classes with
+    // both `def self.tool` and `def tool` (no aliases); only `def self.run` folds.
+    let singleton_class_run = "class Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n  def tool(payload) = payload\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
+    let instance_class_run = "class Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n  def tool(payload) = payload\n\n  def run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
+    assert!(folds(singleton_class_run, None));
+    assert!(!folds(instance_class_run, None));
+
+    // Frozen guard list aliased through another frozen constant stays eligible.
+    let frozen_alias = "module Operation\n  MODES = %w[a b].freeze\n  BASE = %i[tool form].freeze\n  KINDS = BASE\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\n\n  def self.tool(p) = p\n  def self.form(p) = p\nend\n";
+    assert!(folds(frozen_alias, None));
+
+    // Caller chaining reflection on `Operation.run(:tool)` also keeps reflection.
+    let returns_self = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool = self\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind)\n  end\nend\n";
+    assert!(!folds(returns_self, Some("class Caller\n  def self.go = Operation.run(:tool).const_get(:MODES) << \"c\"\nend\n")));
     // Immutable Symbol guard lists stay eligible even across blocks or trailing calls.
     let sym_in_block = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payloads)\n    return unless KINDS.include?(kind)\n    payloads.each { |p| send(kind, p.to_s) }\n  end\n\n  def self.tool(p) = p\n  def self.form(p) = p\nend\n";
     assert!(folds(sym_in_block, None), "{sym_in_block}");
@@ -486,8 +503,9 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         );
     }
 
-    // Unrelated concerns/aliases on other classes keep the ordinary unaliased dispatch eligible.
-    let unrelated = "module UnrelatedConcern\n  extend ActiveSupport::Concern\n  def bar = 1\n  alias_method :other_helper, :bar\nend\n";
+    // Unrelated concerns and instance-table aliases (even sharing the same
+    // method name `:tool`) on other classes keep `Operation.tool` eligible.
+    let unrelated = "module UnrelatedConcern\n  extend ActiveSupport::Concern\n  def bar = 1\n  alias_method :tool, :bar\nend\n";
     assert!(folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(unrelated)));
 
     // Consumed controller aliasing `:tool` to `:const_set` after initial
@@ -585,5 +603,27 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     assert!(
         !gaps_overridden.iter().any(|g| g.contains("widget.rb")),
         "mutating overridden outer with_options constant must not raise a gap: {gaps_overridden:?}"
+    );
+
+    // Ignored validation options (e.g. `presence: { with: Operation::MODES }`)
+    // do not consume the constant during lowering, so mutating `MODES` later
+    // must not falsely abort validation recheck.
+    let ignored_opt_model = "class Widget < ApplicationRecord\n  validates :kind, presence: { with: Operation::MODES }\nend\n";
+    let (app_ignored, gaps_ignored) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", ignored_opt_model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation::MODES << \"c\"\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        matches!(rules(&app_ignored, "Widget", "kind").as_slice(), [ValidationRule::Presence { .. }]),
+        "expected presence validation to remain lowered: {:?} {gaps_ignored:?}",
+        rules(&app_ignored, "Widget", "kind")
+    );
+    assert!(
+        !gaps_ignored.iter().any(|g| g.contains("widget.rb")),
+        "mutating constant ignored by presence validator must not raise a gap: {gaps_ignored:?}"
     );
 }

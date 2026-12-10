@@ -1793,13 +1793,87 @@ fn enum_mapping_error(file: &str, column: &str) -> IngestError {
     }
 }
 
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub(super) enum ValidationDepKey {
+    Derived((usize, usize), Span),
+    Imported((usize, usize), String),
+}
+
+/// Replay validation lowering silently for one call to find which imported
+/// constants it actually consumes, without leaking diagnostics or survey gaps.
+fn record_consumed_validation_imports(
+    call: &ruby_prism::CallNode<'_>,
+    orig: (usize, usize),
+    file: &str,
+    table: &ClassConsts,
+    constants: &EnumConstants,
+    owners: &[String],
+    uses: &mut crate::det::HashMap<ValidationDepKey, Vec<Literal>>,
+) {
+    if call.receiver().is_some() {
+        return;
+    }
+    let mark = super::survey::mark();
+    let warned = super::prism::mark();
+    table.consumed_imports.borrow_mut().clear();
+    if let Some(source) = validations::validates_of_as_validates(call, file) {
+        let parsed = super::prism::parse_silent(source.as_bytes());
+        let program = parsed.node();
+        if parsed.errors().next().is_none()
+            && let Some(rewritten) = program
+                .as_program_node()
+                .and_then(|p| p.statements().body().iter().next())
+                .and_then(|stmt| stmt.as_call_node())
+        {
+            let _ = parse_validates_call(&rewritten, file, ValidatesKind::Map, table);
+        }
+    } else {
+        let name = constant_id_str(&call.name());
+        let kind = match name {
+            "validates" => Some(ValidatesKind::Map),
+            "validates_numericality_of" => Some(ValidatesKind::Numericality),
+            "validates_inclusion_of" => Some(ValidatesKind::Inclusion),
+            "validates_exclusion_of" => Some(ValidatesKind::Exclusion),
+            "validates_format_of" => Some(ValidatesKind::Format),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let _ = parse_validates_call(call, file, kind, table);
+        } else if name == "validate"
+            && let Some(args) = call.arguments()
+        {
+            for arg in args.arguments().iter() {
+                let elements = arg
+                    .as_keyword_hash_node()
+                    .map(|h| h.elements())
+                    .or_else(|| arg.as_hash_node().map(|h| h.elements()));
+                let Some(elements) = elements else { continue };
+                for el in elements.iter() {
+                    if let Some(assoc) = el.as_assoc_node()
+                        && symbol_value(&assoc.key()).as_deref() == Some("prepend")
+                    {
+                        let _ = table.truthiness(&assoc.value());
+                    }
+                }
+            }
+        }
+    }
+    super::survey::rewind(mark);
+    super::prism::rewind(warned);
+    for key in table.consumed_imports.borrow().iter() {
+        if let Some(values) = table.imported_validation_value_by_key(key, constants, owners) {
+            uses.insert(ValidationDepKey::Imported(orig, key.clone()), values);
+        }
+    }
+}
+
 /// Re-ingesting models would duplicate diagnostics, so read their retained
 /// source when consumed method overrides may invalidate a folded set.
 fn folded_enum_validation_lists(
     model: &Model,
     source: &crate::span::SourceFile,
     constants: &EnumConstants,
-) -> crate::det::HashMap<((usize, usize), Span), Vec<Literal>> {
+) -> crate::det::HashMap<ValidationDepKey, Vec<Literal>> {
     let validations: Vec<_> = model.body.iter().filter_map(|item| match item {
         ModelBodyItem::Validation { span, .. } if !span.is_synthetic() && span.file == model.span.file => {
             Some((span.start as usize, span.end as usize))
@@ -1820,24 +1894,19 @@ fn folded_enum_validation_lists(
     table.import(&stmts, constants, &owners);
     struct Reads<'a> {
         table: &'a ClassConsts,
-        constants: &'a EnumConstants,
-        owners: &'a [String],
         validations: &'a [(usize, usize)],
         file: crate::span::FileId,
         origin: (usize, usize),
         inside: bool,
-        uses: &'a mut crate::det::HashMap<((usize, usize), Span), Vec<Literal>>,
+        uses: &'a mut crate::det::HashMap<ValidationDepKey, Vec<Literal>>,
     }
     impl Reads<'_> {
         fn record(&mut self, node: &Node<'_>) {
             if self.inside
-                && let Some(values) = self
-                    .table
-                    .derived_enum_list(node)
-                    .or_else(|| self.table.imported_validation_value(node, self.constants, self.owners))
+                && let Some(values) = self.table.derived_enum_list(node)
             {
                 self.uses.insert(
-                    (
+                    ValidationDepKey::Derived(
                         self.origin,
                         Span {
                             file: self.file,
@@ -1867,8 +1936,6 @@ fn folded_enum_validation_lists(
     }
     let mut reads = Reads {
         table: &table,
-        constants,
-        owners: &owners,
         validations: &validations,
         file: model.span.file,
         origin: (0, 0),
@@ -1889,12 +1956,37 @@ fn folded_enum_validation_lists(
                     reads.inside = true;
                     ruby_prism::Visit::visit(&mut reads, merged_node);
                     reads.inside = false;
+                    if let Some(merged_call) = merged_node.as_call_node() {
+                        record_consumed_validation_imports(
+                            &merged_call,
+                            orig,
+                            &source.path,
+                            &table,
+                            constants,
+                            &owners,
+                            reads.uses,
+                        );
+                    }
                 }
             });
             continue;
         }
         reads.origin = (0, 0);
         ruby_prism::Visit::visit(&mut reads, stmt);
+        if let Some(call) = stmt.as_call_node() {
+            let orig = (call.location().start_offset(), call.location().end_offset());
+            if validations.contains(&orig) {
+                record_consumed_validation_imports(
+                    &call,
+                    orig,
+                    &source.path,
+                    &table,
+                    constants,
+                    &owners,
+                    reads.uses,
+                );
+            }
+        }
     }
     uses
 }
@@ -2434,27 +2526,23 @@ pub(super) fn send_guarded_by_constant_list(
             // Compare full `(start, end)` spans so chained calls sharing a
             // start offset (`send(kind, …).send(:eval, …)`) are distinguished.
             let loc = (node.location().start_offset(), node.location().end_offset());
-            // Calls that can read or rewrite locals in this frame without an
-            // AST write node (`binding`, `eval`, string `*_eval`,
-            // `local_variable_set`, or dynamic dispatch / method lookup that
-            // can reach them on `self`, `Kernel`, procs, etc.), regardless of
-            // receiver.
+            // Calls that can rewrite locals without an AST write node OR
+            // reflect on a receiver returned by the guarded dispatch (e.g.
+            // `send(kind).const_get(:MODES) << "c"` when `tool` returns `self`).
+            let call_name = constant_id_str(&node.name());
             if loc != self.call
-                && matches!(
-                    constant_id_str(&node.name()).as_ref(),
-                    "binding"
-                        | "eval"
-                        | "instance_eval"
-                        | "class_eval"
-                        | "module_eval"
-                        | "local_variable_set"
-                        | "send"
-                        | "__send__"
-                        | "public_send"
-                        | "method"
-                        | "public_method"
-                        | "singleton_method"
-                )
+                && (REFLECTION_METHODS.contains(&call_name.as_ref())
+                    || matches!(
+                        call_name.as_ref(),
+                        "binding"
+                            | "eval"
+                            | "local_variable_set"
+                            | "method"
+                            | "public_method"
+                            | "singleton_method"
+                            | "singleton_class"
+                            | "define_singleton_method"
+                    ))
             {
                 self.bad = true;
             }
@@ -3031,6 +3119,9 @@ pub(super) struct ClassConsts {
     /// alias of another folded list: the literals with their kind kept
     /// (a Symbol is not a String), for `inclusion: { in: NAME }`.
     lists: crate::det::HashMap<String, Vec<Literal>>,
+    /// Subset of `lists` whose array object is proven frozen (written with
+    /// `.freeze` or aliased from another frozen list constant).
+    pub(super) frozen_lists: crate::det::HashSet<String>,
     /// Every constant, module, or class name the body itself defines,
     /// folded or not — anything an unqualified constant path's first
     /// segment could resolve to before Ruby reaches the top level.
@@ -3077,6 +3168,8 @@ pub(super) struct ClassConsts {
     /// post-load recheck (`validate_consumed_sources`) detects when a
     /// consumed source invalidates a folded cross-class validation constant.
     imported_keys: crate::det::HashSet<String>,
+    /// Imported keys actually read by lookup methods during validation lowering.
+    consumed_imports: std::cell::RefCell<crate::det::HashSet<String>>,
 }
 
 /// The operators [`ClassConsts::int_expr`] folds.
@@ -3142,6 +3235,9 @@ impl ClassConsts {
                 out.regexes.insert(name.clone(), re);
             }
             if let Some(list) = list {
+                if out.is_frozen_list(&value) {
+                    out.frozen_lists.insert(name.clone());
+                }
                 out.lists.insert(name.clone(), list);
             }
             if let Some(keys) = keys {
@@ -3158,6 +3254,28 @@ impl ClassConsts {
             }
         }
         out
+    }
+
+    fn note_import(&self, key: &str) {
+        if self.imported_keys.contains(key) {
+            self.consumed_imports.borrow_mut().insert(key.to_string());
+        }
+    }
+
+    /// Whether `node` evaluates to an explicitly frozen array: a `.freeze`
+    /// call (no arguments/block) on a foldable list, or an alias to another
+    /// list constant already proven frozen (through parentheses).
+    fn is_frozen_list(&self, node: &Node<'_>) -> bool {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.is_frozen_list(&inner);
+        }
+        if let Some(call) = node.as_call_node() {
+            return constant_id_str(&call.name()) == "freeze"
+                && call.arguments().is_none()
+                && call.block().is_none()
+                && call.receiver().is_some_and(|r| self.list(&r).is_some());
+        }
+        const_key(node).is_some_and(|key| self.frozen_lists.contains(&key))
     }
 
     /// A list of literals the class body can fold: an array literal
@@ -3183,7 +3301,11 @@ impl ClassConsts {
             return None;
         }
         if let Some(key) = const_key(node) {
-            return self.lists.get(&key).cloned();
+            if let Some(list) = self.lists.get(&key) {
+                self.note_import(&key);
+                return Some(list.clone());
+            }
+            return None;
         }
         node.as_array_node()?
             .elements()
@@ -3224,7 +3346,11 @@ impl ClassConsts {
             return None;
         }
         if let Some(key) = const_key(node) {
-            return self.hash_keys.get(&key).cloned();
+            if let Some(keys) = self.hash_keys.get(&key) {
+                self.note_import(&key);
+                return Some(keys.clone());
+            }
+            return None;
         }
         let mut keys: Vec<Literal> = Vec::new();
         for element in node.as_hash_node()?.elements().iter() {
@@ -3289,7 +3415,11 @@ impl ClassConsts {
             return self.regexp_union(&call).map(|pattern| (pattern, String::new()));
         }
         if let Some(key) = const_key(node) {
-            return self.regexes.get(&key).cloned();
+            if let Some(re) = self.regexes.get(&key) {
+                self.note_import(&key);
+                return Some(re.clone());
+            }
+            return None;
         }
         if node.as_regular_expression_node().is_some() {
             return super::util::regexp_literal_flags(node);
@@ -3359,6 +3489,7 @@ impl ClassConsts {
         self.labels.extend(other.labels);
         self.regexes.extend(other.regexes);
         self.lists.extend(other.lists);
+        self.frozen_lists.extend(other.frozen_lists);
         self.hash_keys.extend(other.hash_keys);
         self.integers.extend(other.integers);
         self.from_union.extend(other.from_union);
@@ -3492,38 +3623,34 @@ impl ClassConsts {
         self.enum_key_lists.get(&(node.location().start_offset(), node.location().end_offset())).cloned()
     }
 
-    fn imported_validation_value(
+    fn imported_validation_value_by_key(
         &self,
-        node: &Node<'_>,
+        key: &str,
         constants: &enum_constants::EnumConstants,
         owners: &[String],
     ) -> Option<Vec<Literal>> {
-        if let Some(inner) = single_parenthesized(node) {
-            return self.imported_validation_value(&inner, constants, owners);
-        }
-        let key = const_key(node)?;
-        if !self.imported_keys.contains(&key) || !constants.snapshot_constant_is_stable(&key, owners) {
+        if !self.imported_keys.contains(key) || !constants.snapshot_constant_is_stable(key, owners) {
             return None;
         }
-        if let Some(list) = self.lists.get(&key) {
+        if let Some(list) = self.lists.get(key) {
             return Some(list.clone());
         }
-        if let Some(keys) = self.hash_keys.get(&key) {
+        if let Some(keys) = self.hash_keys.get(key) {
             return Some(keys.clone());
         }
-        if let Some(lit) = self.scalars.get(&key) {
+        if let Some(lit) = self.scalars.get(key) {
             return Some(vec![lit.clone()]);
         }
-        if let Some((pat, flags)) = self.regexes.get(&key) {
+        if let Some((pat, flags)) = self.regexes.get(key) {
             return Some(vec![
                 Literal::Str { value: pat.clone() },
                 Literal::Str { value: flags.clone() },
             ]);
         }
-        if let Some(n) = self.integers.get(&key) {
+        if let Some(n) = self.integers.get(key) {
             return Some(vec![Literal::Str { value: n.to_string() }]);
         }
-        self.truth_values.get(&key).map(|b| vec![Literal::Bool { value: *b }])
+        self.truth_values.get(key).map(|b| vec![Literal::Bool { value: *b }])
     }
 
     /// `/pattern#{CONST}pattern/flags` — folds when the embedded part
@@ -3602,7 +3729,11 @@ impl ClassConsts {
             return self.truthiness(&inner);
         }
         if let Some(key) = const_key(node) {
-            return self.truth_values.get(&key).copied();
+            if let Some(&b) = self.truth_values.get(&key) {
+                self.note_import(&key);
+                return Some(b);
+            }
+            return None;
         }
         if let Some(value) = list_atom(node) {
             return Some(!matches!(value, Literal::Nil | Literal::Bool { value: false }));
@@ -3657,7 +3788,11 @@ impl ClassConsts {
             return Some(Literal::Int { value: super::util::integer_i64(&i.value())? });
         }
         if let Some(key) = const_key(node) {
-            return self.scalars.get(&key).cloned();
+            if let Some(lit) = self.scalars.get(&key) {
+                self.note_import(&key);
+                return Some(lit.clone());
+            }
+            return None;
         }
         None
     }
@@ -3681,7 +3816,11 @@ impl ClassConsts {
             return super::util::integer_value(node).map(i128::from);
         }
         if let Some(key) = const_key(node) {
-            return self.integers.get(&key).copied();
+            if let Some(&n) = self.integers.get(&key) {
+                self.note_import(&key);
+                return Some(n);
+            }
+            return None;
         }
         let call = node.as_call_node()?;
         if call.block().is_some() {

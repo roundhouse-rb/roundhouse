@@ -2412,14 +2412,16 @@ pub(super) fn send_guarded_by_constant_list(
     let first = call.arguments()?.arguments().iter().next()?;
     let first_read = first.as_local_variable_read_node()?;
     let var = constant_id_str(&first_read.name()).to_string();
-    // The innermost `def`, directly in a class or module body (a
-    // singleton class has a lookup of its own).
+    // The innermost `def`, directly in a `module` body: Ruby forbids
+    // subclassing a module (so `def self.…` cannot execute with a subclass as
+    // `self`, unlike a `class` whose descendants can override singleton
+    // methods), and a singleton class has a constant lookup of its own.
     let at = parents.iter().rposition(|p| p.as_def_node().is_some())?;
     let owner_node = parents[..at]
         .iter()
         .rev()
         .find(|p| matches!(p, Node::ClassNode { .. } | Node::ModuleNode { .. } | Node::SingletonClassNode { .. }))?;
-    if owner_node.as_singleton_class_node().is_some() {
+    if owner_node.as_module_node().is_none() {
         return None;
     }
     // The dispatch must share `self` with the `def` and read the `def`'s own
@@ -2439,9 +2441,9 @@ pub(super) fn send_guarded_by_constant_list(
         return None;
     }
     let def = parents[at].as_def_node()?;
-    // Only a singleton `def self.…` directly on the owner module/class: an
-    // instance `def` dispatches on instances (including arbitrary subclasses)
-    // whose method table is not the owner's singleton methods.
+    // Only a singleton `def self.…` directly on the owner module: an instance
+    // `def` dispatches on including classes/instances rather than the module's
+    // own singleton methods.
     if !def.receiver().is_some_and(|r| r.as_self_node().is_some()) {
         return None;
     }

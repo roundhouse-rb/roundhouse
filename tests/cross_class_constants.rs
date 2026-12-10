@@ -469,12 +469,19 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         assert!(!folds(operation, None), "{operation}");
     }
 
-    // Isolate the singleton-only dispatch gate: two identical classes with
+    // Isolate the singleton-only dispatch gate: two identical modules with
     // both `def self.tool` and `def tool` (no aliases); only `def self.run` folds.
-    let singleton_class_run = "class Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n  def tool(payload) = payload\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
-    let instance_class_run = "class Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n  def tool(payload) = payload\n\n  def run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
-    assert!(folds(singleton_class_run, None));
-    assert!(!folds(instance_class_run, None));
+    let singleton_module_run = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n  def tool(payload) = payload\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
+    let instance_module_run = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n  def tool(payload) = payload\n\n  def run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
+    assert!(folds(singleton_module_run, None));
+    assert!(!folds(instance_module_run, None));
+
+    // A class's `def self.run` can execute with a subclass as `self`, letting
+    // a descendant override `self.tool` and mutate inherited mutable constants.
+    let subclassable_class = "class Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name) = []\n\n  def self.run(kind, name)\n    return unless KINDS.include?(kind)\n    send(kind, name) << \"c\"\n  end\nend\n";
+    let child_override = "class Child < Operation\n  def self.tool(name) = const_get(name)\nend\n";
+    assert!(!folds(subclassable_class, Some(child_override)));
+    assert!(!folds(subclassable_class, None));
 
     // Frozen guard list aliased through another frozen constant stays eligible.
     let frozen_alias = "module Operation\n  MODES = %w[a b].freeze\n  BASE = %i[tool form].freeze\n  KINDS = BASE\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\n\n  def self.tool(p) = p\n  def self.form(p) = p\nend\n";

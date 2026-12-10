@@ -462,6 +462,11 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         // Non-direct conditional redefinition replacing an earlier safe direct target.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name, _payload) = nil\n\n  if true\n    def self.tool(name, payload)\n      Helper.replace(self, name, payload)\n    end\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  class << self\n    def tool(_name, _payload) = nil\n    if true\n      def tool(name, payload)\n        Helper.replace(self, name, payload)\n      end\n    end\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // Indexed compound write mutating a mutable constant in target or dispatcher.
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool\n    MODES[0] += \"c\"\n  end\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool = nil\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    MODES[0] += \"c\"\n    send(kind)\n  end\nend\n",
+        // Overriding the selected dispatch method (`public_send` / `send`) on the owner.
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool(_x) = nil\n  def self.public_send(_kind, x)\n    MODES.each { |mode| mode.replace(x) }\n  end\n\n  def self.run(kind, x)\n    return unless KINDS.include?(kind)\n    public_send(kind, x)\n  end\nend\n",
         // The name changes after the guard.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    kind = payload\n    send(kind, payload)\n  end\nend\n",
         // The name is handed to another method.
@@ -547,6 +552,8 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "class Module\n  def helper(name, payload) = const_set(name, payload)\nend\n",
         // Reopening the owner through a constant alias with an unsafe target definition.
         "Alias = Operation\nmodule Alias\n  def self.tool(name, payload) = Helper.replace(self, name, payload)\nend\n",
+        // Overriding `send` on a core ancestor (`Object` / `Module`).
+        "class Object\n  def send(_kind, *_args) = nil\nend\n",
     ] {
         assert!(
             !folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(extra_attack)),
@@ -558,6 +565,37 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     // unrelated `include?` methods on user classes keep `Operation.tool` eligible.
     let unrelated = "module UnrelatedConcern\n  extend ActiveSupport::Concern\n  def bar = 1\n  alias_method :tool, :bar\nend\nclass CustomSet\n  def include?(_) = true\nend\n";
     assert!(folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(unrelated)));
+
+    // `def self.tool` inside `class << self` defines on `Operation.singleton_class`,
+    // leaving `Operation.tool` untouched and still eligible.
+    let metaclass_method = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n\n  class << self\n    def self.tool = :singleton_class_only\n  end\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
+    assert!(folds(metaclass_method, None));
+
+    // A non-nested `def self.helper` in a boot file keeps `Operation` folding,
+    // while a callable-nested `def self.tool` in a boot file can be bound onto
+    // `Operation` and must invalidate `Operation.tool`.
+    let (app_boot_ok, gaps_boot_ok) = ingest(&[
+        ("app/models/operation.rb", &guarded("return unless KINDS.include?(kind)", "%i[tool form]")),
+        ("app/models/widget.rb", model),
+        ("config/initializers/setup.rb", "module Setup\n  def self.helper = 1\nend\n"),
+    ]);
+    assert!(
+        !rules(&app_boot_ok, "Widget", "kind").is_empty() && !gaps_boot_ok.iter().any(|g| g.contains("widget.rb")),
+        "expected non-nested boot def self.helper to keep Operation folding: {gaps_boot_ok:?}"
+    );
+    let (app_boot_nested, gaps_boot_nested) = ingest(&[
+        ("app/models/operation.rb", &guarded("return unless KINDS.include?(kind)", "%i[tool form]")),
+        ("app/models/widget.rb", model),
+        (
+            "config/initializers/installer.rb",
+            "module Installer\n  def install\n    def self.tool(_p) = []\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        rules(&app_boot_nested, "Widget", "kind").is_empty()
+            && gaps_boot_nested.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")),
+        "expected boot callable-nested def self.tool to invalidate guarded send: {gaps_boot_nested:?}"
+    );
 
     // Consumed controller aliasing `:tool` to `:const_set` after initial
     // settlement must invalidate the folded validation list.

@@ -2418,6 +2418,18 @@ pub(super) fn guarded_target_body_is_safe(def: &ruby_prism::DefNode<'_>) -> bool
             }
             ruby_prism::visit_call_operator_write_node(self, node);
         }
+        fn visit_index_operator_write_node(&mut self, _node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_index_or_write_node(&mut self, _node: &ruby_prism::IndexOrWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_index_and_write_node(&mut self, _node: &ruby_prism::IndexAndWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_index_target_node(&mut self, _node: &ruby_prism::IndexTargetNode<'pr>) {
+            self.unsafe_body = true;
+        }
         fn visit_x_string_node(&mut self, _node: &ruby_prism::XStringNode<'pr>) {
             self.unsafe_body = true;
         }
@@ -2497,8 +2509,9 @@ pub(super) fn guarded_target_body_is_safe(def: &ruby_prism::DefNode<'_>) -> bool
 pub(super) fn send_guarded_by_constant_list(
     call: &ruby_prism::CallNode<'_>,
     parents: &[Node<'_>],
-) -> Option<String> {
-    if !matches!(constant_id_str(&call.name()).as_ref(), "send" | "__send__" | "public_send") {
+) -> Option<(String, String)> {
+    let dispatch_method = constant_id_str(&call.name()).to_string();
+    if !matches!(dispatch_method.as_str(), "send" | "__send__" | "public_send") {
         return None;
     }
     if call.receiver().is_some_and(|r| r.as_self_node().is_none()) || call.block().is_some() {
@@ -2657,6 +2670,18 @@ pub(super) fn send_guarded_by_constant_list(
             }
             ruby_prism::visit_call_operator_write_node(self, node);
         }
+        fn visit_index_operator_write_node(&mut self, _node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_index_or_write_node(&mut self, _node: &ruby_prism::IndexOrWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_index_and_write_node(&mut self, _node: &ruby_prism::IndexAndWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_index_target_node(&mut self, _node: &ruby_prism::IndexTargetNode<'pr>) {
+            self.bad = true;
+        }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             // Compare full `(start, end)` spans so chained calls sharing a
             // start offset (`send(kind, …).send(:eval, …)`) are distinguished.
@@ -2739,7 +2764,7 @@ pub(super) fn send_guarded_by_constant_list(
         ruby_prism::Visit::visit(&mut uses, &params.as_node());
     }
     ruby_prism::Visit::visit(&mut uses, &body);
-    (!uses.bad).then_some(constant)
+    (!uses.bad).then_some((constant, dispatch_method))
 }
 
 /// Keyword `return …` under `unless LIST.include?(var)` (or `member?`), or
@@ -3149,6 +3174,78 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
             }
         }
         ruby_prism::visit_call_node(self, node);
+    }
+    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_index_operator_write_node(self, node);
+    }
+    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_index_or_write_node(self, node);
+    }
+    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_index_and_write_node(self, node);
+    }
+    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
+        let recv = node.receiver();
+        if !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_index_target_node(self, node);
+    }
+    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_call_operator_write_node(self, node);
+    }
+    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_call_or_write_node(self, node);
+    }
+    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_call_and_write_node(self, node);
+    }
+    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
+        let recv = node.receiver();
+        if !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_call_target_node(self, node);
     }
     fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
         self.escape(&node.value());

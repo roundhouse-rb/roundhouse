@@ -63,8 +63,12 @@ impl EnumConstants {
             /// [`EnumConstants::finish`] instead of reflecting on the owner now.
             fn defer_guarded_send(&mut self, call: &ruby_prism::CallNode<'_>) -> bool {
                 let Some(owner) = self.nesting.last() else { return false };
-                let Some(list) = super::super::send_guarded_by_constant_list(call, &self.parents) else { return false };
-                self.constants.guarded_sends.push((owner.clone(), list));
+                let Some((list, dispatch_method)) =
+                    super::super::send_guarded_by_constant_list(call, &self.parents)
+                else {
+                    return false;
+                };
+                self.constants.guarded_sends.push((owner.clone(), list, dispatch_method));
                 true
             }
 
@@ -155,6 +159,9 @@ impl EnumConstants {
                 let is_guard_predicate_method = |name: &str| {
                     matches!(name, "include?" | "member?" | "exclude?" | "==" | "eql?" | "freeze")
                 };
+                let is_dispatch_method = |name: &str| {
+                    matches!(name, "send" | "__send__" | "public_send")
+                };
                 let mark_guarded_target = |receiver: Option<Node<'_>>,
                                            owner: &Option<String>,
                                            in_eval: bool,
@@ -208,12 +215,16 @@ impl EnumConstants {
                 });
                 if let Some(def) = node.as_def_node() {
                     let method = constant_id_str(&def.name()).to_string();
-                    if is_guard_predicate_method(&method)
+                    if (is_guard_predicate_method(&method)
                         && (in_eval
                             || (def.receiver().is_none()
                                 && owner
                                     .as_deref()
-                                    .is_none_or(|o| is_guard_predicate_owner(o) || is_core_owner(o))))
+                                    .is_none_or(|o| is_guard_predicate_owner(o) || is_core_owner(o)))))
+                        || (is_dispatch_method(&method)
+                            && (in_eval
+                                || (def.receiver().is_none()
+                                    && owner.as_deref().is_none_or(is_core_owner))))
                     {
                         constants.guard_predicate_overridden = true;
                     }
@@ -236,7 +247,16 @@ impl EnumConstants {
                         .take_while(|p| !matches!(p, Node::ClassNode { .. } | Node::ModuleNode { .. }))
                         .any(|p| matches!(p, Node::DefNode { .. } | Node::BlockNode { .. } | Node::LambdaNode { .. }));
                     match (def.receiver(), &singleton, &owner) {
-                        (Some(receiver), _, Some(owner)) if receiver.as_self_node().is_some() => {
+                        // Inside `class << self`, `def self.m` defines a method on the
+                        // singleton-class object (`Owner.singleton_class.m`), not on
+                        // `Owner` itself — unless nested inside a callable that could
+                        // execute with another receiver.
+                        (Some(receiver), Some(_), _) if receiver.as_self_node().is_some() => {
+                            if nested_in_callable {
+                                constants.uncertain_singleton_methods.insert(method);
+                            }
+                        }
+                        (Some(receiver), None, Some(owner)) if receiver.as_self_node().is_some() => {
                             if matches!(self.kind, SourceKind::Inputs) {
                                 if direct_in_owner
                                     && let Some(full) = &full_owner
@@ -262,10 +282,13 @@ impl EnumConstants {
                                 }
                             } else {
                                 constants.guarded_send_uncertain_owners.insert(owner.clone());
+                                if nested_in_callable {
+                                    constants.uncertain_singleton_methods.insert(method.clone());
+                                }
                             }
                             constants.singleton_methods.insert((owner.clone(), method));
                         }
-                        (Some(receiver), _, None) if receiver.as_self_node().is_some() => {
+                        (Some(receiver), None, None) if receiver.as_self_node().is_some() => {
                             if nested_in_callable {
                                 constants.uncertain_singleton_methods.insert(method);
                             }
@@ -295,6 +318,9 @@ impl EnumConstants {
                                 }
                             } else {
                                 constants.guarded_send_uncertain_owners.insert(owner.clone());
+                                if nested_in_callable {
+                                    constants.uncertain_singleton_methods.insert(method.clone());
+                                }
                             }
                             constants.singleton_methods.insert((owner.clone(), method));
                         }

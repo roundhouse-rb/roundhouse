@@ -162,8 +162,15 @@ impl EnumConstants {
             reflected_closed.extend(self.snapshot_reflected.iter().cloned());
             super::super::ConstTaint::close_aliases(&mut reflected_closed, &self.snapshot_aliases);
             let mut changed = false;
-            for (owner, list) in &self.guarded_sends {
-                if !self.guard_list_is_safe(owner, list, &snapshot_tainted, &uncertain_owners, &reflected_closed) {
+            for (owner, list, dispatch_method) in &self.guarded_sends {
+                if !self.guard_list_is_safe(
+                    owner,
+                    list,
+                    dispatch_method,
+                    &snapshot_tainted,
+                    &uncertain_owners,
+                    &reflected_closed,
+                ) {
                     let last = owner.rsplit("::").next().unwrap_or(owner).to_string();
                     changed |= self.reflected.insert(last.clone());
                     changed |= self.snapshot_reflected.insert(last);
@@ -258,6 +265,7 @@ impl EnumConstants {
         &self,
         owner: &str,
         list: &str,
+        dispatch_method: &str,
         snapshot_tainted: &crate::det::HashSet<String>,
         uncertain_owners: &crate::det::HashSet<String>,
         reflected_closed: &crate::det::HashSet<String>,
@@ -313,6 +321,18 @@ impl EnumConstants {
             owner_names.insert(seg.to_string());
         }
         super::super::ConstTaint::close_aliases(&mut owner_names, &self.snapshot_aliases);
+        // The selected dispatch method (`send`, `__send__`, or `public_send`)
+        // must resolve to Ruby's built-in implementation rather than an override
+        // or alias on `owner` (or any alias of `owner`).
+        if self.uncertain_singleton_methods.contains(dispatch_method)
+            || self.global_aliased_methods.contains(dispatch_method)
+            || owner_names.iter().any(|o| {
+                self.singleton_methods.contains(&(o.clone(), dispatch_method.to_string()))
+                    || self.singleton_aliased_methods.contains(&(o.clone(), dispatch_method.to_string()))
+            })
+        {
+            return false;
+        }
         values.iter().all(|value| match value {
             // Only immutable Symbols guarantee dispatch identity: `Symbol#==`
             // matches only the identical Symbol (immune to `DispatchName#==`/

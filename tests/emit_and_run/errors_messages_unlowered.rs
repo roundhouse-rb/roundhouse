@@ -30,6 +30,7 @@ end
   create_table "memos", force: :cascade do |t|
     t.string "heading"
     t.string "body"
+    t.datetime "updated_at"
   end
 end
 "##)
@@ -62,6 +63,10 @@ fn record_invalid_errors_of_kind_lowers_and_runs_in_emitted_code() {
     rows.to_json(escape: false)
   end
 
+  def self.encode_untyped(value)
+    value.to_json(escape: false)
+  end
+
   def self.encode_nan_hash
     h = { x: Float::NAN, y: 1.5 }
     h.to_json(escape: false)
@@ -71,6 +76,11 @@ fn record_invalid_errors_of_kind_lowers_and_runs_in_emitted_code() {
     h = { at: Time.utc(2026, 1, 2, 3, 4, 5) }
     h.to_json(escape: false)
   end
+
+  def self.update_string_keys_with_touch(memo)
+    memo.update_columns({ "body" => "new!" }.merge(touch: true))
+    memo.update_column("heading", "fresh")
+  end
 end
 "##,
         )
@@ -79,10 +89,21 @@ end
 raise "expected blank, got #{kind.inspect}" unless kind == "blank"
 json = MemoSaver.encode_unescaped
 raise "expected unescaped json, got #{json.inspect}" unless json == '[{"tag":"<b>&</b>"}]'
+untyped_json = MemoSaver.encode_untyped([{ "html" => "<a>&</a>" }])
+raise "expected untyped unescaped json, got #{untyped_json.inspect}" unless untyped_json == '[{"html":"<a>&</a>"}]'
 nan_json = MemoSaver.encode_nan_hash
 raise "expected null for NaN, got #{nan_json.inspect}" unless nan_json == '{"x":null,"y":1.5}'
 time_json = MemoSaver.encode_time_hash
 raise "expected ISO-8601 time json, got #{time_json.inspect}" unless time_json.include?("2026-01-02T03:04:05")
+memo = Memo.create!(heading: "old", body: "init")
+memo.update_columns(updated_at: "2020-01-01 00:00:00")
+MemoSaver.update_string_keys_with_touch(memo)
+raise "expected in-memory string-key body update, got #{memo.body.inspect}" unless memo.body == "new!"
+raise "expected in-memory string-key heading update, got #{memo.heading.inspect}" unless memo.heading == "fresh"
+reloaded = Memo.find(memo.id)
+raise "expected persisted body, got #{reloaded.body.inspect}" unless reloaded.body == "new!"
+raise "expected persisted heading, got #{reloaded.heading.inspect}" unless reloaded.heading == "fresh"
+raise "expected updated_at to be touched, got #{reloaded.updated_at.inspect}" if reloaded.updated_at.to_s.start_with?("2020-01-01")
 puts "record_invalid and to_json(escape: false) passed"
 "##,
         );

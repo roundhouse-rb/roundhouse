@@ -1800,8 +1800,8 @@ module ActiveRecord
     def update_column(name, value)
       _raise_readonly_record_error if readonly?
       _enlist_direct_write
-      self[name] = value
       key = name.to_s
+      self[key.to_sym] = value
       @__write_only = [key]
       begin
         _adapter_update
@@ -1813,7 +1813,9 @@ module ActiveRecord
     end
 
     # `record.update_columns(a: 1, b: 2)` — several attributes at once,
-    # the same way: no validations, no callbacks, no timestamps.
+    # the same way: no validations, no callbacks, no timestamps unless
+    # Rails 8's `touch:` option is passed (`touch: true`, `touch: :col`,
+    # `touch: [:col, time: t]`, or `touch: { time: t }`).
     #
     # Only the named columns are written, and they stop being pending
     # changes, as in Rails; other unsaved changes stay pending.
@@ -1822,9 +1824,51 @@ module ActiveRecord
       _enlist_direct_write
       names = [""]
       names.pop
+      has_touch = false
+      touch_opt = nil
+      columns = self.class.schema_columns
       attributes.each do |name, value|
-        self[name] = value
-        names.push(name.to_s)
+        key = name.to_s
+        if key == "touch" && !columns.include?(:touch)
+          has_touch = true
+          touch_opt = value
+          next
+        end
+        self[key.to_sym] = value
+        names.push(key)
+      end
+      if has_touch && touch_opt
+        touch_time = nil
+        extra_cols = [""]
+        extra_cols.pop
+        if touch_opt.is_a?(Hash)
+          touch_time = touch_opt.key?(:time) ? touch_opt[:time] : touch_opt["time"]
+        elsif touch_opt.is_a?(Array)
+          touch_opt.each do |item|
+            if item.is_a?(Hash)
+              touch_time = item.key?(:time) ? item[:time] : item["time"]
+            else
+              extra_cols.push(item.to_s)
+            end
+          end
+        elsif touch_opt != true
+          extra_cols.push(touch_opt.to_s)
+        end
+        now = touch_time.nil? ? ActiveSupport.db_now : touch_time
+        [:updated_at, :updated_on].each do |ts|
+          ts_name = ts.to_s
+          if columns.include?(ts) && !names.include?(ts_name)
+            self[ts] = now
+            names.push(ts_name)
+          end
+        end
+        extra_cols.each do |col|
+          col_sym = col.to_sym
+          if columns.include?(col_sym) && !names.include?(col)
+            self[col_sym] = now
+            names.push(col)
+          end
+        end
       end
       @__write_only = names
       begin

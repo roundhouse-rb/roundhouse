@@ -70,14 +70,36 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
     let ExprNode::Send { recv, method, args, block, parenthesized } = &mut *expr.node else {
         return;
     };
-    let accepts_args = args.is_empty() || (args.len() == 1 && is_escape_false(&args[0]));
-    if method.as_str() != "to_json" || !accepts_args || block.is_some() {
+    let escape_false = args.len() == 1 && is_escape_false(&args[0]);
+    if method.as_str() != "to_json" || (!args.is_empty() && !escape_false) || block.is_some() {
         return;
     }
-    if !recv
+    let is_hash_or_array = recv
         .as_ref()
-        .is_some_and(|r| matches!(r.ty.as_ref(), Some(Ty::Hash { .. } | Ty::Array { .. })))
-    {
+        .is_some_and(|r| matches!(r.ty.as_ref(), Some(Ty::Hash { .. } | Ty::Array { .. })));
+    if !is_hash_or_array {
+        // An untyped or non-class receiver calling `.to_json(escape: false)`
+        // (e.g. a helper returning an Array whose element type stayed Untyped)
+        // would otherwise miss both `as_json_poro` and this pass and hit
+        // Ruby's `json` gem `to_json(escape: false)` (`ArgumentError: unknown
+        // keyword: escape`). Route it through `ActiveSupport::JSON.encode_without_escape`,
+        // leaving Class/Relation receivers to `as_json_poro` / custom `to_json`.
+        let has_custom_class = recv
+            .as_ref()
+            .and_then(|r| r.ty.as_ref())
+            .is_some_and(holds_custom_class);
+        if escape_false && recv.is_some() && !has_custom_class {
+            let receiver = recv.take().expect("checked above");
+            *recv = Some(Expr::new(
+                span,
+                ExprNode::Const { path: vec![Symbol::from("ActiveSupport"), Symbol::from("JSON")] },
+            ));
+            *method = Symbol::from("encode_without_escape");
+            args.clear();
+            args.push(receiver);
+            *parenthesized = true;
+            expr.ty = Some(Ty::Str);
+        }
         return;
     }
     // Not yet: a value holding a record, Time or Date is `lower::as_json_poro`'s to write down, which falls back here when it cannot.
@@ -100,6 +122,16 @@ fn holds_object(ty: &Ty) -> bool {
         Ty::Array { elem } => holds_object(elem),
         Ty::Hash { value, .. } => holds_object(value),
         Ty::Union { variants } => variants.iter().any(holds_object),
+        _ => false,
+    }
+}
+
+fn holds_custom_class(ty: &Ty) -> bool {
+    match ty {
+        Ty::Class { .. } | Ty::Relation { .. } => true,
+        Ty::Array { elem } => holds_custom_class(elem),
+        Ty::Hash { value, .. } => holds_custom_class(value),
+        Ty::Union { variants } => variants.iter().any(holds_custom_class),
         _ => false,
     }
 }

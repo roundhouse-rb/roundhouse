@@ -91,6 +91,27 @@ class ViewHelpersExtTest < Minitest::Test
     assert_equal "a-b:c.d", ViewHelpers.sanitize_to_id("a-b:c.d")
     assert_equal "a_b", ViewHelpers.sanitize_to_id("a b")
   end
+
+  def test_options_for_select_pairs_selection_and_escaping
+    html = ViewHelpers.options_for_select([["Editor & <Admin>", "editor"], ["Reader", "reader"]], "reader")
+    assert_equal %(<option value="editor">Editor &amp; &lt;Admin&gt;</option>\n<option selected="selected" value="reader">Reader</option>), html
+  end
+
+  def test_options_for_select_scalars_disabled_and_string_passthrough
+    assert_equal %(<option value="raw">Raw</option>), ViewHelpers.options_for_select(%(<option value="raw">Raw</option>))
+    html = ViewHelpers.options_for_select(["a", "b"], selected: "a", disabled: "b")
+    assert_equal %(<option selected="selected" value="a">a</option>\n<option disabled="disabled" value="b">b</option>), html
+  end
+
+  def test_select_tag_renders_select_with_options_prompt_blank_and_multiple
+    opts = ViewHelpers.options_for_select([["Editor", "editor"], ["Reader", "reader"]], "editor")
+    assert_equal %(<select name="degree" id="db-degree"><option selected="selected" value="editor">Editor</option>\n<option value="reader">Reader</option></select>),
+                 ViewHelpers.select_tag("degree", opts, id: "db-degree")
+    assert_equal %(<select name="role" id="role"><option value="">Choose</option><option value="" label=" "></option></select>),
+                 ViewHelpers.select_tag("role", nil, prompt: "Choose", include_blank: true)
+    assert_equal %(<select name="tags[]" id="tags" multiple="multiple"></select>),
+                 ViewHelpers.select_tag("tags", nil, multiple: true)
+  end
   # `capture` answers the block's own value — Rails' `buffer.presence ||
   # value`, and the only half an emitted block can reach (a `concat`
   # that would have filled the buffer is inlined into an append by

@@ -256,6 +256,98 @@ module ActionView
       "<textarea#{render_attrs(head)}#{render_attrs(opts)}>\n#{html_escape(content.to_s)}</textarea>"
     end
 
+    # Rails' `options_for_select(container, selected = nil)`: renders an
+    # `<option>` per element, passing a pre-built String through untouched.
+    def self.options_for_select(container, selected = nil)
+      return container if container.is_a?(String)
+      return "" if container.nil?
+
+      selected_val = selected
+      disabled_val = nil
+      if selected.is_a?(Hash)
+        selected_val = selected.key?(:selected) ? selected[:selected] : selected["selected"]
+        disabled_val = selected.key?(:disabled) ? selected[:disabled] : selected["disabled"]
+      elsif selected.is_a?(Array) && !selected.empty? && selected.last.is_a?(Hash)
+        opts = selected.last
+        rest = selected[0, selected.length - 1]
+        selected_val = opts.key?(:selected) ? opts[:selected] : (opts.key?("selected") ? opts["selected"] : rest)
+        disabled_val = opts.key?(:disabled) ? opts[:disabled] : opts["disabled"]
+      end
+
+      selected_list = selected_val.nil? ? [] : (selected_val.is_a?(Array) ? selected_val.map(&:to_s) : [selected_val.to_s])
+      disabled_list = disabled_val.nil? ? [] : (disabled_val.is_a?(Array) ? disabled_val.map(&:to_s) : [disabled_val.to_s])
+
+      out = []
+      container.each do |element|
+        html_attrs = {}
+        if element.is_a?(Array)
+          parts = []
+          element.each do |item|
+            if item.is_a?(Hash)
+              item.each { |k, v| html_attrs[k.is_a?(Symbol) ? k : k.to_s.to_sym] = v }
+            else
+              parts << item
+            end
+          end
+          text = parts.first.to_s
+          value = parts.last.to_s
+        else
+          text = element.to_s
+          value = text
+        end
+        html_attrs[:selected] = true if !html_attrs[:selected] && selected_list.include?(value)
+        html_attrs[:disabled] = true if !html_attrs[:disabled] && disabled_list.include?(value)
+        html_attrs[:value] = value
+        out << "<option#{render_attrs(html_attrs)}>#{html_escape(text)}</option>"
+      end
+      out.join("\n")
+    end
+
+    # Rails' `select_tag(name, option_tags = nil, options = {})`: renders a
+    # `<select>` with derived `id`, optional `prompt`/`include_blank` leading
+    # `<option>`s, and `[]` appended to `name` when `multiple: true`.
+    def self.select_tag(name, option_tags = nil, opts = {})
+      if option_tags.is_a?(Hash) && opts.empty?
+        opts = option_tags
+        option_tags = nil
+      end
+      orig_name = name.to_s
+      include_blank = nil
+      prompt = nil
+      has_include_blank = false
+      has_prompt = false
+      extra = {}
+      opts.to_h.each do |k, v|
+        sym = k.is_a?(Symbol) ? k : k.to_s.to_sym
+        if sym == :include_blank
+          has_include_blank = true
+          include_blank = v
+        elsif sym == :prompt
+          has_prompt = true
+          prompt = v
+        else
+          extra[sym] = v
+        end
+      end
+      html_name = (extra[:multiple] && !orig_name.end_with?("[]")) ? (orig_name + "[]") : orig_name
+      attrs = { name: html_name, id: sanitize_to_id(orig_name) }
+      extra.each { |k, v| attrs[k] = v }
+      body = +""
+      if has_prompt && prompt
+        prompt_label = prompt.is_a?(String) ? prompt : "Please select"
+        body = body + "<option value=\"\">#{html_escape(prompt_label)}</option>"
+      end
+      if has_include_blank && include_blank
+        if include_blank.is_a?(String)
+          body = body + "<option value=\"\">#{html_escape(include_blank)}</option>"
+        else
+          body = body + "<option value=\"\" label=\" \"></option>"
+        end
+      end
+      body = body + option_tags.to_s unless option_tags.nil?
+      "<select#{render_attrs(attrs)}>#{body}</select>"
+    end
+
     def self.number_with_precision(value, options = {})
       number_helper_for_template(:number_with_precision, value, options)
     end

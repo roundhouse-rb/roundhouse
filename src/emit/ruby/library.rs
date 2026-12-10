@@ -5323,6 +5323,8 @@ fn is_framework_view_helper(name: &str) -> bool {
             // way, one per reaction on every message.
             | "hidden_field_tag"
             | "text_area_tag"
+            | "select_tag"
+            | "options_for_select"
             // Rails' array-of-fragments concat. campfire's
             // `current_user_meta_tags` builds the two `<meta>` tags the
             // page's `<head>` needs and joins them with it.

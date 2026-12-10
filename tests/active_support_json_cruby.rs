@@ -38,6 +38,19 @@ values.each do |v|
   raise "encode_without_escape differs for #{v.inspect}" unless J.encode_without_escape(v) == shared_plain.call(v)
 end
 raise "escaping lost" unless J.encode(["<"]) == '["<"]'.gsub("<", "\\u003c")
+raise "escape: false failed" unless J.encode(["<a>&"], escape: false) == '["<a>&"]'
+raise "string key escape: false must keep Rails escaping" unless J.encode(["<"], { "escape" => false }) == '["\u003c"]'
+raise "escape: true failed" unless J.encode(["<"], escape: true) == '["\u003c"]'
+begin
+  J.encode({ name: "Ada", secret: "x" }, only: [:name])
+  raise "only: option should be rejected"
+rescue ArgumentError
+end
+begin
+  J.encode({ name: "Ada", secret: "x" }, except: [:secret])
+  raise "except: option should be rejected"
+rescue ArgumentError
+end
 
 # What neither path models still raises, the same error.
 [Object.new, [Object.new]].each do |v|

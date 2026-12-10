@@ -242,18 +242,21 @@ fn rewrite_to_json(e: &mut Expr, written: &HashSet<ClassId>, variants: &HashSet<
     if method.as_str() != "to_json" {
         return;
     }
-    if let [arg] = args.as_slice() {
-        let ExprNode::Hash { entries, .. } = &*arg.node else { return };
-        let Ok(Some(opts)) = super::as_json_record::SerializeOpts::read(entries, &[]) else { return };
-        if let Some(t) = variant_text(r, &opts, variants) {
-            let span = e.span;
-            *e = t;
-            e.span = span;
+    let escape_false = matches!(args.as_slice(), [arg] if super::to_json::is_escape_false(arg));
+    if !escape_false {
+        if let [arg] = args.as_slice() {
+            let ExprNode::Hash { entries, .. } = &*arg.node else { return };
+            let Ok(Some(opts)) = super::as_json_record::SerializeOpts::read(entries, &[]) else { return };
+            if let Some(t) = variant_text(r, &opts, variants) {
+                let span = e.span;
+                *e = t;
+                e.span = span;
+            }
+            return;
         }
-        return;
-    }
-    if !args.is_empty() {
-        return;
+        if !args.is_empty() {
+            return;
+        }
     }
     let text = match r.ty.as_ref().and_then(rendered_class).filter(|(id, _)| written.contains(*id)) {
         Some((id, true)) => Some(collection_text(r, id)),

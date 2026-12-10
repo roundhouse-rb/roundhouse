@@ -195,6 +195,7 @@ PLATFORMS
 DEPENDENCIES
   base64
   bigdecimal
+  logger
   minitest
   nio4r (~> 2.0)
   puma

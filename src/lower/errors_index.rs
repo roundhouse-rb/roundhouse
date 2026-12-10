@@ -189,8 +189,20 @@ fn is_errors_read(e: &Expr) -> bool {
 }
 
 // Not shape alone, as `[]` is: an app's own `errors` Array answers `include?` and `attribute_names` itself.
+// Also accept `<ActiveRecord::Base>.errors` (such as `RecordInvalid#record.errors`), whose RBS declares
+// `Array[String]` rather than `ActiveModel::Errors` even though the record carries `error_details`.
 fn is_model_errors_read(e: &Expr) -> bool {
-    is_errors_read(e) && matches!(&e.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors")
+    if !is_errors_read(e) {
+        return false;
+    }
+    if matches!(&e.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors") {
+        return true;
+    }
+    matches!(
+        &*e.node,
+        ExprNode::Send { recv: Some(r), .. }
+            if matches!(r.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveRecord::Base")
+    )
 }
 
 fn is_messages_read(e: &Expr) -> bool {

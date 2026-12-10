@@ -63,8 +63,8 @@ impl EnumConstants {
             /// [`EnumConstants::finish`] instead of reflecting on the owner now.
             fn defer_guarded_send(&mut self, call: &ruby_prism::CallNode<'_>) -> bool {
                 let Some(owner) = self.nesting.last() else { return false };
-                let Some(list) = super::super::send_guarded_by_constant_list(call, &self.parents) else { return false };
-                self.constants.guarded_sends.push((owner.clone(), list));
+                let Some((list, pure_dispatch)) = super::super::send_guarded_by_constant_list(call, &self.parents) else { return false };
+                self.constants.guarded_sends.push((owner.clone(), list, pure_dispatch));
                 true
             }
 

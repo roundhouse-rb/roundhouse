@@ -11,8 +11,8 @@ impl EnumConstants {
         // owner during `validate_consumed_sources`.
         let mut snapshot_tainted = self.snapshot_taint.clone();
         super::super::ConstTaint::close_aliases(&mut snapshot_tainted, &self.snapshot_aliases);
-        for (owner, list) in &self.guarded_sends {
-            if !self.guard_list_is_safe(owner, list, &snapshot_tainted) {
+        for (owner, list, pure_dispatch) in &self.guarded_sends {
+            if !self.guard_list_is_safe(owner, list, *pure_dispatch, &snapshot_tainted) {
                 let last = owner.rsplit("::").next().unwrap_or(owner).to_string();
                 self.reflected.insert(last.clone());
                 self.snapshot_reflected.insert(last);
@@ -241,6 +241,7 @@ impl EnumConstants {
         &self,
         owner: &str,
         list: &str,
+        pure_dispatch: bool,
         snapshot_tainted: &crate::det::HashSet<String>,
     ) -> bool {
         use crate::expr::Literal;
@@ -258,8 +259,11 @@ impl EnumConstants {
         let Some(Some(table)) = self.owner_consts.get(owner) else { return false };
         let Some(values) = table.lists.get(list) else { return false };
         values.iter().all(|value| match value {
-            Literal::Str { value } => super::super::guarded_send_name_is_safe(value),
+            // Symbols are immutable and `Symbol#==` matches only identical Symbols.
             Literal::Sym { value } => super::super::guarded_send_name_is_safe(value.as_str()),
+            // Strings may be mutated through an alias if any code executes between
+            // the guard and dispatch (`payload.replace("const_set")`).
+            Literal::Str { value } => pure_dispatch && super::super::guarded_send_name_is_safe(value),
             _ => false,
         })
     }

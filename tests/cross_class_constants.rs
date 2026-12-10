@@ -436,21 +436,25 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    [:const_set].each { |kind| send(kind, :MODES, payload) }\n  end\nend\n",
         // Another `.include?(kind)` call between the guard and dispatch can mutate an unfrozen String.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool].freeze\n\n  def self.run(kind, payload)\n    raise ArgumentError unless KINDS.include?(kind)\n    MutatorProbe.include?(kind)\n    send(kind, :MODES, payload)\n  end\nend\n",
+        // An aliased mutable String can be mutated by a trailing argument call before `send` dispatches.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, :MODES, payload.replace(\"const_set\"))\n  end\nend\n",
+        // A String-valued guard list inside a block can have `kind` mutated during iteration before `send`.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool form].freeze\n\n  def self.run(kind, payloads)\n    raise ArgumentError unless KINDS.include?(kind)\n    payloads.each { |p| send(kind, p) }\n  end\nend\n",
     ];
     for operation in unguarded {
         assert!(!folds(operation, None), "{operation}");
     }
-    // Unshadowed guarded `kind` inside a block still stays eligible.
-    let in_block = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool form].freeze\n\n  def self.run(kind, payloads)\n    raise ArgumentError unless KINDS.include?(kind)\n    payloads.each { |p| send(kind, p) }\n  end\n\n  def self.tool(p) = p\n  def self.form(p) = p\nend\n";
-    assert!(folds(in_block, None), "{in_block}");
+    // Immutable Symbol guard lists stay eligible even across blocks or trailing calls.
+    let sym_in_block = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payloads)\n    raise ArgumentError unless KINDS.include?(kind)\n    payloads.each { |p| send(kind, p.to_s) }\n  end\n\n  def self.tool(p) = p\n  def self.form(p) = p\nend\n";
+    assert!(folds(sym_in_block, None), "{sym_in_block}");
 
     // The list itself changed elsewhere: the guard proves nothing.
     let mutated = "class Loader\n  def self.add(name) = Operation::KINDS << name\nend\n";
     assert!(!folds(&guarded("raise ArgumentError unless KINDS.include?(kind)", "%w[tool form]"), Some(mutated)));
 
     // A later consumed non-input source (e.g. a controller) mutating the guard
-    // list after initial settlement must invalidate the folded validation list
-    // during `validate_consumed_sources`.
+    // list OR the validated constant itself after initial settlement must
+    // invalidate the folded validation list during `validate_consumed_sources`.
     let (app_after_ctrl, gaps_after_ctrl) = ingest(&[
         ("app/models/operation.rb", &guarded("raise ArgumentError unless KINDS.include?(kind)", "%w[tool form]")),
         ("app/models/widget.rb", model),
@@ -463,5 +467,20 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     assert!(
         gaps_after_ctrl.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
         "expected consumed controller mutation of guard list to raise validation invalidation gap: {gaps_after_ctrl:?}"
+    );
+
+    let mutable_modes = "module Operation\n  MODES = %w[a b]\n  KINDS = %w[tool form].freeze\n\n  def self.run(kind, payload)\n    raise ArgumentError unless KINDS.include?(kind)\n    send(kind, payload)\n  end\n\n  def self.tool(p) = p\n  def self.form(p) = p\nend\n";
+    let (app_after_modes, gaps_after_modes) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation::MODES << \"c\"\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    let _ = app_after_modes;
+    assert!(
+        gaps_after_modes.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
+        "expected consumed controller mutation of validated Operation::MODES to raise validation invalidation gap: {gaps_after_modes:?}"
     );
 }

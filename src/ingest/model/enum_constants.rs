@@ -124,13 +124,14 @@ pub(in crate::ingest) struct EnumConstants {
     /// `NAME = …`, mutates, or lets a variable hold ([`super::ConstTaint`]
     /// over the whole file). By name, whatever owner the write names.
     foreign_taint: crate::det::HashSet<String>,
-    /// `(owner, LIST)` for each receiverless `send(kind, …)` in `owner`'s
-    /// body that a `raise … unless LIST.include?(kind)` guards
+    /// `(owner, LIST, pure_dispatch)` for each receiverless `send(kind, …)` in
+    /// `owner`'s body that a `raise … unless LIST.include?(kind)` guards
     /// ([`super::send_guarded_by_constant_list`]): no reflection when
-    /// `owner::LIST` folds, once every source is recorded, to names that
-    /// cannot reach a constant; otherwise `owner` is reflected, as an
-    /// unguarded one is. Settled in `finish`.
-    guarded_sends: Vec<(String, String)>,
+    /// `owner::LIST` folds, once every source is recorded, to safe names
+    /// (immutable Symbols always, or Strings only when `pure_dispatch` proves
+    /// no code runs between the guard and dispatch); otherwise `owner` is
+    /// reflected, as an unguarded one is. Settled in `finish`.
+    guarded_sends: Vec<(String, String, bool)>,
     snapshot_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
     snapshot_reflected: crate::det::HashSet<String>,

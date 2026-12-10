@@ -1818,6 +1818,8 @@ fn folded_enum_validation_lists(
     table.import(&stmts, constants, &owners);
     struct Reads<'a> {
         table: &'a ClassConsts,
+        constants: &'a EnumConstants,
+        owners: &'a [String],
         validations: &'a [(usize, usize)],
         file: crate::span::FileId,
         inside: bool,
@@ -1829,7 +1831,7 @@ fn folded_enum_validation_lists(
                 && let Some(values) = self
                     .table
                     .derived_enum_list(node)
-                    .or_else(|| self.table.imported_validation_value(node))
+                    .or_else(|| self.table.imported_validation_value(node, self.constants, self.owners))
             {
                 self.uses.insert(Span { file: self.file, start: node.location().start_offset() as u32, end: node.location().end_offset() as u32 }, values);
             }
@@ -1850,7 +1852,15 @@ fn folded_enum_validation_lists(
             self.record(&node.as_node());
         }
     }
-    let mut reads = Reads { table: &table, validations: &validations, file: model.span.file, inside: false, uses: &mut uses };
+    let mut reads = Reads {
+        table: &table,
+        constants,
+        owners: &owners,
+        validations: &validations,
+        file: model.span.file,
+        inside: false,
+        uses: &mut uses,
+    };
     for stmt in &stmts { ruby_prism::Visit::visit(&mut reads, stmt); }
     uses
 }
@@ -2261,7 +2271,10 @@ pub(super) fn guarded_send_name_is_safe(name: &str) -> bool {
 /// the `def`, and it is read nowhere but in the selected guard
 /// predicate, as the call's name, or interpolated inside the guard
 /// statement.
-pub(super) fn send_guarded_by_constant_list(call: &ruby_prism::CallNode<'_>, parents: &[Node<'_>]) -> Option<String> {
+pub(super) fn send_guarded_by_constant_list(
+    call: &ruby_prism::CallNode<'_>,
+    parents: &[Node<'_>],
+) -> Option<(String, bool)> {
     if !matches!(constant_id_str(&call.name()).as_ref(), "send" | "__send__" | "public_send") {
         return None;
     }
@@ -2309,9 +2322,38 @@ pub(super) fn send_guarded_by_constant_list(call: &ruby_prism::CallNode<'_>, par
     let holder = stmts
         .iter()
         .position(|s| s.location().start_offset() <= start && start < s.location().end_offset())?;
-    let (constant, guard_check, guard_span) = stmts[..holder].iter().find_map(|s| {
-        list_guard(s, &var).map(|(c, check)| (c, check, (s.location().start_offset(), s.location().end_offset())))
-    })?;
+    let (guard_idx, constant, guard_check, guard_span) =
+        stmts[..holder].iter().enumerate().rev().find_map(|(idx, s)| {
+            list_guard(s, &var).map(|(c, check)| {
+                (idx, c, check, (s.location().start_offset(), s.location().end_offset()))
+            })
+        })?;
+    let direct_stmt = |stmt: &Node<'_>| -> bool {
+        let loc = stmt.location();
+        if loc.start_offset() == start && loc.end_offset() == call.location().end_offset() {
+            return true;
+        }
+        if let Some(ret) = stmt.as_return_node()
+            && let Some(args) = ret.arguments()
+        {
+            let elems: Vec<Node<'_>> = args.arguments().iter().collect();
+            return matches!(elems.as_slice(), [one]
+                if one.location().start_offset() == start
+                    && one.location().end_offset() == call.location().end_offset());
+        }
+        false
+    };
+    let trailing_args_pure = call
+        .arguments()
+        .is_some_and(|a| a.arguments().iter().skip(1).all(|arg| is_pure_send_arg(&arg)));
+    // Zero Ruby code executes between the guard predicate and `send` dispatch
+    // only when the dispatch is the very next statement with purely side-effect-free
+    // trailing arguments (preventing aliased String mutation such as
+    // `payload.replace("const_set")`).
+    let pure_dispatch = call_block_depth == 0
+        && holder == guard_idx + 1
+        && direct_stmt(&stmts[holder])
+        && trailing_args_pure;
 
     struct Uses<'a> {
         var: &'a str,
@@ -2414,7 +2456,46 @@ pub(super) fn send_guarded_by_constant_list(call: &ruby_prism::CallNode<'_>, par
     }
     let mut uses = Uses { var: &var, guard_check, guard_span, call: start, depth: 0, bad: false };
     ruby_prism::Visit::visit(&mut uses, &body);
-    (!uses.bad).then_some(constant)
+    (!uses.bad).then_some((constant, pure_dispatch))
+}
+
+/// Whether a trailing argument expression of a guarded `send` cannot invoke
+/// arbitrary Ruby code (and therefore cannot mutate an aliased String `kind`).
+fn is_pure_send_arg(node: &Node<'_>) -> bool {
+    if let Some(inner) = single_parenthesized(node) {
+        return is_pure_send_arg(&inner);
+    }
+    match node {
+        Node::LocalVariableReadNode { .. }
+        | Node::InstanceVariableReadNode { .. }
+        | Node::ClassVariableReadNode { .. }
+        | Node::GlobalVariableReadNode { .. }
+        | Node::SelfNode { .. }
+        | Node::TrueNode { .. }
+        | Node::FalseNode { .. }
+        | Node::NilNode { .. }
+        | Node::IntegerNode { .. }
+        | Node::FloatNode { .. }
+        | Node::RationalNode { .. }
+        | Node::ImaginaryNode { .. }
+        | Node::SymbolNode { .. }
+        | Node::StringNode { .. }
+        | Node::RegularExpressionNode { .. }
+        | Node::SourceFileNode { .. }
+        | Node::SourceLineNode { .. }
+        | Node::SourceEncodingNode { .. } => true,
+        Node::ArrayNode { .. } => node
+            .as_array_node()
+            .is_some_and(|a| a.elements().iter().all(|el| is_pure_send_arg(&el))),
+        Node::KeywordHashNode { .. } => node.as_keyword_hash_node().is_some_and(|h| {
+            h.elements().iter().all(|el| {
+                el.as_assoc_node().is_some_and(|a| {
+                    a.key().as_symbol_node().is_some() && is_pure_send_arg(&a.value())
+                })
+            })
+        }),
+        _ => false,
+    }
 }
 
 /// `raise …` / `fail …` / `return …` under `unless LIST.include?(var)`
@@ -3392,12 +3473,17 @@ impl ClassConsts {
         self.enum_key_lists.get(&(node.location().start_offset(), node.location().end_offset())).cloned()
     }
 
-    fn imported_validation_value(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
+    fn imported_validation_value(
+        &self,
+        node: &Node<'_>,
+        constants: &enum_constants::EnumConstants,
+        owners: &[String],
+    ) -> Option<Vec<Literal>> {
         if let Some(inner) = single_parenthesized(node) {
-            return self.imported_validation_value(&inner);
+            return self.imported_validation_value(&inner, constants, owners);
         }
         let key = const_key(node)?;
-        if !self.imported_keys.contains(&key) {
+        if !self.imported_keys.contains(&key) || !constants.snapshot_constant_is_stable(&key, owners) {
             return None;
         }
         if let Some(list) = self.lists.get(&key) {

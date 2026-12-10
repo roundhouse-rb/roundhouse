@@ -106,7 +106,11 @@ class ViewHelpersExtTest < Minitest::Test
   def test_select_tag_renders_select_with_options_prompt_blank_and_multiple
     opts = ViewHelpers.options_for_select([["Editor", "editor"], ["Reader", "reader"]], "editor")
     assert_equal %(<select name="degree" id="db-degree"><option selected="selected" value="editor">Editor</option>\n<option value="reader">Reader</option></select>),
+                 ViewHelpers.select_tag("degree", opts, id: "db-degree")
+    assert_equal %(<select name="degree" id="db-degree"><option selected="selected" value="editor">Editor</option>\n<option value="reader">Reader</option></select>),
                  ViewHelpers.select_tag_html("degree", opts, id: "db-degree")
+    assert_equal %(<select name="x" id="x">&lt;b&gt;</select>),
+                 ViewHelpers.select_tag("x", ViewHelpers.options_for_select("<b>"))
     assert_equal %(<select name="x" id="x">&lt;/select&gt;&lt;script&gt;alert(1)&lt;/script&gt;</select>),
                  ViewHelpers.select_tag("x", "</select><script>alert(1)</script>")
     assert_equal %(<select name="role" id="role"><option value="">Choose</option><option value="" label=" "></option></select>),

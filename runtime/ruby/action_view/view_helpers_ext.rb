@@ -256,13 +256,38 @@ module ActionView
       "<textarea#{render_attrs(head)}#{render_attrs(opts)}>\n#{html_escape(content.to_s)}</textarea>"
     end
 
+    # Marks generated option markup as trusted across value boundaries even on
+    # runtimes without the CRuby `SafeString` overlay, so
+    # `opts = options_for_select(...); select_tag("x", opts)` renders `<option>`
+    # tags unescaped while ordinary Strings stay escaped.
+    class SafeOptionTags < String
+      def html_safe?
+        true
+      end
+
+      def html_safe
+        self
+      end
+
+      def to_s
+        self
+      end
+    end
+
+    def self.mark_option_tags(html)
+      return html if html.is_a?(SafeOptionTags)
+      html.respond_to?(:html_safe) ? html.html_safe : SafeOptionTags.new(html)
+    end
+
     # Rails' `options_for_select(container, selected = nil)`: renders an
     # `<option>` per element. Ordinary String input is HTML-escaped so callers
     # that emit the result as markup cannot inject raw HTML; a SafeString
-    # (`raw(...)` / `.html_safe`) passes through `html_escape` untouched.
+    # (`raw(...)` / `.html_safe`) passes through `html_escape` untouched, and
+    # the result is marked safe so a subsequent `select_tag` does not escape
+    # entities a second time.
     def self.options_for_select(container, selected = nil)
-      return html_escape(container) if container.is_a?(String)
-      return "" if container.nil?
+      return mark_option_tags(html_escape(container)) if container.is_a?(String)
+      return mark_option_tags("") if container.nil?
 
       selected_val = selected
       disabled_val = nil
@@ -302,16 +327,15 @@ module ActionView
         html_attrs[:value] = value
         out << "<option#{render_attrs(html_attrs)}>#{html_escape(text)}</option>"
       end
-      rendered = out.join("\n")
-      rendered.respond_to?(:html_safe) ? rendered.html_safe : rendered
+      mark_option_tags(out.join("\n"))
     end
 
     # Rails' `select_tag(name, option_tags = nil, options = {})`: renders a
     # `<select>` with derived `id`, optional `prompt`/`include_blank` leading
     # `<option>`s, and `[]` appended to `name` when `multiple: true`.
-    # Escapes ordinary String `option_tags`; a SafeString passes through
-    # `html_escape` untouched, and statically trusted option builders lower to
-    # `select_tag_html` (mirroring `content_tag` / `content_tag_html`).
+    # Escapes ordinary String `option_tags`; trusted `options_for_select`
+    # output (`SafeOptionTags`) and `SafeString` values pass through untouched,
+    # and statically trusted option builders lower to `select_tag_html`.
     def self.select_tag(name, option_tags = nil, opts = {})
       build_select_tag(name, option_tags, opts, false)
     end
@@ -359,7 +383,8 @@ module ActionView
         end
       end
       unless option_tags.nil?
-        body = body + (trusted_options ? option_tags.to_s : html_escape(option_tags.to_s))
+        already_safe = trusted_options || option_tags.is_a?(SafeOptionTags)
+        body = body + (already_safe ? option_tags.to_s : html_escape(option_tags.to_s))
       end
       rendered = "<select#{render_attrs(attrs)}>#{body}</select>"
       rendered.respond_to?(:html_safe) ? rendered.html_safe : rendered

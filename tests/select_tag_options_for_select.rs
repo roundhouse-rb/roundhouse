@@ -37,6 +37,7 @@ end
 <%= options_for_select(@untrusted) %>
 <%= select_tag "raw_input", @untrusted %>
 <%= options_for_select(raw("<option value=\"ok\">OK</option>")) %>
+<%= select_tag "nested_str", options_for_select("<b>") %>
 "#,
         )
         .run_ruby(
@@ -53,6 +54,7 @@ raise "unexpected select html:\n#{actual_select}\nwant:\n#{want_select}" unless 
 raise "options_for_select did not escape untrusted string: #{lines[2]}" unless lines[2] == "&lt;/select&gt;&lt;script&gt;alert(1)&lt;/script&gt;"
 raise "select_tag did not escape untrusted string: #{lines[3]}" unless lines[3] == '<select name="raw_input" id="raw_input">&lt;/select&gt;&lt;script&gt;alert(1)&lt;/script&gt;</select>'
 raise "options_for_select did not preserve raw SafeString: #{lines[4]}" unless lines[4] == '<option value="ok">OK</option>'
+raise "select_tag double-escaped options_for_select string: #{lines[5]}" unless lines[5] == '<select name="nested_str" id="nested_str">&lt;b&gt;</select>'
 puts "select_tag ok"
 "#,
         );

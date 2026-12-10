@@ -19,8 +19,9 @@ module ActiveSupport
     class << self
       # The generated document is fresh and unfrozen, as `gsub`'s copy of it
       # would be: with none of the three characters in it, it is the answer.
-      def encode(value)
+      def encode(value, options = nil)
         json = encode_without_escape(value)
+        return json if options.is_a?(Hash) && (options[:escape] == false || options["escape"] == false)
         json.match?(JsonBuilder::JSON_HTML_ESCAPE_PATTERN) ? JsonBuilder.escape_html_entities(json) : json
       end
 

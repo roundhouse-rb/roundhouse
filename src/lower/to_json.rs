@@ -54,12 +54,24 @@ pub(crate) fn rewrite_node_now(expr: &mut Expr) {
     rewrite_with(expr, false);
 }
 
+pub(crate) fn is_escape_false(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Hash { entries, .. } => {
+            entries.len() == 1
+                && matches!(&*entries[0].0.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "escape")
+                && matches!(&*entries[0].1.node, ExprNode::Lit { value: crate::expr::Literal::Bool { value: false } })
+        }
+        _ => false,
+    }
+}
+
 fn rewrite_with(expr: &mut Expr, defer: bool) {
     let span = expr.span;
     let ExprNode::Send { recv, method, args, block, parenthesized } = &mut *expr.node else {
         return;
     };
-    if method.as_str() != "to_json" || !args.is_empty() || block.is_some() {
+    let accepts_args = args.is_empty() || (args.len() == 1 && is_escape_false(&args[0]));
+    if method.as_str() != "to_json" || !accepts_args || block.is_some() {
         return;
     }
     if !recv
@@ -75,6 +87,7 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
     let receiver = finite_floats(recv.take().expect("checked above"));
     *recv = Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("JSON")] }));
     *method = Symbol::from("generate");
+    args.clear();
     args.push(receiver);
     *parenthesized = true;
     expr.ty = Some(Ty::Str);

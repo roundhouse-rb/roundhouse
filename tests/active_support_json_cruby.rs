@@ -38,6 +38,9 @@ values.each do |v|
   raise "encode_without_escape differs for #{v.inspect}" unless J.encode_without_escape(v) == shared_plain.call(v)
 end
 raise "escaping lost" unless J.encode(["<"]) == '["<"]'.gsub("<", "\\u003c")
+raise "escape: false failed" unless J.encode(["<a>&"], escape: false) == '["<a>&"]'
+raise "string key escape: false failed" unless J.encode(["<a>&"], { "escape" => false }) == '["<a>&"]'
+raise "escape: true failed" unless J.encode(["<"], escape: true) == '["\u003c"]'
 
 # What neither path models still raises, the same error.
 [Object.new, [Object.new]].each do |v|

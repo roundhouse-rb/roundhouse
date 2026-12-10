@@ -403,6 +403,30 @@ module ActionDispatch
       @body ||= StringIO.new(@env["RAW_POST_DATA"].to_s)
     end
 
+    # Rails' `request.raw_post`: the raw request body as a String, without
+    # disturbing the read cursor of `request.body`.
+    def raw_post
+      io = @body
+      if io.nil?
+        return @env["RAW_POST_DATA"].to_s if @env.key?("RAW_POST_DATA")
+        io = @env["rack.input"]
+        return "" if io.nil?
+      end
+      if io.is_a?(StringIO)
+        io.string.dup
+      elsif io.respond_to?(:read)
+        pos = io.pos if io.respond_to?(:pos)
+        io.rewind if io.respond_to?(:rewind)
+        begin
+          io.read.to_s
+        ensure
+          io.pos = pos if pos && io.respond_to?(:pos=)
+        end
+      else
+        io.to_s
+      end
+    end
+
     # Rails' `/XMLHttpRequest/i.match?`: anywhere in the header, any case.
     def xhr?
       @env["HTTP_X_REQUESTED_WITH"].to_s.downcase.include?("xmlhttprequest")

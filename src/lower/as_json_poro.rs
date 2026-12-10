@@ -243,6 +243,10 @@ fn rewrite_to_json(e: &mut Expr, written: &HashSet<ClassId>, variants: &HashSet<
         return;
     }
     if let [arg] = args.as_slice() {
+        if super::to_json::is_escape_false(arg) {
+            super::to_json::rewrite_node_now(e);
+            return;
+        }
         let ExprNode::Hash { entries, .. } = &*arg.node else { return };
         let Ok(Some(opts)) = super::as_json_record::SerializeOpts::read(entries, &[]) else { return };
         if let Some(t) = variant_text(r, &opts, variants) {

@@ -61,6 +61,26 @@ module ActiveRecord
       def messages
         ActiveSupport.errors_messages(@record.error_details)
       end
+
+      def of_kind?(attribute, message = :invalid)
+        attr = attribute.to_s
+        if message.is_a?(Symbol)
+          kind = message.to_s
+          @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind }
+        else
+          @record.error_messages_for(attr).include?(message.to_s)
+        end
+      end
+
+      def added?(attribute, message = :invalid)
+        attr = attribute.to_s
+        if message.is_a?(Symbol)
+          kind = message.to_s
+          @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind && d.optionless }
+        else
+          @record.error_details.any? { |d| d.attribute == attr && d.message == message.to_s && d.optionless }
+        end
+      end
     end
 
     def errors

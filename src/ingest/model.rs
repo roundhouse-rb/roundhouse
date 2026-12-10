@@ -2380,9 +2380,10 @@ pub(super) fn guarded_send_name_is_safe(name: &str) -> bool {
 }
 
 /// Whether a direct singleton target's definition (`def self.tool …`) has no
-/// reflective calls (including receiverless `eval`, `binding`, `method`),
-/// receiver-exposing calls (`tap`, `itself`, etc.), `self` escapes, aliases,
-/// singleton reopenings, or `super` in its parameters or body.
+/// reflective calls, receiver-exposing calls, receiverless calls on implicit
+/// `self` (including custom helpers, `eval`, `binding`, `method`, or backticks),
+/// `self` escapes, aliases/undefs, nested definitions, singleton reopenings, or
+/// `super` in its parameters or body.
 pub(super) fn guarded_target_body_is_safe(def: &ruby_prism::DefNode<'_>) -> bool {
     struct Scan {
         unsafe_body: bool,
@@ -2390,7 +2391,8 @@ pub(super) fn guarded_target_body_is_safe(def: &ruby_prism::DefNode<'_>) -> bool
     impl<'pr> ruby_prism::Visit<'pr> for Scan {
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             let name = constant_id_str(&node.name());
-            if REFLECTION_METHODS.contains(&name.as_ref())
+            if node.receiver().is_none()
+                || REFLECTION_METHODS.contains(&name.as_ref())
                 || GUARDED_SEND_UNSAFE.contains(&name.as_ref())
                 || GUARDED_TARGET_BODY_UNSAFE.contains(&name.as_ref())
             {
@@ -2398,10 +2400,46 @@ pub(super) fn guarded_target_body_is_safe(def: &ruby_prism::DefNode<'_>) -> bool
             }
             ruby_prism::visit_call_node(self, node);
         }
+        fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+            if node.receiver().is_none() {
+                self.unsafe_body = true;
+            }
+            ruby_prism::visit_call_or_write_node(self, node);
+        }
+        fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+            if node.receiver().is_none() {
+                self.unsafe_body = true;
+            }
+            ruby_prism::visit_call_and_write_node(self, node);
+        }
+        fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+            if node.receiver().is_none() {
+                self.unsafe_body = true;
+            }
+            ruby_prism::visit_call_operator_write_node(self, node);
+        }
+        fn visit_x_string_node(&mut self, _node: &ruby_prism::XStringNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_interpolated_x_string_node(&mut self, _node: &ruby_prism::InterpolatedXStringNode<'pr>) {
+            self.unsafe_body = true;
+        }
         fn visit_self_node(&mut self, _node: &ruby_prism::SelfNode<'pr>) {
             self.unsafe_body = true;
         }
         fn visit_alias_method_node(&mut self, _node: &ruby_prism::AliasMethodNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_undef_node(&mut self, _node: &ruby_prism::UndefNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {
             self.unsafe_body = true;
         }
         fn visit_singleton_class_node(&mut self, _node: &ruby_prism::SingletonClassNode<'pr>) {
@@ -2571,31 +2609,67 @@ pub(super) fn send_guarded_by_constant_list(
             ruby_prism::visit_lambda_node(self, node);
             self.depth -= 1;
         }
-        fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-            if let Some(recv) = node.receiver() {
-                ruby_prism::Visit::visit(self, &recv);
-            }
+        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {
+            self.bad = true;
         }
-        fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-            if let Some(superclass) = node.superclass() {
-                ruby_prism::Visit::visit(self, &superclass);
-            }
+        fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {
+            self.bad = true;
         }
-        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
-        fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-            ruby_prism::Visit::visit(self, &node.expression());
+        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_singleton_class_node(&mut self, _node: &ruby_prism::SingletonClassNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_alias_method_node(&mut self, _node: &ruby_prism::AliasMethodNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_undef_node(&mut self, _node: &ruby_prism::UndefNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_super_node(&mut self, _node: &ruby_prism::SuperNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_forwarding_super_node(&mut self, _node: &ruby_prism::ForwardingSuperNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_x_string_node(&mut self, _node: &ruby_prism::XStringNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_interpolated_x_string_node(&mut self, _node: &ruby_prism::InterpolatedXStringNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+            if node.receiver().is_none() {
+                self.bad = true;
+            }
+            ruby_prism::visit_call_or_write_node(self, node);
+        }
+        fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+            if node.receiver().is_none() {
+                self.bad = true;
+            }
+            ruby_prism::visit_call_and_write_node(self, node);
+        }
+        fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+            if node.receiver().is_none() {
+                self.bad = true;
+            }
+            ruby_prism::visit_call_operator_write_node(self, node);
         }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             // Compare full `(start, end)` spans so chained calls sharing a
             // start offset (`send(kind, …).send(:eval, …)`) are distinguished.
             let loc = (node.location().start_offset(), node.location().end_offset());
-            // Calls that can rewrite locals without an AST write node, expose
-            // `self` implicitly (`tap`, `itself`, etc.), or reflect on a
-            // receiver returned by the guarded dispatch (e.g.
-            // `send(kind).const_get(:MODES) << "c"`).
+            // Reject any other receiverless call on implicit `self` (which could
+            // call a custom helper returning `self` or mutating constants) as
+            // well as explicit-receiver calls that can rewrite locals, expose
+            // `self`, or reflect on a receiver returned by the guarded dispatch
+            // (e.g. `send(kind).const_get(:MODES) << "c"`).
             let call_name = constant_id_str(&node.name());
             if loc != self.call
-                && (REFLECTION_METHODS.contains(&call_name.as_ref())
+                && (node.receiver().is_none()
+                    || REFLECTION_METHODS.contains(&call_name.as_ref())
                     || GUARDED_SEND_UNSAFE.contains(&call_name.as_ref())
                     || GUARDED_TARGET_BODY_UNSAFE.contains(&call_name.as_ref()))
             {

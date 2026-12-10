@@ -229,6 +229,12 @@ impl EnumConstants {
                         self.parents.as_slice(),
                         [.., Node::ClassNode { .. } | Node::ModuleNode { .. }, Node::StatementsNode { .. }, Node::SingletonClassNode { .. }, Node::StatementsNode { .. }]
                     );
+                    let nested_in_callable = self
+                        .parents
+                        .iter()
+                        .rev()
+                        .take_while(|p| !matches!(p, Node::ClassNode { .. } | Node::ModuleNode { .. }))
+                        .any(|p| matches!(p, Node::DefNode { .. } | Node::BlockNode { .. } | Node::LambdaNode { .. }));
                     match (def.receiver(), &singleton, &owner) {
                         (Some(receiver), _, Some(owner)) if receiver.as_self_node().is_some() => {
                             if matches!(self.kind, SourceKind::Inputs) {
@@ -239,6 +245,19 @@ impl EnumConstants {
                                         constants.full_singleton_methods.insert((full.clone(), method.clone()));
                                     } else {
                                         constants.unsafe_singleton_methods.insert((full.clone(), method.clone()));
+                                        constants.singleton_aliased_methods.insert((owner.clone(), method.clone()));
+                                    }
+                                } else {
+                                    // A non-direct `def self.…` (inside `if`, a block, or a
+                                    // `def`) can replace an earlier safe direct definition on
+                                    // this owner, or (inside a callable) install on another
+                                    // receiver altogether.
+                                    if let Some(full) = &full_owner {
+                                        constants.unsafe_singleton_methods.insert((full.clone(), method.clone()));
+                                    }
+                                    constants.singleton_aliased_methods.insert((owner.clone(), method.clone()));
+                                    if nested_in_callable {
+                                        constants.uncertain_singleton_methods.insert(method.clone());
                                     }
                                 }
                             } else {
@@ -246,7 +265,11 @@ impl EnumConstants {
                             }
                             constants.singleton_methods.insert((owner.clone(), method));
                         }
-                        (Some(receiver), _, None) if receiver.as_self_node().is_some() => {}
+                        (Some(receiver), _, None) if receiver.as_self_node().is_some() => {
+                            if nested_in_callable {
+                                constants.uncertain_singleton_methods.insert(method);
+                            }
+                        }
                         (Some(_), _, _) => {
                             constants.uncertain_singleton_methods.insert(method);
                         }
@@ -259,6 +282,15 @@ impl EnumConstants {
                                         constants.full_singleton_methods.insert((full.clone(), method.clone()));
                                     } else {
                                         constants.unsafe_singleton_methods.insert((full.clone(), method.clone()));
+                                        constants.singleton_aliased_methods.insert((owner.clone(), method.clone()));
+                                    }
+                                } else {
+                                    if let Some(full) = &full_owner {
+                                        constants.unsafe_singleton_methods.insert((full.clone(), method.clone()));
+                                    }
+                                    constants.singleton_aliased_methods.insert((owner.clone(), method.clone()));
+                                    if nested_in_callable {
+                                        constants.uncertain_singleton_methods.insert(method.clone());
                                     }
                                 }
                             } else {
@@ -349,6 +381,27 @@ impl EnumConstants {
                         }
                     }
                 };
+                if let Some(undef) = node.as_undef_node() {
+                    if let [.., Node::SingletonClassNode { .. }, Node::StatementsNode { .. }] = self.parents.as_slice()
+                        && let Some(owner) = &owner
+                    {
+                        constants.open_singletons.insert(owner.clone());
+                    }
+                    let affects_guard_pred = in_eval
+                        || owner.as_deref().is_none_or(|o| is_guard_predicate_owner(o) || is_core_owner(o));
+                    for name_node in undef.names().iter() {
+                        let name = symbol_value(&name_node);
+                        if affects_guard_pred && name.as_deref().is_none_or(is_guard_predicate_method) {
+                            constants.guard_predicate_overridden = true;
+                        }
+                        if let Some(name) = name {
+                            record_alias_or_define("undef", name, None, &owner, in_eval, in_singleton_class.as_ref(), constants);
+                        } else {
+                            mark_guarded_target(None, &owner, in_eval, constants);
+                        }
+                    }
+                    return;
+                }
                 if let Some(alias) = node.as_alias_method_node() {
                     if let [.., Node::SingletonClassNode { .. }, Node::StatementsNode { .. }] = self.parents.as_slice()
                         && let Some(owner) = &owner

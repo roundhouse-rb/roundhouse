@@ -453,8 +453,15 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         // Target escaping `self` to a helper or exposing `self` via `itself`/`tap`.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    Helper.replace(self, name, payload)\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    tap { |o| Helper.replace(o, name, payload) }\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
-        // Implicit receiver escape inside the guarded dispatcher itself (`tap`).
+        // Implicit receiver escape inside the guarded dispatcher itself (`tap`
+        // or a custom receiverless helper returning `self`).
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name, _payload) = nil\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    tap { |o| Helper.replace(o, name, payload) }\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.owner = self\n  def self.tool(_name, _payload) = nil\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    Helper.replace(owner, name, payload)\n    send(kind, name, payload)\n  end\nend\n",
+        // Custom receiverless helper exposing `self` from inside a target body.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.owner = self\n  def self.tool(name, payload)\n    Helper.replace(owner, name, payload)\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // Non-direct conditional redefinition replacing an earlier safe direct target.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name, _payload) = nil\n\n  if true\n    def self.tool(name, payload)\n      Helper.replace(self, name, payload)\n    end\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  class << self\n    def tool(_name, _payload) = nil\n    if true\n      def tool(name, payload)\n        Helper.replace(self, name, payload)\n      end\n    end\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
         // The name changes after the guard.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    kind = payload\n    send(kind, payload)\n  end\nend\n",
         // The name is handed to another method.
@@ -538,6 +545,8 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         // Unsafe helper defined on core ancestor (`Module#helper` using `eval` or `const_set`).
         "class Module\n  def helper(name, payload) = eval(\"const_set(name, payload)\")\nend\n",
         "class Module\n  def helper(name, payload) = const_set(name, payload)\nend\n",
+        // Reopening the owner through a constant alias with an unsafe target definition.
+        "Alias = Operation\nmodule Alias\n  def self.tool(name, payload) = Helper.replace(self, name, payload)\nend\n",
     ] {
         assert!(
             !folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(extra_attack)),

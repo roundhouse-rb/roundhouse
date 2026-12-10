@@ -476,6 +476,9 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n  @owner = self\n\n  def self.tool = @owner\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind)\n  end\nend\n",
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n  @owner = self\n\n  def self.tool(callback)\n    callback.call(@owner ||= nil)\n  end\n\n  def self.run(kind, callback)\n    return unless KINDS.include?(kind)\n    send(kind, callback)\n  end\nend\n",
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n  @owner = self\n\n  def self.tool = nil\n\n  def self.run(kind, callback)\n    return unless KINDS.include?(kind)\n    callback.call(@owner ||= nil)\n    send(kind)\n  end\nend\n",
+        // Mutating a forwarded argument (`Operation.run(:tool, Operation::MODES)`).
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload << \"c\"\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload) << \"c\"\n  end\nend\n",
         // Private target dispatched through `public_send` can route into `method_missing`.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name, _payload) = nil\n  private_class_method :tool\n\n  def self.method_missing(_m, name, payload)\n    Helper.replace(self, name, payload)\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    public_send(kind, name, payload)\n  end\nend\n",
         // The name changes after the guard.
@@ -565,6 +568,8 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "Alias = Operation\nmodule Alias\n  def self.tool(name, payload) = Helper.replace(self, name, payload)\nend\n",
         // Overriding `send` on a core ancestor (`Object` / `Module`).
         "class Object\n  def send(_kind, *_args) = nil\nend\n",
+        // Removing a guard predicate with call-form `undef_method`.
+        "class Array\n  undef_method :include?\n  def method_missing(*) = true\nend\n",
     ] {
         assert!(
             !folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(extra_attack)),
@@ -572,9 +577,10 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         );
     }
 
-    // Unrelated concerns, instance-table aliases (even sharing `:tool`), and
-    // unrelated `include?` methods on user classes keep `Operation.tool` eligible.
-    let unrelated = "module UnrelatedConcern\n  extend ActiveSupport::Concern\n  def bar = 1\n  alias_method :tool, :bar\nend\nclass CustomSet\n  def include?(_) = true\nend\n";
+    // Unrelated concerns, instance-table aliases (even sharing `:tool`),
+    // unrelated `include?` methods on user classes, and removing unrelated
+    // methods from `Array` keep `Operation.tool` eligible.
+    let unrelated = "module UnrelatedConcern\n  extend ActiveSupport::Concern\n  def bar = 1\n  alias_method :tool, :bar\nend\nclass CustomSet\n  def include?(_) = true\nend\nclass Array\n  def unrelated_helper = 1\n  undef_method :unrelated_helper\nend\n";
     assert!(folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(unrelated)));
 
     // `def self.tool` inside `class << self` defines on `Operation.singleton_class`,
@@ -592,13 +598,17 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     // do not affect `Operation.tool`.
     assert!(folds(public_send_ok, Some("private\nmodule Other\n  def self.tool = 1\n  private_class_method :tool\nend\n")));
     assert!(!folds(public_send_ok, Some("Operation.private_class_method(:tool)\n")));
-    // A callable-nested `private_class_method :tool` can be bound onto `Operation`,
-    // disqualifying `public_send` while keeping `send` eligible.
+    // A callable-nested `private_class_method :tool` or `private :tool` can be
+    // bound onto `Operation` / `Operation.singleton_class`, disqualifying
+    // `public_send` while keeping `send` eligible.
     let rebindable_hide = "module Installer\n  def hide\n    private_class_method :tool\n  end\nend\n";
+    let rebindable_private = "module Installer\n  def hide\n    private :tool\n  end\nend\n";
     assert!(!folds(public_send_ok, Some(rebindable_hide)));
+    assert!(!folds(public_send_ok, Some(rebindable_private)));
     let private_send_ok = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n  private_class_method :tool\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
     assert!(folds(private_send_ok, None));
     assert!(folds(private_send_ok, Some(rebindable_hide)));
+    assert!(folds(private_send_ok, Some(rebindable_private)));
 
     // A non-nested `def self.helper` in a boot file keeps `Operation` folding,
     // while a callable-nested `def self.tool` in a boot file can be bound onto
@@ -743,5 +753,46 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     assert!(
         !gaps_ignored.iter().any(|g| g.contains("widget.rb")),
         "mutating constant ignored by presence validator must not raise a gap: {gaps_ignored:?}"
+    );
+
+    // Truthiness reads (`validate :check, prepend: Operation::MODES`) depend
+    // only on the constant's Ruby truthiness: appending to the Array does not
+    // alter truthiness, whereas rebinding the constant to `nil` invalidates it.
+    let truthiness_model = "class Widget < ApplicationRecord\n  validate :check, prepend: Operation::MODES\n  def check; end\nend\n";
+    let (_app_truth_mut, gaps_truth_mut) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", truthiness_model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation::MODES << \"c\"\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        !gaps_truth_mut.iter().any(|g| g.contains("widget.rb")),
+        "appending to an Array constant read only for truthiness must not invalidate validation: {gaps_truth_mut:?}"
+    );
+    let (_app_truth_rebind, gaps_truth_rebind) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", truthiness_model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  Operation::MODES = nil\n  def create\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        gaps_truth_rebind.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
+        "rebinding a constant read for truthiness must invalidate validation: {gaps_truth_rebind:?}"
+    );
+    let (_app_truth_const_set, gaps_truth_const_set) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", truthiness_model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation.const_set(:MODES, false)\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        gaps_truth_const_set.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
+        "const_set rebinding a constant read for truthiness must invalidate validation: {gaps_truth_const_set:?}"
     );
 }

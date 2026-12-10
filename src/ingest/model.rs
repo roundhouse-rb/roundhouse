@@ -1793,10 +1793,16 @@ fn enum_mapping_error(file: &str, column: &str) -> IngestError {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub(super) enum ImportedDepKind {
+    Value,
+    Truthiness,
+}
+
 #[derive(Clone, Eq, PartialEq, Hash)]
 pub(super) enum ValidationDepKey {
     Derived((usize, usize), Span),
-    Imported((usize, usize), String),
+    Imported((usize, usize), String, ImportedDepKind),
 }
 
 /// Replay validation lowering silently for one call to find which imported
@@ -1860,9 +1866,9 @@ fn record_consumed_validation_imports(
     }
     super::survey::rewind(mark);
     super::prism::rewind(warned);
-    for key in table.consumed_imports.borrow().iter() {
-        if let Some(values) = table.imported_validation_value_by_key(key, constants, owners) {
-            uses.insert(ValidationDepKey::Imported(orig, key.clone()), values);
+    for (key, kind) in table.consumed_imports.borrow().iter() {
+        if let Some(values) = table.imported_validation_value_by_key(key, *kind, constants, owners) {
+            uses.insert(ValidationDepKey::Imported(orig, key.clone(), *kind), values);
         }
     }
 }
@@ -2319,6 +2325,10 @@ struct ConstTaint {
     top_level: crate::det::HashSet<usize>,
     top_writes: crate::det::HashMap<String, usize>,
     tainted: crate::det::HashSet<String>,
+    /// Constant names whose binding itself may be replaced or removed
+    /// (writes outside a single plain top-level write, `const_set`, or
+    /// `remove_const`), excluding content-only mutations like `MODES << "c"`.
+    binding_taint: crate::det::HashSet<String>,
     /// `ALIAS = MODES` / `ALIAS = MODES.freeze` (any constant the
     /// right-hand side reads): the two may be one object, so a mutation
     /// through either taints both.
@@ -2392,6 +2402,7 @@ pub(super) fn guarded_target_body_is_safe(def: &ruby_prism::DefNode<'_>) -> bool
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             let name = constant_id_str(&node.name());
             if node.receiver().is_none()
+                || !READ_ONLY_CONST_METHODS.contains(&name.as_ref())
                 || REFLECTION_METHODS.contains(&name.as_ref())
                 || GUARDED_SEND_UNSAFE.contains(&name.as_ref())
                 || GUARDED_TARGET_BODY_UNSAFE.contains(&name.as_ref())
@@ -2687,6 +2698,7 @@ pub(super) fn send_guarded_by_constant_list(
         guard_check: (usize, usize),
         guard_span: (usize, usize),
         call: (usize, usize),
+        call_forwards_args: bool,
         depth: u32,
         bad: bool,
     }
@@ -2777,16 +2789,23 @@ pub(super) fn send_guarded_by_constant_list(
             // start offset (`send(kind, …).send(:eval, …)`) are distinguished.
             let loc = (node.location().start_offset(), node.location().end_offset());
             // Reject any other receiverless call on implicit `self` (which could
-            // call a custom helper returning `self` or mutating constants) as
-            // well as explicit-receiver calls that can rewrite locals, expose
-            // `self`, or reflect on a receiver returned by the guarded dispatch
-            // (e.g. `send(kind).const_get(:MODES) << "c"`).
+            // call a custom helper returning `self` or mutating constants),
+            // explicit-receiver calls that can rewrite locals, expose `self`,
+            // or reflect on a receiver returned by the guarded dispatch, and
+            // mutating calls on forwarded arguments (allowing non-unsafe calls
+            // directly on a zero-extra-arg `send(kind)` whose safe target can
+            // only return a fresh value).
             let call_name = constant_id_str(&node.name());
+            let mutates_fresh_dispatch_result = !self.call_forwards_args
+                && node.receiver().is_some_and(|r| {
+                    (r.location().start_offset(), r.location().end_offset()) == self.call
+                });
             if loc != self.call
                 && (node.receiver().is_none()
                     || REFLECTION_METHODS.contains(&call_name.as_ref())
                     || GUARDED_SEND_UNSAFE.contains(&call_name.as_ref())
-                    || GUARDED_TARGET_BODY_UNSAFE.contains(&call_name.as_ref()))
+                    || GUARDED_TARGET_BODY_UNSAFE.contains(&call_name.as_ref())
+                    || (!READ_ONLY_CONST_METHODS.contains(&call_name.as_ref()) && !mutates_fresh_dispatch_result))
             {
                 self.bad = true;
             }
@@ -2939,7 +2958,16 @@ pub(super) fn send_guarded_by_constant_list(
             self.written(node.name(), node.depth());
         }
     }
-    let mut uses = Uses { var: &var, guard_check, guard_span, call: call_span, depth: 0, bad: false };
+    let call_forwards_args = call.arguments().is_some_and(|a| a.arguments().len() > 1);
+    let mut uses = Uses {
+        var: &var,
+        guard_check,
+        guard_span,
+        call: call_span,
+        call_forwards_args,
+        depth: 0,
+        bad: false,
+    };
     // Parameter defaults run in the same local scope and may capture `var` in a closure.
     if let Some(params) = def.parameters() {
         ruby_prism::Visit::visit(&mut uses, &params.as_node());
@@ -3114,6 +3142,7 @@ impl ConstTaint {
                 .collect(),
             top_writes: Default::default(),
             tainted: Default::default(),
+            binding_taint: Default::default(),
             aliases: Vec::new(),
             snapshot_aliases: Vec::new(),
             reflected: Default::default(),
@@ -3138,12 +3167,19 @@ impl ConstTaint {
     fn scan_tree(
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
-    ) -> (crate::det::HashSet<String>, crate::det::HashSet<String>, crate::det::HashSet<String>, Vec<(String, String)>) {
+    ) -> (
+        crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        Vec<(String, String)>,
+    ) {
         let mut scan = ConstTaint {
             proven_reads: Default::default(),
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
+            binding_taint: Default::default(),
             aliases: Vec::new(),
             snapshot_aliases: Vec::new(),
             reflected: Default::default(),
@@ -3151,11 +3187,20 @@ impl ConstTaint {
             boot_namespaces: None,
         };
         ruby_prism::Visit::visit(&mut scan, root);
-        let ConstTaint { mut tainted, aliases, snapshot_aliases, reflected, named_writes, .. } = scan;
+        let ConstTaint {
+            mut tainted,
+            mut binding_taint,
+            aliases,
+            snapshot_aliases,
+            reflected,
+            named_writes,
+            ..
+        } = scan;
         let mut snapshot_taint = tainted.clone();
-        snapshot_taint.extend(named_writes);
+        snapshot_taint.extend(named_writes.iter().cloned());
+        binding_taint.extend(named_writes);
         Self::alias_closure(&mut tainted, &aliases);
-        (tainted, reflected, snapshot_taint, snapshot_aliases)
+        (tainted, reflected, snapshot_taint, binding_taint, snapshot_aliases)
     }
 
     /// The names a source that runs at boot may leave with another value:
@@ -3174,6 +3219,7 @@ impl ConstTaint {
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
+            binding_taint: Default::default(),
             aliases: Vec::new(),
             snapshot_aliases: Vec::new(),
             reflected: Default::default(),
@@ -3243,7 +3289,9 @@ impl ConstTaint {
 
     fn taint(&mut self, name: Option<ruby_prism::ConstantId<'_>>) {
         if let Some(name) = name {
-            self.tainted.insert(constant_id_str(&name).to_string());
+            let name = constant_id_str(&name).to_string();
+            self.tainted.insert(name.clone());
+            self.binding_taint.insert(name);
         }
     }
 }
@@ -3272,7 +3320,8 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
             }
             *self.top_writes.entry(name).or_default() += 1;
         } else {
-            self.tainted.insert(name);
+            self.tainted.insert(name.clone());
+            self.binding_taint.insert(name);
         }
         ruby_prism::visit_constant_write_node(self, node);
     }
@@ -3580,8 +3629,10 @@ pub(super) struct ClassConsts {
     /// post-load recheck (`validate_consumed_sources`) detects when a
     /// consumed source invalidates a folded cross-class validation constant.
     imported_keys: crate::det::HashSet<String>,
-    /// Imported keys actually read by lookup methods during validation lowering.
-    consumed_imports: std::cell::RefCell<crate::det::HashSet<String>>,
+    /// Imported keys actually read by lookup methods during validation lowering,
+    /// tagged with whether the validator consumed the constant's value or only
+    /// its Ruby truthiness.
+    consumed_imports: std::cell::RefCell<crate::det::HashSet<(String, ImportedDepKind)>>,
 }
 
 /// The operators [`ClassConsts::int_expr`] folds.
@@ -3668,9 +3719,9 @@ impl ClassConsts {
         out
     }
 
-    fn note_import(&self, key: &str) {
+    fn note_import(&self, key: &str, kind: ImportedDepKind) {
         if self.imported_keys.contains(key) {
-            self.consumed_imports.borrow_mut().insert(key.to_string());
+            self.consumed_imports.borrow_mut().insert((key.to_string(), kind));
         }
     }
 
@@ -3714,7 +3765,7 @@ impl ClassConsts {
         }
         if let Some(key) = const_key(node) {
             if let Some(list) = self.lists.get(&key) {
-                self.note_import(&key);
+                self.note_import(&key, ImportedDepKind::Value);
                 return Some(list.clone());
             }
             return None;
@@ -3759,7 +3810,7 @@ impl ClassConsts {
         }
         if let Some(key) = const_key(node) {
             if let Some(keys) = self.hash_keys.get(&key) {
-                self.note_import(&key);
+                self.note_import(&key, ImportedDepKind::Value);
                 return Some(keys.clone());
             }
             return None;
@@ -3828,7 +3879,7 @@ impl ClassConsts {
         }
         if let Some(key) = const_key(node) {
             if let Some(re) = self.regexes.get(&key) {
-                self.note_import(&key);
+                self.note_import(&key, ImportedDepKind::Value);
                 return Some(re.clone());
             }
             return None;
@@ -4038,10 +4089,20 @@ impl ClassConsts {
     fn imported_validation_value_by_key(
         &self,
         key: &str,
+        kind: ImportedDepKind,
         constants: &enum_constants::EnumConstants,
         owners: &[String],
     ) -> Option<Vec<Literal>> {
-        if !self.imported_keys.contains(key) || !constants.snapshot_constant_is_stable(key, owners) {
+        if !self.imported_keys.contains(key) {
+            return None;
+        }
+        if kind == ImportedDepKind::Truthiness {
+            if !constants.snapshot_binding_is_stable(key, owners) {
+                return None;
+            }
+            return self.truth_values.get(key).map(|b| vec![Literal::Bool { value: *b }]);
+        }
+        if !constants.snapshot_constant_is_stable(key, owners) {
             return None;
         }
         if let Some(list) = self.lists.get(key) {
@@ -4142,7 +4203,7 @@ impl ClassConsts {
         }
         if let Some(key) = const_key(node) {
             if let Some(&b) = self.truth_values.get(&key) {
-                self.note_import(&key);
+                self.note_import(&key, ImportedDepKind::Truthiness);
                 return Some(b);
             }
             return None;
@@ -4201,7 +4262,7 @@ impl ClassConsts {
         }
         if let Some(key) = const_key(node) {
             if let Some(lit) = self.scalars.get(&key) {
-                self.note_import(&key);
+                self.note_import(&key, ImportedDepKind::Value);
                 return Some(lit.clone());
             }
             return None;
@@ -4229,7 +4290,7 @@ impl ClassConsts {
         }
         if let Some(key) = const_key(node) {
             if let Some(&n) = self.integers.get(&key) {
-                self.note_import(&key);
+                self.note_import(&key, ImportedDepKind::Value);
                 return Some(n);
             }
             return None;

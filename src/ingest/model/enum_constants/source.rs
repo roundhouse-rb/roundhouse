@@ -414,10 +414,15 @@ impl EnumConstants {
                         constants.open_singletons.insert(owner.clone());
                     }
                     let affects_guard_pred = in_eval
+                        || nested_in_callable
                         || owner.as_deref().is_none_or(|o| is_guard_predicate_owner(o) || is_core_owner(o));
                     for name_node in undef.names().iter() {
                         let name = symbol_value(&name_node);
-                        if affects_guard_pred && name.as_deref().is_none_or(is_guard_predicate_method) {
+                        if affects_guard_pred
+                            && name
+                                .as_deref()
+                                .is_none_or(|n| is_guard_predicate_method(n) || is_dispatch_method(n))
+                        {
                             constants.guard_predicate_overridden = true;
                         }
                         if let Some(name) = name {
@@ -434,8 +439,14 @@ impl EnumConstants {
                     {
                         constants.open_singletons.insert(owner.clone());
                     }
-                    if in_eval || owner.as_deref().is_none_or(|o| is_guard_predicate_owner(o) || is_core_owner(o)) {
-                        if symbol_value(&alias.new_name()).as_deref().is_none_or(is_guard_predicate_method) {
+                    if in_eval
+                        || nested_in_callable
+                        || owner.as_deref().is_none_or(|o| is_guard_predicate_owner(o) || is_core_owner(o))
+                    {
+                        if symbol_value(&alias.new_name())
+                            .as_deref()
+                            .is_none_or(|n| is_guard_predicate_method(n) || is_dispatch_method(n))
+                        {
                             constants.guard_predicate_overridden = true;
                         }
                     }
@@ -491,9 +502,15 @@ impl EnumConstants {
                             .and_then(|p| p.rsplit("::").next().map(is_core_owner))
                             .unwrap_or(true),
                     };
+                let touches_predicate_or_core_or_rebindable = touches_predicate_or_core
+                    || (nested_in_callable && call.receiver().is_none_or(|r| r.as_self_node().is_some()));
                 if matches!(method.as_str(), "alias_method" | "define_method")
-                    && touches_predicate_or_core
-                    && args.first().and_then(symbol_or_string_value).as_deref().is_none_or(is_guard_predicate_method)
+                    && touches_predicate_or_core_or_rebindable
+                    && args
+                        .first()
+                        .and_then(symbol_or_string_value)
+                        .as_deref()
+                        .is_none_or(|n| is_guard_predicate_method(n) || is_dispatch_method(n))
                 {
                     constants.guard_predicate_overridden = true;
                 } else if matches!(
@@ -555,6 +572,16 @@ impl EnumConstants {
                         mark_guarded_target(call.receiver(), &owner, in_eval, constants);
                     }
                 } else if matches!(method.as_str(), "remove_method" | "undef_method") {
+                    if touches_predicate_or_core_or_rebindable
+                        && (args.is_empty()
+                            || args.iter().any(|a| {
+                                symbol_or_string_value(a)
+                                    .as_deref()
+                                    .is_none_or(|n| is_guard_predicate_method(n) || is_dispatch_method(n))
+                            }))
+                    {
+                        constants.guard_predicate_overridden = true;
+                    }
                     if !args.is_empty() && args.iter().all(|a| symbol_or_string_value(a).is_some()) {
                         for arg in &args {
                             if let Some(name) = symbol_or_string_value(arg) {
@@ -581,6 +608,7 @@ impl EnumConstants {
                         && (is_singleton_vis
                             || in_singleton_class.is_some()
                             || in_eval
+                            || (nested_in_callable && call.receiver().is_none_or(|r| r.as_self_node().is_some()))
                             || call.receiver().is_some()
                             || owner.as_deref().is_none_or(is_core_owner));
                     if affects_singleton {
@@ -950,18 +978,22 @@ impl EnumConstants {
             let direct_writes = collector.direct_writes;
             match kind {
                 SourceKind::Inputs => {
-                    let (tainted, reflected, snapshot_taint, aliases) = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
+                    let (tainted, reflected, snapshot_taint, binding_taint, aliases) =
+                        super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
                     self.foreign_taint.extend(tainted);
                     self.reflected.extend(reflected);
                     self.snapshot_taint.extend(snapshot_taint);
+                    self.snapshot_binding_taint.extend(binding_taint);
                     self.snapshot_aliases.extend(aliases);
                 }
                 // A boot source calls the app's classes freely (`Gadget.count`):
                 // the scan skips a receiver rooted at a class or module
                 // (`ConstTaint::names_boot_namespace`).
                 SourceKind::Boot => {
-                    let (_, reflected, _, _) = super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
+                    let (_, reflected, _, binding_taint, _) =
+                        super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
                     self.snapshot_reflected.extend(reflected);
+                    self.snapshot_binding_taint.extend(binding_taint);
                     let namespaces: crate::det::HashSet<String> = self
                         .values
                         .iter()
@@ -976,8 +1008,10 @@ impl EnumConstants {
                     self.boot_aliases.extend(aliases);
                 }
                 SourceKind::Mutations => {
-                    let (_, reflected, tainted, aliases) = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
+                    let (_, reflected, tainted, binding_taint, aliases) =
+                        super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
                     self.snapshot_taint.extend(tainted);
+                    self.snapshot_binding_taint.extend(binding_taint);
                     self.snapshot_aliases.extend(aliases);
                     self.snapshot_reflected.extend(reflected);
                 }

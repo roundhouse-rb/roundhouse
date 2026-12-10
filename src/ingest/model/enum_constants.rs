@@ -134,6 +134,7 @@ pub(in crate::ingest) struct EnumConstants {
     /// unguarded one is. Settled in `finish`.
     guarded_sends: Vec<(String, String, String)>,
     snapshot_taint: crate::det::HashSet<String>,
+    snapshot_binding_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
     snapshot_reflected: crate::det::HashSet<String>,
     /// `ALIAS = KINDS` edges the boot sources write, across all of them:
@@ -518,6 +519,22 @@ impl EnumConstants {
             && self.write_counts.get(&name) == Some(&1)
             && self.owner_consts.get(owner).is_some_and(Option::is_some)
             && !tainted.contains(member)
+            && !self.reflected.contains("Object")
+            && !owner.split("::").any(|segment| self.reflected.contains(segment))
+            && !self.snapshot_reflected.contains("Object")
+            && !owner.split("::").any(|segment| self.snapshot_reflected.contains(segment))
+    }
+
+    /// Whether the constant's binding itself (as opposed to mutable element
+    /// contents) has not been replaced or removed: content-only mutations like
+    /// `MODES << "c"` do not alter a truthiness check on an Array constant.
+    pub(in crate::ingest) fn snapshot_binding_is_stable(&self, key: &str, owners: &[String]) -> bool {
+        let Some(name) = self.resolve_name(key, owners) else { return false };
+        let Some((owner, member)) = name.rsplit_once("::") else { return false };
+        self.namespace_chain_valid(&name)
+            && self.write_counts.get(&name) == Some(&1)
+            && self.owner_consts.get(owner).is_some_and(Option::is_some)
+            && !self.snapshot_binding_taint.contains(member)
             && !self.reflected.contains("Object")
             && !owner.split("::").any(|segment| self.reflected.contains(segment))
             && !self.snapshot_reflected.contains("Object")

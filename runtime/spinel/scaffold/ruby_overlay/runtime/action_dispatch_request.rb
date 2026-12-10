@@ -423,12 +423,25 @@ module ActionDispatch
       if io.is_a?(StringIO)
         io.string.dup
       elsif io.respond_to?(:read)
-        pos = io.pos if io.respond_to?(:pos)
-        io.rewind if io.respond_to?(:rewind)
+        seekable = false
+        pos = nil
         begin
-          io.read.to_s
-        ensure
-          io.pos = pos if pos && io.respond_to?(:pos=)
+          pos = io.pos if io.respond_to?(:pos)
+          io.rewind if io.respond_to?(:rewind)
+          seekable = true
+        rescue Errno::ESPIPE, IOError
+          seekable = false
+        end
+        if seekable
+          begin
+            io.read.to_s
+          ensure
+            io.pos = pos if pos && io.respond_to?(:pos=)
+          end
+        else
+          data = io.read.to_s
+          @body = StringIO.new(data)
+          data.dup
         end
       else
         io.to_s

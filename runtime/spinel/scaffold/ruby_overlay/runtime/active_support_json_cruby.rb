@@ -40,7 +40,25 @@ module ActiveSupport
       def encode_without_escape(value)
         ::JSON.generate(value, strict: true)
       rescue ::JSON::GeneratorError
+        if custom_to_json?(value)
+          begin
+            return value.to_json(escape: false)
+          rescue ArgumentError
+            return value.to_json
+          end
+        end
         ::JSON.generate(ActiveSupport::JSON.jsonable(value))
+      end
+
+      private
+
+      def custom_to_json?(value)
+        return false if value.nil? || value == true || value == false ||
+          value.is_a?(String) || value.is_a?(Integer) || value.is_a?(Float) ||
+          value.is_a?(Symbol) || value.is_a?(Time) || value.is_a?(Array) || value.is_a?(Hash)
+        return false unless value.respond_to?(:to_json)
+        owner = value.method(:to_json).owner
+        owner != Object && owner != Kernel && !owner.name.to_s.start_with?("JSON::")
       end
     end
   end

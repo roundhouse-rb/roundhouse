@@ -435,6 +435,15 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    Kernel.public_send(:eval, \"kind = :const_set\")\n    send(kind, name, payload)\n  end\nend\n",
         // Chained `.send(:eval, ...)` shares `start_offset` with the guarded `send`.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    2.times do\n      send(kind, name, payload).send(:eval, \"kind = :const_set\")\n    end\n  end\n\n  def self.tool(_name, _payload) = nil\nend\n",
+        // Aliasing an unsafe method onto a listed name (via `alias_method` or `alias`).
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  class << self\n    alias_method :tool, :const_set\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  class << self\n    alias tool const_set\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // Even with a plain `def self.tool`, later aliasing in `class << self` must still reject.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name, _payload) = nil\n\n  class << self\n    alias_method :tool, :const_set\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // Guard target not defined as a plain singleton method on the owner.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[missing].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n",
+        // Instance `def` with an alias to `eval` is not a singleton guarded dispatch.
+        "class Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  alias_method :tool, :eval\n\n  def run(kind, code)\n    return unless KINDS.include?(kind)\n    send(kind, code)\n  end\nend\n",
         // The name changes after the guard.
         "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    kind = payload\n    send(kind, payload)\n  end\nend\n",
         // The name is handed to another method.
@@ -461,9 +470,40 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     let sym_in_block = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payloads)\n    return unless KINDS.include?(kind)\n    payloads.each { |p| send(kind, p.to_s) }\n  end\n\n  def self.tool(p) = p\n  def self.form(p) = p\nend\n";
     assert!(folds(sym_in_block, None), "{sym_in_block}");
 
-    // The list itself changed elsewhere: the guard proves nothing.
+    // The list itself changed elsewhere, or an external file aliases/extends
+    // the owner's singleton methods: the guard proves nothing.
     let mutated = "class Loader\n  def self.add(name) = Operation::KINDS << name\nend\n";
     assert!(!folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(mutated)));
+
+    for extra_attack in [
+        "Operation.singleton_class.alias_method(:tool, :const_set)\n",
+        "module Evil\n  def tool(name, payload) = const_set(name, payload)\nend\nOperation.extend(Evil)\n",
+        "class Module\n  alias_method :tool, :const_set\nend\n",
+    ] {
+        assert!(
+            !folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(extra_attack)),
+            "{extra_attack}"
+        );
+    }
+
+    // Unrelated concerns/aliases on other classes keep the ordinary unaliased dispatch eligible.
+    let unrelated = "module UnrelatedConcern\n  extend ActiveSupport::Concern\n  def bar = 1\n  alias_method :other_helper, :bar\nend\n";
+    assert!(folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(unrelated)));
+
+    // Consumed controller aliasing `:tool` to `:const_set` after initial
+    // settlement must invalidate the folded validation list.
+    let (_app_after_alias, gaps_after_alias) = ingest(&[
+        ("app/models/operation.rb", &guarded("return unless KINDS.include?(kind)", "%i[tool form]")),
+        ("app/models/widget.rb", model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation.singleton_class.alias_method(:tool, :const_set)\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        gaps_after_alias.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
+        "expected consumed controller alias_method on Operation to invalidate folded validation: {gaps_after_alias:?}"
+    );
 
     // A later consumed non-input source (e.g. a controller) mutating the guard
     // list OR the validated constant itself after initial settlement must

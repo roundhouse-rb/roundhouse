@@ -6,18 +6,6 @@ use super::{EnumConstant, EnumConstants, SourceFact, SurfaceUse, ValueContext};
 impl EnumConstants {
     pub(in crate::ingest) fn finish(&mut self) {
         super::super::ConstTaint::close_aliases(&mut self.foreign_taint, &self.boot_aliases);
-        // Retain `guarded_sends` across `finish` calls so a later consumed
-        // source that mutates or reflects on a guard list invalidates the
-        // owner during `validate_consumed_sources`.
-        let mut snapshot_tainted = self.snapshot_taint.clone();
-        super::super::ConstTaint::close_aliases(&mut snapshot_tainted, &self.snapshot_aliases);
-        for (owner, list) in &self.guarded_sends {
-            if !self.guard_list_is_safe(owner, list, &snapshot_tainted) {
-                let last = owner.rsplit("::").next().unwrap_or(owner).to_string();
-                self.reflected.insert(last.clone());
-                self.snapshot_reflected.insert(last);
-            }
-        }
         let facts = std::mem::take(&mut self.facts);
         for fact in &facts {
             let SourceFact::Write(subject) = fact else {
@@ -159,6 +147,32 @@ impl EnumConstants {
         // A later original-source snapshot adds mutation facts. Retain these
         // argument/consumer relationships so invalidation can propagate again.
         self.facts = facts;
+
+        // Retain `guarded_sends` across `finish` calls so a later consumed
+        // source that mutates, reflects on, or aliases a guard target
+        // invalidates the owner during `validate_consumed_sources`. Settle
+        // after `facts` so `namespace_chain_valid` sees every invalidation.
+        let mut snapshot_tainted = self.snapshot_taint.clone();
+        super::super::ConstTaint::close_aliases(&mut snapshot_tainted, &self.snapshot_aliases);
+        let mut uncertain_owners = self.open_singletons.clone();
+        uncertain_owners.extend(self.guarded_send_uncertain_owners.iter().cloned());
+        super::super::ConstTaint::close_aliases(&mut uncertain_owners, &self.snapshot_aliases);
+        loop {
+            let mut reflected_closed = self.reflected.clone();
+            reflected_closed.extend(self.snapshot_reflected.iter().cloned());
+            super::super::ConstTaint::close_aliases(&mut reflected_closed, &self.snapshot_aliases);
+            let mut changed = false;
+            for (owner, list) in &self.guarded_sends {
+                if !self.guard_list_is_safe(owner, list, &snapshot_tainted, &uncertain_owners, &reflected_closed) {
+                    let last = owner.rsplit("::").next().unwrap_or(owner).to_string();
+                    changed |= self.reflected.insert(last.clone());
+                    changed |= self.snapshot_reflected.insert(last);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     fn harmless_use(&self, name: &str, owners: &[String], usage: &SurfaceUse) -> bool {
@@ -235,42 +249,69 @@ impl EnumConstants {
 impl EnumConstants {
     /// Whether `owner::list`, the constant a `send(kind, …)` guard checks
     /// `kind` against, is the one list its single plain write folds to,
-    /// unchanged anywhere, of Strings and Symbols none of which names a
-    /// method that reaches an owner's constants.
-    /// Whether `owner::list`, the constant a `send(kind, …)` guard checks
-    /// `kind` against, is the one list its single plain write folds to,
-    /// unchanged anywhere, of immutable Symbols none of which names a
-    /// method that reaches an owner's constants. String lists are rejected
-    /// because `String#==` delegates to non-String objects (`==` / `to_str`)
-    /// and mutable Strings can be mutated through aliases.
+    /// unchanged anywhere, of immutable Symbols naming safe singleton methods
+    /// defined directly on `owner` without aliases or open singleton mutations.
+    /// String lists are rejected because `String#==` delegates to non-String
+    /// objects (`==` / `to_str`) and mutable Strings can be mutated through
+    /// aliases.
     fn guard_list_is_safe(
         &self,
         owner: &str,
         list: &str,
         snapshot_tainted: &crate::det::HashSet<String>,
+        uncertain_owners: &crate::det::HashSet<String>,
+        reflected_closed: &crate::det::HashSet<String>,
     ) -> bool {
         use crate::expr::Literal;
         let name = format!("{owner}::{list}");
-        if !self.namespace_chain_valid(&name)
+        if self.singletons_unknown
+            || self.unknown_guarded_send_methods
+            || !self.namespace_chain_valid(&name)
             || self.write_counts.get(&name) != Some(&1)
             || self.foreign_taint.contains(list)
             || self.foreign_taint.contains(&name)
             || snapshot_tainted.contains(list)
             || snapshot_tainted.contains(&name)
-            || self.reflected.contains("Object")
-            || owner.split("::").any(|segment| self.reflected.contains(segment))
-            || self.snapshot_reflected.contains("Object")
-            || owner.split("::").any(|segment| self.snapshot_reflected.contains(segment))
+            || reflected_closed.contains("Object")
+            || owner.split("::").any(|segment| reflected_closed.contains(segment))
+            || uncertain_owners.contains("Object")
+            || owner.split("::").any(|segment| uncertain_owners.contains(segment))
         {
             return false;
+        }
+        // If `owner` inherits from a superclass whose singleton methods are
+        // reflected or uncertain, a target method invoking `super` could reach
+        // reflection on `self`.
+        let mut seen = crate::det::HashSet::default();
+        let mut stack = vec![owner.to_string()];
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            let Some(supers) = self.parents.get(&current) else { continue };
+            for base in supers {
+                let resolved = self
+                    .resolve_name(&base.path, &base.owners)
+                    .unwrap_or_else(|| base.path.trim_start_matches("::").to_string());
+                if resolved.split("::").any(|s| reflected_closed.contains(s) || uncertain_owners.contains(s)) {
+                    return false;
+                }
+                stack.push(resolved);
+            }
         }
         let Some(Some(table)) = self.owner_consts.get(owner) else { return false };
         let Some(values) = table.lists.get(list) else { return false };
         values.iter().all(|value| match value {
             // Only immutable Symbols guarantee dispatch identity: `Symbol#==`
             // matches only the identical Symbol (immune to `DispatchName#==`/
-            // `#to_str` spoofing and aliased String mutation).
-            Literal::Sym { value } => super::super::guarded_send_name_is_safe(value.as_str()),
+            // `#to_str` spoofing and aliased String mutation). Each target must
+            // also be an unaliased plain singleton method of `owner`.
+            Literal::Sym { value } => {
+                super::super::guarded_send_name_is_safe(value.as_str())
+                    && self.full_singleton_methods.contains(&(owner.to_string(), value.to_string()))
+                    && !self.uncertain_singleton_methods.contains(value.as_str())
+                    && !self.aliased_methods.contains(value.as_str())
+            }
             _ => false,
         })
     }

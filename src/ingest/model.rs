@@ -2347,6 +2347,12 @@ pub(super) fn send_guarded_by_constant_list(
         return None;
     }
     let def = parents[at].as_def_node()?;
+    // Only a singleton `def self.…` directly on the owner module/class: an
+    // instance `def` dispatches on instances (including arbitrary subclasses)
+    // whose method table is not the owner's singleton methods.
+    if !def.receiver().is_some_and(|r| r.as_self_node().is_some()) {
+        return None;
+    }
     let body = def.body()?;
     let stmts: Vec<Node<'_>> = if let Some(begin) = body.as_begin_node() {
         begin.statements()?.body().iter().collect()

@@ -1,7 +1,7 @@
 //! Prism declaration collection and lexical traversal. Use-context syntax is
 //! classified separately; only policy interprets the resulting typed facts.
 
-use super::super::super::util::{constant_id_str, flatten_statements, symbol_or_string_value};
+use super::super::super::util::{constant_id_str, flatten_statements, symbol_or_string_value, symbol_value};
 use super::super::super::{expr, library_class, prism};
 use super::{
     EnumConstant, EnumConstants, ScopedName, SourceFact, SurfaceUse, ValueContext, context,
@@ -141,11 +141,48 @@ impl EnumConstants {
             /// by its last segment, and an unknown receiver opens every
             /// owner.
             fn record_singleton(&mut self, node: &Node<'_>) {
-                let owner = self
-                    .nesting
-                    .last()
+                let full_owner = self.nesting.last().cloned();
+                let owner = full_owner
+                    .as_deref()
                     .map(|name| name.rsplit("::").next().unwrap_or(name).to_string());
                 let constants = &mut *self.constants;
+                let is_core_owner = |name: &str| {
+                    matches!(name, "Object" | "Module" | "Class" | "Kernel" | "BasicObject")
+                };
+                let mark_guarded_target = |receiver: Option<Node<'_>>,
+                                           owner: &Option<String>,
+                                           in_eval: bool,
+                                           constants: &mut EnumConstants| {
+                    if in_eval && receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+                        constants.unknown_guarded_send_methods = true;
+                        return;
+                    }
+                    match receiver {
+                        None => match owner {
+                            Some(o) if !is_core_owner(o) => {
+                                constants.guarded_send_uncertain_owners.insert(o.clone());
+                            }
+                            _ => constants.unknown_guarded_send_methods = true,
+                        },
+                        Some(r) if r.as_self_node().is_some() => match owner {
+                            Some(o) if !is_core_owner(o) => {
+                                constants.guarded_send_uncertain_owners.insert(o.clone());
+                            }
+                            _ => constants.unknown_guarded_send_methods = true,
+                        },
+                        Some(r) => match EnumConstants::path(&r) {
+                            Some(path) => {
+                                let last = path.rsplit("::").next().unwrap_or(&path);
+                                if is_core_owner(last) {
+                                    constants.unknown_guarded_send_methods = true;
+                                } else {
+                                    constants.guarded_send_uncertain_owners.insert(last.to_string());
+                                }
+                            }
+                            None => constants.unknown_guarded_send_methods = true,
+                        },
+                    }
+                };
                 // The innermost `class << x` around this node, if any,
                 // before any nested def/class (a scope boundary).
                 let singleton = self.parents.iter().rev().find_map(|parent| match parent {
@@ -171,6 +208,13 @@ impl EnumConstants {
                     }
                     match (def.receiver(), &singleton, &owner) {
                         (Some(receiver), _, Some(owner)) if receiver.as_self_node().is_some() => {
+                            if matches!(self.kind, SourceKind::Inputs) {
+                                if let Some(full) = &full_owner {
+                                    constants.full_singleton_methods.insert((full.clone(), method.clone()));
+                                }
+                            } else {
+                                constants.guarded_send_uncertain_owners.insert(owner.clone());
+                            }
                             constants.singleton_methods.insert((owner.clone(), method));
                         }
                         (Some(receiver), _, None) if receiver.as_self_node().is_some() => {}
@@ -178,12 +222,32 @@ impl EnumConstants {
                             constants.uncertain_singleton_methods.insert(method);
                         }
                         (None, Some(class), Some(owner)) if on_self(&class.expression()) => {
+                            if matches!(self.kind, SourceKind::Inputs) {
+                                if let Some(full) = &full_owner {
+                                    constants.full_singleton_methods.insert((full.clone(), method.clone()));
+                                }
+                            } else {
+                                constants.guarded_send_uncertain_owners.insert(owner.clone());
+                            }
                             constants.singleton_methods.insert((owner.clone(), method));
                         }
                         (None, Some(_), _) => {
                             constants.uncertain_singleton_methods.insert(method);
                         }
                         (None, None, _) => {}
+                    }
+                    return;
+                }
+                if let Some(alias) = node.as_alias_method_node() {
+                    if let [.., Node::SingletonClassNode { .. }, Node::StatementsNode { .. }] = self.parents.as_slice()
+                        && let Some(owner) = &owner
+                    {
+                        constants.open_singletons.insert(owner.clone());
+                    }
+                    if let Some(name) = symbol_value(&alias.new_name()) {
+                        constants.aliased_methods.insert(name);
+                    } else {
+                        mark_guarded_target(None, &owner, in_eval, constants);
                     }
                     return;
                 }
@@ -216,6 +280,26 @@ impl EnumConstants {
                 {
                     method = sent;
                     args.remove(0);
+                }
+                if matches!(method.as_str(), "alias_method" | "define_method" | "define_singleton_method") {
+                    if let Some(name) = args.first().and_then(symbol_or_string_value) {
+                        constants.aliased_methods.insert(name);
+                    } else {
+                        mark_guarded_target(call.receiver(), &owner, in_eval, constants);
+                    }
+                } else if matches!(method.as_str(), "extend" | "remove_method" | "undef_method") {
+                    mark_guarded_target(call.receiver(), &owner, in_eval, constants);
+                } else if matches!(method.as_str(), "include" | "prepend") {
+                    let touches_core = match call.receiver() {
+                        None => in_eval || owner.as_deref().is_none_or(is_core_owner),
+                        Some(r) if r.as_self_node().is_some() => in_eval || owner.as_deref().is_none_or(is_core_owner),
+                        Some(r) => EnumConstants::path(&r)
+                            .and_then(|p| p.rsplit("::").next().map(is_core_owner))
+                            .unwrap_or(false),
+                    };
+                    if touches_core {
+                        constants.unknown_guarded_send_methods = true;
+                    }
                 }
                 if super::derived::SINGLETON_METHODS.contains(&method.as_str()) {
                     // `define_singleton_method(:name)` on any receiver.

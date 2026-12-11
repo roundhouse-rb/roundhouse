@@ -64,6 +64,7 @@ mod job_class_lookup;
 mod settled_conditionals;
 mod dry_monads;
 mod dry_validation;
+mod phlex;
 mod representable;
 mod active_model_serializer;
 mod active_model_serializer_08;

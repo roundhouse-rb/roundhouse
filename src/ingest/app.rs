@@ -3769,6 +3769,8 @@ end
     // Representable decorators: expanded into plain methods the same way;
     // survey mode ledgers an unsupported one and keeps going.
     super::representable::lower_representable_decorators(&mut app, &sources)?;
+    // Phlex components: none is lowered yet, so each is refused (survey mode ledgers it).
+    super::phlex::refuse_components(&mut app, &sources)?;
     // ActiveModel::Serializer classes, the same way; their controllers'
     // `render json: x, serializer: S` sites call the expansion.
     // Before the serializers, so a copy's `each_serializer:` is a constant the array rewrite reads.

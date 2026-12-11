@@ -753,6 +753,7 @@ pub(super) fn apply(app: &mut App, callbacks: Vec<Callback>) -> IngestResult<()>
     }
     methods.extend(run);
     app.library_classes.push(LibraryClass {
+        is_sorbet_generic: false,
         name: runner,
         is_module: true,
         parent: None,

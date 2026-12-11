@@ -3235,6 +3235,7 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     let id = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), name.as_str())));
     let parent = Some(ClassId(Symbol::from(base.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::"))));
     let mut class = LibraryClass {
+        is_sorbet_generic: false,
         name: id.clone(),
         is_module: false,
         parent,

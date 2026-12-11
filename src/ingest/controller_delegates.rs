@@ -30,6 +30,7 @@ pub(super) fn expand(app: &mut App) {
             })
             .collect();
         let mut lc = LibraryClass {
+            is_sorbet_generic: false,
             name: controller.name.clone(),
             is_module: false,
             parent: controller.parent.clone(),

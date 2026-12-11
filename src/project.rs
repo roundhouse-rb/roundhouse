@@ -16959,6 +16959,7 @@ mod tests {
     fn puma_boot_hooks_refuse_a_missing_native_startup_anchor() {
         let mut app = App::new();
         app.library_classes.push(crate::dialect::LibraryClass {
+            is_sorbet_generic: false,
             name: crate::ident::ClassId(crate::ident::Symbol::from(crate::ingest::puma_boot::CLASS)),
             is_module: false,
             parent: None,
@@ -19041,6 +19042,7 @@ mod tests {
 
         let cable = crate::runtime_files::read_to_string("runtime/spinel/action_cable.rb").unwrap();
         let connection_class = |name: &str| LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(Symbol::from(name)),
             is_module: false,
             parent: Some(ClassId(Symbol::from("ActionCable::Connection::Base"))),
@@ -19217,6 +19219,7 @@ mod tests {
             kind: MixinKind::Include,
         });
         modapp.library_classes.push(crate::dialect::LibraryClass {
+            is_sorbet_generic: false,
             name: crate::ident::ClassId(Symbol::from("Greetable")),
             is_module: true,
             parent: None,

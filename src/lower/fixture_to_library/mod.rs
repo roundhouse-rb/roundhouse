@@ -298,6 +298,7 @@ fn build_fixture_class(
     });
 
     LibraryClass {
+        is_sorbet_generic: false,
         name: owner_id,
         is_module: true,
         parent: None,

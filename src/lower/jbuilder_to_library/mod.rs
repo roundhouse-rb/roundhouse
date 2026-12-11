@@ -214,6 +214,7 @@ pub fn jbuilder_signature_classes(views: &[View], app: &App) -> Vec<LibraryClass
         .map(|v| {
             let (module_id, method) = jbuilder_signature_method(v, app, &partials);
             LibraryClass {
+                is_sorbet_generic: false,
                 name: module_id,
                 is_module: true,
                 parent: None,
@@ -414,6 +415,7 @@ fn build_library_class(
     }
 
     LibraryClass {
+        is_sorbet_generic: false,
         name: module_id,
         is_module: true,
         parent: None,

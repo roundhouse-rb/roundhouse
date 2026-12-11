@@ -313,6 +313,7 @@ mod tests {
         let mut app = App::new();
         for c in channels {
             app.library_classes.push(crate::dialect::LibraryClass {
+                is_sorbet_generic: false,
                 name: ClassId(Symbol::from(*c)),
                 is_module: false,
                 parent: Some(ClassId(Symbol::from("ApplicationCable::Channel"))),

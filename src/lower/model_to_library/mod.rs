@@ -860,6 +860,7 @@ pub fn lower_model_to_library_class(model: &Model, schema: &Schema) -> LibraryCl
 fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>) -> LibraryClass {
     apply_inherited_visibility(model, &mut methods);
     LibraryClass {
+        is_sorbet_generic: false,
         name: model.name.clone(),
         is_module: false,
         parent: model.parent.clone(),

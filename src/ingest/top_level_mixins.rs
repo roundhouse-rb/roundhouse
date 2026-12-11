@@ -121,6 +121,7 @@ fn root_constants(expr: &mut Expr) {
 
 fn opening(name: String, includes: Vec<ClassId>, include_spans: Vec<Span>, constants: Vec<(Symbol, Expr)>, unknown_calls: Vec<Expr>) -> LibraryClass {
     LibraryClass {
+        is_sorbet_generic: false,
         name: ClassId(Symbol::from(name)),
         is_module: false,
         parent: None,

@@ -1077,6 +1077,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     }
 
     LibraryClass {
+        is_sorbet_generic: false,
         name: module_id,
         is_module: true,
         parent: None,

@@ -1088,6 +1088,7 @@ mod tests {
             block_param: Some(Param::positional(blk)),
         };
         let mut class = LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(Symbol::from("Holder")),
             is_module: false,
             parent: None,

@@ -322,6 +322,7 @@ fn expand_nested(
                 unknown_calls.insert(0, t.clone());
             }
             created.push(LibraryClass {
+                is_sorbet_generic: false,
                 name: crate::ident::ClassId(Symbol::from(full.as_str())),
                 is_module: false,
                 parent: Some(crate::ident::ClassId(Symbol::from("Dry::Struct"))),

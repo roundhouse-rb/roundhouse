@@ -258,6 +258,7 @@ mod tests {
 
     fn holder_class(methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(Symbol::from("Holder")),
             is_module: false,
             parent: None,

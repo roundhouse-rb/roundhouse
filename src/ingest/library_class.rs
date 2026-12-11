@@ -247,12 +247,14 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             class_initializers,
             class_attributes: _,
             conditional_definitions,
+            is_sorbet_generic: _,
         } = match walk_decl_body(block.body(), &owner, file, DeclBodyMode::Instance) {
             Ok(body) => body,
             Err(_) => continue,
         };
         let (bare_constants, rooted_constants) = constant_reads(&statements.as_node());
         let opening = LibraryClass {
+            is_sorbet_generic: false,
             name: owner,
             is_module: false,
             parent: None,
@@ -948,10 +950,11 @@ fn data_block_classes(
         let name = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), constant_id_str(&cw.name()))));
         // Not a carried marker: a Data block's `private_class_method :new` names the constructor Data defines.
         let visibility = Visibility::resolve_library(block.body().as_ref(), file, None, Some(&name))?;
-        let DeclBody { includes, include_spans, include_statements, methods, constants, unknown_calls, class_initializers, class_attributes: _, conditional_definitions } =
+        let DeclBody { includes, include_spans, include_statements, methods, constants, unknown_calls, class_initializers, class_attributes: _, conditional_definitions, is_sorbet_generic: _ } =
             walk_decl_body_with_visibility(block.body(), &name, file, DeclBodyMode::Instance, &visibility)?;
         debug_assert!(includes.is_empty() && constants.is_empty() && unknown_calls.is_empty());
         out.push(LibraryClass {
+            is_sorbet_generic: false,
             name,
             is_module: false,
             parent: None,
@@ -1073,7 +1076,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     let visibility = Visibility::resolve_data(body().as_ref(), file, &owner)?;
-    let DeclBody { includes, include_spans, include_statements, methods, constants, mut unknown_calls, mut class_initializers, class_attributes: _, conditional_definitions } =
+    let DeclBody { includes, include_spans, include_statements, methods, constants, mut unknown_calls, mut class_initializers, class_attributes: _, conditional_definitions, is_sorbet_generic: _ } =
         walk_decl_body_with_visibility(body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
     for call in &mut unknown_calls {
@@ -1083,6 +1086,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     Ok(Some(LibraryClass {
+        is_sorbet_generic: false,
         name: owner,
         is_module: false,
         parent: None,
@@ -1544,6 +1548,7 @@ pub(super) fn library_class_and_struct_base(
         mut unknown_calls,
         mut class_initializers,
         class_attributes: _, conditional_definitions,
+        is_sorbet_generic,
     } = walk_decl_body(class.body(), &owner, file, DeclBodyMode::Instance)?;
     // Not the write under a superclass: Ruby skips `X = … unless defined?(X)` when the parent holds `X`, which this body cannot see.
     if class.superclass().is_some()
@@ -1669,6 +1674,7 @@ pub(super) fn library_class_and_struct_base(
             conditional_definitions,
             unknown_calls,
             class_ivar_initializers: class_initializers,
+            is_sorbet_generic,
         },
         base,
     ))
@@ -2616,6 +2622,7 @@ fn struct_class(
 
 fn struct_library_class(base: ClassId, methods: Vec<MethodDef>, origin: crate::dialect::LibraryClassOrigin) -> LibraryClass {
     LibraryClass {
+        is_sorbet_generic: false,
         name: base,
         is_module: false,
         parent: None,
@@ -3114,11 +3121,13 @@ pub(super) fn library_class_from_module_node_with_scope(
         mut unknown_calls,
         mut class_initializers,
         class_attributes: _, conditional_definitions,
+        is_sorbet_generic: _,
     } = walk_decl_body_with_visibility(module.body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
     let mut methods = methods;
     drop_followed_autoload_registrations(module, &mut methods);
     Ok(LibraryClass {
+        is_sorbet_generic: false,
         name: owner,
         is_module: true,
         parent: None,
@@ -3284,6 +3293,8 @@ pub(super) struct DeclBody {
     pub(super) class_attributes: HashSet<Symbol>,
     /// The load-time conditionals whose branches define `methods`.
     pub(super) conditional_definitions: Vec<crate::dialect::ConditionalDefinitions>,
+    /// The body itself says `extend T::Generic` (`LibraryClass::is_sorbet_generic`).
+    pub(super) is_sorbet_generic: bool,
 }
 
 impl DeclBody {
@@ -3801,6 +3812,18 @@ pub(super) fn is_sorbet_annotation_mixin(call: &ruby_prism::CallNode<'_>) -> boo
     let Some(path) = only.as_constant_path_node() else { return false };
     let written = constant_path_written(&path);
     matches!(written.as_str(), "T::Sig" | "T::Helpers" | "T::Generic")
+}
+
+/// `extend T::Generic` (with or without a leading `::`): the one mixin of
+/// [`is_sorbet_annotation_mixin`] that makes the class a Sorbet generic.
+fn is_sorbet_generic_extend(call: &ruby_prism::CallNode<'_>) -> bool {
+    if constant_id_str(&call.name()) != "extend" || !is_sorbet_annotation_mixin(call) {
+        return false;
+    }
+    let Some(arguments) = call.arguments() else { return false };
+    let args: Vec<_> = arguments.arguments().iter().collect();
+    let [only] = args.as_slice() else { return false };
+    only.as_constant_path_node().is_some_and(|path| constant_path_written(&path) == "T::Generic")
 }
 
 /// `T::Sig` — the constant path as written.
@@ -5256,6 +5279,9 @@ fn walk_decl_body_hosted<'pr>(
                         // side reports the gap. That keeps a single
                         // exotic call in one library class from taking
                         // the app's ingest down.
+                        if is_sorbet_generic_extend(&call) {
+                            out.is_sorbet_generic = true;
+                        }
                         if !POSITION_SENSITIVE_MARKERS.contains(&kw)
                             && !SORBET_ANNOTATIONS.contains(&kw)
                             && !is_sorbet_annotation_mixin(&call)
@@ -9854,6 +9880,7 @@ fn file_constants_holder(file: &str, constants: &[(Symbol, Expr)]) -> LibraryCla
     let mapped = crate::naming::camelize(stem);
     let name = constants.iter().find(|(name, _)| name.as_str() == mapped).unwrap_or(&constants[0]).0.clone();
     LibraryClass {
+        is_sorbet_generic: false,
         name: ClassId(name),
         is_module: false,
         parent: None,

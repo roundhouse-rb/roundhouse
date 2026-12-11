@@ -1708,6 +1708,7 @@ fn guard_answer_slots(app: &mut App, slots: &BTreeMap<(String, String, bool), An
         block_param: None,
     };
     app.library_classes.push(crate::dialect::LibraryClass {
+        is_sorbet_generic: false,
         name: ClassId(Symbol::from(SLOTS_CLASS)),
         is_module: false,
         parent: None,

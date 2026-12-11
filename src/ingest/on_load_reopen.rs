@@ -308,6 +308,7 @@ fn carry_receiver_mixins(body: Node<'_>, hook: &str, scope: &[String], file: &st
                     continue;
                 };
                 app.library_classes.push(crate::dialect::LibraryClass {
+                    is_sorbet_generic: false,
                     name: name.clone(),
                     is_module,
                     parent: None,

@@ -213,6 +213,7 @@ fn synthesize_module_lc(
         })
         .collect();
     LibraryClass {
+        is_sorbet_generic: false,
         name: module_id,
         is_module: true,
         parent: None,
@@ -493,6 +494,7 @@ fn collect_imports_for_function(
     // import collector verbatim. The synthesized class never reaches
     // the file output — only its method body is walked for refs.
     let synthetic_lc = LibraryClass {
+        is_sorbet_generic: false,
         name: crate::ident::ClassId(crate::ident::Symbol::from(
             func.module_path
                 .iter()

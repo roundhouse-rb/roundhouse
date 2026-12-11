@@ -227,6 +227,7 @@ pub fn guard_class(entries: &[RouteSpec]) -> Option<(LibraryClass, String)> {
     }
     rbs.push_str("end\n");
     let class = LibraryClass {
+        is_sorbet_generic: false,
         name: ClassId(Symbol::from(GUARD_CLASS)),
         is_module: false,
         parent: None,

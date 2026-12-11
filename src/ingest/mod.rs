@@ -285,6 +285,7 @@ type IngestResult<T> = Result<T, IngestError>;
 /// methods it lifts from the app's config.
 pub(crate) fn rails_application_class() -> crate::dialect::LibraryClass {
     crate::dialect::LibraryClass {
+        is_sorbet_generic: false,
         name: crate::ident::ClassId(crate::ident::Symbol::from("Rails::Application")),
         is_module: false,
         parent: None,

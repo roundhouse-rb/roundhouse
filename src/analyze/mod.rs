@@ -10788,6 +10788,7 @@ mod source_method_index_tests {
             mutates_self: false,
         };
         let class = |name: &str, parent: Option<&str>, includes: &[&str], methods: Vec<MethodDef>| LibraryClass {
+            is_sorbet_generic: false,
             name: id(name),
             is_module: false,
             parent: parent.map(id),
@@ -13411,6 +13412,7 @@ mod concern_method_snapshot_tests {
 
     pub(super) fn module(name: &str, includes: &[&str], methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(Symbol::from(name)),
             is_module: true,
             parent: None,

@@ -2140,6 +2140,7 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
     }
 
     LibraryClass {
+        is_sorbet_generic: false,
         name: spec.class_id.clone(),
         is_module: false,
         parent: None,

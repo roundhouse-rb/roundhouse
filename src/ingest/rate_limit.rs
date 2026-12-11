@@ -514,6 +514,7 @@ pub(super) fn install_boot_stores(app: &mut crate::App, stores: Vec<InitializerS
         } else {
             carried.extend(constants.iter().map(|(_, value)| value.span));
             app.library_classes.push(LibraryClass {
+                is_sorbet_generic: false,
                 name: crate::ident::ClassId(Symbol::from("Object")),
                 is_module: false, parent: None, parent_span: crate::span::Span::synthetic(),
                 includes: Vec::new(), include_spans: Vec::new(), include_statements: Vec::new(), methods: Vec::new(),

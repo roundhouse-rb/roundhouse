@@ -256,6 +256,7 @@ mod tests {
 
     fn helper_module(name: &str, methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(Symbol::from(name)),
             is_module: true,
             parent: None,

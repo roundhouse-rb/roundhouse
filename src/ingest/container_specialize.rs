@@ -94,6 +94,7 @@ pub(super) fn specialize(app: &mut App) {
                 count_method_sites(m, &keys, &mut |i| found[i].saw(Some(&name)));
             }
             app.library_classes.push(LibraryClass {
+                is_sorbet_generic: false,
                 name: name.clone(),
                 is_module: false,
                 parent: Some(class.clone()),

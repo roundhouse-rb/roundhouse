@@ -1292,6 +1292,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                 use crate::dialect::LibraryClass;
                 use crate::ident::ClassId;
                 all_models.push(LibraryClass {
+                    is_sorbet_generic: false,
                     name: ClassId(crate::ident::Symbol::from(struct_name.as_str())),
                     is_module: false,
                     parent: None,

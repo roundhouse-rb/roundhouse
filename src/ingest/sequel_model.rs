@@ -104,6 +104,7 @@ pub fn ingest_sequel_model(
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
         refused_class_macros: Vec::new(),
+        declined_encrypts: Vec::new(),
         i18n: Default::default(),
         span: Span {
             file: super::sources::file_id(file),

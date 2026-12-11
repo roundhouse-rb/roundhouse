@@ -2116,6 +2116,132 @@ fn inject_array_column_require(files: &mut [(String, String)], app: &App) -> Res
     Ok(())
 }
 
+fn app_uses_active_record_encryption(app: &App) -> bool {
+    if app.models.iter().any(|m| !crate::lower::encrypts::encrypts_decls(m).is_empty()) {
+        return true;
+    }
+    fn mentions_ar_encryption(expr: &crate::expr::Expr) -> bool {
+        if let crate::expr::ExprNode::Const { path } = &*expr.node {
+            let parts: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+            if parts.starts_with(&["ActiveRecord", "Encryption"]) {
+                return true;
+            }
+        }
+        if let crate::expr::ExprNode::Defined { operand } = &*expr.node
+            && mentions_ar_encryption(operand)
+        {
+            return true;
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |c| {
+            if !found && mentions_ar_encryption(c) {
+                found = true;
+            }
+        });
+        found
+    }
+    fn method_mentions(m: &crate::dialect::MethodDef) -> bool {
+        mentions_ar_encryption(&m.body)
+            || m.params.iter().filter_map(|p| p.default.as_ref()).any(mentions_ar_encryption)
+    }
+    fn class_mentions(lc: &crate::dialect::LibraryClass) -> bool {
+        lc.methods.iter().any(method_mentions)
+            || lc.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+            || lc.unknown_calls.iter().any(mentions_ar_encryption)
+    }
+    if app.boot_program.iter().any(mentions_ar_encryption) {
+        return true;
+    }
+    let mut found = false;
+    crate::lower::for_each_hook_body_ref(app, &mut |e| {
+        if !found && mentions_ar_encryption(e) {
+            found = true;
+        }
+    });
+    if found {
+        return true;
+    }
+    for view in &app.views {
+        if mentions_ar_encryption(&view.body)
+            || view.strict_locals.iter().flatten().filter_map(|p| p.default.as_ref()).any(mentions_ar_encryption)
+        {
+            return true;
+        }
+    }
+    for model in &app.models {
+        for item in &model.body {
+            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+                && method_mentions(method)
+            {
+                return true;
+            }
+        }
+    }
+    if app.library_classes.iter().chain(app.rails_application.iter()).any(class_mentions) {
+        return true;
+    }
+    for controller in &app.controllers {
+        for item in &controller.body {
+            if let crate::dialect::ControllerBodyItem::Action { action, .. } = item
+                && action.kw_params.iter().filter_map(|(_, e)| e.as_ref()).any(mentions_ar_encryption)
+            {
+                return true;
+            }
+        }
+    }
+    for tm in &app.test_modules {
+        if tm.setup.as_ref().is_some_and(mentions_ar_encryption)
+            || tm.tests.iter().any(|t| mentions_ar_encryption(&t.body))
+            || tm.helpers.iter().any(method_mentions)
+            || tm.inner_classes.iter().any(class_mentions)
+            || tm.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+        {
+            return true;
+        }
+    }
+    for fixture in &app.fixtures {
+        if fixture.preamble.iter().any(mentions_ar_encryption)
+            || fixture.records.values().flat_map(|r| r.values()).any(|value| {
+                matches!(value, crate::dialect::FixtureValue::Ruby(e) if mentions_ar_encryption(e))
+            })
+        {
+            return true;
+        }
+    }
+    if app.routes.direct_helpers.iter().any(|h| mentions_ar_encryption(&h.body)) {
+        return true;
+    }
+    for function in &app.sql_functions {
+        let hit = match &function.kind {
+            crate::app::SqlFunctionKind::Scalar { method } => method_mentions(method),
+            crate::app::SqlFunctionKind::Aggregate { step, finalize } => method_mentions(step) || method_mentions(finalize),
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// `boot.rb` requires `runtime/active_record_encryption` after the JSON-column
+/// seam, only for an app that declares `encrypts` or configures
+/// `ActiveRecord::Encryption` at boot. Both Spinel and the ruby overlay call this.
+fn inject_active_record_encryption_require(files: &mut [(String, String)], app: &App) -> Result<(), String> {
+    if !app_uses_active_record_encryption(app) {
+        return Ok(());
+    }
+    let anchor = "require_relative \"runtime/json_column\"\n";
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
+        return Err("boot.rb missing for the active_record_encryption require".into());
+    };
+    if boot.contains("require_relative \"runtime/active_record_encryption\"") {
+        return Ok(());
+    }
+    let at = boot.find(anchor).ok_or("boot.rb missing the json_column require (active_record_encryption anchor)")?;
+    boot.insert_str(at + anchor.len(), "require_relative \"runtime/active_record_encryption\"\n");
+    Ok(())
+}
+
 fn inject_cruby_date_calendar_boot_requires(
     files: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
@@ -6424,6 +6550,7 @@ fn ruby_family_runtime_files(
         inject_cruby_date_calendar_boot_requires(&mut files)?;
     }
     inject_array_column_require(&mut files, app)?;
+    inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash.
     files.retain(|(p, _)| p != "runtime/json_store.rb");
     // Re-apply after the gem_facades rewrite above: the CRuby/JRuby
@@ -10232,8 +10359,13 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActiveRecord::ConnectionFailed",
     "ActiveRecord::ConnectionTimeoutError",
     "ActiveRecord::NoDatabaseError",
+    "ActiveRecord::Encryption",
+    "ActiveRecord::Encryption::Config",
+    "ActiveRecord::Encryption::Errors::Base",
     "ActiveRecord::Encryption::Errors::Decryption",
     "ActiveRecord::Encryption::Errors::Configuration",
+    "ActiveRecord::Encryption::Errors::EncryptedContentIntegrity",
+    "ActiveRecord::Encryption::Errors::KeyProvider",
     "ActiveRecord::StaleObjectError",
     // `runtime/ruby/active_record/preloading.rb`. The two-keyword call
     // lowers away; the class value does not ship on a strict target.
@@ -12099,6 +12231,18 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // ships it under its own name.
     files.retain(|(p, _)| p != "runtime/array_column_pg.rb");
     inject_array_column_require(&mut files, app)?;
+
+    // `encrypts :col` column encryption seam (`ActiveRecord::Encryption`), only
+    // for an app that declares `encrypts` or configures encryption at boot.
+    if app_uses_active_record_encryption(app) {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_record_encryption.rbs")
+            .map_err(|e| format!("read runtime/spinel/active_record_encryption.rbs: {e}"))?;
+        files.push(("sig/runtime/active_record_encryption.rbs".to_string(), rbs));
+    } else {
+        files.retain(|(p, _)| p != "runtime/active_record_encryption.rb");
+    }
+    files.retain(|(p, _)| p != "runtime/active_record_encryption.rbs");
+    inject_active_record_encryption_require(&mut files, app)?;
 
     // `store :col, coder: JSON`'s indifferent Hash and codec, only for an app that declares one.
     if app.models.iter().any(|m| !crate::lower::serialize::json_store_columns(m).is_empty()) {

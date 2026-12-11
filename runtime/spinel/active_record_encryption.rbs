@@ -1,0 +1,23 @@
+module ActiveRecord
+  module Encryption
+    class Config
+      attr_accessor primary_key: untyped
+      attr_accessor deterministic_key: untyped
+      attr_accessor key_derivation_salt: String?
+      attr_accessor support_unencrypted_data: bool
+      attr_accessor extend_queries: bool
+      attr_accessor compress: bool
+      attr_accessor compression_threshold: Integer
+
+      def initialize: () -> void
+    end
+
+    def self.config: () -> Config
+    def self.configure: (?Hash[Symbol, untyped] options) -> nil
+    def self.reset_config!: () -> nil
+    def self.encrypt_column: (untyped value, bool deterministic, bool downcase, bool compress, Integer compression_threshold) -> String?
+    def self.encrypt_query_values: (untyped value, bool downcase, bool compress, Integer compression_threshold, bool? support_unencrypted) -> Array[String]
+    def self.decrypt_column: (String? raw, bool deterministic, bool? support_unencrypted) -> String?
+    def self.derived_keys: (bool deterministic) -> Array[String]
+  end
+end

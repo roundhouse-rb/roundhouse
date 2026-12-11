@@ -422,6 +422,11 @@ pub(super) fn push_schema_methods(
             // `<col>=` writer always goes through RoundhouseJsonColumn.dump.
             methods.push(synth_json_storage_writer(owner, col));
         }
+        if slot.is_encrypted() {
+            // Hydration writes stored ciphertext without re-encrypting; the
+            // public `<col>=` writer goes through ActiveRecord::Encryption.
+            methods.push(synth_encrypted_storage_writer(owner, col));
+        }
         if slot.is_temporal() {
             methods.push(synth_raw_reader(owner, col));
             // Rails-parity Time-accepting writer (lobsters' ban flow:
@@ -1951,6 +1956,7 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
             }
             None => {
                 let value = normalized.unwrap_or(value);
+                let value = slot.encrypt_value(value.clone()).unwrap_or(value);
                 enum_setter_value(model, col, value.clone()).unwrap_or(value)
             }
         }
@@ -2091,6 +2097,37 @@ fn synth_json_storage_writer(owner: &ClassId, col: &Column) -> MethodDef {
         has_anonymous_block: false,
         name_span: Span::synthetic(),
         name: json_storage_writer(col),
+        receiver: MethodReceiver::Instance,
+        params: vec![Param::positional(value.clone())],
+        body: seq(vec![assign, nil_lit()]),
+        signature: Some(fn_sig(vec![(value, slot_ty)], Ty::Nil)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: true,
+        block_param: None,
+    }
+}
+
+/// Internal encrypted hydration writes already-encrypted DB ciphertext into the
+/// String slot without `ActiveRecord::Encryption.encrypt_column`.
+fn synth_encrypted_storage_writer(owner: &ClassId, col: &Column) -> MethodDef {
+    let value = Symbol::from("value");
+    let slot_ty = super::ty_of_column_slot(col);
+    let assign = Expr::new(
+        Span::synthetic(),
+        ExprNode::Assign {
+            target: LValue::Ivar { name: col_storage_name(col) },
+            value: with_ty(var_ref(value.clone()), slot_ty.clone()),
+        },
+    );
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: Span::synthetic(),
+        name: column_slot::encrypted_hydration_method(col),
         receiver: MethodReceiver::Instance,
         params: vec![Param::positional(value.clone())],
         body: seq(vec![assign, nil_lit()]),
@@ -3523,6 +3560,39 @@ fn synth_initialize(
                 stmts.push(given_value_assign(col, &attrs, given));
                 continue;
             }
+            if column.is_encrypted() {
+                let slot_ty = super::ty_of_column_slot(col);
+                stmts.push(with_ty(Expr::new(Span::synthetic(), ExprNode::Assign {
+                    target: LValue::Ivar { name: col_storage_name(col) },
+                    value: with_ty(nil_lit(), slot_ty.clone()),
+                }), slot_ty.clone()));
+                if let Some(seed) = schema_default.clone() {
+                    let provided = bool_send(var_ref(attrs.clone()), "key?", lit_sym(col.name.clone()));
+                    let value = with_ty(
+                        Expr::new(Span::synthetic(), ExprNode::If {
+                            cond: provided,
+                            then_branch: Expr::new(Span::synthetic(), ExprNode::Cast {
+                                value: given,
+                                target_ty: slot_ty.clone(),
+                            }),
+                            else_branch: seed,
+                        }),
+                        slot_ty,
+                    );
+                    stmts.push(Expr::new(Span::synthetic(), ExprNode::Send {
+                        recv: Some(self_ref()),
+                        method: col_storage_setter(col),
+                        args: vec![value],
+                        block: None,
+                        parenthesized: false,
+                    }));
+                } else {
+                    stmts.push(given_value_assign(col, &attrs, Expr::new(Span::synthetic(), ExprNode::Cast {
+                        value: given, target_ty: slot_ty,
+                    })));
+                }
+                continue;
+            }
             if !column.is_json() && app_defines_writer(model, &col.name) {
                 let slot_ty = super::ty_of_column_slot(col);
                 let raw_default = if nullable { nil_lit() } else { default };
@@ -4781,13 +4851,20 @@ fn push_enum_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: &
     });
 }
 
-/// The runtime relation's dump of a `where` value on a coded `serialize` column, as Rails' serialized type casts it for
-/// the database: `def self.schema_coded_columns; [:arguments]; end`, and `def self._coded_where_value(col, value)`
-/// answering `RoundhouseJsonColumn.dump_coded(Coder, value)` for `col == "arguments"`. Nothing for a model without
-/// one, so the base class's defaults answer.
+/// The runtime relation's candidate DB values for a `where` value on a coded
+/// `serialize` or deterministic `encrypts` column:
+/// `def self.schema_coded_columns; [:arguments]; end`, and
+/// `def self._coded_where_values(col, value)` answering `[dumped]` (or `[]` on
+/// nil) for coded `serialize` columns and `ActiveRecord::Encryption
+/// .encrypt_query_values(...)` (ciphertext, plus plaintext when `extend_queries`
+/// and `support_unencrypted_data` are enabled) for deterministic encrypted
+/// columns. Nothing for a model without one, so the base class's defaults answer.
 fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: &Table) {
     let decls = crate::lower::serialize::coded_serialize_decls(model);
-    let coded = |c: &Column| decls.iter().any(|d| d.column == c.name);
+    let det_encrypts = crate::lower::encrypts::deterministic_encrypts_decls(model);
+    let coded = |c: &Column| {
+        decls.iter().any(|d| d.column == c.name) || det_encrypts.iter().any(|d| d.column == c.name)
+    };
     if !table.columns.iter().any(coded) {
         return;
     }
@@ -4795,20 +4872,19 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
     let col_param = Symbol::from("col");
     let value = Symbol::from("value");
     let dumped_ty = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
-    let mut body = nil_lit();
-    for decl in decls.iter().rev().filter(|d| table.columns.iter().any(|c| c.name == d.column)) {
-        let dump = with_ty(
-            Expr::new(
-                Span::synthetic(),
-                ExprNode::Send {
-                    recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] })),
-                    method: Symbol::from("dump_coded"),
-                    args: vec![Expr::new(Span::synthetic(), ExprNode::Const { path: decl.coder.clone() }), with_ty(var_ref(value.clone()), Ty::Untyped)],
-                    block: None,
-                    parenthesized: true,
-                },
-            ),
-            dumped_ty.clone(),
+    let values_ty = Ty::Array { elem: Ty::Str.into() };
+    let empty_values = || {
+        with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Array { elements: Vec::new(), style: ArrayStyle::Brackets }),
+            values_ty.clone(),
+        )
+    };
+    let mut body = empty_values();
+    for decl in det_encrypts.iter().rev().filter(|d| table.columns.iter().any(|c| c.name == d.column)) {
+        let encrypted = column_slot::encrypt_query_values_call(
+            Span::synthetic(),
+            with_ty(var_ref(value.clone()), Ty::Untyped),
+            decl.opts,
         );
         let is_col = with_ty(
             Expr::new(
@@ -4823,26 +4899,84 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
             ),
             Ty::Bool,
         );
-        body = with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_col, then_branch: dump, else_branch: body }), dumped_ty.clone());
+        body = with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_col, then_branch: encrypted, else_branch: body }), values_ty.clone());
+    }
+    for decl in decls.iter().rev().filter(|d| table.columns.iter().any(|c| c.name == d.column)) {
+        let d_var = Symbol::from("d");
+        let dump = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] })),
+                    method: Symbol::from("dump_coded"),
+                    args: vec![Expr::new(Span::synthetic(), ExprNode::Const { path: decl.coder.clone() }), with_ty(var_ref(value.clone()), Ty::Untyped)],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+            dumped_ty.clone(),
+        );
+        let assign_d = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: d_var.clone() }, value: dump }),
+            dumped_ty.clone(),
+        );
+        let is_nil = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(with_ty(var_ref(d_var.clone()), dumped_ty.clone())),
+                    method: Symbol::from("nil?"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            ),
+            Ty::Bool,
+        );
+        let single = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Array { elements: vec![with_ty(var_ref(d_var), Ty::Str)], style: ArrayStyle::Brackets }),
+            values_ty.clone(),
+        );
+        let wrapped = with_ty(
+            seq(vec![
+                assign_d,
+                with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: empty_values(), else_branch: single }), values_ty.clone()),
+            ]),
+            values_ty.clone(),
+        );
+        let is_col = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(with_ty(var_ref(col_param.clone()), Ty::Str)),
+                    method: Symbol::from("=="),
+                    args: vec![with_ty(lit_str(decl.column.as_str().to_string()), Ty::Str)],
+                    block: None,
+                    parenthesized: false,
+                },
+            ),
+            Ty::Bool,
+        );
+        body = with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_col, then_branch: wrapped, else_branch: body }), values_ty.clone());
     }
     let dumped = Symbol::from("dumped");
     let body = seq(vec![
         with_ty(
             Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: dumped.clone() }, value: body }),
-            dumped_ty.clone(),
+            values_ty.clone(),
         ),
-        with_ty(var_ref(dumped), dumped_ty.clone()),
+        with_ty(var_ref(dumped), values_ty.clone()),
     ]);
     methods.push(MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,
         has_anonymous_block: false,
         name_span: Span::synthetic(),
-        name: Symbol::from("_coded_where_value"),
+        name: Symbol::from("_coded_where_values"),
         receiver: MethodReceiver::Class,
         params: vec![Param::positional(col_param.clone()), Param::positional(value.clone())],
         body,
-        signature: Some(fn_sig(vec![(col_param, Ty::Str), (value, Ty::Untyped)], dumped_ty)),
+        signature: Some(fn_sig(vec![(col_param, Ty::Str), (value, Ty::Untyped)], values_ty)),
         effects: EffectSet::default(),
         enclosing_class: Some(model.name.0.clone()),
         kind: AccessorKind::Method,
@@ -5214,6 +5348,7 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model) -> MethodDef
             )
             .or_else(|| enum_label_cast(model, c, var_ref(value.clone())))
             .or_else(|| slot.json_dump(var_ref(value.clone())))
+            .or_else(|| slot.encrypt_value(var_ref(value.clone())))
             .unwrap_or_else(|| {
                     Expr::new(
                         Span::synthetic(),

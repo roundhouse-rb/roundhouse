@@ -1503,7 +1503,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
 /// only a path whose first segment is a Ruby namespace, but which is not
 /// itself a Ruby constant or a class of the app, is reported.
 fn unresolved_test_constants(app: &App, out: &mut Vec<Diagnostic>) {
-    use crate::emit::audit::CORE_CONSTANTS;
+    use crate::ruby_core::CORE_CONSTANTS;
     let app_classes: Vec<&str> = app
         .models
         .iter()

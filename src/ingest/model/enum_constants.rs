@@ -443,7 +443,7 @@ impl EnumConstants {
         // library writes it too, and the app file may never load (nothing
         // autoloads a reopen of a constant already defined).
         let root = owner.split("::").next().unwrap_or(owner);
-        if crate::emit::audit::CORE_CONSTANTS.contains(&root) {
+        if crate::ruby_core::CORE_CONSTANTS.contains(&root) {
             return None;
         }
         if self.foreign_taint.contains(member)

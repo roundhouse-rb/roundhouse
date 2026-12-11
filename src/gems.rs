@@ -1038,7 +1038,7 @@ pub(crate) fn is_core_constant(written: &[&str]) -> bool {
         [root] => RUBY_CORE.contains(root),
         [root, ..] if RUBY_CORE.contains(root) => {
             let full = path.join("::");
-            crate::emit::audit::CORE_CONSTANTS.binary_search(&full.as_str()).is_ok()
+            crate::ruby_core::CORE_CONSTANTS.binary_search(&full.as_str()).is_ok()
                 || crate::analyze::is_core_value_constant(&full)
         }
         _ => false,

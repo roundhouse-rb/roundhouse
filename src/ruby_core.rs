@@ -1,5 +1,27 @@
-//! What Ruby itself defines, as every stage needs to ask it: the names the
-//! core and the standard library define.
+//! What Ruby itself reserves or defines, as every stage needs to ask it:
+//! the keywords, and the names the core and the standard library define.
+//!
+//! One list each. A stage that reserves more than Ruby does (the locals a
+//! generated `delegate` body uses, say) adds its own names to the answer
+//! here rather than keeping a second copy of the keywords.
+
+/// True for one of Ruby's 41 keywords (`defs/keywords` in the Ruby source).
+///
+/// A method can have one of these names (`def class`, `def __FILE__`), and
+/// so can a keyword parameter (`def badge(class:)`), but a bare use of the
+/// name reads as the keyword, never as the call or the local.
+///
+/// `defined?` is the keyword; `defined` alone is an ordinary identifier.
+pub fn is_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "__ENCODING__" | "__LINE__" | "__FILE__" | "BEGIN" | "END" | "alias" | "and" | "begin"
+            | "break" | "case" | "class" | "def" | "defined?" | "do" | "else" | "elsif" | "end"
+            | "ensure" | "false" | "for" | "if" | "in" | "module" | "next" | "nil" | "not" | "or"
+            | "redo" | "rescue" | "retry" | "return" | "self" | "super" | "then" | "true" | "undef"
+            | "unless" | "until" | "when" | "while" | "yield"
+    )
+}
 
 /// Methods an `Object` answers, private ones included, with the standard
 /// library's additions (`to_json`, `JSON`, `BigDecimal`). Sorted.
@@ -14,6 +36,31 @@ pub(crate) const CLASS_METHODS: &[&str] = &["!", "!=", "!~", "<", "<=", "<=>", "
 
 #[cfg(test)]
 mod tests {
+    use super::is_keyword;
+    use ruby_prism::StringQuery;
+
+    const KEYWORDS: [&str; 41] = [
+        "__ENCODING__", "__LINE__", "__FILE__", "BEGIN", "END", "alias", "and", "begin", "break", "case", "class", "def",
+        "defined?", "do", "else", "elsif", "end", "ensure", "false", "for", "if", "in", "module", "next", "nil", "not", "or",
+        "redo", "rescue", "retry", "return", "self", "super", "then", "true", "undef", "unless", "until", "when", "while",
+        "yield",
+    ];
+
+    #[test]
+    fn the_keywords_are_the_ones_prism_names() {
+        for name in KEYWORDS {
+            assert!(is_keyword(name), "{name}");
+            assert_eq!(StringQuery::new(name.as_bytes()).is_keyword(), Ok(true), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_only_looks_reserved_is_not_a_keyword() {
+        for name in ["defined", "__method__", "__dir__", "_", "arg", "block", "Begin", "end?", "class=", "lambda", "raise", ""] {
+            assert!(!is_keyword(name), "{name}");
+        }
+    }
+
     #[test]
     fn the_tables_are_sorted_for_binary_search() {
         for table in [super::OBJECT_METHODS, super::CORE_CONSTANTS, super::CLASS_METHODS] {

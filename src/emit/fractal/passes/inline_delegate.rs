@@ -39,12 +39,9 @@ pub const VERIFIED_ACTIVESUPPORT_VERSION: &str = "8.2.0.alpha";
 /// target, or that are Ruby keywords, as `ActiveSupport::Delegation`'s
 /// `RESERVED_METHOD_NAMES`. A target or method with one of these names is
 /// declined rather than reproduced.
-const RESERVED_METHOD_NAMES: &[&str] = &[
-    "__ENCODING__", "__LINE__", "__FILE__", "alias", "and", "BEGIN", "begin", "break", "case", "class", "def", "defined?", "do",
-    "else", "elsif", "END", "end", "ensure", "false", "for", "if", "in", "module", "next", "nil", "not", "or", "redo", "rescue",
-    "retry", "return", "self", "super", "then", "true", "undef", "unless", "until", "when", "while", "yield", "_", "arg", "args",
-    "block",
-];
+fn is_reserved_method_name(name: &str) -> bool {
+    crate::ruby_core::is_keyword(name) || matches!(name, "_" | "arg" | "args" | "block")
+}
 
 /// Calls that, with no arguments, change the visibility of every `def`
 /// after them in the same body.
@@ -349,7 +346,7 @@ fn is_plain_method_name(name: &str, allow_suffix: bool) -> bool {
     let stem = if allow_suffix { name.strip_suffix(['?', '!']).unwrap_or(name) } else { name };
     let mut characters = stem.chars();
     let starts_lowercase = characters.next().is_some_and(|first| first.is_ascii_lowercase() || first == '_');
-    starts_lowercase && characters.all(|character| character.is_ascii_alphanumeric() || character == '_') && !RESERVED_METHOD_NAMES.contains(&name)
+    starts_lowercase && characters.all(|character| character.is_ascii_alphanumeric() || character == '_') && !is_reserved_method_name(name)
 }
 
 fn text_of(bytes: &[u8]) -> String {

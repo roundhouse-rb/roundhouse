@@ -139,13 +139,12 @@ pub fn singularize_last(path: &str) -> String {
 /// Instance-variable names aren't keywords (`@for` is legal Ruby —
 /// lobsters uses it), so the view lowering's ivar→local rewrite must
 /// step around these.
-const RESERVED_LOCALS: &[&str] = &[
-    "alias", "and", "begin", "break", "case", "class", "def", "defined?",
-    "do", "else", "elsif", "end", "ensure", "false", "for", "if", "in",
-    "module", "next", "nil", "not", "or", "redo", "rescue", "retry",
-    "return", "self", "super", "then", "true", "undef", "unless",
-    "until", "when", "while", "yield",
-];
+///
+/// Not every keyword: `__FILE__`, `__LINE__`, `__ENCODING__`, `BEGIN` and
+/// `END` are left as they are.
+fn is_reserved_as_local(name: &str) -> bool {
+    crate::ruby_core::is_keyword(name) && !matches!(name, "__FILE__" | "__LINE__" | "__ENCODING__" | "BEGIN" | "END")
+}
 
 /// A name safe to use as a local/param identifier: reserved words get
 /// a trailing `_` (`for` → `for_`), everything else passes through.
@@ -153,7 +152,7 @@ const RESERVED_LOCALS: &[&str] = &[
 /// identifier (param lists, body rewrites, partial call-site args) so
 /// the renamed forms agree; ivar emission sites (`@for`) stay raw.
 pub fn safe_local(name: &str) -> String {
-    if RESERVED_LOCALS.contains(&name) {
+    if is_reserved_as_local(name) {
         format!("{name}_")
     } else {
         name.to_string()
@@ -166,7 +165,7 @@ pub fn safe_local(name: &str) -> String {
 /// `class` does not parse as a read. A pseudo-variable (`self`, `nil`,
 /// `true`, `false`) is never a local, so it is not included.
 pub fn is_reserved_local(name: &str) -> bool {
-    RESERVED_LOCALS.contains(&name) && !matches!(name, "self" | "nil" | "true" | "false")
+    is_reserved_as_local(name) && !matches!(name, "self" | "nil" | "true" | "false")
 }
 
 /// A numbered block parameter (`_1` … `_9`). Ruby reads it only in the
@@ -598,37 +597,25 @@ mod string_query_parity {
         }
     }
 
-    use super::{is_reserved_local, RESERVED_LOCALS};
-    use ruby_prism::StringQuery;
+    use super::{is_reserved_as_local, is_reserved_local, safe_local};
 
-    /// Prism's `StringQuery::is_keyword` is a *superset* of
-    /// [`RESERVED_LOCALS`]: it also treats `__FILE__` / `__LINE__` /
-    /// `__ENCODING__` as keywords. Pseudo-vars stay in the table for
-    /// `safe_local` but are excluded from [`is_reserved_local`]. Until
-    /// those differences are modeled explicitly, do not replace the
-    /// table with StringQuery.
+    /// The words a local steps around are Ruby's keywords less five.
+    /// Pseudo-vars are renamed by `safe_local` but are excluded from
+    /// [`is_reserved_local`].
     #[test]
-    fn reserved_locals_are_prism_keywords_but_prism_has_extras() {
-        for name in RESERVED_LOCALS {
-            assert_eq!(
-                StringQuery::new(name.as_bytes()).is_keyword(),
-                Ok(true),
-                "{name} should be a Prism keyword"
-            );
+    fn reserved_locals_are_the_keywords_less_the_magic_ones() {
+        for magic in ["__FILE__", "__LINE__", "__ENCODING__", "BEGIN", "END"] {
+            assert!(crate::ruby_core::is_keyword(magic), "{magic}");
+            assert!(!is_reserved_as_local(magic), "{magic} is intentionally not reserved as a local");
+            assert_eq!(safe_local(magic), magic);
         }
-        for magic in ["__FILE__", "__LINE__", "__ENCODING__"] {
-            assert_eq!(
-                StringQuery::new(magic.as_bytes()).is_keyword(),
-                Ok(true),
-                "{magic}"
-            );
-            assert!(
-                !RESERVED_LOCALS.contains(&magic),
-                "{magic} is intentionally absent from RESERVED_LOCALS"
-            );
+        for name in ["class", "for", "defined?", "yield"] {
+            assert!(is_reserved_as_local(name), "{name}");
+            assert!(is_reserved_local(name), "{name}");
+            assert_eq!(safe_local(name), format!("{name}_"));
         }
         for pseudo in ["self", "nil", "true", "false"] {
-            assert!(RESERVED_LOCALS.contains(&pseudo));
+            assert!(is_reserved_as_local(pseudo));
             assert!(!is_reserved_local(pseudo));
         }
     }

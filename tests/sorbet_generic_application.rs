@@ -143,6 +143,7 @@ fn a_constant_initializer_is_rewritten() {
 fn a_non_generic_class_keeps_its_own_index_method() {
     let out = emitted(
         &[
+            ("app/services/box.rb", BOX),
             ("app/services/settings.rb", "class Settings\n  def self.[](k)\n    k.to_s\n  end\nend\n"),
             ("app/services/use.rb", "class Use\n  def run\n    Settings[:mode]\n  end\nend\n"),
         ],
@@ -169,10 +170,13 @@ fn a_generic_class_with_its_own_index_method_is_left_alone() {
 #[test]
 fn hash_and_set_brackets_are_untouched() {
     let out = emitted(
-        &[(
-            "app/services/use.rb",
-            "require \"set\"\n\nclass Use\n  def pairs\n    Hash[[[1, 2]]]\n  end\n\n  def ones\n    Set[1]\n  end\nend\n",
-        )],
+        &[
+            ("app/services/box.rb", BOX),
+            (
+                "app/services/use.rb",
+                "require \"set\"\n\nclass Use\n  def pairs\n    Hash[[[1, 2]]]\n  end\n\n  def ones\n    Set[1]\n  end\nend\n",
+            ),
+        ],
         "use.rb",
     );
     assert!(out.contains("Hash[[[1, 2]]]"), "{out}");
@@ -191,4 +195,68 @@ fn an_ambiguous_trailing_path_is_left_alone() {
         "a/use.rb",
     );
     assert!(out.contains("Holder[Integer]"), "{out}");
+}
+
+#[test]
+fn a_core_bracket_call_is_not_mistaken_for_a_same_named_generic_class() {
+    let out = emitted(
+        &[
+            ("app/services/coll/set.rb", "module Coll\n  class Set\n    extend T::Generic\n    Elem = type_member\n  end\nend\n"),
+            ("app/services/types/hash.rb", "module Types\n  class Hash\n    extend T::Generic\n    Elem = type_member\n  end\nend\n"),
+            (
+                "app/services/use.rb",
+                "require \"set\"\n\nclass Use\n  def ones\n    Set[1]\n  end\n\n  def rooted_ones\n    ::Set[1]\n  end\n\n  def pairs\n    Hash[[[1, 2]]]\n  end\nend\n",
+            ),
+        ],
+        "use.rb",
+    );
+    assert!(out.contains("Set[1]"), "{out}");
+    assert!(out.contains("::Set[1]"), "{out}");
+    assert!(out.contains("Hash[[[1, 2]]]"), "{out}");
+}
+
+#[test]
+fn a_rooted_path_matches_only_the_exact_class() {
+    let files = [
+        ("app/services/a/holder.rb", "module A\n  class Holder\n    extend T::Generic\n    Elem = type_member\n  end\nend\n"),
+        (
+            "app/services/a/use.rb",
+            "module A\n  class Use\n    def bare\n      ::Holder[Integer]\n    end\n\n    def full\n      ::A::Holder[Integer].new\n    end\n  end\nend\n",
+        ),
+    ];
+    // Read before lowering: `::Holder` names no class, and lowering replaces such a read with a raise.
+    let app = ingest(&files);
+    let bare = app
+        .library_classes
+        .iter()
+        .find(|lc| lc.name.0.as_str() == "A::Use")
+        .and_then(|lc| lc.methods.iter().find(|m| m.name.as_str() == "bare"))
+        .expect("A::Use#bare");
+    assert!(
+        matches!(&*bare.body.node, roundhouse::expr::ExprNode::Send { method, .. } if method.as_str() == "[]"),
+        "`::Holder[Integer]` is not `A::Holder`, so it stays a `[]` send: {:?}",
+        bare.body.node
+    );
+    let out = emitted(&files, "a/use.rb");
+    assert!(out.contains("A::Holder.new"), "{out}");
+    assert!(!out.contains("A::Holder[Integer]"), "{out}");
+}
+
+#[test]
+fn a_parameter_default_is_rewritten() {
+    let out = emitted(
+        &[
+            (
+                "app/services/holder.rb",
+                "class Holder\n  extend T::Generic\n  Elem = type_member\n\n  def initialize(v)\n    @v = v\n  end\nend\n",
+            ),
+            (
+                "app/services/use.rb",
+                "class Use\n  def initialize(dep: Holder[Integer].new(1))\n    @dep = dep\n  end\nend\n",
+            ),
+        ],
+        "use.rb",
+    );
+    assert!(out.contains("Holder.new(1)"), "{out}");
+    assert!(!out.contains("Holder["), "{out}");
 }

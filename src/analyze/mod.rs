@@ -31,6 +31,7 @@ mod enum_raw_input;
 pub(crate) use enum_raw_input::{generated_reads, raw_input_columns, roda_generated_reads};
 mod body;
 pub(crate) use body::some_operands_take_it;
+pub(crate) use body::RUBY_TOP_LEVEL;
 mod class_configuration;
 mod data;
 mod database_identity;

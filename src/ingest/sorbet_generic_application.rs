@@ -8,8 +8,11 @@
 //!
 //! Conservative: only a constant receiver that names exactly one class of
 //! the app, a generic one, whose ancestry defines no class-side `[]` of
-//! its own. `Hash[…]`, `Set[…]`, a class's own `self.[]`, and a name that
-//! two classes could spell all stay as written.
+//! its own. A rooted `::Name` names only the class spelled exactly so, and
+//! a core or stdlib name (`Hash`, `Set`, …) names an app class only when
+//! written in full: a generic `Coll::Set` must not turn `Set[1]` into a
+//! class. A class's own `self.[]` and a name two classes could spell stay
+//! as written too.
 
 use crate::app::App;
 use crate::dialect::{MethodDef, MethodReceiver, ModelBodyItem};
@@ -30,7 +33,7 @@ pub(super) fn rewrite(app: &mut App) {
     let site = Site { names: &names, generic: &generic };
     for lc in app.library_classes.iter_mut() {
         for m in lc.methods.iter_mut() {
-            site.walk(&mut m.body);
+            site.walk_method(m);
         }
         for (_, value) in lc.constants.iter_mut() {
             site.walk(value);
@@ -45,7 +48,7 @@ pub(super) fn rewrite(app: &mut App) {
     for model in app.models.iter_mut() {
         for item in model.body.iter_mut() {
             if let ModelBodyItem::Method { method, .. } = item {
-                site.walk(&mut method.body);
+                site.walk_method(method);
             }
         }
     }
@@ -122,6 +125,16 @@ struct Site<'a> {
 }
 
 impl Site<'_> {
+    /// The body and the parameter defaults (`def initialize(dep: Box[Integer].new)`).
+    fn walk_method(&self, m: &mut MethodDef) {
+        for p in m.params.iter_mut() {
+            if let Some(d) = p.default.as_mut() {
+                self.walk(d);
+            }
+        }
+        self.walk(&mut m.body);
+    }
+
     /// Inside-out, so `A[B[C]]` and `T.let(Box[X].new, …)` both read through.
     fn walk(&self, e: &mut Expr) {
         e.node.for_each_child_mut(&mut |c| self.walk(c));
@@ -136,13 +149,17 @@ impl Site<'_> {
     }
 
     fn is_generic(&self, path: &[crate::ident::Symbol]) -> bool {
+        let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
         let segments: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect();
         if segments.is_empty() {
             return false;
         }
         let joined = segments.join("::");
         let suffix = format!("::{joined}");
-        let mut matches = self.names.iter().filter(|n| **n == joined || n.ends_with(&suffix));
+        // Ruby's own `Set` / `Hash` is what a bare name reads unless the app spells that very class.
+        let core = crate::analyze::RUBY_TOP_LEVEL.contains(&joined.as_str()) || crate::gem_boundary::RUBY_CORE.contains(&joined.as_str());
+        let suffix_ok = !rooted && !core;
+        let mut matches = self.names.iter().filter(|n| **n == joined || (suffix_ok && n.ends_with(&suffix)));
         match (matches.next(), matches.next()) {
             (Some(only), None) => self.generic.binary_search(only).is_ok(),
             _ => false,

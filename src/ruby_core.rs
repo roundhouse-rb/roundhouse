@@ -1,9 +1,13 @@
 //! What Ruby itself reserves or defines, as every stage needs to ask it:
-//! the keywords, and the names the core and the standard library define.
+//! the keywords, the constants the core and the standard library define,
+//! and (in [`instance_methods`]) the methods `Object` and the core values
+//! answer.
 //!
 //! One list each. A stage that reserves more than Ruby does (the locals a
 //! generated `delegate` body uses, say) adds its own names to the answer
 //! here rather than keeping a second copy of the keywords.
+
+pub(crate) mod instance_methods;
 
 /// True for one of Ruby's 41 keywords (`defs/keywords` in the Ruby source).
 ///
@@ -22,10 +26,6 @@ pub fn is_keyword(name: &str) -> bool {
             | "unless" | "until" | "when" | "while" | "yield"
     )
 }
-
-/// Methods an `Object` answers, private ones included, with the standard
-/// library's additions (`to_json`, `JSON`, `BigDecimal`). Sorted.
-pub(crate) const OBJECT_METHODS: &[&str] = &["!", "!=", "!~", "<=>", "==", "===", "Array", "BigDecimal", "CSV", "Complex", "DelegateClass", "Digest", "Float", "Hash", "Integer", "JSON", "Pathname", "Rational", "String", "URI", "__callee__", "__dir__", "__id__", "__method__", "__send__", "`", "abort", "at_exit", "autoload", "autoload?", "binding", "block_given?", "caller", "caller_locations", "catch", "class", "clone", "define_singleton_method", "display", "dup", "enum_for", "eql?", "equal?", "eval", "exec", "exit", "exit!", "extend", "fail", "fork", "format", "freeze", "frozen?", "gem", "gem_original_require", "gets", "global_variables", "hash", "initialize", "initialize_clone", "initialize_copy", "initialize_dup", "inspect", "instance_eval", "instance_exec", "instance_of?", "instance_variable_defined?", "instance_variable_get", "instance_variable_set", "instance_variables", "is_a?", "iterator?", "itself", "kind_of?", "lambda", "load", "local_variables", "loop", "method", "method_missing", "methods", "nil?", "object_id", "open", "p", "pp", "print", "printf", "private_methods", "proc", "protected_methods", "public_method", "public_methods", "public_send", "putc", "puts", "raise", "rand", "readline", "readlines", "remove_instance_variable", "require", "require_relative", "respond_to?", "respond_to_missing?", "select", "send", "set_trace_func", "singleton_class", "singleton_method", "singleton_method_added", "singleton_method_removed", "singleton_method_undefined", "singleton_methods", "sleep", "spawn", "sprintf", "srand", "syscall", "system", "tap", "test", "then", "throw", "to_enum", "to_json", "to_s", "to_yaml", "trace_var", "trap", "untrace_var", "warn", "yield_self"];
 
 /// Constants the core and the standard library define, nested ones by
 /// their full path. Sorted: callers may binary-search it.
@@ -63,7 +63,7 @@ mod tests {
 
     #[test]
     fn the_tables_are_sorted_for_binary_search() {
-        for table in [super::OBJECT_METHODS, super::CORE_CONSTANTS, super::CLASS_METHODS] {
+        for table in [super::CORE_CONSTANTS, super::CLASS_METHODS] {
             assert!(table.windows(2).all(|pair| pair[0] < pair[1]));
         }
     }

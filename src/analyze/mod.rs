@@ -8552,7 +8552,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
             };
             if let ExprNode::Lit { value: Literal::Bool { value } } = &*body.node
                 && defs.get(&m.name) == Some(&1)
-                && !crate::ruby_core::OBJECT_METHODS.contains(&m.name.as_str())
+                && !crate::ruby_core::instance_methods::object_reaches_with_stdlib(m.name.as_str())
             {
                 out.insert((c.name.clone(), m.name.clone()), *value);
             }

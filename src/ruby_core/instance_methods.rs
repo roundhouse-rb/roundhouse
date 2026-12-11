@@ -1,6 +1,12 @@
-//! Ruby 4.0.7's public instance methods of the core containers, `Object`'s and `Kernel`'s among them, as
-//! `Class#public_instance_methods` lists them: what an instance of a subclass answers without `method_missing`.
+//! Ruby 4.0's instance methods of `Object` and the core values, generated from Ruby itself
+//! (`Class#public_instance_methods`, `#private_instance_methods`), each list sorted.
+//!
+//! One list per class and visibility. A caller asks the question it means with a function below, rather than
+//! keeping its own list: whether every object answers a name, whether a call with no receiver reaches it, and
+//! whether it does once the standard library is loaded.
 
+/// `Hash`'s public instance methods, `Object`'s among them: what an instance of a subclass answers without
+/// `method_missing`. `ARRAY` and `STRING` likewise.
 pub(crate) const HASH: &[&str] = &[
     "!", "!=", "!~", "<", "<=", "<=>", "==", "===",
     ">", ">=", "[]", "[]=", "__id__", "__send__", "all?", "any?",
@@ -79,6 +85,7 @@ pub(crate) const STRING: &[&str] = &[
     "unpack1", "upcase", "upcase!", "upto", "valid_encoding?", "yield_self",
 ];
 
+/// `Object`'s public instance methods: what every object answers, and what `respond_to?` says of it.
 pub(crate) const OBJECT: &[&str] = &[
     "!", "!=", "!~", "<=>", "==", "===", "__id__", "__send__",
     "class", "clone", "define_singleton_method", "display", "dup", "enum_for", "eql?", "equal?",
@@ -106,59 +113,134 @@ pub(crate) const COMPARABLE: &[&str] = &[
     "<", "<=", "==", ">", ">=", "between?", "clamp",
 ];
 
-/// `Kernel`'s private instance methods: what a receiverless call answers without `method_missing` (`block_given?`).
-pub(crate) const KERNEL_PRIVATE: &[&str] = &[
+/// `Object`'s private instance methods, `Kernel`'s and `BasicObject`'s: what a receiverless call reaches without
+/// `method_missing` (`block_given?`, `puts`), and what a class can `alias`. RubyGems' two are among them (`gem`,
+/// `gem_original_require`), as a Ruby started without `--disable-gems` has them.
+pub(crate) const OBJECT_PRIVATE: &[&str] = &[
     "Array", "Complex", "Float", "Hash", "Integer", "Pathname", "Rational", "String",
     "__callee__", "__dir__", "__method__", "`", "abort", "at_exit", "autoload", "autoload?",
     "binding", "block_given?", "caller", "caller_locations", "catch", "eval", "exec", "exit",
     "exit!", "fail", "fork", "format", "gem", "gem_original_require", "gets", "global_variables",
-    "initialize_clone", "initialize_copy", "initialize_dup", "instance_variables_to_inspect", "iterator?", "lambda", "load", "local_variables",
-    "loop", "open", "p", "pp", "print", "printf", "proc", "putc",
-    "puts", "raise", "rand", "readline", "readlines", "require", "require_relative", "respond_to_missing?",
-    "select", "set_trace_func", "sleep", "spawn", "sprintf", "srand", "syscall", "system",
-    "test", "throw", "trace_var", "trap", "untrace_var", "warn",
+    "initialize", "initialize_clone", "initialize_copy", "initialize_dup", "instance_variables_to_inspect", "iterator?", "lambda", "load",
+    "local_variables", "loop", "method_missing", "open", "p", "pp", "print", "printf",
+    "proc", "putc", "puts", "raise", "rand", "readline", "readlines", "require",
+    "require_relative", "respond_to_missing?", "select", "set_trace_func", "singleton_method_added", "singleton_method_removed", "singleton_method_undefined", "sleep",
+    "spawn", "sprintf", "srand", "syscall", "system", "test", "throw", "trace_var",
+    "trap", "untrace_var", "warn",
 ];
 
-/// ActiveRecord 8.1.4.1's public instance methods of `ActiveRecord::Base` that a plain Ruby 4.0.7 `Object` lacks
-/// (`require "active_record"`, before any model is defined): what every model answers from its ancestors, without
-/// `method_missing` (`association`, `has_changes_to_save?`, `previously_new_record?`).
-pub(crate) const ACTIVE_RECORD_BASE: &[&str] = &[
-    "[]", "[]=", "__callbacks", "_before_commit_callbacks", "_commit_callbacks", "_create_callbacks", "_destroy", "_destroy_callbacks",
-    "_find_callbacks", "_has_attribute?", "_initialize_callbacks", "_last_transaction_return_status", "_last_transaction_return_status=", "_marshal_dump_7_1", "_new_record_before_last_commit", "_new_record_before_last_commit=",
-    "_query_attribute", "_read_attribute", "_reflections", "_reflections?", "_rollback_callbacks", "_run_before_commit_callbacks", "_run_before_commit_callbacks!", "_run_commit_callbacks",
-    "_run_commit_callbacks!", "_run_create_callbacks", "_run_create_callbacks!", "_run_destroy_callbacks", "_run_destroy_callbacks!", "_run_find_callbacks", "_run_find_callbacks!", "_run_initialize_callbacks",
-    "_run_initialize_callbacks!", "_run_rollback_callbacks", "_run_rollback_callbacks!", "_run_save_callbacks", "_run_save_callbacks!", "_run_touch_callbacks", "_run_touch_callbacks!", "_run_update_callbacks",
-    "_run_update_callbacks!", "_run_validate_callbacks", "_run_validate_callbacks!", "_run_validation_callbacks", "_run_validation_callbacks!", "_save_callbacks", "_touch_callbacks", "_update_callbacks",
-    "_validate_callbacks", "_validation_callbacks", "_validators", "_validators?", "_write_attribute", "accessed_fields", "acts_like?", "aggregate_reflections",
-    "aggregate_reflections?", "as_json", "assign_attributes", "association", "association_cached?", "attribute_aliases", "attribute_aliases?", "attribute_before_last_save",
-    "attribute_change_to_be_saved", "attribute_changed?", "attribute_changed_in_place?", "attribute_for_inspect", "attribute_in_database", "attribute_method_patterns", "attribute_method_patterns?", "attribute_missing",
-    "attribute_names", "attribute_present?", "attribute_previously_changed?", "attribute_previously_was", "attribute_was", "attribute_writer_missing", "attributes", "attributes=",
-    "attributes_before_type_cast", "attributes_for_database", "attributes_in_database", "automatic_scope_inversing", "automatic_scope_inversing?", "automatically_invert_plural_associations", "automatically_invert_plural_associations?", "autosaving_belongs_to_for?",
-    "becomes", "becomes!", "before_committed!", "blank?", "cache_key", "cache_key_with_version", "cache_timestamp_format", "cache_timestamp_format?",
-    "cache_version", "cache_versioning", "cache_versioning?", "changed", "changed?", "changed_attribute_names_to_save", "changed_attributes", "changed_for_autosave?",
-    "changes", "changes_applied", "changes_to_save", "ciphertext_for", "clear_attribute_changes", "clear_changes_information", "collection_cache_versioning", "collection_cache_versioning?",
-    "column_for_attribute", "committed!", "connection_handler", "counter_cached_association_names", "counter_cached_association_names?", "custom_validation_context?", "decrement", "decrement!",
-    "decrypt", "deep_dup", "default_connection_handler", "default_connection_handler?", "default_role", "default_role?", "default_scope_override", "default_scopes",
-    "default_shard", "default_shard?", "defined_enums", "defined_enums?", "delete", "destroy", "destroy!", "destroy_association_async_batch_size",
-    "destroy_association_async_job", "destroyed?", "destroyed_by_association", "destroyed_by_association=", "duplicable?", "encode_with", "encrypt", "encrypted_attribute?",
-    "encrypted_attributes", "encrypted_attributes=", "encrypted_attributes?", "errors", "from_json", "full_inspect", "generate_token_for", "has_attribute?",
-    "has_changes_to_save?", "id", "id=", "id?", "id_before_type_cast", "id_for_database", "id_in_database", "id_was",
-    "in?", "include_root_in_json", "include_root_in_json?", "increment", "increment!", "init_attributes", "init_with", "init_with_attributes",
-    "initialize_internals_callback", "instance_values", "instance_variable_names", "invalid?", "lock!", "lock_optimistically", "lock_optimistically?", "locking_enabled?",
-    "logger", "logger?", "mark_for_destruction", "marked_for_destruction?", "marshal_load", "model_name", "nested_attributes_options", "nested_attributes_options?",
-    "new_record?", "no_touching?", "normalize_attribute", "normalized_attributes", "normalized_attributes=", "normalized_attributes?", "param_delimiter=", "partial_inserts",
-    "partial_inserts?", "partial_updates", "partial_updates?", "persisted?", "pluralize_table_names", "pluralize_table_names?", "populate_with_current_scope_attributes", "presence",
-    "presence_in", "present?", "pretty_print", "previous_changes", "previously_new_record?", "previously_persisted?", "primary_key_prefix_type", "primary_key_prefix_type?",
-    "primary_key_values_present?", "query_attribute", "read_attribute", "read_attribute_before_type_cast", "read_attribute_for_database", "read_attribute_for_serialization", "read_attribute_for_validation", "readonly!",
-    "readonly?", "record_timestamps", "record_timestamps=", "record_timestamps?", "reload", "require_dependency", "respond_to_without_attributes?", "restore_attributes",
-    "rolledback!", "run_callbacks", "save", "save!", "saved_change_to_attribute", "saved_change_to_attribute?", "saved_changes", "saved_changes?",
-    "serializable_hash", "signed_id", "signed_id_verifier_secret", "signed_id_verifier_secret?", "skip_time_zone_conversion_for_attributes", "skip_time_zone_conversion_for_attributes?", "slice", "store_full_class_name",
-    "store_full_class_name?", "store_full_sti_class", "store_full_sti_class?", "strict_loading!", "strict_loading?", "strict_loading_all?", "strict_loading_mode", "strict_loading_n_plus_one_only?",
-    "table_name_prefix", "table_name_prefix?", "table_name_suffix", "table_name_suffix?", "time_zone_aware_attributes", "time_zone_aware_attributes?", "time_zone_aware_types", "time_zone_aware_types?",
-    "to_json", "to_key", "to_model", "to_param", "to_partial_path", "to_query", "to_yaml", "toggle",
-    "toggle!", "touch", "touch_later", "transaction", "trigger_transactional_callbacks?", "try", "try!", "type_for_attribute",
-    "update", "update!", "update_attribute", "update_attribute!", "update_column", "update_columns", "valid?", "validate",
-    "validate!", "validates_absence_of", "validates_acceptance_of", "validates_comparison_of", "validates_confirmation_of", "validates_exclusion_of", "validates_format_of", "validates_inclusion_of",
-    "validates_length_of", "validates_numericality_of", "validates_presence_of", "validates_size_of", "validates_with", "validating_belongs_to_for?", "validation_context", "values_at",
-    "will_save_change_to_attribute?", "with_lock", "with_transaction_returning_status", "write_attribute",
+/// `Symbol`'s public instance methods that `Object` does not have.
+const SYMBOL: &[&str] = &[
+    "<", "<=", "=~", ">", ">=", "[]", "between?", "capitalize",
+    "casecmp", "casecmp?", "clamp", "downcase", "empty?", "encoding", "end_with?", "id2name",
+    "intern", "length", "match", "match?", "name", "next", "size", "slice",
+    "start_with?", "succ", "swapcase", "to_proc", "to_sym", "upcase",
 ];
+
+/// `Integer`'s, likewise.
+const INTEGER: &[&str] = &[
+    "%", "&", "*", "**", "+", "+@", "-", "-@",
+    "/", "<", "<<", "<=", ">", ">=", ">>", "[]",
+    "^", "abs", "abs2", "allbits?", "angle", "anybits?", "arg", "between?",
+    "bit_length", "ceil", "ceildiv", "chr", "clamp", "coerce", "conj", "conjugate",
+    "denominator", "digits", "div", "divmod", "downto", "even?", "fdiv", "finite?",
+    "floor", "gcd", "gcdlcm", "i", "imag", "imaginary", "infinite?", "integer?",
+    "lcm", "magnitude", "modulo", "negative?", "next", "nobits?", "nonzero?", "numerator",
+    "odd?", "ord", "phase", "polar", "positive?", "pow", "pred", "quo",
+    "rationalize", "real", "real?", "rect", "rectangular", "remainder", "round", "singleton_method_added",
+    "size", "step", "succ", "times", "to_c", "to_f", "to_i", "to_int",
+    "to_r", "truncate", "upto", "zero?", "|", "~",
+];
+
+/// `Float`'s, likewise.
+const FLOAT: &[&str] = &[
+    "%", "*", "**", "+", "+@", "-", "-@", "/",
+    "<", "<=", ">", ">=", "abs", "abs2", "angle", "arg",
+    "between?", "ceil", "clamp", "coerce", "conj", "conjugate", "denominator", "div",
+    "divmod", "fdiv", "finite?", "floor", "i", "imag", "imaginary", "infinite?",
+    "integer?", "magnitude", "modulo", "nan?", "negative?", "next_float", "nonzero?", "numerator",
+    "phase", "polar", "positive?", "prev_float", "quo", "rationalize", "real", "real?",
+    "rect", "rectangular", "remainder", "round", "singleton_method_added", "step", "to_c", "to_f",
+    "to_i", "to_int", "to_r", "truncate", "zero?",
+];
+
+/// What the standard library adds to `Object` in an app that loads it: `json`, `bigdecimal`, `csv`, `uri`,
+/// `digest`, `yaml` and `delegate`.
+const STDLIB_OBJECT: &[&str] = &[
+    "BigDecimal", "CSV", "DelegateClass", "Digest", "JSON", "URI", "to_json", "to_yaml",
+];
+
+const CORE_VALUE_CLASSES: &[(&str, &[&str])] =
+    &[("Hash", HASH), ("Array", ARRAY), ("String", STRING), ("Symbol", SYMBOL), ("Integer", INTEGER), ("Float", FLOAT)];
+
+/// Does every object answer `name`? Public methods only, as `respond_to?` and `try` see them.
+pub(crate) fn object_answers(name: &str) -> bool {
+    OBJECT.binary_search(&name).is_ok()
+}
+
+/// Does a call to `name` with no receiver reach a method of `Object`'s, public or private?
+pub(crate) fn object_reaches(name: &str) -> bool {
+    object_answers(name) || OBJECT_PRIVATE.binary_search(&name).is_ok()
+}
+
+/// [`object_reaches`], in an app that has loaded the standard library (`to_json`, `BigDecimal(...)`).
+pub(crate) fn object_reaches_with_stdlib(name: &str) -> bool {
+    object_reaches(name) || STDLIB_OBJECT.binary_search(&name).is_ok()
+}
+
+/// The core value classes that define `name` themselves, where `Object` does not.
+pub(crate) fn core_value_definers(name: &str) -> Vec<&'static str> {
+    if object_answers(name) {
+        return Vec::new();
+    }
+    CORE_VALUE_CLASSES.iter().filter(|(_, methods)| methods.binary_search(&name).is_ok()).map(|(class, _)| *class).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_list_is_sorted_for_binary_search() {
+        for list in [HASH, ARRAY, STRING, OBJECT, ENUMERABLE, COMPARABLE, OBJECT_PRIVATE, SYMBOL, INTEGER, FLOAT, STDLIB_OBJECT] {
+            assert!(list.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+    }
+
+    #[test]
+    fn a_method_is_public_or_private_never_both() {
+        assert!(OBJECT.iter().all(|name| OBJECT_PRIVATE.binary_search(name).is_err()));
+        assert!(STDLIB_OBJECT.iter().all(|name| !object_reaches(name)));
+    }
+
+    #[test]
+    fn each_question_has_its_own_answer() {
+        for (name, answers, reaches, with_stdlib) in [
+            ("to_s", true, true, true),
+            ("respond_to?", true, true, true),
+            ("puts", false, true, true),
+            ("block_given?", false, true, true),
+            ("initialize", false, true, true),
+            ("method_missing", false, true, true),
+            ("gem", false, true, true),
+            ("instance_variables_to_inspect", false, true, true),
+            ("to_json", false, false, true),
+            ("BigDecimal", false, false, true),
+            ("each", false, false, false),
+            ("present?", false, false, false),
+        ] {
+            assert_eq!(object_answers(name), answers, "{name}");
+            assert_eq!(object_reaches(name), reaches, "{name}");
+            assert_eq!(object_reaches_with_stdlib(name), with_stdlib, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_core_value_defines_what_object_does_not() {
+        assert_eq!(core_value_definers("upcase"), ["String", "Symbol"]);
+        assert_eq!(core_value_definers("rfind"), ["Array"]);
+        assert_eq!(core_value_definers("fetch"), ["Hash", "Array"]);
+        assert!(core_value_definers("to_s").is_empty());
+        assert!(core_value_definers("frobnicate").is_empty());
+    }
+}

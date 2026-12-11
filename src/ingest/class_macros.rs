@@ -2356,7 +2356,7 @@ impl Run<'_> {
                             || self.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.visibility != MethodVisibility::Private && &m.name == name)
                     }
                 };
-                if !defined && crate::ruby_core::OBJECT_METHODS.contains(&name.as_str()) {
+                if !defined && crate::ruby_core::instance_methods::object_reaches_with_stdlib(name.as_str()) {
                     return None;
                 }
                 Some(Val::Lit(lit(e.span, Literal::Bool { value: defined })))

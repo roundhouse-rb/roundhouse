@@ -2,7 +2,8 @@ use crate::det::{HashMap, HashSet};
 
 use crate::diagnostic::Diagnostic;
 use crate::expr::{Expr, ExprNode};
-use crate::ruby_core::{CLASS_METHODS, CORE_CONSTANTS, OBJECT_METHODS};
+use crate::ruby_core::instance_methods::object_reaches_with_stdlib;
+use crate::ruby_core::{CLASS_METHODS, CORE_CONSTANTS};
 use crate::ty::Ty;
 
 #[derive(PartialEq)]
@@ -323,11 +324,11 @@ impl Index {
                 Lookup::Missing => {}
             },
             None => {
-                let builtin = if class_side { CLASS_METHODS } else { OBJECT_METHODS };
+                let builtin = if class_side { CLASS_METHODS.contains(&name) } else { object_reaches_with_stdlib(name) };
                 // Nor what the tree's own reopen of `Object` adds (the runtime's `present?`), or
                 // of `Module` and `Class` for a class.
                 let roots: &[&str] = if class_side { &["Object", "Module", "Class"] } else { &["Object"] };
-                if builtin.contains(&name) || roots.iter().any(|r| self.classes.get(*r).is_some_and(|c| c.instance.contains(name))) {
+                if builtin || roots.iter().any(|r| self.classes.get(*r).is_some_and(|c| c.instance.contains(name))) {
                     return Lookup::Defined;
                 }
             }

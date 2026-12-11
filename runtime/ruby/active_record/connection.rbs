@@ -264,7 +264,7 @@ module ActiveRecord
     def self.references: (*Symbol names) -> Relation
     def self.reorder: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation
     def self.select: (*(String | Symbol) specs) -> Relation
-    def self.sum: (String | Symbol expr) -> Float
+    def self.sum: (String | Symbol expr) -> (Integer | Float)
     def self.touch_all: (?Symbol? name) -> Integer
     def self.unscope: (?where: Symbol | String | Array[Symbol | String]?) -> Relation
     def self.update_all: (Hash[Symbol, untyped] | String updates) -> Integer

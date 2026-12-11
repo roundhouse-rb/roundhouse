@@ -37,8 +37,10 @@ fn rewrite(expr: &mut Expr) {
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     let span = expr.span;
     let sym = match &*expr.node {
-        ExprNode::Send { recv: Some(_), method, args, block: None, .. }
-            if method.as_str() == "sum" && args.len() == 1 =>
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "sum"
+                && args.len() == 1
+                && !matches!(&*recv.node, ExprNode::Const { .. } | ExprNode::SelfRef) =>
         {
             match &*args[0].node {
                 ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),

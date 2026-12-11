@@ -2953,19 +2953,32 @@ module ActiveRecord
     end
 
     # `sum(:col)` / `sum("<sql expr>")` — SQL SUM over the relation.
-    # Returns Float: both corpus consumers are float arithmetic
-    # (lobsters' hotness math); an Integer-column caller would want
-    # column typing here, ledgered when one appears.
+    # Integer/bigint schema columns cast to Integer (`0` when empty), as
+    # ActiveRecord's Calculations cast through the column type; float,
+    # decimal and arbitrary SQL expressions return Float (`0.0`).
     def sum(expr)
-      return 0.0 if @null
+      integer = integer_sum_column?(expr)
+      return integer ? 0 : 0.0 if @null
       term = expr.is_a?(Symbol) ? aggregate_column(expr.to_s) : expr.to_s
       sql = "#{cte_prefix}SELECT COALESCE(SUM(#{term}), 0) AS n FROM #{from_source}"
       joins = rendered_joins
       sql = "#{sql} #{joins.join(" ")}" if joins.length > 0
       sql = "#{sql} WHERE #{@wheres.join(" AND ")}" if @wheres.length > 0
       rows = ActiveRecord.adapter.select_rows(sql)
-      rows.length == 0 ? 0.0 : rows[0]["n"].to_f
+      if rows.length == 0
+        integer ? 0 : 0.0
+      elsif integer
+        rows[0]["n"].to_i
+      else
+        rows[0]["n"].to_f
+      end
     end
+
+    def integer_sum_column?(expr)
+      column = expr.is_a?(Symbol) ? expr : schema_group_column(expr.to_s)
+      !column.nil? && @model.schema_column_types[column] == :integer
+    end
+    private :integer_sum_column?
 
     # `minimum(:column)` / `maximum(:column)` — SQL extrema over the
     # current relation. The aggregate replaces the projection and ordering,

@@ -404,7 +404,8 @@ module ActiveRecord
     def count: () ?{ (Base) -> bool } -> Integer
     def count_of: (String | Symbol column) -> Integer
     def count_rows: (String sql) -> Integer
-    def sum: (String | Symbol expr) -> Float
+    def sum: (String | Symbol expr) -> (Integer | Float)
+    private def integer_sum_column?: (String | Symbol expr) -> bool
     def minimum: (String | Symbol expr) -> untyped
     def maximum: (String | Symbol expr) -> untyped
     private def extreme: (String | Symbol expr, String function) -> untyped

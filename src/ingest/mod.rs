@@ -28,6 +28,7 @@ mod written_names;
 mod pagy;
 pub(crate) mod gem_package_settings;
 mod graphql_ruby;
+mod lexical_const;
 mod guarded_include;
 mod lock_versions;
 mod ruby_conditions;

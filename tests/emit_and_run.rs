@@ -1072,6 +1072,39 @@ puts "registry module passed"
     assert!(run.stdout.contains("registry module passed"));
 }
 
+fn generic_application_overlay() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write(
+            "app/services/holder.rb",
+            "class Holder\n  extend T::Generic\n\n  Elem = type_member\n\n  def initialize(value)\n    @value = value\n  end\n\n  attr_reader :value\n\n  class Strict < Holder\n  end\nend\n",
+        )
+        .write(
+            "app/services/holder_registry.rb",
+            "class HolderRegistry\n  DEFAULT = Holder[Integer].new(7)\n\n  def self.make(v) = Holder::Strict[String].new(v)\nend\n",
+        )
+}
+
+/// A Sorbet generic application, `Holder[Integer].new(7)`, constructs the class: the type argument
+/// is a sig-level fact, and the emitted tree has no sorbet-runtime to answer `[]`.
+#[test]
+fn a_sorbet_generic_application_constructs_its_class() {
+    let run = generic_application_overlay().run_ruby(
+        r##"raise "DEFAULT: #{HolderRegistry::DEFAULT.inspect}" unless HolderRegistry::DEFAULT.value == 7
+raise "make: #{HolderRegistry.make("x").inspect}" unless HolderRegistry.make("x").value == "x"
+raise "subclass" unless HolderRegistry.make("x").is_a?(Holder)
+puts "generic application passed"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("generic application passed"), "{}", run.stdout);
+}
+
+#[test]
+fn a_sorbet_generic_application_checks_clean() {
+    let errors = generic_application_overlay().check_errors();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 /// doorkeeper's `Client::Credentials = Struct.new(:uid, :secret) do … end`: the block is the class's
 /// body, with `class << self`, a private class method and a `delegate`, not one the file is dropped for.
 #[test]

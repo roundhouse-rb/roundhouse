@@ -5304,7 +5304,7 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         | "all?" | "none?" | "nil?" | "is_a?" | "kind_of?" | "instance_of?" | "respond_to?" | "=="
         | "!=" | "===" | "equal?" | "eql?" => Ty::Bool,
         // Rails' `to_h` answers a Hash with indifferent access whatever the Parameters held.
-        "to_h" | "to_unsafe_h" if block_ret.is_none() => crate::analyze::indifferent::of(pv()),
+        "to_h" | "to_unsafe_h" | "to_unsafe_hash" if block_ret.is_none() => crate::analyze::indifferent::of(pv()),
         "each" | "each_pair" | "each_value" | "each_key" | "each_with_index" | "reverse_each"
         | "select" | "filter" | "reject" | "compact" | "uniq" | "sort" | "sort_by" | "reverse"
         | "merge" | "except" | "slice" | "permit" | "permit!" | "require"

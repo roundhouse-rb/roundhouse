@@ -389,14 +389,31 @@ module Params
     return nil if hash.nil?
     return hash.delete(key) unless hash.is_a?(Hash)
     return hash.delete(key) if hash.key?(key)
-    hash.delete(key.to_s)
+    key.is_a?(Symbol) ? hash.delete(key.to_s) : nil
   end
 
   def self.indifferent_read(hash, key)
     return nil if hash.nil?
     return hash[key] unless hash.is_a?(Hash)
     return hash[key] if hash.key?(key)
-    hash[key.to_s]
+    key.is_a?(Symbol) ? hash[key.to_s] : hash[key]
+  end
+
+  def self.indifferent_key?(hash, key)
+    return hash.key?(key) unless hash.is_a?(Hash)
+    hash.key?(key) || hash.key?(key.to_s)
+  end
+
+  def self.indifferent_fetch(hash, key)
+    return hash.fetch(key) unless hash.is_a?(Hash)
+    return hash[key] if hash.key?(key)
+    hash.fetch(key.to_s)
+  end
+
+  def self.indifferent_fetch_or(hash, key, default)
+    return hash.fetch(key, default) unless hash.is_a?(Hash)
+    return hash[key] if hash.key?(key)
+    hash.fetch(key.to_s, default)
   end
 
   # `params.permit(*names)` over names a program computes (Symbols or Strings): the scalars under them.

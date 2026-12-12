@@ -282,6 +282,10 @@ fn is_param_value(ty: Option<&Ty>) -> bool {
     matches!(ty, Some(Ty::Class { id, .. }) if id.0.as_str() == crate::analyze::PARAM_VALUE)
 }
 
+fn is_non_nil_parameters(ty: Option<&Ty>) -> bool {
+    matches!(ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActionController::Parameters" || id.0.as_str() == crate::analyze::PARAM_VALUE)
+}
+
 /// Rails' `ActionController::Parameters`, which a gem's code names (Devise's `ParameterSanitizer`), or a value read
 /// out of one: on the emitted program both are the request's String-keyed Hash.
 fn is_parameters(ty: Option<&Ty>) -> bool {
@@ -592,7 +596,7 @@ fn rewrite(expr: &mut Expr, lists: &HelperLists) {
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return };
     let nested = is_param_value(r.ty.as_ref());
     let replacement = match (method.as_str(), args.as_slice()) {
-        ("permit!" | "to_unsafe_h", []) if nested || is_request_params(r) => Some(r.clone()),
+        ("permit!" | "to_unsafe_h" | "to_unsafe_hash", []) if is_non_nil_parameters(r.ty.as_ref()) || is_request_params(r) => Some(r.clone()),
         ("permit", keys) if nested && !keys.is_empty() => match filter_names(keys) {
             // The all-Symbol spelling, as main lowers it.
             Some(names) if keys.iter().all(|k| sym_name(k).is_some()) => {
@@ -1084,14 +1088,18 @@ fn send(span: crate::span::Span, recv: Option<Expr>, method: &str, args: Vec<Exp
     )
 }
 
+fn is_parameters_const_expr(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Const { path }
+        if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>() == ["ActionController", "Parameters"])
+}
+
 /// Rails' `Parameters` API as a gem writes it, on the Hash the emitted program holds:
-/// `Parameters.new(hash)` is the hash, a nested Parameters is a Hash (`respond_to?(:permit)`), a key a Symbol
-/// names is its String (`@params[@resource_name]`), and `permit(*names)` keeps the scalars under those names.
+/// `Parameters.new(hash)` is the hash, a nested Parameters is a Hash (`respond_to?(:permit)` / `is_a?(Parameters)`),
+/// a key a Symbol names is its String (`@params[@resource_name]`), and `permit(*names)` keeps the scalars under those names.
 fn parameters_on_hash(expr: &mut Expr) -> bool {
     let span = expr.span;
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else { return false };
-    let is_parameters_const = matches!(&*r.node, ExprNode::Const { path }
-        if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>() == ["ActionController", "Parameters"]);
+    let is_parameters_const = is_parameters_const_expr(r);
     // Not a fresh Request: Rails' wraps the env, whose state is the request the routes serve (Devise's warden_compat).
     let is_request_const = matches!(&*r.node, ExprNode::Const { path }
         if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>() == ["ActionDispatch", "Request"]);
@@ -1107,6 +1115,20 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
             return true;
         }
         return false;
+    }
+    if is_parameters_const && method.as_str() == "===" && let [value] = args.as_slice() {
+        let hash = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Hash")] });
+        let mut test = send(span, Some(value.clone()), "is_a?", vec![hash]);
+        test.ty = Some(Ty::Bool);
+        *expr = test;
+        return true;
+    }
+    if matches!(method.as_str(), "is_a?" | "kind_of?") && let [arg] = args.as_slice() && is_parameters_const_expr(arg) {
+        let hash = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Hash")] });
+        let mut test = send(span, Some(r.clone()), "is_a?", vec![hash]);
+        test.ty = Some(Ty::Bool);
+        *expr = test;
+        return true;
     }
     if method.as_str() == "respond_to?" && holds_parameters(r.ty.as_ref()) && let [name] = args.as_slice() && sym_name(name).as_deref() == Some("permit") {
         let hash = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Hash")] });
@@ -1131,13 +1153,23 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
     }
     // Not a String read of a value that may be either: Parameters hold String keys here, the Hash beside them Symbols.
     let value_holder = !matches!(&*r.node, ExprNode::Send { method, .. } if method.as_str() == "params");
-    // A Symbol read of a request value that may be Parameters among scalars (Devise's `attributes[:reset_password_token]`
-    // over `params.fetch(resource_name, {})`): only Parameters answer it, a String or an Array raising as in Rails.
-    let symbol_read = matches!(method.as_str(), "[]" | "delete") && matches!(args.as_slice(), [k] if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } }));
+    // A Symbol (or dynamic key that may be a Symbol at run time) read of a request value that may be Parameters among
+    // scalars (Devise's `attributes[:reset_password_token]` over `params.fetch(resource_name, {})`, or
+    // `raw = params[:db_scope]; raw[degree]` where `degree` is a Symbol): Parameters answer by Symbol or String key,
+    // while Strings, Arrays, and non-Symbol keys keep their native indexing semantics.
+    let may_be_sym_key = |k: &Expr| {
+        !matches!(
+            &*k.node,
+            ExprNode::Lit {
+                value: Literal::Str { .. } | Literal::Int { .. } | Literal::Float { .. } | Literal::Bool { .. } | Literal::Nil
+            }
+        ) && !matches!(k.ty, Some(Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil))
+    };
+    let symbol_read = matches!(method.as_str(), "[]" | "delete")
+        && matches!(args.as_slice(), [k] if may_be_sym_key(k));
     if value_holder && (may_be_parameters(r.ty.as_ref()) || (symbol_read && holds_parameters(r.ty.as_ref()))) && !is_parameters(r.ty.as_ref()) {
-        // Not a literal String key, which reads alike either way.
-        let symbol_key = |k: &Expr| !matches!(&*k.node, ExprNode::Lit { value: Literal::Str { .. } }) && !matches!(k.ty, Some(Ty::Str | Ty::Int));
-        if matches!(method.as_str(), "[]" | "delete") && let [key] = args.as_slice() && symbol_key(key) {
+        // Not a literal String or non-Symbol scalar key, which reads alike either way.
+        if matches!(method.as_str(), "[]" | "delete") && let [key] = args.as_slice() && may_be_sym_key(key) {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
             let ty = expr.ty.clone();
             let via = if method.as_str() == "delete" { "indifferent_delete" } else { "indifferent_read" };
@@ -1158,15 +1190,36 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
             *expr = test;
             true
         }
-        // A Symbol literal read or removed on Parameters a method is handed (Devise's `update_with_password(params)`,
-        // a plain class's `initialize(params)`): either key, as Rails' Parameters answer, since the request's Hash holds
-        // the String and a `permit` the emit lowered the Symbol. Not a controller's own `params`, which the emit's
-        // coercion writes as Rails reads it.
+        // A Symbol literal read, presence check, fetch, or removal on Parameters a method is handed
+        // (Devise's `update_with_password(params)`, a plain class's `initialize(params)`, or a helper
+        // branch narrowed by `is_a?(ActionController::Parameters)`): either key, as Rails' Parameters
+        // answer, since the request's Hash holds the String and an ordinary Hash or lowered `permit`
+        // may hold the Symbol.
         ("[]" | "delete", [key]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
             let ty = expr.ty.clone();
             let via = if method.as_str() == "delete" { "indifferent_delete" } else { "indifferent_read" };
             *expr = send(span, Some(params), via, vec![r.clone(), key.clone()]);
+            expr.ty = ty;
+            true
+        }
+        ("key?" | "has_key?", [key]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+            let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
+            *expr = send(span, Some(params), "indifferent_key?", vec![r.clone(), key.clone()]);
+            expr.ty = Some(Ty::Bool);
+            true
+        }
+        ("fetch", [key]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+            let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
+            let ty = expr.ty.clone();
+            *expr = send(span, Some(params), "indifferent_fetch", vec![r.clone(), key.clone()]);
+            expr.ty = ty;
+            true
+        }
+        ("fetch", [key, default]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+            let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
+            let ty = expr.ty.clone();
+            *expr = send(span, Some(params), "indifferent_fetch_or", vec![r.clone(), key.clone(), default.clone()]);
             expr.ty = ty;
             true
         }

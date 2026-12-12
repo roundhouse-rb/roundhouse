@@ -1317,42 +1317,72 @@ fn recv_needs_parens(r: &Expr) -> bool {
 /// `classify_add`/`_sub`/`_cmp` operator dispatch) where a future
 /// indifferent-access *effect/color* would be consulted in place of the
 /// raw type: the emit site stays put, only the predicate swaps.
-fn is_string_keyed_hash(recv: &Expr) -> bool {
-    match recv.ty.as_ref() {
-        Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
-        // Not left to the source's Symbol keys: every hash in a request's params is String-keyed at run time.
-        Some(Ty::Class { id, .. }) => id.0.as_str() == crate::analyze::PARAM_VALUE,
-        _ => false,
-    }
-}
-
-/// Is `recv` a request's params, the indifferent-access store? Either a
-/// params value (`ParamValue`) or the lowered controller's own `@params`,
-/// which is typed as a plain `Hash[String, untyped]` and is told apart
-/// from other hashes by being that ivar.
+/// Does `recv` carry a request-params indifferent-access hash?
+/// `@params`, `Roundhouse::ParamValue`, and `Hash[String, Roundhouse::ParamValue]`
+/// (`Current.controller.params`, `request.params`, `request.query_parameters`,
+/// `request.request_parameters`) hold String keys at run time while Rails lets
+/// callers index them with Symbols. A plain `Hash[String, _]` (such as a JSON
+/// column or a method parameter inferred from String-keyed call sites) is NOT
+/// indifferent — rewriting `h[:read] || h["read"]` to `h["read"] || h["read"]`
+/// breaks callers that pass Symbol-keyed Hashes.
 fn is_indifferent_params(recv: &Expr) -> bool {
+    let ty = recv.ty.as_ref().map(Ty::peel_nilable);
     match &*recv.node {
-        ExprNode::Ivar { name } if name.as_str() == "params" => true,
-        _ => matches!(recv.ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == crate::analyze::PARAM_VALUE),
+        ExprNode::Ivar { name } if name.as_str() == "params" => match ty {
+            Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
+            Some(Ty::Class { id, .. }) => {
+                id.0.as_str() == crate::analyze::PARAM_VALUE
+                    || id.0.as_str() == "ActionController::Parameters"
+            }
+            _ => false,
+        },
+        _ => match ty {
+            Some(Ty::Class { id, .. }) => {
+                id.0.as_str() == crate::analyze::PARAM_VALUE
+                    || id.0.as_str() == "ActionController::Parameters"
+            }
+            Some(Ty::Hash { key, value }) => {
+                matches!(key.as_ref(), Ty::Str)
+                    && matches!(value.as_ref().peel_nilable(), Ty::Class { id, .. } if id.0.as_str() == crate::analyze::PARAM_VALUE)
+            }
+            _ => false,
+        },
     }
 }
 
-/// Coerce a key indexing a string-keyed hash: a symbol literal `:id` →
-/// `"id"`, an already-string key unchanged, and a dynamic key wrapped
-/// with `.to_s`. On params (`indifferent`) every dynamic key is wrapped:
-/// the key may hold a Symbol the static type does not show, and the store
-/// reads it by its String. On a plain `Hash[String, _]` only a key typed
-/// Symbol is, since the signature may sit over a hash that natively
-/// misses a Symbol key and an untyped key is then emitted as written.
+fn is_string_keyed_hash(recv: &Expr) -> bool {
+    is_indifferent_params(recv)
+}
+
+/// Coerce a key indexing an indifferent params hash: a symbol literal `:id` →
+/// `"id"`, an already-string or non-Symbol scalar literal/type unchanged, a
+/// Symbol-typed expression via `.to_s`, and an untyped dynamic key via
+/// `ActiveSupport.indifferent_key` so Symbols normalize to Strings while
+/// Integers and other key types stay intact.
 fn coerce_str_key(key: &Expr, indifferent: bool) -> String {
     match &*key.node {
         ExprNode::Lit { value: Literal::Sym { value } } => ruby_quoted(value.as_str()),
-        ExprNode::Lit { value: Literal::Str { .. } } => emit_expr(key),
-        _ if !indifferent && !matches!(key.ty, Some(Ty::Sym)) => emit_expr(key),
-        _ => {
+        ExprNode::Lit {
+            value:
+                Literal::Str { .. }
+                | Literal::Int { .. }
+                | Literal::Float { .. }
+                | Literal::Bool { .. }
+                | Literal::Nil,
+        } => emit_expr(key),
+        _ if matches!(key.ty, Some(Ty::Sym)) => {
             let k = emit_expr(key);
             if recv_needs_parens(key) { format!("({k}).to_s") } else { format!("{k}.to_s") }
         }
+        _ if !indifferent
+            || matches!(
+                key.ty,
+                Some(Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil)
+            ) =>
+        {
+            emit_expr(key)
+        }
+        _ => format!("ActiveSupport.indifferent_key({})", emit_arg(key)),
     }
 }
 
@@ -1376,11 +1406,13 @@ fn coerce_str_sym_key(key: &Expr) -> String {
 fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<String> {
     let recv_s = emit_expr(recv);
     let indifferent = is_indifferent_params(recv);
+    let param_value = matches!(
+        recv.ty.as_ref().map(Ty::peel_nilable),
+        Some(Ty::Class { id, .. }) if id.0.as_str() == crate::analyze::PARAM_VALUE
+    );
     match method {
         "[]" if args.len() == 1 => {
             let key = &args[0];
-            let param_value = matches!(recv.ty.as_ref(), Some(Ty::Class { id, .. })
-                if id.0.as_str() == crate::analyze::PARAM_VALUE);
             let string_key = matches!(&*key.node,
                 ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })
                 || key.ty.as_ref().is_some_and(Ty::is_stringish);
@@ -1397,7 +1429,14 @@ fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<Stri
             emit_arg(&args[1])
         )),
         "fetch" | "key?" | "has_key?" | "include?" | "delete" if !args.is_empty() => {
-            let mut parts = vec![coerce_str_sym_key(&args[0])];
+            let first = if matches!(&*args[0].node, ExprNode::Splat { .. }) {
+                emit_arg(&args[0])
+            } else if matches!(method, "key?" | "has_key?") || !param_value {
+                coerce_str_key(&args[0], indifferent)
+            } else {
+                coerce_str_sym_key(&args[0])
+            };
+            let mut parts = vec![first];
             parts.extend(args[1..].iter().map(emit_arg));
             Some(format!("{recv_s}.{method}({})", parts.join(", ")))
         }

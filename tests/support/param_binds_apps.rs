@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use crate::emit_and_run::{self, Overlay};
+use super::emit_and_run::{self, Overlay};
 
 pub fn base() -> Overlay {
     emit_and_run::empty_app()

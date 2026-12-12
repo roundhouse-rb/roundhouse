@@ -1331,4 +1331,31 @@ mod numeric_unary_emit_tests {
         assert!(out.contains("(-5_i64).abs()"), "negative receiver lost its parens:\n{out}");
         assert!(out.contains("(n - 10_i64).abs()"), "infix receiver lost its parens:\n{out}");
     }
+
+    /// `x.dup` / `x.clone` on a `ParamValue` narrowed to `Hash` is still a
+    /// `serde_json::Value` at runtime and must pass through as `x.clone()`
+    /// rather than calling `.into_iter()` on `serde_json::Value`.
+    #[test]
+    fn param_value_narrowed_hash_dup_passes_through_to_value_param() {
+        let out = emit(
+            "module DupCoerce\n  def self.sink(v)\n    v.nil?\n  end\n  def self.forward(x)\n    if x.is_a?(Hash)\n      sink(x.dup)\n    else\n      false\n    end\n  end\n  def self.from_local\n    h = { a: \"b\" }\n    sink(h)\n  end\nend\n",
+            "module DupCoerce\n  def self.sink: (untyped v) -> bool\n  def self.forward: (Roundhouse::ParamValue x) -> bool\n  def self.from_local: () -> bool\nend\n",
+        );
+        let forward_start = out.find("pub fn forward(").expect("forward fn emitted");
+        let from_local_start = out.find("pub fn from_local(").expect("from_local fn emitted");
+        let forward_body = &out[forward_start..from_local_start];
+        let from_local_body = &out[from_local_start..];
+        assert!(
+            !forward_body.contains("serde_json::Value::Object(") && !forward_body.contains(".into_iter()"),
+            "ParamValue-narrowed Hash#dup must not wrap Value in Value::Object/into_iter:\n{forward_body}"
+        );
+        assert!(
+            forward_body.contains("x.clone()"),
+            "ParamValue-narrowed Hash#dup must forward x.clone():\n{forward_body}"
+        );
+        assert!(
+            from_local_body.contains("serde_json::Value::Object("),
+            "HashMap-typed local must still coerce into serde_json::Value::Object:\n{from_local_body}"
+        );
+    }
 }

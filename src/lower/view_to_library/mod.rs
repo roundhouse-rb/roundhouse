@@ -961,6 +961,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         ivar_locals: std::rc::Rc::new(ivar_locals),
         own_flash,
         held_ivars,
+        temp_seq: std::rc::Rc::new(std::cell::Cell::new(0)),
     };
 
     // A partial that receives a form builder as a local re-derives the
@@ -1806,6 +1807,22 @@ pub(crate) fn insert_framework_stubs(
         Symbol::from("optional_value_attr"),
         fn_sig(
             vec![(Symbol::from("value"), Ty::Untyped)],
+            Ty::Str,
+        ),
+    );
+    vh.class_methods.insert(
+        Symbol::from("sanitize_to_id"),
+        fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
+    );
+    vh.class_methods.insert(
+        Symbol::from("radio_button_tag"),
+        fn_sig(
+            vec![
+                (Symbol::from("name"), Ty::Untyped),
+                (Symbol::from("value"), Ty::Untyped),
+                (Symbol::from("checked"), Ty::Untyped),
+                (Symbol::from("options"), Ty::Untyped),
+            ],
             Ty::Str,
         ),
     );
@@ -5907,6 +5924,11 @@ pub(super) struct ViewCtx {
     /// these may stand for the ivar a partial it renders reads
     /// (`caller_record_ivar`).
     pub(super) held_ivars: Vec<String>,
+    /// Per-render-method counter for synthetic helper temps (e.g.
+    /// `radio_button_tag` single-eval bindings). Shared via `Rc<Cell>` across
+    /// cloned sub-contexts of the same render method so sequential or nested
+    /// expansions never reuse the same local binding with a different Rust type.
+    pub(super) temp_seq: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 /// The app's html-safe-marked definitions (`App::html_safe_method_defs`)

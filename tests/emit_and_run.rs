@@ -16150,6 +16150,10 @@ fn uri_parser_app() -> emit_and_run::Overlay {
   def self.default(url)
     URI::DEFAULT_PARSER.escape(url.to_s)
   end
+
+  def self.urls(line)
+    URI::RFC2396_PARSER.extract(line)
+  end
 end
 "#,
         )
@@ -16166,6 +16170,9 @@ fn uri_parser_constants_escape_on_the_ruby_family() {
             r##"raise "rfc2396" unless Linker.rfc2396("a b/é") == "a%20b/%C3%A9"
 raise "rfc3986" unless Linker.rfc3986("a%20b") == "a b"
 raise "default" unless Linker.default("a b") == "a%20b"
+raise "extract one" unless Linker.urls("see https://a.example/x?y=1 now") == ["https://a.example/x?y=1"]
+raise "extract none" unless Linker.urls("no links here") == []
+raise "extract two" unless Linker.urls("http://a.example mailto:b@c.example") == ["http://a.example", "mailto:b@c.example"]
 "##,
         )
         .assert_passes();
@@ -16174,7 +16181,7 @@ raise "default" unless Linker.default("a b") == "a%20b"
 #[test]
 fn uri_parser_calls_are_reported_on_a_strict_target() {
     let (_emitted, errors) = uri_parser_app().emit(roundhouse::project::BuildTarget::Rust);
-    for call in ["URI::RFC2396_Parser#escape", "URI::RFC3986_Parser#unescape", "URI::RFC3986_Parser#escape"] {
+    for call in ["URI::RFC2396_Parser#escape", "URI::RFC2396_Parser#extract", "URI::RFC3986_Parser#unescape", "URI::RFC3986_Parser#escape"] {
         assert!(errors.iter().any(|e| e.contains(&format!("{call} not supported (rust)"))), "{call}: {errors:#?}");
     }
     assert!(!errors.iter().any(|e| e.contains("constant not supported")), "{errors:#?}");

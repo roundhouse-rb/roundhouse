@@ -69,6 +69,10 @@ pub fn app() -> emit_and_run::Overlay {
     counted = Note.new
     counted.count = "5"
     check("an integer attribute casts what it is assigned", counted.count, 5)
+    written = Note.new
+    written.write_attribute(:count, "7")
+    written[:nick2] = "set"
+    check("write_attribute and []= store an attribute", [written.count, written[:count], written.nick2, written.attributes["nick2"]], [7, 7, "set", "set"])
     check("two stored reads stepped apart", [counted.ab, counted.ab_, counted.__stored_ab], ["x", "y", "m"])
     check("a default beside an own writer is cast", [counted.score, counted[:score]], [7, 7])
     n.handle = "z"

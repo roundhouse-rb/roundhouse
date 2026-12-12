@@ -534,6 +534,7 @@ module I18n
   # `%{name}` filled from the options that are not the gem's reserved ones, as I18n.interpolate does; none given leaves the text as it is.
   def self.interpolate_runtime(text, options, html)
     reserved = [:cascade, :deep_interpolation, :skip_interpolation, :default, :exception_handler, :fallback, :fallback_in_progress, :fallback_original_locale, :format, :object, :raise, :resolve, :scope, :separator, :throw, :locale]
+    return text if options[:skip_interpolation]
     given = options.reject { |k, _| reserved.include?(k) }
     return text if given.empty?
     out = ""
@@ -556,6 +557,21 @@ module I18n
           value = given[sym].to_s
           out = out + (html ? ActionView::ViewHelpers.html_escape(value) : value)
           i = close + 1
+        end
+      elsif c == "%" && text[i + 1, 1].to_s == "<"
+        # i18n's `%<name>spec`: the value formatted by the spec, as `format("%spec", value)` writes it.
+        close = text.index(">", i)
+        name = close.nil? ? "" : text[i + 2, close - i - 2].to_s
+        spec = close.nil? ? nil : text[close + 1, text.length - close - 1].to_s[/\A[^\d]*?\d*\.?\d*[bBdiouxXeEfgGcps]/]
+        if close.nil? || !name.match?(/\A\w+\z/) || spec.nil?
+          out = out + c
+          i += 1
+        else
+          sym = name.to_sym
+          raise MissingInterpolationArgument, "missing interpolation argument :#{name} in #{text.inspect} (#{given.inspect} given)" unless given.key?(sym)
+          value = format("%" + spec, given[sym])
+          out = out + (html ? ActionView::ViewHelpers.html_escape(value) : value)
+          i = close + 1 + spec.length
         end
       else
         out = out + c

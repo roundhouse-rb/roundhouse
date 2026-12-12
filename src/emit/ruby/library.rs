@@ -13591,6 +13591,9 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 && m.name.as_str().strip_suffix('=').is_some_and(|c| held.iter().any(|h| h.as_str() == c))
         };
         for m in &mut lc.methods {
+            if m.receiver == MethodReceiver::Instance {
+                cast_stored_defaults(&mut m.body, &casts);
+            }
             if m.receiver != MethodReceiver::Instance || (m.kind != crate::dialect::AccessorKind::AttributeWriter && !held_writer(m)) {
                 if !checked.is_empty() {
                     read_raw_in_numericality_checks(&mut m.body, &checked);
@@ -14024,6 +14027,28 @@ fn forget_raw_on_internal_writes(e: &mut Expr, checked: &BTreeSet<Symbol>) {
     });
     let write = std::mem::replace(e, sp_expr(ExprNode::Lit { value: Literal::Nil }));
     *e = sp_expr(ExprNode::Seq { exprs: vec![forget, write] });
+}
+
+/// `@col = self.class.__default_col` — a default set on the storage beside the model's own writer
+/// (`markers::push_attribute_api_methods`) — cast as the attribute's writer casts an assigned value.
+fn cast_stored_defaults(e: &mut Expr, casts: &HashMap<Symbol, &'static str>) {
+    if let ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, value } = &mut *e.node
+        && let Some(cast) = casts.get(name)
+        && matches!(&*value.node, ExprNode::Send { recv: Some(recv), method, .. }
+            if method.as_str() == format!("__default_{}", name.as_str())
+                && matches!(&*recv.node, ExprNode::Send { recv: Some(r), method: class, .. } if class.as_str() == "class" && matches!(&*r.node, ExprNode::SelfRef)))
+    {
+        let read = std::mem::replace(value, sp_expr(ExprNode::Lit { value: Literal::Nil }));
+        *value = sp_expr(ExprNode::Send {
+            recv: Some(sp_expr(ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+            method: Symbol::from(*cast),
+            args: vec![read],
+            block: None,
+            parenthesized: true,
+        });
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| cast_stored_defaults(c, casts));
 }
 
 /// Replace each read of `param` in `e` with `ActiveSupport.<cast>(param)`.

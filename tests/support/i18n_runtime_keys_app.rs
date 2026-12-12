@@ -1,11 +1,12 @@
-//! A key built at run time answers as i18n 1.15.2 does: an Array's Strings interpolated, a stored locale read back
+//! A key built at run time answers as i18n 1.15.2 does: an Array's Strings interpolated (`%<name>6s` formatted, none
+//! under `skip_interpolation: true`), a stored locale read back
 //! whatever the enforcement setting is now, and a value the catalog cannot hold (`[1, 2]`, a fallback locale's Array
 //! below a node) refused rather than answered as an empty Hash or by another locale. Shared by
 //! `emit_and_run::i18n_runtime_keys` (ruby) and the Spinel lane.
 
 use super::emit_and_run;
 
-const EN_YML: &str = "en:\n  probe:\n    greetings:\n      - \"Hi %{name}\"\n      - \"Bye\"\n      - \"Lit %{not-a-key}\"\n    numbers:\n      - 1\n      - 2\n  menu:\n    title: \"Title\"\n";
+const EN_YML: &str = "en:\n  probe:\n    greetings:\n      - \"Hi %{name}\"\n      - \"Bye\"\n      - \"Lit %{not-a-key}\"\n      - \"Pad %<name>6s!\"\n    numbers:\n      - 1\n      - 2\n  menu:\n    title: \"Title\"\n";
 const PL_YML: &str = "pl:\n  menu:\n    items:\n      - \"A\"\n";
 
 pub fn app() -> emit_and_run::Overlay {
@@ -20,12 +21,14 @@ pub fn app() -> emit_and_run::Overlay {
         .edit(
             "app/models/article.rb",
             "  validates :title, presence: true\n",
-            "  validates :title, presence: true\n\n  def self.lookup_with(key, name)\n    I18n.t(key, name: name)\n  end\n\n  def self.lookup(key)\n    I18n.t(key)\n  end\n",
+            "  validates :title, presence: true\n\n  def self.lookup_with(key, name)\n    I18n.t(key, name: name)\n  end\n\n  def self.lookup_raw(key, name)\n    I18n.t(key, name: name, skip_interpolation: true)\n  end\n\n  def self.lookup(key)\n    I18n.t(key)\n  end\n",
         )
 }
 
 pub const SCRIPT: &str = r##"got = Article.lookup_with("probe.greetings", "Ada")
-raise "greetings #{got.inspect}" unless got == ["Hi Ada", "Bye", "Lit %{not-a-key}"]
+raise "greetings #{got.inspect}" unless got == ["Hi Ada", "Bye", "Lit %{not-a-key}", "Pad    Ada!"]
+raw = Article.lookup_raw("probe.greetings", "Ada")
+raise "raw #{raw.inspect}" unless raw == ["Hi %{name}", "Bye", "Lit %{not-a-key}", "Pad %<name>6s!"]
 I18n.enforce_available_locales = false
 I18n.locale = :xx
 I18n.enforce_available_locales = true

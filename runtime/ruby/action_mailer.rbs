@@ -58,6 +58,7 @@ module ActionMailer
     def self.unstructured: (String name, String value) -> String
     def self.q_word: (String word) -> String
     def self.mailboxes: (String text) -> Array[String]
+    def self.angle_open: (String text) -> Integer?
     def self.encoded_address: (String item) -> String
     def body: () -> String
     def multipart?: () -> bool

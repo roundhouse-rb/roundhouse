@@ -683,7 +683,7 @@ pub(crate) fn attribute_api_decl(args: &[Expr]) -> Option<AttributeApiDecl<'_>> 
 /// and reported.
 pub(crate) fn default_beside_source_writer(body: &[ModelBodyItem], args: &[Expr]) -> bool {
     let Some(decl) = attribute_api_decl(args) else { return false };
-    if decl.options.is_none() {
+    if !has_app_options(decl.options) {
         return false;
     }
     let setter = format!("{}=", decl.name.as_str());
@@ -691,6 +691,51 @@ pub(crate) fn default_beside_source_writer(body: &[ModelBodyItem], args: &[Expr]
         matches!(item, ModelBodyItem::Method { method, .. }
             if method.name.as_str() == setter && method.receiver == MethodReceiver::Instance)
     })
+}
+
+/// The option `ingest::tableless_inheritance` adds to an `attribute` copied down from an abstract parent whose accessors
+/// stay the parent's: the child lists the attribute but synthesizes no accessor for it.
+pub(crate) const PARENT_ACCESSORS: &str = "__parent_accessors";
+
+/// Options the app wrote on an `attribute` (a `default:`), not the copy-down marker alone.
+pub(crate) fn has_app_options(options: Option<&Expr>) -> bool {
+    options.is_some_and(|o| match &*o.node {
+        ExprNode::Hash { entries, .. } => entries
+            .iter()
+            .any(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == PARENT_ACCESSORS)),
+        _ => true,
+    })
+}
+
+/// The `attribute`s declared with [`PARENT_ACCESSORS`], with which of their accessors the parent defines itself (its
+/// value: `:reader`, `:writer` or `:both`).
+pub(crate) fn parent_accessor_attributes(body: &[ModelBodyItem]) -> Vec<(Symbol, bool, bool)> {
+    body.iter()
+        .filter_map(|item| {
+            let ModelBodyItem::Unknown { expr, .. } = item else { return None };
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return None };
+            if method.as_str() != "attribute" {
+                return None;
+            }
+            let kind = args.iter().find_map(|a| match &*a.node {
+                ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| {
+                    let is_marker = matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == PARENT_ACCESSORS);
+                    match &*v.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } if is_marker => Some(value.as_str().to_string()),
+                        _ => None,
+                    }
+                }),
+                _ => None,
+            })?;
+            let decl = attribute_api_decl(args)?;
+            Some((decl.name.clone(), kind != "writer", kind != "reader"))
+        })
+        .collect()
+}
+
+/// The parent's own reader of an attribute copied down with [`PARENT_ACCESSORS`]: the child's reader, by inheritance.
+fn parent_reader(model: &Model, name: &Symbol) -> bool {
+    parent_accessor_attributes(&model.body).iter().any(|(n, reader, _)| n == name && *reader)
 }
 
 pub(crate) fn attribute_api_decls(body: &[ModelBodyItem]) -> Vec<(Symbol, Option<Symbol>)> {
@@ -715,6 +760,14 @@ pub(crate) fn attribute_api_decls(body: &[ModelBodyItem]) -> Vec<(Symbol, Option
 /// zero-arity lambda's body. `None` for any other option or default.
 pub(crate) fn attribute_api_default(options: &Expr) -> Option<Option<Expr>> {
     let ExprNode::Hash { entries, .. } = &*options.node else { return None };
+    // Not an option of the app's: the copy-down marker (`PARENT_ACCESSORS`) says nothing of a default.
+    let entries: Vec<&(Expr, Expr)> = entries
+        .iter()
+        .filter(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == PARENT_ACCESSORS))
+        .collect();
+    if entries.is_empty() {
+        return Some(None);
+    }
     let [(key, value)] = entries.as_slice() else { return None };
     if !matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "default") {
         return None;
@@ -764,8 +817,15 @@ pub(crate) fn stored_reader_name(model: &Model, name: &Symbol) -> Symbol {
     // Not a name the model defines itself: its method would answer there, and the default would be read from nowhere.
     let mut stored = format!("__stored_{}", name.as_str());
     let declared = attr_declared(model, true);
+    // Nor another attribute's stored read: `a`'s, stepped past a method, would otherwise be `a_`'s.
+    let others: Vec<String> = attribute_api_defaults(&model.body)
+        .iter()
+        .filter(|(n, _)| n != name && source_defines_reader(model, n))
+        .map(|(n, _)| format!("__stored_{}", n.as_str()))
+        .collect();
     while crate::lower::model_to_library::model_defines_instance_method(model, &Symbol::from(stored.as_str()))
         || declared.iter().any(|d| d.as_str() == stored)
+        || others.iter().any(|o| *o == stored)
     {
         stored.push('_');
     }
@@ -814,7 +874,7 @@ pub(super) fn source_defines_reader(model: &Model, name: &Symbol) -> bool {
     model.body.iter().any(|item| {
         matches!(item, crate::dialect::ModelBodyItem::Method { method, .. }
             if method.name == *name && method.receiver == MethodReceiver::Instance)
-    })
+    }) || parent_reader(model, name)
 }
 
 pub(super) fn push_attribute_api_methods(methods: &mut Vec<MethodDef>, model: &Model, runtime_relation: super::RuntimeRelation) {
@@ -824,7 +884,11 @@ pub(super) fn push_attribute_api_methods(methods: &mut Vec<MethodDef>, model: &M
         return;
     }
     let defaults = attribute_api_defaults(&model.body);
+    let parents = parent_accessor_attributes(&model.body);
     for (name, ty_sym) in attribute_api_decls(&model.body) {
+        // An accessor the parent defines itself is the child's by inheritance: not synthesized over it.
+        let (parent_has_reader, parent_has_writer) =
+            parents.iter().find(|(n, _, _)| *n == name).map(|(_, r, w)| (*r, *w)).unwrap_or((false, false));
         let is_bool = ty_sym.as_ref().is_some_and(|ty| ty.as_str() == "boolean");
         let setter = Symbol::from(format!("{}=", name.as_str()));
         let default = defaults.iter().find(|(n, _)| *n == name).map(|(_, d)| d.clone());
@@ -844,7 +908,7 @@ pub(super) fn push_attribute_api_methods(methods: &mut Vec<MethodDef>, model: &M
         let reader_name = if source_defines_reader(model, &name) { stored_reader_name(model, &name) } else { name.clone() };
         // A writer the model has of its own (`attr_writer :nick`) does not stop the stored read: that writer is not the
         // attribute's, so the default is set on the storage directly.
-        let own_writer = methods.iter().any(|m| m.name == setter);
+        let own_writer = methods.iter().any(|m| m.name == setter) || parent_has_writer;
         if let Some(default) = &default
             && !methods.iter().any(|m| m.name == reader_name)
             && (reader_name != name || !own_writer)
@@ -951,7 +1015,7 @@ pub(super) fn push_attribute_api_methods(methods: &mut Vec<MethodDef>, model: &M
                 block_param: None,
             });
         }
-        if !methods.iter().any(|m| m.name == name) {
+        if !methods.iter().any(|m| m.name == name) && !parent_has_reader {
             methods.push(MethodDef {
                 visibility: crate::dialect::MethodVisibility::Public,
                 unsupported_formals: None,
@@ -978,7 +1042,7 @@ pub(super) fn push_attribute_api_methods(methods: &mut Vec<MethodDef>, model: &M
                 block_param: None,
             });
         }
-        if !methods.iter().any(|m| m.name == setter) {
+        if !methods.iter().any(|m| m.name == setter) && !parent_has_writer {
             let value = Symbol::from("value");
             let value_ref = Expr::new(
                 Span::synthetic(),
@@ -1088,6 +1152,7 @@ pub(super) fn push_attribute_api_methods(methods: &mut Vec<MethodDef>, model: &M
                     Span::synthetic(),
                     ExprNode::Assign {
                         target: LValue::Ivar { name: name.clone() },
+                        // Not cast here: the ruby family's emit casts an attribute writer's value (`cast_param_reads`).
                         value: value_ref,
                     },
                 )

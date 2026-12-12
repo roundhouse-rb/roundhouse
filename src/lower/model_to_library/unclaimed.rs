@@ -316,7 +316,7 @@ fn calls(
         if recv.is_none() && name == "attribute" {
             if let ExprNode::Send { args, .. } = &*expr.node {
                 if let Some(decl) = super::markers::attribute_api_decl(args)
-                    && !(decl.options.is_some()
+                    && !(super::markers::has_app_options(decl.options)
                         && schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name)))
                     && !super::markers::default_beside_source_writer(&model.body, args)
                 {

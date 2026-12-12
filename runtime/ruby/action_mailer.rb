@@ -96,10 +96,29 @@ module ActionMailer
       list = Message.written(value)
       return nil if list.nil?
       list.map do |text|
-        open = text.index("<")
-        close = text.index(">")
-        open.nil? || close.nil? || close < open ? text : text[open + 1, close - open - 1].to_s
+        open = Message.angle_open(text)
+        close = open.nil? ? nil : text.index(">", open)
+        open.nil? || close.nil? ? text : text[open + 1, close - open - 1].to_s
       end
+    end
+
+    # Where a mailbox's angle address opens: the first `<` outside its quoted display name (`"Ann <boss>" <a@x>`).
+    def self.angle_open(text)
+      quoted = false
+      escaped = false
+      found = nil
+      text.chars.each_with_index do |c, i|
+        if escaped
+          escaped = false
+        elsif quoted && c == "\\"
+          escaped = true
+        elsif c == "\""
+          quoted = !quoted
+        elsif !quoted && c == "<" && found.nil?
+          found = i
+        end
+      end
+      found
     end
 
     # A header's mailboxes: split at each comma outside a quoted name or an angle address, each stripped.
@@ -224,12 +243,26 @@ module ActionMailer
         end
       end
       out = out + "Message-ID: <" + message_id + ">\r\n"
+      # Not with the added headers: Mail writes these message-id fields after Message-ID, an id per folded line.
+      ["In-Reply-To", "References"].each do |field|
+        @headers.each do |name, value|
+          next unless name.to_s.downcase == field.downcase
+          text = value.is_a?(Array) ? value.join(" ") : value.to_s
+          ids = text.scan(/<[^<>]*>/)
+          # Not as ids when the value holds a line break: written unstructured, it reaches the wire as =0D=0A.
+          raw = ids.empty? || text.include?("\r") || text.include?("\n")
+          out = out + (raw ? Message.unstructured(field, text) : field + ": " + ids.join("\r\n ") + "\r\n")
+        end
+      end
       subject = @subject
       out = out + Message.unstructured("Subject", subject.to_s) unless subject.nil?
       out = out + "MIME-Version: 1.0\r\n"
       # Not beside the Subject: Mail sorts a field it does not know after every one it does.
       added = ""
-      @headers.each { |name, value| added = added + Message.unstructured(name.to_s, value.to_s) }
+      @headers.each do |name, value|
+        next if ["in-reply-to", "references"].include?(name.to_s.downcase)
+        added = added + Message.unstructured(name.to_s, value.to_s)
+      end
       if multipart?
         out = out + "Content-Type: multipart/alternative;\r\n boundary=\"" + boundary + "\";\r\n charset=UTF-8\r\nContent-Transfer-Encoding: 7bit\r\n" + added + "\r\n"
         out = out + "\r\n--" + boundary + "\r\n" + Message.encoded_part(@text_body.to_s, "text/plain", "")
@@ -310,7 +343,7 @@ module ActionMailer
 
     # `Name <a@example.com>` with a non-ASCII name as one `=?UTF-8?B?…?=` word, as Mail writes an address.
     def self.encoded_address(item)
-      open = item.index("<")
+      open = Message.angle_open(item)
       return item if open.nil? || item.ascii_only?
       name = item[0, open].to_s.strip
       # Not encoded with its quotes: Mail encodes the display name a quoted string stands for.

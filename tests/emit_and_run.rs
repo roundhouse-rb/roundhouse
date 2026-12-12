@@ -664,6 +664,10 @@ mod action_dispatch_request_put;
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
 mod action_mailer_smtp_app;
+#[path = "emit_and_run/after_rollback.rs"]
+mod after_rollback;
+#[path = "support/after_rollback_app.rs"]
+mod after_rollback_app;
 #[path = "emit_and_run/controller_url_helpers.rs"]
 mod controller_url_helpers;
 #[path = "emit_and_run/url_helpers_only_path.rs"]
@@ -4392,7 +4396,7 @@ builder.instance_eval(File.read("config.ru"), "config.ru")
 check = ->(cond, what) { raise "FAILED: #{what}" unless cond }
 asked = Hash.new(0)
 spy = Class.new(Hash) {
-  define_method(:[]) { |key| asked[key] += 1 if key == "HTTPS"; super(key) }
+  define_method(:[]) { |key| asked[key] += 1 if key == "HTTPS" || key == "HTTP_X_FORWARDED_PROTO"; super(key) }
   define_method(:fetch) { |key, *rest, &blk| asked[key] += 1 if key == "HTTP_X_FORWARDED_PROTO"; super(key, *rest, &blk) }
 }
 env_of = ->(pairs) { spy.new.merge!({ "REQUEST_METHOD" => "GET" }).merge!(pairs) }

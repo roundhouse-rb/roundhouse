@@ -776,7 +776,10 @@ fn untyped_subexpressions_baseline() {
     // (+6, in active_record/relation.rb and connection.rb); the RBS-paired gate stays fully typed.
     // MEASURED 1575 on merging main e7be1d3481 (main's 1569, this branch's +6 above); the RBS-paired gate stays fully typed.
     // MEASURED 1577 on merging main e033b22905 (main's 1571, this branch's +6 above); the RBS-paired gate stays fully typed.
-    const CEILING: usize = 1577;
+    // MEASURED 1584 on a rolled-back record's after_rollback (#2701, 1577): `_rolled_back(kind, run_callback, pass)`
+    // reads its three unseeded parameters and `_rollback_enlisted` threads the callback's error through the entries
+    // (+7); the RBS-paired gate stays fully typed.
+    const CEILING: usize = 1584;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

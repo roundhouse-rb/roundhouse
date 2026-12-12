@@ -135,5 +135,17 @@ module ActiveRecord
     def error_details
       @error_details ||= []
     end
+
+    # The Dirty baseline every hydrated row takes (`_note_hydrated`), copied as a table: the shared body
+    # (connection.rb) builds the copy key by key, hashing and storing each column of each row again, and a
+    # page hydrates many rows (Campfire's room page about 130). That copy is always a plain Hash;
+    # `transform_values` keeps an identity Hash's comparison and the indifferent Hash answers its own class,
+    # so those two are copied the old way. The shared body stays reachable as `_shared_attributes_snapshot`.
+    alias_method :_shared_attributes_snapshot, :_attributes_snapshot
+
+    def _attributes_snapshot
+      snap = attributes.transform_values { |value| value.is_a?(Array) ? value.dup : value }
+      snap.instance_of?(Hash) && !snap.compare_by_identity? ? snap : {}.merge!(snap)
+    end
   end
 end

@@ -384,6 +384,20 @@ resource is an empty one, the model's validation usually refuses it, and
 the request answers 422 where Rails says 400. The capability is
 `FormatBreadth::raises_param_missing` (`src/lower/controller/body.rs`).
 
+### Dynamic and non-literal `params.expect` filters stay unlowered
+
+Strong-params lowering recognizes literal `params.expect(resource: [...])`
+filters whose trailing nested hash uses literal scalar lists (`tags: []`),
+nested symbol hashes (`settings: [:theme]`), empty deep hashes (`prefs: {}`),
+or record lists (`items: [[:name]]`), as well as the bare-Symbol shorthand
+(`params.expect(article: :title)`) and the flat double-array form
+(`params.expect(items: [[:name, { labels: [] }]])`). Dynamic filter
+expressions (for example `dynamic: KEYS`), whole-resource empty hashes
+(`params.expect(article: {})`), and nested double-array filters inside
+`expect(items: [[...]])` are not lowered and remain `@params.expect(...)`;
+source type analysis intentionally keeps their diagnostics until runtime
+lowering exists for those shapes.
+
 ### Spinel `Date` is Spinel's `date` package
 
 The Spinel target loads Spinel's own `date` package (`require "date"`):

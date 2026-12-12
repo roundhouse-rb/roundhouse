@@ -9224,27 +9224,37 @@ fn expect_hash_arg_ty(recv: Option<&Expr>, recv_ty: Option<&Ty>, method: &str, a
                             ExprNode::Lit { value: Literal::Sym { value } } => value.clone(),
                             _ => return None,
                         };
-                        let ExprNode::Array { elements: filters, .. } = &*filter.node else { return None };
-                        let ty = if filters.is_empty() {
-                            let elem = if upload_array_fields.is_some_and(|fields| fields.contains(&name)) {
-                                Ty::Union { variants: vec![Ty::Str,
-                                    Ty::Class { id: crate::lower::controller_to_library::params::uploaded_file_class(), args: vec![].into() }
-                                ].into() }
-                            } else { Ty::Str };
-                            Ty::Array { elem: elem.into() }
-                        } else if let [inner] = filters.as_slice()
-                            && let ExprNode::Array { elements: nested, .. } = &*inner.node
-                            && !nested.is_empty()
-                            && nested.iter().all(|f| matches!(&*f.node, ExprNode::Lit { value: Literal::Sym { .. } }))
-                        {
-                            let record = Ty::Hash { key: Ty::Str.into(), value: send::param_value_ty().into() };
-                            Ty::Union { variants: vec![
-                                Ty::Array { elem: record.clone().into() },
-                                Ty::Hash { key: Ty::Str.into(), value: record.into() },
-                                Ty::Nil,
-                            ].into() }
-                        } else {
-                            return None;
+                        let record = || Ty::Hash { key: Ty::Str.into(), value: send::param_value_ty().into() };
+                        let ty = match &*filter.node {
+                            ExprNode::Hash { entries, .. } if entries.is_empty() => {
+                                Ty::Union { variants: vec![record(), Ty::Nil].into() }
+                            }
+                            ExprNode::Array { elements: filters, .. } => {
+                                if filters.is_empty() {
+                                    let elem = if upload_array_fields.is_some_and(|fields| fields.contains(&name)) {
+                                        Ty::Union { variants: vec![Ty::Str,
+                                            Ty::Class { id: crate::lower::controller_to_library::params::uploaded_file_class(), args: vec![].into() }
+                                        ].into() }
+                                    } else { Ty::Str };
+                                    Ty::Array { elem: elem.into() }
+                                } else if filters.iter().all(|f| matches!(&*f.node, ExprNode::Lit { value: Literal::Sym { .. } })) {
+                                    Ty::Union { variants: vec![record(), Ty::Nil].into() }
+                                } else if let [inner] = filters.as_slice()
+                                    && let ExprNode::Array { elements: nested, .. } = &*inner.node
+                                    && !nested.is_empty()
+                                    && nested.iter().all(|f| matches!(&*f.node, ExprNode::Lit { value: Literal::Sym { .. } }))
+                                {
+                                    let rec = record();
+                                    Ty::Union { variants: vec![
+                                        Ty::Array { elem: rec.clone().into() },
+                                        Ty::Hash { key: Ty::Str.into(), value: rec.into() },
+                                        Ty::Nil,
+                                    ].into() }
+                                } else {
+                                    return None;
+                                }
+                            }
+                            _ => return None,
                         };
                         fields.insert(name, ty);
                     }
@@ -9253,12 +9263,11 @@ fn expect_hash_arg_ty(recv: Option<&Expr>, recv_ty: Option<&Ty>, method: &str, a
             }
         }
         return Some(Ty::Record { row: Row { fields: fields.into(), rest: None } });
-
     }
     if elements.is_empty() || !elements.iter().all(|e| matches!(&*e.node, ExprNode::Lit { value: crate::expr::Literal::Sym { .. } })) {
         return None;
     }
-    Some(Ty::Hash { key: key.clone(), value: value.clone() })
+    Some(Ty::Hash { key, value })
 }
 
 // Not every `params[...]` read: a scalar read stays a String, and only a call no String answers (or a Symbol-keyed index) reads the request's nested shape.

@@ -24,6 +24,7 @@ module ActionDispatch
 
   class Request
     @remote_ip: String
+    @remote_addr: String?
     @path: String
     @query_string: String
     @script_name: String
@@ -46,6 +47,8 @@ module ActionDispatch
 
     def remote_ip: () -> String
     def remote_ip=: (String) -> String
+    def remote_addr: () -> String?
+    def remote_addr=: (String?) -> String?
     def path: () -> String
     def path=: (String) -> String
     def query_string: () -> String
@@ -60,6 +63,17 @@ module ActionDispatch
     def host=: (String) -> String
     def raw_host_with_port: () -> String
     def forwarded_authority: () -> String
+    def self.hex_digit_value: (String ch, Integer base) -> Integer
+    def self.parse_dec_octet: (String part) -> Integer
+    def self.parse_v4_octets: (String text) -> Array[Integer]
+    def self.parse_hex_group: (String group) -> Integer
+    def self.parse_v6_groups: (String part, bool allow_v4) -> Array[Integer]
+    def self.parse_v6_octets: (String text) -> Array[Integer]
+    def self.parse_ip_octets: (String text) -> Array[Integer]
+    def self.trusted_v4_octets?: (Integer a, Integer b) -> bool
+    def self.trusted_proxy_ip?: (String value) -> bool
+    def self.strip_ip_port: (String token) -> String
+    def self.resolve_remote_ip: (String remote_addr, ?String x_forwarded_for) -> String
     def trusted_forwarded_peer?: () -> bool
     def host_authority?: (String value) -> bool
     def format: () -> Mime::Type

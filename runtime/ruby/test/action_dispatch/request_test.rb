@@ -242,4 +242,110 @@ class ActionDispatchRequestTest < Minitest::Test
     refute ActionDispatch::Request.for({}).ssl?
     refute ActionDispatch::Request.for({ "rack.url_scheme" => "https", "HTTP_X_FORWARDED_PROTO" => "http" }).ssl?
   end
+
+  def test_remote_ip_resolves_x_forwarded_for_behind_trusted_proxies
+    assert_equal "198.51.100.7", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "172.18.0.1",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    }).remote_ip
+
+    # Multi-hop proxy chain: rightmost non-proxy entry wins so client-prepended
+    # addresses cannot override what the trusted edge proxy appended.
+    assert_equal "198.51.100.7", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "127.0.0.1",
+      "HTTP_X_FORWARDED_FOR" => "203.0.113.99, 198.51.100.7, 10.0.0.4",
+    }).remote_ip
+
+    # Dual-stack IPv4-mapped IPv6 proxy peer and IPv4:port / [IPv6]:port entries.
+    assert_equal "198.51.100.8", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "::ffff:172.18.0.1",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.8:54321",
+    }).remote_ip
+
+    assert_equal "2001:db8::42", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "::1",
+      "HTTP_X_FORWARDED_FOR" => "[2001:db8::42]:54321, 10.0.0.1",
+    }).remote_ip
+
+    # All-proxy chain falls back to the leftmost internal client address.
+    assert_equal "10.1.2.3", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "127.0.0.1",
+      "HTTP_X_FORWARDED_FOR" => "10.1.2.3, 172.16.0.4",
+    }).remote_ip
+  end
+
+  def test_remote_ip_ignores_x_forwarded_for_from_untrusted_or_blank_peers
+    assert_equal "203.0.113.5", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "203.0.113.5",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    }).remote_ip
+
+    assert_equal "", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    }).remote_ip
+  end
+
+  def test_forwarded_host_stays_trusted_when_remote_ip_resolves_to_public_client
+    req = ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "172.18.0.1",
+      "HTTP_HOST" => "internal:80",
+      "HTTP_X_FORWARDED_HOST" => "vquick.v360.io",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    })
+    assert_equal "198.51.100.7", req.remote_ip
+    assert_equal "vquick.v360.io", req.host
+
+    # When REMOTE_ADDR is omitted, constructors assume the loopback default peer
+    # for forwarded-host checks even after X-Forwarded-For resolves remote_ip
+    # to a public client address.
+    for_default = ActionDispatch::Request.for({
+      "HTTP_HOST" => "internal",
+      "HTTP_X_FORWARDED_HOST" => "public.test",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    })
+    assert_equal "198.51.100.7", for_default.remote_ip
+    assert_equal "public.test", for_default.host
+
+    test_default = ActionDispatch::TestRequest.create({
+      "HTTP_HOST" => "internal",
+      "HTTP_X_FORWARDED_HOST" => "public.test",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    })
+    assert_equal "198.51.100.7", test_default.remote_ip
+    assert_equal "public.test", test_default.host
+  end
+
+  def test_trusted_proxy_ip_uses_numeric_classification_and_rails_default_ranges
+    # Hex IPv4-mapped IPv6 for 172.18.0.1 (::ffff:ac12:1) is classified numerically
+    # as RFC 1918 and skipped in X-Forwarded-For just like ::ffff:172.18.0.1.
+    assert_equal "198.51.100.7", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "127.0.0.1",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7, ::ffff:ac12:1",
+    }).remote_ip
+    assert_equal "198.51.100.7", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "0:0:0:0:0:ffff:ac12:0001",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    }).remote_ip
+
+    # Expanded IPv6 loopback and ULA fc00::/7 are trusted; non-IP prefix lookalikes are not.
+    assert ActionDispatch::Request.trusted_proxy_ip?("0:0:0:0:0:0:0:1")
+    assert ActionDispatch::Request.trusted_proxy_ip?("fc00::1")
+    assert ActionDispatch::Request.trusted_proxy_ip?("fd12:3456::1")
+    refute ActionDispatch::Request.trusted_proxy_ip?("10.not.an.ip")
+    refute ActionDispatch::Request.trusted_proxy_ip?("172.16.999.1")
+    refute ActionDispatch::Request.trusted_proxy_ip?("fc:not-an-ip")
+    refute ActionDispatch::Request.trusted_proxy_ip?("::ffff:c633:6407")
+
+    # CGNAT (100.64.0.0/10) and link-local (169.254.0.0/16, fe80::/10) are not
+    # in Rails 8.1's default ActionDispatch::RemoteIp::TRUSTED_PROXIES.
+    refute ActionDispatch::Request.trusted_proxy_ip?("100.64.0.1")
+    refute ActionDispatch::Request.trusted_proxy_ip?("169.254.169.254")
+    refute ActionDispatch::Request.trusted_proxy_ip?("fe80::1")
+    refute ActionDispatch::Request.trusted_proxy_ip?("fe90::1")
+    assert_equal "100.64.0.1", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "100.64.0.1",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    }).remote_ip
+  end
 end

@@ -126,12 +126,14 @@ pub(in crate::ingest) struct EnumConstants {
     foreign_taint: crate::det::HashSet<String>,
     snapshot_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
+    snapshot_derived: Vec<(String, String)>,
     snapshot_reflected: crate::det::HashSet<String>,
     /// `ALIAS = KINDS` edges the boot sources write, across all of them:
     /// closed over `foreign_taint` once they are all recorded, in
     /// `finish`, so an alias one initializer writes and a later one
     /// mutates through taints the original.
     boot_aliases: Vec<(String, String)>,
+    boot_derived: Vec<(String, String)>,
     /// Owner names a reflective call reaches (`Rule.const_set`,
     /// `Rule.send(:remove_const, …)`, `Kinds.const_get(:ALL) << x`,
     /// `"Kinds".constantize`, a receiverless `const_set` in the owner's
@@ -463,7 +465,7 @@ impl EnumConstants {
         let Some(name) = self.resolve_name(key, owners) else { return false };
         let Some((owner, member)) = name.rsplit_once("::") else { return false };
         let mut tainted = self.snapshot_taint.clone();
-        super::ConstTaint::close_aliases(&mut tainted, &self.snapshot_aliases);
+        super::ConstTaint::close_aliases(&mut tainted, &self.snapshot_aliases, &self.snapshot_derived);
         self.namespace_chain_valid(&name)
             && self.write_counts.get(&name) == Some(&1)
             && self.owner_consts.get(owner).is_some_and(Option::is_some)

@@ -290,6 +290,11 @@ impl EnumConstants {
                     && let Some(call) = node.as_call_node()
                     && call.receiver().is_none_or(|r| r.as_self_node().is_some())
                     && super::super::REFLECTION_METHODS.contains(&constant_id_str(&call.name()).as_ref())
+                    && !super::super::send_cannot_reflect(
+                        &call,
+                        in_class_instance_method(&self.parents)
+                            && !call_result_may_be_mutated(&call, &self.parents),
+                    )
                 {
                     // Outside any body the receiver is `main`, whose
                     // `const_get` reaches every owner, as `Object`'s does;
@@ -461,17 +466,20 @@ impl EnumConstants {
             let direct_writes = collector.direct_writes;
             match kind {
                 SourceKind::Inputs => {
-                    let (tainted, reflected, snapshot_taint, aliases) = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
+                    let (tainted, reflected, snapshot_taint, aliases, derived) =
+                        super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
                     self.foreign_taint.extend(tainted);
                     self.reflected.extend(reflected);
                     self.snapshot_taint.extend(snapshot_taint);
                     self.snapshot_aliases.extend(aliases);
+                    self.snapshot_derived.extend(derived);
                 }
                 // A boot source calls the app's classes freely (`Gadget.count`):
                 // the scan skips a receiver rooted at a class or module
                 // (`ConstTaint::names_boot_namespace`).
                 SourceKind::Boot => {
-                    let (_, reflected, _, _) = super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
+                    let (_, reflected, _, _, _) =
+                        super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
                     self.snapshot_reflected.extend(reflected);
                     let namespaces: crate::det::HashSet<String> = self
                         .values
@@ -479,17 +487,21 @@ impl EnumConstants {
                         .filter(|(_, value)| matches!(value, EnumConstant::Namespace))
                         .map(|(name, _)| name.clone())
                         .collect();
-                    let (tainted, aliases) =
+                    let (tainted, aliases, derived) =
                         super::super::ConstTaint::scan_boot(&result.node(), direct_writes, namespaces);
                     self.snapshot_taint.extend(tainted.iter().cloned());
                     self.snapshot_aliases.extend(aliases.iter().cloned());
+                    self.snapshot_derived.extend(derived.iter().cloned());
                     self.foreign_taint.extend(tainted);
                     self.boot_aliases.extend(aliases);
+                    self.boot_derived.extend(derived);
                 }
                 SourceKind::Mutations => {
-                    let (_, reflected, tainted, aliases) = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
+                    let (_, reflected, tainted, aliases, derived) =
+                        super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
                     self.snapshot_taint.extend(tainted);
                     self.snapshot_aliases.extend(aliases);
+                    self.snapshot_derived.extend(derived);
                     self.snapshot_reflected.extend(reflected);
                 }
             }
@@ -778,4 +790,78 @@ fn anonymous_module(target: &Node<'_>, parents: &[Node<'_>]) -> bool {
     ruby_prism::Visit::visit(&mut writes, scope);
     let writes = writes.found;
     !writes.is_empty() && writes.iter().all(|&m| m)
+}
+
+fn call_result_may_be_mutated(call: &ruby_prism::CallNode<'_>, parents: &[Node<'_>]) -> bool {
+    let mut child_start = call.location().start_offset();
+    let mut child_end = call.location().end_offset();
+    for parent in parents.iter().rev() {
+        if let Some(p) = parent.as_parentheses_node() {
+            child_start = p.location().start_offset();
+            child_end = p.location().end_offset();
+            continue;
+        }
+        if let Some(s) = parent.as_statements_node()
+            && s.body().len() == 1
+        {
+            child_start = s.location().start_offset();
+            child_end = s.location().end_offset();
+            continue;
+        }
+        if let Some(outer) = parent.as_call_node()
+            && outer.receiver().is_some_and(|r| {
+                r.location().start_offset() == child_start && r.location().end_offset() == child_end
+            })
+        {
+            let name = constant_id_str(&outer.name());
+            return !super::super::VALUE_COPY_METHODS.contains(&name.as_ref());
+        }
+        break;
+    }
+    false
+}
+
+/// True when `parents` places the call directly inside an instance `def` of a
+/// `class` (not a `def self.m`, not inside `class << self`, not inside a
+/// `module`, and not inside a `class_eval`/`module_eval`/`instance_eval` block).
+/// In that position `self` is an instance of the class, never a `Class`/`Module`.
+fn in_class_instance_method(parents: &[Node<'_>]) -> bool {
+    let mut i = parents.len();
+    let mut found_def = false;
+    while i > 0 {
+        i -= 1;
+        let node = &parents[i];
+        if matches!(node, Node::BlockNode { .. })
+            && i > 0
+            && parents[i - 1].as_call_node().is_some_and(|call| {
+                super::derived::EVAL_METHODS.contains(&constant_id_str(&call.name()).as_ref())
+            })
+        {
+            return false;
+        }
+        if !found_def {
+            if let Some(def) = node.as_def_node() {
+                if def.receiver().is_some() {
+                    return false;
+                }
+                found_def = true;
+            } else if matches!(
+                node,
+                Node::ClassNode { .. } | Node::ModuleNode { .. } | Node::SingletonClassNode { .. }
+            ) {
+                return false;
+            }
+        } else {
+            if matches!(node, Node::ClassNode { .. }) {
+                return true;
+            }
+            if matches!(
+                node,
+                Node::ModuleNode { .. } | Node::SingletonClassNode { .. } | Node::DefNode { .. }
+            ) {
+                return false;
+            }
+        }
+    }
+    false
 }

@@ -237,3 +237,64 @@ end
         .run_test("test/models/json_defaults_test.rb");
     run.assert_passes();
 }
+
+#[test]
+fn model_new_and_create_apply_literal_json_defaults() {
+    let schema = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table "sites", force: :cascade do |t|
+    t.string "slug", null: false
+    t.json "allowed_emails", default: [], null: false
+    t.jsonb "settings", default: { "enabled" => true, "tags" => ["a"] }, null: false
+    t.json "text_default", default: "[]", null: false
+    t.json "flag", default: true, null: false
+    t.json "nullable_meta", default: {}
+    t.json "unset_meta"
+  end
+end
+"#;
+    let model = r#"class Site < ActiveRecord::Base
+  def restricted?
+    allowed_emails.any?
+  end
+end
+"#;
+    let script = r#"
+fresh = Site.new(slug: "demo")
+raise "new allowed_emails: #{fresh.allowed_emails.inspect}" unless fresh.allowed_emails == []
+raise "new restricted?: #{fresh.restricted?.inspect}" if fresh.restricted?
+raise "new settings: #{fresh.settings.inspect}" unless fresh.settings == { "enabled" => true, "tags" => ["a"] }
+raise "new text_default: #{fresh.text_default.inspect}" unless fresh.text_default == "[]"
+raise "new flag: #{fresh.flag.inspect}" unless fresh.flag == true
+raise "new nullable_meta: #{fresh.nullable_meta.inspect}" unless fresh.nullable_meta == {}
+raise "new unset_meta: #{fresh.unset_meta.inspect}" unless fresh.unset_meta.nil?
+
+created = Site.create!(slug: "created")
+reloaded = Site.find(created.id)
+raise "persisted allowed_emails: #{reloaded.allowed_emails.inspect}" unless reloaded.allowed_emails == []
+raise "persisted restricted?: #{reloaded.restricted?.inspect}" if reloaded.restricted?
+raise "persisted settings: #{reloaded.settings.inspect}" unless reloaded.settings == { "enabled" => true, "tags" => ["a"] }
+raise "persisted text_default: #{reloaded.text_default.inspect}" unless reloaded.text_default == "[]"
+raise "persisted flag: #{reloaded.flag.inspect}" unless reloaded.flag == true
+raise "persisted nullable_meta: #{reloaded.nullable_meta.inspect}" unless reloaded.nullable_meta == {}
+raise "persisted unset_meta: #{reloaded.unset_meta.inspect}" unless reloaded.unset_meta.nil?
+
+reloaded.allowed_emails << "a@example.com"
+reloaded.save!
+after_mutate = Site.find(created.id)
+raise "mutated allowed_emails: #{after_mutate.allowed_emails.inspect}" unless after_mutate.allowed_emails == ["a@example.com"]
+raise "mutated restricted?" unless after_mutate.restricted?
+
+explicit = Site.create!(slug: "explicit", allowed_emails: ["b@example.com"], flag: false, nullable_meta: nil)
+explicit_reloaded = Site.find(explicit.id)
+raise "explicit allowed_emails: #{explicit_reloaded.allowed_emails.inspect}" unless explicit_reloaded.allowed_emails == ["b@example.com"]
+raise "explicit flag false clobbered: #{explicit_reloaded.flag.inspect}" unless explicit_reloaded.flag == false
+raise "explicit nil acquired default: #{explicit_reloaded.nullable_meta.inspect}" unless explicit_reloaded.nullable_meta.nil?
+
+puts "json literal defaults ok"
+"#;
+    let run = emit_and_run::empty_app()
+        .write("db/schema.rb", schema)
+        .write("app/models/site.rb", model)
+        .run_ruby(script);
+    run.assert_passes();
+}

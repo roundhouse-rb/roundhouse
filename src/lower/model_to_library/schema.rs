@@ -3517,8 +3517,11 @@ fn synth_initialize(
             // `settings=`, the per-key cast-and-merge — through the
             // seam, over the `|| <default>` a NOT NULL column keeps.
             let given = lookup.clone();
-            // Not through the app's own `<col>=` for an absent key: Rails' constructor calls only the writers of the attributes it is given, and lobsters' `Domain#selector=` strips its argument.
-            if column.is_json() && col.default_expression.is_some() && col.computed_default().is_none() {
+            // Seed raw serialized JSON defaults directly through the storage writer
+            // instead of the public `<col>=` setter (which would JSON-encode the
+            // serialized text a second time, turning `"[]"` into `"\"[]\""`), then
+            // apply any explicitly supplied attribute so `false` and `nil` win.
+            if column.is_json() && scoped.is_none() && schema_default.is_some() {
                 stmts.push(Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(self_ref()), method: json_storage_writer(col), args: vec![default], block: None, parenthesized: false }));
                 stmts.push(given_value_assign(col, &attrs, given));
                 continue;
@@ -5580,7 +5583,10 @@ fn schema_default_literal(col: &Column) -> Option<Expr> {
             )),
             _ => None,
         },
-        // Temporal / binary / json / reference defaults are SQL
+        ColumnType::Json | ColumnType::Jsonb => serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .map(|_| lit_str(raw.clone())),
+        // Temporal / binary / reference defaults are SQL
         // expressions as often as they are literals (`-> { "DATETIME(
         // 'now') }`), and none of the corpus declares one that isn't.
         _ => None,

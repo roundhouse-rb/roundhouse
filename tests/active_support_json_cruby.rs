@@ -256,3 +256,55 @@ puts "ALL OK #{count}"
     assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
     assert!(stdout.contains("ALL OK 31"), "{stdout}");
 }
+
+/// The strict generate's options are one frozen Hash, not a new one per
+/// call: `JSON.generate` copies an options Hash that is not frozen, so a
+/// literal `strict: true` cost two Hashes every time. Campfire's room page
+/// encodes 43 fragment-key documents. The document is the same either way.
+#[test]
+fn a_native_document_is_generated_without_an_options_hash_per_call() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+require "json"
+require_relative "runtime/ruby/json_builder"
+require_relative "runtime/ruby/active_support_ext"
+J = ActiveSupport::JSON
+shared_plain = J.method(:encode_without_escape)
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/active_support_json_cruby"
+per_call = lambda do |v|
+  200.times { J.encode_without_escape(v) }
+  empty = GC.stat(:total_allocated_objects)
+  1000.times { nil }
+  empty = GC.stat(:total_allocated_objects) - empty
+  before = GC.stat(:total_allocated_objects)
+  1000.times { J.encode_without_escape(v) }
+  (GC.stat(:total_allocated_objects) - before - empty).fdiv(1000)
+end
+count = 0
+[{ "id" => 7, "name" => "Ada" }, "plain", [1, 2, 3], nil].each do |v|
+  raise "FAILED: #{v.inspect} encodes differently" unless J.encode_without_escape(v) == shared_plain.(v)
+  n = per_call.(v)
+  raise "FAILED: generating #{v.inspect} allocates #{n} objects per call, want 1 (the document)" unless n < 1.2
+  count += 1
+end
+# What strict mode refuses still takes the shared walk, with the same answer.
+[[Time.utc(2026, 10, 22, 1, 2, 3)], [Float::NAN], { 1 => "integer key" }].each do |v|
+  raise "FAILED: #{v.inspect} encodes differently" unless J.encode_without_escape(v) == shared_plain.(v)
+  count += 1
+end
+# json 3 copies options that are not frozen (json 2 does not, so the count above cannot tell): the options it gets are.
+given = []
+JSON.singleton_class.prepend(Module.new { define_method(:generate) { |obj, opts = nil| given << opts; super(obj, opts) } })
+J.encode_without_escape({ "a" => 1 })
+J.encode_without_escape({ "a" => 1 })
+raise "FAILED: JSON.generate gets #{given.inspect}, want one frozen options Hash" unless given.size == 2 && given.all?(&:frozen?) && given[0].equal?(given[1])
+count += 1
+puts "ALL OK #{count}"
+"##;
+    let Some(output) = prerequisite::output_of(Command::new("ruby").args(["-e", script]).current_dir(root)) else {
+        return;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(stdout.contains("ALL OK 8"), "{stdout}");
+}

@@ -205,7 +205,8 @@ puts "ok"
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn an_authorized_page_gets_the_panel_and_its_results_on_spinel() {
-    let run = app(true).run_spinel(DRIVE);
+    // Not the harness's `RAILS_ENV=test`: the drive is about development, where every request is profiled.
+    let run = app(true).run_spinel_env(DRIVE, &[("RAILS_ENV", "development")]);
     run.assert_passes();
     assert!(run.stdout.contains("ok"), "{}", run.stdout);
 }

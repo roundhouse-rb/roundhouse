@@ -140,6 +140,10 @@ mod json_held_values_app;
 mod json_held_values;
 #[path = "support/helper_super_tag_app.rs"]
 mod helper_super_tag_app;
+#[path = "spinel_toolchain/i18n_runtime_keys.rs"]
+mod i18n_runtime_keys;
+#[path = "support/i18n_runtime_keys_app.rs"]
+mod i18n_runtime_keys_app;
 #[path = "spinel_toolchain/helper_super_tag.rs"]
 mod helper_super_tag;
 #[path = "support/json_update_columns_app.rs"]
@@ -304,6 +308,14 @@ mod controller_layouts;
 mod response_headers;
 #[path = "spinel_toolchain/action_dispatch_request_put.rs"]
 mod action_dispatch_request_put;
+#[path = "spinel_toolchain/action_mailer_smtp.rs"]
+mod action_mailer_smtp;
+#[path = "support/action_mailer_smtp_app.rs"]
+mod action_mailer_smtp_app;
+#[path = "spinel_toolchain/after_rollback.rs"]
+mod after_rollback;
+#[path = "support/after_rollback_app.rs"]
+mod after_rollback_app;
 #[path = "spinel_toolchain/db_migrate.rs"]
 mod db_migrate;
 #[path = "spinel_toolchain/strong_params.rs"]

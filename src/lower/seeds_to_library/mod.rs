@@ -24,7 +24,6 @@ use crate::effect::EffectSet;
 use crate::expr::{Expr, ExprNode};
 use crate::ident::Symbol;
 use crate::lower::typing::fn_sig;
-use crate::span::Span;
 use crate::ty::Ty;
 
 /// Build the `Seeds` module as a single LibraryFunction:
@@ -274,6 +273,3 @@ fn assoc_create_rewrite(
     ))
 }
 
-// `Span` used in synthesized expressions above.
-#[allow(unused_imports)]
-use Span as _Span;

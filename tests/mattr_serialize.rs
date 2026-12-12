@@ -355,8 +355,8 @@ end
         .find(|m| m.name.0.as_str() == "Admin::Article")
         .expect("Admin::Article");
     assert!(
-        article.lexical_json_shadow,
-        "Admin::JSON must set lexical_json_shadow"
+        article.lexical_shadows.iter().any(|s| s.as_str() == "JSON"),
+        "Admin::JSON must set lexical_shadows"
     );
     assert!(
         roundhouse::lower::serialize::serialize_decls(article).is_empty(),

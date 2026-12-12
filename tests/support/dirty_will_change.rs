@@ -48,7 +48,7 @@ end
   end
 end
 "##)
-        .write("app/models/probe.rb", r##"module Probe
+        .write("app/models/dirty_will_change_probe.rb", r##"module DirtyWillChangeProbe
   def self.check(label, ok)
     raise "#{label} differs from Rails" unless ok
   end
@@ -106,4 +106,4 @@ end
 "##)
 }
 
-pub const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
+pub const SCRIPT: &str = "DirtyWillChangeProbe.run\nputs \"probe passed\"\n";

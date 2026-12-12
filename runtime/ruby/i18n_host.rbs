@@ -1,6 +1,7 @@
 module I18nHost
   def self.locale_name: () -> String
   def self.set_locale_name: (String name) -> String
+  def self.locale_symbol: (String name) -> Symbol
   def self.config_name: () -> String
   def self.set_config_name: (String name) -> String
   def self.env_name: () -> String

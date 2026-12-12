@@ -21,7 +21,6 @@
 use crate::det::{HashMap, HashSet};
 
 use crate::app::App;
-use crate::diagnostic::Diagnostic;
 use crate::dialect::Association;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
@@ -180,28 +179,6 @@ fn unique_model_for_name(
     } else {
         first
     }
-}
-
-/// Rewrite every `recv.assoc.loaded?` whose `assoc` is a known has_many
-/// **on the receiver's model** into `recv.assoc_loaded?`, and every
-/// `association(:name).target` into a bare `name` reader when `name`
-/// is a known association/rich-text reader **on the receiver's model**.
-/// Implicit-self forms get a `self.` hop (same collapse `has_json` uses).
-pub fn apply_assoc_loaded_lowering(app: &mut App) -> Vec<Diagnostic> {
-    let by_model = has_many_by_model(app);
-    let readers = association_readers_by_model(app);
-    let flat_loaded = flat_loaded_by_model(app);
-    let sole_includer = app.sole_includer_of_modules();
-    super::for_each_owned_hook_body(app, &mut |owner, e| {
-        rewrite(e, owner, &sole_includer, &by_model, &readers, &flat_loaded);
-    });
-    for view in &mut app.views {
-        rewrite(&mut view.body, None, &sole_includer, &by_model, &readers, &flat_loaded);
-    }
-    super::for_each_test_body(app, &mut |e| {
-        rewrite(e, None, &sole_includer, &by_model, &readers, &flat_loaded);
-    });
-    Vec::new()
 }
 
 fn rewrite(

@@ -12,7 +12,7 @@ end
         .write("app/models/run.rb", r##"class Run < ApplicationRecord
 end
 "##)
-        .write("app/models/probe.rb", r##"module Probe
+        .write("app/models/dirty_reload_probe.rb", r##"module DirtyReloadProbe
   def self.check(label, ok)
     raise "#{label} differs from Rails" unless ok
   end
@@ -50,4 +50,4 @@ end
 "##)
 }
 
-pub const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
+pub const SCRIPT: &str = "DirtyReloadProbe.run\nputs \"probe passed\"\n";

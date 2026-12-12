@@ -10,29 +10,8 @@
 //! (`sum("comments.score + 1")`) stays verbatim — that's the
 //! SQL-expression form only the Relation path can serve.
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
-
-#[allow(dead_code)]
-pub fn apply_sum_symbol_lowering(app: &mut App) {
-    for model in &mut app.models {
-        for item in &mut model.body {
-            match item {
-                crate::dialect::ModelBodyItem::Method { method, .. } => {
-                    rewrite(&mut method.body);
-                }
-                crate::dialect::ModelBodyItem::Unknown { expr, .. } => rewrite(expr),
-                _ => {}
-            }
-        }
-    }
-}
-
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
-}
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     let span = expr.span;

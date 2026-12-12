@@ -11,7 +11,6 @@
 //! Mirrors `src/emit/kotlin/naming.rs`; the only divergences are the case
 //! (Pascal/camel vs Kotlin's camel-only) and the escape syntax (`@x` vs
 //! Kotlin's backticks).
-#![allow(dead_code)]
 
 /// C# reserved keywords — illegal as bare identifiers, escaped with a
 /// leading `@`. (Contextual keywords like `var`, `value`, `record` are

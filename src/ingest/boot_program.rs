@@ -87,7 +87,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
             .iter()
             .filter(|f| if engine { is_engine_initializer_constant(f) } else { f.path.starts_with("config/initializers/") })
             // Not by the lock's holder: an app may name the gem's constant without locking it, and the tree still ships the gem.
-            .filter(|f| (!engine && f.targets.iter().all(|t| boot_configured(t))) || match initializer_ledger::holder_of(&f.targets, lock, app_namespaces) {
+            .filter(|f| (!engine && f.targets.iter().all(|t| boot_configured(t) || runtime_mailer_setting(t))) || match initializer_ledger::holder_of(&f.targets, lock, app_namespaces) {
                 Holder::App => true,
                 // A gem compiled from source runs its own setting, as the real gem would.
                 Holder::Gem { names, .. } if !engine && lock.is_some_and(|l| names.iter().all(|n| l.is_source(n))) => true,
@@ -181,6 +181,15 @@ pub(super) fn build<V: Vfs + ?Sized>(
 }
 
 /// Whether a ledger target is a statement inside a [`crate::gems::BOOT_CONFIGURED`] gem's `Mod.configure` block.
+/// An ActionMailer delivery setting the runtime's `ActionMailer::Base` answers (runtime/ruby/action_mailer.rb), which
+/// every delivery reads over the environment's config.
+fn runtime_mailer_setting(target: &str) -> bool {
+    let target = target.trim_start_matches("::");
+    ["smtp_settings=", "delivery_method=", "perform_deliveries=", "raise_delivery_errors="]
+        .iter()
+        .any(|setter| target.strip_prefix("ActionMailer::Base.") == Some(*setter))
+}
+
 fn boot_configured(target: &str) -> bool {
     target.strip_prefix("block:").is_some_and(|within| {
         let within = within.trim_start_matches("::");

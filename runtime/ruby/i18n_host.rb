@@ -10,6 +10,11 @@ module I18nHost
     name
   end
 
+  # Not in i18n_locale.rb: Crystal cannot make a Symbol when it runs, so each target answers this its own way.
+  def self.locale_symbol(name)
+    name.to_sym
+  end
+
   def self.config_name
     Thread.current[:roundhouse_i18n_config].to_s
   end

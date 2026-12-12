@@ -32,16 +32,6 @@ use crate::app::App;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 
-pub fn apply_save_without_validation_lowering(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-    super::for_each_test_body(app, &mut rewrite);
-}
-
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
-}
-
 // Not every bare `save(validate: false)`: outside a model's own instance method, or on a model defining `save` itself, it is another method that may take the kwarg.
 pub fn apply_bare_model_saves(app: &mut App) {
     for model in &mut app.models {

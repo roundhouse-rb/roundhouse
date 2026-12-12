@@ -49,6 +49,18 @@
 //! The bound that keeps this honest is that `m` is a LITERAL at every
 //! corpus site (`:username`, `"is_moderator"`). A computed method name
 //! is left as a plain `try` send for the analyzer to report.
+//!
+//! WHERE IT RUNS (`fused::apply_fused_context_rewrites`): every body the
+//! ingest desugar this pass replaced reached, or a site keeps a raw
+//! `.try(` that no target's runtime defines. That includes the test tree,
+//! where for this pass the whole demand is — campfire's single `try`
+//! site is in `turbo_test_helper.rb`, spliced into every test class that
+//! asserts a broadcast; the app tree has none at all — and the views:
+//! lobsters' layout (`<body data-username='<%= @user.try(:username) %>'>`)
+//! reached the Ruby lane as `user.try(:username)`, and every request
+//! raised `undefined method 'try' for nil` before the page rendered —
+//! seven of its view files, and the AOT lane refused the same site as a
+//! non-bool condition.
 
 use crate::det::{HashMap, HashSet};
 
@@ -63,58 +75,6 @@ use crate::ty::Ty;
 /// corpus reaches it — the widest real set (`to_gid_param`, on every
 /// model) collapses to ONE arm through its common base.
 const MAX_ARMS: usize = 3;
-
-#[allow(dead_code)]
-pub fn apply_try_guard_lowering(app: &mut App) {
-    let definers = collect_definers(app);
-    let parents = collect_parents(app);
-    super::for_each_hook_body(app, &mut |e| rewrite(e, &definers, &parents));
-    // THE TEST TREE TOO, which `for_each_hook_body` does not reach — and
-    // for this pass that is where the whole demand is. campfire's single
-    // `try` site is in `turbo_test_helper.rb`, spliced into every test
-    // class that asserts a broadcast; the app tree has none at all.
-    for tm in &mut app.test_modules {
-        if let Some(setup) = &mut tm.setup {
-            rewrite(setup, &definers, &parents);
-        }
-        for t in &mut tm.tests {
-            rewrite(&mut t.body, &definers, &parents);
-        }
-        for h in &mut tm.helpers {
-            rewrite(&mut h.body, &definers, &parents);
-        }
-        for (_, value) in &mut tm.constants {
-            rewrite(value, &definers, &parents);
-        }
-        for ic in &mut tm.inner_classes {
-            for m in &mut ic.methods {
-                rewrite(&mut m.body, &definers, &parents);
-            }
-        }
-    }
-    // AND THE VIEWS, which `for_each_hook_body` does not walk either. The
-    // ingest desugar this pass replaced was universal — it grounded `try`
-    // in every body it parsed — so the pass has to reach every body the
-    // desugar did, or a site keeps a raw `.try(` that no target's runtime
-    // defines. lobsters' layout is where that showed: `<body
-    // data-username='<%= @user.try(:username) %>'>` reached the Ruby
-    // lane as `user.try(:username)`, and every request raised `undefined
-    // method 'try' for nil` before the page rendered — seven of its view
-    // files, and the AOT lane refused the same site as a non-bool
-    // condition.
-    for view in &mut app.views {
-        rewrite(&mut view.body, &definers, &parents);
-    }
-}
-
-fn rewrite(
-    expr: &mut Expr,
-    definers: &HashMap<Symbol, HashSet<Symbol>>,
-    parents: &HashMap<Symbol, Symbol>,
-) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, definers, parents));
-    rewrite_node(expr, definers, parents);
-}
 
 pub(crate) fn rewrite_node(
     expr: &mut Expr,

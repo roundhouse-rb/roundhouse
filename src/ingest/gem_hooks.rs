@@ -1840,6 +1840,8 @@ pub(super) fn fold_faker_parse(app: &mut App) {
     let declared = |name: &str| faker.iter().find(|c| c.name.0.as_str() == name);
     // Not the declared methods alone: a subclass answers its ancestors' class methods, with itself as the receiver.
     let mut methods: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+    // A public method `respond_to?` finds but `send(meth)` cannot call with no argument, with Ruby's ArgumentError message.
+    let mut arity_errors: std::collections::BTreeMap<(String, String), String> = Default::default();
     let mut parsers: HashSet<String> = HashSet::default();
     for lc in &faker {
         let entry = methods.entry(lc.name.0.as_str().to_string()).or_default();
@@ -1847,8 +1849,13 @@ pub(super) fn fold_faker_parse(app: &mut App) {
         for c in ancestry(lc).iter().filter_map(|n| declared(n)) {
             // Not every ancestor's method, nor a class's first `def`: the nearest, last definition decides, private or not.
             for m in c.methods.iter().rev().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class) {
-                if seen.insert(m.name.as_str().to_string()) && callable(m) && m.visibility == crate::dialect::MethodVisibility::Public {
-                    entry.insert(m.name.as_str().to_string());
+                if seen.insert(m.name.as_str().to_string()) && m.visibility == crate::dialect::MethodVisibility::Public {
+                    if callable(m) {
+                        entry.insert(m.name.as_str().to_string());
+                    } else if let Some(message) = zero_arity_error(m) {
+                        entry.insert(m.name.as_str().to_string());
+                        arity_errors.insert((lc.name.0.as_str().to_string(), m.name.as_str().to_string()), message);
+                    }
                 }
             }
             if c.methods.iter().any(|m| calls_parse(&m.body)) {
@@ -1888,7 +1895,10 @@ pub(super) fn fold_faker_parse(app: &mut App) {
             let short = c.strip_prefix("Faker::").unwrap_or(&c);
             let cond = test.replace("{c:?}", &format!("{short:?}")).replace("{m:?}", &format!("{m:?}"));
             responds.push_str(&format!("  return true if {cond}\n"));
-            sends.push_str(&format!("  return {c}.{m} if {cond}\n"));
+            match arity_errors.get(&(c.clone(), m.clone())) {
+                Some(message) => sends.push_str(&format!("  raise ArgumentError, {message:?} if {cond}\n")),
+                None => sends.push_str(&format!("  return {c}.{m} if {cond}\n")),
+            }
         }
         responds.push_str("  false\nend\n");
         sends.push_str("  nil\nend\n");
@@ -1939,6 +1949,41 @@ pub(super) fn fold_faker_parse(app: &mut App) {
         if let Some(lc) = app.library_classes.iter_mut().find(|c| c.name.0.as_str() == class) {
             lc.methods.push(def);
         }
+    }
+}
+
+/// Ruby's ArgumentError message for `m` called with no argument, or `None` when it takes none (or a form this does
+/// not spell: a block or anything `unsupported_formals` names).
+fn zero_arity_error(m: &crate::dialect::MethodDef) -> Option<String> {
+    if m.unsupported_formals.is_some() {
+        return None;
+    }
+    // Not a flattened keyword slot (`style: nil`, `**opts` read positionally by the ingest): Ruby counts neither.
+    let positional: Vec<&crate::dialect::Param> =
+        m.params.iter().filter(|p| !p.keyword && !p.forwarding && !p.from_keyword && !p.from_kwrest).collect();
+    let required = positional.iter().filter(|p| p.default.is_none() && !p.rest).count();
+    let keywords: Vec<String> =
+        m.params.iter().filter(|p| p.keyword && p.default.is_none() && !p.rest).map(|p| p.name.as_str().to_string()).collect();
+    if required > 0 {
+        let optional = positional.iter().filter(|p| p.default.is_some()).count();
+        let expected = if positional.iter().any(|p| p.rest) {
+            format!("{required}+")
+        } else if optional > 0 {
+            format!("{required}..{}", required + optional)
+        } else {
+            required.to_string()
+        };
+        let keyword_note = match keywords.len() {
+            0 => String::new(),
+            1 => format!("; required keyword: {}", keywords[0]),
+            _ => format!("; required keywords: {}", keywords.join(", ")),
+        };
+        return Some(format!("wrong number of arguments (given 0, expected {expected}{keyword_note})"));
+    }
+    match keywords.len() {
+        0 => None,
+        1 => Some(format!("missing keyword: :{}", keywords[0])),
+        _ => Some(format!("missing keywords: {}", keywords.iter().map(|k| format!(":{k}")).collect::<Vec<_>>().join(", "))),
     }
 }
 

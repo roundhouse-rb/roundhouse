@@ -335,6 +335,7 @@ module ActiveRecord
     def self._take_enlisted: (Integer from) -> Array[ActiveRecord::EnlistedRecord]?
     def self._commit_enlisted_from: (Integer from) -> nil
     def self._rollback_enlisted: (Integer from) -> nil
+    def _rolled_back: (Integer kind, bool run_callback, Object pass) -> Exception?
     def _restore_after_rollback: (Integer kind) -> nil
     # Ruby-family overrides of base.rb's dirty-tracking stubs.
     def __track_saved_changes: (bool was_new) -> void

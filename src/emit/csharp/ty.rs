@@ -12,7 +12,6 @@
 //! `Float` → `double`, `Sym` → `string` (C# has no symbol), generics use
 //! angle brackets (`List<T>`, `Dictionary<K, V>`), and a `T | Nil` union
 //! prefers the nullable shorthand `T?`.
-#![allow(dead_code)]
 
 use crate::ty::{FnTy, Ty};
 
@@ -163,23 +162,5 @@ fn render_union(variants: &[Ty]) -> String {
         }
         [single] => csharp_ty(single),
         _ => "object?".to_string(),
-    }
-}
-
-/// True when the type is `Untyped` (or contains it). Decides whether a
-/// method signature carries an annotation or leans on C# `var` inference.
-pub fn has_untyped(t: &Ty) -> bool {
-    match t {
-        Ty::Untyped => true,
-        Ty::Array { elem } => has_untyped(elem),
-        Ty::Hash { key, value } => has_untyped(key) || has_untyped(value),
-        Ty::Tuple { elems } => elems.iter().any(has_untyped),
-        Ty::Union { variants } => variants.iter().any(has_untyped),
-        Ty::Class { args, .. } => args.iter().any(has_untyped),
-        Ty::Fn(fn_ty) => {
-            let FnTy { params, ret, .. } = &**fn_ty;
-            params.iter().any(|p| has_untyped(&p.ty)) || has_untyped(ret)
-        }
-        _ => false,
     }
 }

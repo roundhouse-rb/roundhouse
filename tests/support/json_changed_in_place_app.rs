@@ -11,7 +11,7 @@ end
         .write("app/models/station.rb", r##"class Station < ApplicationRecord
 end
 "##)
-        .write("app/models/probe.rb", r##"module Probe
+        .write("app/models/json_changed_in_place_probe.rb", r##"module JsonChangedInPlaceProbe
   def self.check(label, ok)
     raise "#{label} differs from Rails" unless ok
   end
@@ -38,4 +38,4 @@ end
 "##)
 }
 
-pub const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
+pub const SCRIPT: &str = "JsonChangedInPlaceProbe.run\nputs \"probe passed\"\n";

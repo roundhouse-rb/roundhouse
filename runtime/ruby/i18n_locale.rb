@@ -73,14 +73,10 @@ module I18n
   # `lower::presence_in` writes as this: the value itself when it names
   # an available locale, as either spelling, else nil.
   def self.available_presence(value)
-    # Not one `is_a?(String) || is_a?(Symbol)` arm: an `||` narrows nothing when it holds, so `value` would stay untyped
-    if value.is_a?(String)
-      locale_available?(value) ? value : nil
-    elsif value.is_a?(Symbol)
-      locale_available?(value) ? value : nil
-    else
-      nil
-    end
+    # Not a ternary: a strict target renders only a tail `nil` as its untyped null, and an arm's as an absent Option.
+    # Not any value whose to_s names a locale: a Locale::Tag answers "en" too, and presence_in hands back only a String or Symbol.
+    return value if (value.is_a?(String) || value.is_a?(Symbol)) && locale_available?(value)
+    nil
   end
 
   # Not `name.to_sym`: Crystal cannot make a Symbol when it runs, and every locale that passes is one of these.
@@ -100,12 +96,21 @@ module I18n
     name = thread_locale_name
     found = available_named(name)
     return found unless found.nil?
-    @enforce_off == true && !name.empty? ? name.to_sym : config_default_locale
+    # Not gated on enforcement: I18n reads the stored locale as it is, and only a write checks it.
+    !name.empty? ? I18nHost.locale_symbol(name) : config_default_locale
   end
 
   # Not on the thread: Rails' setting is the process's (faker turns it off around a lookup and back).
   def self.enforce_available_locales
-    @enforce_off != true
+    !enforce_off?
+  end
+
+  # Not a bare read: a strict target types the slot from the writes it keeps, and an app that never turns enforcement off keeps none.
+  def self.enforce_off?
+    # Not `.nil?`: the slot reads as its bool there, which has no nil to ask about.
+    @enforce_off = false unless @enforce_off == true
+    # Not the slot itself: Elixir reads an unset slot as an empty map, which is truthy.
+    @enforce_off == true
   end
 
   def self.enforce_available_locales=(value)
@@ -123,7 +128,7 @@ module I18n
   def self.checked_locale(value)
     found = value.nil? ? nil : available_named(value.to_s)
     return found unless found.nil?
-    return value.to_s.to_sym if @enforce_off == true && !value.nil?
+    return I18nHost.locale_symbol(value.to_s) if enforce_off? && !value.nil?
     # Not `value.to_s` in each arm: a strict target narrows `value` to a Symbol there and loses the conversion
     name = value.to_s
     shown = value.nil? ? "nil" : (value.is_a?(Symbol) ? ":" + name : "\"" + name + "\"")
@@ -279,7 +284,8 @@ module I18n
       return translate_float(full, options) if kind == "F"
       return translate_boolean(full, options) if kind == "B"
       # Not `translate_tree` over an Array or number below: it reads Strings only, and would drop them from the Hash.
-      if !leaves.key?(at) && options[:count].nil? && !opaque.keys.any? { |k| k.start_with?(at + ".") }
+      # Not without a node there: a value of a kind the catalog does not hold (`[1, 2]`) is no tree, and is refused below.
+      if nodes.key?(at) && !leaves.key?(at) && options[:count].nil? && !opaque.keys.any? { |k| k.start_with?(at + ".") }
         return translate_tree(full, options)
       end
     end
@@ -325,7 +331,7 @@ module I18n
     found = opaque_fields(full, options)
     return [] if found.length < 2
     items = found[1, found.length - 1] || []
-    items.map { |item| item.start_with?("y") ? item[1, item.length - 1].to_s.to_sym : item[1, item.length - 1].to_s }
+    items.map { |item| item.start_with?("y") ? item[1, item.length - 1].to_s.to_sym : interpolate_runtime(item[1, item.length - 1].to_s, options, false) }
   end
 
   def self.translate_strings(full, options)
@@ -528,6 +534,7 @@ module I18n
   # `%{name}` filled from the options that are not the gem's reserved ones, as I18n.interpolate does; none given leaves the text as it is.
   def self.interpolate_runtime(text, options, html)
     reserved = [:cascade, :deep_interpolation, :skip_interpolation, :default, :exception_handler, :fallback, :fallback_in_progress, :fallback_original_locale, :format, :object, :raise, :resolve, :scope, :separator, :throw, :locale]
+    return text if options[:skip_interpolation]
     given = options.reject { |k, _| reserved.include?(k) }
     return text if given.empty?
     out = ""
@@ -539,7 +546,8 @@ module I18n
         i += 2
       elsif c == "%" && text[i + 1, 1].to_s == "{"
         close = text.index("}", i)
-        if close.nil?
+        # Not every `%{…}`: i18n's interpolation names are `[\w|]+`, and any other text there is left as written.
+        if close.nil? || !text[i + 2, close - i - 2].to_s.match?(/\A[\w|]+\z/)
           out = out + c
           i += 1
         else
@@ -549,6 +557,21 @@ module I18n
           value = given[sym].to_s
           out = out + (html ? ActionView::ViewHelpers.html_escape(value) : value)
           i = close + 1
+        end
+      elsif c == "%" && text[i + 1, 1].to_s == "<"
+        # i18n's `%<name>spec`: the value formatted by the spec, as `format("%spec", value)` writes it.
+        close = text.index(">", i)
+        name = close.nil? ? "" : text[i + 2, close - i - 2].to_s
+        spec = close.nil? ? nil : text[close + 1, text.length - close - 1].to_s[/\A[^\d]*?\d*\.?\d*[bBdiouxXeEfgGcps]/]
+        if close.nil? || !name.match?(/\A\w+\z/) || spec.nil?
+          out = out + c
+          i += 1
+        else
+          sym = name.to_sym
+          raise MissingInterpolationArgument, "missing interpolation argument :#{name} in #{text.inspect} (#{given.inspect} given)" unless given.key?(sym)
+          value = format("%" + spec, given[sym])
+          out = out + (html ? ActionView::ViewHelpers.html_escape(value) : value)
+          i = close + 1 + spec.length
         end
       else
         out = out + c
@@ -716,6 +739,13 @@ module I18n
         end
       elsif kind == "O"
         opaque[fields[1]] = fields[2, fields.length - 3] || []
+        # Not a value alone: its parents are nodes of the locale too, which a lookup of the parent finds before a fallback's.
+        parts = fields[1].split(".")
+        j = parts.length - 1
+        while j > 1
+          nodes[(parts[0, j] || []).join(".")] = true
+          j -= 1
+        end
       elsif kind == "R"
         rules[fields[1]] = fields[2].to_s.split(" ")
       elsif kind == "F"

@@ -375,6 +375,7 @@ impl Analyzer {
             cls.table = Some(model.table.clone());
             cls.active_record_model = is_ar_model;
             cls.default_scoped = crate::lower::default_scope::default_scope(model).is_some();
+            cls.coded_columns = crate::lower::serialize::coded_serialize_decls(model).into_iter().map(|d| d.column).collect();
             cls.attributes = model.attributes.clone();
             cls.primary_key = model.primary_key.clone().or_else(|| app.schema.tables.get(&model.table.0)
                 .and_then(|table| table.columns.iter().find(|column| column.primary_key))

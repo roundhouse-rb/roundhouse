@@ -5608,7 +5608,6 @@ fn sanitize_object_name(name: &str) -> String {
 // ── ViewCtx ──────────────────────────────────────────────────────
 
 #[derive(Clone)]
-#[allow(dead_code)] // arg_name + resource_dir read in follow-on slices.
 pub(super) struct ViewCtx {
     /// The body walked is a block the emitted view keeps as a block, so its `next` and `break` stay its own.
     pub(super) in_kept_block: bool,

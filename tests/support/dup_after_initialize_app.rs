@@ -21,7 +21,7 @@ end
   end
 end
 "##)
-        .write("app/models/probe.rb", r##"module Probe
+        .write("app/models/dup_after_initialize_probe.rb", r##"module DupAfterInitializeProbe
   def self.check(label, ok)
     raise "#{label} differs from Rails" unless ok
   end
@@ -53,5 +53,5 @@ end
 "##)
 }
 
-pub const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
+pub const SCRIPT: &str = "DupAfterInitializeProbe.run\nputs \"probe passed\"\n";
 

@@ -37,6 +37,10 @@ export class I18nHost {
     return name;
   }
 
+  static locale_symbol(name: string): string {
+    return name;
+  }
+
   static config_name(): string {
     const scope = store?.getStore();
     return scope ? scope.config : sharedConfig;

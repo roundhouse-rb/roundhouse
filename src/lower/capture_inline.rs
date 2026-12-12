@@ -18,18 +18,8 @@
 //! corpus nesting; the shared `_cap` name would shadow if one
 //! appears).
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode, LValue};
 use crate::ident::{Symbol, VarId};
-
-pub fn apply_capture_inline(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-}
-
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
-}
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     let is_capture = matches!(

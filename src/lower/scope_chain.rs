@@ -1488,6 +1488,9 @@ pub struct AssocRegistry {
     /// `__push_<name>`, the ruby family): `build` hands its record there
     /// and `<<` goes there.
     has_many_held: HashSet<(ClassId, Symbol)>,
+    /// (model, has_many :through name) pairs whose model stages what is built on it (`ingest::has_many_hold`'s
+    /// `__build_<name>`): `build` hands its record there, validated and saved with its join row after the owner.
+    through_built: HashSet<(ClassId, Symbol)>,
     /// `(model, association name)` -> what the controller's parent-ivar
     /// rewrite expands `@parent.<name>.build` / `.find` to (see
     /// [`Self::build_target`]). Every declaration has one, whatever its
@@ -1838,6 +1841,7 @@ impl AssocRegistry {
             assoc_extension,
             has_many_inverse,
             has_many_held,
+            through_built,
             assoc_builds,
             model_parents: _,
             has_many_poly,
@@ -1854,6 +1858,7 @@ impl AssocRegistry {
         has_many_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
         has_many_held.remove(&key);
+        through_built.remove(&key);
         assoc_extension.remove(&key);
         has_many_inverse.remove(&key);
         assoc_builds.remove(&key);
@@ -2260,6 +2265,9 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                 // (`Model::through_source`), supplies the source fk when
                 // it is a `belongs_to`.
                 Association::HasMany { name, target, through: Some(thr_name), .. } => {
+                    if m.methods().any(|d| d.name.as_str() == format!("__build_{name}")) {
+                        reg.through_built.insert((m.name.clone(), name.clone()));
+                    }
                     // A keyed hop is refused at synthesis; no join tail
                     // is better than one that joins on `id`.
                     if super::assoc_primary_key::unsupported_reason(m, models, a).is_some() {
@@ -2742,7 +2750,12 @@ pub fn mentions_assoc_constructor(expr: &Expr, assocs: &AssocRegistry) -> bool {
             // `<<` too, onto a has_many a model holds (`__push_<name>`).
             if matches!(method.as_str(), "build" | "create" | "create!") || method.as_str() == "<<" {
                 if let ExprNode::Send { method: aname, args, .. } = &*r.node {
-                    let named = if method.as_str() == "<<" { assocs.is_held_name(aname) } else { assocs.is_has_many_name(aname) };
+                    let named = if method.as_str() == "<<" {
+                        assocs.is_held_name(aname)
+                    } else {
+                        assocs.is_has_many_name(aname)
+                            || (method.as_str() == "build" && assocs.through_built.iter().any(|(_, n)| n == aname))
+                    };
                     if args.is_empty() && named {
                         *found = true;
                         return;
@@ -5462,6 +5475,24 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     *expr = put(span, new_recv, flat, args, block, parenthesized);
                     // Returns whatever the extension body returns — a
                     // record, a count, nil. Never a relation.
+                    return None;
+                }
+                // A through collection's `build` on an owner that stages it: `owner.__build_<name>(Target.new(attrs))`.
+                if aargs.is_empty()
+                    && method.as_str() == "build"
+                    && block.is_none()
+                    && args.len() <= 1
+                    && let Some(models) = owners()
+                    && let [model] = models.as_slice()
+                    && ctx.assocs.through_built.contains(&((*model).clone(), aname.clone()))
+                    && let Some(target) = ctx.assocs.assoc_target.get(&((*model).clone(), aname.clone())).cloned()
+                {
+                    let built = put(span, Some(const_expr(span, &target)), Symbol::from("new"), args, None, true);
+                    let owner = match &*ir.node {
+                        ExprNode::SelfRef => None,
+                        _ => Some(ir.clone()),
+                    };
+                    *expr = put(span, owner, Symbol::from(format!("__build_{}", aname.as_str())), vec![built], None, true);
                     return None;
                 }
                 if aargs.is_empty() {

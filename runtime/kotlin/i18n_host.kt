@@ -20,6 +20,8 @@ object I18nHost {
         return name
     }
 
+    fun localeSymbol(name: String): String = name
+
     fun configName(): String = config.get()
 
     fun setConfigName(name: String): String {

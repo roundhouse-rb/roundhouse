@@ -73,7 +73,7 @@ end
   end
 end
 "##)
-        .write("app/models/probe.rb", r##"module Probe
+        .write("app/models/keyword_splat_beside_keywords_probe.rb", r##"module KeywordSplatBesideKeywordsProbe
   def self.run
     run = Run.create!(name: "/w")
     puts Launcher.spawn(run, nil)
@@ -95,7 +95,7 @@ end
 "##)
 }
 
-pub const SCRIPT: &str = "Probe.run\n";
+pub const SCRIPT: &str = "KeywordSplatBesideKeywordsProbe.run\n";
 
 pub const EXPECTED: &str = r#"1 sh /w {} 24 "k1" nil
 1 sh /w {} 24 "k1" "/home/a"

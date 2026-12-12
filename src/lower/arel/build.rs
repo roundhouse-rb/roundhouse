@@ -175,9 +175,9 @@ pub fn try_build_arel_with_assocs(
         "all" => Some(ArelOp::Select(build_all(&table_ref))),
         // Not with a column: Rails counts that column's non-NULL values, which the runtime's `count_of` does.
         "count" if args.is_empty() => Some(ArelOp::Select(build_count(&table_ref))),
-        "where" => build_where_kwargs(args, table, &table_ref).map(ArelOp::Select),
-        "find_by" => build_find_by_kwargs(args, table, &table_ref).map(ArelOp::Select),
-        "exists?" => build_exists_kwargs(args, table, &table_ref).map(ArelOp::Select),
+        "where" => build_where_kwargs(args, table, &table_ref, &info.coded_columns).map(ArelOp::Select),
+        "find_by" => build_find_by_kwargs(args, table, &table_ref, &info.coded_columns).map(ArelOp::Select),
+        "exists?" => build_exists_kwargs(args, table, &table_ref, &info.coded_columns).map(ArelOp::Select),
         _ => None,
     }?;
     Some((op, class_id))
@@ -592,8 +592,8 @@ fn build_count(table_ref: &TableRef) -> Select {
 /// `Model.where(col1: v1, col2: v2)` → AND-chained Eq predicates.
 /// Returns None if the args aren't a single trailing kwargs hash or
 /// any key isn't a literal column symbol present in the schema.
-fn build_where_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef) -> Option<Select> {
-    let preds = predicates_from_kwargs(args, table, table_ref)?;
+fn build_where_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef, coded: &crate::det::HashSet<Symbol>) -> Option<Select> {
+    let preds = predicates_from_kwargs(args, table, table_ref, coded)?;
     Some(Select {
         single_record: false, // where(...) — a collection
         table: table_ref.clone(),
@@ -608,8 +608,8 @@ fn build_where_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef) -> Opt
 
 /// `Model.find_by(col1: v1, …)` → AND-chained Eq + `LIMIT 1` →
 /// nilable single hydrate at the visitor.
-fn build_find_by_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef) -> Option<Select> {
-    let preds = predicates_from_kwargs(args, table, table_ref)?;
+fn build_find_by_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef, coded: &crate::det::HashSet<Symbol>) -> Option<Select> {
+    let preds = predicates_from_kwargs(args, table, table_ref, coded)?;
     Some(Select {
         single_record: true, // find_by(...) — Rails answers a record or nil
         table: table_ref.clone(),
@@ -624,8 +624,8 @@ fn build_find_by_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef) -> O
 
 /// `Model.exists?(col1: v1, …)` → AND-chained Eq + `LIMIT 1` over
 /// `SELECT 1` projection → bool from `step?` at the visitor.
-fn build_exists_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef) -> Option<Select> {
-    let preds = predicates_from_kwargs(args, table, table_ref)?;
+fn build_exists_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef, coded: &crate::det::HashSet<Symbol>) -> Option<Select> {
+    let preds = predicates_from_kwargs(args, table, table_ref, coded)?;
     Some(Select {
         single_record: false, // exists?(...) — a Bool via ColumnSpec::Exists
         table: table_ref.clone(),
@@ -648,10 +648,13 @@ fn build_exists_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef) -> Op
 ///   - args isn't exactly one Hash with `kwargs: true`
 ///   - the hash is empty (where() with no args isn't a useful Arel)
 ///   - any key isn't a Sym or doesn't match a schema column
+///   - any key is a column of `coded` (a `serialize … coder:` one): Rails compares what the coder dumps the value to
+///     (`"str"` is `"--- str\n"` under YAML), which the SQL baked here from the literal would not
 fn predicates_from_kwargs(
     args: &[Expr],
     table: &Table,
     table_ref: &TableRef,
+    coded: &crate::det::HashSet<Symbol>,
 ) -> Option<Predicate> {
     if args.len() != 1 {
         return None;
@@ -666,6 +669,9 @@ fn predicates_from_kwargs(
     let mut acc: Option<Predicate> = None;
     for (k, v) in entries {
         let col_name = key_as_column_symbol(k)?;
+        if coded.contains(&col_name) {
+            return None;
+        }
         let col = table
             .columns
             .iter()

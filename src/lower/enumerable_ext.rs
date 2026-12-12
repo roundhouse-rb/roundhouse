@@ -23,32 +23,9 @@
 //! routing it through the module function would trade a typed call for
 //! an untyped one to fix nothing.
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode};
 use crate::ident::Symbol;
 use crate::ty::Ty;
-
-pub fn apply_enumerable_ext_grounding(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-    for view in &mut app.views {
-        rewrite(&mut view.body);
-    }
-    // Test bodies too — untyped at this point (they are typed in
-    // `test_module_to_library`), so only the untyped-gated methods
-    // ground there; `many?`/`to_sentence` want a typed Array receiver
-    // and stay as written, as they always did in a test.
-    for tm in &mut app.test_modules {
-        if let Some(setup) = &mut tm.setup {
-            rewrite(setup);
-        }
-        for t in &mut tm.tests {
-            rewrite(&mut t.body);
-        }
-        for m in &mut tm.helpers {
-            rewrite(&mut m.body);
-        }
-    }
-}
 
 /// The same grounding over one TYPED body, for
 /// `test_module_to_library` to run once a test's body has types — a
@@ -78,6 +55,7 @@ pub(crate) fn rewrite_squish_body(expr: &mut Expr) -> bool {
     changed
 }
 
+#[cfg(test)]
 fn rewrite(expr: &mut Expr) {
     let _ = rewrite_body(expr);
 }

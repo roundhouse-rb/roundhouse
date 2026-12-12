@@ -9,7 +9,6 @@
 //! Untyped/edge nodes that don't map cleanly emit a `/* TODO kind */`
 //! marker rather than panicking, so a full model still renders and the
 //! gaps are visible in the output.
-#![allow(dead_code)]
 
 use std::cell::RefCell;
 use crate::det::{HashMap, HashSet};

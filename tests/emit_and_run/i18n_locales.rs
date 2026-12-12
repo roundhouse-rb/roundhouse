@@ -66,7 +66,7 @@ fn an_environment_s_fallbacks_win_there() {
             "Rails.application.configure do\n",
             "Rails.application.configure do\n  config.i18n.fallbacks = false\n",
         )
-        .run_ruby(
+        .run_ruby_development(
             "raise Article.polish[2] unless Article.polish[2] == \"Translation missing: pl.probe.only_en\"\nputs \"env fallbacks passed\"\n",
         )
         .assert_passes();
@@ -77,7 +77,7 @@ fn an_environment_s_fallbacks_win_there() {
             "Rails.application.configure do\n",
             "Rails.application.configure do\n  config.i18n.fallbacks = true\n",
         )
-        .run_ruby("raise Article.polish[2] unless Article.polish[2] == \"English only\"\nputs \"env fallbacks passed\"\n")
+        .run_ruby_development("raise Article.polish[2] unless Article.polish[2] == \"English only\"\nputs \"env fallbacks passed\"\n")
         .assert_passes();
 }
 
@@ -97,7 +97,7 @@ fn a_fallback_to_i18n_default_locale_reads_the_gem_s_default() {
             "Rails.application.configure do\n",
             "Rails.application.configure do\n  config.i18n.fallbacks = [I18n.default_locale]\n",
         )
-        .run_ruby(
+        .run_ruby_development(
             "got = [I18n.default_locale, Article.polish[2]]\nraise got.inspect unless got == [:pl, \"English only\"]\nputs \"default fallback passed\"\n",
         )
         .assert_passes();

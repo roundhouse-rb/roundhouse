@@ -260,6 +260,10 @@ pub struct ClassInfo {
     /// (`lower::default_scope`): a query on it must not be folded to SQL
     /// at transpile time, which would read the rows the scope hides.
     pub default_scoped: bool,
+    /// The columns a `serialize … coder:` reads and writes through its coder (`lower::serialize`): a `where` on one
+    /// compares what the coder dumps, which SQL composed here from the literal would not, so it stays on the
+    /// runtime Relation.
+    pub coded_columns: crate::det::HashSet<Symbol>,
     /// Instance-state shape (columns + attr_accessor).
     pub attributes: Row,
     /// Attributes of `attributes` that the app's own `def` replaces. A
@@ -3745,6 +3749,9 @@ impl<'a> BodyTyper<'a> {
                     return t;
                 }
                 if let Some(t) = recv.as_ref().and_then(|recv| send::literal_array_extreme_ty(recv, method, args, block.is_some())) {
+                    return t;
+                }
+                if let Some(t) = send::uri_extract_block_ty(recv_ty.as_ref(), method, block.as_ref()) {
                     return t;
                 }
                 if let Some(t) = self.relation_extreme_ty(

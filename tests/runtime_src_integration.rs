@@ -1523,7 +1523,17 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1167 on merging main e033b22905 (main's 1165, this branch's +2). The ceiling is the measure.
     // MEASURED 1172 on merging main d975d60c5c (main's 1170, this branch's +2). The ceiling is the measure.
     // MEASURED 1173 on merging main 9dbd9f4746 (main's 1171, this branch's +2). The ceiling is the measure.
-    const CEILING: usize = 1173;
+    // MEASURED 1187 on ActionMailer's delivery (1173): the delivery reads the environment's `smtp_settings`, a Hash of
+    // mixed values Rails takes as given (`address`, `port`, `user_name`, …), and the new action_mailer_delivery.rb
+    // holds those reads (9); the encoder's header and body reads in action_mailer.rb add the rest. The ceiling is the
+    // measure.
+    // MEASURED 1185 on `serialize`'s YAML and typed coders over main (its ceiling of 1187 has slack, so its measure is 1181): +1 in active_record/errors.rb (the error a
+    // `serialize …, type: Array` coder raises passes its message to `super` as each of its sibling classes does), and
+    // +3 in active_record/relation.rb (Rails' `force_equality?`: `_coded_forces_equality` asks whether a `where`
+    // value on a coded column is the coder's object class before an Array is an `IN` list or a Hash another table's
+    // conditions, and its three calls in `hash_conditions`, `hash_has_empty_in?` and `coded_predicate` pass the
+    // untyped value as `_coded_where_value`'s do). The ceiling is the measure.
+    const CEILING: usize = 1185;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
@@ -1594,6 +1604,47 @@ fn empty_html_opts_emits_string_keyed_maps_on_csharp_and_kotlin() {
     );
 }
 
+/// An untyped scalar module constant reaches the C# runtime typed off its literal, as a Hash or Array element is. The
+/// mark `image_tag_head` / `image_tag_tail` cut at went out `object?`, and `ImageTag(mark, opts).Split(mark)` stopped
+/// the whole C# build (#2664). A constant that carries a type keeps it; one that is no such literal stays `object?`.
+#[test]
+fn scalar_module_constants_keep_their_literal_type_on_csharp() {
+    let src = include_str!("../runtime/ruby/action_view/view_helpers.rb");
+    let consts = roundhouse::runtime_src::parse_module_constant_exprs(src).unwrap();
+    let (name, value) = consts
+        .iter()
+        .find(|(n, _)| n.as_str() == "IMAGE_TAG_SRC_MARK")
+        .expect("IMAGE_TAG_SRC_MARK");
+    let cs = roundhouse::emit::csharp::emit_module_constant(name.as_str(), value);
+    assert!(
+        cs.contains("public static readonly string IMAGE_TAG_SRC_MARK = \"/roundhouse-image-tag-src\";"),
+        "the image_tag mark must be a C# string: {cs}"
+    );
+
+    // Any untyped scalar literal, not that one constant; a symbol emits as a C# string literal.
+    use roundhouse::expr::{Expr, ExprNode, Literal};
+    use roundhouse::span::Span;
+    use roundhouse::ty::Ty;
+    let lit = |literal| Expr::new(Span::synthetic(), ExprNode::Lit { value: literal });
+    for (literal, ty) in [
+        (Literal::Str { value: "x".to_string() }, "string"),
+        (Literal::Sym { value: roundhouse::ident::Symbol::from("x") }, "string"),
+        (Literal::Int { value: 7 }, "long"),
+        (Literal::Float { value: 0.5 }, "double"),
+        (Literal::Bool { value: true }, "bool"),
+        (Literal::Nil, "object?"),
+    ] {
+        let cs = roundhouse::emit::csharp::emit_module_constant("SOME_CONST", &lit(literal));
+        assert!(cs.contains(&format!("public static readonly {ty} SOME_CONST = ")), "{cs}");
+    }
+
+    // A type the constant already carries wins over its literal's.
+    let mut typed = lit(Literal::Int { value: 7 });
+    typed.ty = Some(Ty::Float);
+    let cs = roundhouse::emit::csharp::emit_module_constant("SOME_CONST", &typed);
+    assert!(cs.contains("public static readonly double SOME_CONST = "), "{cs}");
+}
+
 /// The lowering calls the same `RoundhouseJsonColumn` methods on every ruby-family target, so the Spinel runtime
 /// defines each one the CRuby overlay does. A `store :col, coder: JSON` a source gem declares (solid_queue's
 /// `SolidQueue::Process`) reaches Spinel's, and a missing `hold_store` refused lobsters' whole build.
@@ -1608,9 +1659,11 @@ fn the_spinel_json_column_runtime_defines_what_the_overlay_does() {
             .collect()
     };
     let overlay = defs("runtime/spinel/scaffold/ruby_overlay/runtime/json_column.rb");
-    // The store's half is `runtime/json_store.rb`, shipped beside json_column for an app with a store.
+    // The store's half is `runtime/json_store.rb`, shipped beside json_column for an app with a store, and the
+    // serialize coders' `runtime/serialize_coders.rb`, for an app reading a column through one.
     let mut spinel = defs("runtime/spinel/json_column.rb");
     spinel.extend(defs("runtime/spinel/json_store.rb"));
+    spinel.extend(defs("runtime/spinel/serialize_coders.rb"));
     let missing: Vec<_> = overlay.difference(&spinel).collect();
-    assert!(missing.is_empty(), "runtime/spinel/json_column.rb and json_store.rb lack {missing:?}");
+    assert!(missing.is_empty(), "runtime/spinel/json_column.rb, json_store.rb and serialize_coders.rb lack {missing:?}");
 }

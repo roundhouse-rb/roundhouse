@@ -26,7 +26,6 @@
 //! the same reason: a rewrite is only sound if the receiver is known
 //! to be the Array whose definition is being inlined.
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 use crate::ty::Ty;
@@ -35,13 +34,6 @@ use crate::ty::Ty;
 /// `first` and `last` are Ruby's own and need no rewrite.
 const ORDINALS: [(&str, i64); 4] =
     [("second", 1), ("third", 2), ("fourth", 3), ("fifth", 4)];
-
-pub fn apply_array_ordinal_lowering(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-    for view in &mut app.views {
-        rewrite(&mut view.body);
-    }
-}
 
 /// The same rewrite over one TEST body, for `test_module_to_library`
 /// to run once that body is typed — a test's `@messages` is bound in
@@ -57,10 +49,6 @@ pub(crate) fn rewrite_body(expr: &mut Expr) -> bool {
         }
     });
     rewrite_node(expr) || changed
-}
-
-fn rewrite(expr: &mut Expr) {
-    let _ = rewrite_body(expr);
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {

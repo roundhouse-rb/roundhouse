@@ -42,7 +42,6 @@ use crate::app::App;
 use crate::expr::{Expr, ExprNode};
 use crate::ty::Ty;
 
-#[allow(dead_code)]
 pub fn apply_symbolize_keys_grounding(app: &mut App) {
     super::for_each_hook_body(app, &mut rewrite);
     for view in &mut app.views {

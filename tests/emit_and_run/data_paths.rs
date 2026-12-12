@@ -7,7 +7,7 @@ use super::data_paths_contract as contract;
 /// environment's value; each as Rails 8.1 answers it.
 #[test]
 fn lobsters_data_path_constructs_run_after_emission() {
-    let run = contract::overlay().run_ruby(contract::ASSERTIONS);
+    let run = contract::overlay().run_ruby_development(contract::ASSERTIONS);
     run.assert_passes();
     assert!(run.stdout.contains("data paths contract passed"), "{}", run.stdout);
 }
@@ -51,10 +51,11 @@ fn a_force_ssl_environment_adds_the_mailer_https_protocol() {
     assert!(errors.is_empty(), "{errors:#?}");
     let application = std::fs::read_to_string(emitted.join("config/application.rb")).expect("application.rb");
     assert!(
-        application.contains("when \"production\"\n        { protocol: \"https\" }.merge({ host: \"example.com\" })"),
+        application.contains("__value = { host: \"example.com\" }")
+            && application.contains("(__value)\n        __value = { protocol: \"https\" }.merge(__value || {})"),
         "{application}"
     );
-    assert!(application.contains("when \"development\"\n        { host: \"localhost\", port: 3000 }"), "{application}");
+    assert!(application.contains("__value = { host: \"localhost\", port: 3000 }"), "{application}");
 }
 
 /// A framework setting only a controller reads is lifted too: the reads
@@ -115,8 +116,10 @@ fn force_ssl_applies_to_an_inherited_mailer_setting() {
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.is_empty(), "{errors:#?}");
     let application = std::fs::read_to_string(emitted.join("config/application.rb")).expect("application.rb");
+    // The application's options, then production's https default over them.
+    assert!(application.contains("__value = { host: \"base.example\" }"), "{application}");
     assert!(
-        application.contains("when \"production\"\n        { protocol: \"https\" }.merge({ host: \"base.example\" })"),
+        application.contains("when \"production\"\n        __value = { protocol: \"https\" }.merge(__value || {})"),
         "{application}"
     );
 }

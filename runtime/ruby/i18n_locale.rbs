@@ -28,13 +28,14 @@ module I18n
   def self.default_locale: () -> Symbol
   def self.available_locales: () -> Array[Symbol]
   def self.locale_available?: (String | Symbol | nil locale) -> bool
-  def self.available_presence: (Object value) -> (String | Symbol)?
+  def self.available_presence: (String | Symbol | nil value) -> untyped
   def self.available_named: (String name) -> Symbol?
   def self.thread_locale_name: () -> String
   def self.locale: () -> Symbol
   def self.locale=: (String | Symbol | nil value) -> String
   def self.checked_locale: (String | Symbol | nil value) -> Symbol
   def self.enforce_available_locales: () -> bool
+  def self.enforce_off?: () -> bool
   def self.enforce_available_locales=: (bool value) -> bool
   def self.locale_name: (String | Symbol | nil value) -> String
   def self.enter_locale: (String | Symbol | nil value) -> String?

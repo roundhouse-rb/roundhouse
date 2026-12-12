@@ -372,7 +372,7 @@ pub(super) fn push_association_methods(
                                     m.name == writer_name && m.receiver == MethodReceiver::Instance
                                 })
                             {
-                                methods.push(synth_through_collection_writer(owner, name, target));
+                                methods.push(synth_through_collection_writer(owner, name, target, model_defines_instance_method(model, &Symbol::from(format!("__build_{}", name.as_str())))));
                                 methods.push(synth_through_sync(
                                     owner,
                                     name,
@@ -2394,7 +2394,7 @@ fn synth_belongs_to_writer(
 /// `_preload_<name>` use, so a read-after-write returns the assigned
 /// collection without touching the DB (Rails: the writer marks the
 /// target loaded). `_sync_<name>` consumes the stale flag at save.
-fn synth_through_collection_writer(owner: &ClassId, name: &Symbol, target: &ClassId) -> MethodDef {
+fn synth_through_collection_writer(owner: &ClassId, name: &Symbol, target: &ClassId, drops_built: bool) -> MethodDef {
     let values = Symbol::from("values");
     let values_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: target.clone(), args: vec![].into() }) };
     let ivar_assign = |ivar: String, value: Expr| {
@@ -2406,7 +2406,10 @@ fn synth_through_collection_writer(owner: &ClassId, name: &Symbol, target: &Clas
     let bool_lit = |value: bool| {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value } })
     };
-    let body = seq(vec![
+    // Not kept past a replacement: a record `build` staged and the new collection leaves out is no longer the owner's
+    // (`ingest::has_many_hold`'s `__build_<name>`), and one it keeps is the writer's to save.
+    let drop_built = drops_built.then(|| ivar_assign(format!("__built_{}", name.as_str()), Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })));
+    let body = seq(drop_built.into_iter().chain(vec![
         ivar_assign(
             format!("{}_cache", name.as_str()),
             Expr::new(
@@ -2452,7 +2455,7 @@ fn synth_through_collection_writer(owner: &ClassId, name: &Symbol, target: &Clas
             },
         ),
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
-    ]);
+    ]).collect());
     MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,

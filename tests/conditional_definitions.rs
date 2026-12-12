@@ -77,7 +77,7 @@ end
 end
 "#,
         )
-        .run_ruby("p Sampling.diagnostic_sampling\np CacheStore.new.report\n");
+        .run_ruby_development("p Sampling.diagnostic_sampling\np CacheStore.new.report\n");
     run.assert_passes();
     assert_eq!(run.stdout, "\"other\"\n[\"development\", \"lenient\", \"other\", true, true, true]\n");
 }

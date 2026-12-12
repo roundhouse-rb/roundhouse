@@ -113,3 +113,46 @@ fn contract_cases_adding_routes_share_a_build_and_a_rewritten_route_does_not() {
     assert_eq!(units, vec![vec!["json".to_string(), "kinds".to_string()]]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn each_case_runs_in_a_method_of_its_own_so_its_locals_are_its_own() {
+    use emit_and_run::bundle::case_entry;
+    assert_eq!(
+        case_entry(2, "klass = Widget\np klass.new"),
+        "def __rh_case_2\nklass = Widget\np klass.new\nend\nif ARGV[0] == \"2\"\n  __rh_case_2\nend\n"
+    );
+}
+
+#[test]
+fn a_script_a_method_body_cannot_hold_stays_at_the_top_level() {
+    use emit_and_run::bundle::{case_entry, runs_in_a_method};
+    for script in [
+        "class Helper\nend\np Helper",
+        "  class Helper\n  end\np Helper",
+        "[1].each do\n  module Kit; end\nend",
+        "A, B = 1, 2\np A",
+        "x, LIMIT = 1, 2",
+        "x = 1; class Helper; end\np Helper",
+        "p(X = 1)",
+        "def helper = 1\np helper",
+        "LIMIT = 3\np LIMIT",
+        "[1].each { |x| return if x }",
+        "p binding.local_variables",
+        "p __method__",
+    ] {
+        assert!(!runs_in_a_method(script), "{script}");
+        assert_eq!(case_entry(0, script), format!("if ARGV[0] == \"0\"\n{script}\nend\n"));
+    }
+    for script in [
+        "x = Widget.new\np x == Widget.new",
+        "  class_name = \"Widget\"\np class_name",
+        "p(defined?(Foo))",
+        "a, b = 1, 2\np a + b",
+        "h = {}\nh[:k] ||= 1\np h",
+        "p(Widget.count >= 1)",
+        "Config::LIMIT ||= 3",
+        "klass = Class.new\nobj = class << klass; self; end\np obj",
+    ] {
+        assert!(runs_in_a_method(script), "{script}");
+    }
+}

@@ -232,6 +232,12 @@ impl Overlay {
         self.run_ruby_env(script, &[])
     }
 
+    /// [`Overlay::run_ruby`] in the development environment, for a script about what that environment's settings do
+    /// (a script otherwise runs as a test does, under `RAILS_ENV=test`).
+    pub fn run_ruby_development(self, script: &str) -> Run {
+        self.run_ruby_env(script, &[("RAILS_ENV", "development")])
+    }
+
     /// [`Overlay::run_ruby`] with more environment for the process, such
     /// as `RUBYLIB` naming a gem the emitted tree loads natively.
     pub fn run_ruby_env(self, script: &str, env: &[(&str, &str)]) -> Run {
@@ -248,6 +254,9 @@ impl Overlay {
             .arg(&script)
             .current_dir(&emitted)
             .env("BLOG_DB", ":memory:")
+            // Not development: a script stands for a test run, which Rails runs in the test environment (its mails
+            // collected by `config.action_mailer.delivery_method = :test`, not sent).
+            .env("RAILS_ENV", "test")
             // A variable a test's guard reads, unset unless the test sets it.
             .env_remove("SHELF_SLUG")
             .envs(env.iter().copied())
@@ -277,9 +286,29 @@ impl Overlay {
         self.run_spinel_with_flags(&script, &[])
     }
 
+    /// [`Overlay::run_spinel_with_db`] with more environment for the native consumer, as [`Overlay::run_spinel_env`].
+    #[allow(dead_code)]
+    pub fn run_spinel_with_db_env(self, script: &str, env: &[(&str, &str)]) -> Run {
+        let script = format!(
+            "Db.configure(\":memory:\")\nSchema.statements.each {{ |sql| Db.exec(sql) }}\nActiveRecord.adapter = SqliteAdapter\n{script}"
+        );
+        self.run_spinel_env(&script, env)
+    }
+
     /// Also enforce the emitted sidecars, as the shipped Makefile does.
     pub fn run_spinel_with_rbs(self, script: &str) -> Run {
         self.run_spinel_with_flags(script, &["--rbs", "."])
+    }
+
+    /// [`Overlay::run_spinel`] with more environment for the native consumer (`RAILS_ENV`, a port it reads): its own
+    /// build, not a bundle's, whose shared run takes no environment of its own.
+    #[allow(dead_code)]
+    pub fn run_spinel_env(self, script: &str, env: &[(&str, &str)]) -> Run {
+        let script = &to_completion(script);
+        let (emitted, errors) = self.emit_tree(BuildTarget::Spinel);
+        std::fs::write(emitted.join("contract.rb"), format!("require_relative \"boot\"\n{script}"))
+            .expect("write native consumer");
+        compile_and_run_contract_env(emitted, errors, &[], env).expecting_completion()
     }
 
     fn run_spinel_with_flags(self, script: &str, flags: &[&str]) -> Run {
@@ -426,6 +455,10 @@ fn emitted_from(emitted: &Path, written: &[String]) -> (Vec<String>, HashSet<Str
 
 /// Compile `contract.rb` in the emitted tree with spinel and run the binary.
 fn compile_and_run_contract(emitted: PathBuf, errors: Vec<String>, flags: &[&str]) -> Run {
+    compile_and_run_contract_env(emitted, errors, flags, &[])
+}
+
+fn compile_and_run_contract_env(emitted: PathBuf, errors: Vec<String>, flags: &[&str], env: &[(&str, &str)]) -> Run {
     let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
     let command = std::iter::once(compiler.as_str()).chain(flags.iter().copied())
         .chain(["contract.rb", "-o", "contract"]).collect::<Vec<_>>().join(" ");
@@ -436,8 +469,9 @@ fn compile_and_run_contract(emitted: PathBuf, errors: Vec<String>, flags: &[&str
     if !compiled.status.success() {
         return Run::new(command, emitted, errors, compiled);
     }
-    let output = Command::new(emitted.join("contract")).current_dir(&emitted)
-        .output().expect("run native consumer");
+    // As `run_ruby`'s script, the consumer runs as a test does.
+    let output = Command::new(emitted.join("contract")).current_dir(&emitted).env("RAILS_ENV", "test")
+        .envs(env.iter().copied()).output().expect("run native consumer");
     Run::new(format!("{command} && ./contract"), emitted, errors, output)
 }
 
@@ -1133,7 +1167,7 @@ pub mod bundle {
         copy_tree(&dir.join(&group), &emitted);
         // Not one spawn: another test thread's fork can still hold the copied binary open for writing, and Linux refuses to run it then.
         let output = (0..100)
-            .find_map(|_| match Command::new(emitted.join("contract")).arg(case.to_string()).current_dir(&emitted).output() {
+            .find_map(|_| match Command::new(emitted.join("contract")).arg(case.to_string()).current_dir(&emitted).env("RAILS_ENV", "test").output() {
                 Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     None
@@ -1180,35 +1214,96 @@ pub mod bundle {
         })
     }
 
-    fn build(cases: &[&Case]) -> Option<PathBuf> {
+    enum Built {
+        Tree(PathBuf),
+        EmitErrors,
+        Failed,
+    }
+
+    fn case_overlay(cases: &[&Case]) -> Option<Overlay> {
         // Not merged blindly: two cases writing one path differently would leave only the last (`merged_edits`).
         let edits = merged_edits(cases)?;
         let empty = cases[0].base.as_os_str() == EMPTY;
-        let overlay = Overlay { base: if empty { scratch_dir() } else { cases[0].base.clone() }, scratch_base: empty, edits, observe_boot: false };
-        let (emitted, errors) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlay.emit_tree(BuildTarget::Spinel))).ok()?;
+        Some(Overlay { base: if empty { scratch_dir() } else { cases[0].base.clone() }, scratch_base: empty, edits, observe_boot: false })
+    }
+
+    fn build(cases: &[&Case]) -> Built {
+        let Some(overlay) = case_overlay(cases) else { return Built::Failed };
+        let Ok((emitted, errors)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlay.emit_tree(BuildTarget::Spinel))) else {
+            return Built::Failed;
+        };
         if !errors.is_empty() {
             remove_scratch(&emitted);
-            return None;
+            return Built::EmitErrors;
         }
         let mut contract = String::from("require_relative \"boot\"\n");
         for (i, case) in cases.iter().enumerate() {
-            contract.push_str(&format!("if ARGV[0] == \"{i}\"\n{}\nend\n", case.script));
+            contract.push_str(&case_entry(i, &case.script));
         }
-        std::fs::write(emitted.join("contract.rb"), contract).ok()?;
-        let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
-        let compiled = Command::new(&compiler)
-            .args(&cases[0].flags)
-            .args(["contract.rb", "-o", "contract"])
-            .current_dir(&emitted)
-            .output()
-            .ok()?;
-        std::fs::write(emitted.join("compile.stdout"), &compiled.stdout).ok()?;
-        std::fs::write(emitted.join("compile.stderr"), &compiled.stderr).ok()?;
+        let compiled = std::fs::write(emitted.join("contract.rb"), contract).ok().and_then(|()| {
+            let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
+            Command::new(&compiler).args(&cases[0].flags).args(["contract.rb", "-o", "contract"]).current_dir(&emitted).output().ok()
+        });
+        let Some(compiled) = compiled else {
+            remove_scratch(&emitted);
+            return Built::Failed;
+        };
+        let _ = std::fs::write(emitted.join("compile.stdout"), &compiled.stdout);
+        let _ = std::fs::write(emitted.join("compile.stderr"), &compiled.stderr);
         if !compiled.status.success() {
             remove_scratch(&emitted);
-            return None;
+            return Built::Failed;
         }
-        Some(emitted)
+        Built::Tree(emitted)
+    }
+
+    pub fn case_entry(i: usize, script: &str) -> String {
+        if !runs_in_a_method(script) {
+            return format!("if ARGV[0] == \"{i}\"\n{script}\nend\n");
+        }
+        // Not side by side at the top level: the scripts shared their locals there, and two classes in one name made a `.new` Spinel refuses.
+        format!("def __rh_case_{i}\n{script}\nend\nif ARGV[0] == \"{i}\"\n  __rh_case_{i}\nend\n")
+    }
+
+    // Not every script: a return, yield or binding reads where it runs, and one a method body cannot hold does not parse there.
+    pub fn runs_in_a_method(script: &str) -> bool {
+        let reads_its_place = ["return", "yield", "__method__", "binding", "local_variables", "block_given?", "__LINE__"]
+            .iter()
+            .any(|w| script.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '?')).any(|t| t == *w));
+        // Not left to the parse: a def in a method body is valid Ruby, but a nested def is one no target compiles.
+        let defines_methods = script.lines().any(|l| {
+            let word = l.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+            !l.starts_with([' ', '\t']) && matches!(word, "def" | "BEGIN" | "END" | "__END__")
+        });
+        !reads_its_place && !defines_methods && parses_in_a_method(script)
+    }
+
+    // Not read from the text: a class body or a constant write can sit anywhere in a line (`x = 1; class A; end`, `p(X = 1)`).
+    fn parses_in_a_method(script: &str) -> bool {
+        let path = std::env::temp_dir().join(format!("rh-case-{}-{:?}.rb", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
+        if std::fs::write(&path, format!("def __rh_case\n{script}\nend\n")).is_err() {
+            return false;
+        }
+        let ok = Command::new("ruby").arg("-c").arg(&path).output().is_ok_and(|o| o.status.success());
+        let _ = std::fs::remove_file(&path);
+        ok
+    }
+
+    fn cases_with_own_errors<'a>(cases: &[&'a Case]) -> Vec<&'a Case> {
+        cases
+            .iter()
+            .filter(|case| {
+                let Some(overlay) = case_overlay(&[case]) else { return false };
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlay.emit_tree(BuildTarget::Spinel))) {
+                    Ok((emitted, errors)) => {
+                        remove_scratch(&emitted);
+                        !errors.is_empty()
+                    }
+                    Err(_) => true,
+                }
+            })
+            .copied()
+            .collect()
     }
 
     // Not any insertion: an added `validates`, or the rest of a kept line, changes what another case's script sees.
@@ -1326,9 +1421,24 @@ pub mod bundle {
             return;
         }
         let start = std::time::Instant::now();
-        let built = if cases[0].flags.iter().any(|f| f == HTTP) { build_http(&cases) } else { build(&cases) };
+        let built = if cases[0].flags.iter().any(|f| f == HTTP) { build_http(&cases).map_or(Built::Failed, Built::Tree) } else { build(&cases) };
         charge(&cases, start.elapsed().as_secs_f64(), seconds, out);
-        if let Some(tree) = built {
+        if let Built::EmitErrors = built {
+            // Not halved: a case with errors of its own fails every half it is in, and each failed half took the cases beside it alone.
+            let isolating = std::time::Instant::now();
+            let own = cases_with_own_errors(&cases);
+            charge(&cases, isolating.elapsed().as_secs_f64(), seconds, out);
+            if !own.is_empty() {
+                settle(out, &own, None);
+                let rest: Vec<&Case> = cases.iter().filter(|c| !own.iter().any(|o| o.key == c.key)).copied().collect();
+                eprintln!("spinel bundle {name}: {} of {} cases have errors of their own; built without them", own.len(), cases.len());
+                if !rest.is_empty() {
+                    build_split(rest, out, &format!("{name}e"), manifest, seconds);
+                }
+                return;
+            }
+        }
+        if let Built::Tree(tree) = built {
             let dest = out.join(name);
             let _ = std::fs::remove_dir_all(&dest);
             copy_tree(&tree, &dest);

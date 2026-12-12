@@ -606,6 +606,13 @@ module ActiveRecord
       nil
     end
 
+    # Whether a `where` value on coded column `col` is one serialized value (Rails' `Type::Serialized#force_equality?`:
+    # it is the coder's `object_class`) rather than an `IN` list or another table's conditions. The same models override
+    # it, so this default never forces.
+    def self._coded_forces_equality(_col, _value)
+      false
+    end
+
     # A `where` value on enum column `col` as its stored value. Only a
     # column `schema_enum_columns` names reaches it, and a model with an
     # enum overrides both, so this default never casts.
@@ -1488,6 +1495,7 @@ module ActiveRecord
     def before_destroy;    end
     def after_destroy;     end
     def after_commit;      end
+    def after_rollback;    end
     def after_create_commit;  end
     def after_update_commit;  end
     def after_destroy_commit; end

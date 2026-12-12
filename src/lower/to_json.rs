@@ -28,22 +28,9 @@
 //! nested hashes of the same, and a value JSON cannot encode raises
 //! rather than rendering wrongly. Recorded in docs/pipeline/runtime.md.
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode};
 use crate::ident::Symbol;
 use crate::ty::Ty;
-
-pub fn apply_to_json_lowering(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-    for view in &mut app.views {
-        rewrite(&mut view.body);
-    }
-}
-
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
-}
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     rewrite_with(expr, true);

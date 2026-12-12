@@ -76,3 +76,33 @@ pub const ASSERTIONS: &str = r#"got = Article.byline
 raise "got #{got.inspect}" unless got == "Ann Lee / Ann owls / Zed Lee / Leez!"
 puts "faker shape OK"
 "#;
+
+const PET: &str = "module Faker\n  class Pet < Base\n    def self.nickname\n      'Rex'\n    end\n\n    def self.nickname(required)\n      required\n    end\n\n    def self.label\n      parse('pet.label')\n    end\n  end\nend\n";
+
+/// Keyword parameters in a token's method: an optional one is no positional, and a required one is named in Ruby's
+/// message.
+const PET_KW: &str = "module Faker\n  class PetKw < Base\n    def self.styled(required, style: nil)\n      required\n    end\n\n    def self.keyed(required, key:)\n      required\n    end\n\n    def self.label\n      parse('pet_kw.label')\n    end\n  end\nend\n";
+
+/// A generator whose last public definition of a token's method takes an argument: `respond_to?` finds it and
+/// `send(meth)` raises Ruby's ArgumentError, where a translation fallback would hide the gem's error.
+pub fn arity_overlay() -> emit_and_run::Overlay {
+    overlay()
+        .write(&format!("{GEM}/faker/default/pet.rb"), PET)
+        .write(&format!("{GEM}/faker/default/pet_kw.rb"), PET_KW)
+        .write(&format!("{GEM}/locales/en/pet_kw.yml"), "en:\n  faker:\n    pet_kw:\n      label: [\"#{styled} #{keyed}\"]\n")
+        .write(&format!("{GEM}/locales/en/pet.yml"), "en:\n  faker:\n    pet:\n      label: [\"#{nickname}!\"]\n      nickname: [Fallback]\n")
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  def self.pet_label\n    Faker::Pet.label\n  end\n\n  def self.pet_kw_label\n    Faker::PetKw.label\n  end\n\n",
+        )
+}
+
+pub const ARITY_ASSERTIONS: &str = r#"begin
+  got = Article.pet_label
+  raise "answered #{got.inspect}"
+rescue ArgumentError => e
+  raise "message #{e.message.inspect}" unless e.message == "wrong number of arguments (given 0, expected 1)"
+end
+puts "faker arity OK"
+"#;

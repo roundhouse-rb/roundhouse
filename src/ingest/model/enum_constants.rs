@@ -95,8 +95,8 @@ pub(in crate::ingest) struct EnumConstants {
     /// [`Names`] of `values`' keys, with how many keys that was: names are
     /// only ever added, so the count says whether it is still current.
     names: std::cell::RefCell<Option<(usize, std::rc::Rc<Names>)>>,
-    /// Each class's superclass and each owner's `include`/`extend`/`prepend`
-    /// arguments (`Object`'s at a file's top level): (owner, target), each as
+    /// Each class's superclass and each owner's `include`/`prepend`
+    /// arguments (not `extend`: its module is not in the owner's constant lookup) (`Object`'s at a file's top level): (owner, target), each as
     /// its spellings ([`EnumConstants::resolve_spellings`]). Resolved when
     /// asked, after every source is recorded.
     ancestor_edges: Vec<(Vec<String>, Vec<String>)>,
@@ -157,13 +157,15 @@ pub(in crate::ingest) struct EnumConstants {
 }
 
 impl EnumConstants {
-    /// True when any lexical owner defines a `JSON` constant that would
-    /// win bare `JSON` lookup inside that nest (e.g. `Admin::JSON` for
+    /// Those of `names` some lexical owner defines as a constant that would
+    /// win the bare name's lookup inside that nest (e.g. `Admin::JSON` for
     /// `module Admin; class Article`).
-    pub(in crate::ingest) fn shadows_bare_json(&self, lexical_owners: &[String]) -> bool {
-        lexical_owners
+    pub(in crate::ingest) fn shadowed_bare_names(&self, lexical_owners: &[String], names: &[&str]) -> Vec<Symbol> {
+        names
             .iter()
-            .any(|owner| self.values.contains_key(&format!("{owner}::JSON")))
+            .filter(|name| lexical_owners.iter().any(|owner| self.values.contains_key(&format!("{owner}::{name}"))))
+            .map(|name| Symbol::from(*name))
+            .collect()
     }
 
     /// Every name the app's recorded sources define BELOW the top level

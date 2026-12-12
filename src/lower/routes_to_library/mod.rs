@@ -3115,6 +3115,3 @@ fn var_ref_slug(name: &str, slug_id: bool) -> Expr {
     )
 }
 
-// Avoid unused-import noise — `Literal` is referenced via lit_str helper only.
-#[allow(dead_code)]
-const _: Option<Literal> = None;

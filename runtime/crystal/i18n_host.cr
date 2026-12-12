@@ -13,6 +13,11 @@ module I18nHost
     name
   end
 
+  # Not `name`: a Symbol cannot be made when the program runs, and only a write with enforcement off (Faker's, which Crystal does not run) stores an unlisted locale.
+  def self.locale_symbol(name : String) : Symbol
+    I18n.config_default_locale
+  end
+
   def self.config_name : String
     @@configs[Fiber.current.object_id]? || ""
   end

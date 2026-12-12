@@ -33,24 +33,10 @@
 //! its documented `[]`, because without a named class there is nothing
 //! to key the query on — that half still wants a registry.
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 use crate::span::Span;
 use crate::ty::Ty;
-
-pub fn apply_attachables_grep_lowering(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-    super::for_each_test_body(app, &mut rewrite);
-    for view in &mut app.views {
-        rewrite(&mut view.body);
-    }
-}
-
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
-}
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     // `<content>.attachables.grep(<Const>)` — zero-arg, block-free on

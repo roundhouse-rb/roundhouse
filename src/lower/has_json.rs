@@ -284,40 +284,6 @@ pub(crate) fn has_json_columns(
     out
 }
 
-/// Rewrite every two-hop `<recv>.<col>.<key>` site to the one-hop flat
-/// accessor the model now carries. The accessor object Rails returns
-/// exists only between those two hops; erasing it here is what lets
-/// every target see an ordinary typed method call.
-pub fn apply_has_json_lowering(
-    app: &mut crate::app::App,
-) -> Vec<crate::diagnostic::Diagnostic> {
-    let map = has_json_columns(&app.models);
-    if map.is_empty() {
-        return Vec::new();
-    }
-    super::for_each_hook_body(app, &mut |e| rewrite(e, &map));
-    for view in &mut app.views {
-        rewrite(&mut view.body, &map);
-    }
-    for tm in &mut app.test_modules {
-        if let Some(setup) = &mut tm.setup {
-            rewrite(setup, &map);
-        }
-        for t in &mut tm.tests {
-            rewrite(&mut t.body, &map);
-        }
-        for m in &mut tm.helpers {
-            rewrite(&mut m.body, &map);
-        }
-    }
-    Vec::new()
-}
-
-fn rewrite(expr: &mut Expr, map: &HasJsonColumns) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, map));
-    rewrite_node(expr, map);
-}
-
 pub(crate) fn rewrite_node(expr: &mut Expr, map: &HasJsonColumns) {
     match &mut *expr.node {
         // `x.settings.foo`, `x.settings.foo?`, `x.settings.foo = v` —

@@ -18,7 +18,7 @@ use crate::det::HashSet;
 
 use crate::adapter::DatabaseAdapter;
 use crate::dialect::{AccessorKind, LibraryClass, LibraryFunction, MethodDef};
-use crate::expr::{Expr, ExprNode, InterpPart, LValue, Pattern};
+use crate::expr::{Expr, ExprNode, InterpPart, LValue};
 use crate::ident::{ClassId, Symbol};
 
 // Thread-local extern set for propagation -----------------------------
@@ -696,17 +696,15 @@ fn walk_lvalue<F: FnMut(&Expr) -> bool>(lv: &LValue, pred: &mut F) -> bool {
     }
 }
 
-// Pattern is bound-name only — no Expr children — so it doesn't
+// `Pattern` is bound-name only — no Expr children — so it doesn't
 // need a walker. Guards and arm bodies are Exprs, walked above.
-#[allow(dead_code)]
-fn _pattern_marker(_p: &Pattern) {}
 
 /// `MatchPattern`'s Expr children: a `Value`'s test expression, or an
 /// `Array`/`Find`/`Hash` pattern's narrowing `constant`. Unlike
 /// `case/when`'s `Pattern`, `MatchPattern` genuinely can hide a call
 /// worth async-coloring (`in ^(fetch_expected)`, `in KnownClass(id:)`),
 /// so this walker recurses for real rather than short-circuiting on
-/// "bound-name only" like `_pattern_marker` does above.
+/// "bound-name only" as the note above does for `Pattern`.
 fn walk_match_pattern<F: FnMut(&Expr) -> bool>(p: &crate::expr::MatchPattern, pred: &mut F) -> bool {
     let mut found = false;
     p.for_each_expr(&mut |expr| { found = found || walk_expr(expr, pred); });

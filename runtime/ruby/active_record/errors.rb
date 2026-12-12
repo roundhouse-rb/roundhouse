@@ -212,6 +212,14 @@ module ActiveRecord
     end
   end
 
+  # Raised by the Ruby targets' `serialize …, type: Array` (or `Hash`) coders when a value of another class is
+  # loaded or assigned.
+  class SerializationTypeMismatch < ActiveRecordError
+    def initialize(message = "ActiveRecord::SerializationTypeMismatch")
+      super(message)
+    end
+  end
+
   class RecordInvalid < ActiveRecordError
     attr_reader :record
 

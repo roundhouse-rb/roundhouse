@@ -96,28 +96,6 @@ impl EnumMap {
     }
 }
 
-pub fn apply_enum_symbol_lowering(app: &mut App) {
-    let map = enum_columns(app, false);
-    if map.is_empty() {
-        return;
-    }
-    super::for_each_owned_hook_body(app, &mut |owner, e| rewrite(e, &map, owner));
-    for view in &mut app.views {
-        rewrite(&mut view.body, &map, None);
-    }
-    for tm in &mut app.test_modules {
-        if let Some(setup) = &mut tm.setup {
-            rewrite(setup, &map, None);
-        }
-        for t in &mut tm.tests {
-            rewrite(&mut t.body, &map, None);
-        }
-        for m in &mut tm.helpers {
-            rewrite(&mut m.body, &map, None);
-        }
-    }
-}
-
 /// Every model's enum columns, plus the column → (label → stored value)
 /// map of the columns the app declares CONSISTENTLY. A column two models
 /// map differently is not in the model-agnostic map: a receiver that
@@ -288,11 +266,6 @@ fn literal_eq(a: &Literal, b: &Literal) -> bool {
         (Literal::Sym { value: x }, Literal::Sym { value: y }) => x == y,
         _ => false,
     }
-}
-
-fn rewrite(expr: &mut Expr, map: &EnumMap, owner: Option<&crate::ident::ClassId>) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, map, owner));
-    rewrite_node(expr, map, owner);
 }
 
 /// `owner` is the class whose body the expression sits in, if any: a

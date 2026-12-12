@@ -396,10 +396,15 @@ module ActiveRecord
       unload_records
     end
 
-    # True when a hash condition contains an empty IN list (`id: []`).
+    # True when a hash condition contains an empty IN list (`id: []`). Not a coded column's value compared whole: an
+    # empty Array under `type: Array` is the NULL it stores, a Hash's Arrays are its contents.
     def hash_has_empty_in?(condition)
-      condition.each do |_key, val|
-        if val.is_a?(Array)
+      condition.each do |key, val|
+        # (`"posts.options" => []` is the column's own, as `where` reads it)
+        own = own_column_name(key.to_s)
+        if coded_column?(own) && @model._coded_forces_equality(own, val)
+          next
+        elsif val.is_a?(Array)
           return true if val.empty?
         elsif val.is_a?(Hash)
           return true if hash_has_empty_in?(val)
@@ -681,12 +686,16 @@ module ActiveRecord
 
     # Equality predicates from `where(hash)` that a new record can carry.
     # Later keys win. Arrays / ranges / nested hashes / relations and
-    # qualified `table.col` keys are filters only.
+    # qualified `table.col` keys are filters only, but for the Array or Hash
+    # a coded column compares whole (`where(options: ["a"])` under
+    # `type: Array`): that is an equality, and Rails seeds it as given.
     # No list is written: `@scope_attributes` is replaced, never changed.
     def merge_seedable_scope(hash)
       hash.each do |key, val|
-        next if val.is_a?(Hash) || val.is_a?(Array) || val.is_a?(Relation) || val.is_a?(Range)
         name = key.is_a?(Symbol) ? key.to_s : key.to_s
+        whole = coded_column?(name) && @model._coded_forces_equality(name, val)
+        next if val.is_a?(Relation) || val.is_a?(Range)
+        next if (val.is_a?(Hash) || val.is_a?(Array)) && !whole
         next if name.include?(".")
         # Not the record itself: the key was renamed to the foreign key at lower time (`where(story: s)` → `story_id`), so the column wants its id.
         seed = val.is_a?(Base) ? val._primary_key_value : val
@@ -1062,6 +1071,15 @@ module ActiveRecord
       @wheres = kept
       @where_cols = kept_cols
       @where_null = kept_null
+      # A record built through the relation took each of these from a WHERE, so the columns just dropped
+      # seed nothing (`unscope(:where)` clears them all). Replaced, not changed: a spawned relation shares the hash.
+      seeds = @scope_attributes.dup
+      ti = 0
+      while ti < targets.length
+        seeds.delete(targets[ti].to_sym)
+        ti += 1
+      end
+      @scope_attributes = seeds
       # Clear NullRelation when no forcing clause remains (Thermos M1).
       # Tracked structurally — never by searching SQL text for `1=0`.
       # Index walk (not Enumerable#any?) so strict targets keep one
@@ -4307,7 +4325,8 @@ module ActiveRecord
       @hash_columns = []
       parts = []
       hash.each do |key, val|
-        if val.is_a?(Hash)
+        # (a Hash on a coded column is its value, as Rails' `has_column?` makes it, not another table's conditions)
+        if val.is_a?(Hash) && !(coded_column?(key.to_s) && @model._coded_forces_equality(key.to_s, val))
           val.each do |col, v|
             qualified = "#{key}.#{col}"
             parts << column_predicate(qualified, v)
@@ -4582,6 +4601,8 @@ module ActiveRecord
       val
     end
 
+    # A value that is the coder's `object_class` (any value under a plain YAML coder, an Array under `type: Array`) is
+    # one serialized value, compared whole (Rails' `force_equality?`). Otherwise
     # Rails' ArrayHandler over a serialized column: one element is that element's predicate (an Array again, so a
     # nested one-element Array unwraps), several an `IN` list of what the coder dumps each to.
     # Of an Array, the nils given are set aside before counting and add `IS NULL`; a value the coder dumps to nil
@@ -4590,7 +4611,7 @@ module ActiveRecord
       # (Rails dumps a Range's bounds; read as an untyped value here, they would leave the runtime's typing)
       raise NotImplementedError, "a Range on serialized column #{col} is not carried by this build" if val.is_a?(Range)
       return coded_predicate(col, qcol, val._primary_key_value) if val.is_a?(Base)
-      if val.is_a?(Array)
+      if val.is_a?(Array) && !@model._coded_forces_equality(col, val)
         given = val.compact.map { |x| x.is_a?(Base) ? x._primary_key_value : x }
         return coded_predicate(col, qcol, given[0]) if given.length == 1 && given.length == val.length
         return "#{qcol} IS NULL" if given.empty? && !val.empty?

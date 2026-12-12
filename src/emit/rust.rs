@@ -1265,7 +1265,8 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                     has_params,
                     sets_action_name,
                 );
-                let content = format!("{CONTROLLER_IMPORTS}{body}{ac_shim}{axum_wrappers}");
+                // Not only the models: `render json:` of a writer's text calls `JsonBuilder::render_json_text` from the action (#2631).
+                let content = format!("{CONTROLLER_IMPORTS}{MODEL_JSON_IMPORT}{body}{ac_shim}{axum_wrappers}");
                 files.push(EmittedFile {
                     path: PathBuf::from(format!("src/controllers/{stem}.rs")),
                     content,

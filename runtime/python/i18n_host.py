@@ -23,6 +23,10 @@ class I18nHost:
         return name
 
     @staticmethod
+    def locale_symbol(name: str) -> str:
+        return name
+
+    @staticmethod
     def config_name() -> str:
         return _config.get()
 

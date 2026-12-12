@@ -98,13 +98,32 @@ pub(super) fn inherit_abstract_parent_validations(app: &mut App) {
         let own_attributes = attribute_names(&app.models[child].body);
         // Not validations alone: an `attribute` the child does not redeclare is one of its attributes too, as Rails'
         // `attribute_names` lists it.
-        let inherited: Vec<ModelBodyItem> = app.models[parent]
+        let mut inherited: Vec<ModelBodyItem> = app.models[parent]
             .body
             .iter()
             .filter(|item| inherited_validation(item) || inherited_attribute(item, &own_attributes, &app.models[parent]))
             .cloned()
             .map(without_layout)
             .collect();
+        inherited.extend(inherited_accessors(&app.models[parent], &app.models[child], &own_attributes));
+        // An attribute whose accessors stay the parent's (one reads the parent's scope): its declaration still lists it
+        // among the child's attributes, marked so the child synthesizes none and Ruby's inheritance answers them.
+        inherited.extend(
+            app.models[parent]
+                .body
+                .iter()
+                .filter(|item| {
+                    let ModelBodyItem::Unknown { expr, .. } = item else { return false };
+                    let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return false };
+                    method.as_str() == "attribute"
+                        && attribute_name(args).is_some_and(|name| {
+                            !own_attributes.contains(&name) && parent_accessors(&app.models[parent], &name).is_none()
+                        })
+                })
+                .cloned()
+                .map(without_layout)
+                .map(|item| mark_parent_accessors(item, &app.models[parent])),
+        );
         if inherited.is_empty() {
             continue;
         }
@@ -202,13 +221,110 @@ fn inherited_item(item: &ModelBodyItem, own_attributes: &[Symbol]) -> bool {
 fn inherited_attribute(item: &ModelBodyItem, own_attributes: &[Symbol], parent: &Model) -> bool {
     let ModelBodyItem::Unknown { expr, .. } = item else { return false };
     let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return false };
-    // Not where the parent defines the reader or writer itself: the child's copy would synthesize its own and shadow it.
-    let own_accessor = |name: &Symbol| {
-        let writer = format!("{}=", name.as_str());
-        parent.body.iter().any(|i| matches!(i, ModelBodyItem::Method { method, .. }
+    method.as_str() == "attribute"
+        && attribute_name(args).is_some_and(|name| !own_attributes.contains(&name) && parent_accessors(parent, &name).is_some())
+}
+
+/// The reader and writer `parent` defines itself for its attribute `name`, which the child takes with the declaration
+/// so the copy's synthesized accessors do not shadow them. `None` when one calls `super`: in the child it would reach
+/// the parent's own method, not the attribute's, so the declaration is not copied.
+fn parent_accessors<'a>(parent: &'a Model, name: &Symbol) -> Option<Vec<&'a ModelBodyItem>> {
+    let writer = format!("{}=", name.as_str());
+    let accessors: Vec<&ModelBodyItem> = parent
+        .body
+        .iter()
+        .filter(|i| matches!(i, ModelBodyItem::Method { method, .. }
             if method.receiver == crate::dialect::MethodReceiver::Instance && (method.name == *name || method.name.as_str() == writer)))
+        .collect();
+    // Not one that reads a constant by its bare name either: copied into the child it would resolve in the child's scope.
+    let unsafe_copy = accessors.iter().any(|i| {
+        matches!(i, ModelBodyItem::Method { method, .. } if contains_super(&method.body)
+            || reads_bare_constant(&method.body)
+            || method.params.iter().filter_map(|p| p.default.as_ref()).any(|d| reads_bare_constant(d) || contains_super(d)))
+    });
+    (!unsafe_copy).then_some(accessors)
+}
+
+/// The parent's own accessors of each attribute the child inherits, where the child defines no method by that name.
+fn inherited_accessors(parent: &Model, child: &Model, own_attributes: &[Symbol]) -> Vec<ModelBodyItem> {
+    let declared_readers = crate::lower::model_to_library::markers::attr_declared(child, true);
+    let declared_writers = crate::lower::model_to_library::markers::attr_declared(child, false);
+    // Not a `def` alone: an accessor the child declares (`attr_reader :region`) is its own method too.
+    let child_defines = |name: &Symbol| {
+        child.body.iter().any(|i| matches!(i, ModelBodyItem::Method { method, .. }
+            if method.receiver == crate::dialect::MethodReceiver::Instance && method.name == *name))
+            || declared_readers.contains(name)
+            || name.as_str().strip_suffix('=').is_some_and(|base| declared_writers.iter().any(|w| w.as_str() == base))
     };
-    method.as_str() == "attribute" && attribute_name(args).is_some_and(|name| !own_attributes.contains(&name) && !own_accessor(&name))
+    attribute_names(&parent.body)
+        .into_iter()
+        .filter(|name| !own_attributes.contains(name))
+        .filter_map(|name| parent_accessors(parent, &name))
+        .flatten()
+        .filter(|i| matches!(i, ModelBodyItem::Method { method, .. } if !child_defines(&method.name)))
+        .cloned()
+        .collect()
+}
+
+fn reads_bare_constant(expr: &crate::expr::Expr) -> bool {
+    // Not a one-segment name alone: `Labels::DEFAULT` resolves its first segment lexically too.
+    let mut found = matches!(&*expr.node, ExprNode::Const { path } if path.first().is_some_and(|p| !p.as_str().is_empty()));
+    // Not skipped as a leaf: `defined?(LABEL)` asks the same lexical scope a read of LABEL does.
+    if let ExprNode::Defined { operand } = &*expr.node {
+        found = found || reads_bare_constant(operand);
+    }
+    expr.node.for_each_child(&mut |c| found = found || reads_bare_constant(c));
+    found
+}
+
+/// `attribute :name, …` with `__parent_accessors: :reader` (`:writer`, `:both`: what the parent defines) among its
+/// options (`markers::PARENT_ACCESSORS`).
+fn mark_parent_accessors(item: ModelBodyItem, parent: &Model) -> ModelBodyItem {
+    let ModelBodyItem::Unknown { expr, .. } = &item else { return item };
+    let ExprNode::Send { recv: None, method, args, block, parenthesized } = &*expr.node else { return item };
+    let Some(name) = attribute_name(args) else { return item };
+    let defines = |m: &str| parent.body.iter().any(|i| matches!(i, ModelBodyItem::Method { method, .. }
+        if method.receiver == crate::dialect::MethodReceiver::Instance && method.name.as_str() == m));
+    let marker = crate::lower::model_to_library::markers::PARENT_ACCESSORS;
+    let is_marker = |k: &crate::expr::Expr| matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == marker);
+    // Not a second marker beside one a grandparent's copy left: the accessors the chain above defines, combined.
+    let earlier = args.iter().find_map(|a| match &*a.node {
+        ExprNode::Hash { entries, .. } => entries.iter().find(|(k, _)| is_marker(k)).and_then(|(_, v)| match &*v.node {
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str().to_string()),
+            _ => None,
+        }),
+        _ => None,
+    });
+    let reader = defines(name.as_str()) || earlier.as_deref().is_some_and(|k| k != "writer");
+    let writer = defines(&format!("{}=", name.as_str())) || earlier.as_deref().is_some_and(|k| k != "reader");
+    let which = match (reader, writer) {
+        (true, true) => "both",
+        (false, true) => "writer",
+        _ => "reader",
+    };
+    let flag = (
+        crate::expr::Expr::new(expr.span, ExprNode::Lit { value: crate::expr::Literal::Sym { value: Symbol::from(crate::lower::model_to_library::markers::PARENT_ACCESSORS) } }),
+        crate::expr::Expr::new(expr.span, ExprNode::Lit { value: crate::expr::Literal::Sym { value: Symbol::from(which) } }),
+    );
+    let mut args = args.clone();
+    match args.last_mut().map(|a| &mut *a.node) {
+        Some(ExprNode::Hash { entries, .. }) => {
+            entries.retain(|(k, _)| !is_marker(k));
+            entries.push(flag)
+        }
+        _ => args.push(crate::expr::Expr::new(expr.span, ExprNode::Hash { entries: vec![flag], kwargs: true })),
+    }
+    let mut out = item.clone();
+    if let ModelBodyItem::Unknown { expr: e, .. } = &mut out {
+        *e = crate::expr::Expr::new(expr.span, ExprNode::Send { recv: None, method: method.clone(), args, block: block.clone(), parenthesized: *parenthesized });
+    }
+    out
+}
+
+fn contains_super(expr: &crate::expr::Expr) -> bool {
+    let mut found = matches!(&*expr.node, ExprNode::Super { .. });
+    expr.node.for_each_child(&mut |c| found = found || contains_super(c));
+    found
 }
 
 fn without_layout(item: ModelBodyItem) -> ModelBodyItem {

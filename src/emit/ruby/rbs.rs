@@ -590,19 +590,6 @@ fn render_union(variants: &[Ty], enclosing: &[&str]) -> String {
     }
 }
 
-/// Convenience: emit `.rbs` sidecars for every `LibraryClass` in
-/// `app.library_classes`. Mirrors `library::emit_library_class_decls`.
-#[allow(dead_code)]
-pub(super) fn emit_library_class_rbs_decls(app: &crate::App) -> Vec<EmittedFile> {
-    app.library_classes
-        .iter()
-        .map(|lc| {
-            let rb_path = super::class_paths::class_rb(lc.name.0.as_str());
-            emit_library_class_rbs(lc, &rb_path)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

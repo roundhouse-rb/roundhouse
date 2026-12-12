@@ -525,11 +525,14 @@ impl EnumConstants {
             return;
         }
         let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        // (not `extend`: it puts the module on the singleton class's ancestry, which Ruby's constant lookup, the use of
+        // these edges, does not read: `extend Tools` leaves a bare `JSON` in the class body the top-level one even
+        // where `Tools::JSON` exists, while `include` and `prepend` make it `Tools::JSON`)
         let targets = match method.as_ref() {
-            "include" | "extend" | "prepend" => &args[..],
+            "include" | "prepend" => &args[..],
             "send" | "public_send" | "__send__"
                 if args.first().and_then(|a| a.as_symbol_node()).is_some_and(|s| {
-                    matches!(&*String::from_utf8_lossy(s.unescaped()), "include" | "extend" | "prepend")
+                    matches!(&*String::from_utf8_lossy(s.unescaped()), "include" | "prepend")
                 }) =>
             {
                 &args[1..]

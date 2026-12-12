@@ -38,8 +38,12 @@ module ActiveSupport
         json
       end
 
+      # One frozen Hash: a literal `strict: true` was a new Hash for every
+      # document, and json 3's `JSON.generate` copies options that are not frozen.
+      STRICT_GENERATE = { strict: true }.freeze
+
       def encode_without_escape(value)
-        ::JSON.generate(value, strict: true)
+        ::JSON.generate(value, STRICT_GENERATE)
       rescue ::JSON::GeneratorError
         ::JSON.generate(ActiveSupport::JSON.jsonable(value))
       end

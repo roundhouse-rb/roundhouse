@@ -37,7 +37,7 @@ end
   end
 end
 "##)
-        .write("app/models/probe.rb", r##"module Probe
+        .write("app/models/relation_block_select_probe.rb", r##"module RelationBlockSelectProbe
   def self.check(label, got, want)
     raise "#{label}: #{got.inspect}" unless got == want
   end
@@ -68,4 +68,4 @@ end
 "##)
 }
 
-pub const SCRIPT: &str = "Probe.run\nputs \"relation block select passed\"\n";
+pub const SCRIPT: &str = "RelationBlockSelectProbe.run\nputs \"relation block select passed\"\n";

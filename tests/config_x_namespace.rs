@@ -90,14 +90,15 @@ fn single_level_x_key_lifts() {
 
 #[test]
 fn framework_subsection_is_not_lifted() {
-    // `config.action_mailer.delivery_method` is FRAMEWORK config, not the
+    // `config.action_mailer.show_previews` is FRAMEWORK config, not the
     // app's own namespace. Lifting it would invent a reader for a value
     // roundhouse does not define, which is exactly what the "fail
-    // visibly" rule exists to prevent.
-    let app = app_with("Rails.application.configure do\n  config.action_mailer.delivery_method = :test\nend\n");
+    // visibly" rule exists to prevent. (The delivery settings are lifted:
+    // runtime/ruby/rails.rb defines their readers and the delivery reads them.)
+    let app = app_with("Rails.application.configure do\n  config.action_mailer.show_previews = false\nend\n");
     let readers = lifted_readers(&app);
     assert!(
-        !readers.iter().any(|r| r.contains("action_mailer")),
+        !readers.iter().any(|r| r.contains("show_previews")),
         "framework subsections must stay unlifted: {readers:?}"
     );
 }

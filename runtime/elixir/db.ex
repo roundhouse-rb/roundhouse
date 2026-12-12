@@ -147,6 +147,11 @@ defmodule Roundhouse.Db do
 
     File.mkdir_p!(Path.dirname(path))
     {:ok, conn} = Exqlite.Sqlite3.open(path)
+    # As Rails' SQLite adapter opens its own (DEFAULT_PRAGMAS): SQLite's rollback
+    # journal at FULL fsyncs the database and its journal on every commit; WAL at
+    # NORMAL fsyncs only at a checkpoint, and loses at most the last commits to a
+    # power failure, never to a process crash.
+    :ok = Exqlite.Sqlite3.execute(conn, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL")
 
     {:ok, stmt} =
       Exqlite.Sqlite3.prepare(

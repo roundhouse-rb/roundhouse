@@ -17,34 +17,9 @@
 //! INTERPOLATED call is routed: that is where `nil.to_param` (nil) and
 //! the helper's "" render alike, so the helper can stay String-typed.
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode, InterpPart};
 use crate::ident::Symbol;
 use crate::ty::Ty;
-
-pub fn apply_to_param_residue_lowering(app: &mut App) {
-    for controller in &mut app.controllers {
-        for item in &mut controller.body {
-            match item {
-                crate::dialect::ControllerBodyItem::Action { action, .. } => walk(&mut action.body),
-                crate::dialect::ControllerBodyItem::Unknown { expr, .. } => walk(expr),
-                _ => {}
-            }
-        }
-    }
-    for model in &mut app.models {
-        for item in &mut model.body {
-            if let crate::dialect::ModelBodyItem::Method { method, .. } = item {
-                walk(&mut method.body);
-            }
-        }
-    }
-    for class in &mut app.library_classes {
-        for m in &mut class.methods {
-            walk(&mut m.body);
-        }
-    }
-}
 
 /// A receiver whose `to_param` no static method answers.
 fn is_residue(ty: Option<&Ty>) -> bool {
@@ -53,11 +28,6 @@ fn is_residue(ty: Option<&Ty>) -> bool {
         Some(Ty::Union { variants }) => variants.iter().any(|v| !matches!(v, Ty::Class { .. })),
         _ => false,
     }
-}
-
-fn walk(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut walk);
-    rewrite_node(expr);
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {

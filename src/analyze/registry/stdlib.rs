@@ -200,9 +200,16 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "fortnights", "fortnight", "months", "month", "years", "year",
     ];
     let class_side: Vec<(&str, Ty)> = units.iter().map(|u| (*u, duration_ty())).collect();
+    let int_or_float = || Ty::Union { variants: vec![Ty::Int, Ty::Float].into() };
     register_stdlib_class(classes, "ActiveSupport::Duration", &class_side, &[
         ("ago", time_ty()), ("until", time_ty()), ("from_now", time_ty()), ("since", time_ty()),
-        ("to_i", Ty::Int), ("seconds", Ty::Int), ("to_f", Ty::Float), ("to_s", Ty::Str),
+        ("to_i", Ty::Int), ("seconds", int_or_float()), ("value", int_or_float()), ("to_f", Ty::Float), ("to_s", Ty::Str),
+        ("zero?", Ty::Bool), ("positive?", Ty::Bool), ("negative?", Ty::Bool),
+        ("in_milliseconds", int_or_float()), ("in_seconds", int_or_float()),
+        ("in_minutes", Ty::Float), ("in_hours", Ty::Float), ("in_days", Ty::Float),
+        ("in_weeks", Ty::Float), ("in_months", Ty::Float), ("in_years", Ty::Float),
+        ("+", duration_ty()), ("-", duration_ty()), ("*", duration_ty()), ("-@", duration_ty()),
+        ("/", Ty::Untyped),
         ("==", Ty::Bool), ("<", Ty::Bool), ("<=", Ty::Bool), (">", Ty::Bool), (">=", Ty::Bool),
         // Integer `<=>` answers nil for an incomparable operand; Duration
         // forwards there after unwrapping another Duration.

@@ -161,6 +161,75 @@ module ActiveSupport
       @seconds
     end
 
+    # Unit conversions matching ActiveSupport::Duration#in_*.
+    def in_milliseconds
+      @seconds * 1000
+    end
+
+    def in_seconds
+      @seconds
+    end
+
+    def in_minutes
+      @seconds / SECONDS_PER_MINUTE.to_f
+    end
+
+    def in_hours
+      @seconds / SECONDS_PER_HOUR.to_f
+    end
+
+    def in_days
+      @seconds / SECONDS_PER_DAY.to_f
+    end
+
+    def in_weeks
+      @seconds / SECONDS_PER_WEEK.to_f
+    end
+
+    def in_months
+      @seconds / SECONDS_PER_MONTH.to_f
+    end
+
+    def in_years
+      @seconds / SECONDS_PER_YEAR.to_f
+    end
+
+    def self.value_of(other)
+      if other.is_a?(Duration)
+        other.seconds
+      elsif other.is_a?(Integer) || other.is_a?(Float)
+        other
+      else
+        raise TypeError, "#{other.class} can't be coerced into ActiveSupport::Duration"
+      end
+    end
+
+    # Arithmetic with a number or another duration, mirroring the Ruby overlay
+    # (`1.hour + 15`, `7.seconds - 0.5`, `1.hour / 30.minutes`).
+    def +(other)
+      Duration.new(@seconds + Duration.value_of(other))
+    end
+
+    def -(other)
+      Duration.new(@seconds - Duration.value_of(other))
+    end
+
+    def *(other)
+      Duration.new(@seconds * Duration.value_of(other))
+    end
+
+    def /(other)
+      if other.is_a?(Duration)
+        @seconds / other.seconds
+      else
+        Duration.new(@seconds / Duration.value_of(other))
+      end
+    end
+
+    def -@
+      Duration.new(-@seconds)
+    end
+
     # Rails parity, the overlay's rule: a Duration IS its seconds count
     # for equality, so `assert_equal 1.year, response.cache_control
     # [:max_age].to_i` (campfire's QR code test) holds against an

@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use super::EmittedFile;
 use crate::App;
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
+use crate::expr::{Expr, ExprNode};
 use crate::lower::controller::body::FormatBreadth;
 
 /// Canonical spinel test bootstrap. Single source of truth for what
@@ -832,9 +833,394 @@ pub fn emit_lowered_views(app: &App) -> Vec<EmittedFile> {
         .zip(lcs.iter())
         .flat_map(|(v, lc)| {
             let out_path = view_output_path(&crate::lower::view::view_output_stem(v));
-            library::emit_library_class_pair(lc, app, out_path)
+            emit_view_pair(lc, app, out_path)
         })
         .collect()
+}
+
+/// Emit a view's `.rb`/`.rbs` pair with frozen static template strings.
+///
+/// When every string literal in the lowered view is proven safe (static
+/// HTML/JSON chunks, compiler-synthesized strings, literals from sources that
+/// already enable `# frozen_string_literal: true`, or arguments to proven
+/// read-only runtime/stdlib helpers), emit `# frozen_string_literal: true` on
+/// the `.rb` file so CRuby compiles bare literals to `putobject` with zero
+/// per-request allocations.
+///
+/// When a non-frozen template contains user string literals that can escape
+/// through variables, containers (`["a"].first << "b"`, `%w[a b]`, `{ k: "a" }`),
+/// or arbitrary calls, omit the file-wide pragma so user expressions keep exact
+/// Rails/Erubi mutable-literal semantics, and freeze only the proven-safe static
+/// chunks and helper literals with `.freeze` (zero-allocation `opt_str_freeze`).
+fn emit_view_pair(lc: &LibraryClass, app: &App, out_path: PathBuf) -> Vec<EmittedFile> {
+    let (frozen_lc, has_escaping) = analyze_and_freeze_safe_view_literals(lc, app);
+    let emit_lc = if has_escaping { &frozen_lc } else { lc };
+    let mut pair = library::emit_library_class_pair(emit_lc, app, out_path);
+    if !has_escaping {
+        for file in &mut pair {
+            if file.path.extension().and_then(|e| e.to_str()) == Some("rb") {
+                file.content.insert_str(0, "# frozen_string_literal: true\n");
+            }
+        }
+    }
+    pair
+}
+
+fn analyze_and_freeze_safe_view_literals(lc: &LibraryClass, app: &App) -> (LibraryClass, bool) {
+    let mut lc = lc.clone();
+    let mut has_escaping = false;
+    let mut frozen_cache = crate::det::HashMap::default();
+    for m in &mut lc.methods {
+        for p in &mut m.params {
+            if let Some(d) = &mut p.default {
+                visit_view_literals(d, app, false, &mut has_escaping, &mut frozen_cache);
+            }
+        }
+        visit_view_literals(&mut m.body, app, false, &mut has_escaping, &mut frozen_cache);
+    }
+    for init in &mut lc.class_ivar_initializers {
+        visit_view_literals(init, app, false, &mut has_escaping, &mut frozen_cache);
+    }
+    for call in &mut lc.unknown_calls {
+        visit_view_literals(call, app, false, &mut has_escaping, &mut frozen_cache);
+    }
+    for cd in &mut lc.conditional_definitions {
+        visit_view_literals_in_cond_defs(cd, app, &mut has_escaping, &mut frozen_cache);
+    }
+    for (name, val) in &mut lc.constants {
+        if !name.as_str().starts_with("HOISTED_") {
+            visit_view_literals(val, app, false, &mut has_escaping, &mut frozen_cache);
+        }
+    }
+    (lc, has_escaping)
+}
+
+fn visit_view_literals_in_cond_defs(
+    cd: &mut crate::dialect::ConditionalDefinitions,
+    app: &App,
+    has_escaping: &mut bool,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
+) {
+    for arm in &mut cd.arms {
+        if let Some(cond) = &mut arm.condition {
+            visit_view_literals(cond, app, false, has_escaping, frozen_cache);
+        }
+        for stmt in &mut arm.statements {
+            visit_view_literals(stmt, app, false, has_escaping, frozen_cache);
+        }
+        for nested in &mut arm.nested {
+            visit_view_literals_in_cond_defs(nested, app, has_escaping, frozen_cache);
+        }
+    }
+}
+
+/// Only plain Ruby view sources (`.jbuilder`, `.rb`, `.ruby`) honor a leading
+/// `# frozen_string_literal: true` magic comment. Text templates (`.erb`,
+/// `.haml`, `.slim`, etc.) render a leading `# frozen_string_literal: true`
+/// line as output rather than a Ruby directive.
+fn is_ruby_view_source_path(path: &str) -> bool {
+    path.ends_with(".jbuilder") || path.ends_with(".rb") || path.ends_with(".ruby")
+}
+
+fn source_freezes_literals(
+    app: &App,
+    file: crate::span::FileId,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
+) -> bool {
+    if let Some(&cached) = frozen_cache.get(&file) {
+        return cached;
+    }
+    let freezes = (file.0 as usize)
+        .checked_sub(1)
+        .and_then(|i| app.sources.get(i))
+        .is_some_and(|f| {
+            if !is_ruby_view_source_path(&f.path) {
+                return false;
+            }
+            ruby_prism::parse(f.text.as_bytes()).frozen_string_literals()
+        });
+    frozen_cache.insert(file, freezes);
+    freezes
+}
+
+fn recv_const_path_is(recv: &Option<Expr>, expected: &[&str]) -> bool {
+    let Some(r) = recv else { return false };
+    let ExprNode::Const { path } = &*r.node else { return false };
+    let segs = if path.first().is_some_and(|s| s.as_str().is_empty()) {
+        &path[1..]
+    } else {
+        &path[..]
+    };
+    segs.len() == expected.len() && segs.iter().zip(expected).all(|(a, b)| a.as_str() == *b)
+}
+
+fn is_safe_view_helper_method(method: &str) -> bool {
+    matches!(
+        method,
+        "html_escape"
+            | "h"
+            | "erb_url_encode"
+            | "escape_segment"
+            | "url_encode"
+            | "builder_text"
+            | "builder_attr"
+            | "raw"
+            | "safe_join"
+            | "pluralize"
+            | "number_to_human_size"
+            | "number_with_delimiter"
+            | "number_with_precision"
+            | "number_to_currency"
+            | "number_to_percentage"
+            | "time_ago_in_words"
+            | "distance_of_time_in_words"
+            | "truncate"
+            | "simple_format"
+            | "dom_id"
+            | "dom_class"
+            | "tag_open"
+            | "tag_content"
+            | "void_tag"
+            | "content_tag"
+            | "tag_attr"
+            | "link_to"
+            | "link_to_if"
+            | "link_to_unless"
+            | "link_to_raw"
+            | "mail_to"
+            | "button_to"
+            | "image_tag"
+            | "stylesheet_link_tag"
+            | "javascript_include_tag"
+            | "asset_path"
+            | "asset_url"
+            | "stylesheet_href"
+    )
+}
+
+fn is_options_hash_view_helper(method: &str) -> bool {
+    matches!(
+        method,
+        "tag_open"
+            | "tag_content"
+            | "void_tag"
+            | "content_tag"
+            | "link_to"
+            | "link_to_if"
+            | "link_to_unless"
+            | "link_to_raw"
+            | "mail_to"
+            | "button_to"
+            | "image_tag"
+            | "stylesheet_link_tag"
+            | "javascript_include_tag"
+            | "simple_format"
+            | "truncate"
+    )
+}
+
+fn wrap_literal_freeze(expr: &mut Expr) {
+    let span = expr.span;
+    let ty = expr.ty.clone();
+    let placeholder = Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil });
+    let lit = std::mem::replace(expr, placeholder);
+    let mut frozen = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(lit),
+            method: crate::Symbol::from("freeze"),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        },
+    );
+    frozen.ty = ty;
+    *expr = frozen;
+}
+
+fn visit_safe_helper_arg(
+    arg: &mut Expr,
+    app: &App,
+    allow_options_hash: bool,
+    has_escaping: &mut bool,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
+) {
+    if allow_options_hash && let ExprNode::Hash { entries, .. } = &mut *arg.node {
+        for (k, v) in entries {
+            if !matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
+                visit_view_literals(k, app, false, has_escaping, frozen_cache);
+            }
+            visit_safe_helper_arg(v, app, true, has_escaping, frozen_cache);
+        }
+        return;
+    }
+    visit_view_literals(arg, app, true, has_escaping, frozen_cache);
+}
+
+fn visit_pattern_literals(
+    pattern: &mut crate::expr::Pattern,
+    app: &App,
+    has_escaping: &mut bool,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
+) {
+    match pattern {
+        crate::expr::Pattern::Wildcard
+        | crate::expr::Pattern::Bind { .. }
+        | crate::expr::Pattern::Lit { .. } => {}
+        crate::expr::Pattern::Array { elems, .. } => {
+            for e in elems {
+                visit_pattern_literals(e, app, has_escaping, frozen_cache);
+            }
+        }
+        crate::expr::Pattern::Record { fields, .. } => {
+            for (_, p) in fields {
+                visit_pattern_literals(p, app, has_escaping, frozen_cache);
+            }
+        }
+        crate::expr::Pattern::Expr { expr } => {
+            visit_view_literals(expr, app, false, has_escaping, frozen_cache);
+        }
+    }
+}
+
+/// Walk a view expression tree in a single pass:
+/// - Proven-safe `Literal::Str` nodes (`safe_context`, synthetic spans, or
+///   Ruby sources with a real `# frozen_string_literal: true` magic comment)
+///   are wrapped in `.freeze` so the fallback non-pragma file still gets
+///   zero-allocation `opt_str_freeze`.
+/// - Any non-frozen `Literal::Str` outside a proven-safe position sets
+///   `*has_escaping = true` and is left untouched.
+fn visit_view_literals(
+    expr: &mut Expr,
+    app: &App,
+    safe_context: bool,
+    has_escaping: &mut bool,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
+) {
+    if matches!(&*expr.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
+        if expr.decisions & crate::expr::SOURCE_FILE_PATH != 0 {
+            return;
+        }
+        if expr.hint() == &Some(crate::expr::IrHint::MutableStringLiteral) {
+            return;
+        }
+        if safe_context
+            || expr.span.is_synthetic()
+            || source_freezes_literals(app, expr.span.file, frozen_cache)
+        {
+            wrap_literal_freeze(expr);
+        } else {
+            *has_escaping = true;
+        }
+        return;
+    }
+
+    if expr.hint() == &Some(crate::expr::IrHint::StringBuilderAppend)
+        && let ExprNode::Send { recv, args, block, .. } = &mut *expr.node
+    {
+        if let Some(r) = recv {
+            visit_view_literals(r, app, false, has_escaping, frozen_cache);
+        }
+        for arg in args {
+            visit_view_literals(arg, app, true, has_escaping, frozen_cache);
+        }
+        if let Some(b) = block {
+            visit_view_literals(b, app, false, has_escaping, frozen_cache);
+        }
+        return;
+    }
+
+    match &mut *expr.node {
+        ExprNode::Defined { .. } => {}
+        ExprNode::Hash { entries, .. } => {
+            for (k, v) in entries {
+                // Ruby freezes bare String hash keys even without `frozen_string_literal: true`.
+                if !matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
+                    visit_view_literals(k, app, false, has_escaping, frozen_cache);
+                }
+                visit_view_literals(v, app, false, has_escaping, frozen_cache);
+            }
+        }
+        ExprNode::StringInterp { parts } => {
+            for part in parts {
+                if let crate::expr::InterpPart::Expr { expr: inner } = part
+                    && !matches!(&*inner.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } })
+                {
+                    visit_view_literals(inner, app, false, has_escaping, frozen_cache);
+                }
+            }
+        }
+        ExprNode::Seq { exprs } => {
+            let last = exprs.len().saturating_sub(1);
+            for (i, stmt) in exprs.iter_mut().enumerate() {
+                if i == last {
+                    visit_view_literals(stmt, app, safe_context, has_escaping, frozen_cache);
+                } else if !matches!(&*stmt.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
+                    visit_view_literals(stmt, app, false, has_escaping, frozen_cache);
+                }
+            }
+        }
+        ExprNode::If { cond, then_branch, else_branch } => {
+            visit_view_literals(cond, app, false, has_escaping, frozen_cache);
+            visit_view_literals(then_branch, app, safe_context, has_escaping, frozen_cache);
+            visit_view_literals(else_branch, app, safe_context, has_escaping, frozen_cache);
+        }
+        ExprNode::BoolOp { left, right, .. } => {
+            visit_view_literals(left, app, safe_context, has_escaping, frozen_cache);
+            visit_view_literals(right, app, safe_context, has_escaping, frozen_cache);
+        }
+        ExprNode::Case { scrutinee, arms } => {
+            visit_view_literals(scrutinee, app, false, has_escaping, frozen_cache);
+            for arm in arms {
+                visit_pattern_literals(&mut arm.pattern, app, has_escaping, frozen_cache);
+                if let Some(g) = arm.guard.as_mut() {
+                    visit_view_literals(g, app, false, has_escaping, frozen_cache);
+                }
+                visit_view_literals(&mut arm.body, app, safe_context, has_escaping, frozen_cache);
+            }
+        }
+        ExprNode::Send { recv, method, args, block, .. } => {
+            let m = method.as_str();
+            let is_view_helper = safe_context
+                && recv_const_path_is(recv, &["ActionView", "ViewHelpers"])
+                && is_safe_view_helper_method(m);
+            let is_inflector = safe_context
+                && recv_const_path_is(recv, &["Inflector"])
+                && matches!(m, "pluralize" | "pluralize_formatted" | "singularize");
+            let is_file_path = recv_const_path_is(recv, &["File"])
+                && matches!(m, "basename" | "extname" | "dirname" | "join");
+            let is_instrumentation = recv_const_path_is(recv, &["ActiveSupport", "Notifications"])
+                && m == "render_finish";
+            let is_route_or_json = recv_const_path_is(recv, &["RouteHelpers"])
+                || recv_const_path_is(recv, &["JsonBuilder"]);
+
+            if is_view_helper || is_inflector || is_file_path || is_instrumentation || is_route_or_json {
+                let allow_opts = recv_const_path_is(recv, &["RouteHelpers"])
+                    || (is_view_helper && is_options_hash_view_helper(m));
+                for arg in args {
+                    visit_safe_helper_arg(arg, app, allow_opts, has_escaping, frozen_cache);
+                }
+                if let Some(b) = block {
+                    visit_view_literals(b, app, false, has_escaping, frozen_cache);
+                }
+                return;
+            }
+
+            if let Some(r) = recv {
+                visit_view_literals(r, app, false, has_escaping, frozen_cache);
+            }
+            for arg in args {
+                visit_view_literals(arg, app, false, has_escaping, frozen_cache);
+            }
+            if let Some(b) = block {
+                visit_view_literals(b, app, false, has_escaping, frozen_cache);
+            }
+        }
+        _ => {
+            expr.node
+                .for_each_child_mut(&mut |c| visit_view_literals(c, app, false, has_escaping, frozen_cache));
+        }
+    }
 }
 
 /// The html view classes `emit_lowered_views` writes, paired with their
@@ -963,7 +1349,7 @@ fn emit_jbuilder_view_files(
         .zip(lcs.iter())
         .flat_map(|(v, lc)| {
             let out_path = jbuilder_view_output_path(v.name.as_str());
-            library::emit_library_class_pair(lc, app, out_path)
+            emit_view_pair(lc, app, out_path)
         })
         .collect()
 }
@@ -1012,7 +1398,7 @@ pub(crate) fn emit_lowered_views_and_jbuilder(app: &App) -> Vec<EmittedFile> {
         .zip(html_lcs.iter())
         .flat_map(|(v, lc)| {
             let out_path = view_output_path(&crate::lower::view::view_output_stem(v));
-            library::emit_library_class_pair(lc, app, out_path)
+            emit_view_pair(lc, app, out_path)
         })
         .collect();
     files.extend(emit_jbuilder_view_files(&jbuilder_views, &jbuilder_lcs, app));

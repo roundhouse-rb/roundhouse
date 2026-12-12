@@ -1405,6 +1405,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     for parser in ["URI::RFC2396_Parser", "URI::RFC3986_Parser"] {
         register_stdlib_class(classes, parser, &[], &[("escape", Ty::Str), ("unescape", Ty::Str)]);
     }
+    // `extract` answers the URLs found in a string, as Strings; the block form is typed in
+    // `body/send.rs`. RFC3986_Parser's `extract` is an obsolete shim over this one, so it is left out.
+    classes.entry(ClassId(Symbol::from("URI::RFC2396_Parser"))).or_default().instance_methods
+        .insert(Symbol::from("extract"), Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
     // A guard narrows the gradual parse result to this ancestry, and `URI(x)` (Kernel#URI) answers it. Every
     // component can be nil: relative/opaque URIs omit components, and public writers can clear even HTTP's
     // default port and path. Only readers spinel's `packages/uri` defines too are listed, so a typed call has a

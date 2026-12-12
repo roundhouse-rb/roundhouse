@@ -88,6 +88,17 @@ pub struct EachValidatorCall {
     pub kept: Vec<String>,
 }
 
+/// Original unspecialized body of a class-method `Class.new(self)` factory or
+/// specialized base instance method, saved during `ingest::class_new_factory`
+/// and restored on dynamic targets (Ruby/JRuby) during post-analyze lowering.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClassMethodFactoryFallback {
+    pub base: ClassId,
+    pub method: Symbol,
+    pub receiver: crate::dialect::MethodReceiver,
+    pub original_body: crate::expr::Expr,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct App {
     pub schema_version: u32,
@@ -768,6 +779,16 @@ pub struct App {
     /// synthesized methods at lowering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphql_signatures: Vec<(ClassId, Symbol)>,
+    /// Original unspecialized bodies replaced by `NotImplementedError`
+    /// fallbacks during `ingest::class_new_factory`, restored during
+    /// post-analyze lowering on targets that execute them dynamically
+    /// (Ruby / JRuby).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_method_factory_fallbacks: Vec<ClassMethodFactoryFallback>,
+    /// Base `def self.<attr>; nil; end` stubs synthesized only on AOT targets
+    /// where `self.class.<attr>` needs a concrete base dispatch entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_method_factory_aot_attrs: Vec<(ClassId, Symbol, crate::span::Span)>,
     /// Provenance for concern METHODS spliced into a controller:
     /// controller → (method name → the module it was cut from).
     /// `splice_concerns_into_controllers` copies a concern's methods
@@ -1600,6 +1621,8 @@ impl App {
             unguarded_included_hooks: Default::default(),
             graphql_types: Vec::new(),
             graphql_signatures: Vec::new(),
+            class_method_factory_fallbacks: Vec::new(),
+            class_method_factory_aot_attrs: Vec::new(),
             concern_spliced_actions: HashMap::default(),
             unreachable_views: BTreeSet::new(),
             pagy: PagyConfig::default(),

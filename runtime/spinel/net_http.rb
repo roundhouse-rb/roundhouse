@@ -115,7 +115,7 @@ module Net
         open_timeout = HTTP.timeout_seconds(opt[:open_timeout], open_timeout)
         read_timeout = HTTP.timeout_seconds(opt[:read_timeout], read_timeout)
       end
-      http = HTTP.new(address, port.nil? ? (use_ssl ? 443 : 80) : port)
+      http = new(address, port.nil? ? (use_ssl ? 443 : 80) : port)
       http.use_ssl = use_ssl
       http.ipaddr = ipaddr.to_s
       http.open_timeout = open_timeout

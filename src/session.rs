@@ -143,6 +143,9 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     if target != crate::build_target::BuildTarget::Ruby {
         crate::lower::ractor_shareable::lower(app);
     }
+    if !matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby) {
+        crate::ingest::class_new_factory::install_aot_base_attrs(app);
+    }
     if target.stores_array_columns() {
         crate::lower::array_columns::store_arrays(app);
     }

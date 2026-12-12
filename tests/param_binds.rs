@@ -220,10 +220,11 @@ fn run_script(dir: &std::path::Path, script: &str, native: bool) {
     println!("gate tree: {}", dir.display());
     if native {
         let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
-        let Some(mark) = emit_and_run::native_unseen(dir, &compiler) else {
+        let (seen, mark) = emit_and_run::native_seen(dir, &compiler);
+        if seen {
             println!("the same program already passed natively");
             return;
-        };
+        }
         let mut command = Command::new(compiler);
         command
             .args(["bind_gate.rb", "-o", "bind_gate"])
@@ -239,7 +240,9 @@ fn run_script(dir: &std::path::Path, script: &str, native: bool) {
                 // a caller's value of 1 would deadlock our four-lease barrier.
                 .env("DATABASE_POOL_SIZE", "4"),
         );
-        std::fs::write(mark, "").unwrap();
+        if let Some(mark) = mark {
+            std::fs::write(mark, "").unwrap();
+        }
     } else {
         success(emit_and_run::ruby().arg("bind_gate.rb").current_dir(dir));
     }

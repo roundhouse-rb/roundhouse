@@ -872,11 +872,12 @@ fn remove_scratch(emitted: &Path) {
 }
 
 /// `ruby`, with the prerequisite checked once and named on failure.
-/// Run a native build of `dir` once per identical program: `Some(mark)` to write once `dir` passed, `None` when an
-/// identical tree already did under the same compiler (a mode whose emit is the default's, `ROUNDHOUSE_PARAM_BINDS=1`
-/// on Spinel). The key is every file under `dir`, by path and content, and the compiler's path, size and time.
+/// Run a native build of `dir` once per identical program: whether an identical tree already passed under the same
+/// compiler (a mode whose emit is the default's, `ROUNDHOUSE_PARAM_BINDS=1` on Spinel), and the mark to write once
+/// `dir` passes, `None` where no key can be made. The key is every file under `dir`, by path and content, and the
+/// compiler's resolved path, size and time.
 #[allow(dead_code)]
-pub fn native_unseen(dir: &Path, compiler: &str) -> Option<PathBuf> {
+pub fn native_seen(dir: &Path, compiler: &str) -> (bool, Option<PathBuf>) {
     use std::hash::{Hash, Hasher};
     fn walk(root: &Path, at: &Path, h: &mut std::collections::hash_map::DefaultHasher) {
         let mut entries: Vec<_> = std::fs::read_dir(at).map(|d| d.filter_map(|e| e.ok()).collect()).unwrap_or_default();
@@ -891,19 +892,26 @@ pub fn native_unseen(dir: &Path, compiler: &str) -> Option<PathBuf> {
             }
         }
     }
+    // Not through a shell: a path with a space in it would resolve to nothing, the same key for every such compiler.
+    let resolved = if compiler.contains('/') {
+        Some(PathBuf::from(compiler))
+    } else {
+        std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(compiler)).find(|c| c.is_file()))
+    };
+    let Some(meta) = resolved.as_ref().and_then(|r| std::fs::metadata(r).ok()) else {
+        return (false, None);
+    };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     walk(dir, dir, &mut h);
-    let which = Command::new("sh").args(["-c", &format!("command -v {compiler}")]).output().ok();
-    let resolved = which.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     resolved.hash(&mut h);
-    if let Ok(meta) = std::fs::metadata(&resolved) {
-        meta.len().hash(&mut h);
-        meta.modified().ok().hash(&mut h);
-    }
+    meta.len().hash(&mut h);
+    meta.modified().ok().hash(&mut h);
     let marks = std::env::temp_dir().join("roundhouse-native-passed");
-    std::fs::create_dir_all(&marks).ok()?;
+    if std::fs::create_dir_all(&marks).is_err() {
+        return (false, None);
+    }
     let mark = marks.join(format!("{:016x}", h.finish()));
-    (!mark.exists()).then_some(mark)
+    (mark.exists(), Some(mark))
 }
 
 pub fn ruby() -> Command {

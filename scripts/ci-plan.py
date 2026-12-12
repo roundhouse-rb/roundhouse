@@ -77,6 +77,7 @@ JRUBY_BIND_INPUTS = {
     "tests/param_binds_nil.rb",
     "tests/param_binds_values.rs",
     "tests/param_binds_values.rb",
+    "tests/support/param_binds_apps.rs",
     "tests/param_binds_cleanup.rs",
     "tests/param_binds_cleanup.rb",
     "runtime/spinel/test/statement_cache_cases.rb",

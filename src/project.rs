@@ -3600,10 +3600,15 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
     let carried = crate::gems::native_extension_gem_namespaces(app);
     let unknown: crate::det::HashSet<&str> = census
         .unknown()
-        .filter(|gem| !lock.is_from_git(&gem.name) && !app.extensions.is_rails_dependent(&gem.name))
-        .filter(|gem| !carried.contains(&crate::gems::namespace_of(&gem.name)))
-        .filter(|gem| !app.extension_gems.contains(&gem.name))
         .map(|gem| gem.name.as_str())
+        .chain(
+            lock.direct_and_in_repo_dependencies()
+                .into_iter()
+                .filter(|dep| !lock.is_in_repo(dep) && !lock.is_source(dep) && matches!(crate::gems::fate_of(dep), crate::gems::GemFate::Unknown)),
+        )
+        .filter(|gem| !lock.is_from_git(gem) && !app.extensions.is_rails_dependent(gem))
+        .filter(|gem| !carried.contains(&crate::gems::namespace_of(gem)))
+        .filter(|gem| !app.extension_gems.iter().any(|e| e == *gem))
         .collect();
     if unknown.is_empty() {
         return;
@@ -13876,18 +13881,43 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
     for class in app.gem_middlewares.iter().chain(&app.app_outermost_middlewares) {
         owned.extend(ownership.owners(class).into_iter().map(str::to_string));
     }
-    // Not only direct gems: a gem compiled from source no longer requires its own dependencies, so the real ones it names come in here (fugit's raabro and et-orbi).
+    // Not only direct gems: a gem compiled from source — or an in-repo PATH
+    // engine whose code compiles directly into the app tree — no longer loads
+    // its own gemspec, so the real unknown gems it names come in here (fugit's
+    // raabro and et-orbi, or an engine's direct gemspec dependency).
+    // Keep engine dependencies separate from `source_deps`: the eager
+    // bare-name require fallback below applies only to source-gem deps, not
+    // engine deps like `rubyzip` whose entry file (`zip.rb`) differs from the
+    // gem name.
+    let mut seen_source: crate::det::HashSet<&str> = crate::det::HashSet::default();
     let source_deps: Vec<crate::gems::GemEntry> = lock
         .source
         .iter()
         .flat_map(|g| lock.spec_deps.get(g).into_iter().flatten())
-        .filter(|dep| !lock.source.contains(dep) && !census.gems.iter().any(|g| &g.name == *dep))
+        .map(String::as_str)
+        .filter(|dep| !lock.is_in_repo(dep) && !lock.is_source(dep) && !census.gems.iter().any(|g| g.name == *dep))
         .filter(|dep| matches!(crate::gems::fate_of(dep), crate::gems::GemFate::Unknown))
-        .map(|dep| crate::gems::GemEntry { name: dep.clone(), version: lock.version_of(dep).map(str::to_string), fate: crate::gems::GemFate::Unknown })
+        .filter(|dep| seen_source.insert(*dep))
+        .map(|dep| crate::gems::GemEntry { name: dep.to_string(), version: lock.version_of(dep).map(str::to_string), fate: crate::gems::GemFate::Unknown })
+        .collect();
+    let mut seen_engine: crate::det::HashSet<&str> = crate::det::HashSet::default();
+    let engine_deps: Vec<crate::gems::GemEntry> = lock
+        .direct_and_in_repo_dependencies()
+        .into_iter()
+        .filter(|dep| {
+            !lock.is_in_repo(dep)
+                && !lock.is_source(dep)
+                && !census.gems.iter().any(|g| g.name == *dep)
+                && !source_deps.iter().any(|g| g.name == *dep)
+        })
+        .filter(|dep| matches!(crate::gems::fate_of(dep), crate::gems::GemFate::Unknown))
+        .filter(|dep| seen_engine.insert(*dep))
+        .map(|dep| crate::gems::GemEntry { name: dep.to_string(), version: lock.version_of(dep).map(str::to_string), fate: crate::gems::GemFate::Unknown })
         .collect();
     let candidates: Vec<_> = census
         .unknown()
         .chain(source_deps.iter())
+        .chain(engine_deps.iter())
         .filter(|gem| {
             // Fail-closed: a GIT-sourced unknown must not be rewritten as a
             // rubygems.org name/version pin.
@@ -13980,8 +14010,12 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
             "\n# Required by emitted application constants.\n{pinned}\n"
         ));
     }
-    // Not only the gems the app names: a real gem can load a bundled one the app's own Gemfile lists for it (lobsters' rexml for svg-graph).
-    for dep in lock.dependencies.iter().filter(|dep| crate::gems::fate_of(dep) == crate::gems::GemFate::Stdlib) {
+    // Not only the gems the app names: a real gem or in-repo engine can load a bundled one the Gemfile or engine gemspec lists for it (lobsters' rexml for svg-graph).
+    for dep in lock
+        .direct_and_in_repo_dependencies()
+        .into_iter()
+        .filter(|dep| crate::gems::fate_of(dep) == crate::gems::GemFate::Stdlib)
+    {
         if !gemfile.contains(&format!("gem {dep:?}")) {
             gemfile.push_str(&format!("gem {dep:?}\n"));
         }

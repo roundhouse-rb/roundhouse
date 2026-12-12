@@ -3731,6 +3731,22 @@ fn owner_repeats_safely(owner: &Expr) -> bool {
     matches!(&*owner.node, ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef)
 }
 
+/// Does evaluating `value` run no code: a local or block parameter, an
+/// ivar, a constant, or `x.merge(y)` of those? The value form of a
+/// has_many constructor moves the owner read AFTER its argument
+/// (`Target.create!(attrs.merge(fk: owner.id))`), where Ruby reads the
+/// owner first. An argument that runs code could reassign the owner in
+/// between, so only these keep the order unobservable.
+fn evaluates_without_effects(value: &Expr) -> bool {
+    match &*value.node {
+        ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } => true,
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if method.as_str() == "merge" => {
+            matches!(args.as_slice(), [arg] if evaluates_without_effects(arg)) && evaluates_without_effects(recv)
+        }
+        _ => false,
+    }
+}
+
 /// Association resolution for the seed arm: `(target, fk, <owner>.id)`,
 /// from the owner's stamped type, else the owner's NAME, else the assoc
 /// name when it is a unique has_many across models.
@@ -5762,6 +5778,11 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                     | ExprNode::Splat { .. }
                                     | ExprNode::KeywordSplat { .. } => None,
                                     _ if ctx.controller_body => None,
+                                    // The owner is read after the value
+                                    // here, before it in Ruby: only a
+                                    // value that runs no code keeps the
+                                    // two orders alike.
+                                    _ if !evaluates_without_effects(&args[0]) => None,
                                     _ if !matches!(
                                         args[0].ty,
                                         None

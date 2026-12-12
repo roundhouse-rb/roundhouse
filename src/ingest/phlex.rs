@@ -98,7 +98,7 @@ const REF_ATTRIBUTES_3: &[&str] = &[
 
 /// The synthesized `Phlex::SGML` and `Phlex::HTML`: what a rewritten
 /// component calls, in plain Ruby.
-const BASE: &str = r#"module Phlex
+const BASE: &str = r##"module Phlex
   class SGML
     def call
       __phlex_render__(String.new)
@@ -136,12 +136,341 @@ const BASE: &str = r#"module Phlex
       end
       nil
     end
+
+    # An attribute whose value is known only at run time: its name, and
+    # whether it is a reference, were checked while rewriting.
+    # `reference`: 0 none, 1 a reference, 2 a list of references, 3 `data`.
+    def __phlex_attr__(name, value, reference)
+      return nil unless value
+      checked = reference == 1 || reference == 2
+      if checked && value.is_a?(Hash)
+        raise ArgumentError, "Invalid attribute value for #{name}: #{value.inspect}."
+      end
+      text = __phlex_attr_value__(name, value)
+      if text.nil?
+        if checked && !value.is_a?(Hash)
+          raise ArgumentError, "Invalid attribute value for #{name}: #{value.inspect}."
+        end
+        return nil
+      end
+      if text == true
+        @__phlex_out << " " << name
+        return nil
+      end
+      if reference > 0 && __phlex_unsafe_reference__(text, reference == 2)
+        return nil
+      end
+      @__phlex_out << " " << name << "=\"" << text << "\""
+      nil
+    end
+
+    # The serialized value: a String, true, or nil when there is nothing
+    # more to write (a Hash written as nested attributes, empty tokens).
+    def __phlex_attr_value__(name, value)
+      if value == true
+        true
+      elsif value.is_a?(String)
+        __phlex_attr_escape__(value)
+      elsif value.is_a?(Symbol)
+        __phlex_attr_escape__(value.to_s.tr("_", "-"))
+      elsif value.is_a?(Integer) || value.is_a?(Float)
+        value.to_s
+      elsif value.is_a?(Hash)
+        __phlex_nested__(value, name + "-")
+        nil
+      elsif value.is_a?(Array)
+        __phlex_tokens__(value)
+      elsif value.is_a?(Time)
+        value.respond_to?(:iso8601) ? value.iso8601 : value.strftime("%Y-%m-%dT%H:%M:%S%:z")
+      elsif value.respond_to?(:iso8601)
+        value.iso8601
+      elsif value.respond_to?(:to_h)
+        __phlex_nested__(value.to_h, name + "-")
+        nil
+      else
+        raise ArgumentError, "Invalid attribute value for #{name}: #{value.inspect}."
+      end
+    end
+
+    def __phlex_nested__(hash, base)
+      hash.each do |key, value|
+        next unless value
+        if key == :_
+          prefix = base.end_with?("-") ? base[0, base.length - 1] : base
+          name = ""
+        else
+          if key.is_a?(Symbol)
+            name = key.to_s.tr("_", "-")
+          elsif key.is_a?(String)
+            name = key
+          else
+            raise ArgumentError, "Attribute keys should be Strings or Symbols"
+          end
+          if __phlex_unsafe_name__(name)
+            raise ArgumentError, "Unsafe attribute name detected: #{key}."
+          end
+          prefix = base
+        end
+        full = prefix + name
+        if value.is_a?(Hash)
+          __phlex_nested__(value, full + "-")
+        else
+          text = __phlex_nested_value__(full, value)
+          unless text.nil?
+            __PHLEX_NESTED_NAME_CHECK__
+            if text == true
+              @__phlex_out << " " << full
+            else
+              @__phlex_out << " " << full << "=\"" << text << "\""
+            end
+          end
+        end
+      end
+      nil
+    end
+
+    def __phlex_nested_value__(full, value)
+      if value == true
+        true
+      elsif value.is_a?(String)
+        __phlex_attr_escape__(value)
+      elsif value.is_a?(Symbol)
+        __phlex_attr_escape__(value.to_s.tr("_", "-"))
+      elsif value.is_a?(Integer) || value.is_a?(Float)
+        value.to_s
+      elsif value.is_a?(Array)
+        __phlex_tokens__(value)
+__PHLEX_NESTED_VALUE_MORE__
+      else
+        raise ArgumentError, "Invalid attribute value #{value.inspect}."
+      end
+    end
+
+    def __phlex_tokens__(items)
+      buffer = String.new
+      i = 0
+      while i < items.length
+        token = items[i]
+        text = nil
+        if token.is_a?(String)
+          text = token
+        elsif token.is_a?(Symbol)
+          text = token.to_s.tr("_", "-")
+        elsif token.is_a?(Integer) || token.is_a?(Float)
+          text = token.to_s
+        elsif token.is_a?(Array)
+          text = token.length > 0 ? __phlex_tokens__(token) : nil
+        elsif token.nil?
+          text = nil
+__PHLEX_FALSE_TOKEN__
+        else
+          raise ArgumentError, "Invalid token type: #{token.class}."
+        end
+        unless text.nil?
+          buffer << " " if __PHLEX_TOKEN_SEPARATE__
+          buffer << text
+        end
+        i += 1
+      end
+      return nil if buffer.empty?
+      __phlex_attr_escape__(buffer)
+    end
+
+    def __phlex_attr_escape__(text)
+      __PHLEX_ESCAPE__
+    end
+
+    # Phlex's `UNSAFE_ATTRIBUTE_NAME_CHARS`.
+    def __phlex_unsafe_name__(name)
+      name.each_char do |c|
+        return true if c == "<" || c == ">" || c == "&" || c == "\"" || c == "'" || c == "/" || c == "="
+        return true if c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\f" || c == "\v" || c == "\0"
+      end
+      false
+    end
+
+    # Whether a reference's escaped value decodes to `javascript:`, as
+    # Phlex decodes it: hexadecimal, decimal, then named references.
+    def __phlex_unsafe_reference__(value, list)
+      decoded = __phlex_decode_named__(__phlex_decode_numeric__(__phlex_decode_numeric__(value, 16), 10))
+      kept = String.new
+      decoded.downcase.each_char do |c|
+        kept << c if (c >= "a" && c <= "z") || c == ":"
+      end
+      list ? kept.include?("javascript:") : kept.start_with?("javascript:")
+    end
+
+    def __phlex_decode_numeric__(value, radix)
+      chars = value.chars
+      out = String.new
+      i = 0
+      while i < chars.length
+        start = -1
+        if chars[i] == "&" && i + 1 < chars.length && chars[i + 1] == "#"
+          if radix == 10
+            start = i + 2
+          elsif i + 2 < chars.length && (chars[i + 2] == "x" || chars[i + 2] == "X")
+            start = i + 3
+          end
+        end
+        if start >= 0
+          stop = start
+          number = 0
+          significant = 0
+          while stop < chars.length && __phlex_digit__(chars[stop], radix) >= 0
+            digit = __phlex_digit__(chars[stop], radix)
+            significant += 1 if significant > 0 || digit > 0
+            number = number * radix + digit if number <= 2147483647
+            stop += 1
+          end
+          if stop > start
+            out << __phlex_code_point__(number, significant, radix)
+            stop += 1 if stop < chars.length && chars[stop] == ";"
+            i = stop
+            next
+          end
+        end
+        out << chars[i]
+        i += 1
+      end
+      out
+    end
+
+    def __phlex_decode_named__(value)
+      chars = value.chars
+      out = String.new
+      i = 0
+      while i < chars.length
+        if chars[i] == "&" && i + 1 < chars.length && __phlex_letter__(chars[i + 1])
+          stop = i + 2
+          while stop < chars.length && (__phlex_letter__(chars[stop]) || __phlex_digit__(chars[stop], 10) >= 0)
+            stop += 1
+          end
+          if stop - i - 1 >= 2
+            name = chars[(i + 1)...stop].join.downcase
+            if name == "colon"
+              out << ":"
+            elsif name == "tab"
+              out << "\t"
+            elsif name == "newline"
+              out << "\n"
+__PHLEX_SEMI__
+            end
+            stop += 1 if stop < chars.length && chars[stop] == ";"
+            i = stop
+            next
+          end
+        end
+        out << chars[i]
+        i += 1
+      end
+      out
+    end
+
+    def __phlex_letter__(c)
+      (c >= "a" && c <= "z") || (c >= "A" && c <= "Z")
+    end
+
+    def __phlex_digit__(c, radix)
+      if c >= "0" && c <= "9"
+        c.ord - 48
+      elsif radix == 16 && c >= "a" && c <= "f"
+        c.ord - 87
+      elsif radix == 16 && c >= "A" && c <= "F"
+        c.ord - 55
+      else
+        -1
+      end
+    end
+
+    def __phlex_code_point__(number, significant, radix)
+__PHLEX_CODE_POINT__
+    end
+
+    # Only what the check keeps matters: ASCII, and the two characters
+    # whose lowercase is ASCII (U+0130, U+212A). Any other character is
+    # dropped by the check, so it stands in as U+FFFD.
+    def __phlex_char__(number)
+      if number < 128
+        number.chr
+      elsif number == 0x130
+        "i"
+      elsif number == 0x212A
+        "k"
+      else
+        "\u{FFFD}"
+      end
+    end
+__PHLEX_V3_HELPERS__
   end
 
   class HTML < Phlex::SGML
   end
 end
-"#;
+"##;
+
+/// The synthesized base for the locked Phlex version.
+fn base_source(v3: bool) -> String {
+    let pick = |two: &str, three: &str| if v3 { three.to_string() } else { two.to_string() };
+    BASE.replace(
+        "__PHLEX_NESTED_NAME_CHECK__",
+        &pick("nil", "__phlex_check_nested_name__(full)"),
+    )
+    .replace(
+        "__PHLEX_NESTED_VALUE_MORE__",
+        &pick(
+            "",
+            "      elsif value.is_a?(Time)\n        value.respond_to?(:iso8601) ? value.iso8601 : value.strftime(\"%Y-%m-%dT%H:%M:%S%:z\")\n      elsif value.respond_to?(:iso8601)\n        value.iso8601\n      elsif value.respond_to?(:to_h)\n        __phlex_nested__(value.to_h, full + \"-\")\n        nil",
+        ),
+    )
+    .replace("__PHLEX_FALSE_TOKEN__", &pick("", "        elsif token == false\n          text = nil"))
+    .replace("__PHLEX_TOKEN_SEPARATE__", &pick("i > 0", "!buffer.empty?"))
+    .replace(
+        "__PHLEX_ESCAPE__",
+        &pick(
+            "text.gsub(\"\\\"\", \"&quot;\")",
+            "text.gsub(\"\\\"\", \"&quot;\").gsub(\"<\", \"&lt;\").gsub(\">\", \"&gt;\")",
+        ),
+    )
+    .replace("__PHLEX_SEMI__", &pick("", "            elsif name == \"semi\"\n              out << \";\""))
+    .replace(
+        "__PHLEX_CODE_POINT__",
+        &pick(
+            "      return \"\" if number > 2147483647\n      if number > 0x10FFFF || (number >= 0xD800 && number <= 0xDFFF)\n        raise ArgumentError, \"invalid byte sequence in UTF-8\"\n      end\n      __phlex_char__(number)",
+            "      return \"\\u{FFFD}\" if significant > (radix == 16 ? 6 : 7)\n      return \"\\u{FFFD}\" if number > 0x10FFFF || (number >= 0xD800 && number <= 0xDFFF)\n      __phlex_char__(number)",
+        ),
+    )
+    .replace(
+        "__PHLEX_V3_HELPERS__",
+        &pick(
+        "",
+        r#"
+    # Phlex 3's `checked_nested_name`.
+    def __phlex_check_nested_name__(full)
+      lower = full.downcase
+      if ["srcdoc", "sandbox", "http-equiv"].include?(__phlex_normalize_name__(lower))
+        raise ArgumentError, "Unsafe attribute name detected: #{full}."
+      end
+      if full.include?(":")
+        local = __phlex_normalize_name__(lower[(lower.rindex(":") + 1)..])
+        if ["href", "src", "action", "formaction", "lowsrc", "dynsrc", "background", "ping", "xlinkhref", "to", "from", "by", "values"].include?(local)
+          raise ArgumentError, "Unsafe attribute name detected: #{full}."
+        end
+      end
+      nil
+    end
+
+    def __phlex_normalize_name__(name)
+      out = String.new
+      name.each_char do |c|
+        out << c if (c >= "a" && c <= "z") || c == "-"
+      end
+      out
+    end
+"#,
+    ),
+    )
+}
 
 /// The app's classes, a test file's own included: those join
 /// `library_classes` only later, for analysis.
@@ -320,7 +649,7 @@ pub(super) fn lower_components(app: &mut crate::App, sources: &[SourceFile]) -> 
     if rewritten.is_empty() {
         return Ok(());
     }
-    synthesize_base(app)?;
+    synthesize_base(app, v3)?;
     for class in &mut app.library_classes {
         if let Some(defs) = rewritten.get(&class.name) {
             splice(class, defs)?;
@@ -336,11 +665,12 @@ struct RewrittenDef {
     span: Span,
 }
 
-fn synthesize_base(app: &mut crate::App) -> IngestResult<()> {
+fn synthesize_base(app: &mut crate::App, v3: bool) -> IngestResult<()> {
     if app.library_classes.iter().any(|c| c.name.0.as_str() == LOWERED_ROOT) {
         return Ok(());
     }
-    let (parsed, diags) = super::prism::scope(|| super::ingest_library_classes(BASE.as_bytes(), "<phlex>"));
+    let source = base_source(v3);
+    let (parsed, diags) = super::prism::scope(|| super::ingest_library_classes(source.as_bytes(), "<phlex>"));
     let parsed = parsed?;
     if !diags.is_empty() || parsed.is_empty() {
         return Err(IngestError::Parse { file: "<phlex>".into(), message: format!("invalid Phlex base: {diags:?}") });
@@ -556,28 +886,27 @@ impl<'s> Rewriter<'s> {
             Call::Element | Call::Void => {
                 let void = VOID_ELEMENTS.contains(&name.as_str());
                 let attrs = match args.as_slice() {
-                    [] => String::new(),
+                    [] => Vec::new(),
                     [hash] if hash.as_keyword_hash_node().is_some() => {
                         let pairs = hash.as_keyword_hash_node().unwrap().elements();
                         self.attributes(pairs.iter().collect(), offset)?
                     }
                     _ => {
-                        return Err(self.fail(offset, &format!("`{name}` with arguments other than literal keyword attributes is not lowered yet")))
+                        return Err(self.fail(offset, &format!("`{name}` with arguments other than keyword attributes is not lowered yet")))
                     }
                 };
-                let open = format!("<{name}{attrs}>");
                 if void {
                     if block.is_some() {
                         return Err(self.fail(offset, &format!("`{name}` is a void element and takes no block")));
                     }
-                    return Ok(append(&open));
+                    return Ok(open_tag(&name, &attrs, ">"));
                 }
                 let close = format!("</{name}>");
                 match block {
-                    None => Ok(append(&format!("{open}{close}"))),
+                    None => Ok(open_tag(&name, &attrs, &format!(">{close}"))),
                     Some(block) => {
                         let content = self.content(&block, &name)?;
-                        Ok(format!("{}\n{content}{}", append(&open), append(&close)))
+                        Ok(format!("{}\n{content}{}", open_tag(&name, &attrs, ">"), append(&close)))
                     }
                 }
             }
@@ -687,20 +1016,60 @@ impl<'s> Rewriter<'s> {
     }
 
     /// Literal keyword attributes, serialized as Phlex does.
-    fn attributes(&self, pairs: Vec<ruby_prism::Node<'_>>, offset: usize) -> IngestResult<String> {
-        let mut out = String::new();
+    /// An element's keyword attributes: a literal value serialized now, any
+    /// other written by `__phlex_attr__` when the element renders.
+    fn attributes(&mut self, pairs: Vec<ruby_prism::Node<'_>>, offset: usize) -> IngestResult<Vec<Part>> {
+        let mut parts = Vec::new();
         for pair in pairs {
             let Some(assoc) = pair.as_assoc_node() else {
                 return Err(self.fail(offset, "a `**` splat in attributes is not lowered yet"));
             };
             let key = assoc.key();
             let raw_key = key_name(&key).ok_or_else(|| self.fail(offset, "an attribute key must be a literal Symbol or String"))?;
-            let value = literal(&assoc.value()).ok_or_else(|| {
-                self.fail(assoc.value().location().start_offset(), "an attribute value that is not a literal is not lowered yet")
-            })?;
-            self.attribute(&raw_key, &value, &mut out).map_err(|reason| self.fail(offset, &reason))?;
+            let value = assoc.value();
+            match literal(&value) {
+                Some(literal) => {
+                    let mut out = String::new();
+                    self.attribute(&raw_key, &literal, &mut out).map_err(|reason| self.fail(offset, &reason))?;
+                    parts.push(Part::Static(out));
+                }
+                None => {
+                    let code = self.dynamic_attribute(&raw_key, &value).map_err(|e| match e {
+                        Ok(reason) => self.fail(value.location().start_offset(), &reason),
+                        Err(e) => e,
+                    })?;
+                    parts.push(Part::Dynamic(code));
+                }
+            }
         }
-        Ok(out)
+        Ok(parts)
+    }
+
+    /// The call that writes an attribute whose value is known only at run
+    /// time. Its name is checked now, as for a literal value; Phlex checks
+    /// it only for a truthy value, so this refuses a little more.
+    fn dynamic_attribute(&mut self, key: &Key, value: &ruby_prism::Node<'_>) -> Result<String, Result<String, IngestError>> {
+        let (name, lower) = checked_name(key).map_err(Ok)?;
+        if name == "style" && matches!(key, Key::Symbol(_)) {
+            return Err(Ok("a `style:` value known only at run time is not lowered yet".into()));
+        }
+        let normalize = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_lowercase() || *c == '-').collect() };
+        let reference = if !self.v3 {
+            u8::from(REF_ATTRIBUTES_2.contains(&normalize(&lower).as_str()))
+        } else {
+            let local = normalize(lower.rsplit(':').next().unwrap_or(&lower));
+            if local == "values" {
+                2
+            } else if REF_ATTRIBUTES_3.contains(&local.as_str()) {
+                1
+            } else if local == "data" {
+                3
+            } else {
+                0
+            }
+        };
+        let expr = self.node(value).map_err(Err)?;
+        Ok(format!("__phlex_attr__({}, ({expr}), {reference})", ruby_string(&name)))
     }
 
     fn attribute(&self, key: &Key, value: &Literal, out: &mut String) -> Result<(), String> {
@@ -708,22 +1077,7 @@ impl<'s> Rewriter<'s> {
             // Phlex skips a falsy value before it looks at the name.
             return Ok(());
         }
-        let name = key.name();
-        if name.is_empty() {
-            return Err("an empty attribute name".into());
-        }
-        check_name(&name)?;
-        let lower = name.to_ascii_lowercase();
-        let normalized: String = lower.chars().filter(|c| c.is_ascii_lowercase() || *c == '-').collect();
-        if normalized.len() > 2 && normalized.starts_with("on") && !normalized.contains('-') {
-            return Err(format!("unsafe attribute name `{name}`"));
-        }
-        if UNSAFE_ATTRIBUTES.contains(&normalized.as_str()) {
-            return Err(format!("unsafe attribute name `{name}`"));
-        }
-        if lower == "id" && !matches!(key, Key::Symbol(s) if s == "id") {
-            return Err("`id` must be the lowercase Symbol `:id`".into());
-        }
+        let (name, lower) = checked_name(key)?;
         if name == "style" && matches!(key, Key::Symbol(_)) {
             if matches!(value, Literal::Hash(_) | Literal::Array(_)) {
                 return Err("a `style:` Hash or Array is not lowered yet".into());
@@ -1017,6 +1371,57 @@ fn tokens(items: &[Literal], v3: bool) -> Result<Option<String>, String> {
         buffer.push_str(&token);
     }
     Ok(if buffer.is_empty() { None } else { Some(buffer) })
+}
+
+/// A top-level attribute's name, checked as Phlex checks it, and its
+/// lowercase: no unsafe characters, not empty, no event handler (`on…`),
+/// none of `UNSAFE_ATTRIBUTES`, and `id` only as the Symbol `:id`.
+fn checked_name(key: &Key) -> Result<(String, String), String> {
+    let name = key.name();
+    if name.is_empty() {
+        return Err("an empty attribute name".into());
+    }
+    check_name(&name)?;
+    let lower = name.to_ascii_lowercase();
+    let normalized: String = lower.chars().filter(|c| c.is_ascii_lowercase() || *c == '-').collect();
+    if normalized.len() > 2 && normalized.starts_with("on") && !normalized.contains('-') {
+        return Err(format!("unsafe attribute name `{name}`"));
+    }
+    if UNSAFE_ATTRIBUTES.contains(&normalized.as_str()) {
+        return Err(format!("unsafe attribute name `{name}`"));
+    }
+    if lower == "id" && !matches!(key, Key::Symbol(s) if s == "id") {
+        return Err("`id` must be the lowercase Symbol `:id`".into());
+    }
+    Ok((name, lower))
+}
+
+/// One attribute of an element: serialized while rewriting, or a call
+/// that writes it when the element renders.
+enum Part {
+    Static(String),
+    Dynamic(String),
+}
+
+/// The statements that write an element's opening tag, then `tail`.
+fn open_tag(name: &str, parts: &[Part], tail: &str) -> String {
+    let mut statements = Vec::new();
+    let mut pending = format!("<{name}");
+    for part in parts {
+        match part {
+            Part::Static(text) => pending.push_str(text),
+            Part::Dynamic(code) => {
+                if !pending.is_empty() {
+                    statements.push(append(&pending));
+                    pending.clear();
+                }
+                statements.push(code.clone());
+            }
+        }
+    }
+    pending.push_str(tail);
+    statements.push(append(&pending));
+    statements.join("\n")
 }
 
 /// Phlex 3's `checked_nested_name`: joined to its base, a nested name can

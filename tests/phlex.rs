@@ -87,12 +87,32 @@ class Links < Phlex::HTML
     a(data: { href: "javascript:x" }) { "nested" }
   end
 end
+
+class Dynamic < Phlex::HTML
+  def initialize(values)
+    @values = values
+  end
+
+  def view_template
+    div(class: @values[:klass], id: @values[:id], title: @values[:title], hidden: @values[:hidden], data: @values[:data]) { "d" }
+    div(aria: { label: @values[:title], hidden: @values[:hidden] }) { "aria" }
+    a(href: @values[:href]) { "link" }
+    span(class: ["btn", @values[:extra]]) { "tokens" }
+    input(value: @values[:number], disabled: @values[:off])
+  end
+end
 "##;
 
 const CALLS: &str = r##"puts Page.new(title: "T & t", items: ["one", "<two>"]).call
 puts Page.new(title: "Empty", items: []).call
 puts Badge.new(label: :sym_bol, count: 0).call
 puts Links.new.call
+[
+  { klass: "a \"b\" <c>", id: "x", title: "T", hidden: true, data: { _: "root", user_id: 7, nested: { deep: :a_b } }, href: "/x?a=1&b=2", extra: :is_active, number: 1.5, off: false },
+  { klass: [:one, nil, ["two", nil]], id: :sym_id, title: nil, hidden: false, data: { "raw-key" => "v", flag: true, off: nil }, href: "&#106;avascript:alert(1)", extra: nil, number: 0, off: nil },
+  { klass: nil, id: nil, title: 3, hidden: nil, data: nil, href: "java\tscript:x", extra: ["x", [nil]], number: -2, off: true },
+  { klass: [], id: "y", title: "", hidden: true, data: { list: ["a", :b_c] }, href: :some_path, extra: 4, number: nil, off: nil },
+].each { |values| puts Dynamic.new(values).call }
 "##;
 
 /// Phlex 2.4.1's output for `CALLS`.
@@ -100,6 +120,10 @@ const PHLEX_2: &str = r##"<!doctype html><html lang="en"><head><title>T &amp; t<
 <!doctype html><html lang="en"><head><title>Empty</title></head><body><h1 id="top" hidden tabindex="-1">A &lt;b&gt; &amp; &#39;q&#39;</h1><input type="checkbox" checked value="a&quot;<b>"><ul></ul><p>Written: <strong>yes</strong></p><p>Heading &amp; more</p><!-- start --><span class="badge badge_new" data="root" data-count="3" data-kind="new-one">&lt;new&gt;</span> <span>0</span><b></b><i>a_b</i><em>2</em><span class=" lead">a</span><span class="x  y z">b</span><hr></body></html>
 <!-- start --><span class="badge badge_new" data="root" data-count="3" data-kind="new-one">sym_bol</span> <span>0</span><b></b><i>a_b</i><em>2</em><span class=" lead">a</span><span class="x  y z">b</span>
 <a href="/x?a=1&b=2&amp;c=3">query</a><a>script</a><a>decimal</a><a>hex and named</a><a>unknown named</a><a href="https://x/?q=&quot;y&quot;">quote</a><a href="some-path">symbol</a><img alt="no src"><object data="javascript:x">data</object><a to="javascript:x" from="/ok" values="a;javascript:x">svg animation</a><a x:href="javascript:x">prefixed</a><a data-href="javascript:x">nested</a>
+<div class="a &quot;b&quot; <c>" id="x" title="T" hidden data="root" data-user-id="7" data-nested-deep="a-b">d</div><div aria-label="T" aria-hidden>aria</div><a href="/x?a=1&b=2">link</a><span class="btn is-active">tokens</span><input value="1.5">
+<div class="one two" id="sym-id" data-raw-key="v" data-flag>d</div><div>aria</div><a>link</a><span class="btn">tokens</span><input value="0">
+<div title="3">d</div><div aria-label="3">aria</div><a>link</a><span class="btn x">tokens</span><input value="-2" disabled>
+<div id="y" title="" hidden data-list="a b-c">d</div><div aria-label="" aria-hidden>aria</div><a href="some-path">link</a><span class="btn 4">tokens</span><input>
 "##;
 
 /// Phlex 3.0.0.beta2's: an attribute value escapes `<` and `>` too.
@@ -107,6 +131,10 @@ const PHLEX_3: &str = r##"<!doctype html><html lang="en"><head><title>T &amp; t<
 <!doctype html><html lang="en"><head><title>Empty</title></head><body><h1 id="top" hidden tabindex="-1">A &lt;b&gt; &amp; &#39;q&#39;</h1><input type="checkbox" checked value="a&quot;&lt;b&gt;"><ul></ul><p>Written: <strong>yes</strong></p><p>Heading &amp; more</p><!-- start --><span class="badge badge_new" data="root" data-count="3" data-kind="new-one">&lt;new&gt;</span> <span>0</span><b></b><i>a_b</i><em>2</em><span class="lead">a</span><span class="x y z">b</span><hr></body></html>
 <!-- start --><span class="badge badge_new" data="root" data-count="3" data-kind="new-one">sym_bol</span> <span>0</span><b></b><i>a_b</i><em>2</em><span class="lead">a</span><span class="x y z">b</span>
 <a href="/x?a=1&b=2&amp;c=3">query</a><a>script</a><a>decimal</a><a>hex and named</a><a>unknown named</a><a href="https://x/?q=&quot;y&quot;">quote</a><a href="some-path">symbol</a><img alt="no src"><object>data</object><a from="/ok">svg animation</a><a>prefixed</a><a data-href="javascript:x">nested</a>
+<div class="a &quot;b&quot; &lt;c&gt;" id="x" title="T" hidden data="root" data-user-id="7" data-nested-deep="a-b">d</div><div aria-label="T" aria-hidden>aria</div><a href="/x?a=1&b=2">link</a><span class="btn is-active">tokens</span><input value="1.5">
+<div class="one two" id="sym-id" data-raw-key="v" data-flag>d</div><div>aria</div><a>link</a><span class="btn">tokens</span><input value="0">
+<div title="3">d</div><div aria-label="3">aria</div><a>link</a><span class="btn x">tokens</span><input value="-2" disabled>
+<div id="y" title="" hidden data-list="a b-c">d</div><div aria-label="" aria-hidden>aria</div><a href="some-path">link</a><span class="btn 4">tokens</span><input>
 "##;
 
 fn lock(version: &str) -> String {
@@ -183,7 +211,8 @@ fn refusal(body: &str) -> String {
 fn a_construct_outside_the_subset_is_refused() {
     for (body, wanted) in [
         ("    yield", "`yield`"),
-        ("    div(class: @kind)", "not a literal"),
+        ("    div(style: @style)", "`style:` value known only at run time"),
+        ("    div(**@attributes)", "splat"),
         ("    x = div { \"a\" }", "`div` used as a value"),
         ("    svg { }", "`svg` is not lowered yet"),
         ("    div(onclick: \"x\")", "unsafe attribute name `onclick`"),

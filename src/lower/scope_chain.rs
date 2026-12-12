@@ -1616,6 +1616,17 @@ impl AssocRegistry {
     fn belongs_to_fk(&self, model: &ClassId, assoc: &Symbol) -> Option<&Symbol> {
         self.belongs_to_fk.get(&(model.clone(), assoc.clone()))
     }
+    /// `model`'s `belongs_to` names whose foreign key is `fk`, sorted.
+    fn belongs_to_names_for_fk(&self, model: &ClassId, fk: &Symbol) -> Vec<Symbol> {
+        let mut names: Vec<Symbol> = self
+            .belongs_to_fk
+            .iter()
+            .filter(|((m, _), col)| m == model && *col == fk)
+            .map(|((_, name), _)| name.clone())
+            .collect();
+        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        names
+    }
     /// `(type column, resolved implementor classes)` of a polymorphic
     /// belongs_to; the set is empty only on a framework record ingest
     /// synthesizes after `resolve_polymorphic_targets` runs.
@@ -3267,6 +3278,8 @@ pub struct Ctx<'a> {
     pub instance_self: Option<ClassId>,
     /// [`Registries::owner_objects`].
     pub owner_objects: bool,
+    /// [`Registries::controller_body`].
+    pub controller_body: bool,
     /// [`Registries::relation_params`].
     pub relation_params: Option<&'a crate::analyze::relation_params::RelationParams>,
 }
@@ -3339,6 +3352,7 @@ impl Ctx<'_> {
             class_self: self.class_self.clone(),
             instance_self: self.instance_self.clone(),
             owner_objects: self.owner_objects,
+            controller_body: self.controller_body,
             relation_params: self.relation_params,
             user_returns: self.user_returns,
         }
@@ -3715,6 +3729,22 @@ pub(crate) fn owner_reads_once(owner: &Expr) -> bool {
 /// `Room.find(id)`) would be evaluated once per mention.
 fn owner_repeats_safely(owner: &Expr) -> bool {
     matches!(&*owner.node, ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef)
+}
+
+/// Does evaluating `value` run no code: a local or block parameter, an
+/// ivar, a constant, or `x.merge(y)` of those? The value form of a
+/// has_many constructor moves the owner read AFTER its argument
+/// (`Target.create!(attrs.merge(fk: owner.id))`), where Ruby reads the
+/// owner first. An argument that runs code could reassign the owner in
+/// between, so only these keep the order unobservable.
+fn evaluates_without_effects(value: &Expr) -> bool {
+    match &*value.node {
+        ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } => true,
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if method.as_str() == "merge" => {
+            matches!(args.as_slice(), [arg] if evaluates_without_effects(arg)) && evaluates_without_effects(recv)
+        }
+        _ => false,
+    }
 }
 
 /// Association resolution for the seed arm: `(target, fk, <owner>.id)`,
@@ -5598,10 +5628,11 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         // association's FK preset — `Comment.new(attrs…,
                         // story_id: story.id)`. Checked ahead of the
                         // scope/chain/terminal seeding: a constructor
-                        // returns a record, not a relation. Only the
-                        // kwargs-hash arg shapes rewrite (none, or one
-                        // kwargs hash — the corpus forms; Rails merges
-                        // the FK over caller attrs, so it appends last).
+                        // returns a record, not a relation. No argument
+                        // or one attributes value rewrites (a kwargs hash
+                        // gains the key; any other value is merged with
+                        // it). Rails merges the FK over caller attrs, so
+                        // it appends last.
                         let held = owner_model
                             .as_ref()
                             .is_some_and(|m| ctx.assocs.has_many_held.contains(&(m.clone(), aname.clone())));
@@ -5700,7 +5731,9 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                     // fell into the `Blocked` case that
                                     // declines a bare parameter.
                                     ExprNode::Send { recv: Some(r), method: m, args: margs, block: None, .. }
-                                        if m.as_str() == "merge" && margs.len() == 1 =>
+                                        if m.as_str() == "merge"
+                                            && margs.len() == 1
+                                            && matches!(&*margs[0].node, ExprNode::Hash { kwargs: true, .. }) =>
                                     {
                                         match &*margs[0].node {
                                             ExprNode::Hash { entries, kwargs: true } => {
@@ -5726,7 +5759,86 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                             _ => None,
                                         }
                                     }
-                                    _ => None,
+                                    // Any other single value typed a Hash,
+                                    // or not typed at all (a parameter, a
+                                    // block's element), is the caller's
+                                    // attributes: `<value>.merge(fk: …)`,
+                                    // the key last as Rails assigns it after
+                                    // them (#2685). A value typed as anything
+                                    // else keeps its shape: an Array (Rails'
+                                    // create-many form), a params object, a
+                                    // union that may not be a Hash. A splat
+                                    // is not one value. A controller body is
+                                    // left to the controller lowering, which
+                                    // owns its association builds (see
+                                    // `Registries::controller_body`); a value
+                                    // build there that it declines stays
+                                    // unhandled (KNOWN GAP).
+                                    ExprNode::Array { .. }
+                                    | ExprNode::Splat { .. }
+                                    | ExprNode::KeywordSplat { .. } => None,
+                                    _ if ctx.controller_body => None,
+                                    // The owner is read after the value
+                                    // here, before it in Ruby: only a
+                                    // value that runs no code keeps the
+                                    // two orders alike.
+                                    _ if !evaluates_without_effects(&args[0]) => None,
+                                    _ if !matches!(
+                                        args[0].ty,
+                                        None
+                                            | Some(
+                                                crate::ty::Ty::Hash { .. }
+                                                    | crate::ty::Ty::Record { .. }
+                                                    | crate::ty::Ty::Untyped
+                                                    | crate::ty::Ty::Var { .. }
+                                            )
+                                    ) =>
+                                    {
+                                        None
+                                    }
+                                    _ => {
+                                        // With the key (not the owner) as the
+                                        // preset, a caller's `<belongs_to>:
+                                        // other` would be assigned after the
+                                        // column and win. Rails sets the
+                                        // owner's key last, so it is dropped.
+                                        let mut attrs = args[0].clone();
+                                        let dropped = if inverse.is_none() {
+                                            ctx.assocs.belongs_to_names_for_fk(&target, &fk)
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        if !dropped.is_empty() {
+                                            attrs = syn(
+                                                span,
+                                                ExprNode::Send {
+                                                    recv: Some(attrs),
+                                                    method: Symbol::from("except"),
+                                                    args: dropped
+                                                        .into_iter()
+                                                        .map(|name| {
+                                                            syn(span, ExprNode::Lit { value: Literal::Sym { value: name } })
+                                                        })
+                                                        .collect(),
+                                                    block: None,
+                                                    parenthesized: true,
+                                                },
+                                            );
+                                        }
+                                        Some(vec![syn(
+                                            span,
+                                            ExprNode::Send {
+                                                recv: Some(attrs),
+                                                method: Symbol::from("merge"),
+                                                args: vec![syn(
+                                                    span,
+                                                    ExprNode::Hash { entries: preset.clone(), kwargs: true },
+                                                )],
+                                                block: None,
+                                                parenthesized: true,
+                                            },
+                                        )])
+                                    }
                                 }
                             } else {
                                 None
@@ -6253,6 +6365,7 @@ fn rewrite_relation_taking_body(
         instance_self: None,
         user_returns: &empty_returns,
         owner_objects: false,
+        controller_body: false,
         relation_params: None,
     };
     let mut locals = Locals::default();
@@ -6343,6 +6456,7 @@ pub fn rewrite_call_site_seeded(
         instance_self: instance_self.cloned(),
         user_returns: regs.user_returns,
         owner_objects: regs.owner_objects,
+        controller_body: regs.controller_body,
         relation_params: regs.relation_params,
     };
     let mut locals = Locals::default();
@@ -6376,6 +6490,7 @@ pub fn rewrite_call_site(
         instance_self: instance_self.cloned(),
         user_returns: regs.user_returns,
         owner_objects: regs.owner_objects,
+        controller_body: regs.controller_body,
         relation_params: regs.relation_params,
     };
     let mut locals = Locals::default();
@@ -6397,6 +6512,12 @@ pub struct Registries<'a> {
     /// [`AssocRegistry::has_many_inverse`]. False keeps `room_id:
     /// room.id`, the only form a strict target's attrs bag can carry.
     pub owner_objects: bool,
+    /// The body is a controller's. Its association builds belong to the
+    /// controller lowering (`rewrite_assoc_through_parent_typed`), which
+    /// proves an attributes argument before it expands one and leaves the
+    /// call as written when it cannot; the value form of a has_many
+    /// constructor here does not second-guess it.
+    pub controller_body: bool,
     /// Parameters an app method reads as a relation: a has_many read handed to one is its relation.
     pub relation_params: Option<&'a crate::analyze::relation_params::RelationParams>,
 }
@@ -6629,6 +6750,7 @@ mod tests {
             user_returns: empty_returns(),
             unique_keys: empty_unique_keys(),
             owner_objects: false,
+            controller_body: false,
             relation_params: None,
         }
     }
@@ -6650,6 +6772,7 @@ mod tests {
             instance_self: None,
             user_returns: empty_returns(),
             owner_objects: false,
+            controller_body: false,
             relation_params: None,
         }
     }
@@ -7001,6 +7124,7 @@ mod tests {
             user_returns: empty_returns(),
             instance_self: None,
             owner_objects: false,
+            controller_body: false,
             relation_params: None,
         }
     }

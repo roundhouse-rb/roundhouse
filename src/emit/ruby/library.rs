@@ -2351,8 +2351,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         unique_keys: &unique_keys,
         // The Ruby family's attrs Hash holds a record (see the field).
         owner_objects: true,
+        controller_body: false,
         relation_params: Some(&app.relation_params),
     };
+    let controller_names: crate::det::HashSet<&crate::ident::ClassId> =
+        app.controllers.iter().map(|c| &c.name).collect();
     query_arguments.rewrite(lcs, &regs);
     let sole_includers = app.sole_includer_of_modules();
     // Concern → the models including it, for a concern two or more models
@@ -2371,6 +2374,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     for lc in lcs.iter_mut() {
         // Models gain their scope class methods (already chain-normalized).
         let is_model = model_named.contains_key(&lc.name);
+        // A controller's association builds are the controller lowering's
+        // (see `Registries::controller_body`).
+        let regs = crate::lower::scope_chain::Registries { controller_body: controller_names.contains(&lc.name), ..regs };
         // A model CONCERN is a model body too — the third family
         // `lower::for_each_model_body` names. `module User::Bannable`'s
         // instance methods run on a `User`, so a bare `bans.create!` in

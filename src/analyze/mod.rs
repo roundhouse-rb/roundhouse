@@ -3996,6 +3996,68 @@ impl Analyzer {
             // ivar set is also folded into the effective layout's map
             // (union of names, union of types across all contributing
             // actions and controllers).
+            let own_bodies: HashMap<Symbol, &Expr> = controller
+                .actions()
+                .map(|a| (a.name.clone(), &a.body))
+                .collect();
+            let fold_called_helper_ivars =
+                |root_name: &Symbol,
+                 root_body: &Expr,
+                 root_owner: &ClassId,
+                 ivars: &mut HashMap<Symbol, Ty>| {
+                    const MAX_HELPER_CALL_DEPTH: usize = 8;
+                    let mut visited: BTreeSet<Symbol> = BTreeSet::new();
+                    visited.insert(root_name.clone());
+                    let mut queue: std::collections::VecDeque<(&Expr, &ClassId, usize)> =
+                        std::collections::VecDeque::new();
+                    queue.push_back((root_body, root_owner, 0));
+                    let mut helper_ivars: HashMap<Symbol, Ty> = HashMap::default();
+                    while let Some((body, owner, depth)) = queue.pop_front() {
+                        let mut sites: Vec<SendSite> = Vec::new();
+                        // Only own-class sites are consumed below, so helper
+                        // attribution is irrelevant — an empty index keeps
+                        // this walk self-contained.
+                        self.collect_send_sites(
+                            body,
+                            Some(owner),
+                            false,
+                            &HashMap::default(),
+                            &[],
+                            &mut sites,
+                        );
+                        for (class_id, method, _, _, _) in sites {
+                            if class_id != *owner || !visited.insert(method.clone()) {
+                                continue;
+                            }
+                            if let Some(hivars) = chained_bindings.get(&method) {
+                                for (k, v) in hivars {
+                                    if v.is_open() {
+                                        continue;
+                                    }
+                                    let merged = match helper_ivars.remove(k) {
+                                        Some(prev) => crate::analyze::body::union_of(prev, v.clone()),
+                                        None => v.clone(),
+                                    };
+                                    helper_ivars.insert(k.clone(), merged);
+                                }
+                            }
+                            if depth + 1 < MAX_HELPER_CALL_DEPTH {
+                                if let Some(callee_body) = own_bodies.get(&method).copied() {
+                                    queue.push_back((callee_body, &ctrl_name, depth + 1));
+                                } else if let (Some(callee_body), Some(callee_owner)) = (
+                                    chained_bodies.get(&method).copied(),
+                                    chained_owners.get(&method).copied(),
+                                ) {
+                                    queue.push_back((callee_body, callee_owner, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                    for (k, v) in helper_ivars {
+                        ivars.entry(k).or_insert(v);
+                    }
+                };
+
             for action in controller.actions() {
                 let mut ivars: HashMap<Symbol, Ty> = HashMap::default();
                 let env = ivar_set::IvarNameEnv {
@@ -4015,39 +4077,14 @@ impl Analyzer {
                 ) {
                     ivars.entry(k).or_insert(v);
                 }
-                // Ivars written by same-controller helper methods this
-                // action explicitly *calls* (`def standing; flag_warning;
-                // end`). Ruby shares instance variables across the call,
-                // but the write lives in the callee's body — invisible to
-                // `extract_ivar_assignments` on the action, and not gated
-                // by any `before_action` (that path is folded just above).
-                // The callee's own bindings are already in
-                // `chained_bindings` (its action/filter/parent snapshot,
-                // resolved by the sweeps above), so fold them in for every
-                // implicit-self call the action makes — the same
-                // contribution a before_action to that method would give,
-                // triggered by the call site instead. One level deep: a
-                // helper that itself calls another ivar-writing helper is
-                // not chased (the direct-call case is what recurs). Own
-                // and before_action assignments already present win.
-                let mut sites: Vec<SendSite> = Vec::new();
-                // Only own-class sites are consumed below, so helper
-                // attribution is irrelevant — an empty index keeps
-                // this walk exactly as before.
-                self.collect_send_sites(&action.body, Some(&ctrl_name), false, &HashMap::default(), &[], &mut sites);
-                for (class_id, method, _, _, _) in &sites {
-                    if *class_id != ctrl_name {
-                        continue;
-                    }
-                    if let Some(hivars) = chained_bindings.get(method) {
-                        for (k, v) in hivars {
-                            if v.is_open() {
-                                continue;
-                            }
-                            ivars.entry(k.clone()).or_insert_with(|| v.clone());
-                        }
-                    }
-                }
+                // Ivars written by same-controller (or inherited) helper
+                // methods this action calls — directly or transitively
+                // (`show` → `render_listing` → `editor?` → `admin?` → `owner?`).
+                // Ruby shares instance variables across the call chain, while
+                // `before_action` paths were folded above. Cycle-safe BFS up
+                // to `MAX_HELPER_CALL_DEPTH`; own and before_action assignments
+                // already present win.
+                fold_called_helper_ivars(&action.name, &action.body, &ctrl_name, &mut ivars);
                 // An override calling `super` renders with what the
                 // overridden action wrote too (its entry in
                 // `chained_bindings` keeps both layers).
@@ -4166,7 +4203,7 @@ impl Analyzer {
                     controller.actions().map(|a| a.name.clone()).collect();
                 let prefix = controller_view_prefix(&ctrl_name);
                 let mut seen_inherited: BTreeSet<Symbol> = BTreeSet::new();
-                for (_, ancestor) in &ancestors {
+                for (ancestor_id, ancestor) in &ancestors {
                     for (name, binds) in &ancestor.action_bindings {
                         if own_names.contains(name) || !seen_inherited.insert(name.clone()) {
                             continue;
@@ -4188,6 +4225,9 @@ impl Analyzer {
                             &chained_bodies,
                         ) {
                             ivars.entry(k).or_insert(v);
+                        }
+                        if let Some(body) = ancestor.action_bodies.get(name) {
+                            fold_called_helper_ivars(name, body, ancestor_id, &mut ivars);
                         }
                         events.push(Event::Feeder(view_name.clone(), ctrl_name.clone()));
                         // Not left out of the layout: the inherited page renders through the child's layout as its own actions do.

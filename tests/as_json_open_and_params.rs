@@ -103,7 +103,7 @@ fn a_params_class_asked_for_as_json_answers_it() {
     for target in [BuildTarget::Ruby, BuildTarget::Spinel] {
         let files = emitted(target);
         let controller = file(&files, "widgets_controller.rb");
-        assert!(controller.contains("self.widget_params.as_json"), "{target:?}:\n{controller}");
+        assert!(controller.contains("self.widget_params.to_h"), "{target:?}:\n{controller}");
         let params = file(&files, "widget_params.rb");
         let body = method(params, "as_json");
         assert!(body.contains("to_h"), "{target:?}:\n{params}");

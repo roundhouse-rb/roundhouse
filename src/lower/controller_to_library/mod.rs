@@ -2654,6 +2654,27 @@ fn resolve_formats_only_render(e: &mut Expr, template: &Symbol) {
     *args = vec![template_arg, options];
 }
 
+/// The ancestors' `<x>_params` helpers `controller` reaches and does not
+/// declare a permit list for itself, nearest ancestor first: the
+/// inherited half of the helper set its call sites are rewritten with.
+pub(super) fn inherited_params_helpers(controller: &Controller, all: &[Controller]) -> Vec<Action> {
+    let settled: crate::det::HashSet<Symbol> = controller
+        .actions()
+        .filter(|a| self::params::first_permit_in(&a.body).is_some())
+        .map(|a| a.name.clone())
+        .collect();
+    let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+    let mut out = Vec::new();
+    for c in ancestor_chain(controller, all).iter().rev() {
+        for a in c.actions() {
+            if a.name.as_str().ends_with("_params") && !settled.contains(&a.name) && seen.insert(a.name.clone()) {
+                out.push(a.clone());
+            }
+        }
+    }
+    out
+}
+
 /// The params spec an OVERRIDING `<x>_params` helper should yield —
 /// the one an ancestor's helper of the same name declares.
 ///
@@ -2769,7 +2790,7 @@ fn ancestor_view_modules(controller: &Controller, all: &[Controller]) -> Vec<Str
 
 /// Every method name a controller below this one defines (its own or a concern's): an inherited action
 /// calling one of these by name runs that subclass's definition on the subclass's routes.
-fn descendant_method_names(controller: &Controller, all: &[Controller]) -> crate::det::HashSet<Symbol> {
+pub(super) fn descendant_method_names(controller: &Controller, all: &[Controller]) -> crate::det::HashSet<Symbol> {
     all.iter()
         .filter(|c| ancestor_chain(c, all).iter().any(|p| p.name == controller.name))
         .flat_map(|c| c.actions().map(|a| a.name.clone()))
@@ -3910,8 +3931,17 @@ fn lower_action_body(
     // polymorphic location form without runtime class dispatch.
     let with_response_location = rewrite_response_location_kwarg(&with_render, route_id_segments);
     let with_response_location = inertia::encode_inertia_values(&with_response_location);
+    // `as_json` / `to_json` resolve through the helpers this controller
+    // defines and the inherited ones it does not override: an override
+    // `params_privs` replaced with its parent's helper is not that class.
+    // Nor is a helper a subclass overrides: an inherited action runs this
+    // body with the subclass's helper.
+    let json_privs: Vec<Action> = privs.iter()
+        .chain(params_privs.iter().filter(|a| !controller.actions().any(|own| own.name == a.name)))
+        .filter(|a| !overridden_below.contains(&a.name))
+        .cloned().collect();
     let with_nested_params = self::params::rewrite_nested_lookups(
-        &with_response_location, params_privs, params_specs,
+        &with_response_location, params_privs, &json_privs, params_specs,
     );
     let with_params = rewrite_params(&with_nested_params);
     // After bare `params.expect(...)` / `params.require(:r).permit(...)`

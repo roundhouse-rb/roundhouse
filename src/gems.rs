@@ -738,6 +738,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("jbuilder", GemFate::Framework), // `json` is a Jbuilder (analyze/registry/view)
     ("jsbundling-rails", GemFate::Framework),
     ("propshaft", GemFate::Framework),
+    ("rack", GemFate::Framework),
     ("rails", GemFate::Framework),
     ("railties", GemFate::Framework),
     ("rails-i18n", GemFate::Framework),
@@ -2472,7 +2473,11 @@ pub(crate) fn spinel_runtime_constants() -> &'static crate::det::HashSet<String>
 pub(crate) fn spinel_carried_constants() -> &'static crate::det::HashSet<String> {
     static NAMES: std::sync::OnceLock<crate::det::HashSet<String>> = std::sync::OnceLock::new();
     // Not every runtime/ruby port: `timeout` and the like stay unqualified on Spinel (tests/stdlib_gem_fates.rs).
-    const QUALIFIED_SHARED_PORTS: &[&str] = &["runtime/ruby/typeid.rb"];
+    const QUALIFIED_SHARED_PORTS: &[&str] = &[
+        "runtime/ruby/typeid.rb",
+        "runtime/ruby/rack_utils.rb",
+        "runtime/ruby/rack_body_proxy.rb",
+    ];
     NAMES.get_or_init(|| {
         let mut out = spinel_runtime_constants().clone();
         out.extend(declared_constants_of(QUALIFIED_SHARED_PORTS.iter().filter_map(|path| {
@@ -2545,6 +2550,25 @@ fn declared_constants_of(files: impl IntoIterator<Item = (String, String)>) -> c
             self.enter(&node.constant_path());
             ruby_prism::visit_class_node(self, node);
             self.nesting.pop();
+        }
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {}
+        fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+            let name = String::from_utf8_lossy(node.name().as_slice()).to_string();
+            if self.nesting.is_empty() {
+                self.out.insert(name);
+            } else {
+                self.out.insert(format!("{}::{name}", self.nesting.join("::")));
+            }
+        }
+        fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+            let path = String::from_utf8_lossy(node.target().location().as_slice()).to_string();
+            if let Some(rooted) = path.strip_prefix("::") {
+                self.out.insert(rooted.to_string());
+            } else if self.nesting.is_empty() {
+                self.out.insert(path);
+            } else {
+                self.out.insert(format!("{}::{path}", self.nesting.join("::")));
+            }
         }
     }
     let mut declared = Declared { nesting: Vec::new(), out: crate::det::HashSet::default() };

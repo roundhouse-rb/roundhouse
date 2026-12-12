@@ -2571,7 +2571,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
                     self.tainted.insert(root);
                 }
             }
-            if REFLECTION_METHODS.contains(&method.as_ref()) {
+            if REFLECTION_METHODS.contains(&method.as_ref()) && !eval_block_is_def_only(node) {
                 if let Some(root) = chain_root(&recv) {
                     // `Object.const_set(:Name, …)` defines or replaces the
                     // one top-level `Name`, not every owner.
@@ -2624,6 +2624,103 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
         }
         ruby_prism::visit_multi_write_node(self, node);
     }
+}
+
+/// True when `class_eval` / `module_eval` / `instance_eval` (or `*_exec`) has
+/// no arguments and a literal block whose top-level statements are solely
+/// `def` method definitions whose bodies perform no constant reflection or
+/// constant writes. Such a block only defines methods and cannot redefine or
+/// reflectively mutate the receiver's constants.
+pub(super) fn eval_block_is_def_only(call: &ruby_prism::CallNode<'_>) -> bool {
+    let method = constant_id_str(&call.name());
+    if !matches!(
+        method.as_ref(),
+        "class_eval" | "module_eval" | "instance_eval" | "class_exec" | "module_exec" | "instance_exec"
+    ) {
+        return false;
+    }
+    if call.arguments().is_some() {
+        return false;
+    }
+    let Some(block) = call.block().and_then(|b| b.as_block_node()) else {
+        return false;
+    };
+    // An empty block defines nothing: it stays the reflection the call
+    // names (`Gadget.class_eval { }` is no evidence the receiver is left
+    // alone), so only a block with at least one `def` is exempt.
+    let stmts = block.body().map(flatten_statements).unwrap_or_default();
+    if stmts.is_empty() || !stmts.iter().all(|s| s.as_def_node().is_some()) {
+        return false;
+    }
+    struct HasReflection {
+        found: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for HasReflection {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            let name = constant_id_str(&node.name());
+            if REFLECTION_METHODS.contains(&name.as_ref())
+                || matches!(
+                    name.as_ref(),
+                    "eval"
+                        | "constantize"
+                        | "safe_constantize"
+                        | "method"
+                        | "public_method"
+                        | "singleton_method"
+                        | "instance_method"
+                        | "public_instance_method"
+                )
+            {
+                self.found = true;
+                return;
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+        fn visit_constant_write_node(&mut self, _: &ruby_prism::ConstantWriteNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_constant_path_write_node(&mut self, _: &ruby_prism::ConstantPathWriteNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_constant_operator_write_node(&mut self, _: &ruby_prism::ConstantOperatorWriteNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_constant_or_write_node(&mut self, _: &ruby_prism::ConstantOrWriteNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_constant_and_write_node(&mut self, _: &ruby_prism::ConstantAndWriteNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_constant_path_operator_write_node(&mut self, _: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_constant_path_or_write_node(&mut self, _: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_constant_path_and_write_node(&mut self, _: &ruby_prism::ConstantPathAndWriteNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_constant_target_node(&mut self, _: &ruby_prism::ConstantTargetNode<'pr>) {
+            self.found = true;
+        }
+        fn visit_constant_path_target_node(&mut self, _: &ruby_prism::ConstantPathTargetNode<'pr>) {
+            self.found = true;
+        }
+    }
+    let mut scan = HasReflection { found: false };
+    if let Some(params) = block.parameters() {
+        ruby_prism::Visit::visit(&mut scan, &params);
+        if scan.found {
+            return false;
+        }
+    }
+    for stmt in &stmts {
+        ruby_prism::Visit::visit(&mut scan, stmt);
+        if scan.found {
+            return false;
+        }
+    }
+    true
 }
 
 /// The one expression inside `( … )`: `inclusion: (Kinds::ALL)` reads

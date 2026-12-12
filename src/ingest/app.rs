@@ -6565,6 +6565,9 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
     // methods, since an ordinary def of the same name in a later opening is
     // the module's and leaves the hook's standing on the includer (#2278).
     let mut hook_methods: HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>> = HashMap::default();
+    // Every def an `included do` makes, in order, including the ones a later def of the same name replaces: an
+    // `alias_method` in the hook copies the def that stands at its line (#2613).
+    let mut hook_def_history: HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>> = HashMap::default();
     let settler = super::settled_conditionals::Settler::of(app, resolver);
     for lc in openings_gem_first(&app.library_classes, &app.sources) {
         let conditional = |m: &crate::dialect::MethodDef| settler.defines(lc, m).is_none();
@@ -6582,6 +6585,9 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         // sets of definitions, each read this way.
         for hooked in [false, true] {
             let defs: Vec<&crate::dialect::MethodDef> = instance.iter().copied().filter(|m| in_hook(m) == hooked).collect();
+            if hooked {
+                hook_def_history.entry(lc.name.clone()).or_default().extend(defs.iter().copied());
+            }
             let opened: Vec<&crate::dialect::MethodDef> = defs
                 .iter()
                 .enumerate()
@@ -6979,6 +6985,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                 let this = order == ran;
                 let ahead = |span: &crate::span::Span| !this || (span.file == call.span.file && span.end <= call.span.start);
                 let defs = hook_methods.get(hook).into_iter().flatten().filter(|d| d.name == *from);
+                let history = hook_def_history.get(hook).into_iter().flatten().filter(|d| d.name == *from);
                 let definers: Vec<&(Option<Symbol>, crate::span::Span)> = app
                     .concern_hook_definers
                     .get(hook)
@@ -6988,7 +6995,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     .collect();
                 let found = if let Some((_, span)) = definers.last() {
                     let inside = |d: &&&crate::dialect::MethodDef| d.name_span.file == span.file && (span.start..span.end).contains(&d.name_span.start);
-                    Some(defs.clone().find(inside).map(|d| HookAliasSource::Def(hook.clone(), (*d).clone())))
+                    Some(history.clone().find(inside).map(|d| HookAliasSource::Def(hook.clone(), (*d).clone())))
                 } else if app.concern_hook_definers.get(hook).is_some_and(|all| !all.is_empty()) {
                     None
                 } else if this {

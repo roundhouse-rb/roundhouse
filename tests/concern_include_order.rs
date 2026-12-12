@@ -1562,6 +1562,24 @@ fn an_included_hooks_alias_method_replaces_the_includers_aliased_def() {
     single_case(&[HOOK_ALIAS_LABELED], "  def label\n    \"old\"\n  end\n\n  alias saved label\n\n  include HookAliasLabeled\n", "label", "real");
 }
 
+const HOOK_ALIAS_EARLY: (&str, &str) = (
+    "hook_alias_early",
+    "module HookAliasEarly\n  extend ActiveSupport::Concern\n\n  included do\n    def value\n      \"early\"\n    end\n\n    alias_method :label, :value\n\n    def value\n      \"late\"\n    end\n  end\nend\n",
+);
+
+/// A hook's `alias_method` between two defs of `from` in the same hook copies the earlier def, the one standing at
+/// its line; `from` itself ends the later one (#2613).
+#[test]
+fn an_included_hooks_alias_copies_the_hook_def_standing_at_its_line() {
+    single_case(&[HOOK_ALIAS_EARLY], "  include HookAliasEarly\n", "label", "early");
+}
+
+/// The same hook: `value` is the later def.
+#[test]
+fn an_included_hook_def_replaced_later_in_the_hook_leaves_the_later_def() {
+    single_case(&[HOOK_ALIAS_EARLY], "  include HookAliasEarly\n", "value", "late");
+}
+
 const HOOK_ALIAS_TEMP: (&str, &str) = ("hook_alias_temp", "module HookAliasTemp\n  extend ActiveSupport::Concern\n\n  def alt\n    \"alt\"\n  end\n\n  included do\n    alias_method :temp, :alt\n  end\nend\n");
 
 /// The includer's `attr_reader :label`, then the concern whose hook aliases

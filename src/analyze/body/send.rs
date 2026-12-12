@@ -43,8 +43,9 @@ pub(super) fn literal_array_extreme_ty(recv: &Expr, method: &Symbol, args: &[Exp
 /// nil at runtime, which answers the URLs, so it can be either.
 pub(super) fn uri_extract_block_ty(recv_ty: Option<&Ty>, method: &Symbol, block: Option<&Expr>) -> Option<Ty> {
     let block = block?;
+    // A parser that may be nil is still the parser where the call returns.
     if method.as_str() != "extract"
-        || !matches!(recv_ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "URI::RFC2396_Parser")
+        || !matches!(recv_ty?.clone().strip_nil(), Ty::Class { id, .. } if id.0.as_str() == "URI::RFC2396_Parser")
     {
         return None;
     }

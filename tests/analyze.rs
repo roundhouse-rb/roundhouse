@@ -5115,6 +5115,11 @@ fn uri_extract_answers_nil_with_a_block() {
   def forwarded(line, &blk)
     URI::RFC2396_PARSER.extract(line, &blk)
   end
+
+  def maybe_nil(line, on)
+    parser = on ? URI::RFC2396_PARSER : nil
+    parser.extract(line) { |url| url.upcase }
+  end
 end
 "#,
     )]);
@@ -5126,6 +5131,8 @@ end
     let strings = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
     assert_eq!(ty("plain"), strings);
     assert_eq!(ty("blocked"), Ty::Nil);
+    // A parser that may be nil still answers nil with a block.
+    assert_eq!(ty("maybe_nil"), Ty::Nil);
     assert_eq!(ty("forwarded"), Ty::Union { variants: vec![strings, Ty::Nil].into() });
 }
 

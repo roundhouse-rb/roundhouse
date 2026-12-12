@@ -16194,6 +16194,17 @@ fn uri_parser_calls_are_reported_on_a_strict_target() {
     assert!(!errors.iter().any(|e| e.contains("constant not supported")), "{errors:#?}");
 }
 
+#[test]
+fn uri_extract_on_a_parser_that_may_be_nil_is_reported_on_a_strict_target() {
+    let app = uri_parser_app().write(
+        "app/models/maybe.rb",
+        "class Maybe < ApplicationRecord\n  def urls(on)\n    parser = on ? URI::RFC2396_PARSER : nil\n    parser.extract(name.to_s)\n  end\nend\n",
+    )
+    .write("app/models/linker.rb", "class Linker\nend\n");
+    let (_emitted, errors) = app.emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("URI::RFC2396_Parser#extract not supported (rust)")), "{errors:#?}");
+}
+
 /// `module_function :name` promotes the def to the module, and ingest
 /// retargets the sibling bare call to `Owner.name`. That receiver is
 /// generated, not written, so it must resolve rather than emit a refusal

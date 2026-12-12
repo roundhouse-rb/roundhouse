@@ -1380,6 +1380,9 @@ impl Analyzer {
         }
 
         registry::class_side::mark(&mut classes, app, &catalog_classes);
+        for id in &app.current_attribute_classes {
+            classes.entry(id.clone()).or_default().is_current_attributes = true;
+        }
 
         for (id, method) in app.models.iter()
             .flat_map(|model| model.methods().map(move |method| (&model.name, method)))
@@ -1470,16 +1473,15 @@ impl Analyzer {
 
         // A class named in a signature means the lexically nearest one
         // (`Capabilities::Charge` inside `ShopifyPayments::Capability`),
-        // which is only knowable once every class is registered.
+        // which is only knowable once every class is registered. Also resolve
+        // bare `HashWithIndifferentAccess` in nested scopes to the top-level
+        // indifferent type when no enclosing scope defines one of its own.
         let resolved: Vec<(ClassId, Symbol, Ty, Ty)> = app
             .rbs_signatures
             .iter()
             .flat_map(|(class_id, methods)| {
                 methods.iter().map(|(name, ty)| {
-                    let scoped = ty.map_class_ids(&|id| {
-                        body::lexical_class(id, class_id.0.as_str(), &classes)
-                            .unwrap_or_else(|| id.clone())
-                    });
+                    let scoped = resolve_rbs_declared_ty(ty, class_id.0.as_str(), &classes);
                     (class_id.clone(), name.clone(), ty.clone(), scoped)
                 })
             })
@@ -2410,10 +2412,12 @@ impl Analyzer {
     fn stamp_inferred_method_signatures(&self, app: &mut App) {
         let declared_sigs = app.rbs_signatures.clone();
         let declared = |owner: &ClassId, method: &crate::dialect::MethodDef| -> Option<Ty> {
-            let sig @ Ty::Fn(fn_ty) = declared_sigs.get(owner)?.get(&method.name)? else { return None };
+            let sig = declared_sigs.get(owner)?.get(&method.name)?;
+            let sig = resolve_rbs_declared_ty(sig, owner.0.as_str(), &self.classes);
+            let Ty::Fn(fn_ty) = &sig else { return None };
             let FnTy { params, .. } = &**fn_ty;
             (params.len() == method.params.len() && params.iter().zip(&method.params).all(|(d, p)| d.kind == p.ty_kind()))
-                .then(|| sig.clone())
+                .then_some(sig)
         };
         // Not left to the model lowering, which types only a method's return: an author's `sig/` declaration of a model method names its parameters too.
         for model in &mut app.models {
@@ -4505,13 +4509,26 @@ impl Analyzer {
             // Kept current whether or not this pass reads it, so a later
             // pass can trust what it reuses.
             let all: crate::det::HashSet<&ClassId> = app.current_attribute_classes.iter().collect();
+            let custom_set: crate::det::HashSet<&ClassId> = app
+                .library_classes
+                .iter()
+                .filter(|lc| {
+                    all.contains(&lc.name)
+                        && lc.methods.iter().any(|m| {
+                            m.receiver == MethodReceiver::Class
+                                && m.name.as_str() == "set"
+                                && !m.name_span.is_synthetic()
+                        })
+                })
+                .map(|lc| &lc.name)
+                .collect();
             if !all.is_empty() {
-                self.surveys.attr_writes(app, &all, stale.as_ref());
+                self.surveys.attr_writes(app, &all, &custom_set, stale.as_ref());
             }
             if !targets.is_empty() {
                 let mut views = Vec::new();
                 for view in &app.views {
-                    collect_const_attr_writes(&view.body, &all, &mut views);
+                    collect_const_attr_writes(&view.body, &all, &custom_set, &mut views);
                 }
                 for (target, name, ty) in self.surveys.attr_writes.iter().flatten().chain(&views) {
                     if !targets.contains(target) {
@@ -11577,6 +11594,66 @@ fn bind_framework_assigned_ivars(body: &Expr, ivars: &mut HashMap<Symbol, Ty>) {
     walk(body, ivars);
 }
 
+fn resolve_rbs_declared_ty(ty: &Ty, scope: &str, classes: &HashMap<ClassId, ClassInfo>) -> Ty {
+    match ty {
+        Ty::Class { id, args } => {
+            let new_args: Vec<Ty> = args.iter().map(|t| resolve_rbs_declared_ty(t, scope, classes)).collect();
+            if let Some(resolved) = body::lexical_class(id, scope, classes) {
+                return Ty::Class { id: resolved, args: new_args.into() };
+            }
+            // In nested scope `Reports::Reader`, a bare `HashWithIndifferentAccess`
+            // was scope-prefixed by `rbs.rs` to `Reports::HashWithIndifferentAccess`.
+            // When no enclosing scope defines a class of that name, map it to the
+            // top-level ActiveSupport::HashWithIndifferentAccess type.
+            if let Some(prefix) = scope.rsplit_once("::").map(|(p, _)| p)
+                && id.0.as_str().strip_suffix("::HashWithIndifferentAccess") == Some(prefix)
+                && new_args.len() <= 2
+            {
+                let bare = ClassId(Symbol::from("HashWithIndifferentAccess"));
+                if let Some(outer) = body::lexical_class(&bare, scope, classes) {
+                    return Ty::Class { id: outer, args: new_args.into() };
+                }
+                return match new_args.as_slice() {
+                    [] => indifferent::of(Ty::Untyped),
+                    [value] | [_, value] => indifferent::of(value.clone()),
+                    _ => unreachable!(),
+                };
+            }
+            Ty::Class { id: id.clone(), args: new_args.into() }
+        }
+        Ty::Array { elem } => Ty::Array {
+            elem: std::sync::Arc::new(resolve_rbs_declared_ty(elem, scope, classes)),
+        },
+        Ty::Hash { key, value } => Ty::Hash {
+            key: std::sync::Arc::new(resolve_rbs_declared_ty(key, scope, classes)),
+            value: std::sync::Arc::new(resolve_rbs_declared_ty(value, scope, classes)),
+        },
+        Ty::Tuple { elems } => Ty::Tuple {
+            elems: elems.iter().map(|t| resolve_rbs_declared_ty(t, scope, classes)).collect(),
+        },
+        Ty::Union { variants } => Ty::Union {
+            variants: variants.iter().map(|t| resolve_rbs_declared_ty(t, scope, classes)).collect(),
+        },
+        Ty::Fn(fn_ty) => {
+            let FnTy { params, block, ret, effects } = &**fn_ty;
+            Ty::Fn(Box::new(FnTy {
+                params: params
+                    .iter()
+                    .map(|p| crate::ty::Param {
+                        name: p.name.clone(),
+                        ty: resolve_rbs_declared_ty(&p.ty, scope, classes).into(),
+                        kind: p.kind.clone(),
+                    })
+                    .collect(),
+                block: block.as_ref().map(|b| std::sync::Arc::new(resolve_rbs_declared_ty(b, scope, classes))),
+                ret: std::sync::Arc::new(resolve_rbs_declared_ty(ret, scope, classes)),
+                effects: effects.clone(),
+            }))
+        }
+        other => other.clone(),
+    }
+}
+
 /// Each `<Const>.<name> = <value>` where `<Const>` is one of `targets`,
 /// in tree order: the class, the attribute and the value's type. A
 /// write whose value carries no shape is left out, so one untyped
@@ -11585,26 +11662,58 @@ fn bind_framework_assigned_ivars(body: &Expr, ivars: &mut HashMap<Symbol, Ty>) {
 fn collect_const_attr_writes(
     expr: &crate::expr::Expr,
     targets: &crate::det::HashSet<&ClassId>,
+    custom_set: &crate::det::HashSet<&ClassId>,
     out: &mut Vec<(ClassId, Symbol, Ty)>,
 ) {
     // `Current.user = bot` arrives as a SEND of `user=`, not as an
     // `Assign` — prism spells a receiver-ful attribute write as a call,
     // and only the compound forms (`||=`) become `LValue::Attr`.
-    if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node {
-        if let (Some(attr), 1, ExprNode::Const { path }) =
-            (method.as_str().strip_suffix('='), args.len(), &*recv.node)
-        {
-            let id = ClassId(Symbol::from(
-                path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::").as_str(),
-            ));
-            if let Some(target) = targets.get(&id) {
-                if let Some(ty) = args[0].ty.as_ref().filter(|t| !t.is_open()) {
-                    out.push(((*target).clone(), Symbol::from(attr), ty.clone()));
+    // Also harvest `Current.set(user: bot) { ... }` literal keyword pairs
+    // so attributes assigned only through scoped `set` still seed their types,
+    // skipping any class with a hand-written `def self.set`.
+    if let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node {
+        if let ExprNode::Const { path } = &*recv.node {
+            let resolved_id = match &recv.ty {
+                Some(Ty::Class { id, .. }) if targets.contains(id) => Some(id.clone()),
+                _ => {
+                    let joined = path
+                        .iter()
+                        .map(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let candidate = ClassId(Symbol::from(joined.as_str()));
+                    targets.contains(&candidate).then_some(candidate)
+                }
+            };
+            if let Some(target) = resolved_id {
+                if block.is_none()
+                    && let (Some(attr), [value]) = (method.as_str().strip_suffix('='), args.as_slice())
+                {
+                    if let Some(ty) = value.ty.as_ref().filter(|t| !t.is_open()) {
+                        out.push((target, Symbol::from(attr), ty.clone()));
+                    }
+                } else if method.as_str() == "set"
+                    && !custom_set.contains(&target)
+                    && block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. }))
+                    && let [opts] = args.as_slice()
+                    && let ExprNode::Hash { entries, .. } = &*opts.node
+                {
+                    for (k, v) in entries {
+                        let attr = match &*k.node {
+                            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
+                            ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
+                            _ => None,
+                        };
+                        if let (Some(attr), Some(ty)) = (attr, Analyzer::class_object_expr_ty(v).filter(|t| !t.is_open())) {
+                            out.push((target.clone(), Symbol::from(attr), ty));
+                        }
+                    }
                 }
             }
         }
     }
-    expr.node.for_each_child(&mut |c| collect_const_attr_writes(c, targets, out));
+    expr.node.for_each_child(&mut |c| collect_const_attr_writes(c, targets, custom_set, out));
 }
 
 /// What each body contributed, the last time it was read, to the two
@@ -11726,7 +11835,13 @@ impl BodySurveys {
         out
     }
 
-    fn attr_writes(&mut self, app: &App, targets: &crate::det::HashSet<&ClassId>, stale: Option<&crate::det::HashSet<ClassId>>) {
+    fn attr_writes(
+        &mut self,
+        app: &App,
+        targets: &crate::det::HashSet<&ClassId>,
+        custom_set: &crate::det::HashSet<&ClassId>,
+        stale: Option<&crate::det::HashSet<ClassId>>,
+    ) {
         let mut keys: Vec<ClassId> = targets.iter().map(|id| (*id).clone()).collect();
         keys.sort();
         let mut bodies = 0usize;
@@ -11745,14 +11860,14 @@ impl BodySurveys {
                 return;
             }
             cache[i].clear();
-            collect_const_attr_writes(body, targets, &mut cache[i]);
+            collect_const_attr_writes(body, targets, custom_set, &mut cache[i]);
         });
         #[cfg(debug_assertions)]
         {
             let mut at = 0usize;
             crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| {
                 let mut walked = Vec::new();
-                collect_const_attr_writes(body, targets, &mut walked);
+                collect_const_attr_writes(body, targets, custom_set, &mut walked);
                 assert_eq!(walked, self.attr_writes[at], "kept attribute writes of {owner:?} are stale");
                 at += 1;
             });

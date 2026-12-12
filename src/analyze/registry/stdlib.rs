@@ -327,7 +327,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("extname", Ty::Str), ("expand_path", Ty::Str), ("size", Ty::Int),
         // CRuby: `File.mtime/atime/ctime(path) -> Time`.
         ("mtime", Ty::Time), ("atime", Ty::Time), ("ctime", Ty::Time),
-    ], &[]);
+    ], &[
+        ("path", Ty::Str), ("to_path", Ty::Str), ("size", Ty::Int),
+        ("mtime", Ty::Time), ("atime", Ty::Time), ("ctime", Ty::Time),
+    ]);
     register_stdlib_class(classes, "Dir", &[
         ("entries", str_arr()), ("glob", str_arr()), ("[]", str_arr()),
         ("exist?", Ty::Bool), ("exists?", Ty::Bool), ("mkdir", Ty::Int),

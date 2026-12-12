@@ -1132,9 +1132,20 @@ fn map_class_instance(name: &str, args: Vec<Ty>) -> Ty {
             value: std::sync::Arc::new(value.clone()),
         },
         // A bare `Hash` / `Array` is the unparameterized container, not a
-        // class named Hash with nothing to call on it.
+        // class named Hash with nothing to call on it. Same for
+        // `ActiveSupport::HashWithIndifferentAccess`, whose dispatch expects
+        // its value type in `args[0]` (`analyze::indifferent::of`).
         ("Hash", []) => Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },
         ("Array", []) => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
+        ("ActiveSupport::HashWithIndifferentAccess" | "HashWithIndifferentAccess", []) => {
+            crate::analyze::indifferent::of(Ty::Untyped)
+        }
+        ("ActiveSupport::HashWithIndifferentAccess" | "HashWithIndifferentAccess", [value]) => {
+            crate::analyze::indifferent::of(value.clone())
+        }
+        ("ActiveSupport::HashWithIndifferentAccess" | "HashWithIndifferentAccess", [_key, value]) => {
+            crate::analyze::indifferent::of(value.clone())
+        }
         _ => Ty::Class {
             id: ClassId(Symbol::new(name)),
             args: args.into(),

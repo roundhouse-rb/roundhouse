@@ -3818,9 +3818,16 @@ impl Analyzer {
                         // for an action that actually runs the filter, the
                         // filter's exact binding (including any Nil arm the
                         // action narrows itself) wins over the stripped base.
+                        let has_open = |t: &Ty| match t {
+                            Ty::Union { variants } => variants.iter().any(|arm| arm.is_open()),
+                            other => other.is_open(),
+                        };
                         for (k, v) in
                             merged_before_seed(&chained_filters, &action.name, &chained_bindings)
                         {
+                            if v.is_open() || (has_open(&v) && seed.contains_key(&k)) {
+                                continue;
+                            }
                             seed.insert(k, v);
                         }
                         events.push(Event::Seed((ctrl_name.clone(), action.name.clone()), seed.clone()));
@@ -4123,6 +4130,118 @@ impl Analyzer {
                     view_targets.push(conventional);
                 }
                 collect_action_render_views(&action.body, &prefix, &mut view_targets);
+                // Helper-delegated renders: an action or helper that delegates
+                // its `render :show` to a private helper (`github_failure` →
+                // `render_listing` → `render :show`) still feeds the ivars it
+                // assigns into that template. Walk same-controller and
+                // inherited helper bodies via cycle-safe BFS (depth-bounded),
+                // restricted to receiverless and explicit-`self` instance calls
+                // so class-side calls (`self.class.audit`, `Ctrl.audit`) are
+                // excluded and inherited helpers dispatching `self.helper`
+                // resolve in the child controller's context.
+                {
+                    fn collect_self_instance_calls(
+                        e: &Expr,
+                        self_is_controller: bool,
+                        out: &mut Vec<Symbol>,
+                    ) {
+                        if let ExprNode::Send { recv, method, args, block, .. } = &*e.node {
+                            let on_self_instance = self_is_controller
+                                && match recv {
+                                    None => true,
+                                    Some(r) => matches!(&*r.node, ExprNode::SelfRef),
+                                };
+                            if on_self_instance {
+                                out.push(method.clone());
+                            }
+                            if let Some(r) = recv {
+                                collect_self_instance_calls(r, self_is_controller, out);
+                            }
+                            for a in args {
+                                collect_self_instance_calls(a, self_is_controller, out);
+                            }
+                            if let Some(b) = block {
+                                let rebinds_self = matches!(
+                                    method.as_str(),
+                                    "instance_eval"
+                                        | "instance_exec"
+                                        | "class_eval"
+                                        | "class_exec"
+                                        | "module_eval"
+                                        | "module_exec"
+                                ) || (method.as_str() == "new"
+                                    && recv.as_ref().is_some_and(|r| {
+                                        matches!(
+                                            &*r.node,
+                                            ExprNode::Const { path }
+                                                if path.last().is_some_and(|s| matches!(
+                                                    s.as_str(),
+                                                    "Class" | "Module" | "Struct"
+                                                ))
+                                        )
+                                    }))
+                                    || (method.as_str() == "define"
+                                        && recv.as_ref().is_some_and(|r| {
+                                            matches!(
+                                                &*r.node,
+                                                ExprNode::Const { path }
+                                                    if path.last().is_some_and(|s| s.as_str() == "Data")
+                                            )
+                                        }));
+                                let block_self_is_controller = if rebinds_self {
+                                    on_self_instance
+                                        && matches!(method.as_str(), "instance_eval" | "instance_exec")
+                                } else {
+                                    self_is_controller
+                                };
+                                collect_self_instance_calls(b, block_self_is_controller, out);
+                            }
+                            return;
+                        }
+                        e.node
+                            .for_each_child(&mut |c| collect_self_instance_calls(c, self_is_controller, out));
+                    }
+
+                    const MAX_RENDER_HELPER_DEPTH: usize = 8;
+                    let own_bodies: HashMap<Symbol, &Expr> = controller
+                        .actions()
+                        .map(|a| (a.name.clone(), &a.body))
+                        .collect();
+                    let mut visited: BTreeSet<Symbol> = BTreeSet::new();
+                    visited.insert(action.name.clone());
+                    let mut queue: std::collections::VecDeque<(&Expr, usize)> =
+                        std::collections::VecDeque::new();
+                    queue.push_back((&action.body, 0));
+                    let mut helper_targets: Vec<Symbol> = Vec::new();
+                    while let Some((body, depth)) = queue.pop_front() {
+                        if depth >= MAX_RENDER_HELPER_DEPTH {
+                            continue;
+                        }
+                        let mut calls: Vec<Symbol> = Vec::new();
+                        collect_self_instance_calls(body, true, &mut calls);
+                        for method in calls {
+                            if !visited.insert(method.clone()) {
+                                continue;
+                            }
+                            let next = own_bodies
+                                .get(&method)
+                                .copied()
+                                .or_else(|| chained_bodies.get(&method).copied());
+                            if let Some(callee_body) = next {
+                                collect_action_render_views(callee_body, &prefix, &mut helper_targets);
+                                queue.push_back((callee_body, depth + 1));
+                            }
+                        }
+                    }
+                    for target in helper_targets {
+                        let stem = format!("{}.", target.as_str());
+                        if existing_view_names.contains(&target)
+                            || existing_view_names.iter().any(|v| v.as_str().starts_with(&stem))
+                        {
+                            view_targets.push(target);
+                        }
+                    }
+                }
                 // FORMAT VARIANTS of each target. Rails picks
                 // `messages/create.turbo_stream.erb` over
                 // `messages/create.html.erb` by the request's format,
@@ -9213,7 +9332,15 @@ fn collect_transitive_filter_ivars(
             let mut out = collect_transitive_filter_ivars(value, bodies, depth, visited, own);
             if !own {
                 // A class object stored is the class, as `walk_ivar_assignments` records the same write.
-                if let Some(ty) = value.ty.clone().map(|t| class_object_arg_ty(value, t)) {
+                // Skip open (`Ty::Var` / `Ty::Bottom`) values from Pass A so a
+                // transitive filter harvest never records unresolved placeholders
+                // that would shadow concrete Pass-B types.
+                if let Some(ty) = value
+                    .ty
+                    .clone()
+                    .map(|t| class_object_arg_ty(value, t))
+                    .filter(|t| !t.is_open())
+                {
                     union_ivar_maps(&mut out, HashMap::from_iter([(name.clone(), ty)]));
                 }
             }
@@ -9225,7 +9352,7 @@ fn collect_transitive_filter_ivars(
             let mut out = collect_transitive_filter_ivars(value, bodies, depth, visited, own);
             for (i, target) in targets.iter().enumerate() {
                 if let (LValue::Ivar { name }, false) = (target, own) {
-                    if let Some(ty) = body::multiassign_target_ty(value, i) {
+                    if let Some(ty) = body::multiassign_target_ty(value, i).filter(|t| !t.is_open()) {
                         union_ivar_maps(&mut out, HashMap::from_iter([(name.clone(), ty)]));
                     }
                 }

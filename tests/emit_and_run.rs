@@ -16154,6 +16154,12 @@ fn uri_parser_app() -> emit_and_run::Overlay {
   def self.urls(line)
     URI::RFC2396_PARSER.extract(line)
   end
+
+  def self.each_url(line)
+    seen = []
+    answer = URI::RFC2396_PARSER.extract(line) { |url| seen << url }
+    [seen, answer]
+  end
 end
 "#,
         )
@@ -16173,6 +16179,7 @@ raise "default" unless Linker.default("a b") == "a%20b"
 raise "extract one" unless Linker.urls("see https://a.example/x?y=1 now") == ["https://a.example/x?y=1"]
 raise "extract none" unless Linker.urls("no links here") == []
 raise "extract two" unless Linker.urls("http://a.example mailto:b@c.example") == ["http://a.example", "mailto:b@c.example"]
+raise "extract block" unless Linker.each_url("http://a.example x http://b.example") == [["http://a.example", "http://b.example"], nil]
 "##,
         )
         .assert_passes();

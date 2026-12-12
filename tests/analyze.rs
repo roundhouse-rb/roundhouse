@@ -5098,6 +5098,38 @@ end
 }
 
 #[test]
+fn uri_extract_answers_nil_with_a_block() {
+    // Without a block `extract` answers the URLs; with one it yields each
+    // and answers nil. A forwarded `&blk` may be nil, so it can be either.
+    let app = app_from_files(&[(
+        "app/models/linker.rb",
+        r#"class Linker
+  def plain(line)
+    URI::RFC2396_PARSER.extract(line)
+  end
+
+  def blocked(line)
+    URI::RFC2396_PARSER.extract(line) { |url| url.upcase }
+  end
+
+  def forwarded(line, &blk)
+    URI::RFC2396_PARSER.extract(line, &blk)
+  end
+end
+"#,
+    )]);
+    let linker = app.library_classes.iter().find(|c| c.name.0.as_str() == "Linker").expect("Linker");
+    let ty = |name: &str| {
+        let method = linker.methods.iter().find(|m| m.name.as_str() == name).expect("method");
+        method.body.ty.clone().expect("body typed")
+    };
+    let strings = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+    assert_eq!(ty("plain"), strings);
+    assert_eq!(ty("blocked"), Ty::Nil);
+    assert_eq!(ty("forwarded"), Ty::Union { variants: vec![strings, Ty::Nil].into() });
+}
+
+#[test]
 fn repeated_before_action_replaces_the_earlier_declaration() {
     // campfire's shape: the RoomScoped concern declares
     // `before_action :set_room`, and MessagesController, which includes

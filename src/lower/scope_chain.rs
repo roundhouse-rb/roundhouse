@@ -797,6 +797,7 @@ fn model_relation_root(
     let ExprNode::Send { recv: Some(r), method, .. } = &*expr.node else { return None };
     if !(is_relation_chain_method(method.as_str())
         || method.as_str() == "all"
+        || method.as_str() == "unscoped"
         || scope_names.contains(method))
     {
         return None;
@@ -3029,6 +3030,7 @@ pub fn mentions_model_chain_start(expr: &Expr, models: &HashSet<ClassId>) -> boo
             // `Developer.first(2)` / `.last(2)`.
             if (is_relation_chain_method(method.as_str())
                 || method.as_str() == "all"
+                || (method.as_str() == "unscoped" && args.is_empty() && block.is_none())
                 || CLASS_ROOT_TERMINALS.contains(&method.as_str())
                 || counted_terminal(method, args, block.as_ref()).is_some())
                 && const_model(r, models).is_some()
@@ -3196,7 +3198,9 @@ fn is_relation_expr(e: &Expr, ctx: &Ctx, locals: &Locals) -> bool {
         ExprNode::Ivar { name } => locals.rel.contains_key(&alias_key(name, true)),
         ExprNode::Send { method, recv: Some(r), args, block: None, .. } => {
             if let Some(m) = const_model(r, ctx.models) {
-                if ctx.scope_of(&m, method) {
+                if ctx.scope_of(&m, method)
+                    || (method.as_str() == "unscoped" && args.is_empty())
+                {
                     return true;
                 }
             }
@@ -4885,6 +4889,18 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             });
             model
         }
+        ExprNode::If { .. } => {
+            let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
+            let ExprNode::If { mut cond, mut then_branch, mut else_branch } = node else { unreachable!() };
+            rewrite(&mut cond, ctx, locals);
+            let t = rewrite(&mut then_branch, ctx, locals);
+            let e = rewrite(&mut else_branch, ctx, locals);
+            *expr.node = ExprNode::If { cond, then_branch, else_branch };
+            match (t, e) {
+                (Some(a), Some(b)) if a == b => Some(a),
+                _ => None,
+            }
+        }
         _ => {
             // Any other node (If/BoolOp/Case/…): recurse children, keeping
             // the same ctx + locals so the relation thread survives across
@@ -5347,6 +5363,10 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     let returns = ctx.user_returns.class.get(&(owner.clone(), method.clone())).cloned();
                     *expr = put(span, Some(r), method, args, block, parenthesized);
                     return returns;
+                }
+                if method.as_str() == "unscoped" && args.is_empty() && block.is_none() {
+                    *expr = put(span, Some(r), method, args, block, parenthesized);
+                    return Some(m);
                 }
                 if is_relation_chain_method(method.as_str())
                     || method.as_str() == "all"

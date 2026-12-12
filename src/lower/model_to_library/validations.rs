@@ -133,16 +133,20 @@ pub(super) fn push_validate_method(
                             // `lower::validations::acceptance_gaps_for_target`.
                             super::RuntimeRelation::Absent => Vec::new(),
                         }
-                    } else if let ValidationRule::Uniqueness { scope, case_sensitive, allow_nil, allow_blank } = rule {
+                    } else if let ValidationRule::Uniqueness { scope, case_sensitive, allow_nil, allow_blank, conditions } = rule {
                         match runtime_relation {
                             super::RuntimeRelation::Present => vec![inline_uniqueness_check(
-                                msgs, model, primary_key, &v.attribute, scope, *case_sensitive, *allow_nil, *allow_blank,
+                                msgs, model, primary_key, &v.attribute, scope, *case_sensitive, *allow_nil, *allow_blank, conditions.as_ref(),
                             )],
                             super::RuntimeRelation::Absent => {
-                                match table.and_then(|table| {
-                                    crate::lower::validations::strict_uniqueness_columns(model, table, &v.attribute, scope)
-                                        .map(|columns| (table, columns))
-                                }) {
+                                match if conditions.is_some() {
+                                    None
+                                } else {
+                                    table.and_then(|table| {
+                                        crate::lower::validations::strict_uniqueness_columns(model, table, &v.attribute, scope)
+                                            .map(|columns| (table, columns))
+                                    })
+                                } {
                                     Some((table, (column, scoped))) => {
                                         let name = super::adapter_emit::uniqueness::probe_name(&v.attribute, probes.len());
                                         probes.push(super::adapter_emit::uniqueness::synth_uniqueness_probe(
@@ -802,12 +806,13 @@ fn validation_rule_to_calls(
             attr_ty,
             *allow_nil,
         ),
-        ValidationRule::Format { pattern, flags, allow_nil, allow_blank } => skip_nil_or_blank(
+        ValidationRule::Format { pattern, flags, without, allow_nil, allow_blank } => skip_nil_or_blank(
             vec![inline_format_check(
                 msgs,
                 attr,
                 pattern,
                 flags,
+                *without,
                 attr_ty,
                 *allow_nil == Some(true) || *allow_blank == Some(true),
                 runtime_relation,
@@ -964,6 +969,7 @@ fn inline_uniqueness_check(
     case_sensitive: bool,
     allow_nil: bool,
     allow_blank: bool,
+    conditions: Option<&crate::dialect::UniquenessConditions>,
 ) -> Expr {
     let sym = |name: &str| {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } })
@@ -1038,14 +1044,14 @@ fn inline_uniqueness_check(
             relation = send(relation, "where", vec![hash(column.as_str(), ivar(&column))]);
         }
     }
-    let mut taken = send(relation, "exists?", vec![]);
     let not = |e: Expr| {
         Expr::new(
             Span::synthetic(),
             ExprNode::Send { recv: Some(e), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false },
         )
     };
-    if allow_blank {
+    let push_err = errors_push(attr.as_str(), msgs.error(attr.as_str(), "taken", &Default::default()));
+    let skip_guard = if allow_blank {
         // `blank?` spelled out (`nil?` or empty once stripped): the Spinel
         // runtime's String has no ActiveSupport `blank?`.
         let blank = bool_op(
@@ -1053,12 +1059,107 @@ fn inline_uniqueness_check(
             send(value.clone(), "nil?", vec![]),
             send(send(send(value.clone(), "to_s", vec![]), "strip", vec![]), "empty?", vec![]),
         );
-        taken = bool_op(BoolOpKind::And, not(blank), taken);
+        Some(not(blank))
     } else if allow_nil {
-        taken = bool_op(BoolOpKind::And, not(send(value.clone(), "nil?", vec![])), taken);
+        Some(not(send(value.clone(), "nil?", vec![])))
+    } else {
+        None
+    };
+    if let Some(cond) = conditions {
+        let rel_name = Symbol::from("__uniqueness_rel");
+        let rel_var = Expr::new(
+            Span::synthetic(),
+            ExprNode::Var { id: crate::ident::VarId(0), name: rel_name.clone() },
+        );
+        let assign_rel = |rhs: Expr| {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: rel_name.clone() },
+                    value: rhs,
+                },
+            )
+        };
+        let scoped = rewrite_uniqueness_conditions(&cond.body, cond.param.as_ref(), &rel_name);
+        let check = seq(vec![
+            assign_rel(relation),
+            assign_rel(scoped),
+            if_with_nil_else(send(rel_var, "exists?", vec![]), push_err),
+        ]);
+        return match skip_guard {
+            Some(guard) => if_with_nil_else(guard, check),
+            None => check,
+        };
     }
-    let push_err = errors_push(attr.as_str(), msgs.error(attr.as_str(), "taken", &Default::default()));
+    let mut taken = send(relation, "exists?", vec![]);
+    if let Some(guard) = skip_guard {
+        taken = bool_op(BoolOpKind::And, guard, taken);
+    }
     if_with_nil_else(taken, push_err)
+}
+
+/// Rewrite the body of `uniqueness: { conditions: -> { … } }` / `->(record) { … }`
+/// so implicit-self calls and `self` run on `rel_var` (the uniqueness
+/// `ActiveRecord::Relation`) while `param` (if any) refers to `self` (the
+/// validated record).
+fn rewrite_uniqueness_conditions(body: &Expr, param: Option<&Symbol>, rel_var: &Symbol) -> Expr {
+    const KERNEL_HELPERS: &[&str] = &[
+        "Array", "Complex", "Float", "Hash", "Integer", "Rational", "String",
+        "format", "sprintf", "raise", "fail", "puts", "p", "print", "warn",
+        "lambda", "proc", "rand", "sleep",
+    ];
+    fn walk(e: &mut Expr, param: Option<&Symbol>, rel_var: &Symbol) {
+        match &mut *e.node {
+            ExprNode::SelfRef => {
+                *e = Expr::new(
+                    e.span,
+                    ExprNode::Var { id: crate::ident::VarId(0), name: rel_var.clone() },
+                );
+            }
+            ExprNode::Var { name, .. } if param == Some(&*name) => {
+                *e = Expr::new(e.span, ExprNode::SelfRef);
+            }
+            ExprNode::Send { recv, method, args, block, .. } => {
+                if let Some(r) = recv {
+                    walk(r, param, rel_var);
+                }
+                for a in args.iter_mut() {
+                    walk(a, param, rel_var);
+                }
+                if let Some(b) = block {
+                    walk(b, param, rel_var);
+                }
+                if recv.is_none() && !KERNEL_HELPERS.contains(&method.as_str()) {
+                    *recv = Some(Expr::new(
+                        e.span,
+                        ExprNode::Var { id: crate::ident::VarId(0), name: rel_var.clone() },
+                    ));
+                }
+            }
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
+                let shadowed = param.is_some_and(|p| {
+                    params.contains(p)
+                        || rest_param.as_ref() == Some(p)
+                        || extra_params.iter().any(|ep| &ep.name == p)
+                        || block_param.as_ref() == Some(p)
+                        || block_locals.contains(p)
+                });
+                let inner_param = if shadowed { None } else { param };
+                for ep in extra_params.iter_mut() {
+                    if let Some(d) = &mut ep.default {
+                        walk(d, param, rel_var);
+                    }
+                }
+                walk(body, inner_param, rel_var);
+            }
+            _ => {
+                e.node.for_each_child_mut(&mut |c| walk(c, param, rel_var));
+            }
+        }
+    }
+    let mut out = body.clone();
+    walk(&mut out, param, rel_var);
+    out
 }
 
 /// What a required `belongs_to`'s presence check can read.
@@ -1926,6 +2027,7 @@ fn inline_format_check(
     attr: &Symbol,
     pattern: &str,
     flags: &str,
+    without: bool,
     attr_ty: Option<&Ty>,
     nil_skipped: bool,
     runtime_relation: super::RuntimeRelation,
@@ -1939,7 +2041,7 @@ fn inline_format_check(
         );
         send(regex_lit, "match?", vec![value])
     };
-    let valid = match runtime_relation {
+    let matched = match runtime_relation {
         super::RuntimeRelation::Present => matches(send(ivar(attr), "to_s", vec![])),
         super::RuntimeRelation::Absent => {
             let (attr_ty, nilable) = peel_nilable(attr_ty);
@@ -1967,16 +2069,20 @@ fn inline_format_check(
             }
         }
     };
-    let invalid = Expr::new(
-        Span::synthetic(),
-        ExprNode::Send {
-            recv: Some(valid),
-            method: Symbol::from("!"),
-            args: vec![],
-            block: None,
-            parenthesized: false,
-        },
-    );
+    let invalid = if without {
+        matched
+    } else {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(matched),
+                method: Symbol::from("!"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        )
+    };
     let push_err = errors_push(attr.as_str(), msgs.error(attr.as_str(), "invalid", &Default::default()));
     if_with_nil_else(invalid, push_err)
 }

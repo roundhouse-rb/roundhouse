@@ -8,6 +8,8 @@ module ActiveSupport
 
     def initialize: ((Integer | Float) seconds) -> void
     def self.time_operand: (untyped value) -> untyped
+    def self.add: (untyped receiver, Duration duration) -> untyped
+    def self.sub: (untyped receiver, Duration duration) -> untyped
     def self.seconds: ((Integer | Float) n) -> Duration
     def self.second: ((Integer | Float) n) -> Duration
     def self.minutes: ((Integer | Float) n) -> Duration

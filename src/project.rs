@@ -6088,6 +6088,12 @@ fn ruby_family_runtime_files(
         if path == "runtime/net_http.rb" {
             *content = NET_HTTP_STDLIB.to_string();
         }
+        if path == "runtime/openssl_spinel.rb" {
+            *content = "# Ruby's own openssl — see `project::ruby_runtime_files`.\n\
+                        # The reopen at runtime/spinel/openssl_spinel.rb exists for spinel.\n\
+                        require \"openssl\"\n"
+                .to_string();
+        }
         // `WebPush`: the gem itself. The spinel file ports the gem's
         // delivery over spinel's openssl package, whose byte-level key
         // API CRuby's openssl does not spell; here the façade file

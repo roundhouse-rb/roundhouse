@@ -353,6 +353,19 @@ fn rewrite_temporal_predicates(expr: &mut Expr) {
     expr.ty = Some(Ty::Bool);
 }
 
+fn is_time_only_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Time => true,
+        Ty::Union { variants } => {
+            variants.iter().any(|v| matches!(v, Ty::Time))
+                && variants
+                    .iter()
+                    .all(|v| matches!(v, Ty::Time | Ty::Int | Ty::Float | Ty::Nil))
+        }
+        _ => false,
+    }
+}
+
 /// `<t> - <dur>` / `<t> + <dur>` → the Duration's seconds, which is
 /// what the CRuby overlay's `Time#-` reopen unwraps to before calling
 /// through. `Time ± Numeric` is a `Time` on every ruby-family runtime
@@ -363,38 +376,62 @@ fn rewrite_temporal_predicates(expr: &mut Expr) {
 /// only one operand would quietly change what the expression means.
 fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
     expr.node.for_each_child_mut(&mut |child| rewrite_time_duration_arith(child, time_operands));
-    let is_arith = matches!(
+    let is_static_time_arith = matches!(
         &*expr.node,
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
             if args.len() == 1
                 && matches!(method.as_str(), "-" | "+")
                 && (is_duration_const_call(&args[0])
                     || (is_typed_duration(&args[0])
-                        && recv.ty.as_ref().is_some_and(Ty::contains_time)))
+                        && recv.ty.as_ref().is_some_and(is_time_only_ty)))
                 && !is_duration_const_call(recv)
                 && !is_typed_duration(recv)
     );
-    if !is_arith {
-        let ExprNode::Send {
-            recv: Some(recv),
-            method,
-            args,
-            block: None,
-            ..
-        } = &mut *expr.node
-        else {
-            return;
+    if is_static_time_arith {
+        let ExprNode::Send { args, .. } = &mut *expr.node else { unreachable!() };
+        let dur = take(&mut args[0]);
+        let span = dur.span;
+        args[0] = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(dur),
+                method: Symbol::from("value"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        args[0].ty = Some(Ty::Union { variants: vec![Ty::Int, Ty::Float].into() });
+        return;
+    }
+
+    // Untyped / ambiguous receiver with a typed `ActiveSupport::Duration`
+    // operand: guard the `.value` unwrapping on `receiver.is_a?(Time)` at
+    // runtime via `ActiveSupport::Duration.add` / `.sub`, so custom classes
+    // implementing `+` / `-` against `ActiveSupport::Duration` still receive
+    // the Duration object while untyped `Time` values work on Spinel.
+    let is_dynamic_duration_arith = time_operands
+        && matches!(
+            &*expr.node,
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if args.len() == 1
+                    && matches!(method.as_str(), "-" | "+")
+                    && is_typed_duration(&args[0])
+                    && recv.ty.as_ref().is_none_or(|t| {
+                        t.contains_time() || matches!(t, Ty::Untyped | Ty::Var { .. })
+                    })
+                    && !is_duration_const_call(recv)
+                    && !is_typed_duration(recv)
+        );
+    if is_dynamic_duration_arith {
+        let span = expr.span;
+        let ty = expr.ty.clone();
+        let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *expr.node else {
+            unreachable!()
         };
-        if !time_operands
-            || !matches!(recv.ty, Some(Ty::Time))
-            || !matches!(method.as_str(), "+" | "-")
-            || args.len() != 1
-            || matches!(args[0].ty, Some(Ty::Int | Ty::Float | Ty::Time))
-        {
-            return;
-        }
+        let helper = if method.as_str() == "+" { "add" } else { "sub" };
+        let receiver = take(recv);
         let operand = take(&mut args[0]);
-        let span = operand.span;
         let mut duration = Expr::new(
             span,
             ExprNode::Const {
@@ -405,33 +442,58 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
             id: ClassId(Symbol::from("ActiveSupport::Duration")),
             args: vec![].into(),
         });
-        args[0] = Expr::new(
-            span,
-            ExprNode::Send {
-                recv: Some(duration),
-                method: Symbol::from("time_operand"),
-                args: vec![operand],
-                block: None,
-                parenthesized: true,
-            },
-        );
-        args[0].ty = Some(Ty::Untyped);
+        *expr.node = ExprNode::Send {
+            recv: Some(duration),
+            method: Symbol::from(helper),
+            args: vec![receiver, operand],
+            block: None,
+            parenthesized: true,
+        };
+        expr.ty = ty;
         return;
     }
-    let ExprNode::Send { args, .. } = &mut *expr.node else { unreachable!() };
-    let dur = take(&mut args[0]);
-    let span = dur.span;
+
+    let ExprNode::Send {
+        recv: Some(recv),
+        method,
+        args,
+        block: None,
+        ..
+    } = &mut *expr.node
+    else {
+        return;
+    };
+    if !time_operands
+        || !recv.ty.as_ref().is_some_and(Ty::contains_time)
+        || !matches!(method.as_str(), "+" | "-")
+        || args.len() != 1
+        || matches!(args[0].ty, Some(Ty::Int | Ty::Float | Ty::Time))
+    {
+        return;
+    }
+    let operand = take(&mut args[0]);
+    let span = operand.span;
+    let mut duration = Expr::new(
+        span,
+        ExprNode::Const {
+            path: vec![Symbol::from("ActiveSupport"), Symbol::from("Duration")],
+        },
+    );
+    duration.ty = Some(Ty::Class {
+        id: ClassId(Symbol::from("ActiveSupport::Duration")),
+        args: vec![].into(),
+    });
     args[0] = Expr::new(
         span,
         ExprNode::Send {
-            recv: Some(dur),
-            method: Symbol::from("value"),
-            args: vec![],
+            recv: Some(duration),
+            method: Symbol::from("time_operand"),
+            args: vec![operand],
             block: None,
-            parenthesized: false,
+            parenthesized: true,
         },
     );
-    args[0].ty = Some(Ty::Union { variants: vec![Ty::Int, Ty::Float].into() });
+    args[0].ty = Some(Ty::Untyped);
 }
 
 fn is_typed_duration(expr: &Expr) -> bool {

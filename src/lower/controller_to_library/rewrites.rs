@@ -2494,6 +2494,24 @@ pub(super) fn rewrite_request_format(expr: &Expr) -> Expr {
                 },
             ))
         }
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "format="
+                && args.len() == 1
+                && matches!(&*recv.node, ExprNode::Send { recv: None, method, args, block: None, .. }
+                    if method.as_str() == "request" && args.is_empty())
+                && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { .. } }) =>
+        {
+            Some(Expr::new(
+                e.span,
+                ExprNode::Assign {
+                    target: LValue::Attr {
+                        recv: Expr::new(e.span, ExprNode::SelfRef),
+                        name: Symbol::from("request_format"),
+                    },
+                    value: args[0].clone(),
+                },
+            ))
+        }
         _ => None,
     })
 }

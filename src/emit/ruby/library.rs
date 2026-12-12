@@ -13010,6 +13010,10 @@ fn require_path_for_body_const(
         // swapped for the gem on the ruby family. Anchored for the same
         // reason Zlib is: nothing else writes a require for it.
         "Concurrent" => Some("runtime/concurrent".to_string()),
+        // `Zip` — rubyzip's File/Entry/OutputStream/Error, ported over Zlib in
+        // `runtime/spinel/rubyzip.rb` for spinel and swapped for `require "zip"`
+        // on the ruby family.
+        "Zip" => Some("runtime/rubyzip".to_string()),
         // `Mime::Type` — actionpack's registry, ported into
         // `runtime/ruby/mime.rb`. Anchored for every target: the
         // constant is actionpack's, not the stdlib's, so no bare

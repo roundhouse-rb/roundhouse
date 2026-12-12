@@ -6118,6 +6118,15 @@ fn ruby_family_runtime_files(
                         require \"concurrent\"\n"
                 .to_string();
         }
+        // `Zip` (`rubyzip`): the gem on the ruby family, the pure-Ruby Zlib
+        // port at `runtime/spinel/rubyzip.rb` on spinel.
+        if path == "runtime/rubyzip.rb" {
+            *content = "# The rubyzip gem's own — see `project::ruby_runtime_files`.\n\
+                        # The port at runtime/spinel/rubyzip.rb exists for spinel;\n\
+                        # this tree loads the real gem.\n\
+                        require \"zip\"\n"
+                .to_string();
+        }
     }
 
     // The image processor over the ruby-vips GEM when the app declares
@@ -10370,6 +10379,10 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // Ported for spinel (`runtime/ruby/rack_utils.rb`), the gem's own on
         // the ruby family; no strict target loads either.
         | "Rack::Utils" | "Rack::BodyProxy"
+        // `runtime/spinel/rubyzip.rb` on spinel, the rubyzip gem on the ruby family.
+        | "Zip" | "Zip::File" | "Zip::Entry" | "Zip::EntryInputStream" | "Zip::InputStream"
+        | "Zip::BufferIO" | "Zip::OutputStream"
+        | "Zip::Error" | "Zip::CompressionMethodError" | "Zip::EntryNameError"
         // `runtime/ruby/active_support_ext.rb` ships to the ruby family
         // and spinel only.
         | "ActiveSupport::JSON" | "ActiveSupport::Deprecation" | "ActiveSupport::Deprecation::DeprecatedConstantAccessor"
@@ -13153,7 +13166,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 7] = [
+    const TEST_GEMS: [(Marker, &str, &str); 8] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -13176,6 +13189,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
         (Marker::Constant("JWT"), "jwt", "jwt"),
         (Marker::Constant("RestClient"), "rest-client", "rest-client"),
         (Marker::Constant("WebAuthn"), "webauthn", "webauthn"),
+        (Marker::Constant("Zip"), "rubyzip", "zip"),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
@@ -13708,15 +13722,23 @@ fn apply_runtime_gem_wiring(files: &mut Vec<(String, String)>, app: &App) -> Res
     if needed.is_empty() && gated.is_empty() {
         return Ok(());
     }
+    let mut pinned_from_lock = false;
     if let Some((_, gemfile)) = files.iter_mut().find(|(path, _)| path == "Gemfile") {
         for gem in &needed {
-            let declaration = runtime_gem_declaration(app.gem_lock.as_ref(), gem, false)?;
+            let pin = *gem == "rubyzip";
+            let declaration = runtime_gem_declaration(app.gem_lock.as_ref(), gem, pin)?;
             if app.gem_lock.as_ref().is_some_and(|lock| lock.is_from_git(gem)) {
                 ensure_runtime_gem_declaration(gemfile, gem, &declaration);
             } else if !gemfile_declares_outside_test_group(gemfile, gem) {
                 ensure_runtime_gem_declaration(gemfile, gem, &declaration);
+                if pin && app.gem_lock.as_ref().and_then(|lock| lock.version_of(gem)).is_some() {
+                    pinned_from_lock = true;
+                }
             }
         }
+    }
+    if pinned_from_lock {
+        files.retain(|(path, _)| path != "Gemfile.lock");
     }
     for row in gated {
         if !needed.contains(&row.gem.as_str()) {
@@ -17708,12 +17730,13 @@ mod tests {
     /// and requires it.
     #[test]
     fn a_test_body_naming_a_ruby_family_gem_declares_it() {
-        for (body, gem) in [
-            ("Retryable.retryable(tries: 2) { 1 }", "retryable"),
-            ("JWT.encode({ a: 1 }, \"k\", \"HS256\")", "jwt"),
-            ("RestClient.get(\"http://example.test\")", "rest-client"),
-            ("client = ::RestClient", "rest-client"),
-            ("WebAuthn.generate_user_id", "webauthn"),
+        for (body, gem, entry) in [
+            ("Retryable.retryable(tries: 2) { 1 }", "retryable", "retryable"),
+            ("JWT.encode({ a: 1 }, \"k\", \"HS256\")", "jwt", "jwt"),
+            ("RestClient.get(\"http://example.test\")", "rest-client", "rest-client"),
+            ("client = ::RestClient", "rest-client", "rest-client"),
+            ("WebAuthn.generate_user_id", "webauthn", "webauthn"),
+            ("Zip::File.open(\"a.zip\") { |z| z }", "rubyzip", "zip"),
         ] {
             let mut files = vec![
                 ("test/test_helper.rb".to_string(), "require_relative \"../boot\"\n".to_string()),
@@ -17727,7 +17750,7 @@ mod tests {
             let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
             assert!(gemfile.contains(&format!("{gem:?}")), "{gem}: {gemfile}");
             let helper = &files.iter().find(|(p, _)| p == "test/test_helper.rb").unwrap().1;
-            assert!(helper.contains(&format!("require {gem:?}")), "{gem}: {helper}");
+            assert!(helper.contains(&format!("require {entry:?}")), "{gem}: {helper}");
         }
     }
 

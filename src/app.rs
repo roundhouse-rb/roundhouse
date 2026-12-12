@@ -127,6 +127,11 @@ pub struct App {
     /// unknown keywords through `super` into `Data#initialize`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_data_super_keywords: bool,
+    /// True when the target natively supports runtime `Object#extend` on any
+    /// live object (CRuby / JRuby), so `lower::object_extend` leaves instance
+    /// `extend` calls in place instead of replacing them with raise stubs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_object_extend: bool,
     /// Each gem-source file whose top level runs more than declarations
     /// when Ruby loads it (`ingest::library_class::file_program`): its
     /// declarations, statements and requires, in source order. The Ruby
@@ -1501,6 +1506,7 @@ impl App {
             native_library_keywords: false,
             partial_rows: false,
             native_data_super_keywords: false,
+            native_object_extend: false,
             file_programs: Vec::new(),
             boot_gem_entries: Vec::new(),
             controllers: Vec::new(),

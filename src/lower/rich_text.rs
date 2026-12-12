@@ -205,6 +205,7 @@ pub fn synthesize_record_model(app: &mut App) {
                 targets: vec![Symbol::from(SYNC_EMBEDS)],
                 on: None,
                 condition: None,
+                prepend: false,
             },
             leading_comments: Vec::new(),
             leading_blank_line: false,

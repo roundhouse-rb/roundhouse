@@ -4,7 +4,8 @@ module ActiveSupport
     SHA1_HEX_LENGTH: Integer
     @secret: String
     def initialize: (String secret) -> void
-    def generate: (untyped value, ?purpose: (String | Symbol)?) -> String
+    def generate: (untyped value, ?purpose: (String | Symbol)?, ?expires_in: untyped, ?expires_at: ::Time?) -> String
+    def expiry_seconds: (untyped expires_in) -> Float
     def verified: (String? message, ?purpose: (String | Symbol)?) -> untyped
     def verify: (String? message, ?purpose: (String | Symbol)?) -> untyped
     def decode: (String encoded) -> String

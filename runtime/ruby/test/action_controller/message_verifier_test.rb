@@ -211,5 +211,9 @@ class ActionControllerMessageVerifierTest < Minitest::Test
   def test_iso8601_ms_is_utc_with_three_fractional_digits
     assert_equal "2030-01-02T03:04:05.000Z",
                  ActionController::MessageVerifier.iso8601_ms(Time.utc(2030, 1, 2, 3, 4, 5))
+    assert_equal "2100-01-02T03:04:05.123Z",
+                 ActionController::MessageVerifier.iso8601_ms(Time.utc(2100, 1, 2, 3, 4, 5, 123_000))
+    assert_equal "2100-01-02T03:04:05.123Z",
+                 ActionController::MessageVerifier.iso8601_ms(Time.utc(2100, 1, 2, 3, 4, 5, 123_999))
   end
 end

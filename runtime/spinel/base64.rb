@@ -104,9 +104,9 @@ module Base64
   # explicit loop uses only the shapes the rest of this file already
   # does, which is what keeps it compiling on every ruby-family target.
   #
-  # Padding is KEPT, matching Rails' `urlsafe_encode64(bin,
-  # padding: true)` default — campfire calls it with no keyword.
-  def self.urlsafe_encode64(s)
+  # Padding is KEPT by default, matching Ruby's `urlsafe_encode64(bin,
+  # padding: true)` contract; passing `padding: false` strips trailing "=".
+  def self.urlsafe_encode64(s, padding: true)
     std = strict_encode64(s)
     out = +""
     i = 0
@@ -117,6 +117,8 @@ module Base64
         out << "-"
       elsif c == "/"
         out << "_"
+      elsif c == "=" && !padding
+        # omit padding when padding: false
       else
         out << c.to_s
       end

@@ -470,11 +470,20 @@ module Rails
       nil
     end
 
+    # Atomic write-if-absent in the typed store (backs `write(..., unless_exist: true,
+    # expires_in: ...)`). Returns true when stored, false when an unexpired entry exists.
+    def write_if_absent_str(key, value, ttl)
+      k = key.to_s
+      hit = read_str(k)
+      return false unless hit.nil?
+      write_str(k, value, ttl)
+      true
+    end
+
     # `opts` is Rails' entry-options Hash (`expires_in:`, `raw:`,
-    # `namespace:` ...) on every entry call, as on `fetch`. This store
-    # keeps nothing, so there is nothing to read them against; taking
-    # them is what keeps `write(k, v, expires_in: 30.minutes)` from
-    # raising on arity.
+    # `namespace:`, `unless_exist:` ...) on every entry call, as on `fetch`.
+    # The Spinel and CRuby overlays reopen `write` with synchronized storage
+    # and `unless_exist: true` compare-and-set semantics.
     def read(key, opts = {})
       nil
     end

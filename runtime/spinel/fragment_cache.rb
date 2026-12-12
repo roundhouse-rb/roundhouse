@@ -85,7 +85,7 @@ module Rails
       SHARD_LOCKS[s].synchronize do
         if entries.key?(k)
           due = SHARD_EXPIRES[s][k]
-          if due == 0 || due > Time.now.to_i
+          if due == 0.0 || due > Time.now.to_f
             hit = entries[k]
           else
             expired = true
@@ -107,10 +107,58 @@ module Rails
       expires = SHARD_EXPIRES[s]
       SHARD_LOCKS[s].synchronize do
         entries[k] = value
-        expires[k] = ttl > 0 ? Time.now.to_i + ttl : 0
+        expires[k] = ttl > 0 ? Time.now.to_f + ttl : 0.0
         if entries.size > SHARD_MAX
           entries.clear
           expires.clear
+        end
+      end
+      value
+    end
+
+    # Thread-safe atomic compare-and-set for the typed helper (`ttl == 0`
+    # means no expiry, matching `write_str`).
+    def write_if_absent_str(key, value, ttl)
+      write_if_absent_entry(key.to_s, value, ttl > 0, ttl.to_f)
+    end
+
+    # Shared CAS implementation keeping explicit expiration (including 0 and
+    # fractional seconds) distinct from the `0.0` no-expiry sentinel.
+    def write_if_absent_entry(k, value, has_expiry, ttl_seconds)
+      s = shard_of(k)
+      entries = SHARD_ENTRIES[s]
+      expires = SHARD_EXPIRES[s]
+      stored = false
+      SHARD_LOCKS[s].synchronize do
+        now = Time.now.to_f
+        hit = entries[k]
+        due = expires[k]
+        if hit.nil? || due.nil? || (due != 0.0 && due <= now)
+          entries[k] = value
+          if has_expiry
+            due_at = now + ttl_seconds
+            due_at = -1.0 if due_at == 0.0
+            expires[k] = due_at
+          else
+            expires[k] = 0.0
+          end
+          if entries.size > SHARD_MAX
+            entries.clear
+            expires.clear
+          end
+          stored = true
+        end
+      end
+      stored
+    end
+
+    def write(key, value, opts = {})
+      if opts.is_a?(Hash) && opts[:unless_exist]
+        ttl_val = opts[:expires_in]
+        if ttl_val.nil?
+          return write_if_absent_entry(key.to_s, value.to_s, false, 0.0)
+        else
+          return write_if_absent_entry(key.to_s, value.to_s, true, ttl_val.to_f)
         end
       end
       value
@@ -127,12 +175,13 @@ module Rails
       expires = SHARD_EXPIRES[s]
       n = 0
       SHARD_LOCKS[s].synchronize do
+        now = Time.now.to_f
         hit = entries[k]
         due = expires[k]
-        if hit.nil? || due.nil? || (due != 0 && due <= Time.now.to_i)
+        if hit.nil? || due.nil? || (due != 0.0 && due <= now)
           n = amount
           entries[k] = amount.to_s
-          expires[k] = ttl > 0 ? Time.now.to_i + ttl : 0
+          expires[k] = ttl > 0 ? now + ttl : 0.0
           if entries.size > SHARD_MAX
             entries.clear
             expires.clear

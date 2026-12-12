@@ -183,3 +183,66 @@ puts "ALL OK"
     );
     assert!(out.status.success(), "driver exited {:?}", out.status.code());
 }
+
+#[test]
+fn spinel_fragment_cache_write_unless_exist_distinguishes_explicit_expiry() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+require_relative "runtime/ruby/rails"
+require_relative "runtime/spinel/fragment_cache"
+
+cache = Rails::Cache.new
+cache.clear
+
+now = 1_900_000_000.0
+Time.singleton_class.alias_method :__fc_orig_now, :now
+Time.define_singleton_method(:now) { Time.at(now) }
+
+begin
+  # Explicit expires_in: 0 expires immediately (must NOT become permanent sentinel 0.0).
+  raise "zero acquire" unless cache.write("lock/zero", "1", unless_exist: true, expires_in: 0) == true
+  raise "zero should expire" unless cache.read_str("lock/zero").nil?
+  raise "zero reacquire" unless cache.write("lock/zero", "2", unless_exist: true, expires_in: 10) == true
+  raise "zero live after reacquire" unless cache.read_str("lock/zero") == "2"
+
+  # Fractional expires_in: 0.5 holds before 0.5s and expires at 0.5s.
+  raise "frac acquire" unless cache.write("lock/frac", "1", unless_exist: true, expires_in: 0.5) == true
+  now += 0.25
+  raise "frac should block" unless cache.write("lock/frac", "2", unless_exist: true, expires_in: 0.5) == false
+  raise "frac still readable" unless cache.read_str("lock/frac") == "1"
+  now += 0.3
+  raise "frac should expire" unless cache.read_str("lock/frac").nil?
+  raise "frac reacquire" unless cache.write("lock/frac", "3", unless_exist: true, expires_in: 10) == true
+
+  # Omitted expires_in stays permanent (no-expiry sentinel).
+  raise "perm acquire" unless cache.write("lock/perm", "1", unless_exist: true) == true
+  now += 100_000.0
+  raise "perm should block" unless cache.write("lock/perm", "2", unless_exist: true) == false
+  raise "perm still readable" unless cache.read_str("lock/perm") == "1"
+
+  # Typed helper write_if_absent_str preserves documented ttl=0 permanent behavior.
+  raise "typed acquire" unless cache.write_if_absent_str("lock/typed", "1", 0) == true
+  now += 100_000.0
+  raise "typed should block" unless cache.write_if_absent_str("lock/typed", "2", 0) == false
+  raise "typed still readable" unless cache.read_str("lock/typed") == "1"
+ensure
+  Time.singleton_class.alias_method :now, :__fc_orig_now
+  Time.singleton_class.remove_method :__fc_orig_now
+end
+
+puts "ALL OK"
+"##;
+    let out = Command::new("ruby")
+        .arg("-e")
+        .arg(script)
+        .current_dir(root)
+        .output()
+        .expect("ruby is on PATH");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("ALL OK"),
+        "spinel fragment_cache unless_exist failed\n=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}"
+    );
+    assert!(out.status.success(), "driver exited {:?}", out.status.code());
+}

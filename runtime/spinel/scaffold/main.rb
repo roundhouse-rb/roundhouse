@@ -461,7 +461,8 @@ module Main
     # icons. The Tep server sphttp-sendfiles whatever res.send_file
     # names; resolve the URL to its on-disk path + Content-Type here.
     # None of the dynamic routing below applies to a served file.
-    if Main.static_asset?(req.path)
+    if Main.static_asset?(req.path) &&
+       (req.path.start_with?("/assets/") || Sock.sphttp_filesize("static" + req.path) >= 0)
       Main.serve_static(req.path, res)
       return
     end

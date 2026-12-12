@@ -20,7 +20,7 @@ use std::path::Path;
 
 use serde_yaml_ng::Value;
 
-use crate::app::{CableRedisConfig, RedisSetting};
+use crate::app::{CableRedisConfig, CableSolidConfig, RedisSetting};
 use crate::vfs::Vfs;
 
 /// The production adapter's name (`None` without the file or the
@@ -79,6 +79,131 @@ pub fn parse(text: &str) -> (Option<String>, Option<CableRedisConfig>, Vec<Strin
         }
     };
     (Some(adapter), Some(CableRedisConfig { url, channel_prefix }), warnings)
+}
+
+/// The production `adapter: solid_cable` settings (`None` without the
+/// file, the section or that adapter), and a warning for anything in them
+/// that isn't read. The database file is resolved later, against
+/// config/database.yml (`database_file` is empty here).
+pub fn read_solid<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> (Option<CableSolidConfig>, Vec<String>) {
+    let Ok(bytes) = vfs.read(&dir.join("config/cable.yml")) else { return (None, Vec::new()) };
+    parse_solid(&String::from_utf8_lossy(&bytes))
+}
+
+/// solid_cable 4.1's `SolidCable::Configuration`, over the production
+/// section: `connects_to`, `polling_interval`, `message_retention`,
+/// `autotrim`, `trim_batch_size` and Action Cable's `channel_prefix`.
+/// `silence_polling`, `use_skip_locked`, `reconnect_attempts` and the
+/// writer's batching change no message, so they are not read. An
+/// encrypted cable (`encrypt:`) is not carried: its broadcasts stay in
+/// each process, with a warning.
+pub fn parse_solid(text: &str) -> (Option<CableSolidConfig>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let (text, tags) = mark_erb(text);
+    let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(&text) else { return (None, warnings) };
+    if doc.apply_merge().is_err() {
+        return (None, warnings);
+    }
+    let Some(Value::Mapping(production)) = doc.get("production").cloned() else { return (None, warnings) };
+    if !matches!(production.get("adapter"), Some(Value::String(a)) if a == "solid_cable") {
+        return (None, warnings);
+    }
+    let stays = "broadcasts stay in the process that makes them";
+    if production.get("encrypt").is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))) {
+        warnings.push(format!("config/cable.yml's production `encrypt:` is not carried by the solid_cable transport: {stays}"));
+        return (None, warnings);
+    }
+    let database = match production.get("connects_to") {
+        None | Some(Value::Null) => None,
+        Some(connects_to) => {
+            let writing = connects_to.get("database").and_then(|d| d.get("writing"));
+            let shards = connects_to.get("shards").is_some();
+            match writing {
+                Some(Value::String(name)) if !shards && erb_index(name).is_none() => Some(name.trim_start_matches(':').to_string()),
+                _ => {
+                    warnings.push(format!(
+                        "config/cable.yml's production `connects_to:` is read only as `database: {{ writing: <name> }}`: {stays}"
+                    ));
+                    return (None, warnings);
+                }
+            }
+        }
+    };
+    let mut duration = |key: &str, default: f64, require_positive: bool| -> f64 {
+        match production.get(key) {
+            None | Some(Value::Null) => default,
+            Some(Value::String(raw)) if raw.is_empty() => default,
+            Some(Value::String(raw)) => match parse_duration(raw) {
+                Some(v) if v.is_finite() && (if require_positive { v > 0.0 } else { v >= 0.0 }) => v,
+                Some(_) => {
+                    warnings.push(format!(
+                        "config/cable.yml's production `{key}:` (`{}`) must be a positive finite duration; the default {default} s is used",
+                        unmark(raw, &tags)
+                    ));
+                    default
+                }
+                None => {
+                    warnings.push(format!(
+                        "config/cable.yml's production `{key}:` (`{}`) is not read as `<amount>.<unit>`; the default {default} s is used",
+                        unmark(raw, &tags)
+                    ));
+                    default
+                }
+            },
+            Some(other) => {
+                warnings.push(format!("config/cable.yml's production `{key}:` ({other:?}) is not a String like `0.1.seconds`; the default {default} s is used"));
+                default
+            }
+        }
+    };
+    let polling_interval = duration("polling_interval", 0.1, true);
+    let message_retention = duration("message_retention", 86_400.0, true);
+    // `options.trim_batch_size.to_i`, 100 below 2.
+    let trim_batch_size = match production.get("trim_batch_size") {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    };
+    let trim_batch_size = if trim_batch_size < 2 { 100 } else { trim_batch_size };
+    let autotrim = !matches!(production.get("autotrim"), Some(Value::Bool(false)));
+    let channel_prefix = match production.get("channel_prefix") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(p)) if erb_index(p).is_none() => p.clone(),
+        Some(_) => {
+            warnings.push(format!("config/cable.yml's production `channel_prefix:` is not a literal String: {stays}"));
+            return (None, warnings);
+        }
+    };
+    let config = CableSolidConfig {
+        database,
+        database_file: String::new(),
+        polling_interval,
+        message_retention,
+        trim_batch_size,
+        autotrim,
+        channel_prefix,
+    };
+    (Some(config), warnings)
+}
+
+/// `SolidCable::Configuration#parse_duration`: `"0.1.seconds"` is the
+/// amount before the last dot and the ActiveSupport unit after it, in
+/// seconds.
+fn parse_duration(raw: &str) -> Option<f64> {
+    let (amount, unit) = raw.trim().rsplit_once('.')?;
+    let amount: f64 = amount.parse().ok()?;
+    let seconds = match unit {
+        "second" | "seconds" => 1.0,
+        "minute" | "minutes" => 60.0,
+        "hour" | "hours" => 3_600.0,
+        "day" | "days" => 86_400.0,
+        "week" | "weeks" => 604_800.0,
+        // ActiveSupport::Duration's SECONDS_PER_MONTH and SECONDS_PER_YEAR.
+        "month" | "months" => 2_629_746.0,
+        "year" | "years" => 31_556_952.0,
+        _ => return None,
+    };
+    Some(amount * seconds)
 }
 
 fn marker(i: usize) -> String {
@@ -159,7 +284,68 @@ fn mark_erb(text: &str) -> (String, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{parse, parse_solid};
+
+    /// The aboard's production section, as `rails solid_cable:install` writes it.
+    const ABOARD: &str = "development:\n  adapter: async\n\ntest:\n  adapter: test\n\nproduction:\n  adapter: solid_cable\n  connects_to:\n    database:\n      writing: cable\n  polling_interval: 0.1.seconds\n  message_retention: 1.day\n";
+
+    #[test]
+    fn solid_cable_reads_the_writing_database_and_durations() {
+        let (config, warnings) = parse_solid(ABOARD);
+        let config = config.expect("solid_cable is read");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(config.database.as_deref(), Some("cable"));
+        assert_eq!(config.polling_interval, 0.1);
+        assert_eq!(config.message_retention, 86_400.0);
+        assert_eq!(config.trim_batch_size, 100);
+        assert!(config.autotrim);
+        assert_eq!(config.channel_prefix, "");
+        // solid_cable is not redis: the Redis transport stays off.
+        assert_eq!(parse(ABOARD).0.as_deref(), Some("solid_cable"));
+        assert!(parse(ABOARD).1.is_none());
+    }
+
+    #[test]
+    fn solid_cable_defaults_and_settings() {
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n");
+        let config = config.unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!((config.database, config.polling_interval, config.message_retention), (None, 0.1, 86_400.0));
+        let (config, warnings) = parse_solid(
+            "production:\n  adapter: solid_cable\n  polling_interval: 2.minutes\n  message_retention: 3.hours\n  trim_batch_size: 500\n  autotrim: false\n  channel_prefix: app\n",
+        );
+        let config = config.unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!((config.polling_interval, config.message_retention, config.trim_batch_size), (120.0, 10_800.0, 500));
+        assert!(!config.autotrim);
+        assert_eq!(config.channel_prefix, "app");
+        // `trim_batch_size` below 2 is solid_cable's 100.
+        assert_eq!(parse_solid("production:\n  adapter: solid_cable\n  trim_batch_size: 1\n").0.unwrap().trim_batch_size, 100);
+    }
+
+    #[test]
+    fn solid_cable_what_is_not_read() {
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  polling_interval: <%= ENV['POLL'] %>\n");
+        assert_eq!(config.unwrap().polling_interval, 0.1);
+        assert!(warnings[0].contains("polling_interval"), "{warnings:?}");
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  polling_interval: -1.seconds\n");
+        assert_eq!(config.unwrap().polling_interval, 0.1);
+        assert!(warnings[0].contains("polling_interval"), "{warnings:?}");
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  polling_interval: 0.seconds\n");
+        assert_eq!(config.unwrap().polling_interval, 0.1);
+        assert!(warnings[0].contains("polling_interval"), "{warnings:?}");
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  message_retention: 0.seconds\n");
+        assert_eq!(config.unwrap().message_retention, 86_400.0);
+        assert!(warnings[0].contains("message_retention"), "{warnings:?}");
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  encrypt: true\n");
+        assert!(config.is_none());
+        assert!(warnings[0].contains("encrypt"), "{warnings:?}");
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  connects_to:\n    shards:\n      one:\n        writing: cable\n");
+        assert!(config.is_none());
+        assert!(warnings[0].contains("connects_to"), "{warnings:?}");
+        assert!(parse_solid("production:\n  adapter: redis\n").0.is_none());
+        assert!(parse_solid("development:\n  adapter: solid_cable\n").0.is_none());
+    }
     use crate::app::RedisSetting;
 
     #[test]

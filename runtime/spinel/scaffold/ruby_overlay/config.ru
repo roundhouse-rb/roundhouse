@@ -49,7 +49,9 @@ SidekiqPush.announce if JobRegistry.sidekiq?
 # to that stream name. Under config/cable.yml's `adapter: redis` (a tree
 # on :sidekiq), every broadcast goes through Redis instead, and comes back
 # to these sockets through the subscriber runtime/redis_cable.rb starts.
-Broadcasts.set_transport(RedisCable.enabled? ? RedisCable::Transport.new : Cable::Registry)
+# Under `adapter: solid_cable` in production it goes through the cable
+# database, and comes back through runtime/solid_cable.rb's poller.
+Broadcasts.set_transport(RedisCable.enabled? ? RedisCable::Transport.new : (CableSolid.enabled? ? CableSolid::Transport.new : Cable::Registry))
 
 # Thruster's response cache, in process (runtime/thruster_cache.rb says
 # why). Outermost, so a stored stylesheet or avatar is answered before

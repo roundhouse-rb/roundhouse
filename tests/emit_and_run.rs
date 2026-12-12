@@ -760,6 +760,8 @@ mod sidekiq_native_push;
 mod sidekiq_native_run;
 #[path = "emit_and_run/silent_lowerings.rs"]
 mod silent_lowerings;
+#[path = "emit_and_run/solid_cable.rs"]
+mod solid_cable;
 #[path = "emit_and_run/validates_options.rs"]
 mod validates_options;
 #[path = "emit_and_run/validates_uniqueness.rs"]

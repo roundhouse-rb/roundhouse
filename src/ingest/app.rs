@@ -1943,6 +1943,10 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     // broadcasts in the worker, as Rails does with `async`: say so.
     // The warning for that waits for ApplicationJob's adapter, below.
     let (cable_adapter, cable_redis, cable_warnings) = super::cable_yml::read(vfs, dir);
+    // `adapter: solid_cable`: its database file is resolved once
+    // config/database.yml is read, below.
+    let (cable_solid, cable_solid_warnings) = super::cable_yml::read_solid(vfs, dir);
+    cable_solid_warnings.into_iter().for_each(warn_solid_cable);
     app.cable_redis = cable_redis;
     sidekiq_warnings.extend(cable_warnings);
     let app_config_path = dir.join("config/application.rb");
@@ -2580,6 +2584,7 @@ end
         let joined = queue_joined.then_some("db/queue_schema.rb");
         app.database_refusals.extend(named_schema.refusals(file, joined));
     }
+    app.cable_solid = cable_solid.and_then(|config| resolve_solid_cable(&app.databases, config));
 
     for root in &roots {
         let controllers_dir = dir.join(root).join("controllers");
@@ -17077,6 +17082,38 @@ fn require_sidekiq_redis_url(app: &App) {
 /// be honored.
 fn refuse_sidekiq(detail: String) {
     super::prism::push(crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "Sidekiq", detail));
+}
+
+/// config/cable.yml's solid_cable database, as the file that
+/// config/database.yml's production configuration names: the one
+/// `connects_to` writes to, else the primary, as `SolidCable::Record`
+/// connects. Only a SQLite configuration with a literal file is carried;
+/// any other keeps broadcasts in each process, with a warning.
+fn resolve_solid_cable(databases: &[crate::database::Database], mut config: crate::app::CableSolidConfig) -> Option<crate::app::CableSolidConfig> {
+    let found = databases.iter().find(|d| {
+        d.env == "production" && config.database.as_ref().map_or(d.primary, |name| &d.name == name)
+    });
+    let named = config.database.as_ref().map_or_else(|| "the primary".to_string(), |name| format!("`{name}`"));
+    let file = found.filter(|d| d.adapter == crate::database::DatabaseAdapter::Sqlite3).and_then(|d| d.database.clone());
+    match file {
+        Some(file) if !file.is_empty() && file != ":memory:" && !file.starts_with("file:") => {
+            config.database_file = file;
+            Some(config)
+        }
+        _ => {
+            warn_solid_cable(format!(
+                "config/cable.yml's solid_cable writes to {named}, which config/database.yml's production section does not name as a SQLite file: broadcasts stay in the process that makes them"
+            ));
+            None
+        }
+    }
+}
+
+/// A warning about what ingest reads from config/cable.yml's solid_cable.
+fn warn_solid_cable(detail: String) {
+    let mut d = crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "solid_cable", detail);
+    d.severity = crate::diagnostic::Severity::Warning;
+    super::prism::push(d);
 }
 
 /// A warning about what ingest reads from the app's Sidekiq settings.

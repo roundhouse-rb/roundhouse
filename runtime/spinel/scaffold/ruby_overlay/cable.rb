@@ -1031,6 +1031,9 @@ module Cable
     # (runtime/redis_cable.rb): started here, on the request thread, so
     # its wait for the first confirmation never stalls the reactor.
     RedisCable.ensure_subscriber
+    # Or its solid_cable poller (runtime/solid_cable.rb), which reads the
+    # last message id here, before the socket is attached.
+    CableSolid.ensure_subscriber
     socket = env["rack.hijack"].call
     conn = Connection.new(env, socket, identity == NO_IDENTITY ? nil : identity)
     Reactor.attach(conn)

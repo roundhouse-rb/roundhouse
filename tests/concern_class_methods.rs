@@ -339,7 +339,7 @@ fn library_factory_splicing_preserves_lexical_constants_and_carrier_boundaries()
     let emitted = ruby::emit_library(&app);
     for class in ["reading", "packet"] {
         let values = emitted.iter().find(|f| f.path.to_string_lossy().ends_with(&format!("/{class}.rb"))).unwrap();
-        assert!(values.content.contains("value = Factory::PREFIX"), "{}", values.content);
+        assert!(values.content.contains("value = ::Factory::PREFIX"), "{}", values.content);
         assert!(!values.content.contains("def self.module_only"), "{}", values.content);
         assert_eq!(values.content.matches("def self.build").count(), 1, "{}", values.content);
     }

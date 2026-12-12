@@ -2434,10 +2434,16 @@ module ActiveRecord
       status = false
       @_save_halted = false
       self.class.transaction do
-        # Ahead of valid?, as base.rb's save explains.
-        _autosave_belongs_to
-        ok = valid?
-        status = ok ? save_after_validation : false
+        begin
+          # Ahead of valid?, as base.rb's save explains.
+          _autosave_belongs_to
+          ok = valid?
+          status = ok ? save_after_validation : false
+        rescue ActiveRecord::RecordInvalid
+          # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save
+          # after the owner's), rolled back. Not one an after_commit raises: the transaction has committed by then.
+          status = false
+        end
         raise ActiveRecord::Rollback unless status
       end
       status

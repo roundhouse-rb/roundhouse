@@ -85,7 +85,7 @@ module Rails
       SHARD_LOCKS[s].synchronize do
         if entries.key?(k)
           due = SHARD_EXPIRES[s][k]
-          if due == 0 || due > Time.now.to_i
+          if due == 0.0 || due > Time.now.to_f
             hit = entries[k]
           else
             expired = true
@@ -105,13 +105,73 @@ module Rails
       s = shard_of(k)
       entries = SHARD_ENTRIES[s]
       expires = SHARD_EXPIRES[s]
+      ttl_f = ttl.to_f
       SHARD_LOCKS[s].synchronize do
         entries[k] = value
-        expires[k] = ttl > 0 ? Time.now.to_i + ttl : 0
+        expires[k] = ttl_f > 0.0 ? Time.now.to_f + ttl_f : 0.0
         if entries.size > SHARD_MAX
           entries.clear
           expires.clear
         end
+      end
+      value
+    end
+
+    # Thread-safe atomic compare-and-set for `write(..., unless_exist: true, expires_in:)`.
+    def write_if_absent_str(key, value, ttl)
+      k = key.to_s
+      s = shard_of(k)
+      entries = SHARD_ENTRIES[s]
+      expires = SHARD_EXPIRES[s]
+      ttl_f = ttl.to_f
+      stored = false
+      SHARD_LOCKS[s].synchronize do
+        hit = entries[k]
+        due = expires[k]
+        now = Time.now.to_f
+        if hit.nil? || due.nil? || (due != 0.0 && due <= now)
+          entries[k] = value
+          expires[k] = ttl_f > 0.0 ? now + ttl_f : 0.0
+          if entries.size > SHARD_MAX
+            entries.clear
+            expires.clear
+          end
+          stored = true
+        end
+      end
+      stored
+    end
+
+    def read(key, opts = {})
+      read_str(key.to_s)
+    end
+
+    def exist?(key, opts = {})
+      !read_str(key.to_s).nil?
+    end
+
+    def write(key, value, opts = {})
+      ttl_present = false
+      ttl = 0.0
+      unless_exist = false
+      if opts.is_a?(Hash)
+        if opts.key?(:expires_in) && !opts[:expires_in].nil?
+          ttl_present = true
+          ttl = opts[:expires_in].to_f
+        end
+        unless_exist = !!opts[:unless_exist]
+      end
+      if unless_exist
+        return false if ttl_present && ttl <= 0.0
+        return write_if_absent_str(key.to_s, value.to_s, ttl)
+      end
+      if ttl_present && ttl <= 0.0
+        forget(key.to_s)
+        return true
+      end
+      if value.is_a?(String)
+        write_str(key.to_s, value, ttl)
+        return true
       end
       value
     end
@@ -125,14 +185,16 @@ module Rails
       s = shard_of(k)
       entries = SHARD_ENTRIES[s]
       expires = SHARD_EXPIRES[s]
+      ttl_f = ttl.to_f
       n = 0
       SHARD_LOCKS[s].synchronize do
         hit = entries[k]
         due = expires[k]
-        if hit.nil? || due.nil? || (due != 0 && due <= Time.now.to_i)
+        now = Time.now.to_f
+        if hit.nil? || due.nil? || (due != 0.0 && due <= now)
           n = amount
           entries[k] = amount.to_s
-          expires[k] = ttl > 0 ? Time.now.to_i + ttl : 0
+          expires[k] = ttl_f > 0.0 ? now + ttl_f : 0.0
           if entries.size > SHARD_MAX
             entries.clear
             expires.clear

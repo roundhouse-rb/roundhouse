@@ -134,7 +134,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
             diagnostics.push(Diagnostic::unsupported(span, None, "Data.define", "Data visibility macro has an app-defined owner")); continue;
         }
         if let Some(span) = factory.data_constructor_visibility()
-            && (app.library_classes.iter().any(|class| !class.parent_span.is_synthetic()
+            && (app.library_classes.iter().any(|class| !class.is_module && !class.parent_span.is_synthetic()
                 && class.parent.as_ref().is_none_or(|parent| {
                     let path = parent.0.as_str().split("::").map(Symbol::from).collect::<Vec<_>>();
                     resolver.namespace(class.parent_span, &path).is_none()

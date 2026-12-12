@@ -9508,6 +9508,7 @@ fn build_sourced_filter_chain(
     let mut chain: Vec<(Filter, ClassId)> = Vec::new();
     let mut block_bindings: Vec<(Symbol, HashMap<Symbol, Ty>)> = Vec::new();
 
+    let mut scope_consts = crate::ingest::controller::ScopeConsts::for_controller(controller);
     for (idx, item) in controller.body.iter().enumerate() {
         match item {
             ControllerBodyItem::Filter { filter, .. } => {
@@ -9515,6 +9516,7 @@ fn build_sourced_filter_chain(
                 chain.push((filter.clone(), source));
             }
             ControllerBodyItem::Unknown { expr, .. } => {
+                crate::ingest::controller::record_expr_scope_const(expr, Some(&own_id), &mut scope_consts);
                 let ExprNode::Send { recv: None, method, args: _, block, .. } = &*expr.node
                 else {
                     continue;
@@ -9577,7 +9579,7 @@ fn build_sourced_filter_chain(
                     // / `build_filter_preamble` agree on what counts).
                     "before_action" | "after_action" | "prepend_before_action" => {
                         let Some(target_info) =
-                            crate::ingest::controller::lambda_filter_target(expr)
+                            crate::ingest::controller::lambda_filter_target_with_consts(expr, Some(&own_id), &scope_consts)
                         else {
                             continue;
                         };
@@ -13476,6 +13478,8 @@ mod concern_method_snapshot_tests {
             layout: crate::dialect::LayoutDecl::Inherit,
             sibling_classes: vec![],
             csp_header: false,
+            enclosing_nesting: vec![],
+            scope_const_barriers: vec![],
         }
     }
 

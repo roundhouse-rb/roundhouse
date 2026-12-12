@@ -10,7 +10,7 @@ use crate::expr::{Arm, BoolOpKind, BoolOpSurface, Expr, ExprNode, InterpPart, Li
 use crate::span::Span;
 
 use super::util::{
-    array_style_from, constant_id_str, constant_path_segments, slice_has_blank_line, symbol_value,
+    array_style_from, constant_id_str, slice_has_blank_line, symbol_value,
 };
 use super::{IngestError, IngestResult};
 
@@ -116,14 +116,23 @@ fn multi_write_target(node: &Node<'_>, file: &str) -> IngestResult<crate::expr::
         // `A, B = pair` — class-scoped constants, as `A = …` writes.
         Ok(crate::expr::LValue::Const { path: vec![Symbol::from(constant_id_str(&ct.name()))] })
     } else if let Some(cp) = node.as_constant_path_target_node() {
-        // `Foo::A, Foo::B = pair` — qualified constants.
-        let mut path: Vec<Symbol> = cp
-            .parent()
-            .and_then(|p| crate::ingest::util::constant_path_segments_strs(&p))
-            .unwrap_or_default()
-            .into_iter()
-            .map(Symbol::from)
-            .collect();
+        // `Foo::A, Foo::B = pair` / `::A, ::Foo::B = pair` — qualified constants.
+        let mut path: Vec<Symbol> = match cp.parent() {
+            None => vec![Symbol::from("")],
+            Some(p) => {
+                let mut segs: Vec<Symbol> = crate::ingest::util::constant_path_segments_strs(&p)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(Symbol::from)
+                    .collect();
+                if p.as_constant_path_node()
+                    .is_some_and(|c| crate::ingest::util::constant_path_is_rooted(&c))
+                {
+                    segs.insert(0, Symbol::from(""));
+                }
+                segs
+            }
+        };
         if let Some(id) = cp.name() {
             path.push(Symbol::from(constant_id_str(&id)));
         }
@@ -1183,10 +1192,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             // first segment keeps that through passes that qualify a bare
             // name into its enclosing namespace (`qualify_lexical_consts`
             // made it `BackgroundQueue::StatsD`) and emits as `::StatsD`.
-            let mut path = constant_path_segments(&p);
-            if super::util::constant_path_is_rooted(&p) {
-                path.insert(0, Symbol::from(""));
-            }
+            let path = super::util::rooted_constant_path_segments(&p);
             ExprNode::Const { path }
         }
         n if n.as_call_node().is_some() => {
@@ -1966,11 +1972,11 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                 value,
             }
         }
-        // `Foo::BAR = expr` — qualified constant write.
+        // `Foo::BAR = expr` / `::BAR = expr` — qualified or rooted constant write.
         n if n.as_constant_path_write_node().is_some() => {
             let w = n.as_constant_path_write_node().unwrap();
             let target_node = w.target();
-            let path = crate::ingest::util::constant_path_segments(&target_node);
+            let path = crate::ingest::util::rooted_constant_path_segments(&target_node);
             let value = ingest_expr(&w.value(), file)?;
             ExprNode::Assign {
                 target: crate::expr::LValue::Const { path },
@@ -2246,7 +2252,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
         }
         n if n.as_constant_path_or_write_node().is_some() => {
             let w = n.as_constant_path_or_write_node().unwrap();
-            let path = crate::ingest::util::constant_path_segments(&w.target());
+            let path = crate::ingest::util::rooted_constant_path_segments(&w.target());
             let value = ingest_expr(&w.value(), file)?;
             ExprNode::OpAssign {
                 target: crate::expr::LValue::Const { path },
@@ -2256,7 +2262,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
         }
         n if n.as_constant_path_and_write_node().is_some() => {
             let w = n.as_constant_path_and_write_node().unwrap();
-            let path = crate::ingest::util::constant_path_segments(&w.target());
+            let path = crate::ingest::util::rooted_constant_path_segments(&w.target());
             let value = ingest_expr(&w.value(), file)?;
             ExprNode::OpAssign {
                 target: crate::expr::LValue::Const { path },
@@ -2266,7 +2272,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
         }
         n if n.as_constant_path_operator_write_node().is_some() => {
             let w = n.as_constant_path_operator_write_node().unwrap();
-            let path = crate::ingest::util::constant_path_segments(&w.target());
+            let path = crate::ingest::util::rooted_constant_path_segments(&w.target());
             let op = op_assign_op_from_binary(&constant_id_str(&w.binary_operator()))
                 .ok_or_else(|| IngestError::Unsupported {
                     file: file.into(),

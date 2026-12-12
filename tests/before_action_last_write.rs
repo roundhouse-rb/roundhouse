@@ -204,7 +204,8 @@ fn prepend_options_keep_the_same_fallback_in_named_batch_and_block_forms() {
 }
 
 /// `only: ACTIONS` isn't `only: []`. `--continue` keeps a block filter whose
-/// action list ingest can't read, and its write must still reach the view.
+/// action list ingest can't read (a dynamic constant), and its write must still
+/// reach the view.
 #[test]
 fn a_block_filter_with_an_unread_action_list_still_writes_for_the_view() {
     for (name, filter) in [
@@ -213,7 +214,7 @@ fn a_block_filter_with_an_unread_action_list_still_writes_for_the_view() {
         ("lambda", "before_action -> { @x = 1 }, only: ACTIONS"),
     ] {
         let source = format!(
-            "class PostsController < ApplicationController\n  ACTIONS = [:index].freeze\n  {filter}\n  def index; end\nend\n"
+            "class PostsController < ApplicationController\n  ACTIONS = compute_actions\n  {filter}\n  def index; end\nend\n"
         );
         let root = scratch::dir(&format!("before-action-unread-{name}"));
         for (path, contents) in files(&[("posts", &source)], "posts/index", "<%= @x.zzz %>") {

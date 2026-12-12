@@ -8515,8 +8515,10 @@ fn report_unrecognized_controller_macros(app: &App) {
                 .map(|s| s.path.clone())
                 .unwrap_or_else(|| controller.name.0.as_str().to_string())
         };
+        let mut scope_consts = super::controller::ScopeConsts::for_controller(controller);
         for item in &controller.body {
             let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+            super::controller::record_expr_scope_const(expr, Some(&controller.name), &mut scope_consts);
             let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
                 continue;
             };
@@ -8561,7 +8563,8 @@ fn report_unrecognized_controller_macros(app: &App) {
                     || (matches!(
                         method.as_str(),
                         "before_action" | "after_action" | "prepend_before_action"
-                    ) && (super::controller::lambda_filter_target(expr).is_some()
+                    ) && (super::controller::lambda_filter_target_with_consts(expr, Some(&controller.name), &scope_consts)
+                        .is_some()
                         || super::controller::next_restructure_refusal(expr)));
                 if claimed {
                     continue;
@@ -8640,7 +8643,7 @@ fn report_unrecognized_controller_macros(app: &App) {
             // recognizer `build_filter_preamble` lowers it with and
             // `build_sourced_filter_chain` seeds its ivars with, so this
             // exclusion is exactly as wide as the support actually is.
-            if super::controller::lambda_filter_target(expr).is_some() {
+            if super::controller::lambda_filter_target_with_consts(expr, Some(&controller.name), &scope_consts).is_some() {
                 continue;
             }
             if is_recognized_wrap_parameters(method.as_str(), args) {
@@ -14223,6 +14226,8 @@ fn synthesize_redirect_controller(
         layout: crate::dialect::LayoutDecl::default(),
         sibling_classes: Vec::new(),
         csp_header: false,
+        enclosing_nesting: Vec::new(),
+        scope_const_barriers: Vec::new(),
     }
 }
 

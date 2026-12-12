@@ -418,6 +418,8 @@ fn ingest_roda_class(source: &[u8], file: &str, app: &mut App) -> IngestResult<S
         layout: LayoutDecl::Inherit,
         sibling_classes: Vec::new(),
         csp_header: false,
+        enclosing_nesting: Vec::new(),
+        scope_const_barriers: Vec::new(),
     });
 
     let Some(route_call) = route_call else {
@@ -986,6 +988,8 @@ impl<'f> RouteWalker<'f> {
                 layout: LayoutDecl::Inherit,
                 sibling_classes: Vec::new(),
                 csp_header: false,
+                enclosing_nesting: Vec::new(),
+                scope_const_barriers: Vec::new(),
             });
         }
     }

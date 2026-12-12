@@ -942,6 +942,17 @@ pub(super) fn shareable_proc_block<'pr>(node: &Node<'pr>) -> Option<ruby_prism::
     call.block()?.as_block_node()
 }
 
+/// Segments of a `ConstantPathNode` preserving a leading `""` sentinel when
+/// the path is top-level rooted (`::Foo`, `::Foo::Bar`), matching
+/// `ExprNode::Const` and `LValue::Const` conventions.
+pub(super) fn rooted_constant_path_segments(p: &ruby_prism::ConstantPathNode<'_>) -> Vec<Symbol> {
+    let mut path = constant_path_segments(p);
+    if constant_path_is_rooted(p) {
+        path.insert(0, Symbol::from(""));
+    }
+    path
+}
+
 /// The leading `::` belongs to the innermost path node in `::A::B`.
 pub(super) fn constant_path_is_rooted(p: &ruby_prism::ConstantPathNode<'_>) -> bool {
     match p.parent() {

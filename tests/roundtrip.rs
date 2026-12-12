@@ -138,6 +138,8 @@ fn tiny_blog_round_trips() {
         layout: Default::default(),
         sibling_classes: Vec::new(),
         csp_header: false,
+        enclosing_nesting: Vec::new(),
+        scope_const_barriers: Vec::new(),
     };
 
     let routes = RouteTable {

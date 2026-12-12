@@ -872,12 +872,15 @@ fn remove_scratch(emitted: &Path) {
 }
 
 /// `ruby`, with the prerequisite checked once and named on failure.
-/// Run a native build of `dir` once per identical program: whether an identical tree already passed under the same
-/// compiler (a mode whose emit is the default's, `ROUNDHOUSE_PARAM_BINDS=1` on Spinel), and the mark to write once
-/// `dir` passes, `None` where no key can be made. The key is every file under `dir`, by path and content, and the
-/// compiler's resolved path, size and time.
+/// The environment variable a test that runs its modes as child processes sets for them, naming that run: the
+/// children of one run share [`native_seen`]'s marks.
+pub const NATIVE_RUN: &str = "ROUNDHOUSE_NATIVE_RUN";
+
+/// Run a native build of `dir` once per identical program within one run: whether an identical tree already passed
+/// in this run (a mode whose emit is the default's, `ROUNDHOUSE_PARAM_BINDS=1` on Spinel), and the mark to write
+/// once `dir` passes. Outside a run, or where no mark can be kept, every tree is built.
 #[allow(dead_code)]
-pub fn native_seen(dir: &Path, compiler: &str) -> (bool, Option<PathBuf>) {
+pub fn native_seen(dir: &Path) -> (bool, Option<PathBuf>) {
     use std::hash::{Hash, Hasher};
     fn walk(root: &Path, at: &Path, h: &mut std::collections::hash_map::DefaultHasher) {
         let mut entries: Vec<_> = std::fs::read_dir(at).map(|d| d.filter_map(|e| e.ok()).collect()).unwrap_or_default();
@@ -892,24 +895,16 @@ pub fn native_seen(dir: &Path, compiler: &str) -> (bool, Option<PathBuf>) {
             }
         }
     }
-    // Not through a shell: a path with a space in it would resolve to nothing, the same key for every such compiler.
-    let resolved = if compiler.contains('/') {
-        Some(PathBuf::from(compiler))
-    } else {
-        std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(compiler)).find(|c| c.is_file()))
-    };
-    let Some(meta) = resolved.as_ref().and_then(|r| std::fs::metadata(r).ok()) else {
+    // Not kept across runs: the compiler, SQLite and the rest of the toolchain can change between them, and none of it is in the key.
+    let Some(run) = std::env::var_os(NATIVE_RUN) else {
         return (false, None);
     };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    walk(dir, dir, &mut h);
-    resolved.hash(&mut h);
-    meta.len().hash(&mut h);
-    meta.modified().ok().hash(&mut h);
-    let marks = std::env::temp_dir().join("roundhouse-native-passed");
+    let marks = std::env::temp_dir().join("roundhouse-native-passed").join(run);
     if std::fs::create_dir_all(&marks).is_err() {
         return (false, None);
     }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    walk(dir, dir, &mut h);
     let mark = marks.join(format!("{:016x}", h.finish()));
     (mark.exists(), Some(mark))
 }

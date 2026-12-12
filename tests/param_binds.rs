@@ -220,7 +220,7 @@ fn run_script(dir: &std::path::Path, script: &str, native: bool) {
     println!("gate tree: {}", dir.display());
     if native {
         let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
-        let (seen, mark) = emit_and_run::native_seen(dir, &compiler);
+        let (seen, mark) = emit_and_run::native_seen(dir);
         if seen {
             println!("the same program already passed natively");
             return;
@@ -240,8 +240,9 @@ fn run_script(dir: &std::path::Path, script: &str, native: bool) {
                 // a caller's value of 1 would deadlock our four-lease barrier.
                 .env("DATABASE_POOL_SIZE", "4"),
         );
+        // Not a failure of the probe: a mark that cannot be written only costs the next mode its build.
         if let Some(mark) = mark {
-            std::fs::write(mark, "").unwrap();
+            let _ = std::fs::write(mark, "");
         }
     } else {
         success(emit_and_run::ruby().arg("bind_gate.rb").current_dir(dir));
@@ -565,11 +566,14 @@ fn raw_where_substitution_ruby() {
 fn native_gates_spinel() {
     let test = test_subprocess::name!("native_gates_spinel");
     if std::env::var_os("ROUNDHOUSE_BINDS_CHILD").is_none() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let run = format!("{}-{nanos}", std::process::id());
         for mode in [None, Some("0"), Some("1")] {
             println!("{test}: ROUNDHOUSE_PARAM_BINDS={mode:?}");
             let mut child = Command::new(std::env::current_exe().unwrap());
             child.args(["--exact", test, "--include-ignored", "--nocapture"])
                 .env("ROUNDHOUSE_BINDS_CHILD", "1")
+                .env(emit_and_run::NATIVE_RUN, &run)
                 .env_remove("ROUNDHOUSE_PARAM_BINDS");
             if let Some(mode) = mode {
                 child.env("ROUNDHOUSE_PARAM_BINDS", mode);

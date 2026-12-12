@@ -949,7 +949,7 @@ pub(super) fn push_schema_methods(
     }
 
     // def []=(name, value); case name; when :col then @col = value; ...; end; end
-    methods.push(synth_index_write(owner, table, model));
+    methods.push(synth_index_write(owner, table, model, runtime_relation));
     if runtime_relation == super::RuntimeRelation::Present {
         methods.push(synth_mass_attribute_writer(model, table));
     }
@@ -5231,7 +5231,7 @@ fn enum_int_call_as(model: &Model, col: &Column, text: Expr, nullable: bool) -> 
     ))
 }
 
-fn synth_index_write(owner: &ClassId, table: &Table, model: &Model) -> MethodDef {
+fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_relation: super::RuntimeRelation) -> MethodDef {
     let name = Symbol::from("name");
     let value = Symbol::from("value");
 
@@ -5328,6 +5328,45 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model) -> MethodDef
     // column-free table has no model code that could call `[]=` with a
     // real column name — so the choice here is simply "parses, does
     // nothing", not an attempt to match Rails' semantics).
+    // An attribute-API name is storage too: `self[:nick] = v` / `write_attribute` store it as Rails' `write_attribute`
+    // does, through the attribute's own synthesized writer (its cast, its default marked applied) or, beside a writer
+    // the model (or its parent) defines, straight to the storage, which Rails' write does not route through that
+    // writer either.
+    let mut arms = arms;
+    let parents = super::markers::parent_accessor_attributes(&model.body);
+    // Not on a strict target: its `[]=` value is the columns' union, which an attribute's type is not part of.
+    let attributes = if runtime_relation == super::RuntimeRelation::Present { attribute_api_names(model, table) } else { Vec::new() };
+    for attribute in attributes {
+        let setter = Symbol::from(format!("{}=", attribute.as_str()));
+        let own_writer = super::model_defines_instance_method(model, &setter)
+            || super::markers::attr_declared(model, false).contains(&attribute)
+            || parents.iter().any(|(n, _, writer)| *n == attribute && *writer);
+        let body = if own_writer {
+            let store = Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: attribute.clone() }, value: var_ref(value.clone()) });
+            // A defaulted attribute's default is spent by the write, as its synthesized writer marks it.
+            if super::markers::attribute_api_defaults(&model.body).iter().any(|(n, _)| *n == attribute) {
+                let applied = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Assign {
+                        target: LValue::Ivar { name: super::markers::default_applied_ivar(&attribute) },
+                        value: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+                    },
+                );
+                Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![store, applied] })
+            } else {
+                store
+            }
+        } else {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: LValue::Attr { recv: Expr::new(Span::synthetic(), ExprNode::SelfRef), name: attribute.clone() },
+                    value: var_ref(value.clone()),
+                },
+            )
+        };
+        arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: attribute } }, guard: None, body });
+    }
     let body = if arms.is_empty() {
         nil_lit()
     } else {

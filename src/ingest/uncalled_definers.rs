@@ -59,15 +59,19 @@ fn unincluded_hooks(app: &mut App) {
         .library_classes
         .iter()
         .flat_map(|lc| lc.includes.iter().map(|i| i.0.as_str().trim_start_matches("::").to_string()))
-        .chain(app.models.iter().flat_map(|m| m.body.iter().filter_map(|item| match item {
+        .chain(app.models.iter().flat_map(|m| m.body.iter().flat_map(|item| match item {
             crate::dialect::ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
-                ExprNode::Send { recv: None, method, args, .. } if matches!(method.as_str(), "include" | "prepend") => args.first().and_then(|a| match &*a.node {
-                    ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::")),
-                    _ => None,
-                }),
-                _ => None,
+                // Not the first argument alone: `include Other, Tokenized` includes Tokenized too.
+                ExprNode::Send { recv: None, method, args, .. } if matches!(method.as_str(), "include" | "prepend") => args
+                    .iter()
+                    .filter_map(|a| match &*a.node {
+                        ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::")),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
             },
-            _ => None,
+            _ => Vec::new(),
         })))
         .collect();
     let mentioned = |name: &str| {

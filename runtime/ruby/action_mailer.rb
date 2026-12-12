@@ -248,7 +248,8 @@ module ActionMailer
         @headers.each do |name, value|
           next unless name.to_s.downcase == field.downcase
           text = value.is_a?(Array) ? value.join(" ") : value.to_s
-          ids = text.scan(/<[^<>]*>/)
+          # Not the bracketed ids alone: Mail brackets a bare one (`b2@x` is `<b2@x>`), and drops a `(comment)`.
+          ids = text.gsub(/\([^()]*\)/, " ").scan(/<[^<>]*>|[^\s<>,]+/).map { |id| id.start_with?("<") ? id : "<" + id + ">" }
           # Not as ids when the value holds a line break: written unstructured, it reaches the wire as =0D=0A.
           raw = ids.empty? || text.include?("\r") || text.include?("\n")
           out = out + (raw ? Message.unstructured(field, text) : field + ": " + ids.join("\r\n ") + "\r\n")

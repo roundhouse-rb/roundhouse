@@ -40,6 +40,23 @@ fn singleton_shaped(ty: &Ty) -> bool {
     }
 }
 
+fn collect_escaping_block_exit_types(e: &Expr, out: &mut Vec<Ty>) {
+    match &*e.node {
+        ExprNode::Break { value } | ExprNode::Next { value } => {
+            out.push(
+                value
+                    .as_ref()
+                    .map(|v| v.ty.clone().unwrap_or(Ty::Untyped))
+                    .unwrap_or(Ty::Nil),
+            );
+        }
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
+        _ => {
+            e.node.for_each_child(&mut |child| collect_escaping_block_exit_types(child, out));
+        }
+    }
+}
+
 fn bytes_block_has_escaping_break(e: &Expr) -> bool {
     match &*e.node {
         ExprNode::Break { .. } => true,
@@ -3476,6 +3493,22 @@ impl<'a> BodyTyper<'a> {
                     {
                         filter_map_and_value(body).or(block_ret)
                     }
+                    Some(ExprNode::Lambda { body, .. })
+                        if method.as_str() == "with_lock"
+                            && !class_object_receiver
+                            && self.is_model_class(owner_ty) =>
+                    {
+                        let mut exits = Vec::new();
+                        collect_escaping_block_exit_types(body, &mut exits);
+                        if exits.is_empty() {
+                            block_ret
+                        } else if exits.iter().any(|t| matches!(t, Ty::Var { .. } | Ty::Untyped)) {
+                            Some(Ty::Untyped)
+                        } else {
+                            let base = block_ret.unwrap_or(Ty::Bottom);
+                            Some(exits.into_iter().fold(base, union_of))
+                        }
+                    }
                     _ => block_ret,
                 };
                 // `each_with_object` answers its seed, filled by the block: `{}` takes the `[]=` writes to the memo, `[]` its pushes.
@@ -6053,9 +6086,32 @@ impl BodyTyper<'_> {
     fn super_return(&self, owner: &ClassId, name: &Symbol, class_side: bool) -> Option<Ty> {
         let classes = self.classes();
         let info = classes.get(owner)?;
+        // `ActiveRecord::Base#reload` and `#lock!` answer `self` in Rails.
+        // When a model overrides `def reload(*); ...; super; end`, keep the
+        // overriding model's own class instead of widening to `ActiveRecord::Base`
+        // (seeded onto included model concerns from `AR_CATALOG`) or a parent
+        // model's seeded self-type.
+        let preserve_model_self = |ancestor: &ClassId, ty: &Ty| -> Option<Ty> {
+            let ancestor_is_catalog_seed = classes
+                .get(ancestor)
+                .is_none_or(|c| !c.source_instance_methods.contains(name));
+            if !class_side
+                && ancestor_is_catalog_seed
+                && matches!(name.as_str(), "reload" | "lock!")
+                && matches!(ty, Ty::Class { id, .. } if id == ancestor || id.0.as_str() == "ActiveRecord::Base")
+                && self.is_model_class(Some(&Ty::Class { id: owner.clone(), args: vec![].into() }))
+            {
+                Some(Ty::Class { id: owner.clone(), args: vec![].into() })
+            } else {
+                None
+            }
+        };
         let modules = if class_side { &info.class_method_extensions } else { &info.includes };
         for module in modules.iter().rev() {
             if let Some(ty) = classes.get(module).and_then(|m| m.instance_methods.get(name)) {
+                if let Some(self_ty) = preserve_model_self(module, ty) {
+                    return Some(self_ty);
+                }
                 return Some(ty.clone()).filter(|t| !t.is_open());
             }
         }
@@ -6082,6 +6138,9 @@ impl BodyTyper<'_> {
             let pinfo = classes.get(&p)?;
             let table = if class_side { &pinfo.class_methods } else { &pinfo.instance_methods };
             if let Some(ty) = table.get(name) {
+                if let Some(self_ty) = preserve_model_self(&p, ty) {
+                    return Some(self_ty);
+                }
                 return Some(ty.clone()).filter(|t| !t.is_open());
             }
             parent = pinfo.parent.clone();

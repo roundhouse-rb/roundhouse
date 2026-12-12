@@ -130,3 +130,118 @@ fn keyword_construction_of_a_positional_struct_reports() {
     let keyword: Vec<_> = errors.iter().filter(|m| m.contains("Struct keyword construction")).collect();
     assert_eq!(keyword.len(), 1, "{errors:#?}");
 }
+
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
+/// `owner`'s `probe`, from the files `files` add to an empty app, run on the
+/// Ruby target against Ruby 4.0.7's answer `want` (its `inspect`).
+fn probe_runs(files: &[(&str, &str)], owner: &str, want: &str) {
+    let mut app = emit_and_run::empty_app();
+    for (path, source) in files {
+        app = app.write(path, source);
+    }
+    let script = format!(
+        "got = {owner}.probe.inspect\nraise \"got #{{got}}, want {want_escaped}\" unless got == {want:?}\nputs \"probe passed\"\n",
+        want_escaped = want.replace('"', "\\\""),
+    );
+    let run = app.run_ruby(&script);
+    run.assert_passes();
+    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+}
+
+/// The base of `class Pair < Struct.new(:value)` would be `Gizmo::PairStruct`,
+/// the name of the sibling `PairStruct = Struct.new(:tag)`: the two were one
+/// class, and the later `initialize` took the base's member (#2562).
+#[test]
+fn a_struct_base_named_as_a_sibling_struct_takes_another_name() {
+    let gizmo = "class Gizmo\n  PairStruct = Struct.new(:tag)\n\n  class Pair < Struct.new(:value)\n    def double = value * 2\n  end\n\n  def self.probe = [Pair.new(3).double, PairStruct.new(:t).tag]\nend\n";
+    probe_runs(&[("app/models/gizmo.rb", gizmo)], "Gizmo", "[6, :t]");
+}
+
+/// The same with the sibling in another opening of the owner, in another file (#2562).
+#[test]
+fn a_struct_base_named_as_a_sibling_in_another_opening_takes_another_name() {
+    let widget = "class Widget\n  class Pair < Struct.new(:value)\n    def double = value * 2\n  end\n\n  def self.probe = [Pair.new(3).double, PairStruct.new(:t).tag]\nend\n";
+    let reopening = "class Widget\n  PairStruct = Struct.new(:tag)\nend\n";
+    probe_runs(&[("app/models/widget.rb", widget), ("lib/widget_pairs.rb", reopening)], "Widget", "[6, :t]");
+}
+
+/// A sibling constant that is not a class keeps its value (#2562).
+#[test]
+fn a_struct_base_named_as_a_sibling_constant_takes_another_name() {
+    let gadget = "class Gadget\n  PairStruct = 5\n\n  class Pair < Struct.new(:value)\n    def double = value * 2\n  end\n\n  def self.probe = [Pair.new(3).double, PairStruct]\nend\n";
+    probe_runs(&[("app/models/gadget.rb", gadget)], "Gadget", "[6, 5]");
+}
+
+/// `Pair = Struct.new(:value) do def initialize … super … end end` sits on a
+/// base named as a `class X < Struct.new` superclass's: the same rename, for a
+/// sibling in another opening of the owner (#2562).
+#[test]
+fn a_struct_constants_base_named_as_a_sibling_in_another_opening_takes_another_name() {
+    let holder = "class Holder\n  Pair = Struct.new(:value) do\n    def initialize(value)\n      super(value * 2)\n    end\n  end\n\n  def self.probe = [Pair.new(3).value, PairStruct.new(:t).tag]\nend\n";
+    let reopening = "class Holder\n  PairStruct = Struct.new(:tag)\nend\n";
+    probe_runs(&[("app/models/holder.rb", holder), ("lib/holder_pairs.rb", reopening)], "Holder", "[6, :t]");
+}
+
+/// A class below the struct subclass reads the member through the renamed
+/// base: `Quad < Pair < <renamed base>` (#2562).
+#[test]
+fn a_subclass_of_a_struct_subclass_reads_through_the_renamed_base() {
+    let sprocket = "class Sprocket\n  PairStruct = Struct.new(:tag)\n\n  class Pair < Struct.new(:value)\n    def double = value * 2\n  end\n\n  class Quad < Pair\n    def quad = double * 2\n  end\n\n  def self.probe = [Quad.new(3).value, Quad.new(3).quad, PairStruct.new(:t).tag]\nend\n";
+    probe_runs(&[("app/models/sprocket.rb", sprocket)], "Sprocket", "[3, 12, :t]");
+}
+
+/// A class an initializer defines under the name the base would move to
+/// (`PairStruct2`, beside an ordinary `PairStruct` in `lib/`): the base takes
+/// another name, and the initializer's class stays, `"init"` (#2562).
+#[test]
+fn a_renamed_struct_base_leaves_an_initializers_class_of_the_next_name() {
+    let pair = "class Pair < Struct.new(:value)\n  def double = value * 2\nend\n";
+    let lib = "class PairStruct\n  def self.tag = \"lib\"\nend\n";
+    let initializer = "class PairStruct2\n  def self.tag = \"init\"\nend\n";
+    let prober = "class Prober\n  def self.probe = [Pair.new(3).double, PairStruct.tag, PairStruct2.tag]\nend\n";
+    probe_runs(
+        &[("app/models/pair.rb", pair), ("lib/pair_struct.rb", lib), ("config/initializers/pair_struct2.rb", initializer), ("app/models/prober.rb", prober)],
+        "Prober",
+        "[6, \"lib\", \"init\"]",
+    );
+}
+
+/// A model's own `PairStruct2 = 5`, beside a nested `class PairStruct`: the
+/// base takes neither name, so the constant keeps its value (#2562).
+#[test]
+fn a_renamed_struct_base_leaves_a_models_constant_of_the_next_name() {
+    emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true",
+            "  class PairStruct\n    def self.tag\n      \"nested\"\n    end\n  end\n\n  PairStruct2 = 5\n\n  class Pair < Struct.new(:value)\n    def double\n      value * 2\n    end\n  end\n\n  def self.probe\n    [Pair.new(3).double, PairStruct.tag, PairStruct2]\n  end\n\n  validates :title, presence: true",
+        )
+        .run_ruby("got = Article.probe.inspect\nraise \"got #{got}, want [6, \\\"nested\\\", 5]\" unless got == \"[6, \\\"nested\\\", 5]\"\nputs \"probe passed\"\n")
+        .assert_passes();
+}
+
+/// The files a sibling-class probe shares: a top-level `Pair < Struct.new(:value)`,
+/// a `PairStruct` in `lib/`, and a prober reading `PairStruct2` as an error class
+/// once `owner`, whose file declares it, is loaded.
+fn sibling_error_class_probe(file: &str, owner: &str, anchor: &str, replacement: &str) {
+    emit_and_run::real_blog()
+        .write("app/models/pair.rb", "class Pair < Struct.new(:value)\n  def double = value * 2\nend\n")
+        .write("lib/pair_struct.rb", "class PairStruct\n  def self.tag = \"lib\"\nend\n")
+        .write(
+            "app/models/prober.rb",
+            &format!("class Prober\n  def self.probe\n    {owner}\n    [Pair.new(3).double, PairStruct.tag, PairStruct2.new(\"boom\").message, PairStruct2.superclass.name]\n  end\nend\n"),
+        )
+        .edit(file, anchor, replacement)
+        .run_ruby("got = Prober.probe.inspect\nwant = [6, \"lib\", \"boom\", \"StandardError\"].inspect\nraise \"got #{got}, want #{want}\" unless got == want\nputs \"probe passed\"\n")
+        .assert_passes();
+}
+
+/// An error class declared beside a controller (`class PairStruct2 <
+/// StandardError; end`) keeps its name: the base takes another (#2562).
+#[test]
+fn a_renamed_struct_base_leaves_a_controllers_sibling_class_of_the_next_name() {
+    let anchor = "class ArticlesController < ApplicationController";
+    sibling_error_class_probe("app/controllers/articles_controller.rb", "ArticlesController", anchor, &format!("class PairStruct2 < StandardError; end\n\n{anchor}"));
+}

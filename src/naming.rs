@@ -58,6 +58,77 @@ pub fn underscore(class_name: &str) -> String {
         .join("/")
 }
 
+/// Effective acronym registrations, applying Rails 8.1's replacement rule:
+/// later registrations with the same lowercase key replace earlier ones.
+fn effective_acronyms() -> Vec<String> {
+    APP_INFLECTIONS.with(|a| {
+        let mut out: Vec<String> = Vec::new();
+        for name in &a.borrow().acronym {
+            let lower = name.to_ascii_lowercase();
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|prev| prev.to_ascii_lowercase() == lower)
+            {
+                *existing = name.clone();
+            } else {
+                out.push(name.clone());
+            }
+        }
+        out
+    })
+}
+
+/// Rails `ActiveSupport::Inflector.underscore` for class/controller paths:
+/// splits acronyms (`RESTful` → `restful`, honoring `APP_INFLECTIONS`
+/// acronyms) and turns `::` into `/` (`Admin::SSLErrors` → `admin/ssl_errors`).
+pub fn rails_underscore(class_name: &str) -> String {
+    let class_name = class_name.trim_start_matches("::");
+    let acronyms = effective_acronyms();
+    class_name
+        .split("::")
+        .map(|segment| {
+            if acronyms.is_empty() {
+                return underscore_words(segment);
+            }
+            let mut word = String::new();
+            let mut offset = 0;
+            let mut previous: Option<char> = None;
+            while offset < segment.len() {
+                let rest = &segment[offset..];
+                let boundary = previous
+                    .is_none_or(|c| c.is_ascii_alphanumeric() || !(c.is_alphanumeric() || c == '_'));
+                let acronym = boundary
+                    .then(|| {
+                        acronyms.iter().find(|name| {
+                            !name.is_empty()
+                                && rest.starts_with(name.as_str())
+                                && rest[name.len()..]
+                                    .chars()
+                                    .next()
+                                    .is_none_or(|c| !c.is_ascii_lowercase())
+                        })
+                    })
+                    .flatten();
+                if let Some(name) = acronym {
+                    if previous.is_some_and(|c| c.is_ascii_alphanumeric()) {
+                        word.push('_');
+                    }
+                    word.push_str(&name.to_ascii_lowercase());
+                    previous = name.chars().last();
+                    offset += name.len();
+                } else {
+                    let c = rest.chars().next().unwrap();
+                    word.push(c);
+                    previous = Some(c);
+                    offset += c.len_utf8();
+                }
+            }
+            underscore_words(&word)
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// ActiveModel's default parameter key keeps namespaces as underscores.
 pub fn model_param_key(class_name: &str) -> String {
     let class_name = class_name.trim_start_matches("::");

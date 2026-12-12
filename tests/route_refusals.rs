@@ -78,7 +78,8 @@ fn defaults_the_table_has_no_slot_for_are_refused() {
         ("root to: 'catalog#show', defaults: { format: :json }", 2),
         ("resources :catalog, only: [:show], defaults: { kind: 'fixed' }", 2),
         ("resource :catalog, only: [:show], controller: 'catalog', defaults: { format: :json }", 2),
-        ("namespace :admin, defaults: { format: :json } do\nend", 2),
+        ("namespace :admin, defaults: { format: nil } do\nend", 2),
+        ("namespace :admin, defaults: { user_id: 1 } do\nend", 2),
         ("scope defaults: { user_id: 1 } do\nend", 2),
         ("concern :catalog do |options|\n  scope defaults: { kind: options[:kind] } do\n  end\nend\nconcerns :catalog, kind: 'fixed'", 3),
         ("concern :catalog do |options|\n  options[:format] = :html\n  get '/catalog', to: 'catalog#show', defaults: { format: options[:format] }\nend\nconcerns :catalog, format: :json", 4),
@@ -111,6 +112,8 @@ fn a_scope_default_must_fill_a_required_segment_of_every_route_under_it() {
         ("resources :users do\n  scope defaults: { user_id: 'me' } do\n    collection do\n      get '/catalog', to: 'catalog#show'\n    end\n  end\nend", 3),
         ("resources :users, only: [] do\n  scope defaults: { user_id: 'me' } do\n    get :catalog, to: 'catalog#show', on: :collection\n  end\nend", 3),
         ("scope defaults: { format: :json } do\n  root to: 'catalog#show'\nend", 2),
+        ("namespace :admin, defaults: { kind: 'fixed' } do\n  get '/catalog', to: 'catalog#show'\nend", 2),
+        ("namespace :admin, defaults: { format: :json } do\n  root to: 'catalog#show'\nend", 2),
     ] {
         refused(&drawn(body), "route defaults", &format!("config/routes.rb:{line}:"));
     }
@@ -135,7 +138,9 @@ fn defaults_the_table_carries_emit_without_a_diagnostic() {
         "get '/catalog', to: 'catalog#show', defaults: {}",
         "get '/catalog', to: 'catalog#show', format: :json",
         "get '/catalog', to: 'catalog#show', format: false",
-        "scope defaults: { format: :json } do\n  get '/catalog', to: 'catalog#show'\nend",
+        ("scope defaults: { format: :json } do\n  get '/catalog', to: 'catalog#show'\nend"),
+        ("namespace :admin, defaults: { format: :json } do\n  get '/catalog', to: 'catalog#show'\nend"),
+        ("namespace :admin, path: ':kind', defaults: { kind: 'fixed' } do\n  get '/catalog', to: 'catalog#show'\nend"),
         "scope path: ':bot_key', as: :bot, defaults: { format: :json } do\n  resources :messages, only: :create, controller: 'catalog'\nend",
         "resources :users, only: :show do\n  scope module: 'users' do\n    scope defaults: { user_id: 'me' } do\n      resource :sidebar, only: :show\n      resource :profile\n      resources :push_subscriptions do\n        scope module: 'push_subscriptions' do\n          resources :test_notifications, only: :create\n        end\n      end\n    end\n  end\nend",
         "resource :account, only: [] do\n  resources :users do\n    scope defaults: { user_id: 'me' } do\n      get '/catalog', to: 'catalog#show'\n    end\n  end\nend",

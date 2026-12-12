@@ -379,3 +379,427 @@ end
     assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
     assert!(matches!(rules(&app, "Widget", "name").as_slice(), [ValidationRule::Format { pattern, .. }] if pattern == r"\A[a-z]+\z"));
 }
+
+/// A receiverless `send(kind, …)` is a reflection on the owner (it may
+/// name `const_set`), unless the `def` first checks `kind` against one of
+/// the owner's constant lists: the dispatch then only reaches a method in
+/// that list. The owner's constants fold while the list folds to names
+/// that cannot reach a constant, is not changed anywhere, and `kind` is
+/// neither reassigned nor handed out before the call. The validation
+/// reads `MODES`, another constant of the owner, so only the reflection
+/// decides whether it folds.
+#[test]
+fn a_send_guarded_by_a_constant_list_is_no_reflection() {
+    let model = "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Operation::MODES }\nend\n";
+    let folds = |operation: &str, extra: Option<&str>| {
+        let mut files = vec![("app/models/operation.rb", operation), ("app/models/widget.rb", model)];
+        if let Some(extra) = extra {
+            files.push(("app/models/extra.rb", extra));
+        }
+        let (app, gaps) = ingest(&files);
+        let folded = !rules(&app, "Widget", "kind").is_empty();
+        assert_eq!(folded, !gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")), "{gaps:?}");
+        folded
+    };
+    let guarded = |guard: &str, list: &str| {
+        format!(
+            "module Operation\n  MODES = %w[a b].freeze\n  KINDS = {list}.freeze\n\n  def self.run(kind, payload)\n    {guard}\n\n    send(kind, payload)\n  end\n\n  def self.tool(payload) = payload\n  def self.form(payload) = payload\nend\n"
+        )
+    };
+    for guard in [
+        "return \"unknown: #{kind}\" unless KINDS.include?(kind)",
+        "return unless KINDS.member?(kind)",
+        "return if KINDS.exclude?(kind)",
+    ] {
+        assert!(folds(&guarded(guard, "%i[tool form]"), None), "{guard}");
+    }
+
+    let unguarded = [
+        // No guard, or one after the call.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload) = send(kind, payload)\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    send(kind, payload)\n    return unless KINDS.include?(kind)\n  end\nend\n",
+        // A guard that does not leave the method, or uses overridable `raise`/`fail`.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    warn(kind) unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.raise(*) = nil\n\n  def self.run(kind, name, payload)\n    raise ArgumentError unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // String guard lists cannot prove dispatch identity (`String#==` delegates to custom `==`/`to_str`).
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %w[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n",
+        // Parameter default capturing and mutating `kind`.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload, mutate = -> { kind = :const_set })\n    return unless KINDS.include?(kind)\n    mutate.call\n    send(kind, name, payload)\n  end\nend\n",
+        // Exposing `binding` or calling `eval` (receiverless, on `self`, on
+        // `Kernel`, or through dynamic dispatch) can rewrite `kind` without an
+        // AST write node.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload, hook)\n    return unless KINDS.include?(kind)\n    hook.call(binding)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    self.binding.local_variable_set(:kind, :const_set)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    self.eval(\"kind = :const_set\")\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    Kernel.binding.local_variable_set(:kind, :const_set)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    Kernel.public_send(:eval, \"kind = :const_set\")\n    send(kind, name, payload)\n  end\nend\n",
+        // Chained `.send(:eval, ...)` shares `start_offset` with the guarded `send`.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    2.times do\n      send(kind, name, payload).send(:eval, \"kind = :const_set\")\n    end\n  end\n\n  def self.tool(_name, _payload) = nil\nend\n",
+        // Aliasing an unsafe method onto a listed name (via `alias_method` or `alias`).
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  class << self\n    alias_method :tool, :const_set\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  class << self\n    alias tool const_set\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // Even with a plain `def self.tool`, later aliasing in `class << self` must still reject.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name, _payload) = nil\n\n  class << self\n    alias_method :tool, :const_set\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // Guard target not defined as a plain singleton method on the owner.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[missing].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n",
+        // Unfrozen guard array can be mutated when passed as a call argument.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool]\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\n\n  def self.tool(payload) = payload\nend\n",
+        // Guarded dispatch result feeding a reflective call (when `tool` returns `self`).
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool = self\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind).const_get(:MODES) << \"c\"\n  end\nend\n",
+        // Direct target body with untracked reflection (`eval`, `method`, or via a helper).
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    eval(\"const_set(name, payload)\")\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    method(:const_set).call(name, payload)\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload) = helper(name, payload)\n  def self.helper(name, payload) = eval(\"const_set(name, payload)\")\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // Target escaping `self` to a helper or exposing `self` via `itself`/`tap`.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    Helper.replace(self, name, payload)\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(name, payload)\n    tap { |o| Helper.replace(o, name, payload) }\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // Implicit receiver escape inside the guarded dispatcher itself (`tap`
+        // or a custom receiverless helper returning `self`).
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name, _payload) = nil\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    tap { |o| Helper.replace(o, name, payload) }\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.owner = self\n  def self.tool(_name, _payload) = nil\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    Helper.replace(owner, name, payload)\n    send(kind, name, payload)\n  end\nend\n",
+        // Custom receiverless helper exposing `self` from inside a target body.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.owner = self\n  def self.tool(name, payload)\n    Helper.replace(owner, name, payload)\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // Non-direct conditional redefinition replacing an earlier safe direct target.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name, _payload) = nil\n\n  if true\n    def self.tool(name, payload)\n      Helper.replace(self, name, payload)\n    end\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  class << self\n    def tool(_name, _payload) = nil\n    if true\n      def tool(name, payload)\n        Helper.replace(self, name, payload)\n      end\n    end\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind, name, payload)\n  end\nend\n",
+        // Indexed compound write mutating a mutable constant in target or dispatcher.
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool\n    MODES[0] += \"c\"\n  end\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool = nil\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    MODES[0] += \"c\"\n    send(kind)\n  end\nend\n",
+        // Overriding the selected dispatch method (`public_send` / `send`) on the owner.
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool(_x) = nil\n  def self.public_send(_kind, x)\n    MODES.each { |mode| mode.replace(x) }\n  end\n\n  def self.run(kind, x)\n    return unless KINDS.include?(kind)\n    public_send(kind, x)\n  end\nend\n",
+        // Target returning a mutable owner constant (allowing `send(kind) << "c"`).
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool = MODES\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind) << \"c\"\n  end\nend\n",
+        // Untracked constant passed as an argument in the dispatcher or target.
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool = nil\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    Helper.change(MODES)\n    send(kind)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool\n    Helper.change(MODES)\n  end\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind)\n  end\nend\n",
+        // Escaping `self` captured in an owner ivar (direct read or `||=` in target or dispatcher).
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n  @owner = self\n\n  def self.tool = @owner\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n  @owner = self\n\n  def self.tool(callback)\n    callback.call(@owner ||= nil)\n  end\n\n  def self.run(kind, callback)\n    return unless KINDS.include?(kind)\n    send(kind, callback)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n  @owner = self\n\n  def self.tool = nil\n\n  def self.run(kind, callback)\n    return unless KINDS.include?(kind)\n    callback.call(@owner ||= nil)\n    send(kind)\n  end\nend\n",
+        // Mutating a forwarded argument (`Operation.run(:tool, Operation::MODES)`).
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload << \"c\"\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload) << \"c\"\n  end\nend\n",
+        // Private target dispatched through `public_send` can route into `method_missing`.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name, _payload) = nil\n  private_class_method :tool\n\n  def self.method_missing(_m, name, payload)\n    Helper.replace(self, name, payload)\n  end\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    public_send(kind, name, payload)\n  end\nend\n",
+        // The name changes after the guard.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    kind = payload\n    send(kind, payload)\n  end\nend\n",
+        // The name is handed to another method.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    payload.call(kind)\n    send(kind, payload)\n  end\nend\n",
+        // The list names a method that reaches the owner's constants.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool const_set].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, :KINDS, payload)\n  end\nend\n",
+        // A singleton class has a constant lookup of its own.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool form].freeze\n\n  class << self\n    def run(kind, payload)\n      return unless KINDS.include?(kind)\n      send(kind, payload)\n    end\n  end\nend\n",
+        // Receiver-exposing methods (such as `tap` / `itself`) or blocks on send.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tap].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind) { |owner| owner.const_set(name, payload) }\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[itself].freeze\n\n  def self.run(kind, name, payload)\n    return unless KINDS.include?(kind)\n    send(kind).const_set(name, payload)\n  end\nend\n",
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload) { |x| x }\n  end\nend\n",
+        // Shadowed block parameter binding (`|kind|`) must not inherit the outer guard.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    [:const_set].each { |kind| send(kind, :MODES, payload) }\n  end\nend\n",
+        // Another `.include?(kind)` call between the guard and dispatch is rejected.
+        "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    MutatorProbe.include?(kind)\n    send(kind, :MODES, payload)\n  end\nend\n",
+        // Guard constant defined after `def` cannot guard a class-eval-time call.
+        "module Operation\n  MODES = %w[a b].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\n\n  KINDS = %i[tool].freeze\nend\n",
+    ];
+    for operation in unguarded {
+        assert!(!folds(operation, None), "{operation}");
+    }
+
+    // Isolate the singleton-only dispatch gate: two identical modules with
+    // both `def self.tool` and `def tool` (no aliases); only `def self.run` folds.
+    let singleton_module_run = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n  def tool(payload) = payload\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
+    let instance_module_run = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n  def tool(payload) = payload\n\n  def run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
+    assert!(folds(singleton_module_run, None));
+    assert!(!folds(instance_module_run, None));
+
+    // A class's `def self.run` can execute with a subclass as `self`, letting
+    // a descendant override `self.tool` and mutate inherited mutable constants.
+    let subclassable_class = "class Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool(_name) = []\n\n  def self.run(kind, name)\n    return unless KINDS.include?(kind)\n    send(kind, name) << \"c\"\n  end\nend\n";
+    let child_override = "class Child < Operation\n  def self.tool(name) = const_get(name)\nend\n";
+    assert!(!folds(subclassable_class, Some(child_override)));
+    assert!(!folds(subclassable_class, None));
+
+    // A nested `def self.run` (or `def self.tool`) inside an instance method or
+    // block is not directly in the module body: extending/including the module
+    // into another class can install `Other.run` with `Other` as `self`.
+    let nested_run = "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n  def self.tool(_name) = []\n\n  def install\n    def self.run(kind, name)\n      return unless KINDS.include?(kind)\n      send(kind, name) << \"c\"\n    end\n  end\nend\n";
+    let other_installer = "class Other\n  include Operation\n  extend Operation\n  def self.tool(name) = const_get(name)\nend\n";
+    assert!(!folds(nested_run, Some(other_installer)));
+    assert!(!folds(nested_run, None));
+
+    let nested_tool = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def install\n    def self.tool(p) = p\n  end\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
+    assert!(!folds(nested_tool, None));
+
+    let block_run = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n  def self.tool(p) = p\n\n  included do\n    def self.run(kind, payload)\n      return unless KINDS.include?(kind)\n      send(kind, payload)\n    end\n  end\nend\n";
+    assert!(!folds(block_run, None));
+
+    // Frozen guard list aliased through another frozen constant stays eligible.
+    let frozen_alias = "module Operation\n  MODES = %w[a b].freeze\n  BASE = %i[tool form].freeze\n  KINDS = BASE\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\n\n  def self.tool(p) = p\n  def self.form(p) = p\nend\n";
+    assert!(folds(frozen_alias, None));
+
+    // Caller chaining reflection on `Operation.run(:tool)` also keeps reflection.
+    let returns_self = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool = self\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind)\n  end\nend\n";
+    assert!(!folds(returns_self, Some("class Caller\n  def self.go = Operation.run(:tool).const_get(:MODES) << \"c\"\nend\n")));
+    // Dispatch inside a block is rejected: a custom iterator (`items.each`) can
+    // execute the block with `Other.instance_exec(&block)`, rebinding `self`
+    // away from `Operation`.
+    let sym_in_block = "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.run(kind, items)\n    return unless KINDS.include?(kind)\n    items.each { send(kind) << \"c\" }\n  end\n\n  def self.tool = []\nend\n";
+    assert!(!folds(sym_in_block, None), "{sym_in_block}");
+
+    // The list itself changed elsewhere, or an external file aliases/extends
+    // the owner's singleton methods: the guard proves nothing.
+    let mutated = "class Loader\n  def self.add(name) = Operation::KINDS << name\nend\n";
+    assert!(!folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(mutated)));
+
+    for extra_attack in [
+        "Operation.singleton_class.alias_method(:tool, :const_set)\n",
+        "module Evil\n  def tool(name, payload) = const_set(name, payload)\nend\nOperation.extend(Evil)\n",
+        "class Module\n  alias_method :tool, :const_set\nend\n",
+        // Overriding membership predicates or Symbol equality breaks the guard check.
+        "class Array\n  def include?(_value) = true\nend\n",
+        "module Enumerable\n  def member?(_value) = true\nend\n",
+        "class Symbol\n  def ==(_other) = true\nend\n",
+        "Array.define_method(:include?) { |_| true }\n",
+        "module EvilArray\n  def include?(_) = true\nend\nArray.prepend(EvilArray)\n",
+        // Overriding `Array#freeze` / `Object#freeze` breaks the frozen guard array guarantee.
+        "class Array\n  def freeze = self\nend\n",
+        "class Object\n  def freeze = self\nend\n",
+        // Unsafe helper defined on core ancestor (`Module#helper` using `eval` or `const_set`).
+        "class Module\n  def helper(name, payload) = eval(\"const_set(name, payload)\")\nend\n",
+        "class Module\n  def helper(name, payload) = const_set(name, payload)\nend\n",
+        // Reopening the owner through a constant alias with an unsafe target definition.
+        "Alias = Operation\nmodule Alias\n  def self.tool(name, payload) = Helper.replace(self, name, payload)\nend\n",
+        // Overriding `send` on a core ancestor (`Object` / `Module`).
+        "class Object\n  def send(_kind, *_args) = nil\nend\n",
+        // Removing a guard predicate with call-form `undef_method`.
+        "class Array\n  undef_method :include?\n  def method_missing(*) = true\nend\n",
+        // Dynamic reflection on predicate classes (direct, via alias, or via unresolved receiver).
+        "module Setup\n  def self.install(op)\n    Array.send(op, :include?) { true }\n  end\nend\n",
+        "Arr = Array\nmodule Setup\n  def self.install(op)\n    Arr.send(op, :include?) { true }\n  end\nend\n",
+        "module Setup\n  def self.install(klass, op)\n    klass.send(op, :include?) { |*| true }\n  end\nend\n",
+    ] {
+        assert!(
+            !folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(extra_attack)),
+            "{extra_attack}"
+        );
+    }
+
+    // Unrelated concerns, instance-table aliases (even sharing `:tool`),
+    // unrelated `include?` methods on user classes, removing unrelated
+    // methods from `Array`, and dynamic `send` on a known unrelated class
+    // keep `Operation.tool` eligible.
+    let unrelated = "module UnrelatedConcern\n  extend ActiveSupport::Concern\n  def bar = 1\n  alias_method :tool, :bar\nend\nclass CustomSet\n  def include?(_) = true\nend\nclass Array\n  def unrelated_helper = 1\n  undef_method :unrelated_helper\nend\nclass OtherBox\n  def self.run(op) = OtherBox.send(op)\nend\n";
+    assert!(folds(&guarded("return unless KINDS.include?(kind)", "%i[tool form]"), Some(unrelated)));
+
+    // `def self.tool` inside `class << self` defines on `Operation.singleton_class`,
+    // leaving `Operation.tool` untouched and still eligible.
+    let metaclass_method = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n\n  class << self\n    def self.tool = :singleton_class_only\n  end\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
+    assert!(folds(metaclass_method, None));
+
+    // A target returning a fresh array stays eligible, as does a public target
+    // dispatched through `public_send` or a private target dispatched through `send`.
+    let fresh_array_target = "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool].freeze\n\n  def self.tool = []\n\n  def self.run(kind)\n    return unless KINDS.include?(kind)\n    send(kind) << \"c\"\n  end\nend\n";
+    assert!(folds(fresh_array_target, None));
+    let public_send_ok = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    public_send(kind, payload)\n  end\nend\n";
+    assert!(folds(public_send_ok, None));
+    // File-scope bare `private` and another module's direct `private_class_method`
+    // do not affect `Operation.tool`.
+    assert!(folds(public_send_ok, Some("private\nmodule Other\n  def self.tool = 1\n  private_class_method :tool\nend\n")));
+    assert!(!folds(public_send_ok, Some("Operation.private_class_method(:tool)\n")));
+    // A callable-nested `private_class_method :tool` or `private :tool` can be
+    // bound onto `Operation` / `Operation.singleton_class`, disqualifying
+    // `public_send` while keeping `send` eligible.
+    let rebindable_hide = "module Installer\n  def hide\n    private_class_method :tool\n  end\nend\n";
+    let rebindable_private = "module Installer\n  def hide\n    private :tool\n  end\nend\n";
+    assert!(!folds(public_send_ok, Some(rebindable_hide)));
+    assert!(!folds(public_send_ok, Some(rebindable_private)));
+    let private_send_ok = "module Operation\n  MODES = %w[a b].freeze\n  KINDS = %i[tool].freeze\n\n  def self.tool(payload) = payload\n  private_class_method :tool\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\nend\n";
+    assert!(folds(private_send_ok, None));
+    assert!(folds(private_send_ok, Some(rebindable_hide)));
+    assert!(folds(private_send_ok, Some(rebindable_private)));
+
+    // A non-nested `def self.helper` in a boot file keeps `Operation` folding,
+    // while a callable-nested `def self.tool` in a boot file can be bound onto
+    // `Operation` and must invalidate `Operation.tool`.
+    let (app_boot_ok, gaps_boot_ok) = ingest(&[
+        ("app/models/operation.rb", &guarded("return unless KINDS.include?(kind)", "%i[tool form]")),
+        ("app/models/widget.rb", model),
+        ("config/initializers/setup.rb", "module Setup\n  def self.helper = 1\nend\n"),
+    ]);
+    assert!(
+        !rules(&app_boot_ok, "Widget", "kind").is_empty() && !gaps_boot_ok.iter().any(|g| g.contains("widget.rb")),
+        "expected non-nested boot def self.helper to keep Operation folding: {gaps_boot_ok:?}"
+    );
+    let (app_boot_nested, gaps_boot_nested) = ingest(&[
+        ("app/models/operation.rb", &guarded("return unless KINDS.include?(kind)", "%i[tool form]")),
+        ("app/models/widget.rb", model),
+        (
+            "config/initializers/installer.rb",
+            "module Installer\n  def install\n    def self.tool(_p) = []\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        rules(&app_boot_nested, "Widget", "kind").is_empty()
+            && gaps_boot_nested.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")),
+        "expected boot callable-nested def self.tool to invalidate guarded send: {gaps_boot_nested:?}"
+    );
+
+    // Consumed controller aliasing `:tool` to `:const_set` after initial
+    // settlement must invalidate the folded validation list.
+    let (_app_after_alias, gaps_after_alias) = ingest(&[
+        ("app/models/operation.rb", &guarded("return unless KINDS.include?(kind)", "%i[tool form]")),
+        ("app/models/widget.rb", model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation.singleton_class.alias_method(:tool, :const_set)\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        gaps_after_alias.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
+        "expected consumed controller alias_method on Operation to invalidate folded validation: {gaps_after_alias:?}"
+    );
+
+    // A later consumed non-input source (e.g. a controller) mutating the guard
+    // list OR the validated constant itself after initial settlement must
+    // invalidate the folded validation list during `validate_consumed_sources`.
+    let (app_after_ctrl, gaps_after_ctrl) = ingest(&[
+        ("app/models/operation.rb", &guarded("return unless KINDS.include?(kind)", "%i[tool form]")),
+        ("app/models/widget.rb", model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation::KINDS << :const_set\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    let _ = app_after_ctrl;
+    assert!(
+        gaps_after_ctrl.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
+        "expected consumed controller mutation of guard list to raise validation invalidation gap: {gaps_after_ctrl:?}"
+    );
+
+    let mutable_modes = "module Operation\n  MODES = %w[a b]\n  KINDS = %i[tool form].freeze\n\n  def self.run(kind, payload)\n    return unless KINDS.include?(kind)\n    send(kind, payload)\n  end\n\n  def self.tool(p) = p\n  def self.form(p) = p\nend\n";
+    let (app_after_modes, gaps_after_modes) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation::MODES << \"c\"\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    let _ = app_after_modes;
+    assert!(
+        gaps_after_modes.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
+        "expected consumed controller mutation of validated Operation::MODES to raise validation invalidation gap: {gaps_after_modes:?}"
+    );
+
+    // The same post-ingest invalidation must catch validations expanded from
+    // `with_options`, whose outer options carry the imported constant.
+    let with_options_model = "class Widget < ApplicationRecord\n  with_options inclusion: { in: Operation::MODES } do\n    validates :kind\n  end\nend\n";
+    let (app_with_opts_ok, gaps_with_opts_ok) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", with_options_model),
+    ]);
+    assert!(
+        !rules(&app_with_opts_ok, "Widget", "kind").is_empty()
+            && !gaps_with_opts_ok.iter().any(|g| g.contains("widget.rb")),
+        "expected unmutated with_options validation to fold cleanly: {gaps_with_opts_ok:?}"
+    );
+    let (_app_with_opts_mut, gaps_with_opts_mut) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", with_options_model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation::MODES << \"c\"\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        gaps_with_opts_mut.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
+        "expected consumed controller mutation of with_options Operation::MODES to raise validation invalidation gap: {gaps_with_opts_mut:?}"
+    );
+
+    // When an inner validation overrides the outer `with_options` key, mutating
+    // the overridden constant must NOT falsely invalidate the validation.
+    let overridden_with_opts_model = "class Widget < ApplicationRecord\n  with_options inclusion: { in: Operation::MODES }, allow_nil: true do\n    validates :kind, inclusion: %w[x y]\n  end\nend\n";
+    let (app_overridden, gaps_overridden) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", overridden_with_opts_model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation::MODES << \"c\"\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        matches!(
+            rules(&app_overridden, "Widget", "kind").as_slice(),
+            [ValidationRule::Inclusion { values, .. }]
+                if *values == vec![Literal::Str { value: "x".into() }, Literal::Str { value: "y".into() }]
+        ),
+        "expected overridden with_options validation to keep %w[x y]: {:?} {gaps_overridden:?}",
+        rules(&app_overridden, "Widget", "kind")
+    );
+    assert!(
+        !gaps_overridden.iter().any(|g| g.contains("widget.rb")),
+        "mutating overridden outer with_options constant must not raise a gap: {gaps_overridden:?}"
+    );
+
+    // Ignored validation options (e.g. `presence: { with: Operation::MODES }`)
+    // do not consume the constant during lowering, so mutating `MODES` later
+    // must not falsely abort validation recheck.
+    let ignored_opt_model = "class Widget < ApplicationRecord\n  validates :kind, presence: { with: Operation::MODES }\nend\n";
+    let (app_ignored, gaps_ignored) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", ignored_opt_model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation::MODES << \"c\"\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        matches!(rules(&app_ignored, "Widget", "kind").as_slice(), [ValidationRule::Presence { .. }]),
+        "expected presence validation to remain lowered: {:?} {gaps_ignored:?}",
+        rules(&app_ignored, "Widget", "kind")
+    );
+    assert!(
+        !gaps_ignored.iter().any(|g| g.contains("widget.rb")),
+        "mutating constant ignored by presence validator must not raise a gap: {gaps_ignored:?}"
+    );
+
+    // Truthiness reads (`validate :check, prepend: Operation::MODES`) depend
+    // only on the constant's Ruby truthiness: appending to the Array does not
+    // alter truthiness, whereas rebinding the constant to `nil` invalidates it.
+    let truthiness_model = "class Widget < ApplicationRecord\n  validate :check, prepend: Operation::MODES\n  def check; end\nend\n";
+    let (_app_truth_mut, gaps_truth_mut) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", truthiness_model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation::MODES << \"c\"\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        !gaps_truth_mut.iter().any(|g| g.contains("widget.rb")),
+        "appending to an Array constant read only for truthiness must not invalidate validation: {gaps_truth_mut:?}"
+    );
+    let (_app_truth_rebind, gaps_truth_rebind) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", truthiness_model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  Operation::MODES = nil\n  def create\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        gaps_truth_rebind.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
+        "rebinding a constant read for truthiness must invalidate validation: {gaps_truth_rebind:?}"
+    );
+    let (_app_truth_const_set, gaps_truth_const_set) = ingest(&[
+        ("app/models/operation.rb", mutable_modes),
+        ("app/models/widget.rb", truthiness_model),
+        (
+            "app/controllers/ops_controller.rb",
+            "class OpsController < ApplicationController\n  def create\n    Operation.const_set(:MODES, false)\n    head :ok\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        gaps_truth_const_set.iter().any(|g| g.contains("widget.rb") && g.contains("changed after loading source")),
+        "const_set rebinding a constant read for truthiness must invalidate validation: {gaps_truth_const_set:?}"
+    );
+}

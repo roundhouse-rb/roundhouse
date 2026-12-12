@@ -1809,15 +1809,97 @@ fn enum_mapping_error(file: &str, column: &str) -> IngestError {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub(super) enum ImportedDepKind {
+    Value,
+    Truthiness,
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub(super) enum ValidationDepKey {
+    Derived((usize, usize), Span),
+    Imported((usize, usize), String, ImportedDepKind),
+}
+
+/// Replay validation lowering silently for one call to find which imported
+/// constants it actually consumes, without leaking diagnostics or survey gaps.
+fn record_consumed_validation_imports(
+    call: &ruby_prism::CallNode<'_>,
+    orig: (usize, usize),
+    file: &str,
+    table: &ClassConsts,
+    constants: &EnumConstants,
+    owners: &[String],
+    uses: &mut crate::det::HashMap<ValidationDepKey, Vec<Literal>>,
+) {
+    if call.receiver().is_some() {
+        return;
+    }
+    let mark = super::survey::mark();
+    let warned = super::prism::mark();
+    table.consumed_imports.borrow_mut().clear();
+    if let Some(source) = validations::validates_of_as_validates(call, file) {
+        let parsed = super::prism::parse_silent(source.as_bytes());
+        let program = parsed.node();
+        if parsed.errors().next().is_none()
+            && let Some(rewritten) = program
+                .as_program_node()
+                .and_then(|p| p.statements().body().iter().next())
+                .and_then(|stmt| stmt.as_call_node())
+        {
+            let _ = parse_validates_call(&rewritten, file, ValidatesKind::Map, table);
+        }
+    } else {
+        let name = constant_id_str(&call.name());
+        let kind = match name {
+            "validates" => Some(ValidatesKind::Map),
+            "validates_numericality_of" => Some(ValidatesKind::Numericality),
+            "validates_inclusion_of" => Some(ValidatesKind::Inclusion),
+            "validates_exclusion_of" => Some(ValidatesKind::Exclusion),
+            "validates_format_of" => Some(ValidatesKind::Format),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let _ = parse_validates_call(call, file, kind, table);
+        } else if name == "validate"
+            && let Some(args) = call.arguments()
+        {
+            for arg in args.arguments().iter() {
+                let elements = arg
+                    .as_keyword_hash_node()
+                    .map(|h| h.elements())
+                    .or_else(|| arg.as_hash_node().map(|h| h.elements()));
+                let Some(elements) = elements else { continue };
+                for el in elements.iter() {
+                    if let Some(assoc) = el.as_assoc_node()
+                        && symbol_value(&assoc.key()).as_deref() == Some("prepend")
+                    {
+                        let _ = table.truthiness(&assoc.value());
+                    }
+                }
+            }
+        }
+    }
+    super::survey::rewind(mark);
+    super::prism::rewind(warned);
+    for (key, kind) in table.consumed_imports.borrow().iter() {
+        if let Some(values) = table.imported_validation_value_by_key(key, *kind, constants, owners) {
+            uses.insert(ValidationDepKey::Imported(orig, key.clone(), *kind), values);
+        }
+    }
+}
+
 /// Re-ingesting models would duplicate diagnostics, so read their retained
 /// source when consumed method overrides may invalidate a folded set.
 fn folded_enum_validation_lists(
     model: &Model,
     source: &crate::span::SourceFile,
     constants: &EnumConstants,
-) -> crate::det::HashMap<Span, Vec<Literal>> {
+) -> crate::det::HashMap<ValidationDepKey, Vec<Literal>> {
     let validations: Vec<_> = model.body.iter().filter_map(|item| match item {
-        ModelBodyItem::Validation { span, .. } if !span.is_synthetic() => Some((span.start as usize, span.end as usize)),
+        ModelBodyItem::Validation { span, .. } if !span.is_synthetic() && span.file == model.span.file => {
+            Some((span.start as usize, span.end as usize))
+        }
         _ => None,
     }).collect();
     let mut uses = crate::det::HashMap::default();
@@ -1836,13 +1918,26 @@ fn folded_enum_validation_lists(
         table: &'a ClassConsts,
         validations: &'a [(usize, usize)],
         file: crate::span::FileId,
+        origin: (usize, usize),
         inside: bool,
-        uses: &'a mut crate::det::HashMap<Span, Vec<Literal>>,
+        uses: &'a mut crate::det::HashMap<ValidationDepKey, Vec<Literal>>,
     }
     impl Reads<'_> {
         fn record(&mut self, node: &Node<'_>) {
-            if self.inside && let Some(values) = self.table.derived_enum_list(node) {
-                self.uses.insert(Span { file: self.file, start: node.location().start_offset() as u32, end: node.location().end_offset() as u32 }, values);
+            if self.inside
+                && let Some(values) = self.table.derived_enum_list(node)
+            {
+                self.uses.insert(
+                    ValidationDepKey::Derived(
+                        self.origin,
+                        Span {
+                            file: self.file,
+                            start: node.location().start_offset() as u32,
+                            end: node.location().end_offset() as u32,
+                        },
+                    ),
+                    values,
+                );
             }
         }
     }
@@ -1861,8 +1956,60 @@ fn folded_enum_validation_lists(
             self.record(&node.as_node());
         }
     }
-    let mut reads = Reads { table: &table, validations: &validations, file: model.span.file, inside: false, uses: &mut uses };
-    for stmt in &stmts { ruby_prism::Visit::visit(&mut reads, stmt); }
+    let mut reads = Reads {
+        table: &table,
+        validations: &validations,
+        file: model.span.file,
+        origin: (0, 0),
+        inside: false,
+        uses: &mut uses,
+    };
+    for stmt in &stmts {
+        if let Some(call) = stmt.as_call_node()
+            && with_options::is_with_options(&call)
+        {
+            // Replay effective merged calls so constants overridden by an
+            // inner validation (`with_options inclusion: ... { validates :k, inclusion: ... }`)
+            // or sitting on non-validation siblings are not treated as
+            // dependencies of the validation.
+            with_options::visit_merged_calls(&call, &source.path, &mut |orig, merged_node| {
+                if validations.contains(&orig) {
+                    reads.origin = orig;
+                    reads.inside = true;
+                    ruby_prism::Visit::visit(&mut reads, merged_node);
+                    reads.inside = false;
+                    if let Some(merged_call) = merged_node.as_call_node() {
+                        record_consumed_validation_imports(
+                            &merged_call,
+                            orig,
+                            &source.path,
+                            &table,
+                            constants,
+                            &owners,
+                            reads.uses,
+                        );
+                    }
+                }
+            });
+            continue;
+        }
+        reads.origin = (0, 0);
+        ruby_prism::Visit::visit(&mut reads, stmt);
+        if let Some(call) = stmt.as_call_node() {
+            let orig = (call.location().start_offset(), call.location().end_offset());
+            if validations.contains(&orig) {
+                record_consumed_validation_imports(
+                    &call,
+                    orig,
+                    &source.path,
+                    &table,
+                    constants,
+                    &owners,
+                    reads.uses,
+                );
+            }
+        }
+    }
     uses
 }
 
@@ -2176,7 +2323,7 @@ enum EnumStored {
 /// it. Any other call (`<<`, `push`, `concat`, `replace`, `[]=`, a
 /// bang method, or one this list doesn't know) counts as a mutation.
 const READ_ONLY_CONST_METHODS: &[&str] = &[
-    "freeze", "frozen?", "include?", "member?", "key?", "has_key?", "value?", "cover?", "each", "each_with_index",
+    "freeze", "frozen?", "include?", "member?", "exclude?", "key?", "has_key?", "value?", "cover?", "each", "each_with_index",
     "each_with_object", "map", "collect", "flat_map", "select", "filter", "reject", "find", "detect", "find_index",
     "index", "any?", "all?", "none?", "one?", "empty?", "size", "length", "count", "first", "last", "min", "max",
     "sum", "sort", "sort_by", "to_a", "to_h", "to_s", "to_sym", "to_set", "inspect", "dup", "keys", "values",
@@ -2194,6 +2341,10 @@ struct ConstTaint {
     top_level: crate::det::HashSet<usize>,
     top_writes: crate::det::HashMap<String, usize>,
     tainted: crate::det::HashSet<String>,
+    /// Constant names whose binding itself may be replaced or removed
+    /// (writes outside a single plain top-level write, `const_set`, or
+    /// `remove_const`), excluding content-only mutations like `MODES << "c"`.
+    binding_taint: crate::det::HashSet<String>,
     /// `ALIAS = MODES` / `ALIAS = MODES.freeze` (any constant the
     /// right-hand side reads): the two may be one object, so a mutation
     /// through either taints both.
@@ -2219,6 +2370,669 @@ const REFLECTION_METHODS: &[&str] = &[
     "const_set", "remove_const", "const_get", "send", "__send__", "public_send", "class_eval", "module_eval",
     "class_exec", "module_exec", "instance_eval", "instance_exec",
 ];
+
+/// Method names a guarded `send(name, …)` must not reach: the
+/// [`REFLECTION_METHODS`], the other ways to run code in or reach into
+/// the receiver's scope, methods that expose `self` to a block or caller,
+/// and the ones that open a singleton or alter constants/methods.
+const GUARDED_SEND_UNSAFE: &[&str] = &[
+    "eval", "binding", "autoload", "require", "require_relative", "load",
+    "method", "public_method", "singleton_method", "instance_method", "public_instance_method",
+    "define_method", "define_singleton_method", "alias_method", "remove_method", "undef_method",
+    "singleton_class", "instance_variable_get", "instance_variable_set", "remove_instance_variable",
+    "class_variable_get", "class_variable_set", "remove_class_variable",
+    "private_constant", "public_constant", "deprecate_constant", "module_function",
+    "include", "extend", "prepend", "method_missing",
+    "tap", "then", "yield_self", "itself", "dup", "clone", "try", "try!", "with", "with_options",
+    "to_enum", "enum_for",
+];
+
+/// Method names a guarded `send` target's own body must not call (in addition
+/// to [`REFLECTION_METHODS`]): runtime code evaluation, binding/method
+/// reflection, dynamic loading, or method/constant table mutation.
+const GUARDED_TARGET_BODY_UNSAFE: &[&str] = &[
+    "eval", "binding", "autoload", "require", "require_relative", "load",
+    "method", "public_method", "singleton_method", "instance_method", "public_instance_method",
+    "define_method", "define_singleton_method", "alias_method", "remove_method", "undef_method",
+    "singleton_class", "include", "extend", "prepend", "module_function",
+    "private_constant", "public_constant", "deprecate_constant",
+    "constantize", "safe_constantize", "local_variable_set",
+];
+
+/// Whether a method a guarded `send` may call by name is one that cannot
+/// reach an owner's constants by itself.
+pub(super) fn guarded_send_name_is_safe(name: &str) -> bool {
+    !REFLECTION_METHODS.contains(&name) && !GUARDED_SEND_UNSAFE.contains(&name)
+}
+
+/// Whether a direct singleton target's definition (`def self.tool …`) has no
+/// reflective calls, receiver-exposing calls, receiverless calls on implicit
+/// `self` (including custom helpers, `eval`, `binding`, `method`, or backticks),
+/// `self` escapes, aliases/undefs, nested definitions, singleton reopenings, or
+/// `super` in its parameters or body.
+pub(super) fn guarded_target_body_is_safe(def: &ruby_prism::DefNode<'_>) -> bool {
+    struct Scan {
+        unsafe_body: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Scan {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            let name = constant_id_str(&node.name());
+            if node.receiver().is_none()
+                || !READ_ONLY_CONST_METHODS.contains(&name.as_ref())
+                || REFLECTION_METHODS.contains(&name.as_ref())
+                || GUARDED_SEND_UNSAFE.contains(&name.as_ref())
+                || GUARDED_TARGET_BODY_UNSAFE.contains(&name.as_ref())
+            {
+                self.unsafe_body = true;
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+        fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+            if node.receiver().is_none() {
+                self.unsafe_body = true;
+            }
+            ruby_prism::visit_call_or_write_node(self, node);
+        }
+        fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+            if node.receiver().is_none() {
+                self.unsafe_body = true;
+            }
+            ruby_prism::visit_call_and_write_node(self, node);
+        }
+        fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+            if node.receiver().is_none() {
+                self.unsafe_body = true;
+            }
+            ruby_prism::visit_call_operator_write_node(self, node);
+        }
+        fn visit_index_operator_write_node(&mut self, _node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_index_or_write_node(&mut self, _node: &ruby_prism::IndexOrWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_index_and_write_node(&mut self, _node: &ruby_prism::IndexAndWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_index_target_node(&mut self, _node: &ruby_prism::IndexTargetNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_read_node(&mut self, _node: &ruby_prism::ConstantReadNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_write_node(&mut self, _node: &ruby_prism::ConstantWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_or_write_node(&mut self, _node: &ruby_prism::ConstantOrWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_and_write_node(&mut self, _node: &ruby_prism::ConstantAndWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_operator_write_node(&mut self, _node: &ruby_prism::ConstantOperatorWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_target_node(&mut self, _node: &ruby_prism::ConstantTargetNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_path_node(&mut self, _node: &ruby_prism::ConstantPathNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_path_write_node(&mut self, _node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_path_or_write_node(&mut self, _node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_path_and_write_node(&mut self, _node: &ruby_prism::ConstantPathAndWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_path_operator_write_node(&mut self, _node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_constant_path_target_node(&mut self, _node: &ruby_prism::ConstantPathTargetNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_instance_variable_read_node(&mut self, _node: &ruby_prism::InstanceVariableReadNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_instance_variable_write_node(&mut self, _node: &ruby_prism::InstanceVariableWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_instance_variable_or_write_node(&mut self, _node: &ruby_prism::InstanceVariableOrWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_instance_variable_and_write_node(&mut self, _node: &ruby_prism::InstanceVariableAndWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_instance_variable_operator_write_node(&mut self, _node: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_instance_variable_target_node(&mut self, _node: &ruby_prism::InstanceVariableTargetNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_variable_read_node(&mut self, _node: &ruby_prism::ClassVariableReadNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_variable_write_node(&mut self, _node: &ruby_prism::ClassVariableWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_variable_or_write_node(&mut self, _node: &ruby_prism::ClassVariableOrWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_variable_and_write_node(&mut self, _node: &ruby_prism::ClassVariableAndWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_variable_operator_write_node(&mut self, _node: &ruby_prism::ClassVariableOperatorWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_variable_target_node(&mut self, _node: &ruby_prism::ClassVariableTargetNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_global_variable_read_node(&mut self, _node: &ruby_prism::GlobalVariableReadNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_global_variable_write_node(&mut self, _node: &ruby_prism::GlobalVariableWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_global_variable_or_write_node(&mut self, _node: &ruby_prism::GlobalVariableOrWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_global_variable_and_write_node(&mut self, _node: &ruby_prism::GlobalVariableAndWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_global_variable_operator_write_node(&mut self, _node: &ruby_prism::GlobalVariableOperatorWriteNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_global_variable_target_node(&mut self, _node: &ruby_prism::GlobalVariableTargetNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_x_string_node(&mut self, _node: &ruby_prism::XStringNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_interpolated_x_string_node(&mut self, _node: &ruby_prism::InterpolatedXStringNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_self_node(&mut self, _node: &ruby_prism::SelfNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_alias_method_node(&mut self, _node: &ruby_prism::AliasMethodNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_undef_node(&mut self, _node: &ruby_prism::UndefNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_singleton_class_node(&mut self, _node: &ruby_prism::SingletonClassNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_super_node(&mut self, _node: &ruby_prism::SuperNode<'pr>) {
+            self.unsafe_body = true;
+        }
+        fn visit_forwarding_super_node(&mut self, _node: &ruby_prism::ForwardingSuperNode<'pr>) {
+            self.unsafe_body = true;
+        }
+    }
+    let mut scan = Scan { unsafe_body: false };
+    if let Some(params) = def.parameters() {
+        ruby_prism::Visit::visit(&mut scan, &params.as_node());
+    }
+    if let Some(body) = def.body() {
+        ruby_prism::Visit::visit(&mut scan, &body);
+    }
+    !scan.unsafe_body
+}
+
+/// A receiverless (or `self.`) `send(name, …)`, `public_send` or
+/// `__send__` whose name is a local variable that the enclosing `def`
+/// first checks against one of its owner's immutable Symbol constant lists:
+///
+/// ```ruby
+/// module Operation
+///   KINDS = %i[tool form].freeze
+///
+///   def self.run(kind, payload)
+///     return unless KINDS.include?(kind)
+///
+///     send(kind, payload)
+///   end
+/// end
+/// ```
+///
+/// The call only ever names a Symbol in that list, so it is no
+/// reflection when the list folds to immutable Symbols naming none of
+/// the methods that reach an owner's constants. Returns the list's
+/// constant (`KINDS`), a bare name defined earlier in the innermost
+/// class or module around the `def`; the caller checks its folded value
+/// once every source is recorded. `None` unless every condition holds:
+/// the call carries no block, the guard is a statement of the `def`'s
+/// own body before the one holding the call using the un-overridable
+/// keyword `return` under `unless KINDS.include?(kind)` / `member?` or
+/// `if KINDS.exclude?(kind)`, the owner writes `KINDS = …` before the
+/// `def`, the call's first argument refers to the `def`'s own binding
+/// of `kind` (not a shadowed block parameter), that binding is never
+/// written or captured in parameter defaults or the body (nor exposed
+/// via `binding`/`eval`), and it is read nowhere but in the selected
+/// guard predicate, as the call's name, or interpolated inside the
+/// guard statement.
+pub(super) fn send_guarded_by_constant_list(
+    call: &ruby_prism::CallNode<'_>,
+    parents: &[Node<'_>],
+) -> Option<(String, String)> {
+    let dispatch_method = constant_id_str(&call.name()).to_string();
+    if !matches!(dispatch_method.as_str(), "send" | "__send__" | "public_send") {
+        return None;
+    }
+    if call.receiver().is_some_and(|r| r.as_self_node().is_none()) || call.block().is_some() {
+        return None;
+    }
+    let first = call.arguments()?.arguments().iter().next()?;
+    let first_read = first.as_local_variable_read_node()?;
+    let var = constant_id_str(&first_read.name()).to_string();
+    // The innermost `def`, directly in a `module` body (no intervening `def`,
+    // block, call, or conditional that could change `self` when defining the
+    // singleton method): Ruby forbids subclassing a module, and a singleton
+    // class has a constant lookup of its own.
+    let at = parents.iter().rposition(|p| p.as_def_node().is_some())?;
+    let owner_idx = parents[..at]
+        .iter()
+        .rposition(|p| matches!(p, Node::ClassNode { .. } | Node::ModuleNode { .. } | Node::SingletonClassNode { .. }))?;
+    let owner_node = &parents[owner_idx];
+    if owner_node.as_module_node().is_none()
+        || !parents[owner_idx + 1..at]
+            .iter()
+            .all(|p| matches!(p, Node::StatementsNode { .. } | Node::BeginNode { .. }))
+    {
+        return None;
+    }
+    // The dispatch must run directly in the `def` (never inside a block or
+    // lambda whose callee could rebind `self` via `instance_exec`), and read
+    // the `def`'s own binding of `var`.
+    for parent in &parents[at + 1..] {
+        if matches!(
+            parent,
+            Node::BlockNode { .. }
+                | Node::LambdaNode { .. }
+                | Node::ClassNode { .. }
+                | Node::ModuleNode { .. }
+                | Node::SingletonClassNode { .. }
+                | Node::DefNode { .. }
+        ) {
+            return None;
+        }
+    }
+    if first_read.depth() != 0 {
+        return None;
+    }
+    let def = parents[at].as_def_node()?;
+    // Only a singleton `def self.…` directly on the owner module: an instance
+    // `def` dispatches on including classes/instances rather than the module's
+    // own singleton methods.
+    if !def.receiver().is_some_and(|r| r.as_self_node().is_some()) {
+        return None;
+    }
+    let body = def.body()?;
+    let stmts: Vec<Node<'_>> = if let Some(begin) = body.as_begin_node() {
+        begin.statements()?.body().iter().collect()
+    } else {
+        body.as_statements_node()?.body().iter().collect()
+    };
+    let start = call.location().start_offset();
+    let call_span = (start, call.location().end_offset());
+    let holder = stmts
+        .iter()
+        .position(|s| s.location().start_offset() <= start && start < s.location().end_offset())?;
+    let (constant, guard_check, guard_span) =
+        stmts[..holder].iter().rev().find_map(|s| {
+            list_guard(s, &var).map(|(c, check)| {
+                (c, check, (s.location().start_offset(), s.location().end_offset()))
+            })
+        })?;
+    // Require `LIST = …` to appear directly in the enclosing class/module body
+    // before the `def`, so a class-eval call cannot resolve an outer `LIST`.
+    let owner_body = owner_node
+        .as_class_node()
+        .and_then(|c| c.body())
+        .or_else(|| owner_node.as_module_node().and_then(|m| m.body()))?;
+    let def_start = def.location().start_offset();
+    let written_before_def = flatten_statements(owner_body).into_iter().any(|s| {
+        s.as_constant_write_node().is_some_and(|cw| {
+            cw.location().end_offset() <= def_start && constant_id_str(&cw.name()) == constant
+        })
+    });
+    if !written_before_def {
+        return None;
+    }
+
+    struct Uses<'a> {
+        var: &'a str,
+        guard_check: (usize, usize),
+        guard_span: (usize, usize),
+        call: (usize, usize),
+        call_forwards_args: bool,
+        depth: u32,
+        bad: bool,
+    }
+    impl Uses<'_> {
+        fn is_var(&self, node: &Node<'_>) -> bool {
+            node.as_local_variable_read_node()
+                .is_some_and(|r| r.depth() == self.depth && constant_id_str(&r.name()) == self.var)
+        }
+        fn written(&mut self, name: ruby_prism::ConstantId<'_>, depth: u32) {
+            if depth == self.depth && constant_id_str(&name) == self.var {
+                self.bad = true;
+            }
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Uses<'_> {
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            self.depth += 1;
+            ruby_prism::visit_block_node(self, node);
+            self.depth -= 1;
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            self.depth += 1;
+            ruby_prism::visit_lambda_node(self, node);
+            self.depth -= 1;
+        }
+        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_singleton_class_node(&mut self, _node: &ruby_prism::SingletonClassNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_alias_method_node(&mut self, _node: &ruby_prism::AliasMethodNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_undef_node(&mut self, _node: &ruby_prism::UndefNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_super_node(&mut self, _node: &ruby_prism::SuperNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_forwarding_super_node(&mut self, _node: &ruby_prism::ForwardingSuperNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_x_string_node(&mut self, _node: &ruby_prism::XStringNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_interpolated_x_string_node(&mut self, _node: &ruby_prism::InterpolatedXStringNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+            if node.receiver().is_none() {
+                self.bad = true;
+            }
+            ruby_prism::visit_call_or_write_node(self, node);
+        }
+        fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+            if node.receiver().is_none() {
+                self.bad = true;
+            }
+            ruby_prism::visit_call_and_write_node(self, node);
+        }
+        fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+            if node.receiver().is_none() {
+                self.bad = true;
+            }
+            ruby_prism::visit_call_operator_write_node(self, node);
+        }
+        fn visit_index_operator_write_node(&mut self, _node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_index_or_write_node(&mut self, _node: &ruby_prism::IndexOrWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_index_and_write_node(&mut self, _node: &ruby_prism::IndexAndWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_index_target_node(&mut self, _node: &ruby_prism::IndexTargetNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            // Compare full `(start, end)` spans so chained calls sharing a
+            // start offset (`send(kind, …).send(:eval, …)`) are distinguished.
+            let loc = (node.location().start_offset(), node.location().end_offset());
+            // Reject any other receiverless call on implicit `self` (which could
+            // call a custom helper returning `self` or mutating constants),
+            // explicit-receiver calls that can rewrite locals, expose `self`,
+            // or reflect on a receiver returned by the guarded dispatch, and
+            // mutating calls on forwarded arguments (allowing non-unsafe calls
+            // directly on a zero-extra-arg `send(kind)` whose safe target can
+            // only return a fresh value).
+            let call_name = constant_id_str(&node.name());
+            let mutates_fresh_dispatch_result = !self.call_forwards_args
+                && node.receiver().is_some_and(|r| {
+                    (r.location().start_offset(), r.location().end_offset()) == self.call
+                });
+            if loc != self.call
+                && (node.receiver().is_none()
+                    || REFLECTION_METHODS.contains(&call_name.as_ref())
+                    || GUARDED_SEND_UNSAFE.contains(&call_name.as_ref())
+                    || GUARDED_TARGET_BODY_UNSAFE.contains(&call_name.as_ref())
+                    || (!READ_ONLY_CONST_METHODS.contains(&call_name.as_ref()) && !mutates_fresh_dispatch_result))
+            {
+                self.bad = true;
+            }
+            // Only the selected guard predicate and this dispatch call's name.
+            let allowed_first = loc == self.call || loc == self.guard_check;
+            if let Some(recv) = node.receiver()
+                && !(loc == self.call && recv.as_self_node().is_some())
+                && !(loc == self.guard_check && recv.as_constant_read_node().is_some())
+            {
+                ruby_prism::Visit::visit(self, &recv);
+            }
+            if let Some(args) = node.arguments() {
+                for (i, arg) in args.arguments().iter().enumerate() {
+                    if !(i == 0 && allowed_first && self.is_var(&arg)) {
+                        ruby_prism::Visit::visit(self, &arg);
+                    }
+                }
+            }
+            if let Some(block) = node.block() {
+                ruby_prism::Visit::visit(self, &block);
+            }
+        }
+        fn visit_self_node(&mut self, _node: &ruby_prism::SelfNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_read_node(&mut self, _node: &ruby_prism::ConstantReadNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_write_node(&mut self, _node: &ruby_prism::ConstantWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_or_write_node(&mut self, _node: &ruby_prism::ConstantOrWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_and_write_node(&mut self, _node: &ruby_prism::ConstantAndWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_operator_write_node(&mut self, _node: &ruby_prism::ConstantOperatorWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_target_node(&mut self, _node: &ruby_prism::ConstantTargetNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_path_node(&mut self, _node: &ruby_prism::ConstantPathNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_path_write_node(&mut self, _node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_path_or_write_node(&mut self, _node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_path_and_write_node(&mut self, _node: &ruby_prism::ConstantPathAndWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_path_operator_write_node(&mut self, _node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_constant_path_target_node(&mut self, _node: &ruby_prism::ConstantPathTargetNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_instance_variable_read_node(&mut self, _node: &ruby_prism::InstanceVariableReadNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_instance_variable_write_node(&mut self, _node: &ruby_prism::InstanceVariableWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_instance_variable_or_write_node(&mut self, _node: &ruby_prism::InstanceVariableOrWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_instance_variable_and_write_node(&mut self, _node: &ruby_prism::InstanceVariableAndWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_instance_variable_operator_write_node(&mut self, _node: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_instance_variable_target_node(&mut self, _node: &ruby_prism::InstanceVariableTargetNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_class_variable_read_node(&mut self, _node: &ruby_prism::ClassVariableReadNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_class_variable_write_node(&mut self, _node: &ruby_prism::ClassVariableWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_class_variable_or_write_node(&mut self, _node: &ruby_prism::ClassVariableOrWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_class_variable_and_write_node(&mut self, _node: &ruby_prism::ClassVariableAndWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_class_variable_operator_write_node(&mut self, _node: &ruby_prism::ClassVariableOperatorWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_class_variable_target_node(&mut self, _node: &ruby_prism::ClassVariableTargetNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_global_variable_read_node(&mut self, _node: &ruby_prism::GlobalVariableReadNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_global_variable_write_node(&mut self, _node: &ruby_prism::GlobalVariableWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_global_variable_or_write_node(&mut self, _node: &ruby_prism::GlobalVariableOrWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_global_variable_and_write_node(&mut self, _node: &ruby_prism::GlobalVariableAndWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_global_variable_operator_write_node(&mut self, _node: &ruby_prism::GlobalVariableOperatorWriteNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_global_variable_target_node(&mut self, _node: &ruby_prism::GlobalVariableTargetNode<'pr>) {
+            self.bad = true;
+        }
+        fn visit_embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'pr>) {
+            let loc = node.location();
+            let in_guard = loc.start_offset() >= self.guard_span.0 && loc.end_offset() <= self.guard_span.1;
+            let only: Vec<Node<'pr>> = node.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
+            if in_guard
+                && let [one] = only.as_slice()
+                && self.is_var(one)
+            {
+                return;
+            }
+            ruby_prism::visit_embedded_statements_node(self, node);
+        }
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            if node.depth() == self.depth && constant_id_str(&node.name()) == self.var {
+                self.bad = true;
+            }
+        }
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            self.written(node.name(), node.depth());
+            ruby_prism::visit_local_variable_write_node(self, node);
+        }
+        fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
+            self.written(node.name(), node.depth());
+            ruby_prism::visit_local_variable_operator_write_node(self, node);
+        }
+        fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            self.written(node.name(), node.depth());
+            ruby_prism::visit_local_variable_or_write_node(self, node);
+        }
+        fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            self.written(node.name(), node.depth());
+            ruby_prism::visit_local_variable_and_write_node(self, node);
+        }
+        fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            self.written(node.name(), node.depth());
+        }
+    }
+    let call_forwards_args = call.arguments().is_some_and(|a| a.arguments().len() > 1);
+    let mut uses = Uses {
+        var: &var,
+        guard_check,
+        guard_span,
+        call: call_span,
+        call_forwards_args,
+        depth: 0,
+        bad: false,
+    };
+    // Parameter defaults run in the same local scope and may capture `var` in a closure.
+    if let Some(params) = def.parameters() {
+        ruby_prism::Visit::visit(&mut uses, &params.as_node());
+    }
+    ruby_prism::Visit::visit(&mut uses, &body);
+    (!uses.bad).then_some((constant, dispatch_method))
+}
+
+/// Keyword `return …` under `unless LIST.include?(var)` (or `member?`), or
+/// under `if LIST.exclude?(var)`: the constant `LIST` and the predicate call's
+/// `(start, end)` span. `raise`/`fail` are not accepted because an owner or
+/// ancestor can override them and return normally into `send`.
+fn list_guard(stmt: &Node<'_>, var: &str) -> Option<(String, (usize, usize))> {
+    let (predicate, statements, negated) = if let Some(unless) = stmt.as_unless_node() {
+        if unless.else_clause().is_some() {
+            return None;
+        }
+        (unless.predicate(), unless.statements()?, false)
+    } else {
+        let iff = stmt.as_if_node()?;
+        if iff.subsequent().is_some() {
+            return None;
+        }
+        (iff.predicate(), iff.statements()?, true)
+    };
+    let body: Vec<Node<'_>> = statements.body().iter().collect();
+    let [exit] = body.as_slice() else { return None };
+    if exit.as_return_node().is_none() {
+        return None;
+    }
+    let check = predicate.as_call_node()?;
+    if check.block().is_some() {
+        return None;
+    }
+    let method = constant_id_str(&check.name());
+    let expected: &[&str] = if negated { &["exclude?"] } else { &["include?", "member?"] };
+    if !expected.contains(&method.as_ref()) {
+        return None;
+    }
+    let constant = constant_id_str(&check.receiver()?.as_constant_read_node()?.name()).to_string();
+    let args: Vec<Node<'_>> = check.arguments()?.arguments().iter().collect();
+    let [arg] = args.as_slice() else { return None };
+    arg.as_local_variable_read_node()
+        .is_some_and(|r| r.depth() == 0 && constant_id_str(&r.name()) == var)
+        .then_some((constant, (check.location().start_offset(), check.location().end_offset())))
+}
 
 /// Methods whose result is a new object, never the receiver or one of its
 /// elements: a mutation of the result cannot reach the constant, so a
@@ -2347,6 +3161,7 @@ impl ConstTaint {
                 .collect(),
             top_writes: Default::default(),
             tainted: Default::default(),
+            binding_taint: Default::default(),
             aliases: Vec::new(),
             snapshot_aliases: Vec::new(),
             reflected: Default::default(),
@@ -2371,12 +3186,19 @@ impl ConstTaint {
     fn scan_tree(
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
-    ) -> (crate::det::HashSet<String>, crate::det::HashSet<String>, crate::det::HashSet<String>, Vec<(String, String)>) {
+    ) -> (
+        crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        Vec<(String, String)>,
+    ) {
         let mut scan = ConstTaint {
             proven_reads: Default::default(),
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
+            binding_taint: Default::default(),
             aliases: Vec::new(),
             snapshot_aliases: Vec::new(),
             reflected: Default::default(),
@@ -2384,11 +3206,20 @@ impl ConstTaint {
             boot_namespaces: None,
         };
         ruby_prism::Visit::visit(&mut scan, root);
-        let ConstTaint { mut tainted, aliases, snapshot_aliases, reflected, named_writes, .. } = scan;
+        let ConstTaint {
+            mut tainted,
+            mut binding_taint,
+            aliases,
+            snapshot_aliases,
+            reflected,
+            named_writes,
+            ..
+        } = scan;
         let mut snapshot_taint = tainted.clone();
-        snapshot_taint.extend(named_writes);
+        snapshot_taint.extend(named_writes.iter().cloned());
+        binding_taint.extend(named_writes);
         Self::alias_closure(&mut tainted, &aliases);
-        (tainted, reflected, snapshot_taint, snapshot_aliases)
+        (tainted, reflected, snapshot_taint, binding_taint, snapshot_aliases)
     }
 
     /// The names a source that runs at boot may leave with another value:
@@ -2407,6 +3238,7 @@ impl ConstTaint {
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
+            binding_taint: Default::default(),
             aliases: Vec::new(),
             snapshot_aliases: Vec::new(),
             reflected: Default::default(),
@@ -2476,7 +3308,9 @@ impl ConstTaint {
 
     fn taint(&mut self, name: Option<ruby_prism::ConstantId<'_>>) {
         if let Some(name) = name {
-            self.tainted.insert(constant_id_str(&name).to_string());
+            let name = constant_id_str(&name).to_string();
+            self.tainted.insert(name.clone());
+            self.binding_taint.insert(name);
         }
     }
 }
@@ -2507,7 +3341,8 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
             }
             *self.top_writes.entry(name).or_default() += 1;
         } else {
-            self.tainted.insert(name);
+            self.tainted.insert(name.clone());
+            self.binding_taint.insert(name);
         }
         ruby_prism::visit_constant_write_node(self, node);
     }
@@ -2590,6 +3425,78 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
             }
         }
         ruby_prism::visit_call_node(self, node);
+    }
+    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_index_operator_write_node(self, node);
+    }
+    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_index_or_write_node(self, node);
+    }
+    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_index_and_write_node(self, node);
+    }
+    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
+        let recv = node.receiver();
+        if !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_index_target_node(self, node);
+    }
+    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_call_operator_write_node(self, node);
+    }
+    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_call_or_write_node(self, node);
+    }
+    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+        if let Some(recv) = node.receiver()
+            && !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_call_and_write_node(self, node);
+    }
+    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
+        let recv = node.receiver();
+        if !self.names_boot_namespace(&recv)
+            && let Some(root) = chain_root(&recv)
+        {
+            self.tainted.insert(root);
+        }
+        ruby_prism::visit_call_target_node(self, node);
     }
     fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
         self.escape(&node.value());
@@ -2694,6 +3601,9 @@ pub(super) struct ClassConsts {
     /// alias of another folded list: the literals with their kind kept
     /// (a Symbol is not a String), for `inclusion: { in: NAME }`.
     lists: crate::det::HashMap<String, Vec<Literal>>,
+    /// Subset of `lists` whose array object is proven frozen (written with
+    /// `.freeze` or aliased from another frozen list constant).
+    pub(super) frozen_lists: crate::det::HashSet<String>,
     /// Every constant, module, or class name the body itself defines,
     /// folded or not — anything an unqualified constant path's first
     /// segment could resolve to before Ruby reaches the top level.
@@ -2736,6 +3646,14 @@ pub(super) struct ClassConsts {
     enum_labels: crate::det::HashMap<String, Vec<String>>,
     enum_key_lists: crate::det::HashMap<(usize, usize), Vec<Literal>>,
     enum_key_constants: crate::det::HashSet<String>,
+    /// Keys copied from another owner by [`ClassConsts::import`], so the
+    /// post-load recheck (`validate_consumed_sources`) detects when a
+    /// consumed source invalidates a folded cross-class validation constant.
+    imported_keys: crate::det::HashSet<String>,
+    /// Imported keys actually read by lookup methods during validation lowering,
+    /// tagged with whether the validator consumed the constant's value or only
+    /// its Ruby truthiness.
+    consumed_imports: std::cell::RefCell<crate::det::HashSet<(String, ImportedDepKind)>>,
 }
 
 /// The operators [`ClassConsts::int_expr`] folds.
@@ -2802,6 +3720,9 @@ impl ClassConsts {
                 out.regexes.insert(name.clone(), re);
             }
             if let Some(list) = list {
+                if out.is_frozen_list(&value) {
+                    out.frozen_lists.insert(name.clone());
+                }
                 out.lists.insert(name.clone(), list);
             }
             if let Some(keys) = keys {
@@ -2818,6 +3739,28 @@ impl ClassConsts {
             }
         }
         out
+    }
+
+    fn note_import(&self, key: &str, kind: ImportedDepKind) {
+        if self.imported_keys.contains(key) {
+            self.consumed_imports.borrow_mut().insert((key.to_string(), kind));
+        }
+    }
+
+    /// Whether `node` evaluates to an explicitly frozen array: a `.freeze`
+    /// call (no arguments/block) on a foldable list, or an alias to another
+    /// list constant already proven frozen (through parentheses).
+    fn is_frozen_list(&self, node: &Node<'_>) -> bool {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.is_frozen_list(&inner);
+        }
+        if let Some(call) = node.as_call_node() {
+            return constant_id_str(&call.name()) == "freeze"
+                && call.arguments().is_none()
+                && call.block().is_none()
+                && call.receiver().is_some_and(|r| self.list(&r).is_some());
+        }
+        const_key(node).is_some_and(|key| self.frozen_lists.contains(&key))
     }
 
     /// A list of literals the class body can fold: an array literal
@@ -2843,7 +3786,11 @@ impl ClassConsts {
             return None;
         }
         if let Some(key) = const_key(node) {
-            return self.lists.get(&key).cloned();
+            if let Some(list) = self.lists.get(&key) {
+                self.note_import(&key, ImportedDepKind::Value);
+                return Some(list.clone());
+            }
+            return None;
         }
         node.as_array_node()?
             .elements()
@@ -2884,7 +3831,11 @@ impl ClassConsts {
             return None;
         }
         if let Some(key) = const_key(node) {
-            return self.hash_keys.get(&key).cloned();
+            if let Some(keys) = self.hash_keys.get(&key) {
+                self.note_import(&key, ImportedDepKind::Value);
+                return Some(keys.clone());
+            }
+            return None;
         }
         let mut keys: Vec<Literal> = Vec::new();
         for element in node.as_hash_node()?.elements().iter() {
@@ -2949,7 +3900,11 @@ impl ClassConsts {
             return self.regexp_union(&call).map(|pattern| (pattern, String::new()));
         }
         if let Some(key) = const_key(node) {
-            return self.regexes.get(&key).cloned();
+            if let Some(re) = self.regexes.get(&key) {
+                self.note_import(&key, ImportedDepKind::Value);
+                return Some(re.clone());
+            }
+            return None;
         }
         if node.as_regular_expression_node().is_some() {
             return super::util::regexp_literal_flags(node);
@@ -3019,6 +3974,7 @@ impl ClassConsts {
         self.labels.extend(other.labels);
         self.regexes.extend(other.regexes);
         self.lists.extend(other.lists);
+        self.frozen_lists.extend(other.frozen_lists);
         self.hash_keys.extend(other.hash_keys);
         self.integers.extend(other.integers);
         self.from_union.extend(other.from_union);
@@ -3068,25 +4024,35 @@ impl ClassConsts {
             if Some(owner.as_str()) == own {
                 continue;
             }
+            let mut imported = false;
             if let Some(value) = table.scalars.get(&member) {
                 self.scalars.insert(key.clone(), value.clone());
+                imported = true;
             }
             if let Some(value) = table.truth_values.get(&member) {
                 self.truth_values.insert(key.clone(), *value);
+                imported = true;
             }
             if let Some(value) = table.lists.get(&member) {
                 self.lists.insert(key.clone(), value.clone());
+                imported = true;
             }
             if let Some(value) = table.hash_keys.get(&member) {
                 self.hash_keys.insert(key.clone(), value.clone());
+                imported = true;
             }
             if let Some(value) = table.integers.get(&member) {
                 self.integers.insert(key.clone(), *value);
+                imported = true;
             }
             if let Some(value) = table.regexes.get(&member)
                 && !(self.regexp_shadowed && table.from_union.contains(&member))
             {
                 self.regexes.insert(key.clone(), value.clone());
+                imported = true;
+            }
+            if imported {
+                self.imported_keys.insert(key);
             }
         }
         self.import_enum_key_lists(stmts, constants, owners);
@@ -3140,6 +4106,46 @@ impl ClassConsts {
             return self.lists.get(&key).cloned();
         }
         self.enum_key_lists.get(&(node.location().start_offset(), node.location().end_offset())).cloned()
+    }
+
+    fn imported_validation_value_by_key(
+        &self,
+        key: &str,
+        kind: ImportedDepKind,
+        constants: &enum_constants::EnumConstants,
+        owners: &[String],
+    ) -> Option<Vec<Literal>> {
+        if !self.imported_keys.contains(key) {
+            return None;
+        }
+        if kind == ImportedDepKind::Truthiness {
+            if !constants.snapshot_binding_is_stable(key, owners) {
+                return None;
+            }
+            return self.truth_values.get(key).map(|b| vec![Literal::Bool { value: *b }]);
+        }
+        if !constants.snapshot_constant_is_stable(key, owners) {
+            return None;
+        }
+        if let Some(list) = self.lists.get(key) {
+            return Some(list.clone());
+        }
+        if let Some(keys) = self.hash_keys.get(key) {
+            return Some(keys.clone());
+        }
+        if let Some(lit) = self.scalars.get(key) {
+            return Some(vec![lit.clone()]);
+        }
+        if let Some((pat, flags)) = self.regexes.get(key) {
+            return Some(vec![
+                Literal::Str { value: pat.clone() },
+                Literal::Str { value: flags.clone() },
+            ]);
+        }
+        if let Some(n) = self.integers.get(key) {
+            return Some(vec![Literal::Str { value: n.to_string() }]);
+        }
+        self.truth_values.get(key).map(|b| vec![Literal::Bool { value: *b }])
     }
 
     /// `/pattern#{CONST}pattern/flags` — folds when the embedded part
@@ -3218,7 +4224,11 @@ impl ClassConsts {
             return self.truthiness(&inner);
         }
         if let Some(key) = const_key(node) {
-            return self.truth_values.get(&key).copied();
+            if let Some(&b) = self.truth_values.get(&key) {
+                self.note_import(&key, ImportedDepKind::Truthiness);
+                return Some(b);
+            }
+            return None;
         }
         if let Some(value) = list_atom(node) {
             return Some(!matches!(value, Literal::Nil | Literal::Bool { value: false }));
@@ -3273,7 +4283,11 @@ impl ClassConsts {
             return Some(Literal::Int { value: super::util::integer_i64(&i.value())? });
         }
         if let Some(key) = const_key(node) {
-            return self.scalars.get(&key).cloned();
+            if let Some(lit) = self.scalars.get(&key) {
+                self.note_import(&key, ImportedDepKind::Value);
+                return Some(lit.clone());
+            }
+            return None;
         }
         None
     }
@@ -3297,7 +4311,11 @@ impl ClassConsts {
             return super::util::integer_value(node).map(i128::from);
         }
         if let Some(key) = const_key(node) {
-            return self.integers.get(&key).copied();
+            if let Some(&n) = self.integers.get(&key) {
+                self.note_import(&key, ImportedDepKind::Value);
+                return Some(n);
+            }
+            return None;
         }
         let call = node.as_call_node()?;
         if call.block().is_some() {

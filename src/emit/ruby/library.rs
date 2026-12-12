@@ -13602,10 +13602,16 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 continue;
             }
             let name = m.name.as_str();
+            // Not the writer's name alone: a cloned model's writer body moves to `__unshared<i>_<col>_3d`
+            // (`clone_share`), and the cast belongs there.
             let col = name
                 .strip_prefix("_write_")
                 .and_then(|n| n.strip_suffix("_raw"))
                 .or_else(|| name.strip_suffix('='))
+                .or_else(|| {
+                    let rest = name.strip_prefix("__unshared")?.trim_start_matches(|c: char| c.is_ascii_digit());
+                    rest.strip_prefix('_')?.strip_suffix("_3d")
+                })
                 .map(Symbol::from);
             let Some(col) = col else { continue };
             let Some(cast) = casts.get(&col) else { continue };

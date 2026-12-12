@@ -28,8 +28,28 @@ pub(super) fn apply(
     classes: &mut HashMap<ClassId, crate::analyze::ClassInfo>,
 ) {
     let Some(table) = table else { return };
-    let columns: Vec<(Symbol, Ty)> =
+    let mut columns: Vec<(Symbol, Ty)> =
         table.columns.iter().map(|c| (super::schema::col_storage_name(c), super::ty_of_column_slot(c))).collect();
+    // Not the columns alone: Rails' clone shares the whole attribute set, an `attribute`'s storage (and whether its
+    // default is spent) with them.
+    let nilable = |ty: Ty| Ty::Union { variants: vec![ty, Ty::Nil].into() };
+    let defaults = super::markers::attribute_api_defaults(&model.body);
+    for (name, ty) in super::markers::attribute_api_decls(&model.body) {
+        if table.columns.iter().any(|c| c.name == name) || columns.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
+        let ty = match ty.as_ref().map(|t| t.as_str()) {
+            Some("string" | "text") => nilable(Ty::Str),
+            Some("integer" | "big_integer") => nilable(Ty::Int),
+            Some("float" | "decimal") => nilable(Ty::Float),
+            Some("boolean") => nilable(Ty::Bool),
+            _ => continue,
+        };
+        if defaults.iter().any(|(n, _)| *n == name) {
+            columns.push((super::markers::default_applied_ivar(&name), nilable(Ty::Bool)));
+        }
+        columns.push((name, ty));
+    }
     let column_ivars: crate::det::HashSet<&str> = columns.iter().map(|(n, _)| n.as_str().trim_start_matches('@')).collect();
 
     let mut taken: crate::det::HashSet<String> = methods.iter().map(|m| m.name.as_str().to_string()).collect();

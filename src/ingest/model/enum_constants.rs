@@ -122,16 +122,43 @@ pub(in crate::ingest) struct EnumConstants {
     write_counts: crate::det::HashMap<String, usize>,
     /// Constant names some input file writes outside one plain top-level
     /// `NAME = …`, mutates, or lets a variable hold ([`super::ConstTaint`]
-    /// over the whole file). By name, whatever owner the write names.
+    /// over the whole file). By name, whatever owner the write names;
+    /// or `Owner::NAME` for a bare `NAME` read in `Owner`'s own body after
+    /// the body's one write of it, which Ruby resolves to that owner only.
     foreign_taint: crate::det::HashSet<String>,
     snapshot_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
     snapshot_reflected: crate::det::HashSet<String>,
-    /// `ALIAS = KINDS` edges the boot sources write, across all of them:
-    /// closed over `foreign_taint` once they are all recorded, in
-    /// `finish`, so an alias one initializer writes and a later one
-    /// mutates through taints the original.
-    boot_aliases: Vec<(String, String)>,
+    /// `ALIAS = KINDS` edges across inputs and boot sources: closed over
+    /// `foreign_taint` in `finish` so an alias one file writes and another
+    /// file or initializer mutates through taints the original.
+    taint_aliases: Vec<(String, String)>,
+    /// Qualified constant names written via constant-assignment syntax
+    /// (`ConfigText = Operation`, `Admin::ConfigText ||= …`, resolved
+    /// `ConstantPathWriteNode`) in any source. A class or module whose name
+    /// (or enclosing namespace) appears here may reopen an alias rather than
+    /// a distinct owner, so bare-name taint narrowing cannot isolate it.
+    written_constants: crate::det::HashSet<String>,
+    /// Short constant names written by an unresolvable constant path
+    /// (`Object::ConfigText = …`, `self::ConfigText = …`) or a reflective
+    /// constant write (`const_set(:ConfigText, …)`).
+    uncertain_written_constants: crate::det::HashSet<String>,
+    /// Owners opened via a qualified header (`class A::B`, `module A::B`),
+    /// whose prefix segments resolve via constant lookup and may follow
+    /// ancestors or top-level includes.
+    qualified_owners: crate::det::HashSet<String>,
+    /// Owners collected under a name whose `SourceFact::Reopen` did not
+    /// resolve back to the same collected name (e.g. `module Wrapper;
+    /// class Catalog::Rating`).
+    non_isolated_owners: crate::det::HashSet<String>,
+    /// Owner-scoped taints (`Owner::MEMBER`) from input sources; `finish`
+    /// promotes any whose owner is not provably isolated to a name-wide
+    /// `MEMBER` taint.
+    owned_taint: crate::det::HashSet<String>,
+    /// Owner-scoped taints (`Owner::MEMBER`) for snapshot stability (`Inputs`
+    /// and `Mutations`); `finish` promotes any whose owner is not provably
+    /// isolated to a name-wide `MEMBER` taint.
+    snapshot_owned_taint: crate::det::HashSet<String>,
     /// Owner names a reflective call reaches (`Rule.const_set`,
     /// `Rule.send(:remove_const, …)`, `Kinds.const_get(:ALL) << x`,
     /// `"Kinds".constantize`, a receiverless `const_set` in the owner's
@@ -423,6 +450,58 @@ impl EnumConstants {
         true
     }
 
+    /// Whether `owner` (`ConfigText`, `Admin::ConfigText`) is provably a
+    /// distinct, non-aliased namespace rather than an alias for (or reopen
+    /// of) another class or module.
+    fn owner_is_isolated(&self, owner: &str) -> bool {
+        if owner.is_empty()
+            || self.reflected.contains("Object")
+            || self.snapshot_reflected.contains("Object")
+        {
+            return false;
+        }
+        let segments: Vec<&str> = owner.split("::").collect();
+        let mut prefix = String::new();
+        for (i, segment) in segments.iter().enumerate() {
+            if !prefix.is_empty() {
+                prefix.push_str("::");
+            }
+            prefix.push_str(segment);
+            if self.written_constants.contains(&prefix)
+                || self.uncertain_written_constants.contains(*segment)
+                || self.non_isolated_owners.contains(&prefix)
+            {
+                return false;
+            }
+            // Reflection on an enclosing namespace (`Admin.const_set(name, …)`)
+            // can alias any child namespace under it; reflection on the leaf
+            // owner itself targets its members, not its own namespace identity.
+            if i + 1 < segments.len()
+                && (self.reflected.contains(*segment) || self.snapshot_reflected.contains(*segment))
+            {
+                return false;
+            }
+            // A qualified open (`class A::B`, `module C::Sub`) resolves every
+            // prefix segment before its leaf via constant lookup, which can
+            // inherit from an ancestor (`C < P` finding `P::Sub`) or a
+            // top-level `include` on `Object`.
+            if i > 0 && self.qualified_owners.contains(&prefix) {
+                if self.ancestor_names("Object").contains(segments[0]) {
+                    return false;
+                }
+                let mut parent = segments[0].to_string();
+                for mid in &segments[1..i] {
+                    if self.ancestor_names(&parent).contains(*mid) {
+                        return false;
+                    }
+                    parent.push_str("::");
+                    parent.push_str(mid);
+                }
+            }
+        }
+        true
+    }
+
     /// The owner, member and owner table for a constant a body reads as
     /// `key` (`Rule::TEXT_SIZE_LIMIT`, `::Fasp::DATA_CATEGORIES`, or a bare
     /// `DATA_CATEGORIES` inside `module Fasp`), resolved the way Ruby does
@@ -449,6 +528,7 @@ impl EnumConstants {
             return None;
         }
         if self.foreign_taint.contains(member)
+            || self.foreign_taint.contains(&name)
             || self.reflected.contains("Object")
             || owner.split("::").any(|segment| self.reflected.contains(segment))
             || self.write_counts.get(&name) != Some(&1)
@@ -468,6 +548,7 @@ impl EnumConstants {
             && self.write_counts.get(&name) == Some(&1)
             && self.owner_consts.get(owner).is_some_and(Option::is_some)
             && !tainted.contains(member)
+            && !tainted.contains(&name)
             && !self.reflected.contains("Object")
             && !owner.split("::").any(|segment| self.reflected.contains(segment))
             && !self.snapshot_reflected.contains("Object")

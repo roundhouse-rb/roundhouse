@@ -9945,13 +9945,13 @@ fn synthesize_module_lc(
 #[test]
 fn module_adapter_preserves_parameter_declaration_facts() {
     let source = crate::ingest::ingest_library_class(
-        b"class Probe; def self.call((a,b)); 7; end; end",
+        b"class Probe; def self.call(**nil); 7; end; end",
         "probe.rb",
     ).unwrap().unwrap();
     let functions = crate::lower::view_to_library::flatten_lcs_to_functions(&[source]);
     let restored = synthesize_module_lc(&functions);
     assert_eq!(restored.methods[0].unsupported_formals,
-        Some(crate::dialect::UnsupportedFormal::Destructured));
+        Some(crate::dialect::UnsupportedFormal::NoKeywords));
 }
 
 thread_local! {

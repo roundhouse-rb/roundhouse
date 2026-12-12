@@ -566,6 +566,10 @@ fn ingest_controller_body_item(
                 Expr::new(span, ExprNode::Seq { exprs: vec![] })
             }
         };
+        let body_expr = match def.parameters() {
+            Some(pn) => super::expr::destructure_method_params(&pn, body_expr, file)?,
+            None => body_expr,
+        };
         let body_expr = fold_reverse_merge_defaults_local(body_expr);
         let renders = infer_render_template(&body_expr)
             .map(|name| RenderTarget::Template { name, formats: Vec::new() })
@@ -591,6 +595,8 @@ fn ingest_controller_body_item(
                     params
                         .fields
                         .insert(Symbol::from(constant_id_str(&rp.name())), Ty::Untyped);
+                } else if let Some(tmp) = super::expr::destructured_param_temp(&req) {
+                    params.fields.insert(tmp, Ty::Untyped);
                 }
             }
             // Optional positionals (`opts = {}`) — keep the name + default
@@ -598,7 +604,10 @@ fn ingest_controller_body_item(
             for opt in pn.optionals().iter() {
                 if let Some(op) = opt.as_optional_parameter_node() {
                     let name = Symbol::from(constant_id_str(&op.name()));
-                    let default = ingest_expr(&op.value(), file)?;
+                    let default = super::expr::bind_destructured_locals_in_default(
+                        &pn,
+                        ingest_expr(&op.value(), file)?,
+                    );
                     opt_params.push((name, default));
                 }
             }
@@ -612,7 +621,10 @@ fn ingest_controller_body_item(
                     kw_params.push((Symbol::from(constant_id_str(&req.name())), None));
                 } else if let Some(opt) = kw.as_optional_keyword_parameter_node() {
                     let name = Symbol::from(constant_id_str(&opt.name()));
-                    let default = ingest_expr(&opt.value(), file)?;
+                    let default = super::expr::bind_destructured_locals_in_default(
+                        &pn,
+                        ingest_expr(&opt.value(), file)?,
+                    );
                     kw_params.push((name, Some(default)));
                 }
             }

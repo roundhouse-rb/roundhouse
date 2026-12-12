@@ -448,6 +448,35 @@ pub(super) fn rewrite_render_to_views(
             // `action_hash_extra`. `module_override` is `Some` for the
             // slashed-String form; `Some("")` names a top-level view
             // (`Views.<stem>` — views/not_found.erb-style trees).
+            let mut template_locals: Vec<(Symbol, Expr)> = Vec::new();
+            let mut dynamic_locals_span: Option<Span> = None;
+            fn extract_template_locals_value(
+                v: &Expr,
+                out: &mut Vec<(Symbol, Expr)>,
+                dynamic_span: &mut Option<Span>,
+            ) {
+                match &*v.node {
+                    ExprNode::Lit { value: Literal::Nil } => {}
+                    ExprNode::Hash { entries: le, .. } => {
+                        for (lk, lv) in le {
+                            match &*lk.node {
+                                ExprNode::Lit { value: Literal::Sym { value } } => {
+                                    out.push((value.clone(), lv.clone()));
+                                }
+                                ExprNode::Lit { value: Literal::Str { value } } => {
+                                    out.push((Symbol::from(value.as_str()), lv.clone()));
+                                }
+                                _ => {
+                                    dynamic_span.get_or_insert(lk.span);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        dynamic_span.get_or_insert(v.span);
+                    }
+                }
+            }
             let (view_method, action_hash_extra, module_override): (
                 Symbol,
                 Vec<Expr>,
@@ -565,6 +594,9 @@ pub(super) fn rewrite_render_to_views(
                             // The flattener's dispatch marker, read by
                             // `render_kwargs_have_format` above.
                             "format" => {}
+                            "locals" => {
+                                extract_template_locals_value(v, &mut template_locals, &mut dynamic_locals_span);
+                            }
                             _ => rest.push((k.clone(), v.clone())),
                         }
                     }
@@ -979,7 +1011,31 @@ pub(super) fn rewrite_render_to_views(
             // The jbuilder lowerer does NOT plumb flash extras (json
             // templates never reference notice/alert), so for the
             // `_json` view variant we pass just the ivars.
-            if !json_format {
+            // Also extract `locals:` from trailing kwargs on `render :sym,
+            // locals: { ... }` or `render "dir/stem", locals: { ... }`.
+            for a in args.iter().skip(1) {
+                if let ExprNode::Hash { entries, kwargs: true } = &*a.node {
+                    for (k, v) in entries {
+                        if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "locals") {
+                            extract_template_locals_value(v, &mut template_locals, &mut dynamic_locals_span);
+                        }
+                    }
+                }
+            }
+            if let Some(span) = dynamic_locals_span {
+                let mut d = crate::lower::residue_diagnostic(
+                    "controller_render",
+                    "render_locals",
+                    span,
+                    "dynamic_template_locals_not_modelled",
+                    "template render `locals:` must be a Hash literal with literal Symbol or String keys".into(),
+                );
+                d.severity = crate::diagnostic::Severity::Error;
+                crate::emit::diagnostics::push(d);
+            }
+            let is_jbuilder = contract.map(|c| c.is_jbuilder).unwrap_or(json_format);
+            let mut local_eval_binds: Vec<Expr> = Vec::new();
+            if !is_jbuilder {
                 view_args.push(flash_lookup(e.span, "notice"));
                 view_args.push(flash_lookup(e.span, "alert"));
                 if pass_action_name {
@@ -1011,6 +1067,72 @@ pub(super) fn rewrite_render_to_views(
                 if pass_path_parameters {
                     view_args.push(view_path_parameters(overlaid, e.span));
                 }
+                if let Some(c) = contract {
+                    // Preserve source evaluation order when non-literal local
+                    // expressions would be reordered, duplicated, or dropped by
+                    // the sorted `c.locals` contract.
+                    let winners: Vec<Option<usize>> = c
+                        .locals
+                        .iter()
+                        .map(|local_name| {
+                            template_locals.iter().rposition(|(k, _)| k == local_name)
+                        })
+                        .collect();
+                    let non_lit_source: Vec<usize> = template_locals
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, v))| !matches!(&*v.node, ExprNode::Lit { .. }))
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    let non_lit_emitted: Vec<usize> = winners
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .filter(|idx| !matches!(&*template_locals[*idx].1.node, ExprNode::Lit { .. }))
+                        .collect();
+                    if non_lit_emitted != non_lit_source {
+                        let mut bound_refs: Vec<Option<Expr>> = vec![None; template_locals.len()];
+                        for (idx, (_, v)) in template_locals.iter().enumerate() {
+                            if !matches!(&*v.node, ExprNode::Lit { .. }) {
+                                let var_name = Symbol::from(format!("_rh_local_{idx}"));
+                                local_eval_binds.push(Expr::new(
+                                    v.span,
+                                    ExprNode::Assign {
+                                        target: crate::expr::LValue::Var {
+                                            id: crate::ident::VarId(0),
+                                            name: var_name.clone(),
+                                        },
+                                        value: v.clone(),
+                                    },
+                                ));
+                                bound_refs[idx] = Some(Expr::new(
+                                    v.span,
+                                    ExprNode::Var {
+                                        id: crate::ident::VarId(0),
+                                        name: var_name,
+                                    },
+                                ));
+                            }
+                        }
+                        for winner in winners {
+                            let arg = match winner {
+                                Some(idx) => bound_refs[idx]
+                                    .clone()
+                                    .unwrap_or_else(|| template_locals[idx].1.clone()),
+                                None => Expr::new(e.span, ExprNode::Lit { value: Literal::Nil }),
+                            };
+                            view_args.push(arg);
+                        }
+                    } else {
+                        for winner in winners {
+                            let arg = match winner {
+                                Some(idx) => template_locals[idx].1.clone(),
+                                None => Expr::new(e.span, ExprNode::Lit { value: Literal::Nil }),
+                            };
+                            view_args.push(arg);
+                        }
+                    }
+                }
             }
             // Digit-leading stems (`about/404`) carry a `_` prefix on the
             // method — must match the def-site naming in view_to_library.
@@ -1041,10 +1163,19 @@ pub(super) fn rewrite_render_to_views(
                     },
                 ),
             };
+            let wrap_binds = |result: Expr| -> Expr {
+                if local_eval_binds.is_empty() {
+                    result
+                } else {
+                    let mut exprs = local_eval_binds;
+                    exprs.push(result);
+                    Expr::new(e.span, ExprNode::Seq { exprs })
+                }
+            };
             if to_string {
                 // `render_to_string action: "tree"` — the view call IS
                 // the string; response options don't apply.
-                return Some(view_call);
+                return Some(wrap_binds(view_call));
             }
             let mut new_args = vec![view_call];
             new_args.extend(action_hash_extra);
@@ -1058,7 +1189,7 @@ pub(super) fn rewrite_render_to_views(
             if let Some(ct) = content_type {
                 merge_or_append_kwarg(&mut new_args, "content_type", ct, e.span);
             }
-            Some(Expr::new(
+            Some(wrap_binds(Expr::new(
                 e.span,
                 ExprNode::Send {
                     recv: None,
@@ -1067,7 +1198,7 @@ pub(super) fn rewrite_render_to_views(
                     block: block.clone(),
                     parenthesized: true,
                 },
-            ))
+            )))
         }
         _ => None,
     })
@@ -1126,7 +1257,7 @@ fn strip_format_kwarg(arg: &Expr) -> Option<Expr> {
                 !matches!(
                     &*k.node,
                     ExprNode::Lit { value: Literal::Sym { value } }
-                        if value.as_str() == "format"
+                        if matches!(value.as_str(), "format" | "locals")
                 )
             })
             .cloned()

@@ -601,12 +601,36 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // `busy_handler_timeout=` and `execute`s a pragma. A row is an Array
     // of column values.
     let sqlite_db = Ty::Class { id: ClassId(Symbol::from("SQLite3::Database")), args: vec![].into() };
+    let sqlite_stmt = Ty::Class { id: ClassId(Symbol::from("SQLite3::Statement")), args: vec![].into() };
+    let sqlite_row = Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) };
+    let sqlite_row_or_nil = Ty::Union { variants: vec![sqlite_row.clone(), Ty::Nil].into() };
+    let sqlite_each = Ty::Fn(Box::new(crate::ty::FnTy {
+        params: Vec::new().into(),
+        ret: std::sync::Arc::new(sqlite_stmt.clone()),
+        block: Some(std::sync::Arc::new(sqlite_row.clone())),
+        effects: Default::default(),
+    }));
+    register_stdlib_class(classes, "SQLite3::Statement", &[], &[
+        ("bind_params", sqlite_stmt.clone()),
+        ("columns", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+        ("step", sqlite_row_or_nil.clone()),
+        ("each", sqlite_each),
+        ("reset!", sqlite_stmt.clone()),
+        ("closed?", Ty::Bool),
+        ("close", Ty::Nil),
+    ]);
+    let sqlite_prepare = Ty::Fn(Box::new(crate::ty::FnTy {
+        params: Vec::new().into(),
+        ret: std::sync::Arc::new(sqlite_stmt.clone()),
+        block: Some(std::sync::Arc::new(sqlite_stmt.clone())),
+        effects: Default::default(),
+    }));
     register_stdlib_class(classes, "SQLite3::Database", &[
         ("new", sqlite_db.clone()),
         ("open", sqlite_db.clone()),
     ], &[
-        ("execute", Ty::Array { elem: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }) }),
-        ("get_first_row", Ty::Union { variants: vec![Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }, Ty::Nil].into() }),
+        ("execute", Ty::Array { elem: std::sync::Arc::new(sqlite_row.clone()) }),
+        ("get_first_row", sqlite_row_or_nil.clone()),
         ("get_first_value", Ty::Untyped),
         ("close", Ty::Nil),
         ("closed?", Ty::Bool),
@@ -616,11 +640,14 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         // A schema-owning app (a search index kept in SQLite): the
         // batch answers its last statement's first row; `transaction`
         // answers its block's value (true without one).
-        ("execute_batch", Ty::Union { variants: vec![Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }, Ty::Nil].into() }),
+        ("execute_batch", sqlite_row_or_nil),
         ("transaction", Ty::Untyped),
         ("commit", Ty::Bool),
         ("rollback", Ty::Bool),
         ("transaction_active?", Ty::Bool),
+        ("prepare", sqlite_prepare),
+        ("changes", Ty::Int),
+        ("last_insert_row_id", Ty::Int),
     ]);
     // `ActionDispatch::Integration::Session`, a request the app answers in
     // process (runtime/spinel/integration_session.rb and its ruby-tree
@@ -1500,8 +1527,83 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // runtime there. Their methods are not modeled.
     // `result.is_a?(BigDecimal)` (liquid's number filters) and `OpenSSL::BN` (a signature's integers): the
     // bigdecimal and openssl libraries' classes on the ruby family, spinel's packages there.
-    for name in ["OpenSSL::X509::Certificate", "OpenSSL::PKey::RSA", "OpenSSL::SSL::SSLSocket", "OpenSSL::SSL::SSLContext", "OpenSSL::ASN1::ASN1Data", "OpenSSL::BN", "BigDecimal"] {
+    for name in ["OpenSSL::SSL::SSLSocket", "OpenSSL::SSL::SSLContext", "OpenSSL::ASN1::ASN1Data", "OpenSSL::BN", "BigDecimal"] {
         register_stdlib_class(classes, name, &[], &[]);
+    }
+    // `OneLogin::RubySaml` (`ruby-saml`): `runtime/spinel/ruby_saml.rb` on
+    // Spinel, `require "onelogin/ruby-saml"` (the real gem) on the Ruby family.
+    {
+        let saml_settings = Ty::Class { id: ClassId(Symbol::from("OneLogin::RubySaml::Settings")), args: vec![].into() };
+        let saml_authreq = Ty::Class { id: ClassId(Symbol::from("OneLogin::RubySaml::Authrequest")), args: vec![].into() };
+        let saml_meta = Ty::Class { id: ClassId(Symbol::from("OneLogin::RubySaml::Metadata")), args: vec![].into() };
+        let saml_resp = Ty::Class { id: ClassId(Symbol::from("OneLogin::RubySaml::Response")), args: vec![].into() };
+        let saml_str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+
+        register_stdlib_class(classes, "OneLogin", &[], &[]);
+        classes.entry(ClassId(Symbol::from("OneLogin"))).or_default().is_module = true;
+        register_stdlib_class(classes, "OneLogin::RubySaml", &[], &[]);
+        classes.entry(ClassId(Symbol::from("OneLogin::RubySaml"))).or_default().is_module = true;
+        register_stdlib_class(classes, "OneLogin::RubySaml::ValidationError", &[], &[]);
+        classes.entry(ClassId(Symbol::from("OneLogin::RubySaml::ValidationError"))).or_default().parent =
+            Some(ClassId(Symbol::from("StandardError")));
+
+        register_stdlib_class(classes, "OneLogin::RubySaml::Settings", &[
+            ("new", saml_settings.clone()),
+        ], &[
+            ("idp_sso_service_url", saml_str_or_nil.clone()),
+            ("idp_sso_service_url=", Ty::Str),
+            ("idp_cert", saml_str_or_nil.clone()),
+            ("idp_cert=", Ty::Str),
+            ("idp_cert_multi", Ty::Untyped),
+            ("idp_cert_multi=", Ty::Untyped),
+            ("idp_cert_fingerprint", saml_str_or_nil.clone()),
+            ("idp_cert_fingerprint=", Ty::Str),
+            ("sp_entity_id", saml_str_or_nil.clone()),
+            ("sp_entity_id=", Ty::Str),
+            ("issuer", saml_str_or_nil.clone()),
+            ("issuer=", Ty::Str),
+            ("assertion_consumer_service_url", saml_str_or_nil.clone()),
+            ("assertion_consumer_service_url=", Ty::Str),
+            ("name_identifier_format", saml_str_or_nil.clone()),
+            ("name_identifier_format=", Ty::Str),
+            ("idp_entity_id", saml_str_or_nil.clone()),
+            ("idp_entity_id=", Ty::Str),
+            ("soft", Ty::Bool),
+            ("soft=", Ty::Bool),
+        ]);
+        register_stdlib_class(classes, "OneLogin::RubySaml::Authrequest", &[
+            ("new", saml_authreq),
+        ], &[
+            ("create", Ty::Str),
+            ("uuid", Ty::Str),
+            ("uuid=", Ty::Str),
+            ("request_id", Ty::Str),
+        ]);
+        register_stdlib_class(classes, "OneLogin::RubySaml::Metadata", &[
+            ("new", saml_meta),
+        ], &[
+            ("generate", Ty::Str),
+        ]);
+        let saml_attrs = Ty::Class { id: ClassId(Symbol::from("OneLogin::RubySaml::Attributes")), args: vec![].into() };
+        register_stdlib_class(classes, "OneLogin::RubySaml::Attributes", &[
+            ("new", saml_attrs.clone()),
+        ], &[
+            ("single", saml_str_or_nil.clone()),
+            ("[]", saml_str_or_nil.clone()),
+            ("multi", Ty::Union { variants: vec![Ty::Array { elem: std::sync::Arc::new(saml_str_or_nil.clone()) }, Ty::Nil].into() }),
+            ("include?", Ty::Bool),
+            ("all", Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(saml_str_or_nil.clone()) }) }),
+        ]);
+        register_stdlib_class(classes, "OneLogin::RubySaml::Response", &[
+            ("new", saml_resp),
+        ], &[
+            ("is_valid?", Ty::Bool),
+            ("errors", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+            ("nameid", saml_str_or_nil.clone()),
+            ("in_response_to", saml_str_or_nil),
+            ("attributes", saml_attrs),
+            ("settings", Ty::Union { variants: vec![saml_settings, Ty::Nil].into() }),
+        ]);
     }
     for name in ["OpenSSL::ASN1", "IO::WaitReadable", "IO::WaitWritable"] {
         register_stdlib_class(classes, name, &[], &[]);
@@ -1617,7 +1719,16 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("key=", Ty::Str), ("iv=", Ty::Str), ("auth_tag=", Ty::Str), ("auth_data=", Ty::Str),
     ]);
     register_stdlib_class(classes, "OpenSSL::PKey", &[("read", Ty::Untyped), ("new_raw_private_key", class("OpenSSL::PKey::PKey"))], &[]);
-    register_stdlib_class(classes, "OpenSSL::PKey::PKey", &[], &[("sign", Ty::Str)]);
+    register_stdlib_class(classes, "OpenSSL::PKey::PKey", &[], &[("sign", Ty::Str), ("verify", Ty::Bool)]);
+    register_stdlib_class(classes, "OpenSSL::PKey::RSA", &[("new", class("OpenSSL::PKey::RSA"))], &[
+        ("sign", Ty::Str), ("verify", Ty::Bool), ("public_key", class("OpenSSL::PKey::RSA")),
+        ("private?", Ty::Bool), ("public?", Ty::Bool), ("to_der", Ty::Str), ("to_pem", Ty::Str),
+    ]);
+    classes.get_mut(&ClassId(Symbol::from("OpenSSL::PKey::RSA"))).unwrap().parent =
+        Some(ClassId(Symbol::from("OpenSSL::PKey::PKey")));
+    register_stdlib_class(classes, "OpenSSL::X509::Certificate", &[("new", class("OpenSSL::X509::Certificate"))], &[
+        ("public_key", class("OpenSSL::PKey::PKey")), ("to_der", Ty::Str), ("to_pem", Ty::Str),
+    ]);
     register_stdlib_class(classes, "OpenSSL::PKey::EC", &[("generate", Ty::Untyped)], &[
         ("private?", Ty::Bool), ("group", class("OpenSSL::PKey::EC::Group")),
         ("public_to_der", Ty::Str), ("private_to_der", Ty::Str), ("private_to_pem", Ty::Str),

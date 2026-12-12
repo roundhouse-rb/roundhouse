@@ -107,6 +107,7 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "mini_profiler",
     "rest-client",
     "elastic_apm",
+    "onelogin/ruby-saml",
 ];
 
 /// Requires in `GEM_REQUIRES` a tree loads only when `app/` names the
@@ -135,7 +136,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 30] = [
+    const RUNTIME_GEMS: [(Marker, &str); 31] = [
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -272,6 +273,9 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // RestClient, the same way.
         (Marker::Constant("RestClient"), "rest-client"),
         (Marker::Constant("ElasticAPM"), "elastic-apm"),
+        // SAML 2.0 SP (`OneLogin::RubySaml::*`): real `ruby-saml` gem on the
+        // Ruby family, pure-Ruby port over OpenSSL + Zlib on Spinel.
+        (Marker::Constant("OneLogin"), "ruby-saml"),
     ];
     &RUNTIME_GEMS
 }
@@ -830,6 +834,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("retryable", GemFate::Modeled),   // catalog/gems: Retryable; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
     ("rotp", GemFate::Modeled),        // catalog/gems: ROTP::*
     ("rqrcode", GemFate::Modeled),     // catalog/gems: RQRCode::QRCode
+    ("ruby-saml", GemFate::Modeled),   // OneLogin::RubySaml pure-Ruby Spinel port + real gem on Ruby family
     ("ruby-vips", GemFate::Modeled),   // active_storage variants seam
     ("sidekiq", GemFate::Modeled),
     ("sitemap_generator", GemFate::Modeled), // ingest/sitemap_config + runtime/gems/sitemap_generator: config/sitemap.rb's create/add and the LinkSet settings, the sitemaps and index the gem writes (not group, add_to_index, pinging, adapters, the image/video/news/alternate/mobile/pagemap extensions); ruby family and spinel     // registry/library: Sidekiq::Worker
@@ -1180,6 +1185,7 @@ pub fn namespace_of(gem: &str) -> String {
         ("rack-attack", "Rack"),
         ("rqrcode", "RQRCode"),
         ("rotp", "ROTP"),
+        ("ruby-saml", "OneLogin"),
         ("ruby-vips", "Vips"),
         ("ruby_llm", "RubyLLM"),
         ("rubyzip", "Zip"),

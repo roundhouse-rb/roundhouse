@@ -12945,6 +12945,10 @@ fn require_path_for_body_const(
         // (`runtime/spinel/sqlite3_database.rb`) on spinel; one require
         // path either way.
         "SQLite3" => Some("runtime/sqlite3_database".to_string()),
+        // `OneLogin::RubySaml::*` — the `ruby-saml` gem on the ruby family,
+        // the pure-Ruby port over OpenSSL + Zlib (`runtime/spinel/ruby_saml.rb`)
+        // on spinel; one require path either way.
+        "OneLogin" => Some("runtime/ruby_saml".to_string()),
         // `Resolv` — Ruby's resolver, ported into
         // `runtime/ruby/resolv.rb` for the targets that have none and
         // swapped for the stdlib on the ruby family. Anchored for the

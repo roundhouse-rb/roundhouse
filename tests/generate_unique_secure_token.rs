@@ -332,15 +332,17 @@ fn a_call_in_a_hook_nothing_calls_is_a_warning() {
 /// A module included as a later argument of one `include` runs its hook, so the call there is still reported.
 #[test]
 fn a_call_in_the_hook_of_a_later_included_module_is_reported() {
-    assert_check_and_emit_report_the_call(|| {
+    for include in ["include Other, Tokenized", "self.include Tokenized"] {
+        assert_check_and_emit_report_the_call(|| {
         emit_and_run::real_blog()
             .write("app/models/concerns/other.rb", "module Other\nend\n")
             .write(
                 "app/models/concerns/tokenized.rb",
                 "module Tokenized\n  def self.included(base)\n    base.generate_unique_secure_token(length: 32)\n  end\nend\n",
             )
-            .edit("app/models/article.rb", "  has_many :comments, dependent: :destroy\n", "  include Other, Tokenized\n  has_many :comments, dependent: :destroy\n")
-    });
+            .edit("app/models/article.rb", "  has_many :comments, dependent: :destroy\n", &format!("  {include}\n  has_many :comments, dependent: :destroy\n"))
+        });
+    }
 }
 
 fn assert_check_and_emit_report_the_call(app: impl Fn() -> emit_and_run::Overlay) {

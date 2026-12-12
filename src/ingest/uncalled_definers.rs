@@ -62,13 +62,18 @@ fn unincluded_hooks(app: &mut App) {
         .chain(app.models.iter().flat_map(|m| m.body.iter().flat_map(|item| match item {
             crate::dialect::ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
                 // Not the first argument alone: `include Other, Tokenized` includes Tokenized too.
-                ExprNode::Send { recv: None, method, args, .. } if matches!(method.as_str(), "include" | "prepend") => args
+                ExprNode::Send { recv, method, args, .. }
+                    if matches!(method.as_str(), "include" | "prepend")
+                        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) =>
+                {
+                    args
                     .iter()
                     .filter_map(|a| match &*a.node {
                         ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::")),
                         _ => None,
                     })
-                    .collect::<Vec<_>>(),
+                    .collect::<Vec<_>>()
+                }
                 _ => Vec::new(),
             },
             _ => Vec::new(),

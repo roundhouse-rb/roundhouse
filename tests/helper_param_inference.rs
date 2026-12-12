@@ -361,3 +361,157 @@ fn a_singleton_only_helper_does_not_erase_framework_instance_typing() {
         )), "a singleton definition must not turn String#div into a gradual escape");
     }
 }
+
+#[test]
+fn array_of_arrays_multi_param_block_auto_splats_element_type() {
+    use roundhouse::analyze::{diagnose, Analyzer};
+    use roundhouse::diagnostic::Severity;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    let model = r#"
+class GroupSummary
+  def initialize(label)
+    @label = label
+  end
+
+  def label
+    @label.to_s
+  end
+end
+"#;
+    let controller = r#"
+class ReportsController < ActionController::Base
+  def show
+    pairs = [[GroupSummary.new("A"), [1, 2]], [GroupSummary.new("B"), [3]]]
+    @labels = pairs.map { |group, _rows| group.label }
+    @sizes = pairs.map { |pair| pair.length }
+    @strict_lens = [[1, 2]].map(&->(pair, *unused) { pair.length })
+    @missing_slot = [[1]].map { |_a, b| b }
+    @mixed_slot = [[1], [2, 3]].map { |_a, b| b }
+    @nil_row = [[1, "ok"], nil].map { |a, b| [a, b] }
+  end
+end
+"#;
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/models/group_summary.rb", model),
+        ("app/controllers/reports_controller.rb", controller),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "pairs.map {{ |group, rows| group.label }} and strict lambdas must analyze cleanly: {errors:?}"
+    );
+    let show = app
+        .controllers
+        .iter()
+        .find(|c| c.name.0.as_str() == "ReportsController")
+        .and_then(|c| c.actions().find(|a| a.name.as_str() == "show"))
+        .expect("ReportsController#show");
+    let mut ivar_tys = std::collections::HashMap::new();
+    fn collect_ivars(expr: &roundhouse::expr::Expr, out: &mut std::collections::HashMap<String, Option<roundhouse::ty::Ty>>) {
+        if let roundhouse::expr::ExprNode::Assign { target: roundhouse::expr::LValue::Ivar { name }, value } = &*expr.node {
+            out.insert(name.as_str().to_string(), value.ty.clone());
+        }
+        expr.node.for_each_child(&mut |c| collect_ivars(c, out));
+    }
+    collect_ivars(&show.body, &mut ivar_tys);
+    use roundhouse::ty::Ty;
+    assert_eq!(
+        ivar_tys.get("strict_lens"),
+        Some(&Some(Ty::Array { elem: std::sync::Arc::new(Ty::Int) })),
+        "strict lambda with rest param must keep whole inner Array: {ivar_tys:#?}"
+    );
+    assert_eq!(
+        ivar_tys.get("missing_slot"),
+        Some(&Some(Ty::Array { elem: std::sync::Arc::new(Ty::Nil) })),
+        "[[1]].map {{ |_a, b| b }} must infer Array[Nil]: {ivar_tys:#?}"
+    );
+    assert_eq!(
+        ivar_tys.get("mixed_slot"),
+        Some(&Some(Ty::Array {
+            elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        })),
+        "[[1], [2, 3]].map {{ |_a, b| b }} must infer Array[Int | Nil]: {ivar_tys:#?}"
+    );
+}
+
+#[test]
+fn tuple_element_multi_param_block_binds_each_positional_slot() {
+    use roundhouse::analyze::diagnose;
+    use roundhouse::diagnostic::Severity;
+    use std::sync::Arc;
+
+    let app = analyzed_app(&[
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        (
+            "app/helpers/tuple_helper.rb",
+            r#"
+module TupleHelper
+  def first_slot
+    { "a" => 1 }.to_a.map { |k, _v| k }
+  end
+
+  def second_slot
+    { "a" => 1 }.to_a.map { |_k, v| v }
+  end
+
+  def extra_slot
+    { "a" => 1 }.to_a.map { |_k, _v, extra| extra }
+  end
+
+  def nilable_first_slot
+    [{ "a" => 1 }.first].map { |k, _v| k }
+  end
+
+  def nilable_second_slot
+    [{ "a" => 1 }.first].map { |_k, v| v }
+  end
+end
+"#,
+        ),
+    ]);
+
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(errors.is_empty(), "unexpected diagnostics for Tuple block destructuring: {errors:?}");
+
+    assert_eq!(
+        returns(&app, "TupleHelper", "first_slot", false),
+        Some(Ty::Array { elem: Arc::new(Ty::Str) }),
+    );
+    assert_eq!(
+        returns(&app, "TupleHelper", "second_slot", false),
+        Some(Ty::Array { elem: Arc::new(Ty::Int) }),
+    );
+    assert_eq!(
+        returns(&app, "TupleHelper", "extra_slot", false),
+        Some(Ty::Array { elem: Arc::new(Ty::Nil) }),
+    );
+    assert_eq!(
+        returns(&app, "TupleHelper", "nilable_first_slot", false),
+        Some(Ty::Array {
+            elem: Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+        }),
+    );
+    assert_eq!(
+        returns(&app, "TupleHelper", "nilable_second_slot", false),
+        Some(Ty::Array {
+            elem: Arc::new(Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        }),
+    );
+}

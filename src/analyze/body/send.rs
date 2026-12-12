@@ -562,6 +562,7 @@ impl<'a> BodyTyper<'a> {
     pub(super) fn block_ctx_for(
         &self,
         outer: &Ctx,
+        recv: Option<&Expr>,
         recv_ty: Option<&Ty>,
         method: &Symbol,
         args: &[Expr],
@@ -572,11 +573,11 @@ impl<'a> BodyTyper<'a> {
             && crate::lower::range_enumerable::integer_range(recv_ty)
         {
             let array = Ty::Array { elem: std::sync::Arc::new(Ty::Int) };
-            return self.block_ctx_for(outer, Some(&array), method, args, class_object_receiver, block);
+            return self.block_ctx_for(outer, None, Some(&array), method, args, class_object_receiver, block);
         }
         if let Some(value) = recv_ty.and_then(crate::analyze::indifferent::value_of) {
             let hash = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(value.clone()) };
-            return self.block_ctx_for(outer, Some(&hash), method, args, class_object_receiver, block);
+            return self.block_ctx_for(outer, None, Some(&hash), method, args, class_object_receiver, block);
         }
         let mut new_ctx = outer.clone();
         // Required parameters come first, so the extra ones (optional,
@@ -697,11 +698,23 @@ impl<'a> BodyTyper<'a> {
         // not splat: `row` is the whole Array there (CRuby 4.0.7).
         let strict_lambda = matches!(block.hint(), Some(crate::expr::IrHint::StrictLambdaBlock));
         if !strict_lambda && param_tys.len() == 1 && (params.len() >= 2 || (params.len() == 1 && splats)) {
-            match &param_tys[0] {
+            let single = &param_tys[0];
+            let unwrapped = super::narrowing::remove_nil(single);
+            let nilable = &unwrapped != single;
+            let with_nil = |ty: Ty| if nilable { union_of(ty, Ty::Nil) } else { ty };
+            match unwrapped {
                 Ty::Tuple { elems } => {
-                    param_tys = (0..params.len()).map(|i| elems.get(i).cloned().unwrap_or(Ty::Nil)).collect();
+                    param_tys = (0..params.len())
+                        .map(|i| with_nil(elems.get(i).cloned().unwrap_or(Ty::Nil)))
+                        .collect();
                 }
-                Ty::Array { elem } => param_tys = vec![(**elem).clone(); params.len()],
+                Ty::Array { elem } => {
+                    param_tys = if let Some(slots) = Self::literal_array_row_slot_tys(recv, params.len()) {
+                        slots.into_iter().map(with_nil).collect()
+                    } else {
+                        vec![with_nil((*elem).clone()); params.len()]
+                    };
+                }
                 _ => {}
             }
         }
@@ -710,6 +723,46 @@ impl<'a> BodyTyper<'a> {
         }
         new_ctx
     }
+
+    /// When the receiver of a multi-parameter block is a literal Array of literal
+    /// Arrays (possibly mixed with `nil` entries), compute exact per-position
+    /// parameter types — including `Ty::Nil` for any slot absent from a shorter row
+    /// (e.g. `[[1]].map { |a, b| b }` binds `b` to `Nil`, not `Int`).
+    fn literal_array_row_slot_tys(recv: Option<&Expr>, slot_count: usize) -> Option<Vec<Ty>> {
+    let ExprNode::Array { elements, .. } = &*recv?.node else {
+        return None;
+    };
+    if elements.is_empty() {
+        return None;
+    }
+    let mut rows: Vec<&[Expr]> = Vec::with_capacity(elements.len());
+    for elem in elements {
+        match &*elem.node {
+            ExprNode::Array { elements: inner, .. } => {
+                if inner.iter().any(|item| matches!(&*item.node, ExprNode::Splat { .. })) {
+                    return None;
+                }
+                rows.push(inner.as_slice());
+            }
+            ExprNode::Lit { value: crate::expr::Literal::Nil } => {
+                rows.push(&[]);
+            }
+            _ => return None,
+        }
+    }
+    let mut out = Vec::with_capacity(slot_count);
+    for idx in 0..slot_count {
+        let mut slot_tys = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row.get(idx) {
+                Some(expr) => slot_tys.push(expr.ty.clone()?),
+                None => slot_tys.push(Ty::Nil),
+            }
+        }
+        out.push(union_many(slot_tys));
+    }
+    Some(out)
+}
 
     /// Form options can still carry source keyword provenance during inference.
     /// Borrow their value without projecting or consuming the call argument.

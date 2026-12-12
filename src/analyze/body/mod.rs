@@ -3378,6 +3378,7 @@ impl<'a> BodyTyper<'a> {
                 let block_ret = if let Some(b) = block {
                     let mut block_ctx = self.block_ctx_for(
                         ctx,
+                        recv.as_ref(),
                         recv_ty.as_ref(),
                         method,
                         args,

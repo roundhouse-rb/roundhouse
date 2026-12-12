@@ -379,3 +379,73 @@ end
     assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
     assert!(matches!(rules(&app, "Widget", "name").as_slice(), [ValidationRule::Format { pattern, .. }] if pattern == r"\A[a-z]+\z"));
 }
+
+/// Reads that leave a constant as it was kept another owner's same-named
+/// constant from folding, because a mutation taints the name in every
+/// owner: arithmetic or a comparison on it (`LIMIT / 1.megabyte`), the
+/// `exclude?` Active Support adds, building an instance of a class a
+/// constant holds (`Version.new(…)`), and `Data.define(…)`. Through a
+/// constant whose value names the folded one (`SCHEMA = { enum: MODES }`,
+/// `Item = Data.define(…) do … KINDS … end`), each also reached that one.
+/// A real mutation of each, through the same shapes, still stays the gap.
+#[test]
+fn reads_that_leave_a_constant_unchanged_keep_its_owners_folding() {
+    let kinds = "module Kinds\n  MODES = %w(x y).freeze\n  ALL = %w(a b).freeze\n  KINDS = %w(c d).freeze\n  LIMIT = 4\nend\n";
+    let readers = "module Tools
+  SCHEMA = { size: \"up to #{Kinds::LIMIT / 2}\", mode: { enum: Kinds::MODES } }.freeze
+
+  class Activity
+    def self.check(kind)
+      raise ArgumentError if Kinds::ALL.exclude?(kind)
+    end
+  end
+
+  class Prices
+    Version = Data.define(:date) do
+      def kinds = KINDS
+    end
+
+    def self.current = Version.new(date: 1)
+  end
+end
+";
+    let model = "class Widget < ApplicationRecord
+  validates :mode, inclusion: { in: Kinds::MODES }
+  validates :kind, inclusion: { in: Kinds::ALL }
+  validates :code, inclusion: { in: Kinds::KINDS }
+  validates :text, length: { maximum: Kinds::LIMIT }
+end
+";
+    let (app, gaps) = ingest(&[("app/models/kinds.rb", kinds), ("app/models/tools.rb", readers), ("app/models/widget.rb", model)]);
+    for attr in ["mode", "kind", "code", "text"] {
+        assert_eq!(rules(&app, "Widget", attr).len(), 1, "{attr}: {:?} {gaps:?}", rules(&app, "Widget", attr));
+    }
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+
+    // The same shapes with a mutation: each constant stays the gap.
+    let mutators = "module Tools
+  SCHEMA = { mode: { enum: Kinds::MODES } }.freeze
+
+  class Activity
+    def self.add(kind)
+      SCHEMA[:mode][:enum] << kind
+      Kinds::ALL.concat([kind])
+    end
+  end
+
+  class Prices
+    Version = Data.define(:date) do
+      def kinds = KINDS
+    end
+
+    def self.add(kind) = Version.new(date: 1).kinds << kind
+  end
+end
+";
+    let (app, gaps) = ingest(&[("app/models/kinds.rb", kinds), ("app/models/tools.rb", mutators), ("app/models/widget.rb", model)]);
+    for attr in ["mode", "kind", "code"] {
+        assert!(rules(&app, "Widget", attr).is_empty(), "{attr}: {:?}", rules(&app, "Widget", attr));
+        assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(&format!(":{attr},"))), "{attr}: {gaps:?}");
+    }
+    assert_eq!(rules(&app, "Widget", "text").len(), 1, "{gaps:?}");
+}

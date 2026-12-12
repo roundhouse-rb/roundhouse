@@ -273,7 +273,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "Turbo::StreamsChannel", &[
         ("broadcast_append_to", Ty::Nil), ("broadcast_prepend_to", Ty::Nil),
         ("broadcast_replace_to", Ty::Nil), ("broadcast_update_to", Ty::Nil),
-        ("broadcast_remove_to", Ty::Nil),
+        ("broadcast_remove_to", Ty::Nil), ("broadcast_refresh_to", Ty::Nil),
     ], &[]);
     // turbo-rails' helper modules, which a component includes (maybe's ApplicationComponent); the runtime defines
     // them empty, as a template's `turbo_frame_tag` is lowered where it is written.
@@ -318,6 +318,26 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "ActiveSupport::SecurityUtils", &[
         ("secure_compare", Ty::Bool), ("fixed_length_secure_compare", Ty::Bool),
     ], &[]);
+    register_stdlib_class(classes, "ActiveSupport::Digest", &[
+        ("hexdigest", Ty::Str),
+        ("hash_digest_class", Ty::Untyped),
+        ("hash_digest_class=", Ty::Untyped),
+    ], &[]);
+    register_stdlib_class(classes, "ActionController::HttpAuthentication::Basic", &[
+        ("user_name_and_password", str_arr()),
+        ("encode_credentials", Ty::Str),
+        ("decode_credentials", Ty::Str),
+    ], &[]);
+    let tempfile = || Ty::Class { id: ClassId(Symbol::from("Tempfile")), args: vec![].into() };
+    register_stdlib_class(classes, "Tempfile", &[
+        ("new", tempfile()), ("open", tempfile()), ("create", tempfile()),
+    ], &[
+        ("path", Ty::Str), ("to_path", Ty::Str),
+        ("read", Ty::Str), ("write", Ty::Int), ("puts", Ty::Nil), ("print", Ty::Nil),
+        ("rewind", Ty::Int), ("flush", tempfile()), ("binmode", tempfile()),
+        ("close", Ty::Nil), ("close!", Ty::Nil), ("unlink", Ty::Nil),
+        ("size", Ty::Int), ("pos", Ty::Int),
+    ]);
     register_stdlib_class(classes, "File", &[
         ("read", Ty::Str), ("binread", Ty::Str), ("write", Ty::Int), ("binwrite", Ty::Int),
         ("exist?", Ty::Bool), ("exists?", Ty::Bool), ("file?", Ty::Bool),
@@ -1145,7 +1165,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // constructor implementation. The body typer refuses that missing API.
     classes.entry(ClassId(Symbol::from("ActiveStorage::Transformers"))).or_default().is_module = true;
     classes.entry(ClassId(Symbol::from("ActiveStorage::Transformers::Transformer"))).or_default();
+    register_stdlib_class(classes, "ActiveStorage::Analyzer", &[("accept?", Ty::Bool)], &[]);
+    register_stdlib_class(classes, "ActiveStorage::Analyzer::NullAnalyzer", &[("accept?", Ty::Bool)], &[]);
     for (owner, parent) in [
+        ("ActiveStorage::Analyzer::NullAnalyzer", "ActiveStorage::Analyzer"),
         ("ActiveStorage::Transformers::ImageProcessingTransformer", "ActiveStorage::Transformers::Transformer"),
         ("ActiveStorage::Service::GCSService", "ActiveStorage::Service"),
     ] {
@@ -1226,6 +1249,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActionController::InvalidAuthenticityToken", None),
         ("ActionController::RoutingError", Some(("failures", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }))),
         ("AbstractController::ActionNotFound", None),
+        ("ActionView::Template::Error", None),
+        ("Regexp::TimeoutError", None),
+        ("JSON::JSONError", None),
     ] {
         let mut methods = exception_surface.to_vec();
         methods.extend(extra);

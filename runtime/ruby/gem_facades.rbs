@@ -131,3 +131,9 @@ module Sentry
   def self.capture_exception: (untyped exception, ?extra: untyped) -> nil
   def self.capture_message: (String message, ?extra: untyped) -> nil
 end
+
+module Marcel
+  class MimeType
+    def self.for: (?untyped io, ?name: String?, ?extension: String?, ?declared_type: String?) -> String
+  end
+end

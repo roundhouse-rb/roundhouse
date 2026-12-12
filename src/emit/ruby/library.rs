@@ -12726,6 +12726,7 @@ fn is_gem_facade_root(root: &str) -> bool {
         "Markly"
             | "Nokogiri"
             | "Mail"
+            | "Marcel"
             | "ROTP"
             | "BCrypt"
             | "RQRCode"
@@ -12874,6 +12875,9 @@ fn require_path_for_body_const(
     // reached from the test harness, not from main.rb's require chain.
     if joined == "ActiveSupport::SecurityUtils" {
         return Some("runtime/security_utils".to_string());
+    }
+    if joined == "ActiveSupport::Digest" {
+        return Some("runtime/active_support_digest".to_string());
     }
     if joined == "ActiveSupport::DelegationError" {
         return Some("runtime/active_support_ext".to_string());

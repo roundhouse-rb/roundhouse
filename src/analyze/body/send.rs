@@ -1357,7 +1357,7 @@ impl<'a> BodyTyper<'a> {
     }
 
     /// Whether source defines `method` on `of`'s instances (own, included or inherited), harvested or not.
-    fn declares_instance_method(&self, of: &ClassId, method: &Symbol) -> bool {
+    pub(super) fn declares_instance_method(&self, of: &ClassId, method: &Symbol) -> bool {
         let mut stack = vec![of];
         let mut seen = crate::det::HashSet::default();
         while let Some(id) = stack.pop() {
@@ -1514,7 +1514,7 @@ impl<'a> BodyTyper<'a> {
                 while let Some(c) = stack.pop() {
                     let Some(cls) = self.classes().get(c).filter(|_| seen.insert(c)) else { continue };
                     if cls.source_class_methods.contains(method)
-                        || cls.class_method_extensions.iter().any(|m| self.declares_instance_method(m, method))
+                        || cls.class_method_extensions.iter().chain(&cls.hook_extensions).any(|m| self.declares_instance_method(m, method))
                     {
                         return true;
                     }
@@ -2295,7 +2295,7 @@ impl<'a> BodyTyper<'a> {
                         let Some(current) = owner else { break };
                         let Some(info) = self.classes().get(current) else { break };
                         if info.class_methods.contains_key(method)
-                            || info.class_method_extensions.iter().any(|m| self.declares_instance_method(m, method))
+                            || info.class_method_extensions.iter().chain(&info.hook_extensions).any(|m| self.declares_instance_method(m, method))
                         { break; }
                         if current.0.as_str() == "Net::HTTP" { return unknown(); }
                         owner = info.parent.as_ref();

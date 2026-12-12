@@ -1331,7 +1331,9 @@ class Routing(unittest.TestCase):
             for suffix in (".rs", ".rb", "_runtime.rb"):
                 with self.subTest(suite=suite, suffix=suffix):
                     plan = ci.select(["tests/" + suite + suffix])
-                    self.assertEqual(plan["spinel_tests"], [suite])
+                    # Not the values suite alone for its gate: on Spinel it runs in param_binds' native_gates_spinel.
+                    own = ["param_binds", suite] if suite + suffix == "param_binds_values.rb" else [suite]
+                    self.assertEqual(plan["spinel_tests"], own)
                     self.assertIn("spinel-framework", plan["jobs"])
 
     def test_statement_stats_drivers_select_the_native_harness(self):

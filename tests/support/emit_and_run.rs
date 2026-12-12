@@ -207,9 +207,20 @@ impl Overlay {
     /// `spin test <path>`. Spinel writes `test/<dir>/x_test.rb` as
     /// `test/x_test.rb`, so `test_path` is the emitted path.
     pub fn run_spin_test(self, test_path: &str) -> Run {
+        if let Some(dir) = bundle::collect_dir() {
+            bundle::record(&dir, &self, test_path, &[bundle::SPIN_TEST]);
+            panic!("spinel bundle collect: recorded, not run");
+        }
+        let shared = bundle::spin_test_shared(&self, test_path);
         let (emitted, errors) = self.emit_tree(BuildTarget::Spinel);
-        // `spin test` answers success for a path it finds no file at, so a test the emit dropped would pass unrun.
         let flat = Path::new("test").join(Path::new(test_path).file_name().expect("a test file path"));
+        let emits_its_test = emitted.join(test_path).is_file() || emitted.join(&flat).is_file();
+        // Not the group's answer for a case with errors of its own, nor for one whose own tree lacks its test: the merged app can clear the one and another case can write the other.
+        if let Some(run) = shared.filter(|_| errors.is_empty() && emits_its_test) {
+            remove_scratch(&emitted);
+            return run;
+        }
+        // `spin test` answers success for a path it finds no file at, so a test the emit dropped would pass unrun.
         let path = if emitted.join(test_path).is_file() {
             test_path.to_string()
         } else {
@@ -319,7 +330,7 @@ impl Overlay {
             bundle::record(&dir, &self, script, flags);
             panic!("spinel bundle collect: recorded, not run");
         }
-        // Not the bundled run's failure as the test's: another case's added method or route rides in that build, so it is judged again alone.
+        // Not the bundled run's failure as the test's: another case's edits ride in that build, so it is judged again alone.
         let shared = if self.observe_boot { None } else { bundle::run_shared(&self, script, flags).filter(|run| run.success) };
         // Nor the bundle's errors as the case's: the group is checked merged, where another case's
         // added method can answer a call this one leaves unresolved. A case with errors of its own
@@ -861,6 +872,43 @@ fn remove_scratch(emitted: &Path) {
 }
 
 /// `ruby`, with the prerequisite checked once and named on failure.
+/// The environment variable a test that runs its modes as child processes sets for them, naming that run: the
+/// children of one run share [`native_seen`]'s marks.
+pub const NATIVE_RUN: &str = "ROUNDHOUSE_NATIVE_RUN";
+
+/// Run a native build of `dir` once per identical program within one run: whether an identical tree already passed
+/// in this run (a mode whose emit is the default's, `ROUNDHOUSE_PARAM_BINDS=1` on Spinel), and the mark to write
+/// once `dir` passes. Outside a run, or where no mark can be kept, every tree is built.
+#[allow(dead_code)]
+pub fn native_seen(dir: &Path) -> (bool, Option<PathBuf>) {
+    use std::hash::{Hash, Hasher};
+    fn walk(root: &Path, at: &Path, h: &mut std::collections::hash_map::DefaultHasher) {
+        let mut entries: Vec<_> = std::fs::read_dir(at).map(|d| d.filter_map(|e| e.ok()).collect()).unwrap_or_default();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let path = e.path();
+            if path.is_dir() {
+                walk(root, &path, h);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                path.strip_prefix(root).unwrap_or(&path).hash(h);
+                bytes.hash(h);
+            }
+        }
+    }
+    // Not kept across runs: the compiler, SQLite and the rest of the toolchain can change between them, and none of it is in the key.
+    let Some(run) = std::env::var_os(NATIVE_RUN) else {
+        return (false, None);
+    };
+    let marks = std::env::temp_dir().join("roundhouse-native-passed").join(run);
+    if std::fs::create_dir_all(&marks).is_err() {
+        return (false, None);
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    walk(dir, dir, &mut h);
+    let mark = marks.join(format!("{:016x}", h.finish()));
+    (mark.exists(), Some(mark))
+}
+
 pub fn ruby() -> Command {
     static CHECKED: std::sync::Once = std::sync::Once::new();
     CHECKED.call_once(|| {
@@ -925,6 +973,76 @@ pub mod bundle {
     }
 
     // Not the group's tree itself: each test writes its database and its log into the tree, and tests run in parallel.
+    pub const SPIN_TEST: &str = "<spin-test>";
+
+    // Not run again here: a group that passed holds its output, and one that failed never reached the manifest.
+    pub fn spin_test_shared(overlay: &Overlay, test_path: &str) -> Option<Run> {
+        let dir = PathBuf::from(std::env::var_os("RH_SPINEL_BUNDLE")?);
+        let (group, _) = shared_case(&dir, &key(overlay, test_path, &[SPIN_TEST])?)?;
+        let stdout = std::fs::read(dir.join(&group).join("spin-test.out")).ok()?;
+        let emitted = scratch_dir().join("emitted");
+        std::fs::create_dir_all(&emitted).ok()?;
+        let output = std::process::Output { status: success_status(), stdout, stderr: Vec::new() };
+        Some(Run::new(format!("spinel bundle {group} && spin test (shared)"), emitted, Vec::new(), output))
+    }
+
+    fn success_status() -> std::process::ExitStatus {
+        Command::new("true").status().expect("spawn true")
+    }
+
+    // Not the path as written: Spinel may write `test/<dir>/x_test.rb` as `test/x_test.rb`.
+    fn emitted_test_path(tree: &Path, test_path: &str) -> Option<PathBuf> {
+        let flat = Path::new("test").join(Path::new(test_path).file_name()?);
+        [PathBuf::from(test_path), flat].into_iter().find(|p| tree.join(p).is_file())
+    }
+
+    // Not one `spin test` per case: it compiles each file as a program of its own, so the group's are required from one.
+    fn build_spin_test(cases: &[&Case]) -> Option<PathBuf> {
+        let overlay = case_overlay(cases)?;
+        let (emitted, errors) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlay.emit_tree(BuildTarget::Spinel))).ok()?;
+        let finish = |tree: &Path, ok: bool| {
+            if !ok {
+                remove_scratch(tree);
+            }
+            ok
+        };
+        if !errors.is_empty() {
+            finish(&emitted, false);
+            return None;
+        }
+        let (mut requires, mut expected) = (String::new(), Vec::new());
+        for case in cases {
+            let Some(path) = emitted_test_path(&emitted, &case.script) else {
+                finish(&emitted, false);
+                return None;
+            };
+            let rel = path.strip_prefix("test").unwrap_or(&path).with_extension("");
+            requires.push_str(&format!("require_relative \"{}\"\n", rel.display()));
+            let snapshot = emitted.join(format!("{}.expected", path.display()));
+            match std::fs::read(&snapshot) {
+                Ok(bytes) => expected.extend(bytes),
+                Err(_) => {
+                    finish(&emitted, false);
+                    return None;
+                }
+            }
+        }
+        let bundle = "test/rh_bundle_test.rb";
+        if std::fs::write(emitted.join(bundle), requires).is_err()
+            || std::fs::write(emitted.join(format!("{bundle}.expected")), expected).is_err()
+        {
+            finish(&emitted, false);
+            return None;
+        }
+        let output = Command::new("spin").args(["test", bundle]).current_dir(&emitted).output().ok()?;
+        let _ = std::fs::write(emitted.join("spin-test.out"), &output.stdout);
+        let _ = std::fs::write(emitted.join("spin-test.err"), &output.stderr);
+        if !finish(&emitted, output.status.success()) {
+            return None;
+        }
+        Some(emitted)
+    }
+
     pub fn http_shared(overlay: &Overlay) -> Option<PathBuf> {
         let dir = PathBuf::from(std::env::var_os("RH_SPINEL_BUNDLE")?);
         let (group, _) = shared_case(&dir, &key(overlay, "", &[HTTP])?)?;
@@ -944,6 +1062,7 @@ pub mod bundle {
         let mut written: BTreeMap<&str, (usize, Vec<u8>)> = BTreeMap::new();
         let mut removed: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         let mut seen: std::collections::BTreeSet<(&str, &str, &str)> = std::collections::BTreeSet::new();
+        let mut added: BTreeMap<(String, String), String> = BTreeMap::new();
         let mut out = Vec::new();
         for case in cases {
             let mut own: BTreeMap<&str, &[u8]> = BTreeMap::new();
@@ -974,11 +1093,21 @@ pub mod bundle {
                         if empty || written.contains_key(path.as_str()) || removed.contains(path.as_str()) {
                             return None;
                         }
-                        // Once: cases grouped together make the same edits to the app's files (`base_edits`, `http_base_edits`).
+                        // Once: two cases may make the same edit to one of the app's files.
                         if seen.contains(&(path.as_str(), find.as_str(), replace.as_str())) {
                             continue;
                         }
                         seen.insert((path.as_str(), find.as_str(), replace.as_str()));
+                        // Not two bodies for one method: the later def replaces the earlier, and a case whose own body fails would pass on the other's.
+                        for (name, body) in added_methods(find, replace) {
+                            match added.get(&(path.clone(), name.clone())) {
+                                Some(before) if *before != body => return None,
+                                Some(_) => {}
+                                None => {
+                                    added.insert((path.clone(), name), body);
+                                }
+                            }
+                        }
                         let text = files
                             .entry(path.clone())
                             .or_insert_with(|| std::fs::read_to_string(case.base.join(path)).ok())
@@ -1306,42 +1435,27 @@ pub mod bundle {
             .collect()
     }
 
-    // Not any insertion: an added `validates`, or the rest of a kept line, changes what another case's script sees.
-    pub fn adds_only_methods(find: &str, replace: &str) -> bool {
+    pub fn added_methods(find: &str, replace: &str) -> Vec<(String, String)> {
         let added = match (replace.strip_prefix(find), replace.strip_suffix(find)) {
-            (Some(after), _) if find.ends_with('\n') || after.starts_with('\n') => after,
-            (_, Some(before)) if before.ends_with('\n') => before,
-            _ => return false,
+            (Some(after), _) => after,
+            (_, Some(before)) => before,
+            _ => return Vec::new(),
         };
         let indent = |l: &str| l.len() - l.trim_start().len();
-        let lines: Vec<&str> = added.lines().filter(|l| !l.trim().is_empty()).collect();
-        let Some(outer) = lines.iter().map(|l| indent(l)).min() else {
-            return false;
-        };
-        lines.iter().filter(|l| indent(l) == outer).all(|l| {
-            let l = l.trim_start();
-            l.starts_with("def ") || l == "end" || l.starts_with('#')
-        })
-    }
-
-    // The edits that change a file of the base app rather than add one beside it. Not one that only
-    // adds methods (`adds_only_methods`): it changes nothing another case's script calls, and a
-    // case that fails in the shared build is run again alone (`Overlay::run_spinel_with_flags`).
-    // Nor a route the case adds, which no other case's script reaches (`http_base_edits`).
-    fn base_edits(case: &Case) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let in_base = |path: &str| case.base.as_os_str() != EMPTY && case.base.join(path).exists();
-        for edit in &case.edits {
-            match edit {
-                Edit::Write { path, content } if in_base(path) => ("w", path, content).hash(&mut h),
-                Edit::Write { .. } => {}
-                Edit::Replace { find, replace, .. } if adds_only_methods(find, replace) => {}
-                Edit::Replace { path, find, replace } if inserts_route(path, find, replace) => {}
-                Edit::Replace { path, find, replace } => ("r", path, find, replace).hash(&mut h),
-                Edit::Remove { path } => ("d", path).hash(&mut h),
+        let Some(outer) = added.lines().filter(|l| !l.trim().is_empty()).map(indent).min() else { return Vec::new() };
+        let mut out: Vec<(String, String)> = Vec::new();
+        for line in added.lines() {
+            let t = line.trim_start();
+            if !line.trim().is_empty() && indent(line) == outer && t.starts_with("def ") {
+                let name: String = t[4..].chars().take_while(|c| !matches!(c, '(' | ' ' | ';' | '\n')).collect();
+                out.push((name, String::new()));
+            }
+            if let Some((_, body)) = out.last_mut() {
+                body.push_str(line);
+                body.push('\n');
             }
         }
-        h.finish()
+        out
     }
 
     const ROUTES: &str = "config/routes.rb";
@@ -1356,7 +1470,7 @@ pub mod bundle {
             }
     }
 
-    // `base_edits` but apart on added methods: a server that fails shared is not built again alone, and two cases adding one name both compose.
+    // Not shared across differing edits to the app's files, as a contract or a `spin test` is: a server that fails shared is not built again alone.
     fn http_base_edits(case: &Case) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let in_base = |path: &str| case.base.as_os_str() != EMPTY && case.base.join(path).exists();
@@ -1421,7 +1535,13 @@ pub mod bundle {
             return;
         }
         let start = std::time::Instant::now();
-        let built = if cases[0].flags.iter().any(|f| f == HTTP) { build_http(&cases).map_or(Built::Failed, Built::Tree) } else { build(&cases) };
+        let built = if cases[0].flags.iter().any(|f| f == HTTP) {
+            build_http(&cases).map_or(Built::Failed, Built::Tree)
+        } else if cases[0].flags.iter().any(|f| f == SPIN_TEST) {
+            build_spin_test(&cases).map_or(Built::Failed, Built::Tree)
+        } else {
+            build(&cases)
+        };
         charge(&cases, start.elapsed().as_secs_f64(), seconds, out);
         if let Built::EmitErrors = built {
             // Not halved: a case with errors of its own fails every half it is in, and each failed half took the cases beside it alone.
@@ -1468,13 +1588,10 @@ pub mod bundle {
 
     /// The cases that may share one build, at most `GROUP` each.
     fn chunks(cases: &[Case]) -> Vec<Vec<&Case>> {
-        // Not grouped on the base alone: an edit to a file the base already has (its schema,
-        // routes, a model) changes the app every case in the binary boots, so only cases that
-        // make the same such edits share one.
         let mut groups: BTreeMap<(PathBuf, Vec<String>, u64), Vec<&Case>> = BTreeMap::new();
         for case in cases {
-            // Not apart on the routes they add: an HTTP case's assertions are its own requests, and `merged_edits` refuses what does not compose.
-            let edits = if case.flags.iter().any(|f| f == HTTP) { http_base_edits(case) } else { base_edits(case) };
+            // Not apart on their edits to the app's files otherwise: a contract that fails shared runs again alone, and a `spin test` group that fails is halved.
+            let edits = if case.flags.iter().any(|f| f == HTTP) { http_base_edits(case) } else { 0 };
             groups.entry((case.base.clone(), case.flags.clone(), edits)).or_default().push(case);
         }
         // Not the group cut in order: a whole-file write two cases make differently (an empty app's

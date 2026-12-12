@@ -101,6 +101,58 @@ class Dynamic < Phlex::HTML
     input(value: @values[:number], disabled: @values[:off])
   end
 end
+
+class Panel < Phlex::HTML
+  def initialize(title:)
+    @title = title
+  end
+
+  def view_template
+    section(class: "panel") do
+      h2 { @title }
+      div(class: "body") { yield if block_given? }
+    end
+  end
+end
+
+class Slots < Phlex::HTML
+  def view_template
+    ul do
+      yield(:first)
+      yield(:second_one)
+    end
+  end
+end
+
+class Hidden < Phlex::HTML
+  def render?
+    false
+  end
+
+  def view_template
+    p { "never" }
+  end
+end
+
+class Layout < Phlex::HTML
+  def view_template
+    render Panel.new(title: "P1") do
+      p { "inside" }
+    end
+    render(Panel.new(title: "P2")) { "just text <b>" }
+    render Panel.new(title: "P3") do |panel|
+      plain panel.class.name
+    end
+    render Panel.new(title: "P4")
+    render Slots.new do |slot|
+      li { slot }
+    end
+    render Hidden.new
+    render Panel.new(title: "P5") { "from new" }
+    div(class: "shown") { "modifier" } if true
+    div(class: "hidden") { "modifier" } unless true
+  end
+end
 "##;
 
 const CALLS: &str = r##"puts Page.new(title: "T & t", items: ["one", "<two>"]).call
@@ -113,6 +165,7 @@ puts Links.new.call
   { klass: nil, id: nil, title: 3, hidden: nil, data: nil, href: "java\tscript:x", extra: ["x", [nil]], number: -2, off: true },
   { klass: [], id: "y", title: "", hidden: true, data: { list: ["a", :b_c] }, href: :some_path, extra: 4, number: nil, off: nil },
 ].each { |values| puts Dynamic.new(values).call }
+puts Layout.new.call
 "##;
 
 /// Phlex 2.4.1's output for `CALLS`.
@@ -124,6 +177,7 @@ const PHLEX_2: &str = r##"<!doctype html><html lang="en"><head><title>T &amp; t<
 <div class="one two" id="sym-id" data-raw-key="v" data-flag>d</div><div>aria</div><a>link</a><span class="btn">tokens</span><input value="0">
 <div title="3">d</div><div aria-label="3">aria</div><a>link</a><span class="btn x">tokens</span><input value="-2" disabled>
 <div id="y" title="" hidden data-list="a b-c">d</div><div aria-label="" aria-hidden>aria</div><a href="some-path">link</a><span class="btn 4">tokens</span><input>
+<section class="panel"><h2>P1</h2><div class="body"><p>inside</p></div></section><section class="panel"><h2>P2</h2><div class="body">just text &lt;b&gt;</div></section><section class="panel"><h2>P3</h2><div class="body">Panel</div></section><section class="panel"><h2>P4</h2><div class="body"></div></section><ul><li>first</li><li>second_one</li></ul><section class="panel"><h2>P5</h2><div class="body">from new</div></section><div class="shown">modifier</div>
 "##;
 
 /// Phlex 3.0.0.beta2's: an attribute value escapes `<` and `>` too.
@@ -135,6 +189,7 @@ const PHLEX_3: &str = r##"<!doctype html><html lang="en"><head><title>T &amp; t<
 <div class="one two" id="sym-id" data-raw-key="v" data-flag>d</div><div>aria</div><a>link</a><span class="btn">tokens</span><input value="0">
 <div title="3">d</div><div aria-label="3">aria</div><a>link</a><span class="btn x">tokens</span><input value="-2" disabled>
 <div id="y" title="" hidden data-list="a b-c">d</div><div aria-label="" aria-hidden>aria</div><a href="some-path">link</a><span class="btn 4">tokens</span><input>
+<section class="panel"><h2>P1</h2><div class="body"><p>inside</p></div></section><section class="panel"><h2>P2</h2><div class="body">just text &lt;b&gt;</div></section><section class="panel"><h2>P3</h2><div class="body">Panel</div></section><section class="panel"><h2>P4</h2><div class="body"></div></section><ul><li>first</li><li>second_one</li></ul><section class="panel"><h2>P5</h2><div class="body"></div></section><div class="shown">modifier</div>
 "##;
 
 fn lock(version: &str) -> String {
@@ -142,14 +197,21 @@ fn lock(version: &str) -> String {
 }
 
 fn rendered(lock: Option<&str>) -> emit_and_run::Run {
+    rendered_with(lock, &[], CALLS)
+}
+
+fn rendered_with(lock: Option<&str>, files: &[(&str, &str)], calls: &str) -> emit_and_run::Run {
     let mut app = emit_and_run::empty_app()
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
         .write("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\nend\n")
         .write("app/components/components.rb", COMPONENTS);
+    for (path, text) in files {
+        app = app.write(path, text);
+    }
     if let Some(lock) = lock {
         app = app.write("Gemfile.lock", lock);
     }
-    app.run_ruby(CALLS)
+    app.run_ruby(calls)
 }
 
 /// The rewritten components render what Phlex 2 renders.
@@ -166,6 +228,43 @@ fn components_render_as_phlex_3_does() {
     let run = rendered(Some(&lock("3.0.0.beta2")));
     run.assert_passes();
     assert_eq!(run.stdout, PHLEX_3);
+}
+
+fn spinel_rendered(lock: &str) -> emit_and_run::Run {
+    emit_and_run::empty_app()
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\nend\n")
+        .write("app/components/components.rb", COMPONENTS)
+        .write("Gemfile.lock", lock)
+        .run_spinel(CALLS)
+}
+
+/// Compiled by Spinel, the same calls render what Phlex 2 renders.
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn components_render_natively_as_phlex_2_does() {
+    let run = spinel_rendered(&lock("2.4.1"));
+    run.assert_passes();
+    assert_eq!(run.stdout, PHLEX_2);
+}
+
+/// And what Phlex 3 renders, with Phlex 3 locked.
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn components_render_natively_as_phlex_3_does() {
+    let run = spinel_rendered(&lock("3.0.0.beta2"));
+    run.assert_passes();
+    assert_eq!(run.stdout, PHLEX_3);
+}
+
+/// Phlex 3 gives a component its content with `with_content`, where
+/// Phlex 2 took a block on `new`; the expected output is Phlex 3's.
+#[test]
+fn with_content_is_the_content_in_phlex_3() {
+    let wrapped = "class Wrapped < Phlex::HTML\n  def view_template\n    render Panel.new(title: \"W\").with_content { \"with content\" }\n  end\nend\n";
+    let run = rendered_with(Some(&lock("3.0.0.beta2")), &[("app/components/wrapped.rb", wrapped)], "puts Wrapped.new.call\n");
+    run.assert_passes();
+    assert_eq!(run.stdout, "<section class=\"panel\"><h2>W</h2><div class=\"body\">with content</div></section>\n");
 }
 
 const SCHEMA: &str = "ActiveRecord::Schema.define(version: 1) do\n  \
@@ -210,7 +309,6 @@ fn refusal(body: &str) -> String {
 #[test]
 fn a_construct_outside_the_subset_is_refused() {
     for (body, wanted) in [
-        ("    yield", "`yield`"),
         ("    div(style: @style)", "`style:` value known only at run time"),
         ("    div(**@attributes)", "splat"),
         ("    x = div { \"a\" }", "`div` used as a value"),
@@ -218,7 +316,8 @@ fn a_construct_outside_the_subset_is_refused() {
         ("    div(onclick: \"x\")", "unsafe attribute name `onclick`"),
         ("    a(href: \"&#xD800;x\")", "invalid code point"),
         ("    div(http: { equiv: \"refresh\" })", "unsafe attribute name `http-equiv`"),
-        ("    render Card.new { }", "content block"),
+        ("    render Card.new.with_content { }", "`with_content` is Phlex 3's"),
+        ("    render Card", "only `render SomeComponent.new(...)`"),
         ("    p { |x| x }", "parameters"),
         ("    [1].each { |i| div { next } }", "`next`"),
         ("    plain(<<~T.strip)\n      x\n    T", "heredoc"),
@@ -236,7 +335,7 @@ fn survey_records_each_refused_component() {
     let result = ingest_app_from_tree(tree(&[
         ("app/components/icon_base.rb", "class IconBase < Phlex::SVG\nend\n"),
         ("app/components/icon.rb", "class Icon < IconBase\n  def view_template\n    path(d: \"M0\")\n  end\nend\n"),
-        ("app/components/card.rb", &component("    yield")),
+        ("app/components/card.rb", &component("    div(style: @style)")),
         ("app/components/badge.rb", "class Badge < Phlex::HTML\n  def view_template\n    span { \"x\" }\n  end\nend\n"),
     ]));
     let gaps: Vec<String> = survey::drain()
@@ -250,7 +349,7 @@ fn survey_records_each_refused_component() {
     for (file, wanted) in [
         ("icon_base.rb", "renders through `Phlex::SVG`"),
         ("icon.rb", "renders through `Phlex::SVG`"),
-        ("card.rb", "`yield`"),
+        ("card.rb", "`style:`"),
     ] {
         assert!(gaps.iter().any(|g| g.contains(file) && g.contains(wanted)), "{wanted} in {gaps:#?}");
     }

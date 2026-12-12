@@ -21,6 +21,13 @@ module ActionController
       nil
     end
 
+    def send_file(path, type: "application/octet-stream", disposition: "attachment", filename: nil)
+      p = path.to_s
+      bytes = File.open(p, "rb") { |f| f.read }.to_s
+      effective_name = filename.nil? ? File.basename(p) : filename.to_s
+      send_data(bytes, type: type, disposition: disposition, filename: effective_name)
+    end
+
     # Rails' two escaping sets: the quoted name keeps the space and
     # A-Za-z0-9 ! # $ + - . ^ _ ` | ~ and percent-escapes every other
     # byte; the RFC 5987 name keeps the same set plus `&`, and escapes the

@@ -31,22 +31,90 @@ use crate::ident::Symbol;
 /// to the String entry point before expression types are available.
 /// Rails' nil/false fallback remains outside this numeric/String seam;
 /// do not synthesize Ruby `||` into targets with different truthiness.
-pub(crate) fn pluralize_helper_call(count: Expr, word: Expr) -> Expr {
+/// Extract the explicit plural expression from the 3rd argument of
+/// `pluralize(count, singular, plural)` or `pluralize(count, singular, plural: expr)`.
+/// Rejects other keyword options (e.g. `locale:`), splats, and forwarding forms.
+pub(crate) fn extract_pluralize_plural_arg(arg: &Expr) -> Option<&Expr> {
+    match &*arg.node {
+        ExprNode::Hash { entries, kwargs: true } => match entries.as_slice() {
+            [(k, v)]
+                if matches!(
+                    &*k.node,
+                    ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "plural"
+                ) =>
+            {
+                Some(v)
+            }
+            _ => None,
+        },
+        ExprNode::Hash { .. }
+        | ExprNode::KeywordSplat { .. }
+        | ExprNode::ForwardKeywords
+        | ExprNode::ForwardKeywordsWithPairs { .. }
+        | ExprNode::Splat { .. } => None,
+        _ => Some(arg),
+    }
+}
+
+pub(crate) fn pluralize_call_args_valid(args: &[Expr]) -> bool {
+    matches!(args.len(), 2 | 3)
+        && !matches!(&*args[0].node, ExprNode::Splat { .. })
+        && !matches!(&*args[1].node, ExprNode::Splat { .. })
+        && (args.len() == 2 || extract_pluralize_plural_arg(&args[2]).is_some())
+}
+
+pub(crate) fn pluralize_helper_call(count: Expr, word: Expr, plural: Option<Expr>) -> Expr {
     let span = count.span;
-    let mut label = Expr::new(span, ExprNode::Send {
-        recv: Some(count),
-        method: crate::ident::Symbol::from("to_s"),
-        args: vec![],
-        block: None,
-        parenthesized: false,
-    });
+    let mut label = if plural.is_some() {
+        match &*count.node {
+            ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } } => {
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "0".to_string() } })
+            }
+            ExprNode::Lit { value: Literal::Bool { value: true } } => {
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "true".to_string() } })
+            }
+            ExprNode::Lit {
+                value: Literal::Int { .. }
+                    | Literal::Float { .. }
+                    | Literal::Str { .. }
+                    | Literal::Sym { .. },
+            } => Expr::new(span, ExprNode::Send {
+                recv: Some(count),
+                method: crate::ident::Symbol::from("to_s"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            }),
+            _ => Expr::new(span, ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Const {
+                    path: vec![crate::ident::Symbol::from("Inflector")],
+                })),
+                method: crate::ident::Symbol::from("pluralize_count_label"),
+                args: vec![count],
+                block: None,
+                parenthesized: true,
+            }),
+        }
+    } else {
+        Expr::new(span, ExprNode::Send {
+            recv: Some(count),
+            method: crate::ident::Symbol::from("to_s"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        })
+    };
     label.ty = Some(crate::ty::Ty::Str);
+    let (method, args) = match plural {
+        Some(p) => ("pluralize_formatted_with", vec![label, word, p]),
+        None => ("pluralize_formatted", vec![label, word]),
+    };
     let mut call = Expr::new(span, ExprNode::Send {
         recv: Some(Expr::new(span, ExprNode::Const {
             path: vec![crate::ident::Symbol::from("Inflector")],
         })),
-        method: crate::ident::Symbol::from("pluralize_formatted"),
-        args: vec![label, word],
+        method: crate::ident::Symbol::from(method),
+        args,
         block: None,
         parenthesized: true,
     });
@@ -88,8 +156,8 @@ pub enum ViewHelperKind<'a> {
     /// `static_classes` is the folded `.class` shortcuts, `value` the
     /// hash `class:`'s own (scalar) value.
     HamlClass { static_classes: &'a Expr, value: &'a Expr },
-    /// `<%= pluralize(count, "word") %>`.
-    Pluralize { count: &'a Expr, word: &'a Expr },
+    /// `<%= pluralize(count, "word" [, "words"]) %>`.
+    Pluralize { count: &'a Expr, word: &'a Expr, plural: Option<&'a Expr> },
     /// `<%= truncate(text [, opts]) %>`.
     Truncate { text: &'a Expr, opts: Option<&'a Expr> },
     /// `<%= word_wrap(text [, opts]) %>` — returns ordinary text, so
@@ -813,10 +881,18 @@ pub fn classify_view_helper<'a>(
             record: &args[0],
             prefix: Some(&args[1]),
         }),
-        ("pluralize", 2) => Some(ViewHelperKind::Pluralize {
+        ("pluralize", 2) if pluralize_call_args_valid(args) => Some(ViewHelperKind::Pluralize {
             count: &args[0],
             word: &args[1],
+            plural: None,
         }),
+        ("pluralize", 3) if pluralize_call_args_valid(args) => {
+            Some(ViewHelperKind::Pluralize {
+                count: &args[0],
+                word: &args[1],
+                plural: extract_pluralize_plural_arg(&args[2]),
+            })
+        }
         ("truncate", 1) => Some(ViewHelperKind::Truncate {
             text: &args[0],
             opts: None,

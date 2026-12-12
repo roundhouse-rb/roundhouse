@@ -539,6 +539,28 @@ pub(super) fn rewrite_render_to_views(
                                 body = Some((expr, None))
                             }
                             "plain" => body = Some((v.clone(), Some("text/plain"))),
+                            "xml" => {
+                                let is_str = matches!(v.ty.as_ref(), Some(Ty::Str))
+                                    || matches!(
+                                        &*v.node,
+                                        ExprNode::Lit { value: Literal::Str { .. } }
+                                            | ExprNode::StringInterp { .. }
+                                    );
+                                if is_str {
+                                    body = Some((v.clone(), Some("application/xml")));
+                                } else {
+                                    let mut d = crate::lower::residue_diagnostic(
+                                        "controller_render",
+                                        "render_xml_non_string",
+                                        k.span,
+                                        "xml_serializer_not_modelled",
+                                        "`render xml:` with a non-String value is not lowered: XML serialization (`#to_xml`) is not modelled yet".into(),
+                                    );
+                                    d.severity = crate::diagnostic::Severity::Error;
+                                    crate::emit::diagnostics::push(d);
+                                    return None;
+                                }
+                            }
                             // Inline `render json: <expr>` — the body is
                             // the JSON encoding of the value. Encoding
                             // happens at runtime (JSON.generate for typed

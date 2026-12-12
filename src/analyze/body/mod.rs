@@ -4662,31 +4662,60 @@ impl<'a> BodyTyper<'a> {
                             local_ctx.class_side = e.decisions & crate::expr::SELF_BINDING_CLASS_OBJECT != 0;
                             local_ctx.instance_body = !local_ctx.class_side;
                         }
-                        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node {
-                            let proven = self.is_class_object(value, &local_ctx);
-                            let query = !proven && self.each_branch_is_class_object(value, &local_ctx);
-                            let live = self.is_live_class(value, &local_ctx);
-                            forget_class_object_writes(value, &mut local_ctx);
-                            local_ctx.class_objects.remove(name);
-                            local_ctx.query_class_objects.remove(name);
-                            local_ctx.live_class_locals.remove(name);
-                            local_ctx.has_many_locals.remove(name);
-                            // A parked read is seeded from its owner when used, so rebinding the owner drops it.
-                            local_ctx.has_many_locals.retain(|_, owners| !owners.contains(name));
-                            if self.seeded_has_many_read(value, if local_ctx.class_side { None } else { local_ctx.self_ty.as_ref() }) {
-                                local_ctx.has_many_locals.insert(name.clone(), locals_read(value));
+                        if let ExprNode::Assign { .. } = &*e.node {
+                            let mut chained_locals: Vec<Symbol> = Vec::new();
+                            let mut target_exprs: Vec<&Expr> = Vec::new();
+                            let mut rhs: &Expr = e;
+                            while let ExprNode::Assign { target, value } = &*rhs.node {
+                                match target {
+                                    LValue::Var { name, .. } => chained_locals.push(name.clone()),
+                                    LValue::Attr { recv, .. } => target_exprs.push(recv),
+                                    LValue::Index { recv, index } => {
+                                        target_exprs.push(recv);
+                                        target_exprs.push(index);
+                                    }
+                                    _ => {}
+                                }
+                                rhs = value;
                             }
-                            if proven { local_ctx.class_objects.insert(name.clone()); }
-                            // `flag ? A : B` has no single identity to write
-                            // through, but either class answers a Module query.
-                            else if query {
-                                local_ctx.query_class_objects.insert(name.clone());
+                            if !chained_locals.is_empty() {
+                                let proven = self.is_class_object(rhs, &local_ctx);
+                                let query = !proven && self.each_branch_is_class_object(rhs, &local_ctx);
+                                let live = self.is_live_class(rhs, &local_ctx);
+                                let seeded_has_many = self.seeded_has_many_read(
+                                    rhs,
+                                    if local_ctx.class_side { None } else { local_ctx.self_ty.as_ref() },
+                                );
+                                let has_many_owners = if seeded_has_many { locals_read(rhs) } else { Vec::new() };
+                                for te in target_exprs {
+                                    forget_class_object_writes(te, &mut local_ctx);
+                                }
+                                forget_class_object_writes(rhs, &mut local_ctx);
+                                for name in &chained_locals {
+                                    local_ctx.class_objects.remove(name);
+                                    local_ctx.query_class_objects.remove(name);
+                                    local_ctx.live_class_locals.remove(name);
+                                    local_ctx.has_many_locals.remove(name);
+                                    // A parked read is seeded from its owner when used, so rebinding the owner drops it.
+                                    local_ctx.has_many_locals.retain(|_, owners| !owners.contains(name));
+                                    if seeded_has_many {
+                                        local_ctx.has_many_locals.insert(name.clone(), has_many_owners.clone());
+                                    }
+                                    if proven { local_ctx.class_objects.insert(name.clone()); }
+                                    // `flag ? A : B` has no single identity to write
+                                    // through, but either class answers a Module query.
+                                    else if query {
+                                        local_ctx.query_class_objects.insert(name.clone());
+                                    }
+                                    self.prove_selector(name, rhs, &mut local_ctx);
+                                    if live { local_ctx.live_class_locals.insert(name.clone()); }
+                                }
+                                // Before the binding insert below: the lambda body
+                                // was typed in this `local_ctx`, without its own name.
+                                if matches!(&*e.node, ExprNode::Assign { target: LValue::Var { .. }, .. }) {
+                                    lambda_local::remember(&mut lambda_locals, i, e, &local_ctx);
+                                }
                             }
-                            self.prove_selector(name, value, &mut local_ctx);
-                            if live { local_ctx.live_class_locals.insert(name.clone()); }
-                            // Before the binding insert below: the lambda body
-                            // was typed in this `local_ctx`, without its own name.
-                            lambda_local::remember(&mut lambda_locals, i, e, &local_ctx);
                         }
                         match &*e.node {
                             ExprNode::MultiAssign { targets, .. } => {
@@ -4763,13 +4792,18 @@ impl<'a> BodyTyper<'a> {
                     {
                         e.ty = Some(without_unknown_arms(t, !looped_read));
                     }
-                    if let ExprNode::Assign { target, value } = &*e.node {
-                        let slot = match target {
-                            LValue::Ivar { name } => Some((true, name.clone())),
-                            LValue::Var { name, .. } => Some((false, name.clone())),
-                            _ => None,
-                        };
-                        if let Some((is_ivar, name)) = slot {
+                    if let ExprNode::Assign { .. } = &*e.node {
+                        let mut targets: Vec<(bool, Symbol)> = Vec::new();
+                        let mut rhs: &Expr = e;
+                        while let ExprNode::Assign { target, value } = &*rhs.node {
+                            match target {
+                                LValue::Ivar { name } => targets.push((true, name.clone())),
+                                LValue::Var { name, .. } => targets.push((false, name.clone())),
+                                _ => {}
+                            }
+                            rhs = value;
+                        }
+                        for (is_ivar, name) in targets {
                             if let Some(ty) = e.ty.clone() {
                                 if is_ivar {
                                     local_ctx.ivar_bindings.insert(name.clone(), ty);
@@ -4779,8 +4813,8 @@ impl<'a> BodyTyper<'a> {
                             }
                             if !is_ivar {
                                 let mark = param_local_mark(&name);
-                                if is_params_rooted(value, &local_ctx.local_bindings)
-                                    || is_ivar_params_rooted(value, &local_ctx.local_bindings)
+                                if is_params_rooted(rhs, &local_ctx.local_bindings)
+                                    || is_ivar_params_rooted(rhs, &local_ctx.local_bindings)
                                 {
                                     local_ctx.local_bindings.insert(mark, Ty::Nil);
                                     // Not per use: a local the rest of the body reads as a hash or an array is one from its assignment on, so its `present?` grounds for that too.
@@ -4792,8 +4826,8 @@ impl<'a> BodyTyper<'a> {
                                 }
                             }
                             // A refined seed too, restarted from its stamp: this pass's writes stamp it again.
-                            let refined_seed = value.decisions & crate::expr::REFINED_EMPTY_SEED != 0;
-                            let empty_seed = matches!(&*value.node,
+                            let refined_seed = rhs.decisions & crate::expr::REFINED_EMPTY_SEED != 0;
+                            let empty_seed = matches!(&*rhs.node,
                                     ExprNode::Array { elements, .. } if elements.is_empty())
                                 && matches!(e.ty.as_ref(),
                                     Some(Ty::Array { elem }) if refined_seed || matches!(&**elem, Ty::Var { .. }));
@@ -4803,7 +4837,7 @@ impl<'a> BodyTyper<'a> {
                                 array_seed_idx.remove(&(is_ivar, name.clone()));
                             }
                             // Same bookkeeping for the `h = {}` seed.
-                            let empty_hash_seed = matches!(&*value.node,
+                            let empty_hash_seed = matches!(&*rhs.node,
                                     ExprNode::Hash { entries, .. } if entries.is_empty())
                                 && matches!(e.ty.as_ref(),
                                     Some(Ty::Hash { value, .. })
@@ -4822,7 +4856,7 @@ impl<'a> BodyTyper<'a> {
                             // subtree, which includes the statement
                             // itself). Only locals participate.
                             if !is_ivar
-                                && matches!(&*value.node,
+                                && matches!(&*rhs.node,
                                     ExprNode::Lit { value: Literal::Nil })
                                 && matches!(e.ty.as_ref(), Some(Ty::Nil))
                                 && !nil_seed.contains_key(&name)
@@ -6261,6 +6295,17 @@ fn flow_locals(
                 _ => { unknown.insert(name.clone()); }
             }
             true
+        }
+        ExprNode::Assign { target: LValue::Ivar { .. } | LValue::Const { .. }, value } => {
+            flow(value, flowed, unknown)
+        }
+        ExprNode::Assign { target: LValue::Attr { recv, .. }, value } => {
+            flow(recv, flowed, unknown) && flow(value, flowed, unknown)
+        }
+        ExprNode::Assign { target: LValue::Index { recv, index }, value } => {
+            flow(recv, flowed, unknown)
+                && flow(index, flowed, unknown)
+                && flow(value, flowed, unknown)
         }
         // The Seq arm's `||=` threading: union with what the name held.
         ExprNode::OpAssign { target: LValue::Var { name, .. }, value, .. } => {

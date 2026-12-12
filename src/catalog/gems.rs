@@ -387,6 +387,51 @@ pub const GEM_CATALOG: &[GemClass] = &[
         class_methods: &[("authorize_request", GemTy::Untyped)],
         instance_methods: &[],
     },
+    // rails_pulse — performance monitoring engine; remote-mode batching runs
+    // through `runtime/gems/rails_pulse` on Spinel.
+    GemClass {
+        name: "RailsPulse",
+        class_methods: &[
+            ("configure", GemTy::Yields("RailsPulse::Config")),
+            ("configuration", GemTy::Instance("RailsPulse::Config")),
+            ("enabled?", GemTy::Bool),
+            ("flush!", GemTy::Int),
+        ],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "RailsPulse::Config",
+        class_methods: &[],
+        instance_methods: &[
+            ("enabled", GemTy::Bool),
+            ("enabled=", GemTy::Untyped),
+            ("enabled?", GemTy::Bool),
+            ("mount_dashboard", GemTy::Bool),
+            ("mount_dashboard=", GemTy::Untyped),
+            ("track_jobs", GemTy::Bool),
+            ("track_jobs=", GemTy::Untyped),
+            ("track_exceptions", GemTy::Bool),
+            ("track_exceptions=", GemTy::Untyped),
+            ("async", GemTy::Bool),
+            ("async=", GemTy::Untyped),
+            ("mount_path", GemTy::Str),
+            ("mount_path=", GemTy::Untyped),
+            ("ignored_routes", GemTy::Untyped),
+            ("ignored_routes=", GemTy::Untyped),
+            ("remote", GemTy::Instance("RailsPulse::RemoteConfig")),
+        ],
+    },
+    GemClass {
+        name: "RailsPulse::RemoteConfig",
+        class_methods: &[],
+        instance_methods: &[
+            ("url", GemTy::Str),
+            ("url=", GemTy::Untyped),
+            ("token", GemTy::Str),
+            ("token=", GemTy::Untyped),
+            ("enabled?", GemTy::Bool),
+        ],
+    },
     // sitemap_generator — what the compiled `config/sitemap.rb` (`ingest::sitemap_config`) calls: the
     // `SitemapGenerator::Sitemap` LinkSet's settings and `create`, the yielded LinkSet's `add`, and the Interpreter
     // whose `run` the app reopens. The real gem on ruby/jruby, `runtime/gems/sitemap_generator` on spinel.

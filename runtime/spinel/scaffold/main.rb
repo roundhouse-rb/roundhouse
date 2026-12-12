@@ -536,6 +536,7 @@ module Main
       req.req_headers.fetch("x-requested-with", ""),
       req.req_headers.fetch("content-type", "")
     )
+    Thread.current[:roundhouse_route_pattern] = ""
     matched = RouteTable.match_asking(verb, request_path, Main.route_table, request_obj)
     if matched.nil?
       # No route: the format is the `?format=` param, a trusted Accept,
@@ -543,6 +544,8 @@ module Main
       Main.render_not_found(res, req.req_params.fetch("format", ""), request_path, req)
       return
     end
+    route_pattern = (matched.index >= 0 && matched.index < Main.route_table.length) ? Main.route_table[matched.index].pattern : ""
+    Thread.current[:roundhouse_route_pattern] = route_pattern
     # A `(.:format)` EXTENSION the router stripped off the path
     # (`/rooms/3/refresh.turbo_stream`). The `.json` sniff above runs
     # BEFORE matching and so never sees any other extension; the router
@@ -712,7 +715,11 @@ module Main
 
     begin
       # Not the class name built per request: only a start_processing / process_action listener reads it.
-      processing = ActiveSupport::Notifications.process_listening? ? ActiveSupport::Notifications.start_processing(controller.class.name, matched.action.to_s) : 0.0
+      processing = if ActiveSupport::Notifications.process_listening?
+        ActiveSupport::Notifications.start_processing(controller.class.name, matched.action.to_s, route_pattern)
+      else
+        0.0
+      end
       begin
         controller.process_action(matched.action)
       ensure

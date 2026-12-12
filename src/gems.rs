@@ -42,6 +42,7 @@ pub(crate) fn preloaded_constant(name: &str) -> bool {
 }
 
 mod rack_mini_profiler;
+mod rails_pulse;
 mod sitemap_generator;
 
 /// Not a section of `gem_facades.rb`: a package keeps one gem's Ruby, signatures and assets under `runtime/gems/<dir>/`, so it moves as a unit.
@@ -53,7 +54,11 @@ pub(crate) struct GemPackage {
     pub config_setters: &'static [&'static str],
 }
 
-pub(crate) const GEM_PACKAGES: &[GemPackage] = &[rack_mini_profiler::PACKAGE, sitemap_generator::PACKAGE];
+pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
+    rack_mini_profiler::PACKAGE,
+    rails_pulse::PACKAGE,
+    sitemap_generator::PACKAGE,
+];
 
 /// The emitted constructor call for declared Active Storage variants.
 /// Project assembly uses it to select the image processor. An app without
@@ -107,6 +112,7 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "mini_profiler",
     "rest-client",
     "elastic_apm",
+    "rails_pulse",
 ];
 
 /// Requires in `GEM_REQUIRES` a tree loads only when `app/` names the
@@ -118,6 +124,7 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str)] = &[
     ("rest-client", "RestClient"), ("elastic_apm", "ElasticAPM"),
     // Not every tree: the gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
     ("sitemap_generator", "SitemapGenerator"),
+    ("rails_pulse", "RailsPulse"),
 ];
 
 /// Whether the compiler's own tables have a Ruby-family tree declare or
@@ -135,7 +142,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 30] = [
+    const RUNTIME_GEMS: [(Marker, &str); 31] = [
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -266,6 +273,9 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // moderator: the real gem on this lane, its package
         // (`GEM_PACKAGES`) on spinel.
         (Marker::Constant("Rack::MiniProfiler"), "rack-mini-profiler"),
+        // Rails Pulse remote-mode telemetry: the real gem on ruby/jruby,
+        // its package (`GEM_PACKAGES`) on spinel.
+        (Marker::Constant("RailsPulse"), "rails_pulse"),
         // The compiled `config/sitemap.rb` (`ingest::sitemap_config`) reopens its Interpreter: the real gem on this
         // lane, its package (`GEM_PACKAGES`) on spinel.
         (Marker::Constant("SitemapGenerator"), "sitemap_generator"),
@@ -825,6 +835,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("pretender", GemFate::Modeled), // impersonates with local current_* → true_* wrap + impersonate_*; inherited-only stays unsupported
     ("pushover", GemFate::Modeled),    // catalog/gems: Pushover
     ("rack-mini-profiler", GemFate::Modeled), // catalog/gems: Rack::MiniProfiler
+    ("rails_pulse", GemFate::Modeled), // runtime/gems/rails_pulse: remote-mode request/operation/heartbeat batching on Spinel
     ("representable", GemFate::Modeled), // ingest/representable: Decorator + JSON, property/collection subset
     ("rest-client", GemFate::Modeled), // catalog/gems: RestClient; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
     ("retryable", GemFate::Modeled),   // catalog/gems: Retryable; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
@@ -1070,7 +1081,10 @@ pub(crate) fn is_framework_feature(feature: &str) -> bool {
 /// the boot program runs as written (`ingest::boot_program`): every target
 /// that ships the gem ships its real configuration — webauthn is the gem
 /// itself on ruby and jruby and the spinel-webauthn package on spinel.
-pub const BOOT_CONFIGURED: &[(&str, &str)] = &[("webauthn", "WebAuthn")];
+pub const BOOT_CONFIGURED: &[(&str, &str)] = &[
+    ("webauthn", "WebAuthn"),
+    ("rails_pulse", "RailsPulse"),
+];
 
 pub fn fate_of(name: &str) -> GemFate {
     if PRELOADED.iter().any(|(feature, _, _)| *feature == name) {

@@ -361,3 +361,186 @@ fn a_singleton_only_helper_does_not_erase_framework_instance_typing() {
         )), "a singleton definition must not turn String#div into a gradual escape");
     }
 }
+
+#[test]
+fn partial_locals_shadow_view_helpers_even_when_untyped() {
+    use roundhouse::analyze::{diagnose, Analyzer};
+    use roundhouse::diagnostic::Severity;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let controller = r#"
+class InboxController < ActionController::Base
+  def show
+    @alerts = untyped_source
+    @changes = untyped_source
+    @decision = untyped_source
+  end
+
+  private
+
+  def untyped_source
+    JSON.parse("[]")
+  end
+end
+"#;
+    let show = r#"<%= render "inbox/pane", alerts: @alerts, changes: @changes, request: @decision %>"#;
+    let pane = r#"
+<% alerts.each do |alert| %><%= render "inbox/loop_alert", alert: alert %><% end %>
+<% changes.each do |notice| %><%= render "inbox/loop_change", notice: notice %><% end %>
+<%= render "inbox/decision", request: request %>
+"#;
+    let loop_alert = r#"<%= alert.loop_title %>"#;
+    let loop_change = r#"<%# locals: (notice:) -%><%= notice.loop_title %>"#;
+    let decision = r#"<%= request.question %>"#;
+
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/controllers/inbox_controller.rb", controller),
+        ("app/views/inbox/show.html.erb", show),
+        ("app/views/inbox/_pane.html.erb", pane),
+        ("app/views/inbox/_loop_alert.html.erb", loop_alert),
+        ("app/views/inbox/_loop_change.html.erb", loop_change),
+        ("app/views/inbox/_decision.html.erb", decision),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "partial locals named alert/notice/request must shadow ActionView helpers: {errors:?}"
+    );
+}
+
+#[test]
+fn attachable_partial_with_strict_local_keeps_framework_class_type() {
+    use roundhouse::analyze::Analyzer;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let schema = r#"
+ActiveRecord::Schema.define do
+  create_table :users do |t|
+    t.string :name
+  end
+end
+"#;
+    let user = r#"
+class User < ActiveRecord::Base
+  include ActionText::Attachable
+
+  def to_attachable_partial_path
+    "users/mention"
+  end
+
+  def badge_code
+    42
+  end
+end
+"#;
+    let mention = r#"<%# locals: (user:, notice: nil) -%><%= user.badge_code %>"#;
+
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", schema),
+        ("app/models/user.rb", user),
+        ("app/views/users/_mention.html.erb", mention),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+
+    let view = app
+        .views
+        .iter()
+        .find(|v| v.name.as_str() == "users/_mention")
+        .expect("users/_mention view");
+    fn find_badge_call_ty(e: &Expr) -> Option<Ty> {
+        if let ExprNode::Send { method, .. } = &*e.node
+            && method.as_str() == "badge_code"
+        {
+            return e.ty.clone();
+        }
+        let mut found = None;
+        e.node.for_each_child(&mut |c| {
+            if found.is_none() {
+                found = find_badge_call_ty(c);
+            }
+        });
+        found
+    }
+    assert_eq!(
+        find_badge_call_ty(&view.body),
+        Some(Ty::Int),
+        "strict local `user:` on attachable partial must receive Class(User) framework binding before Untyped fallback"
+    );
+}
+
+#[test]
+fn concrete_helper_partial_observation_replaces_nested_untyped_seed_but_preserves_concrete_view() {
+    use roundhouse::analyze::Analyzer;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let schema = r#"
+ActiveRecord::Schema.define do
+  create_table :links do |t|
+    t.string :url
+  end
+end
+"#;
+    let link_model = "class Link < ActiveRecord::Base\nend\n";
+    let helper = r#"
+module BadgeHelper
+  def render_badge
+    render "shared/badge", link: "https://example.com", count: "ignored_by_concrete_view"
+  end
+end
+"#;
+    let wrapper = r#"<%= render "shared/badge", link: JSON.parse("{}"), count: 7 %>"#;
+    let badge = r#"<%# locals: (link:, count: 0) -%><%= link %><%= count %>"#;
+    let show = r#"<%= render "shared/wrapper" %><%= render_badge %>"#;
+
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", schema),
+        ("app/models/link.rb", link_model),
+        ("app/helpers/badge_helper.rb", helper),
+        ("app/views/pages/show.html.erb", show),
+        ("app/views/shared/_wrapper.html.erb", wrapper),
+        ("app/views/shared/_badge.html.erb", badge),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+
+    let badge_locals = app
+        .partial_local_types
+        .get(&Symbol::from("shared/_badge"))
+        .expect("shared/_badge partial_local_types");
+    assert_eq!(
+        badge_locals.get(&Symbol::from("link")),
+        Some(&Ty::Str),
+        "concrete helper observation `Str` must replace nested `Untyped` seed: {badge_locals:?}"
+    );
+    assert_eq!(
+        badge_locals.get(&Symbol::from("count")),
+        Some(&Ty::Int),
+        "concrete view observation `Int` must be preserved over helper observation: {badge_locals:?}"
+    );
+}

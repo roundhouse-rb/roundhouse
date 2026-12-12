@@ -2192,8 +2192,8 @@ impl Analyzer {
         for (partial, locals) in helper_sites {
             let entry = app.partial_local_types.entry(partial).or_default();
             for (k, ty) in locals {
-                if !ty.is_unknown() {
-                    entry.entry(k).or_insert(ty);
+                if !ty.is_unknown() && entry.get(&k).is_none_or(|prev| prev.is_unknown()) {
+                    entry.insert(k, ty);
                 }
             }
         }
@@ -5197,6 +5197,15 @@ impl Analyzer {
                     .entry(Symbol::from(binding.local.as_str()))
                     .or_insert(Ty::Class { id: binding.class.clone(), args: vec![].into() });
             }
+            // Strict locals (`<%# locals: (notice:, index: 0) -%>`) are always
+            // lexical locals inside the partial and shadow ActionView helpers
+            // (`notice`, `alert`, `request`, …) even when neither callers nor
+            // framework bindings typed them.
+            if let Some(strict) = &view.strict_locals {
+                for param in strict {
+                    view_ctx.local_bindings.entry(param.name.clone()).or_insert(Ty::Untyped);
+                }
+            }
             if let Some(ivars) = partial_ivars_by_name.get(&view.name) {
                 view_ctx.ivar_bindings = ivars.clone();
             }
@@ -5230,7 +5239,17 @@ impl Analyzer {
                     // out the `Array[Article]` a later round reads. A seed
                     // that is itself `Array[unknown]` (`items: []`) gives way
                     // to a known one; once known, a local is never refilled.
-                    if ty.mentions_unknown() || entry.get(&local).is_some_and(|prev| !prev.mentions_unknown()) {
+                    // Still bind an absent local as Untyped when a render site
+                    // passes it with an unknown type so it shadows ActionView
+                    // helpers of the same name (`alert`, `notice`, `request`).
+                    if ty.mentions_unknown() {
+                        if !entry.contains_key(&local) {
+                            entry.insert(local, Ty::Untyped);
+                            seeded.insert(partial.clone());
+                        }
+                        continue;
+                    }
+                    if entry.get(&local).is_some_and(|prev| !prev.mentions_unknown()) {
                         continue;
                     }
                     entry.insert(local, ty);

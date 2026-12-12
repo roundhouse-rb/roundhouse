@@ -1442,6 +1442,82 @@ fn a_loop_strings_included_named_def_is_not_a_hook() {
     assert!(!splices_class_label(&[("class_included_name_loop_host", source)], "  include ClassIncludedNameLoopHost\n", BuildTarget::Ruby));
 }
 
+const DEFAULT_CONST: (&str, &str) = ("default_const", "module DefaultConst\n  extend ActiveSupport::Concern\n\n  VALUE = \"concern\"\n\n  def value(arg = VALUE)\n    arg\n  end\n\n  def keyword_value(arg: VALUE)\n    arg\n  end\nend\n");
+
+/// A concern method's default names the concern's constant: Ruby evaluates
+/// it in the method's lexical scope, so the includer's own `VALUE` doesn't
+/// answer, and `value` is `"concern"` (#2614).
+#[test]
+fn a_spliced_methods_default_reads_the_concerns_constant() {
+    single_case(&[DEFAULT_CONST], "  VALUE = \"controller\"\n\n  include DefaultConst\n", "value", "concern");
+}
+
+/// The same for a keyword's default (#2614).
+#[test]
+fn a_spliced_methods_keyword_default_reads_the_concerns_constant() {
+    single_case(&[DEFAULT_CONST], "  VALUE = \"controller\"\n\n  include DefaultConst\n", "keyword_value", "concern");
+}
+
+/// The same concern included into a model whose own `VALUE` is `"model"`:
+/// Ruby 4.0.7 gives `"concern"` for both defaults (#2614).
+#[test]
+fn a_models_concern_methods_defaults_read_the_concerns_constant() {
+    emit_and_run::real_blog()
+        .write("app/models/concerns/default_model_const.rb", "module DefaultModelConst\n  extend ActiveSupport::Concern\n\n  VALUE = \"concern\"\n\n  def value(arg = VALUE)\n    arg\n  end\n\n  def keyword_value(arg: VALUE)\n    arg\n  end\nend\n")
+        .edit("app/models/article.rb", "  validates :title, presence: true", "  VALUE = \"model\"\n\n  include DefaultModelConst\n\n  validates :title, presence: true")
+        .run_ruby(r#"
+got = [Article.new.value, Article.new.keyword_value]
+raise "got #{got.inspect}, want [\"concern\", \"concern\"]" unless got == ["concern", "concern"]
+puts "model defaults passed"
+"#)
+        .assert_passes();
+}
+
+const DEFAULT_SHADOW: (&str, &str) = (
+    "default_shadow",
+    "module DefaultShadow\n  extend ActiveSupport::Concern\n\n  VALUE = \"concern\"\n\n  def value(arg = VALUE)\n    arg\n  end\n\n  def keyword_value(arg: VALUE)\n    arg\n  end\n\n  def body_value\n    VALUE\n  end\nend\n",
+);
+const SHADOW_OTHER: (&str, &str) = ("shadow_other", "class ShadowOther\n  VALUE = \"other\"\nend\n");
+const SHADOWING_INCLUDER: &str = "  DefaultShadow = ShadowOther\n\n  include ::DefaultShadow\n";
+
+/// The includer's own constant named like the concern (`DefaultShadow = ShadowOther`): the concern's default still
+/// reads the concern's `VALUE`, `"concern"` (#2614).
+#[test]
+fn a_spliced_methods_default_reads_the_concerns_constant_past_an_includer_constant_of_its_name() {
+    single_case(&[DEFAULT_SHADOW, SHADOW_OTHER], SHADOWING_INCLUDER, "value", "concern");
+}
+
+/// The same for a keyword's default (#2614).
+#[test]
+fn a_spliced_methods_keyword_default_reads_the_concerns_constant_past_an_includer_constant_of_its_name() {
+    single_case(&[DEFAULT_SHADOW, SHADOW_OTHER], SHADOWING_INCLUDER, "keyword_value", "concern");
+}
+
+/// The same for the method's body (#2614).
+#[test]
+fn a_spliced_methods_body_reads_the_concerns_constant_past_an_includer_constant_of_its_name() {
+    single_case(&[DEFAULT_SHADOW, SHADOW_OTHER], SHADOWING_INCLUDER, "body_value", "concern");
+}
+
+const DEFAULT_ALIAS_CONST: (&str, &str) = (
+    "default_alias_const",
+    "module DefaultAliasConst\n  extend ActiveSupport::Concern\n\n  VALUE = \"concern\"\n\n  def value(arg = VALUE)\n    arg\n  end\n\n  def keyword_value(arg: VALUE)\n    arg\n  end\n\n  included do\n    alias_method :label, :value\n    alias_method :keyword_label, :keyword_value\n  end\nend\n",
+);
+
+/// The copy an included hook's `alias_method` makes of a concern method whose
+/// default names the concern's constant: Ruby reads it in the def's lexical
+/// scope, so `label` is `"concern"`, not the includer's `"controller"` (#2614).
+#[test]
+fn a_hook_alias_copys_default_reads_the_concerns_constant() {
+    single_case(&[DEFAULT_ALIAS_CONST], "  VALUE = \"controller\"\n\n  include DefaultAliasConst\n", "label", "concern");
+}
+
+/// The same for a keyword's default (#2614).
+#[test]
+fn a_hook_alias_copys_keyword_default_reads_the_concerns_constant() {
+    single_case(&[DEFAULT_ALIAS_CONST], "  VALUE = \"controller\"\n\n  include DefaultAliasConst\n", "keyword_label", "concern");
+}
+
 /// A concern's `included do` that aliases the concern's own method: the hook
 /// runs `alias_method` on the includer, which has `value` from the concern
 /// already, so `label` is `"real"` (#2349).

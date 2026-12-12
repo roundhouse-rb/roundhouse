@@ -7092,11 +7092,15 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                             continue;
                         }
                         let mut body = def.body.clone();
+                        let mut copy = super::library_class::copy_aliased_method(&def, to.as_str());
                         if let Some(consts) = module_constants.get(&owner) {
                             qualify_lexical_consts(&mut body, &owner, consts);
+                            // The copy's parameter defaults too: they are read in the def's lexical scope (#2614).
+                            for default in copy.params.iter_mut().filter_map(|p| p.default.as_mut()) {
+                                qualify_lexical_consts(default, &owner, consts);
+                            }
                         }
                         method_origins.push((to.clone(), owner.clone()));
-                        let mut copy = super::library_class::copy_aliased_method(&def, to.as_str());
                         copy.name_span = crate::span::Span::synthetic();
                         (spliced_action(&copy, body), matches!(def.visibility, crate::dialect::MethodVisibility::Public))
                     }
@@ -7291,9 +7295,20 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     &renamed
                 };
                 let mut body = method.body.clone();
-                if let Some(consts) = module_constants.get(module) {
-                    qualify_lexical_consts(&mut body, module, consts);
-                }
+                let defaults_qualified;
+                let method: &crate::dialect::MethodDef = match module_constants.get(module) {
+                    Some(consts) => {
+                        qualify_lexical_consts(&mut body, module, consts);
+                        // A parameter's default is evaluated in the method's lexical scope too, the module's (#2614).
+                        let mut copy = method.clone();
+                        for default in copy.params.iter_mut().filter_map(|p| p.default.as_mut()) {
+                            qualify_lexical_consts(default, module, consts);
+                        }
+                        defaults_qualified = copy;
+                        &defaults_qualified
+                    }
+                    None => method,
+                };
                 // `Action` keeps `*rest` in its own slot, between the
                 // optionals and the keywords; a required positional
                 // AFTER it has no slot, and the loop below would move it
@@ -8112,11 +8127,9 @@ fn qualify_lexical_consts(
     if let ExprNode::Const { path } = &mut *expr.node {
         if let [segment] = &path[..] {
             if consts.contains(segment) {
-                *path = owner
-                    .0
-                    .as_str()
-                    .split("::")
-                    .map(crate::ident::Symbol::from)
+                // Rooted (`::Owner::NAME`): the includer's own constant named like the owner doesn't answer (#2614).
+                *path = std::iter::once(crate::ident::Symbol::from(""))
+                    .chain(owner.0.as_str().split("::").map(crate::ident::Symbol::from))
                     .chain(std::iter::once(segment.clone()))
                     .collect();
             }

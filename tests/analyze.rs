@@ -3889,7 +3889,9 @@ end
     let mut consts = Vec::new();
     collect_const_paths(&spliced.body, &mut consts);
     assert!(
-        consts.iter().any(|p| p == &["IntervalConcern", "TIME_INTERVALS"]),
+        // Rooted (`::IntervalConcern::TIME_INTERVALS`): the includer's own
+        // constant named like the module doesn't answer (#2614).
+        consts.iter().any(|p| p == &["", "IntervalConcern", "TIME_INTERVALS"]),
         "the module's own constant is qualified to it; got {consts:?}"
     );
     assert!(

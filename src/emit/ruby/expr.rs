@@ -1527,8 +1527,8 @@ pub(super) fn emit_send_base(
         // can't drop to the implicit form — bare `class` parses as the
         // keyword. Keep the explicit `self.class` (falls to the Some(r) arm).
         // Not only the keyword itself: prism reads a bare `and?(x)` as `and`.
-        && !is_ruby_keyword(m)
-        && !is_ruby_keyword(m.trim_end_matches(['?', '!']))
+        && !crate::ruby_core::is_keyword(m)
+        && !crate::ruby_core::is_keyword(m.trim_end_matches(['?', '!']))
         // A ZERO-ARG bare name is the one form Ruby resolves lexically:
         // after `comments = self.comments.x`, a bare `comments` on the
         // RHS is the just-declared (nil) local, not the method. Args or
@@ -1650,20 +1650,6 @@ fn emit_local_read(name: &str) -> String {
     } else {
         name.to_string()
     }
-}
-
-/// Ruby reserved words. A method whose name collides with one (the
-/// callable cases are `class` / `then`; the rest can't be implicit either)
-/// must keep an explicit receiver — a bare keyword doesn't parse as a call.
-pub(crate) fn is_ruby_keyword(m: &str) -> bool {
-    matches!(
-        m,
-        "__ENCODING__" | "__LINE__" | "__FILE__" | "BEGIN" | "END" | "alias" | "and" | "begin"
-            | "break" | "case" | "class" | "def" | "defined?" | "do" | "else" | "elsif" | "end"
-            | "ensure" | "false" | "for" | "if" | "in" | "module" | "next" | "nil" | "not" | "or"
-            | "redo" | "rescue" | "retry" | "return" | "self" | "super" | "then" | "true" | "undef"
-            | "unless" | "until" | "when" | "while" | "yield"
-    )
 }
 
 /// The top-level binary operator of an expression, when it is an

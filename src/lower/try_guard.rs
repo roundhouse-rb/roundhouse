@@ -121,8 +121,8 @@ pub(crate) fn rewrite_node(
     call.ty = try_ty.clone();
 
     // Not narrowed to the definers this pass can see when Ruby's own classes define the name too: lobsters' `current_vote.try(:[], :vote)` holds `{vote: 1}` or a `Vote` (whose `[]` is the runtime's), and `is_a?(CommentVoteHydrator)` answered nil for both.
-    let core_receiver = super::core_method_names::defined_by_every_object(name.as_str())
-        || (!super::core_method_names::core_value_definers(name.as_str()).is_empty()
+    let core_receiver = crate::ruby_core::instance_methods::object_answers(name.as_str())
+        || (!crate::ruby_core::instance_methods::core_value_definers(name.as_str()).is_empty()
             && recv.ty.as_ref().is_none_or(may_hold_a_core_value));
     let arms = if bang || core_receiver { None } else { narrowing(&name, definers, parents) };
     // Not the app's definers alone where the receiver's class is not known: a runtime object answers the name too

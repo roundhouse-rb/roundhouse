@@ -1473,10 +1473,10 @@ impl<'a> BodyTyper<'a> {
         const EXCEPTION_METHODS: &[&str] = &["message", "backtrace", "backtrace_locations", "full_message", "detailed_message", "cause", "set_backtrace", "exception"];
         let mut current = Some(of.clone());
         for _ in 0..32 {
-            let Some(id) = current else { return !crate::emit::audit::OBJECT_METHODS.contains(&method.as_str()) };
+            let Some(id) = current else { return !crate::ruby_core::instance_methods::object_reaches_with_stdlib(method.as_str()) };
             let Some(cls) = self.classes().get(&id) else {
                 return CORE.contains(&id.0.as_str().trim_start_matches("::"))
-                    && !crate::emit::audit::OBJECT_METHODS.contains(&method.as_str())
+                    && !crate::ruby_core::instance_methods::object_reaches_with_stdlib(method.as_str())
                     && !EXCEPTION_METHODS.contains(&method.as_str());
             };
             // Not settled past a module the program does not define, or a `method_missing`: either may answer it.

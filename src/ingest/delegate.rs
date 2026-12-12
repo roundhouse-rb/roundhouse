@@ -529,48 +529,9 @@ pub(super) fn expand_delegates(
 /// the names its generated method uses itself, the name otherwise
 /// (`DELEGATION_RESERVED_METHOD_NAMES` in active_support/delegation.rb).
 fn receiver(target: &str) -> std::borrow::Cow<'_, str> {
-    const RESERVED: &[&str] = &[
-        "__ENCODING__",
-        "__LINE__",
-        "__FILE__",
-        "alias",
-        "and",
-        "BEGIN",
-        "begin",
-        "break",
-        "case",
-        "class",
-        "def",
-        "defined?",
-        "do",
-        "else",
-        "elsif",
-        "END",
-        "end",
-        "ensure",
-        "false",
-        "for",
-        "if",
-        "in",
-        "module",
-        "next",
-        "nil",
-        "not",
-        "or",
-        "redo",
-        "rescue",
-        "retry",
-        "return",
-        "self",
-        "super",
-        "then",
-        "true",
-        "undef",
-        "unless",
-        "until",
-        "when",
-        "while",
-        "yield",
+    // What its generated method names itself: Active Support's four, then
+    // the locals of the bodies built here.
+    const OWN_NAMES: &[&str] = &[
         "_",
         "arg",
         "args",
@@ -584,7 +545,7 @@ fn receiver(target: &str) -> std::borrow::Cow<'_, str> {
         "other",
         "__delegate_target",
     ];
-    if RESERVED.contains(&target) {
+    if crate::ruby_core::is_keyword(target) || OWN_NAMES.contains(&target) {
         format!("self.{target}").into()
     } else {
         target.into()

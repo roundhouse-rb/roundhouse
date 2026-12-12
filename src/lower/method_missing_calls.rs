@@ -60,17 +60,17 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
     // An ActiveRecord model also answers `ActiveRecord::Base`'s own instance API, which the registry leaves out where a
     // later pass lowers it (`association(:x).loaded?` to `x_loaded?`).
     let active_record = |id: &ClassId, method: &str| {
-        registry.get(id).is_some_and(|info| info.active_record_model) && super::core_instance_methods::ACTIVE_RECORD_BASE.contains(&method)
+        registry.get(id).is_some_and(|info| info.active_record_model) && super::active_record_instance_methods::ACTIVE_RECORD_BASE.contains(&method)
     };
     let core_of = |id: &ClassId| -> &'static [&'static str] {
         // Not Object's alone for Rails' OrderedOptions, a Hash on the ruby family's tree (Spinel's holds one, and
         // answers only what its own class defines).
         match root_of(id).as_str() {
-            "ActiveSupport::OrderedOptions" if target != crate::build_target::BuildTarget::Spinel => super::core_instance_methods::HASH,
-            "Hash" => super::core_instance_methods::HASH,
-            "Array" => super::core_instance_methods::ARRAY,
-            "String" => super::core_instance_methods::STRING,
-            _ => super::core_instance_methods::OBJECT,
+            "ActiveSupport::OrderedOptions" if target != crate::build_target::BuildTarget::Spinel => crate::ruby_core::instance_methods::HASH,
+            "Hash" => crate::ruby_core::instance_methods::HASH,
+            "Array" => crate::ruby_core::instance_methods::ARRAY,
+            "String" => crate::ruby_core::instance_methods::STRING,
+            _ => crate::ruby_core::instance_methods::OBJECT,
         }
     };
     // Not `update` on Spinel's OrderedOptions, which defines only `merge!` (Rails' alias): an `update` beside it would type
@@ -129,8 +129,8 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
             let Some(name) = current else { break };
             for m in includes.get(&name).into_iter().flatten() {
                 let answers = match m.as_str() {
-                    "Enumerable" => super::core_instance_methods::ENUMERABLE,
-                    "Comparable" => super::core_instance_methods::COMPARABLE,
+                    "Enumerable" => crate::ruby_core::instance_methods::ENUMERABLE,
+                    "Comparable" => crate::ruby_core::instance_methods::COMPARABLE,
                     _ => &[][..],
                 };
                 if answers.contains(&method) {
@@ -327,10 +327,10 @@ fn rewrite(
         None => return,
     };
     // Not a method the core class it descends from answers (`options.merge(...)` on a Hash subclass), a core module it
-    // includes does, or Kernel's private one a receiverless call reaches (`block_given?`).
+    // includes does, or Object's private one a receiverless call reaches (`block_given?`).
     if core_of(&class).contains(&method.as_str())
         || module_answers(&class, method.as_str())
-        || (recv.is_none() && super::core_instance_methods::KERNEL_PRIVATE.contains(&method.as_str()))
+        || (recv.is_none() && crate::ruby_core::instance_methods::OBJECT_PRIVATE.contains(&method.as_str()))
     {
         return;
     }

@@ -458,7 +458,7 @@ fn answered_outside_the_app(app: &[&LibraryClass], lc: &LibraryClass, name: &str
         // reopens (debug's `class Binding`). Not one of another gem's it may reopen (brakeman's `class Sexp`): nothing
         // tells it from a class of the app's own, whose alias of a name nothing defines raises as the file loads.
         let Some(written) = named(app, &class).into_iter().filter(|c| !c.is_module).find_map(|c| c.parent.clone()) else {
-            return OBJECT_METHODS.binary_search(&name).is_ok() || CORE_CLASSES.binary_search(&class.as_str()).is_ok();
+            return crate::ruby_core::instance_methods::object_reaches(name) || CORE_CLASSES.binary_search(&class.as_str()).is_ok();
         };
         // Not the class itself: `class Hash < ::Hash` in `module Hashie` names the top-level one, whose `::` the
         // written parent may not keep.
@@ -475,9 +475,9 @@ fn answered_outside_the_app(app: &[&LibraryClass], lc: &LibraryClass, name: &str
 /// Does a core module a class includes (`include Enumerable`) define `name`?
 fn core_module_answers(module: &str, name: &str) -> bool {
     match module.trim_start_matches("::") {
-        "Enumerable" => ENUMERABLE_METHODS.binary_search(&name).is_ok(),
-        "Comparable" => COMPARABLE_METHODS.binary_search(&name).is_ok(),
-        "Kernel" => OBJECT_METHODS.binary_search(&name).is_ok(),
+        "Enumerable" => crate::ruby_core::instance_methods::ENUMERABLE.binary_search(&name).is_ok(),
+        "Comparable" => crate::ruby_core::instance_methods::COMPARABLE.binary_search(&name).is_ok(),
+        "Kernel" => crate::ruby_core::instance_methods::object_reaches(name),
         _ => false,
     }
 }
@@ -515,39 +515,6 @@ fn superclass(app: &[&LibraryClass], class: &str, written: &str) -> Option<Strin
         .find(|candidate| is_class(candidate))
 }
 
-/// Ruby 4.0 `Object`'s instance methods, private ones included (`ruby --disable-gems`).
-const OBJECT_METHODS: &[&str] = &[
-    "!", "!=", "!~", "<=>", "==", "===", "Array", "Complex",
-    "Float", "Hash", "Integer", "Pathname", "Rational", "String", "__callee__", "__dir__",
-    "__id__", "__method__", "__send__", "`", "abort", "at_exit", "autoload", "autoload?",
-    "binding", "block_given?", "caller", "caller_locations", "catch", "class", "clone", "define_singleton_method",
-    "display", "dup", "enum_for", "eql?", "equal?", "eval", "exec", "exit",
-    "exit!", "extend", "fail", "fork", "format", "freeze", "frozen?", "gets",
-    "global_variables", "hash", "initialize", "initialize_clone", "initialize_copy", "initialize_dup", "inspect", "instance_eval",
-    "instance_exec", "instance_of?", "instance_variable_defined?", "instance_variable_get", "instance_variable_set", "instance_variables", "instance_variables_to_inspect", "is_a?",
-    "iterator?", "itself", "kind_of?", "lambda", "load", "local_variables", "loop", "method",
-    "method_missing", "methods", "nil?", "object_id", "open", "p", "pp", "print",
-    "printf", "private_methods", "proc", "protected_methods", "public_method", "public_methods", "public_send", "putc",
-    "puts", "raise", "rand", "readline", "readlines", "remove_instance_variable", "require", "require_relative",
-    "respond_to?", "respond_to_missing?", "select", "send", "set_trace_func", "singleton_class", "singleton_method", "singleton_method_added",
-    "singleton_method_removed", "singleton_method_undefined", "singleton_methods", "sleep", "spawn", "sprintf", "srand", "syscall",
-    "system", "tap", "test", "then", "throw", "to_enum", "to_s", "trace_var",
-    "trap", "untrace_var", "warn", "yield_self",
-];
-/// Ruby 4.0 `Enumerable`'s and `Comparable`'s instance methods.
-const ENUMERABLE_METHODS: &[&str] = &[
-    "all?", "any?", "chain", "chunk", "chunk_while", "collect", "collect_concat", "compact",
-    "count", "cycle", "detect", "drop", "drop_while", "each_cons", "each_entry", "each_slice",
-    "each_with_index", "each_with_object", "entries", "filter", "filter_map", "find", "find_all", "find_index",
-    "first", "flat_map", "grep", "grep_v", "group_by", "include?", "inject", "lazy",
-    "map", "max", "max_by", "member?", "min", "min_by", "minmax", "minmax_by",
-    "none?", "one?", "partition", "reduce", "reject", "reverse_each", "select", "slice_after",
-    "slice_before", "slice_when", "sort", "sort_by", "sum", "take", "take_while", "tally",
-    "to_a", "to_h", "to_set", "uniq", "zip",
-];
-const COMPARABLE_METHODS: &[&str] = &[
-    "<", "<=", "==", ">", ">=", "between?", "clamp",
-];
 /// Ruby 4.0's top-level classes (`ruby --disable-gems`): a gem that reopens one aliases what Ruby defines there.
 const CORE_CLASSES: &[&str] = &[
     "ArgumentError", "Array", "BasicObject", "Binding", "Class", "ClosedQueueError", "Complex", "ConditionVariable",

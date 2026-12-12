@@ -285,7 +285,7 @@ pub(crate) fn responds(surface: &Surface, class: &ClassId, name: &Symbol) -> Opt
     }
     // Object's own public surface (`to_s`, `nil?`, …) is every class's;
     // the registry models it in dispatch rather than as a class.
-    if crate::lower::core_method_names::OBJECT_METHODS.contains(&name.as_str()) {
+    if crate::ruby_core::instance_methods::object_answers(name.as_str()) {
         return Some(true);
     }
     // ActiveSupport's Object extensions (`blank?`, `try`, `to_param`)

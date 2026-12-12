@@ -7092,10 +7092,8 @@ fn conditional_names_answered_elsewhere(app: &App, lc: &crate::dialect::LibraryC
     }
     let mut names = Vec::new();
     members(conditional, &mut names);
-    let core = crate::lower::core_instance_methods::OBJECT.iter().chain(crate::lower::core_instance_methods::KERNEL_PRIVATE);
-    let builtins: crate::det::HashSet<&str> = core.copied().chain(["method_missing", "initialize"]).collect();
     names.iter().any(|(name, receiver)| {
-        if *receiver == crate::dialect::MethodReceiver::Instance && builtins.contains(name.as_str()) {
+        if *receiver == crate::dialect::MethodReceiver::Instance && crate::ruby_core::instance_methods::object_reaches(name.as_str()) {
             return true;
         }
         let mut current = Some(lc.name.clone());

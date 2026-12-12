@@ -1503,7 +1503,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
 /// only a path whose first segment is a Ruby namespace, but which is not
 /// itself a Ruby constant or a class of the app, is reported.
 fn unresolved_test_constants(app: &App, out: &mut Vec<Diagnostic>) {
-    use crate::emit::audit::CORE_CONSTANTS;
+    use crate::ruby_core::CORE_CONSTANTS;
     let app_classes: Vec<&str> = app
         .models
         .iter()
@@ -2021,8 +2021,8 @@ fn core_value_lacks(ty: &Ty, method: &str) -> bool {
         Ty::Hash { .. } => "Hash",
         _ => return false,
     };
-    !crate::lower::core_method_names::defined_by_every_object(method)
-        && !crate::lower::core_method_names::core_value_definers(method).contains(&class)
+    !crate::ruby_core::instance_methods::object_answers(method)
+        && !crate::ruby_core::instance_methods::core_value_definers(method).contains(&class)
 }
 
 fn diagnose_expr_in(expr: &Expr, out: &mut Vec<Diagnostic>, value_used: bool) {

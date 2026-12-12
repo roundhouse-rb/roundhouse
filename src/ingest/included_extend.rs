@@ -436,14 +436,10 @@ fn send(recv: Option<Expr>, method: &str, args: Vec<Expr>) -> Expr {
 }
 
 /// Not receiverless for a writer (`last=(x)` is a local assignment) or a keyword's name (prism reads `and?(x)` as `and`).
+/// `defined` is the stem of the keyword `defined?`.
 fn self_send(method: &str, args: Vec<Expr>) -> Expr {
-    const KEYWORDS: &[&str] = &[
-        "and", "or", "not", "if", "unless", "while", "until", "do", "end", "def", "class", "module", "begin", "rescue",
-        "ensure", "case", "when", "then", "else", "elsif", "for", "in", "return", "yield", "super", "self", "nil",
-        "true", "false", "redo", "retry", "next", "break", "alias", "undef", "defined",
-    ];
     let stem = method.trim_end_matches(['?', '!', '=']);
-    let recv = (method.ends_with('=') || KEYWORDS.contains(&stem)).then(|| Expr::new(Span::synthetic(), ExprNode::SelfRef));
+    let recv = (method.ends_with('=') || stem == "defined" || crate::ruby_core::is_keyword(stem)).then(|| Expr::new(Span::synthetic(), ExprNode::SelfRef));
     send(recv, method, args)
 }
 
@@ -589,6 +585,17 @@ mod tests {
 
     fn library_class_names(extra: &str) -> Vec<String> {
         class_names_of(&format!("{HOOKED}{extra}"))
+    }
+
+    #[test]
+    fn a_call_named_as_a_keyword_keeps_its_receiver() {
+        let has_receiver = |method: &str| matches!(&*super::self_send(method, Vec::new()).node, crate::expr::ExprNode::Send { recv: Some(_), .. });
+        for method in ["class", "and?", "defined?", "defined", "last=", "__FILE__", "__LINE__", "__ENCODING__", "BEGIN", "END"] {
+            assert!(has_receiver(method), "{method}");
+        }
+        for method in ["shout", "empty?", "save!", "__method__"] {
+            assert!(!has_receiver(method), "{method}");
+        }
     }
 
     #[test]

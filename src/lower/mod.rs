@@ -1119,7 +1119,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("update_kwargs");
     diags.extend(assoc_attr_key::apply_assoc_attr_key_lowering(app));
     ran!("assoc_attr_key");
-    diags.extend(object_extend::apply_object_extend_stub(app));
+    diags.extend(object_extend::apply_object_extend_stub_for(app, target));
     ran!("object_extend");
     diags.extend(nested_def::apply_nested_def_test_stub(app));
     ran!("nested_def");

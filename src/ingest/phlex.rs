@@ -36,10 +36,14 @@ fn classes(app: &crate::App) -> impl Iterator<Item = &crate::dialect::LibraryCla
 /// when that is declared), the first that names a declared class or a
 /// Phlex root. A library class's parent is resolved by now
 /// (`written_names`), a test file's class's is still as written.
-fn resolved_parent(class: &crate::dialect::LibraryClass, declared: &HashSet<&str>) -> Option<String> {
+fn resolved_parent(class: &crate::dialect::LibraryClass, declared: &HashSet<&str>, resolved: bool) -> Option<String> {
     let written = class.parent.as_ref()?.0.as_str();
     if let Some(absolute) = written.strip_prefix("::") {
         return Some(absolute.to_string());
+    }
+    // Not looked up again: `written_names` already resolved it, and `Ns::Card < ::A::B` would turn into `Ns::A::B`.
+    if resolved {
+        return Some(written.to_string());
     }
     let mut namespace: Vec<&str> = class.name.0.as_str().split("::").collect();
     namespace.pop();
@@ -60,8 +64,10 @@ pub(crate) fn components(app: &crate::App) -> HashSet<ClassId> {
     let mut found: HashSet<ClassId> = HashSet::default();
     loop {
         let before = found.len();
-        for class in classes(app) {
-            let Some(parent) = resolved_parent(class, &declared) else { continue };
+        let library = app.library_classes.iter().map(|c| (c, true));
+        let tests = app.test_modules.iter().flat_map(|tm| tm.inner_classes.iter()).map(|c| (c, false));
+        for (class, resolved) in library.chain(tests) {
+            let Some(parent) = resolved_parent(class, &declared, resolved) else { continue };
             if ROOTS.contains(&parent.as_str()) || found.contains(&ClassId(Symbol::from(parent.as_str()))) {
                 found.insert(class.name.clone());
             }

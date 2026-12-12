@@ -113,6 +113,24 @@ fn survey_records_a_test_file_component_through_a_relative_base_class() {
     assert_eq!(gaps.len(), 2, "{gaps:#?}");
 }
 
+/// A library class's parent is already resolved, so an unrelated class of the same name in its namespace is not taken.
+#[test]
+fn survey_keeps_a_library_components_resolved_parent() {
+    let base = "module A\n  class B < Phlex::HTML\n  end\nend\n";
+    let unrelated = "module Ns\n  module A\n    class B\n    end\n  end\nend\n";
+    let card = "module Ns\n  class Card < ::A::B\n    def view_template\n      h2 { \"x\" }\n    end\n  end\nend\n";
+    survey::activate();
+    let result = ingest_app_from_tree(tree(&[
+        ("app/components/a/b.rb", base),
+        ("app/models/ns/a/b.rb", unrelated),
+        ("app/components/ns/card.rb", card),
+    ]));
+    let gaps = unsupported(&survey::drain());
+    result.expect("survey ingest recovers");
+    assert!(gaps.iter().any(|g| g.contains("Phlex component: `Ns::Card`")), "{gaps:#?}");
+    assert!(!gaps.iter().any(|g| g.contains("`Ns::A::B`")), "{gaps:#?}");
+}
+
 /// A class that does not render through Phlex is left alone.
 #[test]
 fn an_unrelated_class_is_not_a_component() {

@@ -314,6 +314,37 @@ fn a_call_in_a_root_the_rewrite_does_not_reach_is_reported() {
     });
 }
 
+/// A module nothing includes never runs its `included` hook, so an untyped receiver's keyword call there is a warning.
+#[test]
+fn a_call_in_a_hook_nothing_calls_is_a_warning() {
+    let app = || {
+        emit_and_run::real_blog().write(
+            "app/models/concerns/tokenized.rb",
+            "module Tokenized\n  def self.included(base)\n    base.generate_unique_secure_token(length: 32)\n  end\nend\n",
+        )
+    };
+    let errors = app().check_errors();
+    assert!(!errors.iter().any(|e| e.contains("generate_unique_secure_token keywords")), "check: {errors:?}");
+    let (_tree, errors) = app().emit(roundhouse::build_target::BuildTarget::Ruby);
+    assert!(!errors.iter().any(|e| e.contains("generate_unique_secure_token keywords")), "emit: {errors:?}");
+}
+
+/// A module included as a later argument of one `include` runs its hook, so the call there is still reported.
+#[test]
+fn a_call_in_the_hook_of_a_later_included_module_is_reported() {
+    for include in ["include Other, Tokenized", "self.include Tokenized"] {
+        assert_check_and_emit_report_the_call(|| {
+        emit_and_run::real_blog()
+            .write("app/models/concerns/other.rb", "module Other\nend\n")
+            .write(
+                "app/models/concerns/tokenized.rb",
+                "module Tokenized\n  def self.included(base)\n    base.generate_unique_secure_token(length: 32)\n  end\nend\n",
+            )
+            .edit("app/models/article.rb", "  has_many :comments, dependent: :destroy\n", &format!("  {include}\n  has_many :comments, dependent: :destroy\n"))
+        });
+    }
+}
+
 fn assert_check_and_emit_report_the_call(app: impl Fn() -> emit_and_run::Overlay) {
     let reported = |errors: &[String]| errors.iter().any(|e| e.contains("generate_unique_secure_token keywords not supported"));
     let errors = app().check_errors();

@@ -286,14 +286,19 @@ pub(crate) fn diagnose(app: &crate::app::App) -> Vec<crate::diagnostic::Diagnost
                 None => owner.filter(|o| generators.unshadowed.contains(*o)).map(|o| o.0.to_string()),
             };
             if let Some(receiver) = receiver {
-                out.push(crate::diagnostic::Diagnostic::unsupported(
+                let mut diagnostic = crate::diagnostic::Diagnostic::unsupported(
                     expr.span,
                     None,
                     "generate_unique_secure_token keywords",
                     format!(
                         "the receiver, `{receiver}`, may be a model whose generator is Rails', and only a lone `length:` on a receiver holding nothing but such models becomes the runtime's positional length"
                     ),
-                ));
+                );
+                // Not an error in a definer nothing calls (an `included` hook of a module nothing includes), as `analyze::diagnostics` reads one.
+                if expr.decisions & crate::expr::UNCALLED_DEFINER != 0 {
+                    diagnostic.severity = crate::diagnostic::Severity::Warning;
+                }
+                out.push(diagnostic);
             }
         }
         expr.node.for_each_child(&mut |c| collect(c, owner, generators, rewritten, out));

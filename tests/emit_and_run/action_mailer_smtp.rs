@@ -258,7 +258,7 @@ fn a_file_delivery_writes_message_id_fields_and_a_quoted_angle_as_mail_does() {
     let run = super::action_mailer_smtp_app::file_app()
         .write(
             "app/mailers/ref_mailer.rb",
-            "class RefMailer < ApplicationMailer\n  default from: \"bot@blog.example\"\n\n  def reply\n    headers[\"References\"] = [\"<a1@blog.example>\", \"<b2@blog.example>\"]\n    headers[\"In-Reply-To\"] = \"<c3@blog.example>\"\n    mail(to: \"\\\"Ann <boss>\\\" <ann@blog.example>\", subject: \"s\", body: \"x\")\n  end\nend\n",
+            "class RefMailer < ApplicationMailer\n  default from: \"bot@blog.example\"\n\n  def reply\n    headers[\"References\"] = [\"<a1@blog.example>\", \"b2@blog.example\"]\n    headers[\"In-Reply-To\"] = \"c3@blog.example\"\n    mail(to: \"\\\"Ann <boss>\\\" <ann@blog.example>\", subject: \"s\", body: \"x\")\n  end\nend\n",
         )
         .run_ruby_env(
             "require \"fileutils\"\nFileUtils.rm_rf(\"tmp/mails\")\nRefMailer.reply.deliver_now\nprint Dir.children(\"tmp/mails\").sort.join(\",\") + \"\\n\" + File.read(\"tmp/mails/ann@blog.example\")\n",

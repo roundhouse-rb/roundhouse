@@ -175,6 +175,8 @@ SPINEL_TESTS = [
     "authenticity_token_xor",
     "csrf_secret_decoded_once",
     "base64_nopad_bytes",
+    "request_body_read_length_spinel",
+    "hash_extract_bang_spinel",
 ]
 # Inputs of the Sidekiq push gate (tests/sidekiq_push.rs): the files its
 # driver loads beside it.

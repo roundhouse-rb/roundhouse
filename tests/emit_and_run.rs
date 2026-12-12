@@ -688,6 +688,8 @@ mod through_source_class;
 mod assoc_pluck_typed;
 #[path = "emit_and_run/action_controller_head.rs"]
 mod action_controller_head;
+#[path = "emit_and_run/render_body_option.rs"]
+mod render_body_option;
 #[path = "support/conditional_get.rs"]
 mod conditional_get_contract;
 #[path = "emit_and_run/conditional_get.rs"]

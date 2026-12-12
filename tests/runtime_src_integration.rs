@@ -1515,6 +1515,17 @@ fn every_runtime_method_body_concretely_typed() {
     // `other` on to Object's with a bare `super`, the read untyped (+1 in
     // active_record/connection.rb). The ceiling is the measure.
     // MEASURED 1171 on merging main d975d60c5c (main's 1170, this branch's +1 above). The ceiling is the measure.
+    // MEASURED 1171 on `Hash#extract!` (1165): `ActiveSupport.hash_extract!`
+    // takes any receiver, as `index_with` does, since a value that is not a
+    // plain Hash is sent its own `extract!`; the receiver, the keys it reads
+    // and the values it deletes are untyped (+6 in active_support_ext.rb,
+    // all in the new method).
+    // MEASURED 1177 on merging main 855f136448 (main's 1171, this branch's +6 above). The ceiling is the measure.
+    // MEASURED 1181 on a BasicObject receiver for `hash_extract!` (1177):
+    // the helper asks `case`/`when Hash` before `instance_of?`, so a
+    // receiver without `instance_of?` is sent its own `extract!`; the two
+    // untyped sends and their splatted keys add +4 in active_support_ext.rb.
+    // The ceiling is the measure.
     // MEASURED 1161 on `I18n.translate_any` (1159): a key built at run time
     // reads untyped as `translate_runtime`'s does, and the method answers
     // whatever value the catalog holds there (+2 in i18n_locale.rb).
@@ -1533,7 +1544,8 @@ fn every_runtime_method_body_concretely_typed() {
     // value on a coded column is the coder's object class before an Array is an `IN` list or a Hash another table's
     // conditions, and its three calls in `hash_conditions`, `hash_has_empty_in?` and `coded_predicate` pass the
     // untyped value as `_coded_where_value`'s do). The ceiling is the measure.
-    const CEILING: usize = 1185;
+    // MEASURED 1195 on merging main db994356c6 (main's 1185, this branch's +10 above). The ceiling is the measure.
+    const CEILING: usize = 1195;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

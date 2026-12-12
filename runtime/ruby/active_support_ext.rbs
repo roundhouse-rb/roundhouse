@@ -117,6 +117,7 @@ module ActiveSupport
   def self.to_sentence: (Array[untyped] list, String words_connector, String two_words_connector, String last_word_connector) -> String
   def self.symbolize_keys: (Hash[String, untyped] hash) -> Hash[Symbol, untyped]
   def self.stringify_keys: (Hash[Symbol, untyped] hash) -> Hash[String, untyped]
+  def self.hash_extract!: (untyped hash, Array[untyped] keys) -> untyped
   def self.deep_stringify_keys: (Hash[untyped, untyped] hash) -> Hash[String, untyped]
   def self.deep_stringify_keys_value: (untyped value) -> untyped
   # Untyped, as `index_by`'s list: a typed Hash argument does not link against `Hash[untyped, untyped]` on Spinel,

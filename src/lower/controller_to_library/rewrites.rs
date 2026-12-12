@@ -496,6 +496,7 @@ pub(super) fn rewrite_render_to_views(
                     // (expr, content_type-to-tag) — html carries None
                     // (text/html is the runtime default).
                     let mut body: Option<(Expr, Option<&str>)> = None;
+                    let mut body_option: Option<Expr> = None;
                     let mut rest: Vec<(Expr, Expr)> = Vec::new();
                     for (k, v) in entries {
                         let key = match &*k.node {
@@ -539,6 +540,13 @@ pub(super) fn rewrite_render_to_views(
                                 body = Some((expr, None))
                             }
                             "plain" => body = Some((v.clone(), Some("text/plain"))),
+                            // `render body:` sends its value as it is: no
+                            // escape and no layout, as `plain:`, under the
+                            // response's default type unless the call names
+                            // one (an explicit `content_type:` wins below).
+                            // Taken after the loop: Rails picks it before
+                            // `plain:`, `html:` and a template, in any order.
+                            "body" => body_option = Some(v.clone()),
                             // Inline `render json: <expr>` — the body is
                             // the JSON encoding of the value. Encoding
                             // happens at runtime (JSON.generate for typed
@@ -567,6 +575,49 @@ pub(super) fn rewrite_render_to_views(
                             "format" => {}
                             _ => rest.push((k.clone(), v.clone())),
                         }
+                    }
+                    // A renderer (`json:`) runs before Rails reads `body:`,
+                    // so beside one the body is not sent. The value is
+                    // still evaluated, so one that is not a plain read
+                    // keeps the call as written.
+                    let json_given = entries.iter().any(|(key, _)| matches!(&*key.node,
+                        ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "json"));
+                    if json_given && body_option.as_ref().is_some_and(|v| !plain_render_value(v)) {
+                        return None;
+                    }
+                    // Beside `json:` and another mode the winner turns on
+                    // how `json:` and that mode are ordered (#2660), which
+                    // this does not model: the call stays as written.
+                    if json_given
+                        && body_option.is_some()
+                        && entries.iter().any(|(key, _)| matches!(&*key.node,
+                            ExprNode::Lit { value: Literal::Sym { value } }
+                                if matches!(value.as_str(), "plain" | "html" | "template" | "action")))
+                    {
+                        return None;
+                    }
+                    let body_option = body_option.filter(|_| !json_given);
+                    let body_wins = body_option.is_some();
+                    if let Some(v) = body_option {
+                        // The modes it wins over are not sent either, but
+                        // their values are evaluated: one that is not a
+                        // plain read keeps the call as written.
+                        if entries.iter().any(|(key, value)| matches!(&*key.node,
+                            ExprNode::Lit { value: Literal::Sym { value: k } }
+                                if matches!(k.as_str(), "plain" | "html" | "template" | "action"))
+                            && !plain_render_value(value))
+                        {
+                            return None;
+                        }
+                        // Rails sends the body as a String (`nil` is "",
+                        // 123 is "123"); only a String is sent as it is,
+                        // anything else keeps the call as written.
+                        if !string_render_body(&v) {
+                            return None;
+                        }
+                        body = Some((v, Some("text/plain")));
+                        name = None;
+                        dynamic_template = None;
                     }
                     if entries.iter().any(|(key, _)| matches!(&*key.node,
                         ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "json"))
@@ -644,6 +695,29 @@ pub(super) fn rewrite_render_to_views(
                             ));
                         }
                         let Some((body_expr, tagged_content_type)) = body else { return None };
+                        // `render_to_string(body: x)` is `x`: Rails sends
+                        // a body as it is and leaves the response alone.
+                        if to_string && body_wins {
+                            // Rails applies `status:` and the other options
+                            // to the response even here, which the bare
+                            // body does not say: only a body with no other
+                            // option than `layout:` is answered here.
+                            if rest.iter().any(|(key, _)| !matches!(&*key.node,
+                                ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "layout"))
+                            {
+                                return None;
+                            }
+                            // Rails evaluates `layout:` and selects any
+                            // layout it names (`true` raises without one),
+                            // which the bare body drops: only `false` and
+                            // `nil` are dropped.
+                            if rest.iter().any(|(_, value)| !matches!(&*value.node,
+                                ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil }))
+                            {
+                                return None;
+                            }
+                            return Some(body_expr);
+                        }
                         rest.retain(|(k, v)| {
                             let is_layout_false = matches!(
                                 &*k.node,
@@ -1083,6 +1157,29 @@ pub(super) fn subclass_template_hook_name(stem: &str) -> Symbol {
 
 /// A String-literal expression (for the action_name/controller_name
 /// view args passed from the controller).
+/// A render option's value whose evaluation can be skipped: a literal, a
+/// variable, constant or `self` read, or a String, Array or Hash built
+/// from those. Anything else may do something when Ruby evaluates it.
+/// A `body:` value that is a String as written: typed `String`, a String
+/// literal, or an interpolation.
+fn string_render_body(e: &Expr) -> bool {
+    matches!(e.ty.as_ref(), Some(Ty::Str))
+        || matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. })
+}
+
+fn plain_render_value(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::SelfRef => true,
+        ExprNode::StringInterp { parts } => parts.iter().all(|part| match part {
+            crate::expr::InterpPart::Expr { expr } => plain_render_value(expr),
+            _ => true,
+        }),
+        ExprNode::Array { elements, .. } => elements.iter().all(plain_render_value),
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| plain_render_value(k) && plain_render_value(v)),
+        _ => false,
+    }
+}
+
 fn str_lit(span: Span, s: &str) -> Expr {
     Expr::new(span, ExprNode::Lit { value: Literal::Str { value: s.to_string() } })
 }

@@ -8,7 +8,7 @@ module ActionDispatch
     def initialize: (String text) -> void
     def string: () -> String
     def rewind: () -> Integer
-    def read: () -> String
+    def read: (?Integer? length) -> String?
     def size: () -> Integer
     def length: () -> Integer
     def eof?: () -> bool

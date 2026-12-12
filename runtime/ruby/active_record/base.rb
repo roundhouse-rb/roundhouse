@@ -1495,6 +1495,7 @@ module ActiveRecord
     def before_destroy;    end
     def after_destroy;     end
     def after_commit;      end
+    def after_rollback;    end
     def after_create_commit;  end
     def after_update_commit;  end
     def after_destroy_commit; end

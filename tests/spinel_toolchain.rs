@@ -312,6 +312,10 @@ mod action_dispatch_request_put;
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
 mod action_mailer_smtp_app;
+#[path = "spinel_toolchain/after_rollback.rs"]
+mod after_rollback;
+#[path = "support/after_rollback_app.rs"]
+mod after_rollback_app;
 #[path = "spinel_toolchain/db_migrate.rs"]
 mod db_migrate;
 #[path = "spinel_toolchain/strong_params.rs"]

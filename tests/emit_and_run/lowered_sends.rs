@@ -44,6 +44,8 @@ fn app() -> emit_and_run::Overlay {
             "class NoteMailer < ApplicationMailer\n  def ping(to)\n    mail(to: to, subject: \"ping\")\n  end\nend\n",
         )
         .write("app/views/note_mailer/ping.text.erb", "ping\n")
+        // As `rails new` writes it: a test run collects its mails, where the framework's default would send them.
+        .write("config/environments/test.rb", "Rails.application.configure do\n  config.action_mailer.delivery_method = :test\nend\n")
         .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :notes, only: :index\nend\n")
         .write(
             "db/schema.rb",

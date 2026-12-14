@@ -151,29 +151,9 @@ pub(crate) fn qualify(
             shadowed,
             id_segments,
         );
-        let suffix = Expr::new(
-            e.span,
-            ExprNode::Send {
-                recv: Some(crate::lower::controller_to_library::rewrites::const_path(
-                    &["RouteHelpers"],
-                    e.span,
-                )),
-                method: Symbol::from("query_suffix"),
-                args: vec![splat],
-                block: None,
-                parenthesized: true,
-            },
-        );
-        Some(Expr::new(
-            e.span,
-            ExprNode::Send {
-                recv: Some(call),
-                method: Symbol::from("+"),
-                args: vec![suffix],
-                block: None,
-                parenthesized: false,
-            },
-        ))
+        let anchor = crate::lower::controller_to_library::rewrites::route_helper_query_splat_anchor(&args[i])
+            .map(|a| qualify(a, answered, shadowed, id_segments));
+        Some(crate::lower::controller_to_library::rewrites::query_suffix_after(call, splat, anchor, e.span))
     })
 }
 

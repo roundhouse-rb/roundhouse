@@ -22,6 +22,10 @@ enum I18nHost {
         return name
     }
 
+    static func localeSymbol(_ name: String) -> String {
+        name
+    }
+
     static func configName() -> String {
         config.value
     }

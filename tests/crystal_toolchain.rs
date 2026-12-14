@@ -236,6 +236,51 @@ puts "locales passed"
     assert!(run.status.success() && stdout.contains("locales passed"), "{stdout}\n{}", String::from_utf8_lossy(&run.stderr));
 }
 
+/// Every pooled production connection answers as Rails' SQLite adapter configures
+/// its own (`DEFAULT_PRAGMAS`): WAL journal, `synchronous` NORMAL. SQLite's
+/// defaults (a rollback journal, FULL) cost every committed write an fsync of the
+/// database and one of its journal.
+#[test]
+#[ignore]
+fn real_blog_production_db_opens_in_wal_with_synchronous_normal() {
+    let (emitted, errors) =
+        emit_and_run::real_blog().emit(roundhouse::project::BuildTarget::Crystal);
+    assert!(errors.is_empty(), "{errors:?}");
+    shards_install(&emitted);
+    std::fs::write(
+        emitted.join("pragma_probe.cr"),
+        r##"require "./src/app"
+path = "storage/pragma_probe.sqlite3"
+["", "-wal", "-shm", "-journal"].each { |s| File.delete(path + s) if File.exists?(path + s) }
+# The file a server boots on: it exists already, in the rollback journal, with its tables (so the
+# opener skips the schema), and the opener alone can turn it to WAL.
+DB.open("sqlite3://#{path}") { |seed| seed.exec "CREATE TABLE seeded (id INTEGER PRIMARY KEY)" }
+Roundhouse::Db.open_production_db(path, "")
+db = Roundhouse::Db.conn
+def pragmas(c)
+  {c.scalar("PRAGMA journal_mode").to_s, c.scalar("PRAGMA synchronous").as(Int64)}
+end
+# A nested checkout holds each connection while it takes the next: three connections answer.
+seen = db.using_connection { |a| db.using_connection { |b| db.using_connection { |c| [pragmas(a), pragmas(b), pragmas(c)] } } }
+raise "journal_mode/synchronous: #{seen.inspect}" unless seen == [{"wal", 1_i64}] * 3
+puts "pragmas passed"
+"##,
+    )
+    .unwrap();
+    let run = Command::new("crystal")
+        .args(["run", "pragma_probe.cr"])
+        .current_dir(&emitted)
+        .env("CRYSTAL_CACHE_DIR", emitted.join(".crystal-cache"))
+        .output()
+        .expect("run crystal");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && stdout.contains("pragmas passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 #[test]
 #[ignore]
 fn real_blog_record_slice_runs() {

@@ -386,7 +386,7 @@ module ActionDispatch
         return nil unless format_ok
       end
       params = {}
-      params["format"] = format unless format.empty?
+      params["format"] = format unless format.empty? || format_suffix_taken(pattern_parts, path_parts, format)
       i = 0
       while i < pattern_parts.length
         pp = pattern_parts[i]
@@ -401,12 +401,22 @@ module ActionDispatch
           return nil if !span_pattern.empty? && !segment_pattern_match(span_pattern, glob_rest(path_parts, i, i + extra + 1))
           params[pp[1..]] = glob_rest(path_parts, i, i + extra + 1)
         elsif pp.start_with?(":")
-          name = pp[1..]
           # `seg = ap.to_s` (not `digits_only(ap)` directly): some strict
           # emitters track a bare array-index local as nilable and coerce
           # it wrongly at a non-nilable call arg; routing the segment
           # through `to_s` first hands `digits_only` a definite String.
           seg = ap.to_s
+          # Not part of the name: Rails' segment never holds a dot, so `:id.json` is `id` and a `.json` the path ends in, or the extension the router peeled.
+          ext = param_suffix(pp[1..].to_s)
+          # Not `name = pp[1..]` cut down in place: Rust binds that slice as a `&str`, which the shorter String cannot replace.
+          name = param_name(pp[1..].to_s, ext)
+          unless ext.empty?
+            if seg.end_with?("." + ext) && seg.length > ext.length + 1
+              seg = seg[0, seg.length - ext.length - 1].to_s
+            elsif format != ext || i != pattern_parts.length - 1
+              return nil
+            end
+          end
           if int_constrained(int_params, name) && !digits_only(seg)
             return nil
           end
@@ -417,7 +427,11 @@ module ActionDispatch
           if !pattern_for_name.empty? && !segment_pattern_match(pattern_for_name, seg)
             return nil
           end
-          params[name] = ap
+          if ext.empty?
+            params[name] = ap
+          else
+            params[name] = ap.to_s[0, seg.length].to_s
+          end
         elsif pp != ap
           # A literal PREFIX before the `:name` in the same segment —
           # lobsters' `/~:username` and `/@:username`. Rails binds the
@@ -740,6 +754,31 @@ module ActionDispatch
     # Where the `:` of a prefixed param segment (`~:username`) sits —
     # the prefix's length; -1 when the segment has none. Its own method
     # for the same one-`while`-per-method reason as `glob_rest`.
+    # A param's name without the literal after it (`id` of `id.json`).
+    def self.param_name(name, ext)
+      return name if ext.empty?
+      name[0, name.length - ext.length - 1].to_s
+    end
+
+    # The literal after a param's name (`json` of `:id.json`); "" when it has none.
+    def self.param_suffix(name)
+      i = 0
+      while i < name.length
+        return name[i + 1, name.length].to_s if name[i, 1].to_s == "."
+        i += 1
+      end
+      +""
+    end
+
+    # Does the last segment's `:name.ext` take the peeled extension as its literal, so it is no `format`? Not when the
+    # path still ends in the literal itself (`/pics/bea.png.png`): the extension is then the format.
+    def self.format_suffix_taken(pattern_parts, path_parts, format)
+      return false if pattern_parts.length == 0 || path_parts.length == 0
+      part = pattern_parts[pattern_parts.length - 1].to_s
+      return false unless part.start_with?(":") && param_suffix(part) == format
+      !path_parts[path_parts.length - 1].to_s.end_with?("." + format)
+    end
+
     def self.param_prefix_length(segment)
       i = 0
       while i < segment.length

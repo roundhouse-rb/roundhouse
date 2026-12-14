@@ -104,7 +104,7 @@ pub(super) fn column_writer_with(
                 }
             }
         }
-        pairs.push(JsonPair { key: column.name.clone(), value: PairValue::Reader(column.name.clone()), cond: None });
+        pairs.push(JsonPair { key: column.name.clone(), value: PairValue::Reader(column.name.clone()), cond: None, only: false });
     }
     for name in &opts.methods {
         let ty = match info.instance_methods.get(name) {
@@ -116,7 +116,7 @@ pub(super) fn column_writer_with(
             return Err("a `methods:` value is not a JSON scalar");
         }
         // Not a `Reader`: that reads a column, which Python spells as an attribute, where a `methods:` name is called.
-        pairs.push(JsonPair { key: name.clone(), value: PairValue::Computed(super::as_json_writer::self_call(name.as_str())), cond: None });
+        pairs.push(JsonPair { key: name.clone(), value: PairValue::Computed(super::as_json_writer::self_call(name.as_str())), cond: None, only: false });
     }
     let mut writer = writer_method(&model.name, &pairs, Some(table), &[])?;
     writer.name = crate::ident::Symbol::from(opts.method_name());

@@ -51,30 +51,6 @@ pub(crate) fn call_contracts(app: &App) -> Contracts {
     )
 }
 
-#[allow(dead_code)]
-pub fn apply_controller_class_render(app: &mut App) {
-    let contracts = call_contracts(app);
-    if contracts.is_empty() {
-        return;
-    }
-    let none = crate::det::HashSet::default();
-    super::for_each_hook_body(app, &mut |e| rewrite(e, &contracts, &none));
-    for tm in &mut app.test_modules {
-        let builders = attachment_builders(&tm.helpers);
-        if let Some(setup) = &mut tm.setup {
-            rewrite(setup, &contracts, &attachment_locals(setup, &builders));
-        }
-        for t in &mut tm.tests {
-            let locals = attachment_locals(&t.body, &builders);
-            rewrite(&mut t.body, &contracts, &locals);
-        }
-        for m in &mut tm.helpers {
-            let locals = attachment_locals(&m.body, &builders);
-            rewrite(&mut m.body, &contracts, &locals);
-        }
-    }
-}
-
 /// The test class's helpers that hand back attachments, split into the
 /// ones returning ONE and the ones returning an Array of them.
 ///
@@ -167,11 +143,6 @@ pub(crate) fn attachment_locals(body: &Expr, builders: &Builders) -> crate::det:
     }
     walk(body, builders, &mut out);
     out
-}
-
-fn rewrite(expr: &mut Expr, contracts: &Contracts, attachment_locals: &crate::det::HashSet<Symbol>) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, contracts, attachment_locals));
-    rewrite_node(expr, contracts, attachment_locals);
 }
 
 pub(crate) type Contracts = crate::det::HashMap<

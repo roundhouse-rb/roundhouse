@@ -260,6 +260,10 @@ pub struct ClassInfo {
     /// (`lower::default_scope`): a query on it must not be folded to SQL
     /// at transpile time, which would read the rows the scope hides.
     pub default_scoped: bool,
+    /// The columns a `serialize … coder:` reads and writes through its coder (`lower::serialize`): a `where` on one
+    /// compares what the coder dumps, which SQL composed here from the literal would not, so it stays on the
+    /// runtime Relation.
+    pub coded_columns: crate::det::HashSet<Symbol>,
     /// Instance-state shape (columns + attr_accessor).
     pub attributes: Row,
     /// Attributes of `attributes` that the app's own `def` replaces. A
@@ -600,6 +604,8 @@ pub struct BodyTyper<'a> {
     relation_params: Option<&'a crate::analyze::relation_params::RelationParams>,
     /// What the app stores under each session key (`session_keys`).
     session_key_types: Option<&'a HashMap<String, Ty>>,
+    /// [`crate::app::App::ractor_lowered`]: no `Ractor` call is read as written.
+    ractor_lowered: bool,
     /// Methods whose value is an ActiveSupport inquirer (see
     /// [`crate::analyze::inquiry`]); empty for the bare constructor,
     /// which the runtime-source typer and tests use.
@@ -860,6 +866,7 @@ impl<'a> BodyTyper<'a> {
             predicate_bodies: None,
             relation_params: None,
             session_key_types: None,
+            ractor_lowered: false,
             inquirers: None,
             i18n: None,
             helper_modules: None,
@@ -1049,6 +1056,11 @@ impl<'a> BodyTyper<'a> {
 
     pub(super) fn with_session_key_types(mut self, keys: &'a HashMap<String, Ty>) -> Self {
         self.session_key_types = Some(keys);
+        self
+    }
+
+    pub(super) fn with_ractor_lowered(mut self, lowered: bool) -> Self {
+        self.ractor_lowered = lowered;
         self
     }
 
@@ -1974,7 +1986,7 @@ impl<'a> BodyTyper<'a> {
         let fallbacks = [method.clone(), Symbol::from("method_missing"), Symbol::from("respond_to_missing?")];
         let mut current = Some(of.clone());
         for _ in 0..32 {
-            let Some(id) = current else { return !crate::emit::audit::OBJECT_METHODS.contains(&method.as_str()) };
+            let Some(id) = current else { return !crate::ruby_core::instance_methods::object_reaches_with_stdlib(method.as_str()) };
             let Some(cls) = self.classes().get(&id) else { return false };
             if fallbacks.iter().any(|m| cls.class_methods.contains_key(m) || cls.source_class_methods.contains(m))
                 || cls.unknown_class_side_hook
@@ -2199,7 +2211,44 @@ impl<'a> BodyTyper<'a> {
         }
     }
 
+    /// `Ractor.make_shareable(value)` is `value`, frozen. In `define_method`'s
+    /// block slot, `Ractor.shareable_proc { … }` is its block, typed as the
+    /// method body the plain block is. Every other use of `Ractor` is the
+    /// unsupported constant it was (docs/data/ruby-and-erb.md), as is either
+    /// call `lower::ractor_shareable` left behind for a target without `Ractor`.
+    fn ractor_written(&self, expr: &mut Expr, ctx: &Ctx) -> Option<Ty> {
+        if self.ractor_lowered {
+            return None;
+        }
+        let ractor = || Ty::Class { id: crate::ident::ClassId(Symbol::from("Ractor")), args: vec![].into() };
+        if crate::expr::ractor_make_shareable_value(expr).is_some() {
+            let ExprNode::Send { recv: Some(r), args, .. } = &mut *expr.node else { return None };
+            r.ty = Some(ractor());
+            return Some(self.analyze_expr(&mut args[0], ctx));
+        }
+        let ExprNode::Send { method, block: Some(wrapper), .. } = &mut *expr.node else { return None };
+        if method.as_str() != "define_method" || crate::expr::ractor_shareable_proc_block(wrapper).is_none() {
+            return None;
+        }
+        let ExprNode::Send { recv: Some(r), block: inner, .. } = &mut *wrapper.node else { return None };
+        r.ty = Some(ractor());
+        let lambda = inner.take().expect("checked above");
+        let wrapper = std::mem::replace(wrapper, lambda);
+        let ty = self.compute(expr, ctx);
+        // Back in its wrapper. `compute` replaces a node only in its `Const` arm and never takes a call's block,
+        // so the call still holds the lambda, whatever the source.
+        let ExprNode::Send { block: Some(slot), .. } = &mut *expr.node else { unreachable!() };
+        let lambda = std::mem::replace(slot, wrapper);
+        slot.ty = lambda.ty.clone();
+        let ExprNode::Send { block: inner, .. } = &mut *slot.node else { unreachable!() };
+        *inner = Some(lambda);
+        Some(ty)
+    }
+
     fn compute(&self, expr: &mut Expr, ctx: &Ctx) -> Ty {
+        if let Some(ty) = self.ractor_written(expr, ctx) {
+            return ty;
+        }
         let expr_span = expr.span;
         let upload_array_fields = if matches!(&*expr.node, ExprNode::Send { method, .. } if method.as_str() == "expect") {
             ctx.self_ty.as_ref().and_then(|ty| match ty {
@@ -3239,6 +3288,14 @@ impl<'a> BodyTyper<'a> {
                 for a in args.iter_mut() {
                     self.analyze_expr(a, ctx);
                 }
+                // Rails' Set, typed only as `presence_in`'s list, which `lower::presence_in` answers whole
+                // (`I18n.available_presence`): read anywhere else, the Set has no runtime and stays a failed dispatch.
+                if method.as_str() == "presence_in" && block.is_none() && recv.is_some()
+                    && let [set] = args.as_mut_slice()
+                    && crate::lower::presence_in::is_available_locales_set(set)
+                {
+                    set.ty = Some(Ty::Class { id: ClassId(Symbol::from("Set")), args: vec![].into() });
+                }
                 if let Some(params) = self.relation_params {
                     for (i, a) in args.iter_mut().enumerate() {
                         a.decisions &= !crate::expr::RELATION_ARGUMENT;
@@ -3694,6 +3751,9 @@ impl<'a> BodyTyper<'a> {
                 if let Some(t) = recv.as_ref().and_then(|recv| send::literal_array_extreme_ty(recv, method, args, block.is_some())) {
                     return t;
                 }
+                if let Some(t) = send::uri_extract_block_ty(recv_ty.as_ref(), method, block.as_ref()) {
+                    return t;
+                }
                 if let Some(t) = self.relation_extreme_ty(
                     recv.as_ref(),
                     recv_ty.as_ref(),
@@ -4030,7 +4090,7 @@ impl<'a> BodyTyper<'a> {
                 if translate && let Some(resolved) = crate::lower::i18n_translate::resolves(
                     catalog, recv.as_ref(), method.as_str(), args, block.as_ref(), site,
                 ) {
-                    if let Err(reason) = resolved {
+                    if let Err(reason) = &resolved {
                         if crate::expr::ExprCold::diagnostic(&expr.cold).is_none() {
                             crate::expr::ExprCold::set_diagnostic(&mut expr.cold, Some(crate::diagnostic::DiagnosticKind::Unsupported {
                                 target: None,
@@ -4038,6 +4098,10 @@ impl<'a> BodyTyper<'a> {
                                 detail: format!("`{method}` cannot be resolved from the app's locale: {reason}"),
                             }));
                         }
+                    }
+                    // Not a String where the lowering answers the catalog's value (`I18n.translate_any`).
+                    if crate::lower::i18n_translate::lowers_to_translate_any(catalog, recv.as_ref(), method.as_str(), args, block.as_ref(), site) {
+                        return Ty::Untyped;
                     }
                     return Ty::Str;
                 }
@@ -4307,13 +4371,16 @@ impl<'a> BodyTyper<'a> {
                         _ if matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped))
                             && recv.as_ref().is_some_and(|r| rooted_in_refused_constant(r)) => None,
                         // Grounded, so not a gap: `presence_in(<Array[String]>)` is
-                        // `ActiveSupport.presence_in` (lower::presence_in), and a
+                        // `ActiveSupport.presence_in` (lower::presence_in), as
+                        // `presence_in(I18n.config.available_locales_set)` is
+                        // `I18n.available_presence`, and a
                         // zero-arg `to_query` on a Hash, or on a receiver inference
                         // could not type, is `ActiveSupport.to_query` (lower::symbolize_keys).
-                        // A list inference cannot prove is an Array[String], or a
-                        // `to_query(key)` (the Object/Array/nil form), still refuse.
-                        _ if method.as_str() == "presence_in" && args.len() == 1 && block.is_none()
-                            && (is_string_array(args[0].ty.as_ref()) || is_symbol_array(args[0].ty.as_ref())) => None,
+                        // A list inference cannot prove is an Array[String], an
+                        // implicit-self `presence_in(list)` the rewrite has no value
+                        // for, or a `to_query(key)` (the Object/Array/nil form), still refuse.
+                        _ if method.as_str() == "presence_in" && recv.is_some() && args.len() == 1 && block.is_none()
+                            && crate::lower::presence_in::grounded_list(&args[0]) => None,
                         _ if method.as_str() == "to_query" && args.is_empty() && block.is_none()
                             && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped | Ty::Hash { .. })) => None,
                         _ if matches!(method.as_str(), "to_query" | "instance_values" | "acts_like?" | "presence_in" | "as_json" | "with_options" | "pretty_inspect") => Some("Object extension"),
@@ -6720,6 +6787,22 @@ mod tests {
             let mut expr = send(None, "Array", vec![nil_lit()]);
             assert_eq!(BodyTyper::new(&classes).analyze_expr(&mut expr, &ctx), ret);
         }
+    }
+
+    #[test]
+    fn ractor_make_shareable_is_its_value_unless_the_target_lowered_it() {
+        // A call `lower::ractor_shareable` left behind reads as written: its `Ractor` is reported.
+        let call = || synth(ExprNode::Send {
+            recv: Some(synth(ExprNode::Const { path: vec![Symbol::from("Ractor")] })),
+            method: Symbol::from("make_shareable"),
+            args: vec![synth(ExprNode::Lit { value: Literal::Int { value: 1 } })],
+            block: None,
+            parenthesized: true,
+        });
+        let mut expr = call();
+        assert_eq!(BodyTyper::new(&empty_classes()).analyze_expr(&mut expr, &Ctx::default()), Ty::Int);
+        let mut expr = call();
+        assert_ne!(BodyTyper::new(&empty_classes()).with_ractor_lowered(true).analyze_expr(&mut expr, &Ctx::default()), Ty::Int);
     }
 
     #[test]
@@ -9354,16 +9437,6 @@ pub(super) const RUBY_TOP_LEVEL: &[&str] = &[
     "Socket", "StringIO", "Struct", "Tempfile", "Thread", "Time", "Timeout", "URI", "YAML",
     "Zlib",
 ];
-
-/// `Array[String]` — what `ActiveSupport.presence_in(value, list)` declares for its list.
-fn is_string_array(ty: Option<&Ty>) -> bool {
-    matches!(ty, Some(Ty::Array { elem }) if **elem == Ty::Str)
-}
-
-/// `Array[Symbol]` — what `ActiveSupport.symbol_presence_in(value, list)` declares for its list.
-fn is_symbol_array(ty: Option<&Ty>) -> bool {
-    matches!(ty, Some(Ty::Array { elem }) if **elem == Ty::Sym)
-}
 
 /// A value the program drops: the expression itself and, through an `if`'s
 /// branches and a sequence's last statement, the one that would have

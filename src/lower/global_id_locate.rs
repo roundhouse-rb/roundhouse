@@ -46,7 +46,6 @@
 //! authorization path in each — the divergence class
 //! `scripts/campfire-cable-walk` exists to catch.
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 use std::collections::BTreeSet;
@@ -56,22 +55,6 @@ use std::collections::BTreeSet;
 /// is defined under, and nothing else should answer to a rewrite that
 /// redirects a database read.
 const RECEIVER: [&str; 2] = ["GlobalID", "Locator"];
-
-pub fn apply_global_id_locate_lowering(app: &mut App) {
-    let mut models: BTreeSet<Symbol> = BTreeSet::new();
-    let mut signed_models: BTreeSet<Symbol> = BTreeSet::new();
-    super::for_each_hook_body(app, &mut |expr| rewrite(expr, &mut models, &mut signed_models));
-    for view in &mut app.views {
-        rewrite(&mut view.body, &mut models, &mut signed_models);
-    }
-    app.global_id_locate_models.extend(models);
-    app.global_id_locate_signed_models.extend(signed_models);
-}
-
-fn rewrite(expr: &mut Expr, models: &mut BTreeSet<Symbol>, signed: &mut BTreeSet<Symbol>) {
-    expr.node.for_each_child_mut(&mut |child| rewrite(child, models, signed));
-    rewrite_node(expr, models, signed);
-}
 
 pub(crate) fn rewrite_node(
     expr: &mut Expr,

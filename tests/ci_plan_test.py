@@ -1331,7 +1331,9 @@ class Routing(unittest.TestCase):
             for suffix in (".rs", ".rb", "_runtime.rb"):
                 with self.subTest(suite=suite, suffix=suffix):
                     plan = ci.select(["tests/" + suite + suffix])
-                    self.assertEqual(plan["spinel_tests"], [suite])
+                    # Not the values suite alone for its gate: on Spinel it runs in param_binds' native_gates_spinel.
+                    own = ["param_binds", suite] if suite + suffix == "param_binds_values.rb" else [suite]
+                    self.assertEqual(plan["spinel_tests"], own)
                     self.assertIn("spinel-framework", plan["jobs"])
 
     def test_statement_stats_drivers_select_the_native_harness(self):
@@ -2087,6 +2089,31 @@ class Results(unittest.TestCase):
             cpu = {r["name"]: r["cpu"] for r in map(json.loads, out.read_text().splitlines())}
             self.assertEqual({k: round(v) for k, v in cpu.items()}, {"a": 150, "b": 50, "c": 0})
             self.assertLess(cpu["c"], 1)
+
+    def test_run_tests_runs_a_test_that_failed_beside_a_shared_build_again_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "bundle"
+            bundle.mkdir()
+            (bundle / "seconds.json").write_text('{"b": 30}')
+            (bundle / "cpu.json").write_text('{"cpu": 60}')
+            out = Path(tmp) / "records.jsonl"
+            env = {**os.environ, "RH_SPINEL_BUNDLE": str(bundle), "CI_SPINEL_TIMINGS_OUT": str(out)}
+            # b fails only beside the shared build; c fails alone too.
+            run = subprocess.run(
+                ["python3", spec.origin, "run-tests", "--kind", "toolchain", "--parallel", "2",
+                 "--", "sh", "-c", '[ "$1" != c ] && { [ -z "$RH_SPINEL_BUNDLE" ] || [ "$1" != b ]; }', "sh"],
+                input="a\nb\nc\n", capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("2 failed beside a shared build; each runs again alone", run.stdout)
+            self.assertIn("2 passed, 1 failed", run.stdout)
+            self.assertIn("::error::c failed", run.stdout)
+            self.assertNotIn("::error::b failed", run.stdout)
+            # The recovered record carries b's share of the shared build, which its failed record did not keep.
+            recovered = [r for r in map(json.loads, out.read_text().splitlines()) if r["name"] == "b" and r["ok"]]
+            self.assertEqual(len(recovered), 1)
+            self.assertGreaterEqual(recovered[0]["seconds"], 30)
+            self.assertGreaterEqual(recovered[0]["cpu"], 60)
 
     def test_cpu_of_writes_the_commands_cpu_seconds_with_its_children(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -58,6 +58,14 @@ pub(super) struct Locals(HashMap<String, Value>);
 impl Locals {
     /// Record `statement` when it is a local write; `true` when it was.
     pub(super) fn record(&mut self, statement: &Node<'_>, file: &str) -> bool {
+        // Not kept for `x += …` / `||=` / `&&=`: the binding no longer holds what was evaluated, and the statement goes on to the caller.
+        let rewritten = statement.as_local_variable_operator_write_node().map(|w| w.name())
+            .or_else(|| statement.as_local_variable_or_write_node().map(|w| w.name()))
+            .or_else(|| statement.as_local_variable_and_write_node().map(|w| w.name()));
+        if let Some(name) = rewritten {
+            self.0.remove(constant_id_str(&name));
+            return false;
+        }
         let Some(write) = statement.as_local_variable_write_node() else { return false };
         let name = constant_id_str(&write.name()).to_string();
         match eval(&write.value(), file, &self.0) {
@@ -81,38 +89,7 @@ pub(super) fn glob_autoloads(
     locals: &Locals,
     list_dir: &dyn Fn(&Path) -> Vec<(String, bool)>,
 ) -> Option<Vec<(String, String)>> {
-    let call = statement.as_call_node()?;
-    if constant_id_str(&call.name()) != "each" || call.arguments().is_some() {
-        return None;
-    }
-    let glob = call.receiver()?.as_call_node()?;
-    let on_dir = glob.receiver().is_some_and(|r| r.as_constant_read_node().is_some_and(|c| constant_id_str(&c.name()) == "Dir"));
-    if !on_dir || !matches!(constant_id_str(&glob.name()), "[]" | "glob") || glob.block().is_some() {
-        return None;
-    }
-    let args: Vec<Node<'_>> = glob.arguments()?.arguments().iter().collect();
-    let [pattern] = args.as_slice() else { return None };
-    let Value::Str(pattern) = eval(pattern, file, &locals.0)? else { return None };
-    let pattern = cleanpath(&pattern);
-    if !pattern.starts_with('/') || !supported(&pattern) {
-        return None;
-    }
-    // The walk stays under the file's own directory, inside the gem,
-    // where its source tree filters symlinks; a pattern whose fixed
-    // base leaves it (`__FILE__ + "/../../.."`) is not this shape.
-    let own = cleanpath(&dirname(file));
-    let base = fixed_base(&pattern);
-    if !(base == own || base.starts_with(&format!("{}/", own.trim_end_matches('/')))) {
-        return None;
-    }
-    let block = call.block()?.as_block_node()?;
-    let param = block_param(&block)?;
-    let body: Vec<Node<'_>> = block.body().map(flatten_statements).unwrap_or_default();
-    let mut matches: Vec<String> = listing(&pattern, list_dir).into_iter().filter(|f| glob_matches(&pattern, f)).collect();
-    matches.sort_by(|a, b| a.split('/').cmp(b.split('/')));
-    if matches.is_empty() {
-        return None;
-    }
+    let (matches, param, body) = each_over_glob(statement, file, locals, list_dir)?;
     let mut autoloads = Vec::new();
     for path in matches {
         let mut scope = locals.0.clone();
@@ -133,6 +110,101 @@ pub(super) fn glob_autoloads(
         }
     }
     Some(autoloads)
+}
+
+pub(super) fn glob_requires(
+    statement: &Node<'_>,
+    file: &str,
+    locals: &Locals,
+    list_dir: &dyn Fn(&Path) -> Vec<(String, bool)>,
+) -> Option<Vec<String>> {
+    let (matches, param, body) = each_over_glob(statement, file, locals, list_dir)?;
+    let [only] = body.as_slice() else { return None };
+    let call = only.as_call_node()?;
+    let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
+    let [arg] = args.as_slice() else { return None };
+    let reads_param = arg.as_local_variable_read_node().is_some_and(|r| constant_id_str(&r.name()) == param);
+    (call.receiver().is_none() && constant_id_str(&call.name()) == "require" && call.block().is_none() && reads_param)
+        .then_some(matches)
+}
+
+pub(crate) fn i18n_load_path_files(text: &str, file: &str, list_dir: &dyn Fn(&Path) -> Vec<(String, bool)>) -> Vec<String> {
+    let parsed = ruby_prism::parse(text.as_bytes());
+    let Some(program) = parsed.node().as_program_node() else { return Vec::new() };
+    let mut locals = Locals::default();
+    let mut out = Vec::new();
+    for statement in flatten_statements(program.statements().as_node()) {
+        if locals.record(&statement, file) {
+            continue;
+        }
+        let added: Vec<Node<'_>> = if let Some(write) = statement.as_call_operator_write_node() {
+            let on_i18n = write.receiver().is_some_and(|r| r.as_constant_read_node().is_some_and(|c| constant_id_str(&c.name()) == "I18n"));
+            if !(on_i18n && constant_id_str(&write.read_name()) == "load_path" && constant_id_str(&write.binary_operator()) == "+") {
+                continue;
+            }
+            vec![write.value()]
+        } else if let Some(call) = statement.as_call_node() {
+            let on_load_path = call.receiver().and_then(|r| r.as_call_node()).is_some_and(|r| {
+                constant_id_str(&r.name()) == "load_path"
+                    && r.receiver().is_some_and(|i| i.as_constant_read_node().is_some_and(|c| constant_id_str(&c.name()) == "I18n"))
+            });
+            if !on_load_path || !matches!(constant_id_str(&call.name()), "concat" | "<<" | "push") {
+                continue;
+            }
+            call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default()
+        } else {
+            continue;
+        };
+        for value in added {
+            if let Some(files) = globbed(&value, file, &locals, list_dir) {
+                out.extend(files);
+            }
+        }
+    }
+    out
+}
+
+fn globbed(node: &Node<'_>, file: &str, locals: &Locals, list_dir: &dyn Fn(&Path) -> Vec<(String, bool)>) -> Option<Vec<String>> {
+    let glob = node.as_call_node()?;
+    let on_dir = glob.receiver().is_some_and(|r| r.as_constant_read_node().is_some_and(|c| constant_id_str(&c.name()) == "Dir"));
+    if !on_dir || !matches!(constant_id_str(&glob.name()), "[]" | "glob") || glob.block().is_some() {
+        return None;
+    }
+    let args: Vec<Node<'_>> = glob.arguments()?.arguments().iter().collect();
+    let [pattern] = args.as_slice() else { return None };
+    let Value::Str(pattern) = eval(pattern, file, &locals.0)? else { return None };
+    let pattern = cleanpath(&pattern);
+    if !pattern.starts_with('/') || !supported(&pattern) {
+        return None;
+    }
+    let own = cleanpath(&dirname(file));
+    let base = fixed_base(&pattern);
+    if !(base == own || base.starts_with(&format!("{}/", own.trim_end_matches('/')))) {
+        return None;
+    }
+    let mut matches: Vec<String> = listing(&pattern, list_dir).into_iter().filter(|f| glob_matches(&pattern, f)).collect();
+    matches.sort_by(|a, b| a.split('/').cmp(b.split('/')));
+    Some(matches)
+}
+
+fn each_over_glob<'pr>(
+    statement: &Node<'pr>,
+    file: &str,
+    locals: &Locals,
+    list_dir: &dyn Fn(&Path) -> Vec<(String, bool)>,
+) -> Option<(Vec<String>, String, Vec<Node<'pr>>)> {
+    let call = statement.as_call_node()?;
+    if constant_id_str(&call.name()) != "each" || call.arguments().is_some() {
+        return None;
+    }
+    let matches = globbed(&call.receiver()?, file, locals, list_dir)?;
+    let block = call.block()?.as_block_node()?;
+    let param = block_param(&block)?;
+    let body: Vec<Node<'pr>> = block.body().map(flatten_statements).unwrap_or_default();
+    if matches.is_empty() {
+        return None;
+    }
+    Some((matches, param, body))
 }
 
 /// The pattern's literal directory: its segments before the first
@@ -463,7 +535,7 @@ mod tests {
     use std::cell::RefCell;
     use std::path::Path;
 
-    use super::{Locals, glob_autoloads};
+    use super::{Locals, glob_autoloads, glob_requires, i18n_load_path_files};
 
     const FILE: &str = "/app/vendor/gems/pay/lib/pay/gateways.rb";
 
@@ -502,5 +574,63 @@ mod tests {
             run("Dir[File.dirname(__FILE__) + \"/../../**/*.rb\"].each { |f| autoload(File.basename(f, \".rb\").camelize, f) }");
         assert_eq!(found, None);
         assert!(listed.is_empty(), "{listed:?}");
+    }
+
+    const ENTRY: &str = "/gems/faker/lib/faker.rb";
+
+    fn faker_dir(dir: &Path) -> Vec<(String, bool)> {
+        match dir.display().to_string().as_str() {
+            "/gems/faker/lib/faker" => vec![("default".into(), true), ("version.rb".into(), false)],
+            "/gems/faker/lib/faker/default" => vec![("lorem.rb".into(), false), ("internet.rb".into(), false)],
+            "/gems/faker/lib/locales" => vec![("en".into(), true), ("ja.yml".into(), false)],
+            "/gems/faker/lib/locales/en" => vec![("lorem.yml".into(), false), ("README.md".into(), false)],
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_glob_require_requires_each_match_in_dir_order() {
+        let source = "mydir = __dir__\nDir.glob(File.join(mydir, 'faker', '/**/*.rb')).each { |file| require file }\n";
+        let parsed = ruby_prism::parse(source.as_bytes());
+        let statements: Vec<_> = parsed.node().as_program_node().unwrap().statements().body().iter().collect();
+        let mut locals = Locals::default();
+        assert!(locals.record(&statements[0], ENTRY));
+        let found = glob_requires(&statements[1], ENTRY, &locals, &faker_dir);
+        assert_eq!(
+            found,
+            Some(vec![
+                "/gems/faker/lib/faker/default/internet.rb".to_string(),
+                "/gems/faker/lib/faker/default/lorem.rb".to_string(),
+                "/gems/faker/lib/faker/version.rb".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_rewritten_local_no_longer_names_its_first_value() {
+        let source = "mydir = __dir__\nmydir += '/other'\nDir.glob(File.join(mydir, 'faker', '/**/*.rb')).each { |file| require file }\n";
+        let parsed = ruby_prism::parse(source.as_bytes());
+        let statements: Vec<_> = parsed.node().as_program_node().unwrap().statements().body().iter().collect();
+        let mut locals = Locals::default();
+        assert!(locals.record(&statements[0], ENTRY));
+        assert!(!locals.record(&statements[1], ENTRY));
+        assert_eq!(glob_requires(&statements[2], ENTRY, &locals, &faker_dir), None);
+    }
+
+    #[test]
+    fn a_glob_whose_block_does_more_than_require_is_not_a_glob_require() {
+        let source = "Dir.glob(File.join(__dir__, 'faker', '**/*.rb')).each { |file| puts file }\n";
+        let parsed = ruby_prism::parse(source.as_bytes());
+        let statement = parsed.node().as_program_node().unwrap().statements().body().iter().next().unwrap();
+        assert_eq!(glob_requires(&statement, ENTRY, &Locals::default(), &faker_dir), None);
+    }
+
+    #[test]
+    fn an_entry_files_load_path_glob_names_its_locale_files() {
+        let source = "mydir = __dir__\nI18n.load_path += Dir[File.join(mydir, 'locales', '**/*.yml')]\n";
+        assert_eq!(
+            i18n_load_path_files(source, ENTRY, &faker_dir),
+            vec!["/gems/faker/lib/locales/en/lorem.yml".to_string(), "/gems/faker/lib/locales/ja.yml".to_string()]
+        );
     }
 }

@@ -176,6 +176,8 @@ module ActiveRecord
     def self._string_primary_key: () -> bool
     def self._friendly_slug_column: () -> String
     def self._friendly_history: () -> bool
+    def self.schema_attribute_api_names: () -> Array[Symbol]
+    def _attribute_api_read: (Symbol name) -> untyped
     def self.schema_columns: () -> Array[Symbol]
     def self.schema_time_columns: () -> Array[Symbol]
     def self.schema_date_columns: () -> Array[Symbol]
@@ -184,6 +186,7 @@ module ActiveRecord
     def self.schema_enum_columns: () -> Array[Symbol]
     def self.schema_coded_columns: () -> Array[Symbol]
     def self._coded_where_value: (String col, untyped value) -> String?
+    def self._coded_forces_equality: (String col, untyped value) -> bool
     def self._enum_where_value: (String _col, Integer | Float | bool | Symbol | String | nil _value) -> (Integer | String)?
     def self.instantiate: (Hash[String, untyped] _row) -> Base
 
@@ -203,17 +206,20 @@ module ActiveRecord
     def __track_saved_changes: (bool was_new) -> void
     def saved_changes: () -> Hash[String, untyped]
     def _note_hydrated: () -> void
+    def _note_reloaded: () -> void
     def attribute_previously_was: (String name) -> untyped
-    def saved_change_to_attribute?: (Symbol name) -> bool
-    def saved_change_to_attribute: (Symbol name) -> untyped
+    def saved_change_to_attribute?: (Symbol | String name) -> bool
+    def saved_change_to_attribute: (Symbol | String name) -> untyped
     def changes_to_save: () -> Hash[String, untyped]
     def changes: () -> Hash[String, untyped]
     def previous_changes: () -> Hash[String, untyped]
     def changed: () -> Array[String]
+    def changed_attributes: () -> Hash[String, untyped]
     def attribute_changed?: (String name) -> bool
     def will_save_change_to_attribute?: (Symbol | String name) -> bool
     def changed?: () -> bool
     def has_changes_to_save?: () -> bool
+    def changes_applied: () -> void
     def attribute_was: (String name) -> untyped
     def attribute_will_change!: (Symbol | String name) -> nil
     def clear_attribute_change: (String name) -> nil
@@ -254,6 +260,9 @@ module ActiveRecord
     # not leave the readers as Ty::Var when a stem other than base.rb
     # is the only harvest surface for ActiveRecord::Base.
     @persisted: bool
+    def _detach_for_dup: () -> nil
+    def _clear_key_for_dup: () -> nil
+    def _clear_for_dup: () -> nil
     @destroyed: bool
     def persisted?: () -> bool
     def new_record?: () -> bool
@@ -352,6 +361,7 @@ module ActiveRecord
     def before_destroy: () -> void
     def after_destroy: () -> void
     def after_commit: () -> void
+    def after_rollback: () -> void
     def after_create_commit: () -> void
     def after_update_commit: () -> void
     def after_destroy_commit: () -> void

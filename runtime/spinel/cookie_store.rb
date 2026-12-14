@@ -76,16 +76,12 @@ module ActionDispatch
       )
     end
 
-    # Rails' `generate_sid`: 16 random bytes as 32 hex characters.
+    # Rails' `generate_sid`: 16 random bytes as 32 hex characters, written
+    # by one `unpack1` as `SecureRandom.hex` writes them, not a `format`
+    # and an append per byte. Appended to a UTF-8 String: Rails re-encodes
+    # the hex (`sid.encode!(Encoding::UTF_8)`), and `unpack1` answers US-ASCII.
     def self.generate_sid
-      bytes = MessageDigest.secure_random_bytes(16)
-      out = +""
-      i = 0
-      while i < bytes.bytesize
-        out << format("%02x", bytes.getbyte(i))
-        i += 1
-      end
-      out
+      +"" << MessageDigest.secure_random_bytes(16).unpack1("H*")
     end
 
     # The messages the session carries in from the previous request, for

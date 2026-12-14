@@ -1,0 +1,2934 @@
+# Every cell of tests/differential_probes.rs that does not answer as CRuby on this target,
+# one per line: <kind>\t<cell>, and for `wrong` \t<the tuples it answers wrong on>.
+# Kinds: refused (an error diagnostic: the honest boundary), build, panic, wrong, unstable
+# (runs answered differently), varying (an order the target leaves undefined: a wrong or
+# unstable answer accepted, a build, panic or refusal not), dropped (CRuby answered on no
+# tuple: not tested). Rewritten by ROUNDHOUSE_PROBES_BLESS=1 on a run of the whole table;
+# a change here is a change in what this target does with Ruby.
+panic	ai:&blk(ai)#cond
+panic	ai:&blk(ai)#if-cond
+panic	ai:&blk(ai)#if-else
+panic	ai:&blk(ai)#interp
+panic	ai:&blk(ai)#return-if
+refused	ai:&blk(ai)#to_s+
+panic	ai:&blk(ai)#unless-cond
+refused	ai:Range.new.to_a(i,i)#and
+refused	ai:Range.new.to_a(i,i)#cond
+refused	ai:Range.new.to_a(i,i)#if-cond
+refused	ai:Range.new.to_a(i,i)#if-else
+refused	ai:Range.new.to_a(i,i)#interp
+refused	ai:Range.new.to_a(i,i)#local
+refused	ai:Range.new.to_a(i,i)#memo
+refused	ai:Range.new.to_a(i,i)#or
+refused	ai:Range.new.to_a(i,i)#return-if
+refused	ai:Range.new.to_a(i,i)#tail
+refused	ai:Range.new.to_a(i,i)#to_s+
+refused	ai:Range.new.to_a(i,i)#unless-cond
+refused	ai:Range.new.to_a(i,i)#||=
+refused	ai:[].push*.flatten(ai)#and
+refused	ai:[].push*.flatten(ai)#cond
+refused	ai:[].push*.flatten(ai)#if-cond
+refused	ai:[].push*.flatten(ai)#if-else
+refused	ai:[].push*.flatten(ai)#interp
+refused	ai:[].push*.flatten(ai)#local
+refused	ai:[].push*.flatten(ai)#memo
+refused	ai:[].push*.flatten(ai)#or
+refused	ai:[].push*.flatten(ai)#return-if
+refused	ai:[].push*.flatten(ai)#tail
+refused	ai:[].push*.flatten(ai)#to_s+
+refused	ai:[].push*.flatten(ai)#unless-cond
+refused	ai:[].push*.flatten(ai)#||=
+refused	ai:[].push*.map(ai)#and
+refused	ai:[].push*.map(ai)#cond
+refused	ai:[].push*.map(ai)#if-cond
+refused	ai:[].push*.map(ai)#if-else
+refused	ai:[].push*.map(ai)#interp
+refused	ai:[].push*.map(ai)#local
+refused	ai:[].push*.map(ai)#memo
+refused	ai:[].push*.map(ai)#or
+refused	ai:[].push*.map(ai)#return-if
+refused	ai:[].push*.map(ai)#tail
+refused	ai:[].push*.map(ai)#to_s+
+refused	ai:[].push*.map(ai)#unless-cond
+refused	ai:[].push*.map(ai)#||=
+refused	ai:[].push*.sort(ai)#and
+refused	ai:[].push*.sort(ai)#cond
+refused	ai:[].push*.sort(ai)#if-cond
+refused	ai:[].push*.sort(ai)#if-else
+refused	ai:[].push*.sort(ai)#interp
+refused	ai:[].push*.sort(ai)#local
+refused	ai:[].push*.sort(ai)#memo
+refused	ai:[].push*.sort(ai)#or
+refused	ai:[].push*.sort(ai)#return-if
+refused	ai:[].push*.sort(ai)#tail
+refused	ai:[].push*.sort(ai)#to_s+
+refused	ai:[].push*.sort(ai)#unless-cond
+refused	ai:[].push*.sort(ai)#||=
+refused	ai:[].push*.uniq(ai)#and
+refused	ai:[].push*.uniq(ai)#cond
+refused	ai:[].push*.uniq(ai)#if-cond
+refused	ai:[].push*.uniq(ai)#if-else
+refused	ai:[].push*.uniq(ai)#interp
+refused	ai:[].push*.uniq(ai)#local
+refused	ai:[].push*.uniq(ai)#memo
+refused	ai:[].push*.uniq(ai)#or
+refused	ai:[].push*.uniq(ai)#return-if
+refused	ai:[].push*.uniq(ai)#tail
+refused	ai:[].push*.uniq(ai)#to_s+
+refused	ai:[].push*.uniq(ai)#unless-cond
+refused	ai:[].push*.uniq(ai)#||=
+refused	ai:[].push*.unshift(ai)#and
+refused	ai:[].push*.unshift(ai)#cond
+refused	ai:[].push*.unshift(ai)#if-cond
+refused	ai:[].push*.unshift(ai)#if-else
+refused	ai:[].push*.unshift(ai)#interp
+refused	ai:[].push*.unshift(ai)#local
+refused	ai:[].push*.unshift(ai)#memo
+refused	ai:[].push*.unshift(ai)#or
+refused	ai:[].push*.unshift(ai)#return-if
+refused	ai:[].push*.unshift(ai)#tail
+refused	ai:[].push*.unshift(ai)#to_s+
+refused	ai:[].push*.unshift(ai)#unless-cond
+refused	ai:[].push*.unshift(ai)#||=
+refused	ai:[].push*<<(ai)#and
+refused	ai:[].push*<<(ai)#cond
+refused	ai:[].push*<<(ai)#if-cond
+refused	ai:[].push*<<(ai)#if-else
+refused	ai:[].push*<<(ai)#interp
+refused	ai:[].push*<<(ai)#local
+refused	ai:[].push*<<(ai)#memo
+refused	ai:[].push*<<(ai)#or
+refused	ai:[].push*<<(ai)#return-if
+refused	ai:[].push*<<(ai)#tail
+refused	ai:[].push*<<(ai)#to_s+
+refused	ai:[].push*<<(ai)#unless-cond
+refused	ai:[].push*<<(ai)#||=
+wrong	ai:[i,i](i,i)#interp	(0, 0) | (0, 7) | (0, 10) | (1, -1) | (1, 2) | (-1, 1) | (-1, -7) | (7, 0) | (7, 7) | (7, 10) | (-7, -1) | (-7, 2) | (2, 1) | (2, -7) | (10, 0) | (10, 7) | (10, 10)
+refused	ai:[i,i](i,i)#to_s+
+wrong	ai:[ni,ni].compact(ni,ni)#interp	(nil, nil) | (nil, 0) | (nil, 5) | (nil, -3) | (0, nil) | (0, 0) | (0, 5) | (0, -3) | (5, nil) | (5, 0) | (5, 5) | (5, -3) | (-3, nil) | (-3, 0) | (-3, 5) | (-3, -3)
+refused	ai:[ni,ni].compact(ni,ni)#to_s+
+wrong	ai:[ni,ni].uniq(ni,ni)#interp	(nil, nil) | (nil, 0) | (nil, 5) | (nil, -3) | (0, nil) | (0, 0) | (0, 5) | (0, -3) | (5, nil) | (5, 0) | (5, 5) | (5, -3) | (-3, nil) | (-3, 0) | (-3, 5) | (-3, -3)
+refused	ai:[ni,ni].uniq(ni,ni)#to_s+
+wrong	ai:ai+ai(ai,ai)#interp	([], []) | ([], [0]) | ([], [10, 9, -1]) | ([3, -7, 10, 2], [3, -7, 10, 2]) | ([3, -7, 10, 2], [1, 1, 2]) | ([0], []) | ([0], [0]) | ([0], [10, 9, -1]) | ([1, 1, 2], [3, -7, 10, 2]) | ([1, 1, 2], [1, 1, 2]) | ([10, 9, -1], []) | ([10, 9, -1], [0]) | ([10, 9, -1], [10, 9, -1])
+refused	ai:ai+ai(ai,ai)#to_s+
+wrong	ai:ai.drop(1)(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	ai:ai.drop(1)(ai)#to_s+
+refused	ai:ai.each_slice(ai)#and
+refused	ai:ai.each_slice(ai)#cond
+refused	ai:ai.each_slice(ai)#if-cond
+refused	ai:ai.each_slice(ai)#if-else
+refused	ai:ai.each_slice(ai)#interp
+refused	ai:ai.each_slice(ai)#local
+refused	ai:ai.each_slice(ai)#memo
+refused	ai:ai.each_slice(ai)#or
+refused	ai:ai.each_slice(ai)#return-if
+refused	ai:ai.each_slice(ai)#tail
+refused	ai:ai.each_slice(ai)#to_s+
+refused	ai:ai.each_slice(ai)#unless-cond
+refused	ai:ai.each_slice(ai)#||=
+refused	ai:ai.each_with_index.map(ai)#and
+refused	ai:ai.each_with_index.map(ai)#cond
+refused	ai:ai.each_with_index.map(ai)#if-cond
+refused	ai:ai.each_with_index.map(ai)#if-else
+refused	ai:ai.each_with_index.map(ai)#interp
+refused	ai:ai.each_with_index.map(ai)#local
+refused	ai:ai.each_with_index.map(ai)#memo
+refused	ai:ai.each_with_index.map(ai)#or
+refused	ai:ai.each_with_index.map(ai)#return-if
+refused	ai:ai.each_with_index.map(ai)#tail
+refused	ai:ai.each_with_index.map(ai)#to_s+
+refused	ai:ai.each_with_index.map(ai)#unless-cond
+refused	ai:ai.each_with_index.map(ai)#||=
+wrong	ai:ai.first(2)(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	ai:ai.first(2)(ai)#to_s+
+wrong	ai:ai.map(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	ai:ai.map(ai)#to_s+
+wrong	ai:ai.reject(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	ai:ai.reject(ai)#to_s+
+wrong	ai:ai.select(&)(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	ai:ai.select(&)(ai)#to_s+
+wrong	ai:ai.select(ai,i)#interp	([], 0) | ([], -1) | ([], -7) | ([], 10) | ([3, -7, 10, 2], 1) | ([3, -7, 10, 2], 7) | ([3, -7, 10, 2], 2) | ([0], 0) | ([0], -1) | ([0], -7) | ([0], 10) | ([1, 1, 2], 1) | ([1, 1, 2], 7) | ([1, 1, 2], 2) | ([10, 9, -1], 0) | ([10, 9, -1], -1) | ([10, 9, -1], -7) | ([10, 9, -1], 10)
+refused	ai:ai.select(ai,i)#to_s+
+wrong	ai:ai.sort(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	ai:ai.sort(ai)#to_s+
+wrong	ai:ai.sort.reverse(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	ai:ai.sort.reverse(ai)#to_s+
+wrong	ai:ai.sort_by(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	ai:ai.sort_by(ai)#to_s+
+refused	ai:ai.take_while(ai)#and
+refused	ai:ai.take_while(ai)#cond
+refused	ai:ai.take_while(ai)#if-cond
+refused	ai:ai.take_while(ai)#if-else
+refused	ai:ai.take_while(ai)#interp
+refused	ai:ai.take_while(ai)#local
+refused	ai:ai.take_while(ai)#memo
+refused	ai:ai.take_while(ai)#or
+refused	ai:ai.take_while(ai)#return-if
+refused	ai:ai.take_while(ai)#tail
+refused	ai:ai.take_while(ai)#to_s+
+refused	ai:ai.take_while(ai)#unless-cond
+refused	ai:ai.take_while(ai)#||=
+wrong	ai:ai.uniq(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	ai:ai.uniq(ai)#to_s+
+wrong	ai:ai[0..1](ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	ai:ai[0..1](ai)#to_s+
+refused	ai:ai[1,2](ai)#and
+refused	ai:ai[1,2](ai)#cond
+refused	ai:ai[1,2](ai)#if-cond
+refused	ai:ai[1,2](ai)#if-else
+refused	ai:ai[1,2](ai)#interp
+refused	ai:ai[1,2](ai)#local
+refused	ai:ai[1,2](ai)#memo
+refused	ai:ai[1,2](ai)#or
+refused	ai:ai[1,2](ai)#return-if
+refused	ai:ai[1,2](ai)#tail
+refused	ai:ai[1,2](ai)#to_s+
+refused	ai:ai[1,2](ai)#unless-cond
+refused	ai:ai[1,2](ai)#||=
+wrong	ai:as.map(&:length)(as)#interp	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+refused	ai:as.map(&:length)(as)#to_s+
+wrong	ai:h.values(h)#interp	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+refused	ai:h.values(h)#to_s+
+wrong	ai:next-in-map(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	ai:next-in-map(ai)#to_s+
+refused	ai:push(*ai)(ai)#and
+refused	ai:push(*ai)(ai)#cond
+refused	ai:push(*ai)(ai)#if-cond
+refused	ai:push(*ai)(ai)#if-else
+refused	ai:push(*ai)(ai)#interp
+refused	ai:push(*ai)(ai)#local
+refused	ai:push(*ai)(ai)#memo
+refused	ai:push(*ai)(ai)#or
+refused	ai:push(*ai)(ai)#return-if
+refused	ai:push(*ai)(ai)#tail
+refused	ai:push(*ai)(ai)#to_s+
+refused	ai:push(*ai)(ai)#unless-cond
+refused	ai:push(*ai)(ai)#||=
+panic	ai:{}.merge!.values(h)#and
+panic	ai:{}.merge!.values(h)#cond
+panic	ai:{}.merge!.values(h)#if-cond
+panic	ai:{}.merge!.values(h)#if-else
+panic	ai:{}.merge!.values(h)#interp
+panic	ai:{}.merge!.values(h)#local
+panic	ai:{}.merge!.values(h)#memo
+panic	ai:{}.merge!.values(h)#or
+panic	ai:{}.merge!.values(h)#return-if
+panic	ai:{}.merge!.values(h)#tail
+refused	ai:{}.merge!.values(h)#to_s+
+panic	ai:{}.merge!.values(h)#unless-cond
+panic	ai:{}.merge!.values(h)#||=
+wrong	as:Array.new(i)#if-else	(0, true) | (1, true) | (-1, true) | (7, true) | (-7, true) | (2, true) | (10, true)
+wrong	as:Array.new(i)#interp	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	as:Array.new(i)#local	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	as:Array.new(i)#memo	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	as:Array.new(i)#or	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	as:Array.new(i)#return-if	(0, true) | (1, true) | (-1, true) | (7, true) | (-7, true) | (2, true) | (10, true)
+wrong	as:Array.new(i)#tail	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+refused	as:Array.new(i)#to_s+
+wrong	as:Array.new(i)#||=	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	as:[ns,ns].compact(ns,ns)#interp	(nil, nil) | (nil, "q") | (nil, "  ") | ("", "") | ("", "0") | ("q", nil) | ("q", "q") | ("q", "  ") | ("0", "") | ("0", "0") | ("  ", nil) | ("  ", "q") | ("  ", "  ")
+refused	as:[ns,ns].compact(ns,ns)#to_s+
+wrong	as:[ns,ns].compact_blank(ns,ns)#interp	(nil, nil) | (nil, "q") | (nil, "  ") | ("", "") | ("", "0") | ("q", nil) | ("q", "q") | ("q", "  ") | ("0", "") | ("0", "0") | ("  ", nil) | ("  ", "q") | ("  ", "  ")
+refused	as:[ns,ns].compact_blank(ns,ns)#to_s+
+wrong	as:[s,s](s,s)#interp	("", "") | ("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "") | (" ", "aB") | (" ", " ")
+refused	as:[s,s](s,s)#to_s+
+wrong	as:[sy,sy].map(sy)#interp	(:a) | (:b) | (:c)
+refused	as:[sy,sy].map(sy)#to_s+
+wrong	as:ai.map(&:to_s)(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	as:ai.map(&:to_s)(ai)#to_s+
+wrong	as:as+as(as)#interp	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+refused	as:as+as(as)#to_s+
+wrong	as:as.compact_blank(as)#interp	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+refused	as:as.compact_blank(as)#to_s+
+wrong	as:as.map(&:upcase)(as)#interp	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+refused	as:as.map(&:upcase)(as)#to_s+
+wrong	as:as.reject(&)(as)#interp	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+refused	as:as.reject(&)(as)#to_s+
+wrong	as:as.sort(as)#interp	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+refused	as:as.sort(as)#to_s+
+wrong	as:as.uniq(as)#interp	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+refused	as:as.uniq(as)#to_s+
+wrong	as:as|as(as)#interp	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+refused	as:as|as(as)#to_s+
+wrong	as:h.keys(h)#interp	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+refused	as:h.keys(h)#to_s+
+wrong	as:range-endless(as)#interp	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+refused	as:range-endless(as)#to_s+
+wrong	as:s.chars(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+refused	as:s.chars(s)#to_s+
+refused	as:s.scan(s)#and
+refused	as:s.scan(s)#cond
+refused	as:s.scan(s)#if-cond
+refused	as:s.scan(s)#if-else
+refused	as:s.scan(s)#interp
+refused	as:s.scan(s)#local
+refused	as:s.scan(s)#memo
+refused	as:s.scan(s)#or
+refused	as:s.scan(s)#return-if
+refused	as:s.scan(s)#tail
+refused	as:s.scan(s)#to_s+
+refused	as:s.scan(s)#unless-cond
+refused	as:s.scan(s)#||=
+wrong	as:s.split( )(s)#if-else	(" ", true)
+wrong	as:s.split( )(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	as:s.split( )(s)#local	(" ")
+wrong	as:s.split( )(s)#or	(" ")
+wrong	as:s.split( )(s)#return-if	(" ", true)
+wrong	as:s.split( )(s)#tail	(" ")
+refused	as:s.split( )(s)#to_s+
+wrong	as:s.split( )(s)#||=	(" ")
+wrong	as:s.split(,)(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+refused	as:s.split(,)(s)#to_s+
+wrong	as:s.split(s)#if-else	(" ", true)
+wrong	as:s.split(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	as:s.split(s)#local	(" ")
+wrong	as:s.split(s)#or	(" ")
+wrong	as:s.split(s)#return-if	(" ", true)
+wrong	as:s.split(s)#tail	(" ")
+refused	as:s.split(s)#to_s+
+wrong	as:s.split(s)#||=	(" ")
+panic	b:(Time|nil)!=Time(i,b)#and
+panic	b:(Time|nil)!=Time(i,b)#cond
+panic	b:(Time|nil)!=Time(i,b)#if-cond
+panic	b:(Time|nil)!=Time(i,b)#if-else
+panic	b:(Time|nil)!=Time(i,b)#interp
+panic	b:(Time|nil)!=Time(i,b)#local
+panic	b:(Time|nil)!=Time(i,b)#memo
+panic	b:(Time|nil)!=Time(i,b)#or
+panic	b:(Time|nil)!=Time(i,b)#return-if
+panic	b:(Time|nil)!=Time(i,b)#tail
+panic	b:(Time|nil)!=Time(i,b)#to_s+
+panic	b:(Time|nil)!=Time(i,b)#unless-cond
+panic	b:(Time|nil)!=Time(i,b)#||=
+panic	b:(Time|nil).present?(i,b)#and
+panic	b:(Time|nil).present?(i,b)#cond
+panic	b:(Time|nil).present?(i,b)#if-cond
+panic	b:(Time|nil).present?(i,b)#if-else
+panic	b:(Time|nil).present?(i,b)#interp
+panic	b:(Time|nil).present?(i,b)#local
+panic	b:(Time|nil).present?(i,b)#memo
+panic	b:(Time|nil).present?(i,b)#or
+panic	b:(Time|nil).present?(i,b)#return-if
+panic	b:(Time|nil).present?(i,b)#tail
+panic	b:(Time|nil).present?(i,b)#to_s+
+panic	b:(Time|nil).present?(i,b)#unless-cond
+panic	b:(Time|nil).present?(i,b)#||=
+refused	b:(Time|nil)<Time(i,b)#and
+refused	b:(Time|nil)<Time(i,b)#cond
+refused	b:(Time|nil)<Time(i,b)#if-cond
+refused	b:(Time|nil)<Time(i,b)#if-else
+refused	b:(Time|nil)<Time(i,b)#interp
+refused	b:(Time|nil)<Time(i,b)#local
+refused	b:(Time|nil)<Time(i,b)#memo
+refused	b:(Time|nil)<Time(i,b)#or
+refused	b:(Time|nil)<Time(i,b)#return-if
+refused	b:(Time|nil)<Time(i,b)#tail
+refused	b:(Time|nil)<Time(i,b)#to_s+
+refused	b:(Time|nil)<Time(i,b)#unless-cond
+refused	b:(Time|nil)<Time(i,b)#||=
+refused	b:(Time|nil)>=Time(i,b)#and
+refused	b:(Time|nil)>=Time(i,b)#cond
+refused	b:(Time|nil)>=Time(i,b)#if-cond
+refused	b:(Time|nil)>=Time(i,b)#if-else
+refused	b:(Time|nil)>=Time(i,b)#interp
+refused	b:(Time|nil)>=Time(i,b)#local
+refused	b:(Time|nil)>=Time(i,b)#memo
+refused	b:(Time|nil)>=Time(i,b)#or
+refused	b:(Time|nil)>=Time(i,b)#return-if
+refused	b:(Time|nil)>=Time(i,b)#tail
+refused	b:(Time|nil)>=Time(i,b)#to_s+
+refused	b:(Time|nil)>=Time(i,b)#unless-cond
+refused	b:(Time|nil)>=Time(i,b)#||=
+refused	b:(Time|nil)>Time(i,b)#and
+refused	b:(Time|nil)>Time(i,b)#cond
+refused	b:(Time|nil)>Time(i,b)#if-cond
+refused	b:(Time|nil)>Time(i,b)#if-else
+refused	b:(Time|nil)>Time(i,b)#interp
+refused	b:(Time|nil)>Time(i,b)#local
+refused	b:(Time|nil)>Time(i,b)#memo
+refused	b:(Time|nil)>Time(i,b)#or
+refused	b:(Time|nil)>Time(i,b)#return-if
+refused	b:(Time|nil)>Time(i,b)#tail
+refused	b:(Time|nil)>Time(i,b)#to_s+
+refused	b:(Time|nil)>Time(i,b)#unless-cond
+refused	b:(Time|nil)>Time(i,b)#||=
+panic	b:(b?as:nil).clone.present?(b,as)#and
+panic	b:(b?as:nil).clone.present?(b,as)#cond
+panic	b:(b?as:nil).clone.present?(b,as)#if-cond
+panic	b:(b?as:nil).clone.present?(b,as)#if-else
+panic	b:(b?as:nil).clone.present?(b,as)#interp
+panic	b:(b?as:nil).clone.present?(b,as)#local
+panic	b:(b?as:nil).clone.present?(b,as)#memo
+panic	b:(b?as:nil).clone.present?(b,as)#or
+panic	b:(b?as:nil).clone.present?(b,as)#return-if
+panic	b:(b?as:nil).clone.present?(b,as)#tail
+panic	b:(b?as:nil).clone.present?(b,as)#to_s+
+panic	b:(b?as:nil).clone.present?(b,as)#unless-cond
+panic	b:(b?as:nil).clone.present?(b,as)#||=
+panic	b:(b?as:nil).dup.present?(b,as)#and
+panic	b:(b?as:nil).dup.present?(b,as)#cond
+panic	b:(b?as:nil).dup.present?(b,as)#if-cond
+panic	b:(b?as:nil).dup.present?(b,as)#if-else
+panic	b:(b?as:nil).dup.present?(b,as)#interp
+panic	b:(b?as:nil).dup.present?(b,as)#local
+panic	b:(b?as:nil).dup.present?(b,as)#memo
+panic	b:(b?as:nil).dup.present?(b,as)#or
+panic	b:(b?as:nil).dup.present?(b,as)#return-if
+panic	b:(b?as:nil).dup.present?(b,as)#tail
+panic	b:(b?as:nil).dup.present?(b,as)#to_s+
+panic	b:(b?as:nil).dup.present?(b,as)#unless-cond
+panic	b:(b?as:nil).dup.present?(b,as)#||=
+panic	b:Time>=Time(i,i)#and
+panic	b:Time>=Time(i,i)#cond
+panic	b:Time>=Time(i,i)#if-cond
+panic	b:Time>=Time(i,i)#if-else
+panic	b:Time>=Time(i,i)#interp
+panic	b:Time>=Time(i,i)#local
+panic	b:Time>=Time(i,i)#memo
+panic	b:Time>=Time(i,i)#or
+panic	b:Time>=Time(i,i)#return-if
+panic	b:Time>=Time(i,i)#tail
+panic	b:Time>=Time(i,i)#to_s+
+panic	b:Time>=Time(i,i)#unless-cond
+panic	b:Time>=Time(i,i)#||=
+panic	b:Time>Time(i,i)#and
+panic	b:Time>Time(i,i)#cond
+panic	b:Time>Time(i,i)#if-cond
+panic	b:Time>Time(i,i)#if-else
+panic	b:Time>Time(i,i)#interp
+panic	b:Time>Time(i,i)#local
+panic	b:Time>Time(i,i)#memo
+panic	b:Time>Time(i,i)#or
+panic	b:Time>Time(i,i)#return-if
+panic	b:Time>Time(i,i)#tail
+panic	b:Time>Time(i,i)#to_s+
+panic	b:Time>Time(i,i)#unless-cond
+panic	b:Time>Time(i,i)#||=
+refused	b:[].push*.any?(ai)#and
+refused	b:[].push*.any?(ai)#cond
+refused	b:[].push*.any?(ai)#if-cond
+refused	b:[].push*.any?(ai)#if-else
+refused	b:[].push*.any?(ai)#interp
+refused	b:[].push*.any?(ai)#local
+refused	b:[].push*.any?(ai)#memo
+refused	b:[].push*.any?(ai)#or
+refused	b:[].push*.any?(ai)#return-if
+refused	b:[].push*.any?(ai)#tail
+refused	b:[].push*.any?(ai)#to_s+
+refused	b:[].push*.any?(ai)#unless-cond
+refused	b:[].push*.any?(ai)#||=
+refused	b:[].push*.empty?(ai)#and
+refused	b:[].push*.empty?(ai)#cond
+refused	b:[].push*.empty?(ai)#if-cond
+refused	b:[].push*.empty?(ai)#if-else
+refused	b:[].push*.empty?(ai)#interp
+refused	b:[].push*.empty?(ai)#local
+refused	b:[].push*.empty?(ai)#memo
+refused	b:[].push*.empty?(ai)#or
+refused	b:[].push*.empty?(ai)#return-if
+refused	b:[].push*.empty?(ai)#tail
+refused	b:[].push*.empty?(ai)#to_s+
+refused	b:[].push*.empty?(ai)#unless-cond
+refused	b:[].push*.empty?(ai)#||=
+wrong	b:f<Date::JULIAN(f)#and	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f<Date::JULIAN(f)#cond	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f<Date::JULIAN(f)#if-cond	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f<Date::JULIAN(f)#if-else	(0.0, true) | (1.5, true) | (-2.5, true) | (2.5, true) | (3.0, true) | (0.1, true) | (1.0e20, true)
+wrong	b:f<Date::JULIAN(f)#interp	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f<Date::JULIAN(f)#local	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f<Date::JULIAN(f)#memo	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f<Date::JULIAN(f)#return-if	(0.0, true) | (1.5, true) | (-2.5, true) | (2.5, true) | (3.0, true) | (0.1, true) | (1.0e20, true)
+wrong	b:f<Date::JULIAN(f)#tail	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f<Date::JULIAN(f)#to_s+	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f<Date::JULIAN(f)#unless-cond	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f>Date::GREGORIAN(f)#and	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f>Date::GREGORIAN(f)#cond	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f>Date::GREGORIAN(f)#if-cond	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f>Date::GREGORIAN(f)#if-else	(0.0, true) | (1.5, true) | (-2.5, true) | (2.5, true) | (3.0, true) | (0.1, true) | (1.0e20, true)
+wrong	b:f>Date::GREGORIAN(f)#interp	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f>Date::GREGORIAN(f)#local	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f>Date::GREGORIAN(f)#memo	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f>Date::GREGORIAN(f)#return-if	(0.0, true) | (1.5, true) | (-2.5, true) | (2.5, true) | (3.0, true) | (0.1, true) | (1.0e20, true)
+wrong	b:f>Date::GREGORIAN(f)#tail	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f>Date::GREGORIAN(f)#to_s+	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	b:f>Date::GREGORIAN(f)#unless-cond	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+panic	b:h.content_for?(sy)#and
+panic	b:h.content_for?(sy)#cond
+panic	b:h.content_for?(sy)#if-cond
+panic	b:h.content_for?(sy)#if-else
+panic	b:h.content_for?(sy)#interp
+panic	b:h.content_for?(sy)#local
+panic	b:h.content_for?(sy)#memo
+panic	b:h.content_for?(sy)#or
+panic	b:h.content_for?(sy)#return-if
+panic	b:h.content_for?(sy)#tail
+panic	b:h.content_for?(sy)#to_s+
+panic	b:h.content_for?(sy)#unless-cond
+panic	b:h.content_for?(sy)#||=
+wrong	b:h==h(h,h)#and	({}, {}) | ({ "a" => 1 }, { "a" => 1 }) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 })
+wrong	b:h==h(h,h)#cond	({}, {}) | ({ "a" => 1 }, { "a" => 1 }) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 })
+wrong	b:h==h(h,h)#if-cond	({}, {}) | ({ "a" => 1 }, { "a" => 1 }) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 })
+wrong	b:h==h(h,h)#if-else	({}, {}, true) | ({ "a" => 1 }, { "a" => 1 }, true) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 }, true)
+wrong	b:h==h(h,h)#interp	({}, {}) | ({ "a" => 1 }, { "a" => 1 }) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 })
+wrong	b:h==h(h,h)#local	({}, {}) | ({ "a" => 1 }, { "a" => 1 }) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 })
+wrong	b:h==h(h,h)#memo	({}, {}) | ({}, { "a" => 1 }) | ({}, { "b" => 0, "a" => -2 }) | ({ "a" => 1 }, {}) | ({ "a" => 1 }, { "a" => 1 }) | ({ "a" => 1 }, { "b" => 0, "a" => -2 }) | ({ "b" => 0, "a" => -2 }, {}) | ({ "b" => 0, "a" => -2 }, { "a" => 1 }) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 })
+wrong	b:h==h(h,h)#return-if	({}, {}, true) | ({ "a" => 1 }, { "a" => 1 }, true) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 }, true)
+wrong	b:h==h(h,h)#tail	({}, {}) | ({ "a" => 1 }, { "a" => 1 }) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 })
+wrong	b:h==h(h,h)#to_s+	({}, {}) | ({ "a" => 1 }, { "a" => 1 }) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 })
+wrong	b:h==h(h,h)#unless-cond	({}, {}) | ({ "a" => 1 }, { "a" => 1 }) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 })
+refused	b:s.ends_with?2(s,s)#and
+refused	b:s.ends_with?2(s,s)#cond
+refused	b:s.ends_with?2(s,s)#if-cond
+refused	b:s.ends_with?2(s,s)#if-else
+refused	b:s.ends_with?2(s,s)#interp
+refused	b:s.ends_with?2(s,s)#local
+refused	b:s.ends_with?2(s,s)#memo
+refused	b:s.ends_with?2(s,s)#or
+refused	b:s.ends_with?2(s,s)#return-if
+refused	b:s.ends_with?2(s,s)#tail
+refused	b:s.ends_with?2(s,s)#to_s+
+refused	b:s.ends_with?2(s,s)#unless-cond
+refused	b:s.ends_with?2(s,s)#||=
+refused	f:Float(i)(i)#and
+refused	f:Float(i)(i)#cond
+refused	f:Float(i)(i)#if-cond
+refused	f:Float(i)(i)#if-else
+refused	f:Float(i)(i)#interp
+refused	f:Float(i)(i)#local
+refused	f:Float(i)(i)#memo
+refused	f:Float(i)(i)#or
+refused	f:Float(i)(i)#return-if
+refused	f:Float(i)(i)#tail
+refused	f:Float(i)(i)#to_s+
+refused	f:Float(i)(i)#unless-cond
+refused	f:Float(i)(i)#||=
+wrong	f:Math.sqrt(i)#interp	(0) | (1) | (-1)
+wrong	f:Math.sqrt(i)#to_s+	(0) | (1) | (-1)
+panic	f:Time.to_f(i)#and
+panic	f:Time.to_f(i)#cond
+panic	f:Time.to_f(i)#if-cond
+panic	f:Time.to_f(i)#if-else
+panic	f:Time.to_f(i)#interp
+panic	f:Time.to_f(i)#local
+panic	f:Time.to_f(i)#memo
+panic	f:Time.to_f(i)#or
+panic	f:Time.to_f(i)#return-if
+panic	f:Time.to_f(i)#tail
+panic	f:Time.to_f(i)#to_s+
+panic	f:Time.to_f(i)#unless-cond
+panic	f:Time.to_f(i)#||=
+wrong	f:[f,f].min(f)#interp	(0.0)
+wrong	f:[f,f].min(f)#to_s+	(0.0)
+wrong	f:b?f:f(b,f,f)#interp	(true, 0.0, 0.0) | (true, 0.0, 0.1) | (true, 3.0, -2.5) | (true, 1.0e20, 2.5) | (false, 0.0, 1.0e20) | (false, 1.5, 3.0) | (false, 2.5, 0.0) | (false, 0.1, 1.0e20) | (false, 1.0e20, 3.0)
+wrong	f:b?f:f(b,f,f)#to_s+	(true, 0.0, 0.0) | (true, 0.0, 0.1) | (true, 3.0, -2.5) | (true, 1.0e20, 2.5) | (false, 0.0, 1.0e20) | (false, 1.5, 3.0) | (false, 2.5, 0.0) | (false, 0.1, 1.0e20) | (false, 1.0e20, 3.0)
+wrong	f:f*Math::PI(f)#interp	(0.0) | (1.0e20)
+wrong	f:f*Math::PI(f)#to_s+	(0.0) | (1.0e20)
+wrong	f:f+Math::E(f)#interp	(1.0e20)
+wrong	f:f+Math::E(f)#to_s+	(1.0e20)
+wrong	f:f+f(f,f)#interp	(0.0, 0.0) | (0.0, 1.0e20) | (1.5, -2.5) | (-2.5, 1.5) | (2.5, 2.5) | (2.5, 1.0e20) | (1.0e20, 0.0) | (1.0e20, 2.5) | (1.0e20, 1.0e20)
+wrong	f:f+f(f,f)#to_s+	(0.0, 0.0) | (0.0, 1.0e20) | (1.5, -2.5) | (-2.5, 1.5) | (2.5, 2.5) | (2.5, 1.0e20) | (1.0e20, 0.0) | (1.0e20, 2.5) | (1.0e20, 1.0e20)
+wrong	f:f-f(f,f)#interp	(0.0, 0.0) | (0.0, 1.0e20) | (1.5, -2.5) | (-2.5, 1.5) | (2.5, 2.5) | (2.5, 1.0e20) | (1.0e20, 0.0) | (1.0e20, 2.5) | (1.0e20, 1.0e20)
+wrong	f:f-f(f,f)#to_s+	(0.0, 0.0) | (0.0, 1.0e20) | (1.5, -2.5) | (-2.5, 1.5) | (2.5, 2.5) | (2.5, 1.0e20) | (1.0e20, 0.0) | (1.0e20, 2.5) | (1.0e20, 1.0e20)
+wrong	f:f.abs(f)#interp	(0.0) | (3.0) | (1.0e20)
+wrong	f:f.abs(f)#to_s+	(0.0) | (3.0) | (1.0e20)
+refused	f:f.round(1)(f)#and
+refused	f:f.round(1)(f)#cond
+refused	f:f.round(1)(f)#if-cond
+refused	f:f.round(1)(f)#if-else
+refused	f:f.round(1)(f)#interp
+refused	f:f.round(1)(f)#local
+refused	f:f.round(1)(f)#memo
+refused	f:f.round(1)(f)#or
+refused	f:f.round(1)(f)#return-if
+refused	f:f.round(1)(f)#tail
+refused	f:f.round(1)(f)#to_s+
+refused	f:f.round(1)(f)#unless-cond
+refused	f:f.round(1)(f)#||=
+wrong	f:f/2.0(f)#interp	(0.0) | (1.0e20)
+wrong	f:f/2.0(f)#to_s+	(0.0) | (1.0e20)
+wrong	f:f_mul_f(f,f)#interp	(0.0, 0.0) | (0.0, 2.5) | (0.0, 1.0e20) | (2.5, 0.0) | (2.5, 1.0e20) | (1.0e20, 0.0) | (1.0e20, 2.5) | (1.0e20, 1.0e20)
+wrong	f:f_mul_f(f,f)#to_s+	(0.0, 0.0) | (0.0, 2.5) | (0.0, 1.0e20) | (2.5, 0.0) | (2.5, 1.0e20) | (1.0e20, 0.0) | (1.0e20, 2.5) | (1.0e20, 1.0e20)
+wrong	f:i+f(i,f)#interp	(0, 0.0) | (0, 1.0e20) | (-1, 3.0) | (7, 0.0) | (7, 1.0e20) | (2, 3.0) | (10, 0.0) | (10, 1.0e20)
+wrong	f:i+f(i,f)#to_s+	(0, 0.0) | (0, 1.0e20) | (-1, 3.0) | (7, 0.0) | (7, 1.0e20) | (2, 3.0) | (10, 0.0) | (10, 1.0e20)
+wrong	f:i.to_f(i)#interp	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	f:i.to_f(i)#to_s+	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	f:i/2.0(i)#interp	(0) | (2) | (10)
+wrong	f:i/2.0(i)#to_s+	(0) | (2) | (10)
+refused	f:s.to_f(s)#and
+refused	f:s.to_f(s)#cond
+refused	f:s.to_f(s)#if-cond
+refused	f:s.to_f(s)#if-else
+refused	f:s.to_f(s)#interp
+refused	f:s.to_f(s)#local
+refused	f:s.to_f(s)#memo
+refused	f:s.to_f(s)#or
+refused	f:s.to_f(s)#return-if
+refused	f:s.to_f(s)#tail
+refused	f:s.to_f(s)#to_s+
+refused	f:s.to_f(s)#unless-cond
+refused	f:s.to_f(s)#||=
+wrong	h:**h(h)#interp	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	h:**h(h)#to_s+	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+refused	h:Hash.ruby2_keywords_hash(h)#and
+refused	h:Hash.ruby2_keywords_hash(h)#cond
+refused	h:Hash.ruby2_keywords_hash(h)#if-cond
+refused	h:Hash.ruby2_keywords_hash(h)#if-else
+refused	h:Hash.ruby2_keywords_hash(h)#interp
+refused	h:Hash.ruby2_keywords_hash(h)#local
+refused	h:Hash.ruby2_keywords_hash(h)#memo
+refused	h:Hash.ruby2_keywords_hash(h)#or
+refused	h:Hash.ruby2_keywords_hash(h)#return-if
+refused	h:Hash.ruby2_keywords_hash(h)#tail
+refused	h:Hash.ruby2_keywords_hash(h)#to_s+
+refused	h:Hash.ruby2_keywords_hash(h)#unless-cond
+refused	h:Hash.ruby2_keywords_hash(h)#||=
+refused	h:as.each_with_object(as)#and
+refused	h:as.each_with_object(as)#cond
+refused	h:as.each_with_object(as)#if-cond
+refused	h:as.each_with_object(as)#if-else
+refused	h:as.each_with_object(as)#interp
+refused	h:as.each_with_object(as)#local
+refused	h:as.each_with_object(as)#memo
+refused	h:as.each_with_object(as)#or
+refused	h:as.each_with_object(as)#return-if
+refused	h:as.each_with_object(as)#tail
+refused	h:as.each_with_object(as)#to_s+
+refused	h:as.each_with_object(as)#unless-cond
+refused	h:as.each_with_object(as)#||=
+refused	h:as.index_with(as)#and
+refused	h:as.index_with(as)#cond
+refused	h:as.index_with(as)#if-cond
+refused	h:as.index_with(as)#if-else
+refused	h:as.index_with(as)#interp
+refused	h:as.index_with(as)#local
+refused	h:as.index_with(as)#memo
+refused	h:as.index_with(as)#or
+refused	h:as.index_with(as)#return-if
+refused	h:as.index_with(as)#tail
+refused	h:as.index_with(as)#to_s+
+refused	h:as.index_with(as)#unless-cond
+refused	h:as.index_with(as)#||=
+refused	h:as.tally(as)#and
+refused	h:as.tally(as)#cond
+refused	h:as.tally(as)#if-cond
+refused	h:as.tally(as)#if-else
+refused	h:as.tally(as)#interp
+refused	h:as.tally(as)#local
+refused	h:as.tally(as)#memo
+refused	h:as.tally(as)#or
+refused	h:as.tally(as)#return-if
+refused	h:as.tally(as)#tail
+refused	h:as.tally(as)#to_s+
+refused	h:as.tally(as)#unless-cond
+refused	h:as.tally(as)#||=
+panic	h:h.except(h)#and
+panic	h:h.except(h)#cond
+panic	h:h.except(h)#if-cond
+panic	h:h.except(h)#if-else
+panic	h:h.except(h)#interp
+panic	h:h.except(h)#local
+panic	h:h.except(h)#memo
+panic	h:h.except(h)#or
+panic	h:h.except(h)#return-if
+panic	h:h.except(h)#tail
+panic	h:h.except(h)#to_s+
+panic	h:h.except(h)#unless-cond
+panic	h:h.except(h)#||=
+wrong	h:h.merge(h,h)#interp	({}, {}) | ({}, { "a" => 1 }) | ({}, { "b" => 0, "a" => -2 }) | ({ "a" => 1 }, {}) | ({ "a" => 1 }, { "a" => 1 }) | ({ "a" => 1 }, { "b" => 0, "a" => -2 }) | ({ "b" => 0, "a" => -2 }, {}) | ({ "b" => 0, "a" => -2 }, { "a" => 1 }) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 })
+wrong	h:h.merge(h,h)#to_s+	({}, {}) | ({}, { "a" => 1 }) | ({}, { "b" => 0, "a" => -2 }) | ({ "a" => 1 }, {}) | ({ "a" => 1 }, { "a" => 1 }) | ({ "a" => 1 }, { "b" => 0, "a" => -2 }) | ({ "b" => 0, "a" => -2 }, {}) | ({ "b" => 0, "a" => -2 }, { "a" => 1 }) | ({ "b" => 0, "a" => -2 }, { "b" => 0, "a" => -2 })
+panic	h:h.reject(h)#and
+panic	h:h.reject(h)#cond
+panic	h:h.reject(h)#if-cond
+panic	h:h.reject(h)#if-else
+panic	h:h.reject(h)#interp
+panic	h:h.reject(h)#local
+panic	h:h.reject(h)#memo
+panic	h:h.reject(h)#or
+panic	h:h.reject(h)#return-if
+panic	h:h.reject(h)#tail
+panic	h:h.reject(h)#to_s+
+panic	h:h.reject(h)#unless-cond
+panic	h:h.reject(h)#||=
+panic	h:h.select(h)#and
+panic	h:h.select(h)#cond
+panic	h:h.select(h)#if-cond
+panic	h:h.select(h)#if-else
+panic	h:h.select(h)#interp
+panic	h:h.select(h)#local
+panic	h:h.select(h)#memo
+panic	h:h.select(h)#or
+panic	h:h.select(h)#return-if
+panic	h:h.select(h)#tail
+panic	h:h.select(h)#to_s+
+panic	h:h.select(h)#unless-cond
+panic	h:h.select(h)#||=
+panic	h:h.slice(h)#and
+panic	h:h.slice(h)#cond
+panic	h:h.slice(h)#if-cond
+panic	h:h.slice(h)#if-else
+panic	h:h.slice(h)#interp
+panic	h:h.slice(h)#local
+panic	h:h.slice(h)#memo
+panic	h:h.slice(h)#or
+panic	h:h.slice(h)#return-if
+panic	h:h.slice(h)#tail
+panic	h:h.slice(h)#to_s+
+panic	h:h.slice(h)#unless-cond
+panic	h:h.slice(h)#||=
+panic	h:h.transform_values(h)#and
+panic	h:h.transform_values(h)#cond
+panic	h:h.transform_values(h)#if-cond
+panic	h:h.transform_values(h)#if-else
+panic	h:h.transform_values(h)#interp
+panic	h:h.transform_values(h)#local
+panic	h:h.transform_values(h)#memo
+panic	h:h.transform_values(h)#or
+panic	h:h.transform_values(h)#return-if
+panic	h:h.transform_values(h)#tail
+panic	h:h.transform_values(h)#to_s+
+panic	h:h.transform_values(h)#unless-cond
+panic	h:h.transform_values(h)#||=
+panic	h:h[k]||=(h)#cond
+panic	h:h[k]||=(h)#if-cond
+panic	h:h[k]||=(h)#if-else
+panic	h:h[k]||=(h)#interp
+panic	h:h[k]||=(h)#return-if
+wrong	h:h[k]||=(h)#to_s+	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+panic	h:h[k]||=(h)#unless-cond
+wrong	h:{a,b}(i,i)#interp	(0, 0) | (0, 7) | (0, 10) | (1, -1) | (1, 2) | (-1, 1) | (-1, -7) | (7, 0) | (7, 7) | (7, 10) | (-7, -1) | (-7, 2) | (2, 1) | (2, -7) | (10, 0) | (10, 7) | (10, 10)
+wrong	h:{a,b}(i,i)#to_s+	(0, 0) | (0, 7) | (0, 10) | (1, -1) | (1, 2) | (-1, 1) | (-1, -7) | (7, 0) | (7, 7) | (7, 10) | (-7, -1) | (-7, 2) | (2, 1) | (2, -7) | (10, 0) | (10, 7) | (10, 10)
+wrong	h:{a=>i}(i)#interp	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	h:{a=>i}(i)#to_s+	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+panic	h:{}.merge!.slice(h)#and
+panic	h:{}.merge!.slice(h)#cond
+panic	h:{}.merge!.slice(h)#if-cond
+panic	h:{}.merge!.slice(h)#if-else
+panic	h:{}.merge!.slice(h)#interp
+panic	h:{}.merge!.slice(h)#local
+panic	h:{}.merge!.slice(h)#memo
+panic	h:{}.merge!.slice(h)#or
+panic	h:{}.merge!.slice(h)#return-if
+panic	h:{}.merge!.slice(h)#tail
+panic	h:{}.merge!.slice(h)#to_s+
+panic	h:{}.merge!.slice(h)#unless-cond
+panic	h:{}.merge!.slice(h)#||=
+panic	i:(Time|nil)-i(i,b)#and
+panic	i:(Time|nil)-i(i,b)#block
+refused	i:(Time|nil)-i(i,b)#case
+panic	i:(Time|nil)-i(i,b)#cond
+panic	i:(Time|nil)-i(i,b)#each-acc
+panic	i:(Time|nil)-i(i,b)#if-cond
+panic	i:(Time|nil)-i(i,b)#if-else
+panic	i:(Time|nil)-i(i,b)#if-no-else
+panic	i:(Time|nil)-i(i,b)#interp
+panic	i:(Time|nil)-i(i,b)#local
+panic	i:(Time|nil)-i(i,b)#memo
+panic	i:(Time|nil)-i(i,b)#or
+panic	i:(Time|nil)-i(i,b)#return-if
+panic	i:(Time|nil)-i(i,b)#tail
+panic	i:(Time|nil)-i(i,b)#to_s+
+panic	i:(Time|nil)-i(i,b)#unless-cond
+panic	i:(Time|nil)-i(i,b)#||=
+refused	i:@x+=(i)#case
+panic	i:Hash.new(s)#and
+panic	i:Hash.new(s)#block
+refused	i:Hash.new(s)#case
+panic	i:Hash.new(s)#cond
+panic	i:Hash.new(s)#each-acc
+panic	i:Hash.new(s)#if-cond
+panic	i:Hash.new(s)#if-else
+panic	i:Hash.new(s)#if-no-else
+panic	i:Hash.new(s)#interp
+panic	i:Hash.new(s)#local
+panic	i:Hash.new(s)#memo
+panic	i:Hash.new(s)#or
+panic	i:Hash.new(s)#return-if
+panic	i:Hash.new(s)#tail
+panic	i:Hash.new(s)#to_s+
+panic	i:Hash.new(s)#unless-cond
+panic	i:Hash.new(s)#||=
+refused	i:Integer(i)(i)#and
+refused	i:Integer(i)(i)#block
+refused	i:Integer(i)(i)#case
+refused	i:Integer(i)(i)#cond
+refused	i:Integer(i)(i)#each-acc
+refused	i:Integer(i)(i)#if-cond
+refused	i:Integer(i)(i)#if-else
+refused	i:Integer(i)(i)#if-no-else
+refused	i:Integer(i)(i)#interp
+refused	i:Integer(i)(i)#local
+refused	i:Integer(i)(i)#memo
+refused	i:Integer(i)(i)#or
+refused	i:Integer(i)(i)#return-if
+refused	i:Integer(i)(i)#tail
+refused	i:Integer(i)(i)#to_s+
+refused	i:Integer(i)(i)#unless-cond
+refused	i:Integer(i)(i)#||=
+refused	i:Integer(s)(s)#and
+refused	i:Integer(s)(s)#block
+refused	i:Integer(s)(s)#case
+refused	i:Integer(s)(s)#cond
+refused	i:Integer(s)(s)#each-acc
+refused	i:Integer(s)(s)#if-cond
+refused	i:Integer(s)(s)#if-else
+refused	i:Integer(s)(s)#if-no-else
+refused	i:Integer(s)(s)#interp
+refused	i:Integer(s)(s)#local
+refused	i:Integer(s)(s)#memo
+refused	i:Integer(s)(s)#or
+refused	i:Integer(s)(s)#return-if
+refused	i:Integer(s)(s)#tail
+refused	i:Integer(s)(s)#to_s+
+refused	i:Integer(s)(s)#unless-cond
+refused	i:Integer(s)(s)#||=
+refused	i:JSON.parse(i)#case
+refused	i:Range.new(excl).sum(i,i)#and
+refused	i:Range.new(excl).sum(i,i)#block
+refused	i:Range.new(excl).sum(i,i)#case
+refused	i:Range.new(excl).sum(i,i)#cond
+refused	i:Range.new(excl).sum(i,i)#each-acc
+refused	i:Range.new(excl).sum(i,i)#if-cond
+refused	i:Range.new(excl).sum(i,i)#if-else
+refused	i:Range.new(excl).sum(i,i)#if-no-else
+refused	i:Range.new(excl).sum(i,i)#interp
+refused	i:Range.new(excl).sum(i,i)#local
+refused	i:Range.new(excl).sum(i,i)#memo
+refused	i:Range.new(excl).sum(i,i)#or
+refused	i:Range.new(excl).sum(i,i)#return-if
+refused	i:Range.new(excl).sum(i,i)#tail
+refused	i:Range.new(excl).sum(i,i)#to_s+
+refused	i:Range.new(excl).sum(i,i)#unless-cond
+refused	i:Range.new(excl).sum(i,i)#||=
+refused	i:Set.new(ai)#case
+panic	i:Time-Time(i,i)#and
+panic	i:Time-Time(i,i)#block
+refused	i:Time-Time(i,i)#case
+panic	i:Time-Time(i,i)#cond
+panic	i:Time-Time(i,i)#each-acc
+panic	i:Time-Time(i,i)#if-cond
+panic	i:Time-Time(i,i)#if-else
+panic	i:Time-Time(i,i)#if-no-else
+panic	i:Time-Time(i,i)#interp
+panic	i:Time-Time(i,i)#local
+panic	i:Time-Time(i,i)#memo
+panic	i:Time-Time(i,i)#or
+panic	i:Time-Time(i,i)#return-if
+panic	i:Time-Time(i,i)#tail
+panic	i:Time-Time(i,i)#to_s+
+panic	i:Time-Time(i,i)#unless-cond
+panic	i:Time-Time(i,i)#||=
+panic	i:Time.day(i)#and
+panic	i:Time.day(i)#block
+refused	i:Time.day(i)#case
+panic	i:Time.day(i)#cond
+panic	i:Time.day(i)#each-acc
+panic	i:Time.day(i)#if-cond
+panic	i:Time.day(i)#if-else
+panic	i:Time.day(i)#if-no-else
+panic	i:Time.day(i)#interp
+panic	i:Time.day(i)#local
+panic	i:Time.day(i)#memo
+panic	i:Time.day(i)#or
+panic	i:Time.day(i)#return-if
+panic	i:Time.day(i)#tail
+panic	i:Time.day(i)#to_s+
+panic	i:Time.day(i)#unless-cond
+panic	i:Time.day(i)#||=
+panic	i:Time.month(i)#and
+panic	i:Time.month(i)#block
+refused	i:Time.month(i)#case
+panic	i:Time.month(i)#cond
+panic	i:Time.month(i)#each-acc
+panic	i:Time.month(i)#if-cond
+panic	i:Time.month(i)#if-else
+panic	i:Time.month(i)#if-no-else
+panic	i:Time.month(i)#interp
+panic	i:Time.month(i)#local
+panic	i:Time.month(i)#memo
+panic	i:Time.month(i)#or
+panic	i:Time.month(i)#return-if
+panic	i:Time.month(i)#tail
+panic	i:Time.month(i)#to_s+
+panic	i:Time.month(i)#unless-cond
+panic	i:Time.month(i)#||=
+panic	i:Time.to_i(i)#and
+panic	i:Time.to_i(i)#block
+refused	i:Time.to_i(i)#case
+panic	i:Time.to_i(i)#cond
+panic	i:Time.to_i(i)#each-acc
+panic	i:Time.to_i(i)#if-cond
+panic	i:Time.to_i(i)#if-else
+panic	i:Time.to_i(i)#if-no-else
+panic	i:Time.to_i(i)#interp
+panic	i:Time.to_i(i)#local
+panic	i:Time.to_i(i)#memo
+panic	i:Time.to_i(i)#or
+panic	i:Time.to_i(i)#return-if
+panic	i:Time.to_i(i)#tail
+panic	i:Time.to_i(i)#to_s+
+panic	i:Time.to_i(i)#unless-cond
+panic	i:Time.to_i(i)#||=
+refused	i:[]+ai(ai)#case
+refused	i:[].push*.each(ai)#and
+refused	i:[].push*.each(ai)#block
+refused	i:[].push*.each(ai)#case
+refused	i:[].push*.each(ai)#cond
+refused	i:[].push*.each(ai)#each-acc
+refused	i:[].push*.each(ai)#if-cond
+refused	i:[].push*.each(ai)#if-else
+refused	i:[].push*.each(ai)#if-no-else
+refused	i:[].push*.each(ai)#interp
+refused	i:[].push*.each(ai)#local
+refused	i:[].push*.each(ai)#memo
+refused	i:[].push*.each(ai)#or
+refused	i:[].push*.each(ai)#return-if
+refused	i:[].push*.each(ai)#tail
+refused	i:[].push*.each(ai)#to_s+
+refused	i:[].push*.each(ai)#unless-cond
+refused	i:[].push*.each(ai)#||=
+refused	i:[].push*.freeze(ai)#and
+refused	i:[].push*.freeze(ai)#block
+refused	i:[].push*.freeze(ai)#case
+refused	i:[].push*.freeze(ai)#cond
+refused	i:[].push*.freeze(ai)#each-acc
+refused	i:[].push*.freeze(ai)#if-cond
+refused	i:[].push*.freeze(ai)#if-else
+refused	i:[].push*.freeze(ai)#if-no-else
+refused	i:[].push*.freeze(ai)#interp
+refused	i:[].push*.freeze(ai)#local
+refused	i:[].push*.freeze(ai)#memo
+refused	i:[].push*.freeze(ai)#or
+refused	i:[].push*.freeze(ai)#return-if
+refused	i:[].push*.freeze(ai)#tail
+refused	i:[].push*.freeze(ai)#to_s+
+refused	i:[].push*.freeze(ai)#unless-cond
+refused	i:[].push*.freeze(ai)#||=
+refused	i:[].push*.reduce(ai)#and
+refused	i:[].push*.reduce(ai)#block
+refused	i:[].push*.reduce(ai)#case
+refused	i:[].push*.reduce(ai)#cond
+refused	i:[].push*.reduce(ai)#each-acc
+refused	i:[].push*.reduce(ai)#if-cond
+refused	i:[].push*.reduce(ai)#if-else
+refused	i:[].push*.reduce(ai)#if-no-else
+refused	i:[].push*.reduce(ai)#interp
+refused	i:[].push*.reduce(ai)#local
+refused	i:[].push*.reduce(ai)#memo
+refused	i:[].push*.reduce(ai)#or
+refused	i:[].push*.reduce(ai)#return-if
+refused	i:[].push*.reduce(ai)#tail
+refused	i:[].push*.reduce(ai)#to_s+
+refused	i:[].push*.reduce(ai)#unless-cond
+refused	i:[].push*.reduce(ai)#||=
+refused	i:[].push*.sum(ai)#and
+refused	i:[].push*.sum(ai)#block
+refused	i:[].push*.sum(ai)#case
+refused	i:[].push*.sum(ai)#cond
+refused	i:[].push*.sum(ai)#each-acc
+refused	i:[].push*.sum(ai)#if-cond
+refused	i:[].push*.sum(ai)#if-else
+refused	i:[].push*.sum(ai)#if-no-else
+refused	i:[].push*.sum(ai)#interp
+refused	i:[].push*.sum(ai)#local
+refused	i:[].push*.sum(ai)#memo
+refused	i:[].push*.sum(ai)#or
+refused	i:[].push*.sum(ai)#return-if
+refused	i:[].push*.sum(ai)#tail
+refused	i:[].push*.sum(ai)#to_s+
+refused	i:[].push*.sum(ai)#unless-cond
+refused	i:[].push*.sum(ai)#||=
+refused	i:[i,i].max(i,i)#case
+refused	i:ai.count{}(ai)#case
+refused	i:ai.length(ai)#case
+refused	i:ai.reduce(ai)#case
+refused	i:ai.sum(ai)#case
+refused	i:ai.sum{}(ai)#case
+refused	i:any?i:i(ai,i,i)#case
+refused	i:any?i:i(as,i,i)#case
+refused	i:any?i:i(b,i,i)#case
+refused	i:any?i:i(f,i,i)#case
+refused	i:any?i:i(h,i,i)#case
+refused	i:any?i:i(i,i,i)#case
+refused	i:any?i:i(ni,i,i)#case
+refused	i:any?i:i(ns,i,i)#case
+refused	i:any?i:i(s,i,i)#case
+refused	i:any?i:i(sy,i,i)#case
+refused	i:b?i:i(b,i,i)#case
+refused	i:case-i(i)#and
+refused	i:case-i(i)#block
+refused	i:case-i(i)#case
+refused	i:case-i(i)#cond
+refused	i:case-i(i)#each-acc
+refused	i:case-i(i)#if-cond
+refused	i:case-i(i)#if-else
+refused	i:case-i(i)#if-no-else
+refused	i:case-i(i)#interp
+refused	i:case-i(i)#local
+refused	i:case-i(i)#memo
+refused	i:case-i(i)#or
+refused	i:case-i(i)#return-if
+refused	i:case-i(i)#tail
+refused	i:case-i(i)#to_s+
+refused	i:case-i(i)#unless-cond
+refused	i:case-i(i)#||=
+refused	i:case-s(s)#and
+refused	i:case-s(s)#block
+refused	i:case-s(s)#case
+refused	i:case-s(s)#cond
+refused	i:case-s(s)#each-acc
+refused	i:case-s(s)#if-cond
+refused	i:case-s(s)#if-else
+refused	i:case-s(s)#if-no-else
+refused	i:case-s(s)#interp
+refused	i:case-s(s)#local
+refused	i:case-s(s)#memo
+refused	i:case-s(s)#or
+refused	i:case-s(s)#return-if
+refused	i:case-s(s)#tail
+refused	i:case-s(s)#to_s+
+refused	i:case-s(s)#unless-cond
+refused	i:case-s(s)#||=
+refused	i:ensure(i)#case
+refused	i:f.ceil(f)#case
+refused	i:f.floor(f)#case
+refused	i:f.round(f)#case
+refused	i:f.to_i(f)#case
+refused	i:h.fetch(h,i)#case
+refused	i:h.size(h)#case
+refused	i:i%-2(i)#case
+refused	i:i%3(i)#case
+wrong	i:i+Date::ITALY(i)#block	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+refused	i:i+Date::ITALY(i)#case
+wrong	i:i+Date::ITALY(i)#each-acc	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	i:i+Date::ITALY(i)#if-else	(0, true) | (1, true) | (-1, true) | (7, true) | (-7, true) | (2, true) | (10, true)
+wrong	i:i+Date::ITALY(i)#if-no-else	(0, true) | (1, true) | (-1, true) | (7, true) | (-7, true) | (2, true) | (10, true)
+wrong	i:i+Date::ITALY(i)#interp	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	i:i+Date::ITALY(i)#local	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	i:i+Date::ITALY(i)#memo	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	i:i+Date::ITALY(i)#or	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	i:i+Date::ITALY(i)#return-if	(0, true) | (1, true) | (-1, true) | (7, true) | (-7, true) | (2, true) | (10, true)
+wrong	i:i+Date::ITALY(i)#tail	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	i:i+Date::ITALY(i)#to_s+	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+wrong	i:i+Date::ITALY(i)#||=	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+panic	i:i+IO::SEEK_END(i)#and
+panic	i:i+IO::SEEK_END(i)#block
+refused	i:i+IO::SEEK_END(i)#case
+panic	i:i+IO::SEEK_END(i)#cond
+panic	i:i+IO::SEEK_END(i)#each-acc
+panic	i:i+IO::SEEK_END(i)#if-cond
+panic	i:i+IO::SEEK_END(i)#if-else
+panic	i:i+IO::SEEK_END(i)#if-no-else
+panic	i:i+IO::SEEK_END(i)#interp
+panic	i:i+IO::SEEK_END(i)#local
+panic	i:i+IO::SEEK_END(i)#memo
+panic	i:i+IO::SEEK_END(i)#or
+panic	i:i+IO::SEEK_END(i)#return-if
+panic	i:i+IO::SEEK_END(i)#tail
+panic	i:i+IO::SEEK_END(i)#to_s+
+panic	i:i+IO::SEEK_END(i)#unless-cond
+panic	i:i+IO::SEEK_END(i)#||=
+refused	i:i+i(i,i)#case
+refused	i:i-i(i,i)#case
+refused	i:i.abs(i)#case
+refused	i:i.ceil(-1)(i)#and
+refused	i:i.ceil(-1)(i)#block
+refused	i:i.ceil(-1)(i)#case
+refused	i:i.ceil(-1)(i)#cond
+refused	i:i.ceil(-1)(i)#each-acc
+refused	i:i.ceil(-1)(i)#if-cond
+refused	i:i.ceil(-1)(i)#if-else
+refused	i:i.ceil(-1)(i)#if-no-else
+refused	i:i.ceil(-1)(i)#interp
+refused	i:i.ceil(-1)(i)#local
+refused	i:i.ceil(-1)(i)#memo
+refused	i:i.ceil(-1)(i)#or
+refused	i:i.ceil(-1)(i)#return-if
+refused	i:i.ceil(-1)(i)#tail
+refused	i:i.ceil(-1)(i)#to_s+
+refused	i:i.ceil(-1)(i)#unless-cond
+refused	i:i.ceil(-1)(i)#||=
+refused	i:i.day(i)#and
+refused	i:i.day(i)#block
+refused	i:i.day(i)#case
+refused	i:i.day(i)#cond
+refused	i:i.day(i)#each-acc
+refused	i:i.day(i)#if-cond
+refused	i:i.day(i)#if-else
+refused	i:i.day(i)#if-no-else
+refused	i:i.day(i)#interp
+refused	i:i.day(i)#local
+refused	i:i.day(i)#memo
+refused	i:i.day(i)#or
+refused	i:i.day(i)#return-if
+refused	i:i.day(i)#tail
+refused	i:i.day(i)#to_s+
+refused	i:i.day(i)#unless-cond
+refused	i:i.day(i)#||=
+refused	i:i.days(i)#and
+refused	i:i.days(i)#block
+refused	i:i.days(i)#case
+refused	i:i.days(i)#cond
+refused	i:i.days(i)#each-acc
+refused	i:i.days(i)#if-cond
+refused	i:i.days(i)#if-else
+refused	i:i.days(i)#if-no-else
+refused	i:i.days(i)#interp
+refused	i:i.days(i)#local
+refused	i:i.days(i)#memo
+refused	i:i.days(i)#or
+refused	i:i.days(i)#return-if
+refused	i:i.days(i)#tail
+refused	i:i.days(i)#to_s+
+refused	i:i.days(i)#unless-cond
+refused	i:i.days(i)#||=
+refused	i:i.hour(i)#and
+refused	i:i.hour(i)#block
+refused	i:i.hour(i)#case
+refused	i:i.hour(i)#cond
+refused	i:i.hour(i)#each-acc
+refused	i:i.hour(i)#if-cond
+refused	i:i.hour(i)#if-else
+refused	i:i.hour(i)#if-no-else
+refused	i:i.hour(i)#interp
+refused	i:i.hour(i)#local
+refused	i:i.hour(i)#memo
+refused	i:i.hour(i)#or
+refused	i:i.hour(i)#return-if
+refused	i:i.hour(i)#tail
+refused	i:i.hour(i)#to_s+
+refused	i:i.hour(i)#unless-cond
+refused	i:i.hour(i)#||=
+refused	i:i.hours(i)#and
+refused	i:i.hours(i)#block
+refused	i:i.hours(i)#case
+refused	i:i.hours(i)#cond
+refused	i:i.hours(i)#each-acc
+refused	i:i.hours(i)#if-cond
+refused	i:i.hours(i)#if-else
+refused	i:i.hours(i)#if-no-else
+refused	i:i.hours(i)#interp
+refused	i:i.hours(i)#local
+refused	i:i.hours(i)#memo
+refused	i:i.hours(i)#or
+refused	i:i.hours(i)#return-if
+refused	i:i.hours(i)#tail
+refused	i:i.hours(i)#to_s+
+refused	i:i.hours(i)#unless-cond
+refused	i:i.hours(i)#||=
+refused	i:i.kilobytes(i)#case
+refused	i:i.megabyte(i)#case
+refused	i:i.megabytes(i)#case
+refused	i:i.minute(i)#and
+refused	i:i.minute(i)#block
+refused	i:i.minute(i)#case
+refused	i:i.minute(i)#cond
+refused	i:i.minute(i)#each-acc
+refused	i:i.minute(i)#if-cond
+refused	i:i.minute(i)#if-else
+refused	i:i.minute(i)#if-no-else
+refused	i:i.minute(i)#interp
+refused	i:i.minute(i)#local
+refused	i:i.minute(i)#memo
+refused	i:i.minute(i)#or
+refused	i:i.minute(i)#return-if
+refused	i:i.minute(i)#tail
+refused	i:i.minute(i)#to_s+
+refused	i:i.minute(i)#unless-cond
+refused	i:i.minute(i)#||=
+refused	i:i.minutes(i)#and
+refused	i:i.minutes(i)#block
+refused	i:i.minutes(i)#case
+refused	i:i.minutes(i)#cond
+refused	i:i.minutes(i)#each-acc
+refused	i:i.minutes(i)#if-cond
+refused	i:i.minutes(i)#if-else
+refused	i:i.minutes(i)#if-no-else
+refused	i:i.minutes(i)#interp
+refused	i:i.minutes(i)#local
+refused	i:i.minutes(i)#memo
+refused	i:i.minutes(i)#or
+refused	i:i.minutes(i)#return-if
+refused	i:i.minutes(i)#tail
+refused	i:i.minutes(i)#to_s+
+refused	i:i.minutes(i)#unless-cond
+refused	i:i.minutes(i)#||=
+refused	i:i.seconds(i)#and
+refused	i:i.seconds(i)#block
+refused	i:i.seconds(i)#case
+refused	i:i.seconds(i)#cond
+refused	i:i.seconds(i)#each-acc
+refused	i:i.seconds(i)#if-cond
+refused	i:i.seconds(i)#if-else
+refused	i:i.seconds(i)#if-no-else
+refused	i:i.seconds(i)#interp
+refused	i:i.seconds(i)#local
+refused	i:i.seconds(i)#memo
+refused	i:i.seconds(i)#or
+refused	i:i.seconds(i)#return-if
+refused	i:i.seconds(i)#tail
+refused	i:i.seconds(i)#to_s+
+refused	i:i.seconds(i)#unless-cond
+refused	i:i.seconds(i)#||=
+refused	i:i.times(i)#case
+refused	i:i.to_i(i)#case
+refused	i:i.week(i)#and
+refused	i:i.week(i)#block
+refused	i:i.week(i)#case
+refused	i:i.week(i)#cond
+refused	i:i.week(i)#each-acc
+refused	i:i.week(i)#if-cond
+refused	i:i.week(i)#if-else
+refused	i:i.week(i)#if-no-else
+refused	i:i.week(i)#interp
+refused	i:i.week(i)#local
+refused	i:i.week(i)#memo
+refused	i:i.week(i)#or
+refused	i:i.week(i)#return-if
+refused	i:i.week(i)#tail
+refused	i:i.week(i)#to_s+
+refused	i:i.week(i)#unless-cond
+refused	i:i.week(i)#||=
+refused	i:i.year(i)#and
+refused	i:i.year(i)#block
+refused	i:i.year(i)#case
+refused	i:i.year(i)#cond
+refused	i:i.year(i)#each-acc
+refused	i:i.year(i)#if-cond
+refused	i:i.year(i)#if-else
+refused	i:i.year(i)#if-no-else
+refused	i:i.year(i)#interp
+refused	i:i.year(i)#local
+refused	i:i.year(i)#memo
+refused	i:i.year(i)#or
+refused	i:i.year(i)#return-if
+refused	i:i.year(i)#tail
+refused	i:i.year(i)#to_s+
+refused	i:i.year(i)#unless-cond
+refused	i:i.year(i)#||=
+refused	i:i/-3(i)#case
+refused	i:i/2(i)#case
+refused	i:i<=>i(i,i)#case
+refused	i:i_mul_i(i,i)#case
+refused	i:i_pow_2(i)#case
+refused	i:lambda-params(i)#and
+refused	i:lambda-params(i)#block
+refused	i:lambda-params(i)#case
+refused	i:lambda-params(i)#cond
+refused	i:lambda-params(i)#each-acc
+refused	i:lambda-params(i)#if-cond
+refused	i:lambda-params(i)#if-else
+refused	i:lambda-params(i)#if-no-else
+refused	i:lambda-params(i)#interp
+refused	i:lambda-params(i)#local
+refused	i:lambda-params(i)#memo
+refused	i:lambda-params(i)#or
+refused	i:lambda-params(i)#return-if
+refused	i:lambda-params(i)#tail
+refused	i:lambda-params(i)#to_s+
+refused	i:lambda-params(i)#unless-cond
+refused	i:lambda-params(i)#||=
+refused	i:lambda.call(i)#case
+refused	i:masgn-lone.first(i)#and
+refused	i:masgn-lone.first(i)#block
+refused	i:masgn-lone.first(i)#case
+refused	i:masgn-lone.first(i)#cond
+refused	i:masgn-lone.first(i)#each-acc
+refused	i:masgn-lone.first(i)#if-cond
+refused	i:masgn-lone.first(i)#if-else
+refused	i:masgn-lone.first(i)#if-no-else
+refused	i:masgn-lone.first(i)#interp
+refused	i:masgn-lone.first(i)#local
+refused	i:masgn-lone.first(i)#memo
+refused	i:masgn-lone.first(i)#or
+refused	i:masgn-lone.first(i)#return-if
+refused	i:masgn-lone.first(i)#tail
+refused	i:masgn-lone.first(i)#to_s+
+refused	i:masgn-lone.first(i)#unless-cond
+refused	i:masgn-lone.first(i)#||=
+refused	i:ni+1(ni)#case
+refused	i:ni.to_i(ni)#case
+refused	i:ni||i(ni,i)#case
+build	i:param-rebind-loop(i)#and
+build	i:param-rebind-loop(i)#block
+refused	i:param-rebind-loop(i)#case
+build	i:param-rebind-loop(i)#cond
+build	i:param-rebind-loop(i)#each-acc
+build	i:param-rebind-loop(i)#if-cond
+build	i:param-rebind-loop(i)#if-else
+build	i:param-rebind-loop(i)#if-no-else
+build	i:param-rebind-loop(i)#interp
+build	i:param-rebind-loop(i)#local
+build	i:param-rebind-loop(i)#memo
+build	i:param-rebind-loop(i)#or
+build	i:param-rebind-loop(i)#return-if
+build	i:param-rebind-loop(i)#tail
+build	i:param-rebind-loop(i)#to_s+
+build	i:param-rebind-loop(i)#unless-cond
+build	i:param-rebind-loop(i)#||=
+refused	i:range...(i)#and
+refused	i:range...(i)#block
+refused	i:range...(i)#case
+refused	i:range...(i)#cond
+refused	i:range...(i)#each-acc
+refused	i:range...(i)#if-cond
+refused	i:range...(i)#if-else
+refused	i:range...(i)#if-no-else
+refused	i:range...(i)#interp
+refused	i:range...(i)#local
+refused	i:range...(i)#memo
+refused	i:range...(i)#or
+refused	i:range...(i)#return-if
+refused	i:range...(i)#tail
+refused	i:range...(i)#to_s+
+refused	i:range...(i)#unless-cond
+refused	i:range...(i)#||=
+refused	i:rescue=>e(s)#and
+refused	i:rescue=>e(s)#block
+refused	i:rescue=>e(s)#case
+refused	i:rescue=>e(s)#cond
+refused	i:rescue=>e(s)#each-acc
+refused	i:rescue=>e(s)#if-cond
+refused	i:rescue=>e(s)#if-else
+refused	i:rescue=>e(s)#if-no-else
+refused	i:rescue=>e(s)#interp
+refused	i:rescue=>e(s)#local
+refused	i:rescue=>e(s)#memo
+refused	i:rescue=>e(s)#or
+refused	i:rescue=>e(s)#return-if
+refused	i:rescue=>e(s)#tail
+refused	i:rescue=>e(s)#to_s+
+refused	i:rescue=>e(s)#unless-cond
+refused	i:rescue=>e(s)#||=
+refused	i:s.bytesize(s)#and
+refused	i:s.bytesize(s)#block
+refused	i:s.bytesize(s)#case
+refused	i:s.bytesize(s)#cond
+refused	i:s.bytesize(s)#each-acc
+refused	i:s.bytesize(s)#if-cond
+refused	i:s.bytesize(s)#if-else
+refused	i:s.bytesize(s)#if-no-else
+refused	i:s.bytesize(s)#interp
+refused	i:s.bytesize(s)#local
+refused	i:s.bytesize(s)#memo
+refused	i:s.bytesize(s)#or
+refused	i:s.bytesize(s)#return-if
+refused	i:s.bytesize(s)#tail
+refused	i:s.bytesize(s)#to_s+
+refused	i:s.bytesize(s)#unless-cond
+refused	i:s.bytesize(s)#||=
+refused	i:s.count(s)#case
+refused	i:s.force_encoding(s)#and
+refused	i:s.force_encoding(s)#block
+refused	i:s.force_encoding(s)#case
+refused	i:s.force_encoding(s)#cond
+refused	i:s.force_encoding(s)#each-acc
+refused	i:s.force_encoding(s)#if-cond
+refused	i:s.force_encoding(s)#if-else
+refused	i:s.force_encoding(s)#if-no-else
+refused	i:s.force_encoding(s)#interp
+refused	i:s.force_encoding(s)#local
+refused	i:s.force_encoding(s)#memo
+refused	i:s.force_encoding(s)#or
+refused	i:s.force_encoding(s)#return-if
+refused	i:s.force_encoding(s)#tail
+refused	i:s.force_encoding(s)#to_s+
+refused	i:s.force_encoding(s)#unless-cond
+refused	i:s.force_encoding(s)#||=
+refused	i:s.length(s)#case
+refused	i:s.size(s)#case
+wrong	i:s.to_i(s)#block	("a") | (" x ") | ("aB") | ("a,b") | ("12abc")
+refused	i:s.to_i(s)#case
+wrong	i:s.to_i(s)#each-acc	("a") | (" x ") | ("aB") | ("a,b") | ("12abc")
+wrong	i:s.to_i(s)#if-else	("a", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true)
+wrong	i:s.to_i(s)#if-no-else	("a", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true)
+wrong	i:s.to_i(s)#interp	("a") | (" x ") | ("aB") | ("a,b") | ("12abc")
+wrong	i:s.to_i(s)#local	("a") | (" x ") | ("aB") | ("a,b") | ("12abc")
+wrong	i:s.to_i(s)#or	("a") | (" x ") | ("aB") | ("a,b") | ("12abc")
+wrong	i:s.to_i(s)#return-if	("a", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true)
+wrong	i:s.to_i(s)#tail	("a") | (" x ") | ("aB") | ("a,b") | ("12abc")
+wrong	i:s.to_i(s)#to_s+	("a") | (" x ") | ("aB") | ("a,b") | ("12abc")
+wrong	i:s.to_i(s)#||=	("a") | (" x ") | ("aB") | ("a,b") | ("12abc")
+refused	i:s<=>s(s,s)#and
+refused	i:s<=>s(s,s)#block
+refused	i:s<=>s(s,s)#case
+refused	i:s<=>s(s,s)#cond
+refused	i:s<=>s(s,s)#each-acc
+refused	i:s<=>s(s,s)#if-cond
+refused	i:s<=>s(s,s)#if-else
+refused	i:s<=>s(s,s)#if-no-else
+refused	i:s<=>s(s,s)#interp
+refused	i:s<=>s(s,s)#local
+refused	i:s<=>s(s,s)#memo
+refused	i:s<=>s(s,s)#or
+refused	i:s<=>s(s,s)#return-if
+refused	i:s<=>s(s,s)#tail
+refused	i:s<=>s(s,s)#to_s+
+refused	i:s<=>s(s,s)#unless-cond
+refused	i:s<=>s(s,s)#||=
+refused	i:super-define_method(i)#and
+refused	i:super-define_method(i)#block
+refused	i:super-define_method(i)#case
+refused	i:super-define_method(i)#cond
+refused	i:super-define_method(i)#each-acc
+refused	i:super-define_method(i)#if-cond
+refused	i:super-define_method(i)#if-else
+refused	i:super-define_method(i)#if-no-else
+refused	i:super-define_method(i)#interp
+refused	i:super-define_method(i)#local
+refused	i:super-define_method(i)#memo
+refused	i:super-define_method(i)#or
+refused	i:super-define_method(i)#return-if
+refused	i:super-define_method(i)#tail
+refused	i:super-define_method(i)#to_s+
+refused	i:super-define_method(i)#unless-cond
+refused	i:super-define_method(i)#||=
+refused	i:super-inline(i)#and
+refused	i:super-inline(i)#block
+refused	i:super-inline(i)#case
+refused	i:super-inline(i)#cond
+refused	i:super-inline(i)#each-acc
+refused	i:super-inline(i)#if-cond
+refused	i:super-inline(i)#if-else
+refused	i:super-inline(i)#if-no-else
+refused	i:super-inline(i)#interp
+refused	i:super-inline(i)#local
+refused	i:super-inline(i)#memo
+refused	i:super-inline(i)#or
+refused	i:super-inline(i)#return-if
+refused	i:super-inline(i)#tail
+refused	i:super-inline(i)#to_s+
+refused	i:super-inline(i)#unless-cond
+refused	i:super-inline(i)#||=
+build	i:sym-hash-nested(i)#block
+refused	i:sym-hash-nested(i)#case
+panic	i:yield-self(i)#and
+dropped	i:yield-self(i)#block
+refused	i:yield-self(i)#case
+panic	i:yield-self(i)#cond
+panic	i:yield-self(i)#each-acc
+panic	i:yield-self(i)#if-cond
+panic	i:yield-self(i)#interp
+panic	i:yield-self(i)#local
+panic	i:yield-self(i)#memo
+panic	i:yield-self(i)#or
+panic	i:yield-self(i)#tail
+panic	i:yield-self(i)#to_s+
+panic	i:yield-self(i)#unless-cond
+panic	i:yield-self(i)#||=
+refused	i:{sym:?}.each(i)#case
+refused	i:{}.freeze(h)#case
+build	i:{}.merge!.each_value(h)#and
+build	i:{}.merge!.each_value(h)#block
+refused	i:{}.merge!.each_value(h)#case
+build	i:{}.merge!.each_value(h)#cond
+build	i:{}.merge!.each_value(h)#each-acc
+build	i:{}.merge!.each_value(h)#if-cond
+build	i:{}.merge!.each_value(h)#if-else
+build	i:{}.merge!.each_value(h)#if-no-else
+build	i:{}.merge!.each_value(h)#interp
+build	i:{}.merge!.each_value(h)#local
+build	i:{}.merge!.each_value(h)#memo
+build	i:{}.merge!.each_value(h)#or
+build	i:{}.merge!.each_value(h)#return-if
+build	i:{}.merge!.each_value(h)#tail
+build	i:{}.merge!.each_value(h)#to_s+
+build	i:{}.merge!.each_value(h)#unless-cond
+build	i:{}.merge!.each_value(h)#||=
+refused	i:{}.merge(h)#case
+refused	ni:[].push*.first(ai)#and
+refused	ni:[].push*.first(ai)#cond
+refused	ni:[].push*.first(ai)#if-cond
+refused	ni:[].push*.first(ai)#if-else
+refused	ni:[].push*.first(ai)#if-no-else
+refused	ni:[].push*.first(ai)#interp
+refused	ni:[].push*.first(ai)#local
+refused	ni:[].push*.first(ai)#memo
+refused	ni:[].push*.first(ai)#or
+refused	ni:[].push*.first(ai)#return-if
+refused	ni:[].push*.first(ai)#tail
+refused	ni:[].push*.first(ai)#to_s+
+refused	ni:[].push*.first(ai)#unless-cond
+refused	ni:[].push*.first(ai)#||=
+refused	ni:[].push*.last(ai)#and
+refused	ni:[].push*.last(ai)#cond
+refused	ni:[].push*.last(ai)#if-cond
+refused	ni:[].push*.last(ai)#if-else
+refused	ni:[].push*.last(ai)#if-no-else
+refused	ni:[].push*.last(ai)#interp
+refused	ni:[].push*.last(ai)#local
+refused	ni:[].push*.last(ai)#memo
+refused	ni:[].push*.last(ai)#or
+refused	ni:[].push*.last(ai)#return-if
+refused	ni:[].push*.last(ai)#tail
+refused	ni:[].push*.last(ai)#to_s+
+refused	ni:[].push*.last(ai)#unless-cond
+refused	ni:[].push*.last(ai)#||=
+refused	ni:[].push*.min(ai)#and
+refused	ni:[].push*.min(ai)#cond
+refused	ni:[].push*.min(ai)#if-cond
+refused	ni:[].push*.min(ai)#if-else
+refused	ni:[].push*.min(ai)#if-no-else
+refused	ni:[].push*.min(ai)#interp
+refused	ni:[].push*.min(ai)#local
+refused	ni:[].push*.min(ai)#memo
+refused	ni:[].push*.min(ai)#or
+refused	ni:[].push*.min(ai)#return-if
+refused	ni:[].push*.min(ai)#tail
+refused	ni:[].push*.min(ai)#to_s+
+refused	ni:[].push*.min(ai)#unless-cond
+refused	ni:[].push*.min(ai)#||=
+refused	ni:[].push*.pop(ai)#and
+refused	ni:[].push*.pop(ai)#cond
+refused	ni:[].push*.pop(ai)#if-cond
+refused	ni:[].push*.pop(ai)#if-else
+refused	ni:[].push*.pop(ai)#if-no-else
+refused	ni:[].push*.pop(ai)#interp
+refused	ni:[].push*.pop(ai)#local
+refused	ni:[].push*.pop(ai)#memo
+refused	ni:[].push*.pop(ai)#or
+refused	ni:[].push*.pop(ai)#return-if
+refused	ni:[].push*.pop(ai)#tail
+refused	ni:[].push*.pop(ai)#to_s+
+refused	ni:[].push*.pop(ai)#unless-cond
+refused	ni:[].push*.pop(ai)#||=
+refused	ni:[].push*.shift(ai)#and
+refused	ni:[].push*.shift(ai)#cond
+refused	ni:[].push*.shift(ai)#if-cond
+refused	ni:[].push*.shift(ai)#if-else
+refused	ni:[].push*.shift(ai)#if-no-else
+refused	ni:[].push*.shift(ai)#interp
+refused	ni:[].push*.shift(ai)#local
+refused	ni:[].push*.shift(ai)#memo
+refused	ni:[].push*.shift(ai)#or
+refused	ni:[].push*.shift(ai)#return-if
+refused	ni:[].push*.shift(ai)#tail
+refused	ni:[].push*.shift(ai)#to_s+
+refused	ni:[].push*.shift(ai)#unless-cond
+refused	ni:[].push*.shift(ai)#||=
+refused	ni:[].push*[1](ai)#and
+refused	ni:[].push*[1](ai)#cond
+refused	ni:[].push*[1](ai)#if-cond
+refused	ni:[].push*[1](ai)#if-else
+refused	ni:[].push*[1](ai)#if-no-else
+refused	ni:[].push*[1](ai)#interp
+refused	ni:[].push*[1](ai)#local
+refused	ni:[].push*[1](ai)#memo
+refused	ni:[].push*[1](ai)#or
+refused	ni:[].push*[1](ai)#return-if
+refused	ni:[].push*[1](ai)#tail
+refused	ni:[].push*[1](ai)#to_s+
+refused	ni:[].push*[1](ai)#unless-cond
+refused	ni:[].push*[1](ai)#||=
+wrong	ni:ai.find(ai,i)#interp	([], 0) | ([], -1) | ([], -7) | ([], 10) | ([0], 0) | ([0], 10) | ([1, 1, 2], 7) | ([1, 1, 2], 2) | ([10, 9, -1], 10)
+wrong	ni:ai.first(ai)#interp	([])
+wrong	ni:ai.index(ai,i)#interp	([], 0) | ([], -1) | ([], -7) | ([], 10) | ([3, -7, 10, 2], 1) | ([3, -7, 10, 2], 7) | ([0], -1) | ([0], -7) | ([0], 10) | ([1, 1, 2], 7) | ([10, 9, -1], 0) | ([10, 9, -1], -7)
+wrong	ni:ai.last(ai)#interp	([])
+wrong	ni:ai.max(ai)#interp	([])
+wrong	ni:ai.min(ai)#interp	([])
+wrong	ni:ai[i](ai,i)#and	([0], -1) | ([10, 9, -1], -1)
+wrong	ni:ai[i](ai,i)#cond	([0], -1) | ([10, 9, -1], -1)
+wrong	ni:ai[i](ai,i)#if-cond	([0], -1) | ([10, 9, -1], -1)
+wrong	ni:ai[i](ai,i)#if-else	([3, -7, 10, 2], -1, true) | ([10, 9, -1], -1, true)
+wrong	ni:ai[i](ai,i)#if-no-else	([3, -7, 10, 2], -1, true) | ([10, 9, -1], -1, true)
+wrong	ni:ai[i](ai,i)#interp	([], 0) | ([], -1) | ([], -7) | ([], 10) | ([3, -7, 10, 2], 7) | ([0], -1) | ([0], -7) | ([0], 10) | ([1, 1, 2], 7) | ([10, 9, -1], -1) | ([10, 9, -1], -7) | ([10, 9, -1], 10)
+wrong	ni:ai[i](ai,i)#local	([0], -1) | ([10, 9, -1], -1)
+wrong	ni:ai[i](ai,i)#or	([0], -1) | ([10, 9, -1], -1)
+wrong	ni:ai[i](ai,i)#return-if	([3, -7, 10, 2], -1, true) | ([10, 9, -1], -1, true)
+wrong	ni:ai[i](ai,i)#tail	([0], -1) | ([10, 9, -1], -1)
+wrong	ni:ai[i](ai,i)#to_s+	([0], -1) | ([10, 9, -1], -1)
+wrong	ni:ai[i](ai,i)#unless-cond	([0], -1) | ([10, 9, -1], -1)
+wrong	ni:ai[i](ai,i)#||=	([0], -1) | ([10, 9, -1], -1)
+wrong	ni:b?i:nil(b,i)#interp	(false, 0) | (false, 1) | (false, -1) | (false, 7) | (false, -7) | (false, 2) | (false, 10)
+refused	ni:break-in-each(ai)#and
+refused	ni:break-in-each(ai)#cond
+refused	ni:break-in-each(ai)#if-cond
+refused	ni:break-in-each(ai)#if-else
+refused	ni:break-in-each(ai)#if-no-else
+refused	ni:break-in-each(ai)#interp
+refused	ni:break-in-each(ai)#local
+refused	ni:break-in-each(ai)#memo
+refused	ni:break-in-each(ai)#or
+refused	ni:break-in-each(ai)#return-if
+refused	ni:break-in-each(ai)#tail
+refused	ni:break-in-each(ai)#to_s+
+refused	ni:break-in-each(ai)#unless-cond
+refused	ni:break-in-each(ai)#||=
+wrong	ni:h[s](h,s)#interp	({}, "") | ({}, "0") | ({}, "aB") | ({}, "12abc") | ({}, " ") | ({ "a" => 1 }, " x ") | ({ "a" => 1 }, "a,b") | ({ "a" => 1 }, "  ") | ({ "b" => 0, "a" => -2 }, "") | ({ "b" => 0, "a" => -2 }, "0") | ({ "b" => 0, "a" => -2 }, "aB") | ({ "b" => 0, "a" => -2 }, "12abc") | ({ "b" => 0, "a" => -2 }, " ")
+wrong	ni:i if any(i,b)#interp	(0, false) | (1, false) | (-1, false) | (7, false) | (-7, false) | (2, false) | (10, false)
+wrong	ni:i if any(i,ni)#interp	(0, nil) | (1, nil) | (-1, nil) | (7, nil) | (-7, nil) | (2, nil) | (10, nil)
+wrong	ni:i if any(i,ns)#interp	(0, nil) | (-1, nil) | (-7, nil) | (10, nil)
+wrong	ni:i unless any(i,ai)#interp	(0, []) | (0, [0]) | (0, [10, 9, -1]) | (1, [3, -7, 10, 2]) | (1, [1, 1, 2]) | (-1, []) | (-1, [0]) | (-1, [10, 9, -1]) | (7, [3, -7, 10, 2]) | (7, [1, 1, 2]) | (-7, []) | (-7, [0]) | (-7, [10, 9, -1]) | (2, [3, -7, 10, 2]) | (2, [1, 1, 2]) | (10, []) | (10, [0]) | (10, [10, 9, -1])
+wrong	ni:i unless any(i,as)#interp	(0, []) | (0, [""]) | (1, []) | (1, [""]) | (-1, []) | (-1, [""]) | (7, []) | (7, [""]) | (-7, []) | (-7, [""]) | (2, []) | (2, [""]) | (10, []) | (10, [""]) | (0, ["b", "a", "b"]) | (0, ["x y", "Z"])
+wrong	ni:i unless any(i,b)#interp	(0, true) | (1, true) | (-1, true) | (7, true) | (-7, true) | (2, true) | (10, true)
+wrong	ni:i unless any(i,f)#interp	(0, 0.0) | (0, 2.5) | (0, 1.0e20) | (1, -2.5) | (1, 0.1) | (-1, 1.5) | (-1, 3.0) | (7, 0.0) | (7, 2.5) | (7, 1.0e20) | (-7, -2.5) | (-7, 0.1) | (2, 1.5) | (2, 3.0) | (10, 0.0) | (10, 2.5) | (10, 1.0e20)
+wrong	ni:i unless any(i,h)#interp	(0, {}) | (0, { "a" => 1 }) | (0, { "b" => 0, "a" => -2 }) | (1, {}) | (1, { "a" => 1 }) | (1, { "b" => 0, "a" => -2 }) | (-1, {}) | (-1, { "a" => 1 }) | (-1, { "b" => 0, "a" => -2 }) | (7, {}) | (7, { "a" => 1 }) | (7, { "b" => 0, "a" => -2 }) | (-7, {}) | (-7, { "a" => 1 }) | (-7, { "b" => 0, "a" => -2 }) | (2, {}) | (2, { "a" => 1 }) | (2, { "b" => 0, "a" => -2 }) | (10, {}) | (10, { "a" => 1 }) | (10, { "b" => 0, "a" => -2 })
+wrong	ni:i unless any(i,i)#interp	(0, 0) | (0, 7) | (0, 10) | (1, -1) | (1, 2) | (-1, 1) | (-1, -7) | (7, 0) | (7, 7) | (7, 10) | (-7, -1) | (-7, 2) | (2, 1) | (2, -7) | (10, 0) | (10, 7) | (10, 10)
+wrong	ni:i unless any(i,ni)#interp	(0, 5) | (1, 5) | (-1, 5) | (7, 5) | (-7, 5) | (2, 5) | (10, 5) | (0, 0) | (0, -3)
+wrong	ni:i unless any(i,ns)#interp	(0, "q") | (0, "  ") | (1, "") | (1, "0") | (-1, "q") | (-1, "  ") | (7, "") | (7, "0") | (-7, "q") | (-7, "  ") | (2, "") | (2, "0") | (10, "q") | (10, "  ")
+wrong	ni:i unless any(i,s)#interp	(0, "") | (0, " x ") | (0, "12abc") | (1, "") | (1, " x ") | (1, "12abc") | (-1, "") | (-1, " x ") | (-1, "12abc") | (7, "") | (7, " x ") | (7, "12abc") | (-7, "") | (-7, " x ") | (-7, "12abc") | (2, "") | (2, " x ") | (2, "12abc") | (10, "") | (10, " x ") | (10, "12abc") | (0, "a") | (0, "0") | (0, "aB") | (0, "a,b") | (0, "  ") | (0, " ")
+wrong	ni:i unless any(i,sy)#interp	(0, :a) | (0, :b) | (0, :c) | (1, :a) | (1, :b) | (1, :c) | (-1, :a) | (-1, :b) | (-1, :c) | (7, :a) | (7, :b) | (7, :c) | (-7, :a) | (-7, :b) | (-7, :c) | (2, :a) | (2, :b) | (2, :c) | (10, :a) | (10, :b) | (10, :c)
+refused	ni:masgn-ai.second(ai)#and
+refused	ni:masgn-ai.second(ai)#cond
+refused	ni:masgn-ai.second(ai)#if-cond
+refused	ni:masgn-ai.second(ai)#if-else
+refused	ni:masgn-ai.second(ai)#if-no-else
+refused	ni:masgn-ai.second(ai)#interp
+refused	ni:masgn-ai.second(ai)#local
+refused	ni:masgn-ai.second(ai)#memo
+refused	ni:masgn-ai.second(ai)#or
+refused	ni:masgn-ai.second(ai)#return-if
+refused	ni:masgn-ai.second(ai)#tail
+refused	ni:masgn-ai.second(ai)#to_s+
+refused	ni:masgn-ai.second(ai)#unless-cond
+refused	ni:masgn-ai.second(ai)#||=
+refused	ni:masgn-lone.second(i)#and
+refused	ni:masgn-lone.second(i)#cond
+refused	ni:masgn-lone.second(i)#if-cond
+refused	ni:masgn-lone.second(i)#if-else
+refused	ni:masgn-lone.second(i)#if-no-else
+refused	ni:masgn-lone.second(i)#interp
+refused	ni:masgn-lone.second(i)#local
+refused	ni:masgn-lone.second(i)#memo
+refused	ni:masgn-lone.second(i)#or
+refused	ni:masgn-lone.second(i)#return-if
+refused	ni:masgn-lone.second(i)#tail
+refused	ni:masgn-lone.second(i)#to_s+
+refused	ni:masgn-lone.second(i)#unless-cond
+refused	ni:masgn-lone.second(i)#||=
+wrong	ni:ni&&i(ni,i)#interp	(nil, 0) | (nil, -1) | (nil, -7) | (nil, 10)
+wrong	ni:ni&.abs(ni)#interp	(nil)
+wrong	ni:ni||ni(ni,ni)#interp	(nil, nil)
+wrong	ni:ns&.length(ns)#interp	(nil)
+wrong	ni:s.index(s,s)#interp	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("  ", "a") | ("  ", "a,b") | (" ", "aB")
+refused	ni:s=~(s)#and
+refused	ni:s=~(s)#cond
+refused	ni:s=~(s)#if-cond
+refused	ni:s=~(s)#if-else
+refused	ni:s=~(s)#if-no-else
+refused	ni:s=~(s)#interp
+refused	ni:s=~(s)#local
+refused	ni:s=~(s)#memo
+refused	ni:s=~(s)#or
+refused	ni:s=~(s)#return-if
+refused	ni:s=~(s)#tail
+refused	ni:s=~(s)#to_s+
+refused	ni:s=~(s)#unless-cond
+refused	ni:s=~(s)#||=
+panic	ni:{}.merge!.[](h)#and
+panic	ni:{}.merge!.[](h)#cond
+panic	ni:{}.merge!.[](h)#if-cond
+panic	ni:{}.merge!.[](h)#if-else
+panic	ni:{}.merge!.[](h)#if-no-else
+panic	ni:{}.merge!.[](h)#interp
+panic	ni:{}.merge!.[](h)#local
+panic	ni:{}.merge!.[](h)#memo
+panic	ni:{}.merge!.[](h)#or
+panic	ni:{}.merge!.[](h)#return-if
+panic	ni:{}.merge!.[](h)#tail
+panic	ni:{}.merge!.[](h)#to_s+
+panic	ni:{}.merge!.[](h)#unless-cond
+panic	ni:{}.merge!.[](h)#||=
+panic	ns:&.chain(ns)#and
+panic	ns:&.chain(ns)#cond
+panic	ns:&.chain(ns)#if-cond
+panic	ns:&.chain(ns)#if-else
+panic	ns:&.chain(ns)#if-no-else
+panic	ns:&.chain(ns)#interp
+panic	ns:&.chain(ns)#local
+panic	ns:&.chain(ns)#memo
+panic	ns:&.chain(ns)#or
+panic	ns:&.chain(ns)#return-if
+panic	ns:&.chain(ns)#tail
+panic	ns:&.chain(ns)#to_s+
+panic	ns:&.chain(ns)#unless-cond
+panic	ns:&.chain(ns)#||=
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#and
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#cond
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#if-cond
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#if-else
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#if-no-else
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#interp
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#local
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#memo
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#or
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#return-if
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#tail
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#to_s+
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#unless-cond
+panic	ns:Date::ABBR_MONTHNAMES[i](i)#||=
+panic	ns:Date::DAYNAMES[i](i)#and
+panic	ns:Date::DAYNAMES[i](i)#cond
+panic	ns:Date::DAYNAMES[i](i)#if-cond
+panic	ns:Date::DAYNAMES[i](i)#if-else
+panic	ns:Date::DAYNAMES[i](i)#if-no-else
+panic	ns:Date::DAYNAMES[i](i)#interp
+panic	ns:Date::DAYNAMES[i](i)#local
+panic	ns:Date::DAYNAMES[i](i)#memo
+panic	ns:Date::DAYNAMES[i](i)#or
+panic	ns:Date::DAYNAMES[i](i)#return-if
+panic	ns:Date::DAYNAMES[i](i)#tail
+panic	ns:Date::DAYNAMES[i](i)#to_s+
+panic	ns:Date::DAYNAMES[i](i)#unless-cond
+panic	ns:Date::DAYNAMES[i](i)#||=
+panic	ns:Date::MONTHNAMES[i](i)#and
+panic	ns:Date::MONTHNAMES[i](i)#cond
+panic	ns:Date::MONTHNAMES[i](i)#if-cond
+panic	ns:Date::MONTHNAMES[i](i)#if-else
+panic	ns:Date::MONTHNAMES[i](i)#if-no-else
+panic	ns:Date::MONTHNAMES[i](i)#interp
+panic	ns:Date::MONTHNAMES[i](i)#local
+panic	ns:Date::MONTHNAMES[i](i)#memo
+panic	ns:Date::MONTHNAMES[i](i)#or
+panic	ns:Date::MONTHNAMES[i](i)#return-if
+panic	ns:Date::MONTHNAMES[i](i)#tail
+panic	ns:Date::MONTHNAMES[i](i)#to_s+
+panic	ns:Date::MONTHNAMES[i](i)#unless-cond
+panic	ns:Date::MONTHNAMES[i](i)#||=
+wrong	ns:as.find(as)#interp	([]) | (["b", "a", "b"]) | ([""])
+wrong	ns:as.first(as)#interp	([])
+wrong	ns:as.last(as)#interp	([])
+wrong	ns:as.second(as)#interp	([]) | ([""])
+wrong	ns:b?s:nil(b,s)#interp	(false, "") | (false, "a") | (false, "0") | (false, " x ") | (false, "aB") | (false, "a,b") | (false, "12abc") | (false, "  ") | (false, " ")
+panic	ns:h.key(h,i)#and
+panic	ns:h.key(h,i)#cond
+panic	ns:h.key(h,i)#if-cond
+panic	ns:h.key(h,i)#if-else
+panic	ns:h.key(h,i)#if-no-else
+panic	ns:h.key(h,i)#interp
+panic	ns:h.key(h,i)#local
+panic	ns:h.key(h,i)#memo
+panic	ns:h.key(h,i)#or
+panic	ns:h.key(h,i)#return-if
+panic	ns:h.key(h,i)#tail
+panic	ns:h.key(h,i)#to_s+
+panic	ns:h.key(h,i)#unless-cond
+panic	ns:h.key(h,i)#||=
+wrong	ns:ns&&s(ns,s)#interp	(nil, "") | (nil, "0") | (nil, "aB") | (nil, "12abc") | (nil, " ")
+panic	ns:ns&.camelize(ns)#and
+panic	ns:ns&.camelize(ns)#cond
+panic	ns:ns&.camelize(ns)#if-cond
+panic	ns:ns&.camelize(ns)#if-else
+panic	ns:ns&.camelize(ns)#if-no-else
+panic	ns:ns&.camelize(ns)#interp
+panic	ns:ns&.camelize(ns)#local
+panic	ns:ns&.camelize(ns)#memo
+panic	ns:ns&.camelize(ns)#or
+panic	ns:ns&.camelize(ns)#return-if
+panic	ns:ns&.camelize(ns)#tail
+panic	ns:ns&.camelize(ns)#to_s+
+panic	ns:ns&.camelize(ns)#unless-cond
+panic	ns:ns&.camelize(ns)#||=
+wrong	ns:ns&.upcase(ns)#interp	(nil)
+wrong	ns:ns.presence(ns)#interp	(nil) | ("") | ("  ")
+wrong	ns:ns||ns(ns,ns)#interp	(nil, nil)
+wrong	ns:s if any(s,b)#interp	("", false) | ("a", false) | ("0", false) | (" x ", false) | ("aB", false) | ("a,b", false) | ("12abc", false) | ("  ", false) | (" ", false)
+wrong	ns:s if any(s,ni)#interp	("", nil) | ("a", nil) | ("0", nil) | (" x ", nil) | ("aB", nil) | ("a,b", nil) | ("12abc", nil) | ("  ", nil) | (" ", nil)
+wrong	ns:s if any(s,ns)#interp	("", nil) | ("0", nil) | ("aB", nil) | ("12abc", nil) | (" ", nil)
+wrong	ns:s.presence(s)#interp	("") | ("  ") | (" ")
+panic	ns:s.presence_in(s)#and
+panic	ns:s.presence_in(s)#cond
+panic	ns:s.presence_in(s)#if-cond
+panic	ns:s.presence_in(s)#if-else
+panic	ns:s.presence_in(s)#if-no-else
+panic	ns:s.presence_in(s)#interp
+panic	ns:s.presence_in(s)#local
+panic	ns:s.presence_in(s)#memo
+panic	ns:s.presence_in(s)#or
+panic	ns:s.presence_in(s)#return-if
+panic	ns:s.presence_in(s)#tail
+panic	ns:s.presence_in(s)#to_s+
+panic	ns:s.presence_in(s)#unless-cond
+panic	ns:s.presence_in(s)#||=
+wrong	ns:s[0](s)#interp	("")
+wrong	ns:s[0](s)#to_s+	("")
+panic	s:%w.index_by(s)#and
+panic	s:%w.index_by(s)#block
+refused	s:%w.index_by(s)#case
+panic	s:%w.index_by(s)#cond
+panic	s:%w.index_by(s)#if-cond
+panic	s:%w.index_by(s)#if-else
+panic	s:%w.index_by(s)#if-no-else
+panic	s:%w.index_by(s)#interp
+panic	s:%w.index_by(s)#local
+panic	s:%w.index_by(s)#memo
+panic	s:%w.index_by(s)#or
+panic	s:%w.index_by(s)#return-if
+panic	s:%w.index_by(s)#tail
+panic	s:%w.index_by(s)#to_s+
+panic	s:%w.index_by(s)#unless-cond
+panic	s:%w.index_by(s)#||=
+refused	s:AS::JSON.dump(h)(h)#and
+refused	s:AS::JSON.dump(h)(h)#block
+refused	s:AS::JSON.dump(h)(h)#case
+refused	s:AS::JSON.dump(h)(h)#cond
+refused	s:AS::JSON.dump(h)(h)#if-cond
+refused	s:AS::JSON.dump(h)(h)#if-else
+refused	s:AS::JSON.dump(h)(h)#if-no-else
+refused	s:AS::JSON.dump(h)(h)#interp
+refused	s:AS::JSON.dump(h)(h)#local
+refused	s:AS::JSON.dump(h)(h)#memo
+refused	s:AS::JSON.dump(h)(h)#or
+refused	s:AS::JSON.dump(h)(h)#return-if
+refused	s:AS::JSON.dump(h)(h)#tail
+refused	s:AS::JSON.dump(h)(h)#to_s+
+refused	s:AS::JSON.dump(h)(h)#unless-cond
+refused	s:AS::JSON.dump(h)(h)#||=
+refused	s:Base64.strict_decode64(s)#and
+refused	s:Base64.strict_decode64(s)#block
+refused	s:Base64.strict_decode64(s)#case
+refused	s:Base64.strict_decode64(s)#cond
+refused	s:Base64.strict_decode64(s)#if-cond
+refused	s:Base64.strict_decode64(s)#if-else
+refused	s:Base64.strict_decode64(s)#if-no-else
+refused	s:Base64.strict_decode64(s)#interp
+refused	s:Base64.strict_decode64(s)#local
+refused	s:Base64.strict_decode64(s)#memo
+refused	s:Base64.strict_decode64(s)#or
+refused	s:Base64.strict_decode64(s)#return-if
+refused	s:Base64.strict_decode64(s)#tail
+refused	s:Base64.strict_decode64(s)#to_s+
+refused	s:Base64.strict_decode64(s)#unless-cond
+refused	s:Base64.strict_decode64(s)#||=
+refused	s:Base64.urlsafe_decode64(s)#and
+refused	s:Base64.urlsafe_decode64(s)#block
+refused	s:Base64.urlsafe_decode64(s)#case
+refused	s:Base64.urlsafe_decode64(s)#cond
+refused	s:Base64.urlsafe_decode64(s)#if-cond
+refused	s:Base64.urlsafe_decode64(s)#if-else
+refused	s:Base64.urlsafe_decode64(s)#if-no-else
+refused	s:Base64.urlsafe_decode64(s)#interp
+refused	s:Base64.urlsafe_decode64(s)#local
+refused	s:Base64.urlsafe_decode64(s)#memo
+refused	s:Base64.urlsafe_decode64(s)#or
+refused	s:Base64.urlsafe_decode64(s)#return-if
+refused	s:Base64.urlsafe_decode64(s)#tail
+refused	s:Base64.urlsafe_decode64(s)#to_s+
+refused	s:Base64.urlsafe_decode64(s)#unless-cond
+refused	s:Base64.urlsafe_decode64(s)#||=
+panic	s:ERB::Util.h(s)#and
+panic	s:ERB::Util.h(s)#block
+refused	s:ERB::Util.h(s)#case
+panic	s:ERB::Util.h(s)#cond
+panic	s:ERB::Util.h(s)#if-cond
+panic	s:ERB::Util.h(s)#if-else
+panic	s:ERB::Util.h(s)#if-no-else
+panic	s:ERB::Util.h(s)#interp
+panic	s:ERB::Util.h(s)#local
+panic	s:ERB::Util.h(s)#memo
+panic	s:ERB::Util.h(s)#or
+panic	s:ERB::Util.h(s)#return-if
+panic	s:ERB::Util.h(s)#tail
+panic	s:ERB::Util.h(s)#to_s+
+panic	s:ERB::Util.h(s)#unless-cond
+panic	s:ERB::Util.h(s)#||=
+refused	s:JSON.generate(s)#case
+panic	s:MD5.hexdigest(s)#and
+panic	s:MD5.hexdigest(s)#block
+refused	s:MD5.hexdigest(s)#case
+panic	s:MD5.hexdigest(s)#cond
+panic	s:MD5.hexdigest(s)#if-cond
+panic	s:MD5.hexdigest(s)#if-else
+panic	s:MD5.hexdigest(s)#if-no-else
+panic	s:MD5.hexdigest(s)#interp
+panic	s:MD5.hexdigest(s)#local
+panic	s:MD5.hexdigest(s)#memo
+panic	s:MD5.hexdigest(s)#or
+panic	s:MD5.hexdigest(s)#return-if
+panic	s:MD5.hexdigest(s)#tail
+panic	s:MD5.hexdigest(s)#to_s+
+panic	s:MD5.hexdigest(s)#unless-cond
+panic	s:MD5.hexdigest(s)#||=
+panic	s:SHA256.base64digest(s)#and
+panic	s:SHA256.base64digest(s)#block
+refused	s:SHA256.base64digest(s)#case
+panic	s:SHA256.base64digest(s)#cond
+panic	s:SHA256.base64digest(s)#if-cond
+panic	s:SHA256.base64digest(s)#if-else
+panic	s:SHA256.base64digest(s)#if-no-else
+panic	s:SHA256.base64digest(s)#interp
+panic	s:SHA256.base64digest(s)#local
+panic	s:SHA256.base64digest(s)#memo
+panic	s:SHA256.base64digest(s)#or
+panic	s:SHA256.base64digest(s)#return-if
+panic	s:SHA256.base64digest(s)#tail
+panic	s:SHA256.base64digest(s)#to_s+
+panic	s:SHA256.base64digest(s)#unless-cond
+panic	s:SHA256.base64digest(s)#||=
+panic	s:SHA256.hexdigest(s)#and
+panic	s:SHA256.hexdigest(s)#block
+refused	s:SHA256.hexdigest(s)#case
+panic	s:SHA256.hexdigest(s)#cond
+panic	s:SHA256.hexdigest(s)#if-cond
+panic	s:SHA256.hexdigest(s)#if-else
+panic	s:SHA256.hexdigest(s)#if-no-else
+panic	s:SHA256.hexdigest(s)#interp
+panic	s:SHA256.hexdigest(s)#local
+panic	s:SHA256.hexdigest(s)#memo
+panic	s:SHA256.hexdigest(s)#or
+panic	s:SHA256.hexdigest(s)#return-if
+panic	s:SHA256.hexdigest(s)#tail
+panic	s:SHA256.hexdigest(s)#to_s+
+panic	s:SHA256.hexdigest(s)#unless-cond
+panic	s:SHA256.hexdigest(s)#||=
+refused	s:String.new(s)#case
+panic	s:Time.strftime(i)#and
+panic	s:Time.strftime(i)#block
+refused	s:Time.strftime(i)#case
+panic	s:Time.strftime(i)#cond
+panic	s:Time.strftime(i)#if-cond
+panic	s:Time.strftime(i)#if-else
+panic	s:Time.strftime(i)#if-no-else
+panic	s:Time.strftime(i)#interp
+panic	s:Time.strftime(i)#local
+panic	s:Time.strftime(i)#memo
+panic	s:Time.strftime(i)#or
+panic	s:Time.strftime(i)#return-if
+panic	s:Time.strftime(i)#tail
+panic	s:Time.strftime(i)#to_s+
+panic	s:Time.strftime(i)#unless-cond
+panic	s:Time.strftime(i)#||=
+panic	s:Time.to_fs(:db)(i)#and
+panic	s:Time.to_fs(:db)(i)#block
+refused	s:Time.to_fs(:db)(i)#case
+panic	s:Time.to_fs(:db)(i)#cond
+panic	s:Time.to_fs(:db)(i)#if-cond
+panic	s:Time.to_fs(:db)(i)#if-else
+panic	s:Time.to_fs(:db)(i)#if-no-else
+panic	s:Time.to_fs(:db)(i)#interp
+panic	s:Time.to_fs(:db)(i)#local
+panic	s:Time.to_fs(:db)(i)#memo
+panic	s:Time.to_fs(:db)(i)#or
+panic	s:Time.to_fs(:db)(i)#return-if
+panic	s:Time.to_fs(:db)(i)#tail
+panic	s:Time.to_fs(:db)(i)#to_s+
+panic	s:Time.to_fs(:db)(i)#unless-cond
+panic	s:Time.to_fs(:db)(i)#||=
+panic	s:Time.to_fs(:epoch)(i)#and
+panic	s:Time.to_fs(:epoch)(i)#block
+refused	s:Time.to_fs(:epoch)(i)#case
+panic	s:Time.to_fs(:epoch)(i)#cond
+panic	s:Time.to_fs(:epoch)(i)#if-cond
+panic	s:Time.to_fs(:epoch)(i)#if-else
+panic	s:Time.to_fs(:epoch)(i)#if-no-else
+panic	s:Time.to_fs(:epoch)(i)#interp
+panic	s:Time.to_fs(:epoch)(i)#local
+panic	s:Time.to_fs(:epoch)(i)#memo
+panic	s:Time.to_fs(:epoch)(i)#or
+panic	s:Time.to_fs(:epoch)(i)#return-if
+panic	s:Time.to_fs(:epoch)(i)#tail
+panic	s:Time.to_fs(:epoch)(i)#to_s+
+panic	s:Time.to_fs(:epoch)(i)#unless-cond
+panic	s:Time.to_fs(:epoch)(i)#||=
+panic	s:Time.to_fs(i)#and
+panic	s:Time.to_fs(i)#block
+refused	s:Time.to_fs(i)#case
+panic	s:Time.to_fs(i)#cond
+panic	s:Time.to_fs(i)#if-cond
+panic	s:Time.to_fs(i)#if-else
+panic	s:Time.to_fs(i)#if-no-else
+panic	s:Time.to_fs(i)#interp
+panic	s:Time.to_fs(i)#local
+panic	s:Time.to_fs(i)#memo
+panic	s:Time.to_fs(i)#or
+panic	s:Time.to_fs(i)#return-if
+panic	s:Time.to_fs(i)#tail
+panic	s:Time.to_fs(i)#to_s+
+panic	s:Time.to_fs(i)#unless-cond
+panic	s:Time.to_fs(i)#||=
+refused	s:TimeZone.tzinfo.name(b)#and
+refused	s:TimeZone.tzinfo.name(b)#block
+refused	s:TimeZone.tzinfo.name(b)#case
+refused	s:TimeZone.tzinfo.name(b)#cond
+refused	s:TimeZone.tzinfo.name(b)#if-cond
+refused	s:TimeZone.tzinfo.name(b)#if-else
+refused	s:TimeZone.tzinfo.name(b)#if-no-else
+refused	s:TimeZone.tzinfo.name(b)#interp
+refused	s:TimeZone.tzinfo.name(b)#local
+refused	s:TimeZone.tzinfo.name(b)#memo
+refused	s:TimeZone.tzinfo.name(b)#or
+refused	s:TimeZone.tzinfo.name(b)#return-if
+refused	s:TimeZone.tzinfo.name(b)#tail
+refused	s:TimeZone.tzinfo.name(b)#to_s+
+refused	s:TimeZone.tzinfo.name(b)#unless-cond
+refused	s:TimeZone.tzinfo.name(b)#||=
+panic	s:URI.join(s)#and
+panic	s:URI.join(s)#block
+refused	s:URI.join(s)#case
+panic	s:URI.join(s)#cond
+panic	s:URI.join(s)#if-cond
+panic	s:URI.join(s)#if-else
+panic	s:URI.join(s)#if-no-else
+panic	s:URI.join(s)#interp
+panic	s:URI.join(s)#local
+panic	s:URI.join(s)#memo
+panic	s:URI.join(s)#or
+panic	s:URI.join(s)#return-if
+panic	s:URI.join(s)#tail
+panic	s:URI.join(s)#to_s+
+panic	s:URI.join(s)#unless-cond
+panic	s:URI.join(s)#||=
+panic	s:URI.parse(s)#and
+panic	s:URI.parse(s)#block
+refused	s:URI.parse(s)#case
+panic	s:URI.parse(s)#cond
+panic	s:URI.parse(s)#if-cond
+panic	s:URI.parse(s)#if-else
+panic	s:URI.parse(s)#if-no-else
+panic	s:URI.parse(s)#interp
+panic	s:URI.parse(s)#local
+panic	s:URI.parse(s)#memo
+panic	s:URI.parse(s)#or
+panic	s:URI.parse(s)#return-if
+panic	s:URI.parse(s)#tail
+panic	s:URI.parse(s)#to_s+
+panic	s:URI.parse(s)#unless-cond
+panic	s:URI.parse(s)#||=
+refused	s:[].push*.join(ai)#and
+refused	s:[].push*.join(ai)#block
+refused	s:[].push*.join(ai)#case
+refused	s:[].push*.join(ai)#cond
+refused	s:[].push*.join(ai)#if-cond
+refused	s:[].push*.join(ai)#if-else
+refused	s:[].push*.join(ai)#if-no-else
+refused	s:[].push*.join(ai)#interp
+refused	s:[].push*.join(ai)#local
+refused	s:[].push*.join(ai)#memo
+refused	s:[].push*.join(ai)#or
+refused	s:[].push*.join(ai)#return-if
+refused	s:[].push*.join(ai)#tail
+refused	s:[].push*.join(ai)#to_s+
+refused	s:[].push*.join(ai)#unless-cond
+refused	s:[].push*.join(ai)#||=
+panic	s:[].push.index_by(s,s)#and
+panic	s:[].push.index_by(s,s)#block
+refused	s:[].push.index_by(s,s)#case
+panic	s:[].push.index_by(s,s)#cond
+panic	s:[].push.index_by(s,s)#if-cond
+panic	s:[].push.index_by(s,s)#if-else
+panic	s:[].push.index_by(s,s)#if-no-else
+panic	s:[].push.index_by(s,s)#interp
+panic	s:[].push.index_by(s,s)#local
+panic	s:[].push.index_by(s,s)#memo
+panic	s:[].push.index_by(s,s)#or
+panic	s:[].push.index_by(s,s)#return-if
+panic	s:[].push.index_by(s,s)#tail
+panic	s:[].push.index_by(s,s)#to_s+
+panic	s:[].push.index_by(s,s)#unless-cond
+panic	s:[].push.index_by(s,s)#||=
+refused	s:[ns,ns].join(ns,ns)#case
+refused	s:[sy,sy].each(sy)#case
+refused	s:ai.join(ai)#case
+refused	s:any.to_s(ai)#and
+refused	s:any.to_s(ai)#block
+refused	s:any.to_s(ai)#case
+refused	s:any.to_s(ai)#cond
+refused	s:any.to_s(ai)#if-cond
+refused	s:any.to_s(ai)#if-else
+refused	s:any.to_s(ai)#if-no-else
+refused	s:any.to_s(ai)#interp
+refused	s:any.to_s(ai)#local
+refused	s:any.to_s(ai)#memo
+refused	s:any.to_s(ai)#or
+refused	s:any.to_s(ai)#return-if
+refused	s:any.to_s(ai)#tail
+refused	s:any.to_s(ai)#to_s+
+refused	s:any.to_s(ai)#unless-cond
+refused	s:any.to_s(ai)#||=
+refused	s:any.to_s(as)#and
+refused	s:any.to_s(as)#block
+refused	s:any.to_s(as)#case
+refused	s:any.to_s(as)#cond
+refused	s:any.to_s(as)#if-cond
+refused	s:any.to_s(as)#if-else
+refused	s:any.to_s(as)#if-no-else
+refused	s:any.to_s(as)#interp
+refused	s:any.to_s(as)#local
+refused	s:any.to_s(as)#memo
+refused	s:any.to_s(as)#or
+refused	s:any.to_s(as)#return-if
+refused	s:any.to_s(as)#tail
+refused	s:any.to_s(as)#to_s+
+refused	s:any.to_s(as)#unless-cond
+refused	s:any.to_s(as)#||=
+refused	s:any.to_s(b)#case
+wrong	s:any.to_s(f)#block	(0.0) | (3.0) | (1.0e20)
+refused	s:any.to_s(f)#case
+wrong	s:any.to_s(f)#if-else	(0.0, true) | (3.0, true) | (1.0e20, true)
+wrong	s:any.to_s(f)#if-no-else	(0.0, true) | (3.0, true) | (1.0e20, true)
+wrong	s:any.to_s(f)#interp	(0.0) | (3.0) | (1.0e20)
+wrong	s:any.to_s(f)#local	(0.0) | (3.0) | (1.0e20)
+wrong	s:any.to_s(f)#memo	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	s:any.to_s(f)#or	(0.0) | (3.0) | (1.0e20)
+wrong	s:any.to_s(f)#return-if	(0.0, true) | (3.0, true) | (1.0e20, true)
+wrong	s:any.to_s(f)#tail	(0.0) | (3.0) | (1.0e20)
+wrong	s:any.to_s(f)#to_s+	(0.0) | (3.0) | (1.0e20)
+wrong	s:any.to_s(f)#||=	(0.0) | (3.0) | (1.0e20)
+wrong	s:any.to_s(h)#block	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+refused	s:any.to_s(h)#case
+wrong	s:any.to_s(h)#if-else	({}, true) | ({ "a" => 1 }, true) | ({ "b" => 0, "a" => -2 }, true)
+wrong	s:any.to_s(h)#if-no-else	({}, true) | ({ "a" => 1 }, true) | ({ "b" => 0, "a" => -2 }, true)
+wrong	s:any.to_s(h)#interp	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	s:any.to_s(h)#local	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	s:any.to_s(h)#memo	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	s:any.to_s(h)#or	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	s:any.to_s(h)#return-if	({}, true) | ({ "a" => 1 }, true) | ({ "b" => 0, "a" => -2 }, true)
+wrong	s:any.to_s(h)#tail	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	s:any.to_s(h)#to_s+	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	s:any.to_s(h)#||=	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+refused	s:any.to_s(i)#case
+refused	s:any.to_s(ni)#case
+refused	s:any.to_s(ns)#case
+refused	s:any.to_s(s)#case
+refused	s:any.to_s(sy)#case
+refused	s:any?s:s(ai,s,s)#case
+refused	s:any?s:s(as,s,s)#case
+refused	s:any?s:s(b,s,s)#case
+refused	s:any?s:s(f,s,s)#case
+refused	s:any?s:s(h,s,s)#case
+refused	s:any?s:s(i,s,s)#case
+refused	s:any?s:s(ni,s,s)#case
+refused	s:any?s:s(ns,s,s)#case
+refused	s:any?s:s(s,s,s)#case
+refused	s:any?s:s(sy,s,s)#case
+refused	s:as.each(as)#case
+refused	s:as.join(as)#case
+panic	s:as.to_sentence(as)#and
+panic	s:as.to_sentence(as)#block
+refused	s:as.to_sentence(as)#case
+panic	s:as.to_sentence(as)#cond
+panic	s:as.to_sentence(as)#if-cond
+panic	s:as.to_sentence(as)#if-else
+panic	s:as.to_sentence(as)#if-no-else
+panic	s:as.to_sentence(as)#interp
+panic	s:as.to_sentence(as)#local
+panic	s:as.to_sentence(as)#memo
+panic	s:as.to_sentence(as)#or
+panic	s:as.to_sentence(as)#return-if
+panic	s:as.to_sentence(as)#tail
+panic	s:as.to_sentence(as)#to_s+
+panic	s:as.to_sentence(as)#unless-cond
+panic	s:as.to_sentence(as)#||=
+refused	s:b?s:s(b,s,s)#case
+panic	s:c.controller_name(s)#and
+panic	s:c.controller_name(s)#block
+refused	s:c.controller_name(s)#case
+panic	s:c.controller_name(s)#cond
+panic	s:c.controller_name(s)#if-cond
+panic	s:c.controller_name(s)#if-else
+panic	s:c.controller_name(s)#if-no-else
+panic	s:c.controller_name(s)#interp
+panic	s:c.controller_name(s)#local
+panic	s:c.controller_name(s)#memo
+panic	s:c.controller_name(s)#or
+panic	s:c.controller_name(s)#return-if
+panic	s:c.controller_name(s)#tail
+panic	s:c.controller_name(s)#to_s+
+panic	s:c.controller_name(s)#unless-cond
+panic	s:c.controller_name(s)#||=
+panic	s:c.params(s)#and
+panic	s:c.params(s)#block
+refused	s:c.params(s)#case
+panic	s:c.params(s)#cond
+panic	s:c.params(s)#if-cond
+panic	s:c.params(s)#if-else
+panic	s:c.params(s)#if-no-else
+panic	s:c.params(s)#interp
+panic	s:c.params(s)#local
+panic	s:c.params(s)#memo
+panic	s:c.params(s)#or
+panic	s:c.params(s)#return-if
+panic	s:c.params(s)#tail
+panic	s:c.params(s)#to_s+
+panic	s:c.params(s)#unless-cond
+panic	s:c.params(s)#||=
+refused	s:c.request(s)#case
+refused	s:case-sy(sy)#and
+refused	s:case-sy(sy)#block
+refused	s:case-sy(sy)#case
+refused	s:case-sy(sy)#cond
+refused	s:case-sy(sy)#if-cond
+refused	s:case-sy(sy)#if-else
+refused	s:case-sy(sy)#if-no-else
+refused	s:case-sy(sy)#interp
+refused	s:case-sy(sy)#local
+refused	s:case-sy(sy)#memo
+refused	s:case-sy(sy)#or
+refused	s:case-sy(sy)#return-if
+refused	s:case-sy(sy)#tail
+refused	s:case-sy(sy)#to_s+
+refused	s:case-sy(sy)#unless-cond
+refused	s:case-sy(sy)#||=
+panic	s:defined?(i)#and
+panic	s:defined?(i)#block
+refused	s:defined?(i)#case
+panic	s:defined?(i)#cond
+panic	s:defined?(i)#if-cond
+panic	s:defined?(i)#if-else
+panic	s:defined?(i)#if-no-else
+panic	s:defined?(i)#interp
+panic	s:defined?(i)#local
+panic	s:defined?(i)#memo
+panic	s:defined?(i)#or
+panic	s:defined?(i)#return-if
+panic	s:defined?(i)#tail
+panic	s:defined?(i)#to_s+
+panic	s:defined?(i)#unless-cond
+panic	s:defined?(i)#||=
+refused	s:elsif(i)#case
+panic	s:format-d(i)#and
+panic	s:format-d(i)#block
+refused	s:format-d(i)#case
+panic	s:format-d(i)#cond
+panic	s:format-d(i)#if-cond
+panic	s:format-d(i)#if-else
+panic	s:format-d(i)#if-no-else
+panic	s:format-d(i)#interp
+panic	s:format-d(i)#local
+panic	s:format-d(i)#memo
+panic	s:format-d(i)#or
+panic	s:format-d(i)#return-if
+panic	s:format-d(i)#tail
+panic	s:format-d(i)#to_s+
+panic	s:format-d(i)#unless-cond
+panic	s:format-d(i)#||=
+panic	s:format-f(f)#and
+panic	s:format-f(f)#block
+refused	s:format-f(f)#case
+panic	s:format-f(f)#cond
+panic	s:format-f(f)#if-cond
+panic	s:format-f(f)#if-else
+panic	s:format-f(f)#if-no-else
+panic	s:format-f(f)#interp
+panic	s:format-f(f)#local
+panic	s:format-f(f)#memo
+panic	s:format-f(f)#or
+panic	s:format-f(f)#return-if
+panic	s:format-f(f)#tail
+panic	s:format-f(f)#to_s+
+panic	s:format-f(f)#unless-cond
+panic	s:format-f(f)#||=
+panic	s:h.capture(s)#and
+panic	s:h.capture(s)#block
+refused	s:h.capture(s)#case
+panic	s:h.capture(s)#cond
+panic	s:h.capture(s)#if-cond
+panic	s:h.capture(s)#if-else
+panic	s:h.capture(s)#if-no-else
+panic	s:h.capture(s)#interp
+panic	s:h.capture(s)#local
+panic	s:h.capture(s)#memo
+panic	s:h.capture(s)#or
+panic	s:h.capture(s)#return-if
+panic	s:h.capture(s)#tail
+panic	s:h.capture(s)#to_s+
+panic	s:h.capture(s)#unless-cond
+panic	s:h.capture(s)#||=
+panic	s:h.concat(s)#and
+panic	s:h.concat(s)#block
+refused	s:h.concat(s)#case
+panic	s:h.concat(s)#cond
+panic	s:h.concat(s)#if-cond
+panic	s:h.concat(s)#if-else
+panic	s:h.concat(s)#if-no-else
+panic	s:h.concat(s)#interp
+panic	s:h.concat(s)#local
+panic	s:h.concat(s)#memo
+panic	s:h.concat(s)#or
+panic	s:h.concat(s)#return-if
+panic	s:h.concat(s)#tail
+panic	s:h.concat(s)#to_s+
+panic	s:h.concat(s)#unless-cond
+panic	s:h.concat(s)#||=
+wrong	s:h.concat-rescued(s)#block	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+refused	s:h.concat-rescued(s)#case
+wrong	s:h.concat-rescued(s)#if-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.concat-rescued(s)#if-no-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.concat-rescued(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#local	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#memo	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#or	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#return-if	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.concat-rescued(s)#tail	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#to_s+	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#||=	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+panic	s:h.content_tag(s)#and
+panic	s:h.content_tag(s)#block
+refused	s:h.content_tag(s)#case
+panic	s:h.content_tag(s)#cond
+panic	s:h.content_tag(s)#if-cond
+panic	s:h.content_tag(s)#if-else
+panic	s:h.content_tag(s)#if-no-else
+panic	s:h.content_tag(s)#interp
+panic	s:h.content_tag(s)#local
+panic	s:h.content_tag(s)#memo
+panic	s:h.content_tag(s)#or
+panic	s:h.content_tag(s)#return-if
+panic	s:h.content_tag(s)#tail
+panic	s:h.content_tag(s)#to_s+
+panic	s:h.content_tag(s)#unless-cond
+panic	s:h.content_tag(s)#||=
+panic	s:h.hidden_field_tag(s)#and
+panic	s:h.hidden_field_tag(s)#block
+refused	s:h.hidden_field_tag(s)#case
+panic	s:h.hidden_field_tag(s)#cond
+panic	s:h.hidden_field_tag(s)#if-cond
+panic	s:h.hidden_field_tag(s)#if-else
+panic	s:h.hidden_field_tag(s)#if-no-else
+panic	s:h.hidden_field_tag(s)#interp
+panic	s:h.hidden_field_tag(s)#local
+panic	s:h.hidden_field_tag(s)#memo
+panic	s:h.hidden_field_tag(s)#or
+panic	s:h.hidden_field_tag(s)#return-if
+panic	s:h.hidden_field_tag(s)#tail
+panic	s:h.hidden_field_tag(s)#to_s+
+panic	s:h.hidden_field_tag(s)#unless-cond
+panic	s:h.hidden_field_tag(s)#||=
+panic	s:h.image_tag(s)#and
+panic	s:h.image_tag(s)#block
+refused	s:h.image_tag(s)#case
+panic	s:h.image_tag(s)#cond
+panic	s:h.image_tag(s)#if-cond
+panic	s:h.image_tag(s)#if-else
+panic	s:h.image_tag(s)#if-no-else
+panic	s:h.image_tag(s)#interp
+panic	s:h.image_tag(s)#local
+panic	s:h.image_tag(s)#memo
+panic	s:h.image_tag(s)#or
+panic	s:h.image_tag(s)#return-if
+panic	s:h.image_tag(s)#tail
+panic	s:h.image_tag(s)#to_s+
+panic	s:h.image_tag(s)#unless-cond
+panic	s:h.image_tag(s)#||=
+panic	s:h.image_url(s)#and
+panic	s:h.image_url(s)#block
+refused	s:h.image_url(s)#case
+panic	s:h.image_url(s)#cond
+panic	s:h.image_url(s)#if-cond
+panic	s:h.image_url(s)#if-else
+panic	s:h.image_url(s)#if-no-else
+panic	s:h.image_url(s)#interp
+panic	s:h.image_url(s)#local
+panic	s:h.image_url(s)#memo
+panic	s:h.image_url(s)#or
+panic	s:h.image_url(s)#return-if
+panic	s:h.image_url(s)#tail
+panic	s:h.image_url(s)#to_s+
+panic	s:h.image_url(s)#unless-cond
+panic	s:h.image_url(s)#||=
+panic	s:h.link_to(s)#and
+panic	s:h.link_to(s)#block
+refused	s:h.link_to(s)#case
+panic	s:h.link_to(s)#cond
+panic	s:h.link_to(s)#if-cond
+panic	s:h.link_to(s)#if-else
+panic	s:h.link_to(s)#if-no-else
+panic	s:h.link_to(s)#interp
+panic	s:h.link_to(s)#local
+panic	s:h.link_to(s)#memo
+panic	s:h.link_to(s)#or
+panic	s:h.link_to(s)#return-if
+panic	s:h.link_to(s)#tail
+panic	s:h.link_to(s)#to_s+
+panic	s:h.link_to(s)#unless-cond
+panic	s:h.link_to(s)#||=
+panic	s:h.link_to_if(b,s)#and
+panic	s:h.link_to_if(b,s)#block
+refused	s:h.link_to_if(b,s)#case
+panic	s:h.link_to_if(b,s)#cond
+panic	s:h.link_to_if(b,s)#if-cond
+panic	s:h.link_to_if(b,s)#if-else
+panic	s:h.link_to_if(b,s)#if-no-else
+panic	s:h.link_to_if(b,s)#interp
+panic	s:h.link_to_if(b,s)#local
+panic	s:h.link_to_if(b,s)#memo
+panic	s:h.link_to_if(b,s)#or
+panic	s:h.link_to_if(b,s)#return-if
+panic	s:h.link_to_if(b,s)#tail
+panic	s:h.link_to_if(b,s)#to_s+
+panic	s:h.link_to_if(b,s)#unless-cond
+panic	s:h.link_to_if(b,s)#||=
+panic	s:h.number_with_delimiter(i)#and
+panic	s:h.number_with_delimiter(i)#block
+refused	s:h.number_with_delimiter(i)#case
+panic	s:h.number_with_delimiter(i)#cond
+panic	s:h.number_with_delimiter(i)#if-cond
+panic	s:h.number_with_delimiter(i)#if-else
+panic	s:h.number_with_delimiter(i)#if-no-else
+panic	s:h.number_with_delimiter(i)#interp
+panic	s:h.number_with_delimiter(i)#local
+panic	s:h.number_with_delimiter(i)#memo
+panic	s:h.number_with_delimiter(i)#or
+panic	s:h.number_with_delimiter(i)#return-if
+panic	s:h.number_with_delimiter(i)#tail
+panic	s:h.number_with_delimiter(i)#to_s+
+panic	s:h.number_with_delimiter(i)#unless-cond
+panic	s:h.number_with_delimiter(i)#||=
+panic	s:h.raw(s)#and
+panic	s:h.raw(s)#block
+refused	s:h.raw(s)#case
+panic	s:h.raw(s)#cond
+panic	s:h.raw(s)#if-cond
+panic	s:h.raw(s)#if-else
+panic	s:h.raw(s)#if-no-else
+panic	s:h.raw(s)#interp
+panic	s:h.raw(s)#local
+panic	s:h.raw(s)#memo
+panic	s:h.raw(s)#or
+panic	s:h.raw(s)#return-if
+panic	s:h.raw(s)#tail
+panic	s:h.raw(s)#to_s+
+panic	s:h.raw(s)#unless-cond
+panic	s:h.raw(s)#||=
+panic	s:h.render(s)#and
+panic	s:h.render(s)#block
+refused	s:h.render(s)#case
+panic	s:h.render(s)#cond
+panic	s:h.render(s)#if-cond
+panic	s:h.render(s)#if-else
+panic	s:h.render(s)#if-no-else
+panic	s:h.render(s)#interp
+panic	s:h.render(s)#local
+panic	s:h.render(s)#memo
+panic	s:h.render(s)#or
+panic	s:h.render(s)#return-if
+panic	s:h.render(s)#tail
+panic	s:h.render(s)#to_s+
+panic	s:h.render(s)#unless-cond
+panic	s:h.render(s)#||=
+wrong	s:h.render-rescued(s)#block	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+refused	s:h.render-rescued(s)#case
+wrong	s:h.render-rescued(s)#if-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.render-rescued(s)#if-no-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.render-rescued(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#local	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#memo	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#or	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#return-if	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.render-rescued(s)#tail	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#to_s+	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#||=	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+panic	s:h.simple_format(s)#and
+panic	s:h.simple_format(s)#block
+refused	s:h.simple_format(s)#case
+panic	s:h.simple_format(s)#cond
+panic	s:h.simple_format(s)#if-cond
+panic	s:h.simple_format(s)#if-else
+panic	s:h.simple_format(s)#if-no-else
+panic	s:h.simple_format(s)#interp
+panic	s:h.simple_format(s)#local
+panic	s:h.simple_format(s)#memo
+panic	s:h.simple_format(s)#or
+panic	s:h.simple_format(s)#return-if
+panic	s:h.simple_format(s)#tail
+panic	s:h.simple_format(s)#to_s+
+panic	s:h.simple_format(s)#unless-cond
+panic	s:h.simple_format(s)#||=
+wrong	s:h.simple_format-rescued(s)#block	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+refused	s:h.simple_format-rescued(s)#case
+wrong	s:h.simple_format-rescued(s)#if-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.simple_format-rescued(s)#if-no-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.simple_format-rescued(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#local	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#memo	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#or	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#return-if	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.simple_format-rescued(s)#tail	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#to_s+	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#||=	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+panic	s:h.stylesheet_link_tag(s)#and
+panic	s:h.stylesheet_link_tag(s)#block
+refused	s:h.stylesheet_link_tag(s)#case
+panic	s:h.stylesheet_link_tag(s)#cond
+panic	s:h.stylesheet_link_tag(s)#if-cond
+panic	s:h.stylesheet_link_tag(s)#if-else
+panic	s:h.stylesheet_link_tag(s)#if-no-else
+panic	s:h.stylesheet_link_tag(s)#interp
+panic	s:h.stylesheet_link_tag(s)#local
+panic	s:h.stylesheet_link_tag(s)#memo
+panic	s:h.stylesheet_link_tag(s)#or
+panic	s:h.stylesheet_link_tag(s)#return-if
+panic	s:h.stylesheet_link_tag(s)#tail
+panic	s:h.stylesheet_link_tag(s)#to_s+
+panic	s:h.stylesheet_link_tag(s)#unless-cond
+panic	s:h.stylesheet_link_tag(s)#||=
+panic	s:h.tag(s)#and
+panic	s:h.tag(s)#block
+refused	s:h.tag(s)#case
+panic	s:h.tag(s)#cond
+panic	s:h.tag(s)#if-cond
+panic	s:h.tag(s)#if-else
+panic	s:h.tag(s)#if-no-else
+panic	s:h.tag(s)#interp
+panic	s:h.tag(s)#local
+panic	s:h.tag(s)#memo
+panic	s:h.tag(s)#or
+panic	s:h.tag(s)#return-if
+panic	s:h.tag(s)#tail
+panic	s:h.tag(s)#to_s+
+panic	s:h.tag(s)#unless-cond
+panic	s:h.tag(s)#||=
+panic	s:h.tag.span(s)#and
+panic	s:h.tag.span(s)#block
+refused	s:h.tag.span(s)#case
+panic	s:h.tag.span(s)#cond
+panic	s:h.tag.span(s)#if-cond
+panic	s:h.tag.span(s)#if-else
+panic	s:h.tag.span(s)#if-no-else
+panic	s:h.tag.span(s)#interp
+panic	s:h.tag.span(s)#local
+panic	s:h.tag.span(s)#memo
+panic	s:h.tag.span(s)#or
+panic	s:h.tag.span(s)#return-if
+panic	s:h.tag.span(s)#tail
+panic	s:h.tag.span(s)#to_s+
+panic	s:h.tag.span(s)#unless-cond
+panic	s:h.tag.span(s)#||=
+panic	s:h.url_for(s)#and
+panic	s:h.url_for(s)#block
+refused	s:h.url_for(s)#case
+panic	s:h.url_for(s)#cond
+panic	s:h.url_for(s)#if-cond
+panic	s:h.url_for(s)#if-else
+panic	s:h.url_for(s)#if-no-else
+panic	s:h.url_for(s)#interp
+panic	s:h.url_for(s)#local
+panic	s:h.url_for(s)#memo
+panic	s:h.url_for(s)#or
+panic	s:h.url_for(s)#return-if
+panic	s:h.url_for(s)#tail
+panic	s:h.url_for(s)#to_s+
+panic	s:h.url_for(s)#unless-cond
+panic	s:h.url_for(s)#||=
+panic	s:h.word_wrap(s)#and
+panic	s:h.word_wrap(s)#block
+refused	s:h.word_wrap(s)#case
+panic	s:h.word_wrap(s)#cond
+panic	s:h.word_wrap(s)#if-cond
+panic	s:h.word_wrap(s)#if-else
+panic	s:h.word_wrap(s)#if-no-else
+panic	s:h.word_wrap(s)#interp
+panic	s:h.word_wrap(s)#local
+panic	s:h.word_wrap(s)#memo
+panic	s:h.word_wrap(s)#or
+panic	s:h.word_wrap(s)#return-if
+panic	s:h.word_wrap(s)#tail
+panic	s:h.word_wrap(s)#to_s+
+panic	s:h.word_wrap(s)#unless-cond
+panic	s:h.word_wrap(s)#||=
+refused	s:heredoc(s)#case
+refused	s:i.to_s(i)#case
+wrong	s:interp(ai)#block	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+refused	s:interp(ai)#case
+wrong	s:interp(ai)#if-else	([], true) | ([3, -7, 10, 2], true) | ([0], true) | ([1, 1, 2], true) | ([10, 9, -1], true)
+wrong	s:interp(ai)#if-no-else	([], true) | ([3, -7, 10, 2], true) | ([0], true) | ([1, 1, 2], true) | ([10, 9, -1], true)
+wrong	s:interp(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+wrong	s:interp(ai)#local	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+wrong	s:interp(ai)#memo	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+wrong	s:interp(ai)#or	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+wrong	s:interp(ai)#return-if	([], true) | ([3, -7, 10, 2], true) | ([0], true) | ([1, 1, 2], true) | ([10, 9, -1], true)
+wrong	s:interp(ai)#tail	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+wrong	s:interp(ai)#to_s+	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+wrong	s:interp(ai)#||=	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
+wrong	s:interp(as)#block	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+refused	s:interp(as)#case
+wrong	s:interp(as)#if-else	([], true) | (["b", "a", "b"], true) | ([""], true) | (["x y", "Z"], true)
+wrong	s:interp(as)#if-no-else	([], true) | (["b", "a", "b"], true) | ([""], true) | (["x y", "Z"], true)
+wrong	s:interp(as)#interp	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+wrong	s:interp(as)#local	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+wrong	s:interp(as)#memo	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+wrong	s:interp(as)#or	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+wrong	s:interp(as)#return-if	([], true) | (["b", "a", "b"], true) | ([""], true) | (["x y", "Z"], true)
+wrong	s:interp(as)#tail	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+wrong	s:interp(as)#to_s+	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+wrong	s:interp(as)#||=	([]) | (["b", "a", "b"]) | ([""]) | (["x y", "Z"])
+refused	s:interp(b)#case
+wrong	s:interp(f)#block	(0.0) | (3.0) | (1.0e20)
+refused	s:interp(f)#case
+wrong	s:interp(f)#if-else	(0.0, true) | (3.0, true) | (1.0e20, true)
+wrong	s:interp(f)#if-no-else	(0.0, true) | (3.0, true) | (1.0e20, true)
+wrong	s:interp(f)#interp	(0.0) | (3.0) | (1.0e20)
+wrong	s:interp(f)#local	(0.0) | (3.0) | (1.0e20)
+wrong	s:interp(f)#memo	(0.0) | (1.5) | (-2.5) | (2.5) | (3.0) | (0.1) | (1.0e20)
+wrong	s:interp(f)#or	(0.0) | (3.0) | (1.0e20)
+wrong	s:interp(f)#return-if	(0.0, true) | (3.0, true) | (1.0e20, true)
+wrong	s:interp(f)#tail	(0.0) | (3.0) | (1.0e20)
+wrong	s:interp(f)#to_s+	(0.0) | (3.0) | (1.0e20)
+wrong	s:interp(f)#||=	(0.0) | (3.0) | (1.0e20)
+wrong	s:interp(h)#block	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+refused	s:interp(h)#case
+wrong	s:interp(h)#if-else	({}, true) | ({ "a" => 1 }, true) | ({ "b" => 0, "a" => -2 }, true)
+wrong	s:interp(h)#if-no-else	({}, true) | ({ "a" => 1 }, true) | ({ "b" => 0, "a" => -2 }, true)
+wrong	s:interp(h)#interp	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	s:interp(h)#local	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	s:interp(h)#memo	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	s:interp(h)#or	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	s:interp(h)#return-if	({}, true) | ({ "a" => 1 }, true) | ({ "b" => 0, "a" => -2 }, true)
+wrong	s:interp(h)#tail	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	s:interp(h)#to_s+	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+wrong	s:interp(h)#||=	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
+refused	s:interp(i)#case
+wrong	s:interp(ni)#block	(nil)
+refused	s:interp(ni)#case
+wrong	s:interp(ni)#if-else	(nil, true)
+wrong	s:interp(ni)#if-no-else	(nil, true)
+wrong	s:interp(ni)#interp	(nil)
+wrong	s:interp(ni)#local	(nil)
+wrong	s:interp(ni)#memo	(nil) | (0) | (5) | (-3)
+wrong	s:interp(ni)#or	(nil)
+wrong	s:interp(ni)#return-if	(nil, true)
+wrong	s:interp(ni)#tail	(nil)
+wrong	s:interp(ni)#to_s+	(nil)
+wrong	s:interp(ni)#||=	(nil)
+wrong	s:interp(ns)#block	(nil)
+refused	s:interp(ns)#case
+wrong	s:interp(ns)#if-else	(nil, true)
+wrong	s:interp(ns)#if-no-else	(nil, true)
+wrong	s:interp(ns)#interp	(nil)
+wrong	s:interp(ns)#local	(nil)
+wrong	s:interp(ns)#memo	(nil) | ("") | ("q") | ("0") | ("  ")
+wrong	s:interp(ns)#or	(nil)
+wrong	s:interp(ns)#return-if	(nil, true)
+wrong	s:interp(ns)#tail	(nil)
+wrong	s:interp(ns)#to_s+	(nil)
+wrong	s:interp(ns)#||=	(nil)
+refused	s:interp(s)#case
+refused	s:interp(sy)#case
+refused	s:interp2(s,i)#case
+refused	s:ns.gsub(ns)#case
+refused	s:ns.to_s(ns)#case
+refused	s:ns||s(ns,s)#case
+wrong	s:regexp.match(s)#block	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+refused	s:regexp.match(s)#case
+wrong	s:regexp.match(s)#if-else	("", true) | ("a", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("  ", true) | (" ", true)
+wrong	s:regexp.match(s)#if-no-else	("", true) | ("a", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("  ", true) | (" ", true)
+wrong	s:regexp.match(s)#interp	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+wrong	s:regexp.match(s)#local	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+wrong	s:regexp.match(s)#memo	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:regexp.match(s)#or	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+wrong	s:regexp.match(s)#return-if	("", true) | ("a", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("  ", true) | (" ", true)
+wrong	s:regexp.match(s)#tail	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+wrong	s:regexp.match(s)#to_s+	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+wrong	s:regexp.match(s)#||=	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+refused	s:s+s(s,s)#case
+build	s:s+s<<s(s,s)#and
+build	s:s+s<<s(s,s)#block
+refused	s:s+s<<s(s,s)#case
+build	s:s+s<<s(s,s)#cond
+build	s:s+s<<s(s,s)#if-cond
+build	s:s+s<<s(s,s)#if-else
+build	s:s+s<<s(s,s)#if-no-else
+build	s:s+s<<s(s,s)#interp
+build	s:s+s<<s(s,s)#local
+build	s:s+s<<s(s,s)#memo
+build	s:s+s<<s(s,s)#or
+build	s:s+s<<s(s,s)#return-if
+build	s:s+s<<s(s,s)#tail
+build	s:s+s<<s(s,s)#to_s+
+build	s:s+s<<s(s,s)#unless-cond
+build	s:s+s<<s(s,s)#||=
+panic	s:s.camelcase(s)#and
+panic	s:s.camelcase(s)#block
+refused	s:s.camelcase(s)#case
+panic	s:s.camelcase(s)#cond
+panic	s:s.camelcase(s)#if-cond
+panic	s:s.camelcase(s)#if-else
+panic	s:s.camelcase(s)#if-no-else
+panic	s:s.camelcase(s)#interp
+panic	s:s.camelcase(s)#local
+panic	s:s.camelcase(s)#memo
+panic	s:s.camelcase(s)#or
+panic	s:s.camelcase(s)#return-if
+panic	s:s.camelcase(s)#tail
+panic	s:s.camelcase(s)#to_s+
+panic	s:s.camelcase(s)#unless-cond
+panic	s:s.camelcase(s)#||=
+panic	s:s.camelize(s)#and
+panic	s:s.camelize(s)#block
+refused	s:s.camelize(s)#case
+panic	s:s.camelize(s)#cond
+panic	s:s.camelize(s)#if-cond
+panic	s:s.camelize(s)#if-else
+panic	s:s.camelize(s)#if-no-else
+panic	s:s.camelize(s)#interp
+panic	s:s.camelize(s)#local
+panic	s:s.camelize(s)#memo
+panic	s:s.camelize(s)#or
+panic	s:s.camelize(s)#return-if
+panic	s:s.camelize(s)#tail
+panic	s:s.camelize(s)#to_s+
+panic	s:s.camelize(s)#unless-cond
+panic	s:s.camelize(s)#||=
+refused	s:s.capitalize(s)#case
+refused	s:s.chomp(s)#case
+panic	s:s.classify(s)#and
+panic	s:s.classify(s)#block
+refused	s:s.classify(s)#case
+panic	s:s.classify(s)#cond
+panic	s:s.classify(s)#if-cond
+panic	s:s.classify(s)#if-else
+panic	s:s.classify(s)#if-no-else
+panic	s:s.classify(s)#interp
+panic	s:s.classify(s)#local
+panic	s:s.classify(s)#memo
+panic	s:s.classify(s)#or
+panic	s:s.classify(s)#return-if
+panic	s:s.classify(s)#tail
+panic	s:s.classify(s)#to_s+
+panic	s:s.classify(s)#unless-cond
+panic	s:s.classify(s)#||=
+panic	s:s.dasherize(s)#and
+panic	s:s.dasherize(s)#block
+refused	s:s.dasherize(s)#case
+panic	s:s.dasherize(s)#cond
+panic	s:s.dasherize(s)#if-cond
+panic	s:s.dasherize(s)#if-else
+panic	s:s.dasherize(s)#if-no-else
+panic	s:s.dasherize(s)#interp
+panic	s:s.dasherize(s)#local
+panic	s:s.dasherize(s)#memo
+panic	s:s.dasherize(s)#or
+panic	s:s.dasherize(s)#return-if
+panic	s:s.dasherize(s)#tail
+panic	s:s.dasherize(s)#to_s+
+panic	s:s.dasherize(s)#unless-cond
+panic	s:s.dasherize(s)#||=
+panic	s:s.deconstantize(s)#and
+panic	s:s.deconstantize(s)#block
+refused	s:s.deconstantize(s)#case
+panic	s:s.deconstantize(s)#cond
+panic	s:s.deconstantize(s)#if-cond
+panic	s:s.deconstantize(s)#if-else
+panic	s:s.deconstantize(s)#if-no-else
+panic	s:s.deconstantize(s)#interp
+panic	s:s.deconstantize(s)#local
+panic	s:s.deconstantize(s)#memo
+panic	s:s.deconstantize(s)#or
+panic	s:s.deconstantize(s)#return-if
+panic	s:s.deconstantize(s)#tail
+panic	s:s.deconstantize(s)#to_s+
+panic	s:s.deconstantize(s)#unless-cond
+panic	s:s.deconstantize(s)#||=
+refused	s:s.delete_suffix(s)#case
+refused	s:s.downcase(s)#case
+panic	s:s.foreign_key(s)#and
+panic	s:s.foreign_key(s)#block
+refused	s:s.foreign_key(s)#case
+panic	s:s.foreign_key(s)#cond
+panic	s:s.foreign_key(s)#if-cond
+panic	s:s.foreign_key(s)#if-else
+panic	s:s.foreign_key(s)#if-no-else
+panic	s:s.foreign_key(s)#interp
+panic	s:s.foreign_key(s)#local
+panic	s:s.foreign_key(s)#memo
+panic	s:s.foreign_key(s)#or
+panic	s:s.foreign_key(s)#return-if
+panic	s:s.foreign_key(s)#tail
+panic	s:s.foreign_key(s)#to_s+
+panic	s:s.foreign_key(s)#unless-cond
+panic	s:s.foreign_key(s)#||=
+refused	s:s.freeze(s)#case
+refused	s:s.gsub(s)#case
+refused	s:s.html_safe(s)#case
+wrong	s:s.match(s)#block	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+refused	s:s.match(s)#case
+wrong	s:s.match(s)#if-else	("", true) | ("a", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("  ", true) | (" ", true)
+wrong	s:s.match(s)#if-no-else	("", true) | ("a", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("  ", true) | (" ", true)
+wrong	s:s.match(s)#interp	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+wrong	s:s.match(s)#local	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+wrong	s:s.match(s)#memo	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:s.match(s)#or	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+wrong	s:s.match(s)#return-if	("", true) | ("a", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("  ", true) | (" ", true)
+wrong	s:s.match(s)#tail	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+wrong	s:s.match(s)#to_s+	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+wrong	s:s.match(s)#||=	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
+refused	s:s.parameterize(s)#and
+refused	s:s.parameterize(s)#block
+refused	s:s.parameterize(s)#case
+refused	s:s.parameterize(s)#cond
+refused	s:s.parameterize(s)#if-cond
+refused	s:s.parameterize(s)#if-else
+refused	s:s.parameterize(s)#if-no-else
+refused	s:s.parameterize(s)#interp
+refused	s:s.parameterize(s)#local
+refused	s:s.parameterize(s)#memo
+refused	s:s.parameterize(s)#or
+refused	s:s.parameterize(s)#return-if
+refused	s:s.parameterize(s)#tail
+refused	s:s.parameterize(s)#to_s+
+refused	s:s.parameterize(s)#unless-cond
+refused	s:s.parameterize(s)#||=
+refused	s:s.pluralize(i)(i)#and
+refused	s:s.pluralize(i)(i)#block
+refused	s:s.pluralize(i)(i)#case
+refused	s:s.pluralize(i)(i)#cond
+refused	s:s.pluralize(i)(i)#if-cond
+refused	s:s.pluralize(i)(i)#if-else
+refused	s:s.pluralize(i)(i)#if-no-else
+refused	s:s.pluralize(i)(i)#interp
+refused	s:s.pluralize(i)(i)#local
+refused	s:s.pluralize(i)(i)#memo
+refused	s:s.pluralize(i)(i)#or
+refused	s:s.pluralize(i)(i)#return-if
+refused	s:s.pluralize(i)(i)#tail
+refused	s:s.pluralize(i)(i)#to_s+
+refused	s:s.pluralize(i)(i)#unless-cond
+refused	s:s.pluralize(i)(i)#||=
+refused	s:s.pluralize(s)#and
+refused	s:s.pluralize(s)#block
+refused	s:s.pluralize(s)#case
+refused	s:s.pluralize(s)#cond
+refused	s:s.pluralize(s)#if-cond
+refused	s:s.pluralize(s)#if-else
+refused	s:s.pluralize(s)#if-no-else
+refused	s:s.pluralize(s)#interp
+refused	s:s.pluralize(s)#local
+refused	s:s.pluralize(s)#memo
+refused	s:s.pluralize(s)#or
+refused	s:s.pluralize(s)#return-if
+refused	s:s.pluralize(s)#tail
+refused	s:s.pluralize(s)#to_s+
+refused	s:s.pluralize(s)#unless-cond
+refused	s:s.pluralize(s)#||=
+refused	s:s.reverse(s)#case
+refused	s:s.rjust(s)#case
+panic	s:s.squish(s)#and
+panic	s:s.squish(s)#block
+refused	s:s.squish(s)#case
+panic	s:s.squish(s)#cond
+panic	s:s.squish(s)#if-cond
+panic	s:s.squish(s)#if-else
+panic	s:s.squish(s)#if-no-else
+panic	s:s.squish(s)#interp
+panic	s:s.squish(s)#local
+panic	s:s.squish(s)#memo
+panic	s:s.squish(s)#or
+panic	s:s.squish(s)#return-if
+panic	s:s.squish(s)#tail
+panic	s:s.squish(s)#to_s+
+panic	s:s.squish(s)#unless-cond
+panic	s:s.squish(s)#||=
+wrong	s:s.strip(s)#block	(" ")
+refused	s:s.strip(s)#case
+wrong	s:s.strip(s)#if-else	(" ", true)
+wrong	s:s.strip(s)#if-no-else	(" ", true)
+wrong	s:s.strip(s)#interp	(" ")
+wrong	s:s.strip(s)#local	(" ")
+wrong	s:s.strip(s)#or	(" ")
+wrong	s:s.strip(s)#return-if	(" ", true)
+wrong	s:s.strip(s)#tail	(" ")
+wrong	s:s.strip(s)#to_s+	(" ")
+wrong	s:s.strip(s)#||=	(" ")
+refused	s:s.sub(s)#case
+panic	s:s.titlecase(s)#and
+panic	s:s.titlecase(s)#block
+refused	s:s.titlecase(s)#case
+panic	s:s.titlecase(s)#cond
+panic	s:s.titlecase(s)#if-cond
+panic	s:s.titlecase(s)#if-else
+panic	s:s.titlecase(s)#if-no-else
+panic	s:s.titlecase(s)#interp
+panic	s:s.titlecase(s)#local
+panic	s:s.titlecase(s)#memo
+panic	s:s.titlecase(s)#or
+panic	s:s.titlecase(s)#return-if
+panic	s:s.titlecase(s)#tail
+panic	s:s.titlecase(s)#to_s+
+panic	s:s.titlecase(s)#unless-cond
+panic	s:s.titlecase(s)#||=
+panic	s:s.titleize(s)#and
+panic	s:s.titleize(s)#block
+refused	s:s.titleize(s)#case
+panic	s:s.titleize(s)#cond
+panic	s:s.titleize(s)#if-cond
+panic	s:s.titleize(s)#if-else
+panic	s:s.titleize(s)#if-no-else
+panic	s:s.titleize(s)#interp
+panic	s:s.titleize(s)#local
+panic	s:s.titleize(s)#memo
+panic	s:s.titleize(s)#or
+panic	s:s.titleize(s)#return-if
+panic	s:s.titleize(s)#tail
+panic	s:s.titleize(s)#to_s+
+panic	s:s.titleize(s)#unless-cond
+panic	s:s.titleize(s)#||=
+panic	s:s.truncate(s)#and
+panic	s:s.truncate(s)#block
+refused	s:s.truncate(s)#case
+panic	s:s.truncate(s)#cond
+panic	s:s.truncate(s)#if-cond
+panic	s:s.truncate(s)#if-else
+panic	s:s.truncate(s)#if-no-else
+panic	s:s.truncate(s)#interp
+panic	s:s.truncate(s)#local
+panic	s:s.truncate(s)#memo
+panic	s:s.truncate(s)#or
+panic	s:s.truncate(s)#return-if
+panic	s:s.truncate(s)#tail
+panic	s:s.truncate(s)#to_s+
+panic	s:s.truncate(s)#unless-cond
+panic	s:s.truncate(s)#||=
+refused	s:s.truncate_bytes(mb)(s)#and
+refused	s:s.truncate_bytes(mb)(s)#block
+refused	s:s.truncate_bytes(mb)(s)#case
+refused	s:s.truncate_bytes(mb)(s)#cond
+refused	s:s.truncate_bytes(mb)(s)#if-cond
+refused	s:s.truncate_bytes(mb)(s)#if-else
+refused	s:s.truncate_bytes(mb)(s)#if-no-else
+refused	s:s.truncate_bytes(mb)(s)#interp
+refused	s:s.truncate_bytes(mb)(s)#local
+refused	s:s.truncate_bytes(mb)(s)#memo
+refused	s:s.truncate_bytes(mb)(s)#or
+refused	s:s.truncate_bytes(mb)(s)#return-if
+refused	s:s.truncate_bytes(mb)(s)#tail
+refused	s:s.truncate_bytes(mb)(s)#to_s+
+refused	s:s.truncate_bytes(mb)(s)#unless-cond
+refused	s:s.truncate_bytes(mb)(s)#||=
+refused	s:s.truncate_bytes(s)#and
+refused	s:s.truncate_bytes(s)#block
+refused	s:s.truncate_bytes(s)#case
+refused	s:s.truncate_bytes(s)#cond
+refused	s:s.truncate_bytes(s)#if-cond
+refused	s:s.truncate_bytes(s)#if-else
+refused	s:s.truncate_bytes(s)#if-no-else
+refused	s:s.truncate_bytes(s)#interp
+refused	s:s.truncate_bytes(s)#local
+refused	s:s.truncate_bytes(s)#memo
+refused	s:s.truncate_bytes(s)#or
+refused	s:s.truncate_bytes(s)#return-if
+refused	s:s.truncate_bytes(s)#tail
+refused	s:s.truncate_bytes(s)#to_s+
+refused	s:s.truncate_bytes(s)#unless-cond
+refused	s:s.truncate_bytes(s)#||=
+refused	s:s.upcase(s)#case
+wrong	s:s<<s-shared(s,s)#block	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
+refused	s:s<<s-shared(s,s)#case
+panic	s:s<<s-shared(s,s)#cond
+panic	s:s<<s-shared(s,s)#if-cond
+panic	s:s<<s-shared(s,s)#if-else
+panic	s:s<<s-shared(s,s)#if-no-else
+panic	s:s<<s-shared(s,s)#interp
+wrong	s:s<<s-shared(s,s)#local	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
+wrong	s:s<<s-shared(s,s)#or	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
+panic	s:s<<s-shared(s,s)#return-if
+wrong	s:s<<s-shared(s,s)#tail	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
+wrong	s:s<<s-shared(s,s)#to_s+	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
+panic	s:s<<s-shared(s,s)#unless-cond
+wrong	s:s<<s-shared(s,s)#||=	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
+refused	s:s[0,2](s)#case
+refused	s:s_times_2(s)#case
+refused	sy:b?sy:sy(b)#case
+refused	sy:s.to_sym(s)#case
+panic	sy:sy.presence_in(sy)#and
+refused	sy:sy.presence_in(sy)#case
+panic	sy:sy.presence_in(sy)#cond
+panic	sy:sy.presence_in(sy)#if-cond
+panic	sy:sy.presence_in(sy)#if-else
+panic	sy:sy.presence_in(sy)#interp
+panic	sy:sy.presence_in(sy)#local
+panic	sy:sy.presence_in(sy)#memo
+panic	sy:sy.presence_in(sy)#or
+panic	sy:sy.presence_in(sy)#return-if
+panic	sy:sy.presence_in(sy)#tail
+panic	sy:sy.presence_in(sy)#to_s+
+panic	sy:sy.presence_in(sy)#unless-cond
+panic	sy:sy.presence_in(sy)#||=

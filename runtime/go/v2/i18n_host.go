@@ -32,6 +32,10 @@ func I18nHost_set_locale_name(name string) string {
 	return name
 }
 
+func I18nHost_locale_symbol(name string) string {
+	return name
+}
+
 func I18nHost_config_name() string {
 	if v, ok := i18nConfigByGoroutine.Load(goroutineID()); ok {
 		return v.(string)

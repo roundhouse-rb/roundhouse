@@ -562,13 +562,13 @@ module Main
     out = ActionDispatch::CookieStore.payload(session)
     return if out == env["roundhouse.session.in"].to_s || env["rack.session.options"].to_h[:skip] == true
     name = Rails.application.session_cookie_key
-    https = env["HTTPS"].to_s == "on" || env.fetch("HTTP_X_FORWARDED_PROTO", "").to_s.split(",").first.to_s.strip.downcase == "https"
+    https = Main.cookie_https?(env)
     line = if session.to_hash.empty?
       "#{name}=; Path=/; Max-Age=0"
     else
       "#{name}=#{CgiIo.url_encode(ActionDispatch::CookieStore.cookie_value(session, name))}; Path=/; HttpOnly; SameSite=Lax#{"; Secure" if https}"
     end
-    key = headers.keys.find { |k| k.to_s.downcase == "set-cookie" } || "set-cookie"
+    key = Main.set_cookie_key(headers)
     existing = headers[key]
     lines = existing.is_a?(Array) ? existing : existing.to_s.split("\n")
     headers[key] = lines + [line]
@@ -576,6 +576,27 @@ module Main
 
   def self.run_app(env)
     Main.rack_response(env, dispatch_core(env, env["rack.input"] || StringIO.new("")))
+  end
+
+  # The response's Set-Cookie header name: the first one in any case (a
+  # Rack 2 middleware writes `Set-Cookie`), else Rack 3's. Each name is
+  # compared where it is, not through a lowered copy; only a non-ASCII name
+  # takes the copy, the one way another name could lower to the same text.
+  def self.set_cookie_key(headers)
+    headers.each_key do |k|
+      name = k.to_s
+      return k if name.casecmp("set-cookie") == 0 || (!name.ascii_only? && name.downcase == "set-cookie")
+    end
+    "set-cookie"
+  end
+
+  # Whether a cookie this response writes is Secure by the request's scheme:
+  # HTTPS, or a proxy's first X-Forwarded-Proto. A request with no proxy
+  # header is not split and lowered to learn it is not https.
+  def self.cookie_https?(env)
+    return true if env["HTTPS"].to_s == "on"
+    proto = env["HTTP_X_FORWARDED_PROTO"]
+    !proto.nil? && proto.to_s.split(",").first.to_s.strip.downcase == "https"
   end
 
   # `Controller.action(name).call(env)`: the action of that controller over the request the env holds, as a Rack
@@ -596,8 +617,7 @@ module Main
     extra_headers.each { |k, v| headers[ActionController.rack_header_name(k)] = v unless v.nil? }
     cookies = []
     # Read only for a response that sets a cookie: here the scheme decides a cookie's Secure flag and nothing else.
-    https = !set_cookies.empty? &&
-      (env["HTTPS"].to_s == "on" || env.fetch("HTTP_X_FORWARDED_PROTO", "").to_s.split(",").first.to_s.strip.downcase == "https")
+    https = !set_cookies.empty? && Main.cookie_https?(env)
     set_cookies.each do |name, val|
       cookies << if val.nil?
         "#{name}=; Path=/; Max-Age=0"

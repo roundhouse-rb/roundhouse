@@ -641,12 +641,15 @@ pub(crate) fn keyword_calls_and_constructor_contracts(
     // contracts outlive this call and borrow `app` alone, so they get an
     // index of their own (a controller is never a constructor).
     let plans = keyword_calls(app);
+    (plans, constructor_contracts(app))
+}
+
+/// What `Class.new` runs for each class and model (`ConstructorContract`),
+/// on an index of its own, without the keyword plans.
+pub(crate) fn constructor_contracts(app: &App) -> HashMap<ClassId, ConstructorContract<'_>> {
     let mut contracts = SourceContractIndex::new(app, &[]);
     constructor::index_unmodeled_lookup_mutations(app, &mut contracts);
-    (
-        plans,
-        constructor::constructor_contracts_with_index(app, &contracts),
-    )
+    constructor::constructor_contracts_with_index(app, &contracts)
 }
 
 fn keyword_calls_with_index(

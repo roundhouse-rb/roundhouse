@@ -99,3 +99,133 @@ fn the_spinel_emit_keeps_a_require_a_git_gem_ships() {
     assert!(gadget.contains("require \"dry/gadget\""), "{gadget}");
     assert!(!gadget.contains("cannot load such file -- dry/gadget"), "{gadget}");
 }
+
+#[test]
+fn only_the_unguarded_method_require_needs_a_local_rescue() {
+    let (tree, errors) = contract::optional_features().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    let code = std::fs::read_to_string(tree.join("app/models/shelf/box.rb")).unwrap();
+    for feature in ["prism", "parser/current", "minitest", "aws-eventstream", "aws-sdk-s3", "websocket/driver", "faraday/multipart"] {
+        assert!(code.contains(&format!("require \"{feature}\"")), "{code}");
+    }
+    assert_eq!(code.matches("rescue ::LoadError").count(), 1, "{code}");
+    assert!(code.split("def upload").nth(1).unwrap().contains("rescue ::LoadError"), "{code}");
+}
+
+fn box_source(app: super::emit_and_run::Overlay) -> String {
+    let (tree, errors) = app.emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    std::fs::read_to_string(tree.join("app/models/shelf/box.rb")).unwrap()
+}
+
+#[test]
+fn a_parenthesized_literal_defers_but_an_apps_method_in_the_same_class_does_not() {
+    let app = contract::loader("module Shelf\n  class Box\n    def self.kind\n      require(\"optional_codec\")\n    end\n  end\nend\n");
+    let code = box_source(app.write("app/models/reopen.rb", r#"module Shelf
+  class Box
+    def self.local
+      require "aws-sdk-s3"
+    end
+  end
+end
+"#));
+    assert!(code.contains("require(\"optional_codec\")") && code.contains("require \"aws-sdk-s3\""), "{code}");
+    assert_eq!(code.matches("::Kernel.raise").count(), 1, "{code}");
+}
+
+#[test]
+fn a_require_defined_anywhere_keeps_even_an_unguarded_call() {
+    for (owner, method) in [("Shelf::Box", "self.require"), ("Another", "require")] {
+        let code = box_source(contract::optional_features().write("app/models/reopen.rb", &format!(
+            "class {owner}\n  def {method}(feature)\n    feature\n  end\nend\n"
+        )));
+        assert!(code.contains("require \"faraday/multipart\"") && !code.contains("::Kernel.raise"), "{code}");
+    }
+    let code = box_source(contract::loader(r#"module Shelf
+  class Box
+    def self.require(name)
+      "handled " + name
+    end
+    def self.kind
+      require "optional_codec"
+    end
+  end
+end
+"#));
+    assert!(code.contains("require \"optional_codec\"") && !code.contains("::Kernel.raise"), "{code}");
+}
+
+#[test]
+fn guarded_loads_and_loadable_features_are_left_to_the_loader() {
+    let code = box_source(contract::loader(r#"module Shelf
+  class Box
+    class LoadError < StandardError
+    end
+
+    def self.kind
+      require "json"
+      require "io/console"
+      require "shelf/helper"
+      "box"
+    end
+
+    def self.read
+      require "optional_codec"
+    rescue ::LoadError => e
+      raise unless e.path == "optional_codec"
+      "fallback"
+    rescue LoadError
+      "internal"
+    end
+
+    def self.lookup
+      require "aws-sdk-s3"
+    rescue ScriptError
+      nil
+    end
+
+    def self.other
+      require "aws-eventstream"
+    rescue Exception
+      nil
+    end
+  end
+end
+"#));
+    for feature in ["json", "io/console", "shelf/helper", "optional_codec", "aws-sdk-s3", "aws-eventstream"] {
+        assert!(code.contains(&format!("require \"{feature}\"")), "{code}");
+    }
+    assert!(!code.contains("::Kernel.raise"), "{code}");
+}
+
+#[test]
+fn an_extension_can_supply_a_subfeature_when_spin_builds_it() {
+    use super::extension_gem_package_app::{C, GEM_DIR};
+    let app = contract::loader(r#"module Shelf
+  class Box
+    def self.kind
+      require "dicer/native"
+      "box"
+    end
+  end
+end
+"#)
+        .edit("Gemfile.lock", "    debug (1.11.1)\n", "    dicer (0.1.0)\n    debug (1.11.1)\n")
+        .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  dicer\n")
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n",
+              "class Article < ApplicationRecord\n  def dice\n    Dicer.twice(title.length)\n  end\n")
+        .write(&format!("{GEM_DIR}/lib/dicer.rb"), r#"require "dicer/native"
+module Dicer
+  def self.twice(n)
+    Native.twice(n)
+  end
+end
+"#)
+        .write(&format!("{GEM_DIR}/ext/native/extconf.rb"), "require \"mkmf\"\ncreate_makefile(\"dicer/native\")\n")
+        .write(&format!("{GEM_DIR}/ext/native/native.c"), &C.replace("Init_dicer_native", "Init_native"));
+    let (tree, errors) = app.emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(tree.join("vendor/cext/dicer/spin.toml").is_file());
+    let code = std::fs::read_to_string(tree.join("app/models/shelf/box.rb")).unwrap();
+    assert!(code.contains("require \"dicer/native\"") && !code.contains("::Kernel.raise"), "{code}");
+}

@@ -831,7 +831,7 @@ where
 /// `//`, Crystal: `#`). The header lines are prefixed with this so
 /// the generated file's first lines are valid in the target language.
 pub const I18N_CATALOG_METHODS: &[&str] = &[
-    "translate_runtime", "translate_tree", "opaque_fields", "translate_items", "translate_strings",
+    "translate_runtime", "translate_any", "enforce_available_locales", "enforce_available_locales=", "translate_tree", "opaque_fields", "translate_items", "translate_strings",
     "translate_symbols", "translate_integer", "translate_float", "translate_boolean", "insert_empty",
     "insert_tree", "scope_text", "html_safe_key?", "runtime_lookup", "plural_form", "plural_rule",
     "plural_category", "plural_key", "plural_bool", "plural_num", "plural_step", "runtime_chain",

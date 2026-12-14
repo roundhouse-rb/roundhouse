@@ -1748,7 +1748,7 @@ fn router_v2_shape() {
     assert!(text.contains("for i < int64(len("), "while loop missing for-emit:\n{text}");
     assert!(text.contains("i = i + 1"), "i += 1 missing reassign emit:\n{text}");
     assert!(
-        text.contains("name := pp[1:]") && text.contains("params[name] = ap"),
+        text.contains("name := ActionDispatchRouter_param_name(pp[1:], ext)") && text.contains("params[name] = ap"),
         "[]= missing index-assign emit:\n{text}",
     );
 

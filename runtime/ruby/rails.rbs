@@ -36,6 +36,8 @@ module Rails
     def readlines: (?chomp: bool) -> Array[String]
     def read: () -> String
     def exist?: () -> bool
+    def file?: () -> bool
+    def directory?: () -> bool
     def expand_path: (?(String | AppPath)? dir) -> AppPath
     def mkpath: () -> AppPath
   end
@@ -94,6 +96,10 @@ module Rails
     def forgery_protection_verification_strategy: () -> String
     def public_file_server_headers: () -> Hash[String, String]
     def action_controller_escape_json_responses: () -> bool
+    def action_mailer_delivery_method: () -> Symbol
+    def action_mailer_smtp_settings: () -> Hash[Symbol, untyped]
+    def action_mailer_raise_delivery_errors: () -> bool
+    def action_mailer_perform_deliveries: () -> bool
     def active_support_escape_html_entities_in_json: () -> bool
     def active_support_escape_js_separators_in_json: () -> bool
     def action_controller_perform_caching: () -> bool

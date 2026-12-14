@@ -83,10 +83,59 @@ fn a_builtin_format_becomes_the_strftime_it_is_defined_as() {
         stamp("created_at.to_fs(:number)", vec![]),
         "created_at.strftime(\"%Y%m%d%H%M%S\")"
     );
+}
+
+/// `:db` is the one format `TimeWithZone#to_fs` renders in UTC
+/// (`utc.to_fs(format)`), whatever the app's zone, so the text is the
+/// one the database stores.
+#[test]
+fn db_renders_in_utc() {
     assert_eq!(
         stamp("created_at.to_fs(:db)", vec![]),
-        "created_at.strftime(\"%Y-%m-%d %H:%M:%S\")"
+        "created_at.getutc.strftime(\"%Y-%m-%d %H:%M:%S\")"
     );
+}
+
+/// A Date has its own table: `:db` is the date alone, and there is no
+/// `getutc` to call on one (`Date.new(2026, 1, 2).to_fs(:db)` →
+/// `"2026-01-02"`).
+#[test]
+fn a_date_takes_the_date_formats() {
+    let schema = "\
+ActiveRecord::Schema[7.1].define(version: 1) do
+  create_table \"things\", force: :cascade do |t|
+    t.date \"due_on\"
+  end
+end
+";
+    assert_eq!(
+        stamp("due_on.to_fs(:db)", vec![("db/schema.rb", schema)]),
+        "due_on.strftime(\"%Y-%m-%d\")"
+    );
+    assert_eq!(
+        stamp("due_on.to_fs(:number)", vec![("db/schema.rb", schema)]),
+        "due_on.strftime(\"%Y%m%d\")"
+    );
+}
+
+/// Fixture ERB is never analyzed, so a Date there is known by how it
+/// is spelled; and only a TimeWithZone converts to UTC, a plain Time
+/// formats in its own offset (`Time.new(2026,1,2,0,30,0,"+02:00")
+/// .to_fs(:db)` → `"2026-01-02 00:30:00"`).
+#[test]
+fn an_untyped_receiver_is_known_by_its_spelling() {
+    // (`render` spells a bare constant receiver as its node.)
+    assert!(stamp("Date.today.to_fs(:db)", vec![]).ends_with(".today.strftime(\"%Y-%m-%d\")"));
+    assert!(stamp("2.days.ago.to_date.to_fs(:db)", vec![]).ends_with(".ago.to_date.strftime(\"%Y-%m-%d\")"));
+    assert!(stamp("Time.now.to_fs(:db)", vec![]).ends_with(".now.strftime(\"%Y-%m-%d %H:%M:%S\")"));
+    // A Date moved by hours is a time; by days, still a Date.
+    assert!(stamp("(Date.today + 12.hours).to_fs(:db)", vec![]).ends_with(".getutc.strftime(\"%Y-%m-%d %H:%M:%S\")"));
+    assert!(stamp("(Date.today + 2.days).to_fs(:db)", vec![]).ends_with(".strftime(\"%Y-%m-%d\")"));
+    // A DateTime formats in its own offset, as a plain Time does.
+    let datetime = stamp("DateTime.iso8601(\"2026-01-02T00:30:00+02:00\").to_fs(:db)", vec![]);
+    assert!(!datetime.contains("getutc") && datetime.ends_with(".strftime(\"%Y-%m-%d %H:%M:%S\")"), "{datetime}");
+    let current = stamp("Time.current.to_fs(:db)", vec![]);
+    assert!(current.ends_with(".getutc.strftime(\"%Y-%m-%d %H:%M:%S\")"), "{current}");
 }
 
 /// `to_formatted_s` is `to_fs`' older spelling, and Rails still ships
@@ -244,4 +293,56 @@ fn a_direct_helpers_body_is_lowered_too() {
     let body = format!("{:?}", f.body);
     assert!(body.contains("strftime"), "expected the format expanded, got: {body}");
     assert!(!body.contains("to_fs"), "expected no surviving to_fs, got: {body}");
+}
+
+/// Fixture ERB is never analyzed, so a preamble local's Date-ness flows
+/// in evaluation order: a read takes the binding it sees, and any later
+/// write of something else — direct, nested in another assignment's
+/// value, or destructured — makes it a time again for what follows.
+#[test]
+fn a_fixture_local_is_a_date_until_rebound() {
+    let schema = "\
+ActiveRecord::Schema[7.1].define(version: 1) do
+  create_table \"things\", force: :cascade do |t|
+    t.string \"a\"
+    t.string \"b\"
+    t.string \"c\"
+    t.string \"d\"
+  end
+end
+";
+    let fixture = "\
+<% a = Date.new(2026, 1, 2) %>
+<% early = a.to_fs(:db) %>
+<% a = Time.utc(2026, 1, 2, 12, 30) %>
+<% b = Date.new(2026, 1, 2) %>
+<% other = (b = Time.utc(2026, 1, 2, 12, 30)) %>
+<% c = Date.new(2026, 1, 2) %>
+<% c, more = [Time.utc(2026, 1, 2, 12, 30), 1] %>
+<% d = Date.new(2026, 1, 2) %>
+one:
+  a: <%= a.to_fs(:db) %>
+  b: <%= b.to_fs(:db) %>
+  c: <%= c.to_fs(:db) %>
+  d: <%= d.to_fs(:db) %>
+";
+    let app = app_with("1", vec![("db/schema.rb", schema), ("test/fixtures/things.yml", fixture)]);
+    let things = app.fixtures.iter().find(|f| f.name.as_str() == "things").expect("things fixture");
+    let shown = |e: &Expr| format!("{e:?}");
+    const DATE: &str = "\"%Y-%m-%d\"";
+    const TIME: &str = "\"%Y-%m-%d %H:%M:%S\"";
+    let early = things.preamble.iter().map(shown).find(|s| s.contains("early")).expect("early");
+    assert!(early.contains(DATE) && !early.contains("getutc"), "the read before `a` is rebound is a Date: {early}");
+    let one = &things.records[&roundhouse::ident::Symbol::from("one")];
+    for (column, want_time) in [("a", true), ("b", true), ("c", true), ("d", false)] {
+        let roundhouse::dialect::FixtureValue::Ruby(e) = &one[&roundhouse::ident::Symbol::from(column)] else {
+            panic!("{column} is not ERB")
+        };
+        let text = shown(e);
+        if want_time {
+            assert!(text.contains(TIME), "{column} was rebound to a time: {text}");
+        } else {
+            assert!(text.contains(DATE) && !text.contains("getutc"), "{column} is still a Date: {text}");
+        }
+    }
 }

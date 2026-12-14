@@ -12,6 +12,10 @@
 # the row shape is genuinely dynamic (aliased aggregates, computed
 # columns), so a typed bag is the honest contract rather than an
 # avoidable erasure.
+# `generate_unique_secure_token`'s generator: a package on the spinel
+# tree and the stdlib on CRuby, as `runtime/tempfile.rb` has it.
+require "securerandom"
+
 module ActiveRecord
   # Not an ivar on each class: Rails' class_attribute is inherited until a subclass sets its own, so the reader walks the ancestors through this table
   module TimestampSwitches
@@ -757,12 +761,13 @@ module ActiveRecord
       SchemaCache.new.columns_hash(table_name)
     end
 
-    # Rails' `attribute_names`: the record's attributes as Strings, its table's columns less those a partial `select` left out.
+    # Rails' `attribute_names`: the record's attributes as Strings, its table's columns less those a partial `select` left out,
+    # then the names an `attribute` declaration adds.
     def attribute_names
       unloaded = @__unloaded_columns
       names = self.class.column_names
-      return names if unloaded.nil?
-      names.reject { |name| unloaded.include?(name.to_sym) }
+      names = names.reject { |name| unloaded.include?(name.to_sym) } unless unloaded.nil?
+      names + self.class.schema_attribute_api_names.map { |name| name.to_s }
     end
 
     # Rails' read-only records: one a `readonly` relation loaded, or one
@@ -984,6 +989,16 @@ module ActiveRecord
     def self.connection
       slot = Db.connection_slot(self == ActiveRecord::Base)
       slot == -1 ? ActiveRecord::Connection.shared : ActiveRecord::Connection.new(slot, self == ActiveRecord::Base)
+    end
+
+    # The generator behind `has_secure_token`, public on every model.
+    # Positional where Rails takes `length:`: `lower::secure_token::rewrite_node`
+    # moves the keyword, and docs/pipeline/runtime.md says why `alphanumeric`.
+    # 24 is Rails' default, `MINIMUM_TOKEN_LENGTH`. Not in base.rb: no strict
+    # runtime has `SecureRandom`, so a strict target reports the call instead.
+    def self.generate_unique_secure_token(length = 24)
+      token = SecureRandom.alphanumeric(length)
+      token
     end
 
     def self.lease_connection
@@ -1291,16 +1306,16 @@ module ActiveRecord
             Db._txn_depth = depth
             unless savepoint.nil?
               RawConnection._rollback_savepoint(savepoint)
-              ActiveRecord::Base._rollback_enlisted(mark)
               ActiveRecord::Base._drop_after_commits_from(after_mark)
+              ActiveRecord::Base._rollback_enlisted(mark)
             end
             result = nil
           rescue Exception => e
             Db._txn_depth = depth
             unless savepoint.nil?
               RawConnection._rollback_savepoint(savepoint)
-              ActiveRecord::Base._rollback_enlisted(mark)
               ActiveRecord::Base._drop_after_commits_from(after_mark)
+              ActiveRecord::Base._rollback_enlisted(mark)
             end
             raise e
           end
@@ -1345,9 +1360,9 @@ module ActiveRecord
             rolled_back = true
             Db._txn_depth = 0
             Db.exec("ROLLBACK")
-            ActiveRecord::Base._rollback_enlisted(0)
             ActiveRecord::Base._drop_after_commits_from(0)
             ActiveRecord::TransactionHooks.rolled_back
+            ActiveRecord::Base._rollback_enlisted(0)
             result = nil
           rescue Exception => e
             rolled_back = true
@@ -1360,9 +1375,9 @@ module ActiveRecord
               # transaction, not just the statement, does this) — the
               # ROLLBACK's own failure must not hide the real error below.
             end
-            ActiveRecord::Base._rollback_enlisted(0)
             ActiveRecord::Base._drop_after_commits_from(0)
             ActiveRecord::TransactionHooks.rolled_back
+            ActiveRecord::Base._rollback_enlisted(0)
             raise e
           end
         ensure
@@ -1381,9 +1396,9 @@ module ActiveRecord
               rescue StandardError
                 # Already ended; the COMMIT's error is the one to raise.
               end
-              ActiveRecord::Base._rollback_enlisted(0)
               ActiveRecord::Base._drop_after_commits_from(0)
               ActiveRecord::TransactionHooks.rolled_back
+              ActiveRecord::Base._rollback_enlisted(0)
               raise e
             end
             # The records' commit callbacks first, then the held jobs,
@@ -1870,13 +1885,19 @@ module ActiveRecord
       columns = self.class.schema_columns
       time_columns = self.class.schema_time_columns
       unloaded = @__unloaded_columns
+      declared = self.class.schema_attribute_api_names
       only.each do |k|
-        next unless columns.include?(k)
+        next unless columns.include?(k) || declared.include?(k)
         next if !unloaded.nil? && unloaded.include?(k)
+        # Not `[]` for an `attribute` name: serialization reads the public reader, an override too.
+        value = declared.include?(k) ? _attribute_api_read(k) : self[k]
+        # Not left a Time: a `datetime` attribute holds one, which JSON writes as `TimeWithZone#as_json` does.
         h[k.to_s] = if time_columns.include?(k)
-          ActiveSupport.json_time(self[k])
+          ActiveSupport.json_time(value)
+        elsif value.is_a?(Time)
+          ActiveSupport::JSON.time_json(value)
         else
-          self[k]
+          value
         end
       end
       h
@@ -2413,10 +2434,16 @@ module ActiveRecord
       status = false
       @_save_halted = false
       self.class.transaction do
-        # Ahead of valid?, as base.rb's save explains.
-        _autosave_belongs_to
-        ok = valid?
-        status = ok ? save_after_validation : false
+        begin
+          # Ahead of valid?, as base.rb's save explains.
+          _autosave_belongs_to
+          ok = valid?
+          status = ok ? save_after_validation : false
+        rescue ActiveRecord::RecordInvalid
+          # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save
+          # after the owner's), rolled back. Not one an after_commit raises: the transaction has committed by then.
+          status = false
+        end
         raise ActiveRecord::Rollback unless status
       end
       status
@@ -2792,8 +2819,33 @@ module ActiveRecord
     def self._rollback_enlisted(from)
       undone = _take_enlisted(from)
       return nil if undone.nil?
-      undone.each { |entry| entry.record._restore_after_rollback(entry.kind) }
+      # Rails' `rollback_records`: each record's after_rollback (once) and then its restore; once a callback raises,
+      # the rest are restored without theirs, and the error propagates.
+      failure = nil
+      pass = Object.new
+      undone.each { |entry| failure = entry.record._rolled_back(entry.kind, failure.nil?, pass) || failure }
+      raise failure unless failure.nil?
       nil
+    end
+
+    # Rails' `rolledback!` for one enlisted write: its after_rollback once per record in a rollback (not for
+    # `update_column`'s entry, kind 4, which runs no callback), then its state put back even when the callback raises.
+    # Answers the callback's error, for the rollback to raise once every entry is restored.
+    # The rollback's own work (dropping its after_commit work, the hooks) runs before this, so a raising callback
+    # leaves nothing of the rolled-back transaction for a later COMMIT.
+    def _rolled_back(kind, run_callback, pass)
+      failure = nil
+      # Not a flag: a mark of this rollback's own, so an earlier one's (a savepoint's) does not carry over.
+      if run_callback && kind != 4 && !pass.equal?(@__after_rollback_pass)
+        @__after_rollback_pass = pass
+        begin
+          after_rollback
+        rescue Exception => e
+          failure = e
+        end
+      end
+      _restore_after_rollback(kind)
+      failure
     end
 
     # A rolled-back create gets back the id it had before the insert, as
@@ -2918,9 +2970,11 @@ module ActiveRecord
       snap
     end
 
+    NO_TYPED_STORE_STORED = {}.freeze
+
     # A model with a typed_store column defines its own: the text each such column held as loaded.
     def _typed_store_stored
-      {}
+      NO_TYPED_STORE_STORED
     end
 
     # A model with a JSON column defines its own; an update reaches it through `attributes`, which Dirty reads.
@@ -2930,10 +2984,46 @@ module ActiveRecord
 
     def _note_hydrated
       # (the text a typed_store column was loaded with, which the snapshot's settled value is not)
+      # Read before the snapshot: `attributes` settles a typed_store column.
       stored = _typed_store_stored
-      @__last_saved_attributes = _attributes_snapshot.merge(stored)
+      snap = _attributes_snapshot
+      # A model with no typed_store column hands back one frozen empty Hash: nothing to merge, no third Hash per row.
+      @__last_saved_attributes = stored.empty? ? snap : snap.merge(stored)
       @__touched_updated_at = nil
       @__unloaded_writes = nil
+      nil
+    end
+
+    # Rails' `reload` (activerecord attribute_methods/dirty.rb) drops both mutation trackers: the row just read is
+    # the baseline, nothing is pending, the last save's changes and every `<col>_will_change!` mark are gone, and
+    # every column is loaded again.
+    # Rails' `dup` (Core#initialize_dup): a new record without the original's primary key, timestamps or
+    # associations, every attribute it carries pending; not Object#dup's copy, whose save rewrote the original's row.
+    # Not one reset: `after_initialize` runs with the key cleared but the source's persistence and timestamps, as Rails'.
+    def initialize_dup(other)
+      super
+      _detach_for_dup
+      _clear_key_for_dup
+      after_initialize
+      @persisted = false
+      @destroyed = false
+      # Not the last save's changes: Rails' copy keeps them (`saved_changes`, `attribute_previously_was`).
+      @__last_saved_attributes = nil
+      @__touched_updated_at = nil
+      # Not the original's rollback snapshot: a rollback of the copy's first save would put the original's state back.
+      @__rollback_saved = false
+      @__rollback_baseline = nil
+      @__rollback_unloaded_writes = nil
+      _clear_for_dup
+      nil
+    end
+
+    def _note_reloaded
+      _note_hydrated
+      @saved_changes = nil
+      @id_previously_changed = false
+      @__forced_changes = nil
+      @__unloaded_columns = nil
       nil
     end
 
@@ -2955,6 +3045,7 @@ module ActiveRecord
     end
 
     def has_attribute?(name)
+      return true if self.class.schema_attribute_api_names.include?(name)
       return false unless self.class.schema_columns.include?(name)
       unloaded = @__unloaded_columns
       unloaded.nil? || !unloaded.include?(name)
@@ -3023,6 +3114,16 @@ module ActiveRecord
         changes[key] = [prev, value] if prev != value || (!forced.nil? && forced.include?(key))
       end
       changes
+    end
+
+    # Rails' `changes_applied` moves what is pending, so a column a touch
+    # already wrote (`updated_at`) is not among the last save's changes, as
+    # it is not pending; base.rb's diff against the baseline would list it.
+    def changes_applied
+      pending = changes_to_save
+      __track_saved_changes(false)
+      @saved_changes = pending
+      nil
     end
 
     # Rails' `<col>_will_change!` (ActiveModel::Dirty#attribute_will_change!):
@@ -3104,6 +3205,20 @@ module ActiveRecord
     def attribute_was(name)
       pair = changes_to_save[name]
       pair.nil? ? attributes[name] : pair[0]
+    end
+
+    # Rails' `changed_attributes`: each pending column with its value
+    # before the change, in the same `attributes` form as `attribute_was`.
+    # An Array goes out as a copy, as in `attribute_previously_was`: the
+    # pair holds the baseline's own Array, and a caller that appended to
+    # the answer would change what Dirty compares.
+    def changed_attributes
+      originals = {}
+      changes_to_save.each do |name, pair|
+        original = pair[0]
+        originals[name] = original.is_a?(Array) ? original.dup : original
+      end
+      originals
     end
 
     # Rails' `clear_<col>_change`: the column's current value becomes its

@@ -140,7 +140,10 @@ module Broadcasts
   # target:)` puts it. Optional, so the three-argument call every view
   # lowerer emits is unchanged.
   def self.turbo_stream_fragment(action, target, html, attributes = "")
-    if action == "remove"
+    if action == "refresh"
+      # No target and no template: turbo-rails' `turbo_stream_refresh_tag`.
+      %(<turbo-stream#{attributes} action="refresh"></turbo-stream>)
+    elsif action == "remove"
       %(<turbo-stream#{attributes} action="remove" target="#{target}"></turbo-stream>)
     else
       %(<turbo-stream#{attributes} action="#{action}" target="#{target}"><template>#{html}</template></turbo-stream>)

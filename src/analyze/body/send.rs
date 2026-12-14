@@ -38,6 +38,23 @@ pub(super) fn literal_array_extreme_ty(recv: &Expr, method: &Symbol, args: &[Exp
     Some((**elem).clone().strip_nil())
 }
 
+/// `URI::RFC2396_PARSER.extract` with a block yields each URL and answers nil.
+/// A literal block (or `&:sym`) is a Lambda here; a forwarded `&blk` may be
+/// nil at runtime, which answers the URLs, so it can be either.
+pub(super) fn uri_extract_block_ty(recv_ty: Option<&Ty>, method: &Symbol, block: Option<&Expr>) -> Option<Ty> {
+    let block = block?;
+    // A parser that may be nil is still the parser where the call returns.
+    if method.as_str() != "extract"
+        || !matches!(recv_ty?.clone().strip_nil(), Ty::Class { id, .. } if id.0.as_str() == "URI::RFC2396_Parser")
+    {
+        return None;
+    }
+    if matches!(&*block.node, ExprNode::Lambda { .. }) {
+        return Some(Ty::Nil);
+    }
+    Some(union_of(Ty::Array { elem: std::sync::Arc::new(Ty::Str) }, Ty::Nil))
+}
+
 fn definitely_present(ty: &Ty) -> bool {
     match ty {
         Ty::Nil | Ty::Bottom | Ty::Untyped | Ty::Var { .. } => false,
@@ -1456,10 +1473,10 @@ impl<'a> BodyTyper<'a> {
         const EXCEPTION_METHODS: &[&str] = &["message", "backtrace", "backtrace_locations", "full_message", "detailed_message", "cause", "set_backtrace", "exception"];
         let mut current = Some(of.clone());
         for _ in 0..32 {
-            let Some(id) = current else { return !crate::emit::audit::OBJECT_METHODS.contains(&method.as_str()) };
+            let Some(id) = current else { return !crate::ruby_core::instance_methods::object_reaches_with_stdlib(method.as_str()) };
             let Some(cls) = self.classes().get(&id) else {
                 return CORE.contains(&id.0.as_str().trim_start_matches("::"))
-                    && !crate::emit::audit::OBJECT_METHODS.contains(&method.as_str())
+                    && !crate::ruby_core::instance_methods::object_reaches_with_stdlib(method.as_str())
                     && !EXCEPTION_METHODS.contains(&method.as_str());
             };
             // Not settled past a module the program does not define, or a `method_missing`: either may answer it.

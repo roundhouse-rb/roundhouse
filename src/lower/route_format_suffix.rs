@@ -43,28 +43,6 @@ use crate::app::App;
 use crate::expr::{Expr, ExprNode, InterpPart, Literal};
 use crate::ident::Symbol;
 
-pub fn apply_route_format_suffix_lowering(app: &mut App) {
-    let helpers = route_helper_names(app);
-    if helpers.is_empty() {
-        return;
-    }
-    super::for_each_hook_body(app, &mut |e| rewrite(e, &helpers));
-    for view in &mut app.views {
-        rewrite(&mut view.body, &helpers);
-    }
-    for tm in &mut app.test_modules {
-        if let Some(setup) = &mut tm.setup {
-            rewrite(setup, &helpers);
-        }
-        for t in &mut tm.tests {
-            rewrite(&mut t.body, &helpers);
-        }
-        for m in &mut tm.helpers {
-            rewrite(&mut m.body, &helpers);
-        }
-    }
-}
-
 /// Every `<as_name>_path` / `<as_name>_url` the app's routes define.
 pub(crate) fn route_helper_names(app: &App) -> crate::det::HashSet<String> {
     let mut out = crate::det::HashSet::default();
@@ -76,11 +54,6 @@ pub(crate) fn route_helper_names(app: &App) -> crate::det::HashSet<String> {
         out.insert(format!("{}_url", route.as_name));
     }
     out
-}
-
-fn rewrite(expr: &mut Expr, helpers: &crate::det::HashSet<String>) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, helpers));
-    rewrite_node(expr, helpers);
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr, helpers: &crate::det::HashSet<String>) {

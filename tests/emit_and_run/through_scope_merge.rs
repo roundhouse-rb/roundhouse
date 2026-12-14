@@ -151,6 +151,28 @@ fn a_through_reader_merges_its_through_scope_as_rails_does() {
     assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
 }
 
+/// `merge_through_scope` writes the through scope's orderings into the
+/// reader's relation in place. A relation spawned from another shares its
+/// lists until one side writes (copy-on-write per list), so the merge must
+/// copy the orderings before writing them: the relation it was spawned from
+/// keeps its own.
+#[test]
+fn a_through_scope_merged_into_a_spawned_relation_leaves_its_parent_alone() {
+    let run = app().run_ruby(
+        r##"
+base = Plant.where(name: "x").order(:id)
+sql = base.to_sql
+orders = base.instance_variable_get(:@orders).dup
+base.where(position: 1).merge_through_scope(Bed.where(fallow: false).order(:position)).to_sql
+raise "the parent's orders became #{base.instance_variable_get(:@orders).inspect}" unless base.instance_variable_get(:@orders) == orders
+raise "the parent's SQL became #{base.to_sql}" unless base.to_sql == sql
+puts "parent kept"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("parent kept"), "{}", run.stdout);
+}
+
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn a_through_reader_merges_its_through_scope_as_rails_does_on_spinel() {

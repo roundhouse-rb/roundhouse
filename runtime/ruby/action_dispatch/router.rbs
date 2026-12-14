@@ -128,6 +128,9 @@ module ActionDispatch
     def self.literals_match: (Array[String] pattern_parts, Array[String] path_parts, Integer glob, Integer extra) -> bool
     def self.glob_rest: (Array[String] path_parts, Integer from, Integer stop) -> String
     def self.glob_index: (Array[String] pattern_parts) -> Integer
+    def self.param_name: (String name, String ext) -> String
+    def self.param_suffix: (String name) -> String
+    def self.format_suffix_taken: (Array[String] pattern_parts, Array[String] path_parts, String format) -> bool
     def self.param_prefix_length: (String segment) -> Integer
     def self.match_parts: (
       Array[String] pattern_parts,

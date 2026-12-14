@@ -171,6 +171,24 @@ end
 class TestSkipped < Exception
 end
 
+# One Turbo broadcast as its `<turbo-stream>` element's attributes.
+class TestBase::TurboStreamElement
+  @action: String?
+  @target: String?
+  def initialize: (String? action, String? target) -> void
+  def self.scan: (String html, Array[TestBase::TurboStreamElement] into) -> Array[TestBase::TurboStreamElement]
+  def self.space?: (String? char) -> bool
+  RAW_TEXT: Array[String]
+  def self.tag_named?: (String html, Integer at, String name) -> bool
+  def self.raw_text_end: (String html, Integer at, String name) -> Integer
+  def self.letter?: (String char) -> bool
+  def self.read_attributes: (String html, Integer at, Hash[String, String] attrs) -> Integer
+  def self.decode: (String value) -> String
+  def self.reference: (String ref) -> String?
+  def self.numeric_reference: (String ref) -> Integer?
+  def []: (untyped name) -> String?
+end
+
 class TestBase
   def initialize: () -> void
   # Rails' default: each example runs inside a non-joinable transaction.
@@ -231,12 +249,11 @@ class TestBase
   def assert_enqueued_email_with: (String mailer, Symbol method, ?args: untyped) ?{ () -> void } -> void
   def skip: (?String message) -> void
 
-  # Turbo::Broadcastable::TestHelper. `capture_` answers the LOG
-  # entries themselves — Symbol-keyed rows carrying action/stream/
-  # target/html, which is the one bag `Broadcasts.log` really is.
-  def capture_turbo_stream_broadcasts: (untyped streamables) { () -> void } -> Array[Hash[Symbol, untyped]]
-  def assert_turbo_stream_broadcasts: (untyped streamables, ?count: Integer) { () -> void } -> void
-  def assert_no_turbo_stream_broadcasts: (untyped streamables) { () -> void } -> void
+  # Turbo::Broadcastable::TestHelper. `capture_` answers each LOG
+  # entry as the `<turbo-stream>` element it was broadcast as.
+  def capture_turbo_stream_broadcasts: (untyped streamables) ?{ () -> void } -> Array[TurboStreamElement]
+  def assert_turbo_stream_broadcasts: (untyped streamables, ?count: Integer) ?{ () -> void } -> void
+  def assert_no_turbo_stream_broadcasts: (untyped streamables) ?{ () -> void } -> void
 end
 
 # ActionDispatch::IntegrationTest parent — emitted controller tests

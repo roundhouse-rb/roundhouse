@@ -19,18 +19,11 @@
 //! call, and CRuby/`each_with_index` semantics match `each.with_index`.
 //! `map.with_index` is left alone — Spinel already accepts that shape.
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{Symbol, VarId};
 use crate::ty::Ty;
 
-pub fn apply_each_with_index_lowering(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-    for view in &mut app.views {
-        rewrite(&mut view.body);
-    }
-}
-
+#[cfg(test)]
 fn rewrite(expr: &mut Expr) {
     expr.node.for_each_child_mut(&mut rewrite);
     rewrite_node(expr);

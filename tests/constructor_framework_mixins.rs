@@ -70,6 +70,14 @@ fn a_framework_helper_without_a_constructor_hook_binds() {
     assert_bound(ASSET_TAG, PLAIN, "");
 }
 
+/// A: `ActionText::Attachable`, which an Action Text model includes
+/// (Rails 8.1.4: `new` and `allocate` stay `Class`'s, `initialize`
+/// `BasicObject`'s).
+#[test]
+fn an_action_text_attachable_include_binds() {
+    assert_bound("    include ActionText::Attachable", PLAIN, "");
+}
+
 /// B: `url_helpers` supplies `initialize`; the class's own, without
 /// `super`, shadows it. A large real app's request class has this shape.
 #[test]

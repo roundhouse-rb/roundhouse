@@ -1624,12 +1624,26 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // rather than twice (nested `h` is handled — and double-escapes,
     // as in Rails — inside rewrite_helpers_in_expr).
     let mut inner = inner;
+    let mut escaped_by_h = false;
     while let ExprNode::Send { recv: None, method, args, block: None, .. } = &*inner.node {
         if method.as_str() == "h" && args.len() == 1 {
             inner = &args[0];
+            escaped_by_h = true;
         } else {
             break;
         }
+    }
+    // `<%= h(csp_meta_tag) %>`: the escape passes an html-safe element
+    // through, so it is written as the helper alone would be — when the
+    // helper's own emission succeeds. One that declines falls through to
+    // the escape below, as the same call without `h` does.
+    if escaped_by_h
+        && super::helpers::is_markup_helper_call(inner, ctx)
+        && let ExprNode::Send { method, args, parenthesized, .. } = &*inner.node
+        && let Some(kind) = classify_template_helper(method.as_str(), args, *parenthesized, ctx)
+        && let Some(call) = emit_view_helper_call(&kind, ctx)
+    {
+        return vec![accumulator_append_call(call, ctx)];
     }
     //
     // Before wrapping, recurse through the expression and rewrite

@@ -224,6 +224,8 @@ pub struct Analyzer {
     relation_params: relation_params::RelationParams,
     /// What the app stores under each session key, refreshed each production round (`body::app_session_key_types`).
     session_key_types: HashMap<String, Ty>,
+    /// [`App::ractor_lowered`].
+    ractor_lowered: bool,
     /// Registered Data factories that use the generated initializer, so
     /// `.new` call-site types do not manufacture a source `initialize`.
     data_factories_without_custom_initialize: HashSet<ClassId>,
@@ -326,6 +328,9 @@ impl Analyzer {
         // One index for every model's `reload`/`lock!` seed below: it answers
         // the same walk `source_instance_method` does, memoized per owner.
         let source_methods = SourceMethodIndex::new(app);
+        // The models whose calls `lower::secure_token` respells to the
+        // runtime's generator: a call it leaves as written must not type.
+        let token_generators = crate::lower::secure_token::rails_generator_classes(app);
 
         for model in &app.models {
             let self_ty = Ty::Class { id: model.name.clone(), args: vec![].into() };
@@ -370,6 +375,7 @@ impl Analyzer {
             cls.table = Some(model.table.clone());
             cls.active_record_model = is_ar_model;
             cls.default_scoped = crate::lower::default_scope::default_scope(model).is_some();
+            cls.coded_columns = crate::lower::serialize::coded_serialize_decls(model).into_iter().map(|d| d.column).collect();
             cls.attributes = model.attributes.clone();
             cls.primary_key = model.primary_key.clone().or_else(|| app.schema.tables.get(&model.table.0)
                 .and_then(|table| table.columns.iter().find(|column| column.primary_key))
@@ -444,6 +450,11 @@ impl Analyzer {
             cls.class_methods.insert(Symbol::from("establish_connection"), Ty::Untyped);
             cls.class_methods.insert(Symbol::from("table_name"), Ty::Str);
             cls.class_methods.insert(Symbol::from("primary_key"), Ty::Str);
+            // Runtime `Base.generate_unique_secure_token(length)`; the
+            // `length:` keyword is lowered by `lower::secure_token`.
+            if token_generators.contains(&model.name) {
+                cls.class_methods.insert(Symbol::from("generate_unique_secure_token"), Ty::Str);
+            }
             // Arel entry points: `Model.arel_table` is an `Arel::Table`
             // (`table[:col]` → attribute → predicate node); `Model.arel`
             // (and `relation.arel`, handled in send.rs) is the underlying
@@ -877,6 +888,15 @@ impl Analyzer {
             // methods above. Covers mutation (save/update/destroy),
             // state reload, validity predicates, attributes, and
             // errors.
+            let inherited = |name: &str| {
+                model
+                    .parent
+                    .as_ref()
+                    .is_some_and(|parent| source_methods.instance_method(parent, name))
+                    || model_includes_in(model, &source_methods.classes)
+                        .iter()
+                        .any(|include| source_methods.instance_method(include, name))
+            };
             for entry in AR_CATALOG {
                 if entry.receiver != ReceiverContext::Instance {
                     continue;
@@ -888,15 +908,6 @@ impl Analyzer {
                 // puts those ahead of the framework). Seed only when no app
                 // source above the model defines the method; the catalog is
                 // the fallback for the framework's own definition.
-                let inherited = |name: &str| {
-                    model
-                        .parent
-                        .as_ref()
-                        .is_some_and(|parent| source_methods.instance_method(parent, name))
-                        || model_includes_in(model, &source_methods.classes)
-                            .iter()
-                            .any(|include| source_methods.instance_method(include, name))
-                };
                 // Rails' `lock!` calls `reload`, so an override of either hides the seed.
                 if inherited(entry.name) || (entry.name == "lock!" && inherited("reload")) {
                     continue;
@@ -940,8 +951,22 @@ impl Analyzer {
                 // runtime/ruby/active_record/base.rb: String-keyed, as `lower::indifferent_access` reads Rails' indifferent Hash.
                 ("changes", crate::analyze::indifferent::of(Ty::Untyped)),
                 ("previous_changes", crate::analyze::indifferent::of(Ty::Untyped)),
-                ("changed_attributes", Ty::Untyped),
+                ("changed_attributes", crate::analyze::indifferent::of(Ty::Untyped)),
                 ("changed", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+                // ActiveModel::Dirty's generic forms (runtime/ruby/active_record/base.rb, its ruby-family reopen in
+                // connection.rb): a self call reached them through `Base`, a call on a record did not. Not the private ones
+                // (`attribute_will_change!`, `clear_attribute_change`, `restore_attribute!`): Rails refuses those on a record.
+                ("changes_to_save", crate::analyze::indifferent::of(Ty::Untyped)),
+                ("has_changes_to_save?", Ty::Bool),
+                ("changes_applied", Ty::Nil),
+                ("attribute_changed?", Ty::Bool),
+                ("attribute_was", Ty::Untyped),
+                ("attribute_previously_was", Ty::Untyped),
+                ("saved_change_to_attribute?", Ty::Bool),
+                ("saved_change_to_attribute", Ty::Untyped),
+                ("will_save_change_to_attribute?", Ty::Bool),
+                ("restore_attributes", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+                ("previously_new_record?", Ty::Bool),
                 // Turbo::Broadcastable, which turbo-rails mixes into
                 // `ActiveRecord::Base` — so every model answers these,
                 // and `lower::model_to_library::broadcasts` rewrites
@@ -959,6 +984,10 @@ impl Analyzer {
                 ("broadcast_update_to", Ty::Nil),
                 ("broadcast_remove_to", Ty::Nil),
             ] {
+                // Not over an included module's or parent's own definition, as the catalog's seeds above.
+                if inherited(name) {
+                    continue;
+                }
                 cls.instance_methods.entry(Symbol::from(name)).or_insert(ty);
             }
             // Not the catalog's `Str`: a key that is not a literal reads whatever its column holds.
@@ -1546,6 +1575,7 @@ impl Analyzer {
             predicate_bodies: predicate_bodies(app),
             relation_params: relation_params::relation_params(app),
             session_key_types: HashMap::default(),
+            ractor_lowered: app.ractor_lowered,
             data_factories_without_custom_initialize,
             view_seeds: None,
             callers_by_target: HashMap::default(),
@@ -1587,7 +1617,7 @@ impl Analyzer {
             .with_open_classes(&self.open_classes)
             .with_typed_constants(&self.typed_constants)
             .with_data_factories(&self.data_factories);
-        let typer = typer.with_class_factories(&self.class_factories).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types);
+        let typer = typer.with_class_factories(&self.class_factories).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_ractor_lowered(self.ractor_lowered);
         if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer }
     }
 
@@ -2692,7 +2722,7 @@ impl Analyzer {
                 .with_i18n(&self.i18n, &self.helper_modules)
                 .with_typed_constants(&resolved)
                 .with_data_factories(&self.data_factories);
-            let typer = typer.with_class_factories(&self.class_factories);
+            let typer = typer.with_class_factories(&self.class_factories).with_ractor_lowered(self.ractor_lowered);
             let typer = if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer };
             for (self_ty, name, id, value, production) in entries.iter_mut() {
                 let ctx = Ctx {
@@ -8523,7 +8553,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
             };
             if let ExprNode::Lit { value: Literal::Bool { value } } = &*body.node
                 && defs.get(&m.name) == Some(&1)
-                && !crate::emit::audit::OBJECT_METHODS.contains(&m.name.as_str())
+                && !crate::ruby_core::instance_methods::object_reaches_with_stdlib(m.name.as_str())
             {
                 out.insert((c.name.clone(), m.name.clone()), *value);
             }
@@ -10069,7 +10099,7 @@ fn association_builder_members(assoc: &crate::dialect::Association) -> Vec<(Symb
     ]
 }
 
-fn singleton_of(ty: Option<&Ty>) -> Option<&Ty> {
+pub(crate) fn singleton_of(ty: Option<&Ty>) -> Option<&Ty> {
     match ty {
         Some(Ty::Class { id, args }) if id.0.as_str() == "Class" && args.len() == 1 => Some(&args[0]),
         _ => None,
@@ -13600,7 +13630,7 @@ impl Analyzer {
     /// is measured on a copy. Destructured without `..`, so a new field has
     /// to be listed here; `Copy` fields own no heap.
     pub fn census_drop(self) -> HashMap<ClassId, ClassInfo> {
-        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types } = self;
+        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _ } = self;
         let mut freed: Vec<(&str, i64)> = vec![
             ("classes (kept)", crate::memory_census::live_delta(|| classes.clone())),
             ("module_self_types", crate::memory_census::freed_by(|| drop(module_self_types))),

@@ -228,7 +228,7 @@ fn gem_source_constants(texts: &[String]) -> (crate::det::HashSet<String>, Const
 }
 
 /// `…/.roundhouse/source_gems/redis-client-0.30.1/lib/…`: `redis-client`.
-fn source_gem_name(path: &str) -> Option<String> {
+pub(crate) fn source_gem_name(path: &str) -> Option<String> {
     let rest = path.split(".roundhouse/source_gems/").nth(1)?;
     let dir = rest.split('/').next()?;
     let (name, version) = dir.rsplit_once('-')?;
@@ -477,7 +477,7 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
 
 /// Ruby ships this exact feature: a root such as `json`, or a path under one that Ruby's own library or a default gem
 /// has (`net/http`, not net-http-persistent's `net/http/persistent`).
-fn ships_with_ruby(feature: &str) -> bool {
+pub(crate) fn ships_with_ruby(feature: &str) -> bool {
     if feature.contains('/') {
         super::stdlib_features::STDLIB_SUBFEATURES.binary_search(&feature).is_ok()
             || super::app::APP_REQUIRABLE_STDLIB.contains(&feature)

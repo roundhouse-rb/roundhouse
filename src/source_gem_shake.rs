@@ -2247,8 +2247,16 @@ mod tests {
     fn edit(dir: &Path, path: &str, find: &str, replace: &str) {
         let full = dir.join(path);
         let text = std::fs::read_to_string(&full).unwrap();
-        assert_eq!(text.matches(find).count(), 1, "{find:?} in {path}");
-        std::fs::write(full, text.replacen(find, replace, 1)).unwrap();
+        // Not the anchor as written: the generated lock takes the newest `debug`, so `debug (1.11.1)` reads as its own.
+        let held = text.lines().find(|l| l.starts_with("    debug (") && l.ends_with(')')).map(|l| format!("{l}\n"));
+        let (find, replace) = match held {
+            Some(held) if path.ends_with("Gemfile.lock") => {
+                (find.replace("    debug (1.11.1)\n", &held), replace.replace("    debug (1.11.1)\n", &held))
+            }
+            _ => (find.to_string(), replace.to_string()),
+        };
+        assert_eq!(text.matches(find.as_str()).count(), 1, "{find:?} in {path}");
+        std::fs::write(full, text.replacen(find.as_str(), &replace, 1)).unwrap();
     }
 
     fn reached(app: &App) -> Reached {

@@ -26,6 +26,10 @@ impl I18nHost {
         name
     }
 
+    pub fn locale_symbol(name: String) -> String {
+        name
+    }
+
     pub fn config_name() -> String {
         CONFIG.with(|c| c.borrow().clone())
     }

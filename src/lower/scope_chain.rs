@@ -1488,6 +1488,11 @@ pub struct AssocRegistry {
     /// `__push_<name>`, the ruby family): `build` hands its record there
     /// and `<<` goes there.
     has_many_held: HashSet<(ClassId, Symbol)>,
+    /// (model, has_many :through name) pairs whose model stages what is built on it (`ingest::has_many_hold`'s
+    /// `__build_<name>`): `build` hands its record there, validated and saved with its join row after the owner.
+    through_built: HashSet<(ClassId, Symbol)>,
+    /// A staged through association's `where(key: literal)` scope: the attributes its `build` starts from.
+    through_built_scope: HashMap<(ClassId, Symbol), Vec<(Expr, Expr)>>,
     /// `(model, association name)` -> what the controller's parent-ivar
     /// rewrite expands `@parent.<name>.build` / `.find` to (see
     /// [`Self::build_target`]). Every declaration has one, whatever its
@@ -1838,6 +1843,8 @@ impl AssocRegistry {
             assoc_extension,
             has_many_inverse,
             has_many_held,
+            through_built,
+            through_built_scope,
             assoc_builds,
             model_parents: _,
             has_many_poly,
@@ -1854,6 +1861,8 @@ impl AssocRegistry {
         has_many_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
         has_many_held.remove(&key);
+        through_built.remove(&key);
+        through_built_scope.remove(&key);
         assoc_extension.remove(&key);
         has_many_inverse.remove(&key);
         assoc_builds.remove(&key);
@@ -2075,6 +2084,39 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
             reg.runtime_scopes.insert((model.name.clone(), name));
         }
     }
+    // Not models alone: an STI subclass of a model is a library class here, and it reads its parent's associations
+    // (`FeaturedArticle#comments`) on the parent's table.
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for lc in &app.library_classes {
+            let Some(parent) = lc.parent.as_ref() else { continue };
+            if reg.tables.contains_key(&lc.name) || lc.is_module {
+                continue;
+            }
+            if let Some(table) = reg.tables.get(parent).cloned() {
+                // Not a subclass that defines an inherited association's reader or writer itself (`def comments`): its
+                // own method answers, so the declaring model's held rewrites must not stand in for it.
+                let lineage_assocs = std::iter::successors(Some(parent), |class| reg.model_parents.get(*class))
+                    .take(reg.model_parents.len() + 1)
+                    .filter_map(|class| app.models.iter().find(|m| &m.name == class))
+                    .flat_map(|m| m.associations().map(|a| a.name().as_str().to_string()))
+                    .collect::<Vec<_>>();
+                // An included module's method stands between the subclass and its parent too.
+                let included = lc.includes.iter().filter_map(|m| app.library_classes.iter().find(|c| c.is_module && &c.name == m));
+                let overrides = std::iter::once(lc).chain(included).flat_map(|c| c.methods.iter()).any(|m| {
+                    matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
+                        && lineage_assocs.iter().any(|a| m.name.as_str() == a || m.name.as_str().strip_suffix('=') == Some(a.as_str()))
+                });
+                if overrides {
+                    continue;
+                }
+                reg.tables.insert(lc.name.clone(), table);
+                reg.model_parents.insert(lc.name.clone(), parent.clone());
+                grew = true;
+            }
+        }
+    }
     reg
 }
 
@@ -2226,7 +2268,13 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                 // the join model; its source association, found by name
                 // (`Model::through_source`), supplies the source fk when
                 // it is a `belongs_to`.
-                Association::HasMany { name, target, through: Some(thr_name), .. } => {
+                Association::HasMany { name, target, through: Some(thr_name), scope, .. } => {
+                    if m.methods().any(|d| d.name.as_str() == format!("__build_{name}")) {
+                        reg.through_built.insert((m.name.clone(), name.clone()));
+                        if let Some(entries) = scope.as_ref().and_then(crate::ingest::has_many_hold::create_scope_entries) {
+                            reg.through_built_scope.insert((m.name.clone(), name.clone()), entries.clone());
+                        }
+                    }
                     // A keyed hop is refused at synthesis; no join tail
                     // is better than one that joins on `id`.
                     if super::assoc_primary_key::unsupported_reason(m, models, a).is_some() {
@@ -2709,7 +2757,12 @@ pub fn mentions_assoc_constructor(expr: &Expr, assocs: &AssocRegistry) -> bool {
             // `<<` too, onto a has_many a model holds (`__push_<name>`).
             if matches!(method.as_str(), "build" | "create" | "create!") || method.as_str() == "<<" {
                 if let ExprNode::Send { method: aname, args, .. } = &*r.node {
-                    let named = if method.as_str() == "<<" { assocs.is_held_name(aname) } else { assocs.is_has_many_name(aname) };
+                    let named = if method.as_str() == "<<" {
+                        assocs.is_held_name(aname)
+                    } else {
+                        assocs.is_has_many_name(aname)
+                            || (method.as_str() == "build" && assocs.through_built.iter().any(|(_, n)| n == aname))
+                    };
                     if args.is_empty() && named {
                         *found = true;
                         return;
@@ -2867,7 +2920,9 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
             let is_held_update = method.as_str() == "update"
                 && block.is_none()
                 && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. }));
-            if is_where || is_held_update || method.as_str().starts_with("find_by_") && block.is_none()
+            // Not a bare `count`: the loaded Array answers that the same, where `count(column)` is the Array's own `count(obj)`.
+            let counts_column = method.as_str() == "count" && args.len() == 1 && block.is_none();
+            if is_where || is_held_update || counts_column || method.as_str().starts_with("find_by_") && block.is_none()
                 || is_relation_terminal(method.as_str(), args, block.as_ref())
                     && matches!(
                         method.as_str(),
@@ -3537,7 +3592,7 @@ fn is_relation_terminal(name: &str, args: &[Expr], block: Option<&Expr>) -> bool
 /// A block form is excluded: `first { … }` is Enumerable#detect, a
 /// different method again.
 pub(crate) fn counted_terminal(method: &Symbol, args: &[Expr], block: Option<&Expr>) -> Option<Symbol> {
-    crate::catalog::counted_relation_terminal(method.as_str(), args.len(), block.is_some())
+    crate::catalog::relation_terminal_rename(method.as_str(), args.len(), block.is_some())
         .map(Symbol::from)
 }
 
@@ -4230,14 +4285,7 @@ fn lower_relation_args(
     if matches!(canonical, "order" | "reorder")
         && args.iter().any(|a| matches!(&*a.node, ExprNode::Array { .. }))
     {
-        let mut flat = Vec::with_capacity(args.len());
-        for arg in args.drain(..) {
-            match &*arg.node {
-                ExprNode::Array { elements, .. } => flat.extend(elements.iter().cloned()),
-                _ => flat.push(arg),
-            }
-        }
-        *args = flat;
+        super::column_lists::flatten_array_args(args);
     }
     match canonical {
         "joins" | "left_outer_joins" | "left_joins" => {
@@ -5434,6 +5482,36 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     *expr = put(span, new_recv, flat, args, block, parenthesized);
                     // Returns whatever the extension body returns — a
                     // record, a count, nil. Never a relation.
+                    return None;
+                }
+                // A through collection's `build` on an owner that stages it: `owner.__build_<name>(Target.new(attrs))`.
+                if aargs.is_empty()
+                    && method.as_str() == "build"
+                    && block.is_none()
+                    && args.len() <= 1
+                    && let Some(models) = owners()
+                    && let [model] = models.as_slice()
+                    && ctx.assocs.through_built.contains(&((*model).clone(), aname.clone()))
+                    && let Some(target) = ctx.assocs.assoc_target.get(&((*model).clone(), aname.clone())).cloned()
+                {
+                    // The scope's attributes first, the call's over them, as Rails' `scope_for_create.merge(attributes)`.
+                    let args = match ctx.assocs.through_built_scope.get(&((*model).clone(), aname.clone())) {
+                        Some(entries) => {
+                            let scope_hash = syn(span, ExprNode::Hash { entries: entries.clone(), kwargs: false });
+                            match args.as_slice() {
+                                [] => vec![scope_hash],
+                                [given] => vec![put(span, Some(scope_hash), Symbol::from("merge"), vec![given.clone()], None, true)],
+                                _ => args,
+                            }
+                        }
+                        None => args,
+                    };
+                    let built = put(span, Some(const_expr(span, &target)), Symbol::from("new"), args, None, true);
+                    let owner = match &*ir.node {
+                        ExprNode::SelfRef => None,
+                        _ => Some(ir.clone()),
+                    };
+                    *expr = put(span, owner, Symbol::from(format!("__build_{}", aname.as_str())), vec![built], None, true);
                     return None;
                 }
                 if aargs.is_empty() {

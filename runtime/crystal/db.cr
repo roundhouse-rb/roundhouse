@@ -73,7 +73,12 @@ module Roundhouse
       end
       dir = File.dirname(path)
       Dir.mkdir_p(dir) unless Dir.exists?(dir)
-      db = DB.open("sqlite3://#{path}")
+      # As Rails' SQLite adapter opens its own (DEFAULT_PRAGMAS): SQLite's rollback
+      # journal at FULL fsyncs the database and its journal on every commit; WAL at
+      # NORMAL fsyncs only at a checkpoint, and loses at most the last commits to a
+      # power failure, never to a process crash. crystal-sqlite3 applies URI
+      # parameters to every connection the pool opens.
+      db = DB.open("sqlite3://#{path}?journal_mode=wal&synchronous=normal")
       count = db.query_one(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
         as: Int64,

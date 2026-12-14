@@ -51,7 +51,8 @@ const DEPENDENCY_RBS: &[&str] = &[
     // File, Dir, and ENV are not part of the active_record sidecars.
     // Declaring them there fails the runtime gate (a signature must
     // match a method in the paired .rb). This probe does not load the
-    // stdlib registry, so the calls in tasks.rb need a sidecar.
+    // stdlib registry, so the calls in tasks.rb need a sidecar, and so
+    // does connection.rb's `SecureRandom.alphanumeric`.
     "tests/fixtures/task_stdlib.rbs",
     // `Rake::Task` lives beside ActiveRecord, not in this directory.
     // `define_framework_tasks!` calls it.

@@ -42,7 +42,10 @@ pub fn gem_locale_files<V: Vfs + ?Sized>(vfs: &V, app_dir: &Path, lock: &Lockfil
         let globs: Vec<&str> = match NON_ENGINE_LOCALES.iter().find(|(gem, _)| *gem == name) {
             Some((_, globs)) => globs.to_vec(),
             None if is_engine(vfs, &dir) => vec!["config/locales/**/*.yml"],
-            None => continue,
+            None => {
+                files.extend(entry_load_path_files(vfs, &dir, &name, lock));
+                continue;
+            }
         };
         for glob in globs {
             for path in expand(vfs, &dir, glob) {
@@ -53,6 +56,31 @@ pub fn gem_locale_files<V: Vfs + ?Sized>(vfs: &V, app_dir: &Path, lock: &Lockfil
         }
     }
     (files, missing)
+}
+
+/// Not engines only: a plain gem's entry file adds its own locales to `I18n.load_path` as it loads (faker).
+fn entry_load_path_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path, name: &str, lock: &Lockfile) -> Vec<(String, String)> {
+    let list_dir = |d: &Path| -> Vec<(String, bool)> {
+        vfs.read_dir(d)
+            .map(|entries| entries.into_iter().filter_map(|e| Some((e.file_name()?.to_str()?.to_string(), vfs.is_dir(&e)))).collect())
+            .unwrap_or_default()
+    };
+    // Not the gem's name for `require: false`: Bundler.require does not load that entry, so its locales stay off the path.
+    let features: Vec<String> = lock.gemfile_requires.get(name).cloned().unwrap_or_else(|| vec![name.to_string()]);
+    let mut out = Vec::new();
+    for feature in features {
+        let entry = dir.join("lib").join(if feature.ends_with(".rb") { feature } else { format!("{feature}.rb") });
+        let Ok(text) = vfs.read_to_string(&entry) else { continue };
+        if !text.contains("load_path") {
+            continue;
+        }
+        for path in crate::ingest::i18n_load_path_files(&text, &entry.display().to_string(), &list_dir) {
+            if let Ok(source) = vfs.read_to_string(Path::new(&path)) {
+                out.push((path, source));
+            }
+        }
+    }
+    out
 }
 
 /// Where Bundler installs gems for this app, most specific first.

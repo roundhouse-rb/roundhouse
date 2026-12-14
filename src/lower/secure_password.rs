@@ -41,7 +41,7 @@ pub(crate) fn push_secure_password_methods(methods: &mut Vec<MethodDef>, model: 
     let Some(attr) = secure_password_attr(&model.body) else {
         return;
     };
-    let digest = Symbol::from(format!("{}_digest", attr.as_str()));
+    let digest = digest_column(model, &attr);
     let confirmation = Symbol::from(format!("{}_confirmation", attr.as_str()));
     // Rails names the authenticator after the attribute, except the
     // default `password` which gets the bare `authenticate`.
@@ -150,6 +150,14 @@ pub(crate) fn push_secure_password_methods(methods: &mut Vec<MethodDef>, model: 
     push_reset_token_methods(methods, model, &attr);
 }
 
+/// The column the macro keeps `attr`'s digest in: `<attr>_digest`, or the column an `alias_attribute
+/// :<attr>_digest, :<column>` names (a schema whose digest column predates the macro). The macro reads and writes the
+/// digest through its attribute methods, so an alias reaches the column in Rails: the first declaration's, whose
+/// methods those are.
+pub(crate) fn digest_column(model: &Model, attr: &Symbol) -> Symbol {
+    crate::ingest::alias_attribute::method_column(model, &format!("{}_digest", attr.as_str()))
+}
+
 /// `@<digest>.nil? || @<digest>.empty? ? nil : BCrypt::Password.new(@<digest>).salt`
 /// — Rails' `BCrypt::Password.new(digest).salt if digest.present?`.
 fn salt_body(digest: &Symbol) -> Expr {
@@ -187,7 +195,10 @@ fn push_reset_token_methods(methods: &mut Vec<MethodDef>, model: &Model, attr: &
     if !default_reset_token(&model.body) {
         return;
     }
-    let digest = Symbol::from(format!("{}_digest", attr.as_str()));
+    // Rails' token reads `<attr>_salt`, which reads `public_send("<attr>_digest")` on the record minting it and on the
+    // one a finder loads: the record's reader, here on both sides, so a digest an alias keeps is read past a reader
+    // the model writes for its column, as Rails' alias reads it.
+    let digest = format!("{}_digest", attr.as_str());
     let purpose = format!("{}\\n{}_reset\\n{}", model.name.0.as_str(), attr.as_str(), RESET_TOKEN_TTL);
     let self_ty = Ty::Class { id: model.name.clone(), args: vec![].into() };
     let token_for = || sp_expr(ExprNode::Const {
@@ -195,17 +206,19 @@ fn push_reset_token_methods(methods: &mut Vec<MethodDef>, model: &Model, attr: &
     });
     let purpose_lit = || sp_expr(ExprNode::Lit { value: Literal::Str { value: purpose.clone() } });
     let var = |name: &str| sp_expr(ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
-    // `[id, digest salt tail]` as JSON, for the record `id`/`digest` name.
-    let data_of = |id: Expr, digest: Expr| send(Some(token_for()), "secure_password_data", vec![id, digest]);
+    // `[id, digest salt tail]` as JSON, of the record `recv` names.
+    let data_of = |recv: Expr| {
+        send(Some(token_for()), "secure_password_data", vec![send(Some(recv.clone()), "id", vec![]), send(Some(recv), &digest, vec![])])
+    };
 
     // def password_reset_token
     //   ActiveRecord::TokenFor.generate(ActiveRecord::TokenFor
-    //     .secure_password_data(id, @password_digest), "User\npassword_reset\n900", 900)
+    //     .secure_password_data(id, password_digest), "User\npassword_reset\n900", 900)
     let generate = send(
         Some(token_for()),
         "generate",
         vec![
-            data_of(send(Some(sp_expr(ExprNode::SelfRef)), "id", vec![]), ivar_read(&digest)),
+            data_of(sp_expr(ExprNode::SelfRef)),
             purpose_lit(),
             sp_expr(ExprNode::Lit { value: Literal::Int { value: RESET_TOKEN_TTL } }),
         ],
@@ -245,14 +258,7 @@ fn push_reset_token_methods(methods: &mut Vec<MethodDef>, model: &Model, attr: &
     let verify = || assign("data", send(Some(token_for()), "verified_data", vec![var("token"), purpose_lit()]));
     let id_of_data = || send(Some(token_for()), "data_id", vec![var("data")]);
     // The record still carries the salt the token was minted under.
-    let still_matches = || send(
-        Some(data_of(
-            send(Some(var("record")), "id", vec![]),
-            send(Some(var("record")), digest.as_str(), vec![]),
-        )),
-        "==",
-        vec![var("data")],
-    );
+    let still_matches = || send(Some(data_of(var("record"))), "==", vec![var("data")]);
     let nil = || sp_expr(ExprNode::Lit { value: Literal::Nil });
     let invalid = || sp_expr(ExprNode::Raise {
         value: sp_expr(ExprNode::Const {
@@ -463,7 +469,7 @@ pub fn apply_secure_password_super(app: &mut App) {
         }
         if rewritten {
             let plain = Symbol::from("unencrypted_password");
-            let digest = Symbol::from(format!("{}_digest", attr.as_str()));
+            let digest = digest_column(model, &attr);
             // Typed here: the analyzer has already run.
             let mut body = plaintext_writer_body(&attr, &digest);
             type_writer_body(&mut body, &plain);

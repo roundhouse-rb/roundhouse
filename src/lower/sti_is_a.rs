@@ -43,7 +43,7 @@
 //! column. `x.is_a?(String)`, `image.is_a?(Symbol)` and every other
 //! ordinary type test are left exactly alone.
 
-use crate::det::{HashMap, HashSet};
+use crate::det::HashMap;
 
 use crate::app::App;
 use crate::expr::{Expr, ExprNode, Literal};
@@ -52,18 +52,6 @@ use crate::ty::Ty;
 
 /// The column Rails writes an STI row's class name into.
 const INHERITANCE_COLUMN: &str = "type";
-
-#[allow(dead_code)]
-pub fn apply_sti_is_a_lowering(app: &mut App) {
-    let names = subclass_type_names(app);
-    if names.is_empty() {
-        return;
-    }
-    super::for_each_hook_body(app, &mut |e| rewrite(e, &names));
-    for view in &mut app.views {
-        rewrite(&mut view.body, &names);
-    }
-}
 
 /// Subclass → every name a row of that class can carry in `type`:
 /// itself plus anything descending from it.
@@ -109,11 +97,6 @@ fn ancestors<'a>(lc_parent: &HashMap<&ClassId, Option<&'a ClassId>>, class_id: &
         hops += 1;
     }
     out
-}
-
-fn rewrite(expr: &mut Expr, names: &HashMap<ClassId, Vec<String>>) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, names));
-    rewrite_node(expr, names);
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr, names: &HashMap<ClassId, Vec<String>>) {
@@ -175,14 +158,4 @@ pub(crate) fn rewrite_node(expr: &mut Expr, names: &HashMap<ClassId, Vec<String>
     };
     *expr.node = node;
     expr.ty = Some(Ty::Bool);
-}
-
-/// Names the pass consults, for the gate to assert against without
-/// rebuilding the walk.
-#[allow(dead_code)]
-pub(crate) fn sti_type_names(app: &App) -> HashSet<String> {
-    crate::lower::sti_scope::sti_bases(app)
-        .keys()
-        .map(|k| k.0.as_str().to_string())
-        .collect()
 }

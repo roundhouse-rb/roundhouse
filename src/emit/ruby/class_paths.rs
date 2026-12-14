@@ -30,13 +30,3 @@ pub(crate) fn is_class_file(path: &str) -> bool {
     let anchor = path.strip_suffix(".rb").or_else(|| path.strip_suffix(".rbs")).unwrap_or(path);
     PLACED.read().is_ok_and(|placed| placed.as_ref().is_some_and(|m| m.values().any(|a| a == anchor)))
 }
-
-#[allow(dead_code)]
-pub(crate) fn with_placed<R>(placed: HashMap<String, String>, f: impl FnOnce() -> R) -> R {
-    let prev = PLACED.write().map(|mut p| p.replace(placed)).unwrap_or(None);
-    let r = f();
-    if let Ok(mut p) = PLACED.write() {
-        *p = prev;
-    }
-    r
-}

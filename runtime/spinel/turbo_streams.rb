@@ -48,13 +48,13 @@
 # still tamperable, and the guard only refuses the names an app thought
 # to guard; ledgered on its own in docs/pipeline/runtime.md.
 #
-# ONLY WHAT IS REACHED. The module's `signed_stream_name(streamables)`
-# and its `stream_name_from` helper are not here: `turbo_stream_from`
-# computes the encoded name itself, and campfire's `extend
-# Turbo::Streams::StreamName` — the half that would supply them — is
-# dropped at ingest with a `lower_residue` entry naming it. Adding a
-# generator nothing calls would be a second spelling of the encoding to
-# keep in step with the other two.
+# THE RUN-TIME NAME. `turbo_stream_from` and the model broadcasts spell
+# a stream name at lower time when they can see its parts
+# (`lower::broadcasts::stream_name`). `stream_name_from` below is the
+# same rule for parts only the request knows: an app channel comparing
+# a subscribe against `stream_name_from([ current_user, :auctions ])`,
+# or an app's own `broadcast_refresh_to(*streamables)`. Both follow
+# turbo-rails, so they agree by the gem's definition, not by inspection.
 require_relative "base64"
 # `Turbo::StreamsChannel` below subclasses `ActionCable::Channel::Base`,
 # and a superclass is needed at class-definition time.
@@ -123,6 +123,45 @@ module Turbo
       # frame's own identifier, bound when the frame was dispatched to
       # this channel by name. `signed_stream_name` is the attribute
       # `turbo_stream_from` wrote into the page, handed straight back.
+      # turbo-rails 2.0.23 `Turbo::Streams::StreamName#stream_name_from`:
+      #
+      #   if streamables.is_a?(Array)
+      #     streamables.map { |streamable| stream_name_from(streamable) }.join(":")
+      #   else
+      #     streamables.then { |streamable| streamable.try(:to_gid_param) || streamable.to_param }
+      #   end
+      #
+      # The RUNTIME spelling, for a name built from values only the
+      # request knows: an app's channel comparing a subscribe against
+      # `stream_name_from([ current_user, :auctions ])`, or an app's own
+      # `Turbo::StreamsChannel.broadcast_refresh_to(*streamables)` with
+      # the streamables in a variable. A name the compiler CAN see is
+      # spelled at lower time by `lower::broadcasts::stream_name` and
+      # never reaches here; the two must agree, so both follow the gem:
+      # a record is its GlobalID param, anything else its `to_param`,
+      # which for every non-record value Rails defines is `to_s`
+      # (nil's included, so a nil part is an empty segment).
+      def self.stream_name_from(streamables)
+        if streamables.is_a?(Array)
+          streamables.map { |streamable| stream_name_from(streamable) }.join(":")
+        elsif streamables.is_a?(ActiveRecord::Base)
+          streamables.to_gid_param
+        else
+          streamables.to_s
+        end
+      end
+
+      # The same two, as the INSTANCE methods an app's channel gets from
+      # `include Turbo::Streams::StreamName` and a test from
+      # `Turbo::Broadcastable::TestHelper`.
+      def stream_name_from(streamables)
+        StreamName.stream_name_from(streamables)
+      end
+
+      def signed_stream_name(streamables)
+        StreamName.signed(StreamName.stream_name_from(streamables))
+      end
+
       module ClassMethods
         def verified_stream_name_from_params
           StreamName.verified(params[:signed_stream_name])
@@ -246,6 +285,43 @@ module Turbo
     # behaviour is byte-identical to calling `record` directly. With a
     # stub, nothing is logged — which is exactly what Rails does when the
     # channel is mocked out.
+    # turbo-rails 2.0.23:
+    #
+    #   def broadcast_refresh_to(*streamables, **attributes)
+    #     broadcast_stream_to(*streamables, content: turbo_stream_refresh_tag(**attributes))
+    #   end
+    #   def broadcast_stream_to(*streamables, content:)
+    #     streamables.flatten!
+    #     streamables.compact_blank!
+    #     if streamables.present?
+    #       ActionCable.server.broadcast stream_name_from(streamables), content
+    #     end
+    #   end
+    #
+    # Unlike the four above, the stream arrives as the app's own
+    # streamables, not a name the lowering already spelled: the app
+    # calls this directly (an auction house's `Broadcasts.refresh(*s)`),
+    # so the name is built here, by the one runtime spelling.
+    #
+    # NOT YET: the `request-id` attribute. turbo-rails stamps the refresh
+    # with the id of the request that caused it (`Turbo.current_request
+    # _id`, from the `X-Turbo-Request-Id` header), so the browser that
+    # made the change skips the refresh it already has. Without it that
+    # browser refetches its page once more; every other subscriber sees
+    # exactly what Rails sends.
+    #
+    # `**attributes` is turbo-rails' signature, and it is here so a
+    # caller's `request_id:` (or any attribute) binds to it rather than
+    # landing in `streamables` as a Hash and renaming the stream. The
+    # attributes are not yet written onto the element, the gap above.
+    def self.broadcast_refresh_to(*streamables, **attributes)
+      parts = streamables.flatten.reject do |streamable|
+        streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
+      end
+      return nil if parts.empty?
+      Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "")
+    end
+
     def self.broadcast_append_to(stream, target:, html:, attributes: "")
       Broadcasts.record(action: :append, stream: stream, target: target, html: html, attributes: attributes)
     end

@@ -212,6 +212,9 @@ module ActionView
     def self.image_url: (String source, ?skip_pipeline: bool) -> String
     def self.asset_url: (String source, ?skip_pipeline: bool) -> String
     def self.image_tag: (String source, ?Hash[Symbol, untyped] opts) -> String
+    def self.image_tag_head: (Hash[Symbol, untyped] opts) -> String
+    def self.image_tag_tail: (Hash[Symbol, untyped] opts) -> String
+    def self.image_tag_around: (String head, String source, String tail) -> String
     def self.path_to_javascript: (String source, ?skip_pipeline: bool) -> String
     def self.javascript_path: (String source, ?skip_pipeline: bool) -> String
 

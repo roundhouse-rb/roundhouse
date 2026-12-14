@@ -1408,10 +1408,34 @@ class TestBase
   # `assert_broadcasts` next door stays a DELTA on purpose: Action
   # Cable's own helper takes one (`new_broadcasts_from`) in every
   # version. The two helpers really do differ.
+  #
+  # The block is OPTIONAL, as it is in every turbo-rails version
+  # (`block&.call`): without one this asks what the test has broadcast
+  # so far. And what comes back is the `<turbo-stream>` ELEMENTS, as
+  # turbo-rails' Nokogiri parse of each payload gives them, so an app's
+  # `broadcasts.all? { |stream| stream["action"] == "refresh" }` reads
+  # the attribute it names. See `TurboStreamElement` below.
+  #
+  # A Turbo broadcast is logged as its parts; an app's own
+  # `ActionCable.server.broadcast(stream, html)` as the payload it sent,
+  # which turbo-rails JSON-decodes and parses, answering every
+  # `<turbo-stream>` element in it.
   def capture_turbo_stream_broadcasts(streamables, &block)
-    block.call
+    block.call if block
     stream = turbo_stream_name(streamables)
-    Broadcasts.log.select { |entry| entry[:stream] == stream }
+    elements = []
+    Broadcasts.log.each do |entry|
+      next unless entry[:stream] == stream
+      if entry[:action] == :message
+        payload = entry[:payload].to_s
+        html = payload.start_with?("\"") ? JSON.parse(payload).to_s : payload
+        TurboStreamElement.scan(html, elements)
+      else
+        action = entry[:action].to_s
+        elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s)
+      end
+    end
+    elements
   end
 
   def assert_turbo_stream_broadcasts(streamables, count: 1, &block)
@@ -1423,6 +1447,174 @@ class TestBase
 
   def assert_no_turbo_stream_broadcasts(streamables, &block)
     assert_turbo_stream_broadcasts(streamables, count: 0, &block)
+  end
+
+  # One broadcast as the `<turbo-stream>` element it went out as: the
+  # element's attributes by name, `nil` for one it does not carry, which
+  # is what Nokogiri's `element["name"]` answers. `Broadcasts.
+  # render_fragment` writes `action` always and `target` for every
+  # action but `refresh`.
+  class TurboStreamElement
+    def initialize(action, target)
+      @action = action
+      @target = target
+    end
+
+    # Each `<turbo-stream …>` start tag in `html`, appended to `into`.
+    # Attribute values are read as written (no entity decoding), which
+    # is all an action or a DOM id carries; a value may be double-,
+    # single- or unquoted, and a quoted one may hold a `>`.
+    def self.scan(html, into)
+      at = 0
+      while (lt = html.index("<", at))
+        after = html[lt + 1, 1]
+        if html[lt, 4] == "<!--"
+          # A comment is text: a start tag inside it is not an element.
+          close = html.index("-->", lt + 4)
+          break if close.nil?
+          at = close + 3
+        elsif tag_named?(html, lt + 1, "turbo-stream")
+          attrs = {}
+          at = read_attributes(html, lt + 13, attrs)
+          into << new(attrs["action"], attrs["target"])
+        elsif after == "/" || letter?(after)
+          # Any other tag is passed over whole, its quoted values
+          # included, so a `<!--` or `<turbo-stream` inside one is text;
+          # and so is everything up to a raw-text element's end tag.
+          at = read_attributes(html, lt + 1, {})
+          raw = RAW_TEXT.find { |name| tag_named?(html, lt + 1, name) }
+          at = raw_text_end(html, at, raw) if raw
+        else
+          at = lt + 1
+        end
+      end
+      into
+    end
+
+    # The elements whose content an HTML parser reads as text.
+    RAW_TEXT = ["script", "style", "textarea", "title"]
+
+    # Whether `html` at `at` spells the tag `name`, in any case, followed
+    # by what ends a tag name.
+    def self.tag_named?(html, at, name)
+      return false unless html[at, name.length].to_s.downcase == name
+      after = html[at + name.length, 1]
+      after == ">" || after == "/" || space?(after)
+    end
+
+    # The index past the `</name …>` that closes a raw-text element
+    # whose content starts at `at`, or the end when it never closes.
+    def self.raw_text_end(html, at, name)
+      while (close = html.index("</", at))
+        return read_attributes(html, close + 2, {}) if tag_named?(html, close + 2, name)
+        at = close + 2
+      end
+      html.length
+    end
+
+    def self.letter?(char)
+      (char >= "a" && char <= "z") || (char >= "A" && char <= "Z")
+    end
+
+    def self.space?(char)
+      char == " " || char == "\n" || char == "\t" || char == "\r" || char == "\f"
+    end
+
+    # Reads `name=value` pairs from `at` to the tag's closing `>` into
+    # `attrs`, and answers the index past that `>`.
+    def self.read_attributes(html, at, attrs)
+      i = at
+      n = html.length
+      while i < n
+        char = html[i, 1]
+        if space?(char) || char == "/"
+          i += 1
+        elsif char == ">"
+          return i + 1
+        else
+          name_start = i
+          i += 1 while i < n && !space?(html[i, 1]) && html[i, 1] != "=" && html[i, 1] != ">" && html[i, 1] != "/"
+          name = html[name_start, i - name_start].downcase
+          i += 1 while i < n && space?(html[i, 1])
+          value = ""
+          if i < n && html[i, 1] == "="
+            i += 1
+            i += 1 while i < n && space?(html[i, 1])
+            quote = html[i, 1]
+            if quote == "\"" || quote == "'"
+              close = html.index(quote, i + 1) || n
+              value = html[i + 1, close - i - 1]
+              i = close + 1
+            else
+              value_start = i
+              i += 1 while i < n && !space?(html[i, 1]) && html[i, 1] != ">"
+              value = html[value_start, i - value_start]
+            end
+          end
+          attrs[name] = decode(value) unless attrs.key?(name)
+        end
+      end
+      n
+    end
+
+    # A value's character references, decoded after its quotes bounded
+    # it: `row&amp;1` is `row&1`. The named ones markup escaping writes,
+    # and numeric ones; any other `&` stays as written.
+    def self.decode(value)
+      return value unless value.include?("&")
+      out = +""
+      i = 0
+      n = value.length
+      while i < n
+        char = value[i, 1]
+        semi = char == "&" ? value.index(";", i + 1) : nil
+        if semi && semi - i <= 10
+          ref = value[i + 1, semi - i - 1]
+          decoded = reference(ref)
+          if decoded
+            out << decoded
+            i = semi + 1
+            next
+          end
+        end
+        out << char
+        i += 1
+      end
+      out
+    end
+
+    def self.reference(ref)
+      case ref
+      when "amp" then "&"
+      when "lt" then "<"
+      when "gt" then ">"
+      when "quot" then "\""
+      when "apos" then "'"
+      else
+        code = numeric_reference(ref)
+        code.nil? ? nil : code.chr
+      end
+    end
+
+    # `#38` / `#x26` as a code point, when it is ASCII: what a DOM id or an
+    # action carries. A wider one is left as written.
+    def self.numeric_reference(ref)
+      return nil unless ref.start_with?("#")
+      hex = ref.start_with?("#x") || ref.start_with?("#X")
+      digits = hex ? ref[2, ref.length - 2] : ref[1, ref.length - 1]
+      return nil if digits.empty?
+      allowed = hex ? "0123456789abcdefABCDEF" : "0123456789"
+      digits.each_char { |d| return nil unless allowed.include?(d) }
+      code = hex ? digits.to_i(16) : digits.to_i
+      code < 128 ? code : nil
+    end
+
+    def [](name)
+      case name.to_s
+      when "action" then @action
+      when "target" then @target
+      end
+    end
   end
 
   # `assert_changes -> { record.reload.token } do … end`, optionally
@@ -2526,6 +2718,8 @@ module RequestDispatch
   # `dispatch_request` comes here after the router matched the path;
   # ActionController::TestCase#process with the controller it holds.
   def run_controller(controller, action, path_params, req_format, method, wire_method, path, query, params, headers, as, defaults = -1)
+    # A route's own format is `params[:format]` too when the path carried none, as both dispatchers write it (main.rb).
+    path_params["format"] = req_format.to_s if path_params.fetch("format", "").empty? && !req_format.nil?
     # Test fixtures pass Symbol-keyed nested hashes (`{article: {title:
     # ...}}`); the wire-level request body is String-keyed at runtime.
     # Stringify recursively so the harness shape matches what the

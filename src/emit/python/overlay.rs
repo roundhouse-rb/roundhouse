@@ -419,6 +419,11 @@ fn emit_controllers(
     if body.contains("ActiveRecord.") {
         out.push_str("from app.active_record_base import ActiveRecord\n");
     }
+    // `render json:` of a writer's text (`lower::as_json_poro`'s `JsonBuilder.render_json_text`), as models and views
+    // import it.
+    if body.contains("JsonBuilder.") {
+        out.push_str("from app import json_builder as JsonBuilder\n");
+    }
     out.push_str(&missing_parent_aliases(controllers));
     out.push_str(&body);
     Ok(out)

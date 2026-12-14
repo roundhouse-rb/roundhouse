@@ -81,11 +81,7 @@ impl Fold {
     /// own, or a receiver typed as such a model.
     fn accumulator(&self, errors: &Expr, owner: Option<&ClassId>) -> bool {
         let ExprNode::Send { recv, .. } = &*errors.node else { return false };
-        match recv {
-            None => owner.is_some_and(|o| self.models.contains(o)),
-            Some(r) if matches!(&*r.node, ExprNode::SelfRef) => owner.is_some_and(|o| self.models.contains(o)),
-            Some(r) => matches!(&r.ty, Some(crate::ty::Ty::Class { id, .. }) if self.models.contains(id)),
-        }
+        super::receiver_in(recv, owner, &self.models)
     }
 }
 

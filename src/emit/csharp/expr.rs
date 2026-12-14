@@ -21,7 +21,6 @@
 //! canonical normalization, not emitted output — so the lookup/emit split lives
 //! at each site. Untyped edge nodes emit a `/* TODO kind */` marker rather than
 //! panicking.
-#![allow(dead_code)]
 
 use std::cell::RefCell;
 use crate::det::{HashMap, HashSet};
@@ -961,13 +960,6 @@ pub fn emit_constant_for_runtime(e: &Expr) -> String {
     emit_expr(e)
 }
 
-/// Public entry for `wrap_return` (library.rs): render an expression for a
-/// `return`. (C# infers map/list element types from the new-expression, so
-/// no special re-typing is needed as in Kotlin.)
-pub(super) fn emit_return_value(e: &Expr) -> String {
-    emit_expr(e)
-}
-
 fn indent(s: &str) -> String {
     s.lines()
         .map(|l| if l.is_empty() { String::new() } else { format!("    {l}") })
@@ -1836,6 +1828,8 @@ fn emit_send(
             }
             "!" => return format!("!({rs})"),
             "to_s" => return format!("(Convert.ToString({rs}) ?? \"\")"),
+            // A Symbol is its string here, as in the TypeScript, Kotlin, Swift and Crystal emitters.
+            "to_sym" if matches!(r.ty.as_ref(), Some(crate::ty::Ty::Str | crate::ty::Ty::Sym)) => return rs,
             "to_i" => return format!("Convert.ToInt64({rs})"),
             "to_f" => return format!("Convert.ToDouble({rs})"),
             "empty?" => {

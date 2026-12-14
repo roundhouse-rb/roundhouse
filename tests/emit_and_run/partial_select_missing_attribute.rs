@@ -48,6 +48,8 @@ end
     check("left out", read { partial.status }, "missing")
     check("own method", read { partial.byline }, "\"staff\"")
     check("has_attribute?", partial.has_attribute?(:status), false)
+    check("left-out id", partial.id, nil)
+    check("partial as_json id", partial.as_json["id"], nil)
     check("whole row", read { Article.find(article.id).status }, "\"draft\"")
     whole = Article.find(article.id)
     check("partial as_json", partial.as_json.keys.sort, ["author_id", "id", "title"])

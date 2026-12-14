@@ -78,7 +78,8 @@ fn literal_key(e: &Expr) -> Option<String> {
             Literal::Int { value } => format!("i:{value}"),
             Literal::Float { value } => format!("f:{value}"),
             Literal::Str { value } => format!("s:{value:?}"),
-            Literal::Sym { value } => format!("y:{}", value.as_str()),
+            // Quoted like a String's: a Symbol's text can spell the key's own `,` and `=>`.
+            Literal::Sym { value } => format!("y:{:?}", value.as_str()),
             Literal::Regex { pattern, flags } => format!("r:{pattern:?}/{flags}"),
         }),
         ExprNode::Hash { entries, kwargs } => {
@@ -159,9 +160,7 @@ fn hoistable_call_key(e: &Expr) -> Option<String> {
     if method.as_str() == "javascript_importmap_tags" && REQUEST_NONCES.with(|n| n.get()) {
         return None;
     }
-    if args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { entries, .. }
-        if entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "nonce"))))
-    {
+    if args.iter().any(has_nonce_option) {
         return None;
     }
     let mut key = format!("{}(", method.as_str());
@@ -171,6 +170,120 @@ fn hoistable_call_key(e: &Expr) -> Option<String> {
     }
     key.push(')');
     Some(key)
+}
+
+/// An options Hash given `nonce:`: the tag carries the request's CSP nonce.
+fn has_nonce_option(a: &Expr) -> bool {
+    matches!(&*a.node, ExprNode::Hash { entries, .. }
+        if entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "nonce")))
+}
+
+/// The runtime's `ViewHelpers::IMAGE_TAG_SRC_MARK`: the src `image_tag_head`
+/// and `image_tag_tail` cut `image_tag`'s answer at.
+const IMAGE_TAG_SRC_MARK: &str = "/roundhouse-image-tag-src";
+
+/// Strings, Symbols, nil, booleans and numbers, in Hashes and Arrays, none
+/// spelling the mark: options the two halves can be built from. Not a
+/// hoisted constant or a table reader, whose text this pass does not see.
+fn plain_literal_without_mark(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Str { value } } => !value.contains(IMAGE_TAG_SRC_MARK),
+        ExprNode::Lit { value: Literal::Sym { value } } => !value.as_str().contains(IMAGE_TAG_SRC_MARK),
+        ExprNode::Lit { value: Literal::Regex { .. } } => false,
+        ExprNode::Lit { .. } => true,
+        ExprNode::Hash { entries, .. } => {
+            entries.iter().all(|(k, v)| plain_literal_without_mark(k) && plain_literal_without_mark(v))
+        }
+        ExprNode::Array { elements, .. } => elements.iter().all(plain_literal_without_mark),
+        _ => false,
+    }
+}
+
+/// `ActionView::ViewHelpers` itself, the receiver the Ruby emit's helper
+/// qualification writes and the one module that defines `image_tag`'s
+/// halves; an app's own `Widgets::ViewHelpers` does not.
+fn is_framework_view_helpers(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Const { path }
+        if matches!(path.as_slice(), [a, v] if a.as_str() == "ActionView" && v.as_str() == "ViewHelpers"))
+}
+
+/// `ActionView::ViewHelpers.image_tag(<src>, <literal options Hash>)` whose
+/// src is not a literal (an all-literal call is hoisted whole): the
+/// options' key. Ruby emit only (see `SPLIT_DYNAMIC_IMAGE_TAG`).
+fn split_image_tag_key(e: &Expr) -> Option<String> {
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node else {
+        return None;
+    };
+    if !is_framework_view_helpers(r) || method.as_str() != "image_tag" || args.len() != 2 {
+        return None;
+    }
+    let [src, opts] = args.as_slice() else { return None };
+    if literal_key(src).is_some() || !matches!(&*opts.node, ExprNode::Hash { .. }) {
+        return None;
+    }
+    if has_nonce_option(opts) || !plain_literal_without_mark(opts) {
+        return None;
+    }
+    literal_key(opts)
+}
+
+/// `ViewHelpers.image_tag(src, opts)` -> `ViewHelpers.image_tag_around(HEAD,
+/// src, TAIL)`, with `HEAD = ViewHelpers.image_tag_head(opts)` and `TAIL =
+/// ViewHelpers.image_tag_tail(opts)` minted once per distinct options. The
+/// halves are the runtime's own `image_tag` answer cut at a marked src, so
+/// this pass writes no tag text: per call only the src is escaped and put
+/// between them, where the whole call built the options Hash, its copy, and
+/// every attribute again (19 avatars on campfire's sidebar).
+fn split_image_tag(
+    e: &mut Expr,
+    opts_key: String,
+    minted: &mut crate::det::HashMap<String, Symbol>,
+    order: &mut Vec<(Symbol, Expr)>,
+    used: &mut crate::det::HashSet<String>,
+) {
+    let ExprNode::Send { recv: Some(r), args, .. } = &*e.node else { unreachable!() };
+    let (recv, src, opts) = (r.clone(), args[0].clone(), args[1].clone());
+    let span = e.span;
+    let ty = e.ty.clone();
+    let mut half = |helper: &str| -> Expr {
+        let key = format!("{helper}({opts_key})");
+        let name = match minted.get(&key) {
+            Some(name) => name.clone(),
+            None => {
+                let name = hoisted_const_name(helper, &[], used);
+                let mut value = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(recv.clone()),
+                        method: Symbol::from(helper),
+                        args: vec![opts.clone()],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                value.ty = ty.clone();
+                minted.insert(key, name.clone());
+                order.push((name.clone(), value));
+                name
+            }
+        };
+        let mut c = Expr::new(span, ExprNode::Const { path: vec![name] });
+        c.ty = ty.clone();
+        c
+    };
+    let head = half("image_tag_head");
+    let tail = half("image_tag_tail");
+    *e = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(recv),
+            method: Symbol::from("image_tag_around"),
+            args: vec![head, src, tail],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    e.ty = ty;
 }
 
 /// `image_tag("boost.svg", …)` -> `HOISTED_IMAGE_TAG_BOOST_SVG`. The first
@@ -232,6 +345,12 @@ fn hoist_in_expr_at(
     let child_in_concat = matches!(&*e.node, ExprNode::Send { method, args, block: None, .. }
         if method.as_str() == "+" && args.len() == 1);
     e.node.for_each_child_mut(&mut |c| hoist_in_expr_at(c, child_in_concat, minted, order, used));
+    if SPLIT_DYNAMIC_IMAGE_TAG.with(|s| s.get()) {
+        if let Some(opts_key) = split_image_tag_key(e) {
+            split_image_tag(e, opts_key, minted, order, used);
+            return;
+        }
+    }
     let (key, label) = match hoistable_call_key(e) {
         Some(key) => (key, None),
         None => match hoistable_concat_key(e) {
@@ -297,12 +416,20 @@ fn hoist_in_expr_at(
 /// values — redundant, and the only alternative that is safe.
 thread_local! {
     static REQUEST_NONCES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `image_tag` with a per-call src split around it (`split_image_tag`).
+    /// Set only by the Ruby emit's entry point below, whose output Ruby,
+    /// JRuby and Spinel run; Kotlin, the other caller, keeps whole calls.
+    static SPLIT_DYNAMIC_IMAGE_TAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `hoist_pure_helper_constants` for an app whose CSP generates a nonce per request: the importmap's tags carry it.
+/// `hoist_pure_helper_constants` for the Ruby emit, `request_nonces` for an
+/// app whose CSP generates a nonce per request (the importmap's tags carry
+/// it); also splits `image_tag` around a per-call src (`split_image_tag`).
 pub(crate) fn hoist_pure_helper_constants_with_nonces(lcs: &mut [LibraryClass], request_nonces: bool) {
     REQUEST_NONCES.with(|n| n.set(request_nonces));
+    SPLIT_DYNAMIC_IMAGE_TAG.with(|s| s.set(true));
     hoist_pure_helper_constants(lcs);
+    SPLIT_DYNAMIC_IMAGE_TAG.with(|s| s.set(false));
     REQUEST_NONCES.with(|n| n.set(false));
 }
 

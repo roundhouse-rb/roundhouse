@@ -134,6 +134,14 @@ impl<'a> ColumnSlot<'a> {
         matches!(self.codec, Some(Codec::Json))
     }
 
+    pub fn is_store(&self) -> bool {
+        self.store
+    }
+
+    pub fn is_serialized(&self) -> bool {
+        self.serialized
+    }
+
     pub fn storage_name(&self) -> Symbol {
         storage_name(self.col)
     }

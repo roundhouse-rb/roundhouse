@@ -693,6 +693,207 @@ check("without waiting out the timeout",
     );
 }
 
+/// `ActiveRecord::Base.transaction`'s control flow at the depths the two
+/// checks below reach (runtime/ruby/active_record/connection.rb), copied
+/// as tests/db_contract/support.rb copies it: a block inside an open
+/// transaction joins it and sends no BEGIN of its own.
+const TRANSACTION_FLOW: &str = r#"
+def transaction
+  depth = Db._txn_depth
+  if depth > 0
+    Db._txn_depth = depth + 1
+    begin
+      yield
+    ensure
+      Db._txn_depth = depth
+    end
+  else
+    Db.exec("BEGIN")
+    Db._txn_depth = 1
+    begin
+      yield
+    rescue Exception
+      Db._txn_depth = 0
+      Db.exec("ROLLBACK")
+      raise
+    end
+    Db._txn_depth = 0
+    Db.exec("COMMIT")
+  end
+end
+"#;
+
+/// A thread a request starts inside its transaction is not inside it.
+/// Fiber storage is copied into a thread started from a fiber, the
+/// transaction state with it, while the thread leases a connection of
+/// its own (`lease_visible?`) with nothing open on it: at the copied
+/// depth its `transaction` block sent no BEGIN, so a raise left its
+/// write in the table, and what it enlisted went to the request's list.
+/// One started after the transaction still shared the two lists, which
+/// stay in the storage once they exist. Rails keeps the transaction on
+/// the connection, and the thread has its own.
+#[test]
+fn a_thread_a_request_starts_is_not_inside_its_transaction() {
+    run(
+        "txn_thread",
+        &format!(
+            "{TRANSACTION_FLOW}{}",
+            r#"
+Db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+go = Queue.new
+go_below = Queue.new
+started_inside = nil
+request_writes = nil
+request_work = nil
+own_first = nil
+below = nil
+Db.with_connection do
+  transaction do
+    Db.exec("INSERT INTO t VALUES (1)")
+    request_writes = Db._txn_records
+    request_writes << :request_write
+    # The joinable bit of the frame and the work held for the COMMIT, as
+    # `_txn_note_joinable` and `current_transaction.after_commit` leave them.
+    Db._txn_joinable_bits = 1
+    request_work = Db._txn_callbacks
+    # Whichever of the six a thread started here calls first, it reads
+    # and writes a state of its own.
+    first_calls = {
+      "_txn_depth" => -> { Db._txn_depth == 0 },
+      "_txn_depth=" => -> { Db._txn_depth = 2; Db._txn_depth == 2 },
+      "_txn_joinable_bits" => -> { Db._txn_joinable_bits == 0 },
+      "_txn_joinable_bits=" => -> { Db._txn_joinable_bits = 2; Db._txn_joinable_bits == 2 },
+      "_txn_records" => -> { !Db._txn_records.equal?(request_writes) },
+      "_txn_callbacks" => -> { !Db._txn_callbacks.equal?(request_work) },
+    }
+    own_first = first_calls.map { |name, call| [name, Thread.new(&call).value] }
+    # Started inside the transaction, at work after it: the job drain
+    # thread, which the first enqueue of the process starts.
+    started_inside = Thread.new do
+      go.pop
+      Db.with_connection do
+        depth = Db._txn_depth
+        bits = Db._txn_joinable_bits
+        work = Db._txn_callbacks
+        writes = Db._txn_records
+        begin
+          transaction do
+            Db.exec("INSERT INTO t VALUES (2)")
+            Db._txn_records << :thread_write
+            raise "undo"
+          end
+        rescue RuntimeError
+          nil
+        end
+        [depth, writes, bits, work]
+      end
+    end
+    # Another, which opens a transaction below ActiveRecord before it
+    # reads the depth: that BEGIN pins a connection of its own.
+    below = Thread.new do
+      go_below.pop
+      Db.exec("BEGIN")
+      depth = Db._txn_depth
+      Db.exec("ROLLBACK")
+      depth
+    end
+  end
+end
+# A thread the request starts once its transaction is over: the drain
+# thread, when an after-commit callback enqueues the first job. The
+# request's two lists are still in the storage it copies.
+after = Thread.new { [Db._txn_depth, Db._txn_records.equal?(request_writes), Db._txn_callbacks.equal?(request_work)] }.value
+go << true
+depth, writes, bits, work = started_inside.value
+go_below << true
+below_depth = below.value
+puts "PROBE depth=#{depth} bits=#{bits} shares_list=#{writes.equal?(request_writes)} thread_list=#{writes.inspect} " \
+     "shares_work=#{work.equal?(request_work)} rows=#{count("t")} below_depth=#{below_depth}"
+check("a thread started inside a transaction is in none (depth #{depth})", depth == 0)
+check("it holds no frame's joinable bit (bits #{bits})", bits == 0)
+check("what it enlists is a list of its own", !writes.equal?(request_writes) && writes == [:thread_write])
+check("the work it holds for a commit is a list of its own", !work.equal?(request_work))
+check("the request's list holds the request's write alone", request_writes == [:request_write])
+check("its own transaction rolled its write back", count("t") == 1)
+check("one that pins a connection of its own is in none either (depth #{below_depth})", below_depth == 0)
+own_first.each { |name, own| check("a thread whose first call is #{name} has a state of its own", own) }
+check("a thread started after the transaction shares neither list (#{after.inspect})", after == [0, false, false])
+"#
+        ),
+    );
+}
+
+/// The transaction state stays with whoever works on the transaction's
+/// connection: a fiber of the same thread, a thread started inside a
+/// pinned transaction (a BEGIN outside any lease, as a transactional
+/// test's: the threads the example starts read and write that
+/// connection), and the thread itself after the COMMIT ends the pin, when
+/// the commit callbacks read what the transaction enlisted.
+#[test]
+fn the_transaction_state_stays_with_the_transactions_connection() {
+    run(
+        "txn_state",
+        &format!(
+            "{TRANSACTION_FLOW}{}",
+            r#"
+Db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+
+Db.with_connection do
+  transaction do
+    writes = Db._txn_records
+    dbh = Db.current_dbh
+    seen = Fiber.new do
+      [Db._txn_depth, Db._txn_records.equal?(writes), Db.with_connection { Db.current_dbh.equal?(dbh) }]
+    end.resume
+    check("a fiber of the thread works on the transaction's connection", seen[2])
+    check("a fiber of the thread is inside its transaction (depth #{seen[0]})", seen[0] == 1)
+    check("a fiber of the thread enlists in the transaction's list", seen[1])
+  end
+end
+
+Db.exec("BEGIN")
+Db._txn_depth = 1
+# Joinable, as `ActiveRecord::Base.transaction` marks its outermost frame:
+# a `transaction` inside it joins, the branch TRANSACTION_FLOW copies. A
+# frame that does not join opens a savepoint instead (connection.rb), and
+# the thread's own savepoint below is the pinned connection's too.
+Db._txn_joinable_bits = 1
+writes = Db._txn_records
+dbh = Db.current_dbh
+seen = Thread.new do
+  depth = Db._txn_depth
+  transaction { Db.exec("INSERT INTO t VALUES (1)") }
+  Db.exec("SAVEPOINT nested")
+  Db.exec("INSERT INTO t VALUES (3)")
+  inside_savepoint = count("t")
+  Db.exec("ROLLBACK TO SAVEPOINT nested")
+  Db.exec("RELEASE SAVEPOINT nested")
+  [depth, Db._txn_records.equal?(writes), Db.current_dbh.equal?(dbh), inside_savepoint]
+end.value
+check("a thread started inside a pinned transaction works on its connection", seen[2])
+check("a thread started inside a pinned transaction is inside it (depth #{seen[0]})", seen[0] == 1)
+check("a thread started inside a pinned transaction enlists in its list", seen[1])
+check("a savepoint it opens holds its write on the pinned connection (#{seen[3]} rows)", seen[3] == 2)
+check("its block joined the pinned transaction, its savepoint rolled back", count("t") == 1)
+Db._txn_depth = 0
+Db.exec("ROLLBACK")
+check("and the pinned transaction's ROLLBACK undid its write", count("t") == 0)
+
+Db.exec("BEGIN")
+Db._txn_depth = 1
+Db.exec("INSERT INTO t VALUES (2)")
+Db._txn_records << :write
+Db._txn_callbacks << :held_for_commit
+Db._txn_depth = 0
+Db.exec("COMMIT")
+check("the COMMIT ended the pin", !Db.in_lease?)
+check("the commit callbacks still read the enlisted write", Db._txn_records.include?(:write))
+check("and the work held for the commit", Db._txn_callbacks.include?(:held_for_commit))
+"#
+        ),
+    );
+}
+
 /// The same policy in the Spinel shim (runtime/spinel/db.rb), compiled
 /// by spinel: tests/support/db_concurrency_spinel.rb carries the checks
 /// above in the subset spinel compiles.

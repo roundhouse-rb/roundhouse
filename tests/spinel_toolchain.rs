@@ -116,6 +116,10 @@ mod format_variant_to_param;
 mod helper_returned_tags;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
+#[path = "support/faker_shape_gem.rs"]
+mod faker_shape_gem;
+#[path = "spinel_toolchain/faker_shape_gem.rs"]
+mod faker_shape_gem_test;
 #[path = "spinel_toolchain/extension_gem_package.rs"]
 mod extension_gem_package;
 #[path = "support/singleton_url_options_app.rs"]
@@ -136,6 +140,10 @@ mod json_held_values_app;
 mod json_held_values;
 #[path = "support/helper_super_tag_app.rs"]
 mod helper_super_tag_app;
+#[path = "spinel_toolchain/i18n_runtime_keys.rs"]
+mod i18n_runtime_keys;
+#[path = "support/i18n_runtime_keys_app.rs"]
+mod i18n_runtime_keys_app;
 #[path = "spinel_toolchain/helper_super_tag.rs"]
 mod helper_super_tag;
 #[path = "support/json_update_columns_app.rs"]
@@ -198,6 +206,10 @@ mod relation_fork;
 mod dry_struct;
 #[path = "support/dry_validation.rs"]
 mod dry_validation;
+#[path = "spinel_toolchain/dup_after_initialize.rs"]
+mod dup_after_initialize;
+#[path = "support/dup_after_initialize_app.rs"]
+mod dup_after_initialize_app;
 #[path = "support/dry_monads.rs"]
 mod dry_monads;
 #[path = "support/bind_record_id_app.rs"]
@@ -296,6 +308,14 @@ mod controller_layouts;
 mod response_headers;
 #[path = "spinel_toolchain/action_dispatch_request_put.rs"]
 mod action_dispatch_request_put;
+#[path = "spinel_toolchain/action_mailer_smtp.rs"]
+mod action_mailer_smtp;
+#[path = "support/action_mailer_smtp_app.rs"]
+mod action_mailer_smtp_app;
+#[path = "spinel_toolchain/after_rollback.rs"]
+mod after_rollback;
+#[path = "support/after_rollback_app.rs"]
+mod after_rollback_app;
 #[path = "spinel_toolchain/db_migrate.rs"]
 mod db_migrate;
 #[path = "spinel_toolchain/strong_params.rs"]
@@ -358,6 +378,10 @@ mod action_text_sanitize;
 mod sqlite3_batch_transaction_contract;
 #[path = "spinel_toolchain/sqlite3_batch_transaction.rs"]
 mod sqlite3_batch_transaction;
+#[path = "support/update_all_sql_literal.rs"]
+mod update_all_sql_literal_contract;
+#[path = "spinel_toolchain/update_all_sql_literal.rs"]
+mod update_all_sql_literal;
 #[path = "support/campfire_caches.rs"]
 mod campfire_caches_contract;
 #[path = "spinel_toolchain/campfire_caches.rs"]
@@ -407,18 +431,6 @@ fn spinel_bundle_plan() {
     emit_and_run::bundle::plan(std::path::Path::new(&collected), std::path::Path::new(&out));
 }
 
-#[test]
-fn only_an_edit_adding_methods_shares_a_build() {
-    use emit_and_run::bundle::adds_only_methods;
-    let class = "class Article < ApplicationRecord\n";
-    assert!(adds_only_methods(class, &format!("{class}  def probe\n    1\n  end\n")));
-    assert!(adds_only_methods("end\n", "  def self.probe\n    1\n  end\nend\n"));
-    assert!(!adds_only_methods(class, &format!("{class}  validates :title, length: {{ maximum: 3 }}\n")));
-    assert!(!adds_only_methods("validates :title, presence: true", "validates :title, presence: true, length: { maximum: 3 }"));
-    assert!(!adds_only_methods(class, &format!("{class}  def probe\n    1\n  end\n  private\n")));
-    assert!(!adds_only_methods("a", "b"));
-}
-
 /// Compile and execute the shared custom Data factory contract with Spinel;
 /// successful Ruby emission alone does not establish native target support.
 #[test]
@@ -464,6 +476,10 @@ mod gem_nested_once_contract;
 mod gem_nested_once;
 #[path = "support/stdlib_singleton.rs"]
 mod stdlib_singleton_contract;
+#[path = "spinel_toolchain/sti_has_many.rs"]
+mod sti_has_many;
+#[path = "support/sti_has_many_app.rs"]
+mod sti_has_many_app;
 #[path = "spinel_toolchain/stdlib_singleton.rs"]
 mod stdlib_singleton;
 #[path = "support/mutable_literals.rs"]
@@ -1102,20 +1118,40 @@ mod application_message_verifier_native;
 mod dirty_will_change_contract;
 #[path = "spinel_toolchain/dirty_will_change.rs"]
 mod dirty_will_change;
+#[path = "support/dirty_changed_attributes.rs"]
+mod dirty_changed_attributes_contract;
+#[path = "spinel_toolchain/dirty_changed_attributes.rs"]
+mod dirty_changed_attributes;
 #[path = "support/keyword_splat_beside_keywords.rs"]
 mod keyword_splat_beside_keywords_contract;
 #[path = "spinel_toolchain/keyword_splat_beside_keywords.rs"]
 mod keyword_splat_beside_keywords;
+#[path = "support/dirty_changes_applied.rs"]
+mod dirty_changes_applied_contract;
+#[path = "spinel_toolchain/dirty_generic_receivers.rs"]
+mod dirty_generic_receivers;
+#[path = "support/dirty_generic_receivers_app.rs"]
+mod dirty_generic_receivers_app;
+#[path = "spinel_toolchain/dirty_changes_applied.rs"]
+mod dirty_changes_applied;
 #[path = "support/forwarding_spinel_native.rs"]
 mod forwarding_spinel_native;
 #[path = "spinel_toolchain/forwarding_spinel_native.rs"]
 mod forwarding_spinel_native_tests;
+#[path = "support/dirty_reload.rs"]
+mod dirty_reload_contract;
+#[path = "spinel_toolchain/dirty_reload.rs"]
+mod dirty_reload;
 #[path = "spinel_toolchain/view_url_request_host.rs"]
 mod view_url_request_host;
 #[path = "support/form_field_empty_value_app.rs"]
 mod form_field_empty_value_app;
 #[path = "support/record_clone_app.rs"]
 mod record_clone_app;
+#[path = "spinel_toolchain/record_dup.rs"]
+mod record_dup;
+#[path = "support/record_dup_app.rs"]
+mod record_dup_app;
 #[path = "spinel_toolchain/record_clone.rs"]
 mod record_clone;
 #[path = "support/qualified_loop_app.rs"]
@@ -1154,3 +1190,63 @@ mod relation_block_select;
 mod const_class_eval_defs_contract;
 #[path = "spinel_toolchain/const_class_eval_defs.rs"]
 mod const_class_eval_defs;
+#[path = "support/route_param_suffix_app.rs"]
+mod route_param_suffix_app;
+#[path = "spinel_toolchain/route_param_suffix.rs"]
+mod route_param_suffix;
+#[path = "support/button_to_get_app.rs"]
+mod button_to_get_app;
+#[path = "spinel_toolchain/button_to_get.rs"]
+mod button_to_get;
+#[path = "support/ivar_yield_helper_app.rs"]
+mod ivar_yield_helper_app;
+#[path = "spinel_toolchain/ivar_yield_helper.rs"]
+mod ivar_yield_helper;
+#[path = "support/bare_render_app.rs"]
+mod bare_render_app;
+#[path = "spinel_toolchain/bare_render.rs"]
+mod bare_render;
+#[path = "support/count_column_app.rs"]
+mod count_column_app;
+#[path = "support/attribute_api_names_app.rs"]
+mod attribute_api_names_app;
+#[path = "support/has_many_new_attrs_app.rs"]
+mod has_many_new_attrs_app;
+#[path = "spinel_toolchain/has_many_push_answer.rs"]
+mod has_many_push_answer;
+#[path = "support/has_many_push_answer_app.rs"]
+mod has_many_push_answer_app;
+#[path = "spinel_toolchain/has_many_new_attrs.rs"]
+mod has_many_new_attrs;
+#[path = "spinel_toolchain/count_column.rs"]
+mod count_column;
+#[path = "spinel_toolchain/attribute_api_attribute_names.rs"]
+mod attribute_api_attribute_names;
+#[path = "support/delegate_block_app.rs"]
+mod delegate_block_app;
+#[path = "spinel_toolchain/delegate_block.rs"]
+mod delegate_block;
+#[path = "support/as_json_only_list_app.rs"]
+mod as_json_only_list_app;
+#[path = "spinel_toolchain/as_json_only_list.rs"]
+mod as_json_only_list;
+#[path = "support/rescue_from_env_guard_app.rs"]
+mod rescue_from_env_guard_app;
+#[path = "spinel_toolchain/rescue_from_env_guard.rs"]
+mod rescue_from_env_guard;
+#[path = "support/url_options_hash_local_app.rs"]
+mod url_options_hash_local_app;
+#[path = "spinel_toolchain/url_options_hash_local.rs"]
+mod url_options_hash_local;
+#[path = "support/as_json_keyword_call_app.rs"]
+mod as_json_keyword_call_app;
+#[path = "support/json_render_writer_escape_app.rs"]
+mod json_render_writer_escape_app;
+#[path = "spinel_toolchain/as_json_keyword_call.rs"]
+mod as_json_keyword_call;
+#[path = "spinel_toolchain/json_render_writer_escape.rs"]
+mod json_render_writer_escape;
+#[path = "support/filter_ivar_type_app.rs"]
+mod filter_ivar_type_app;
+#[path = "spinel_toolchain/filter_ivar_type.rs"]
+mod filter_ivar_type;

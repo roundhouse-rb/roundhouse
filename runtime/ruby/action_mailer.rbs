@@ -31,6 +31,7 @@ module ActionMailer
     @cc: Array[String]?
     @bcc: Array[String]?
     @reply_to: Array[String]?
+    @written: Hash[String, Array[String]?]
     @subject: untyped
     @text_body: String?
     @html_body: String?
@@ -48,6 +49,17 @@ module ActionMailer
     def add_header: (String name, String value) -> String
     def []: (String name) -> Header?
     def self.joined: (Array[String]? list) -> String?
+    def self.written: (untyped value) -> Array[String]?
+    def envelope_to: () -> Array[String]
+    def encoded: (String date, String message_id, String boundary) -> String
+    def self.encoded_part: (String body, String mime, String added) -> String
+    def self.seven_bit?: (String text) -> bool
+    def self.quoted_printable_cost: (String text) -> Float
+    def self.unstructured: (String name, String value) -> String
+    def self.q_word: (String word) -> String
+    def self.mailboxes: (String text) -> Array[String]
+    def self.angle_open: (String text) -> Integer?
+    def self.encoded_address: (String item) -> String
     def body: () -> String
     def multipart?: () -> bool
     def text_part: () -> Part?
@@ -63,6 +75,10 @@ module ActionMailer
 
   class Base
     self.@deliveries: Array[Message]
+    self.@delivery_method: Symbol?
+    self.@smtp_settings: Hash[Symbol, untyped]?
+    self.@perform_deliveries: bool?
+    self.@raise_delivery_errors: bool?
     @params: Hash[Symbol, untyped]?
     @_message: Message?
     @_action_name: String?
@@ -72,6 +88,23 @@ module ActionMailer
     def self.default: (?Hash[Symbol, untyped]? opts) -> nil
     def self.deliveries: () -> Array[Message]
     def self.__deliveries: () -> Array[Message]
+    def self.delivery_method=: (Symbol value) -> Symbol
+    def self.delivery_method: () -> Symbol
+    def self.__delivery_method_given=: (Symbol value) -> Symbol
+    def self.__delivery_method_given: () -> Symbol?
+    def self.smtp_settings=: (Hash[Symbol, untyped] value) -> Hash[Symbol, untyped]
+    def self.smtp_settings: () -> Hash[Symbol, untyped]
+    def self.__smtp_settings_given=: (Hash[Symbol, untyped] value) -> Hash[Symbol, untyped]
+    def self.__smtp_settings_given: () -> Hash[Symbol, untyped]?
+    def self.perform_deliveries=: (bool value) -> bool
+    def self.perform_deliveries: () -> bool
+    def self.__perform_deliveries_given=: (bool value) -> bool
+    def self.__perform_deliveries_given: () -> bool?
+    def self.raise_delivery_errors=: (bool value) -> bool
+    def self.raise_delivery_errors: () -> bool
+    def self.__raise_delivery_errors_given=: (bool value) -> bool
+    def self.__raise_delivery_errors_given: () -> bool?
+    def self.__deliver_message: (Message mail) -> nil
     def self.base_default_params: () -> Hash[Symbol, String | Array[String]]
     def default_params: () -> Hash[Symbol, String | Array[String]]
     def mail: (?Hash[Symbol, untyped]? opts, ?String? text_body, ?String? html_body) -> Message

@@ -500,7 +500,7 @@ raise "subtitle: #{columns.inspect}" unless columns.include?("subtitle")
             "db/migrate/20991231000001_add_subtitle_to_articles.rb",
             "class AddSubtitleToArticles < ActiveRecord::Migration[8.1]\n  def change\n    add_column :articles, :subtitle, :string\n  end\nend\n",
         )
-        .run_ruby(&script)
+        .run_ruby_development(&script)
         .assert_passes();
 }
 

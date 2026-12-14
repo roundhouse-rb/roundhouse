@@ -32,9 +32,14 @@ cd "$APP_NAME"
 # requirement, then restore the generated Gemfile line: Bundler keeps a
 # locked version that still satisfies it, so the Gemfile stays as
 # `rails new` wrote it while the app runs RAILS_NEW_VERSION.
+# `debug` is locked the same way: the source-gem tests splice their gems
+# into Gemfile.lock beside its `    debug (1.11.1)` line, which a newer
+# release (1.11.2) would otherwise move.
+DEBUG_GEM_VERSION="${DEBUG_GEM_VERSION:-1.11.1}"
 if [ -n "${RAILS_NEW_VERSION:-}" ]; then
   cp Gemfile Gemfile.generated
   sed -i.bak "s/^gem \"rails\", .*/gem \"rails\", \"${RAILS_NEW_VERSION}\"/" Gemfile
+  sed -i.bak "s/^  gem \"debug\", /  gem \"debug\", \"${DEBUG_GEM_VERSION}\", /" Gemfile
   rm -f Gemfile.bak
   bundle install --quiet
   mv Gemfile.generated Gemfile

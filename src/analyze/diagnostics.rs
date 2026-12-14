@@ -831,6 +831,32 @@ fn unrenderable_association_joins(app: &App) -> Vec<Diagnostic> {
     out
 }
 
+/// A `turbo_refresh_method_tag` / `turbo_refresh_scroll_tag` in a
+/// template that the view lowering can't fold to its `<meta>` element
+/// (`lower::view::turbo_refresh_tag_form` gives the reason). No runtime
+/// defines the bare call, so it is refused rather than reaching the emit
+/// typed as the String it would have been. An app's own method of that
+/// name is a call like any other.
+fn unlowered_turbo_refresh_tags(app: &App) -> Vec<Diagnostic> {
+    fn visit(app: &App, expr: &Expr, out: &mut Vec<Diagnostic>) {
+        if !expr.span.is_synthetic()
+            && let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+            && matches!(method.as_str(), "turbo_refresh_method_tag" | "turbo_refresh_scroll_tag")
+            && !app.helper_method_index.contains_key(method)
+            && !app.view_visible_controller_methods.contains(method)
+            && let Err(reason) = crate::lower::view::turbo_refresh_tag_form(method.as_str(), args)
+        {
+            out.push(Diagnostic::unsupported(expr.span, None, method.as_str(), reason));
+        }
+        expr.node.for_each_child(&mut |child| visit(app, child, out));
+    }
+    let mut out = Vec::new();
+    for view in &app.views {
+        visit(app, &view.body, &mut out);
+    }
+    out
+}
+
 /// A `simple_format` the view lowering leaves as written: any form but
 /// `sanitize: false` in a template (`lower::view::simple_format_form`
 /// gives the reason), and every call in a library class, which nothing
@@ -935,7 +961,7 @@ fn controller_shadowed_view_helpers(app: &App) -> Vec<Diagnostic> {
         }
         false
     };
-    let names: Vec<&str> = ["pluralize", "content_tag", "simple_format"]
+    let names: Vec<&str> = ["pluralize", "content_tag", "simple_format", "turbo_refresh_method_tag", "turbo_refresh_scroll_tag"]
         .into_iter()
         .filter(|n| {
             let name = Symbol::from(*n);
@@ -1257,6 +1283,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(super::database_identity::diagnose(app));
     out.extend(crate::lower::model_to_library::encrypts_diagnostics(app));
     out.extend(crate::lower::model_to_library::unrolled_loop_diagnostics(app));
+    out.extend(crate::lower::secure_token::diagnose(app));
     out.extend(route_guard_untyped_sends(app));
     // A support file the class ingest left out, at what failed it.
     out.extend(app.ingest_drops.iter().map(|drop| Diagnostic::ingest_unsupported(drop.span, drop.message.clone())));
@@ -1364,6 +1391,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(unlowered_time_tags(app));
     out.extend(unrenderable_association_joins(app));
     out.extend(unlowered_simple_format(app));
+    out.extend(unlowered_turbo_refresh_tags(app));
     out.extend(controller_shadowed_view_helpers(app));
     out.extend(link_to_if_params_shadowing_nested_locals(app));
     out.extend(devise_refusals(app));
@@ -1379,6 +1407,8 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
         )
     }));
     out.extend(overridden_synthesized_accessors(app));
+    // An attribute alias named in a query or an attribute read on a receiver its model isn't known for.
+    out.extend(crate::lower::alias_attribute_keys::unresolved(app));
     out.extend(runtime_defined_surfaces(app));
     // Model class-body statements no pass lowers: their effect would be
     // dropped from the output, so each is an error, not an emit warning.
@@ -1500,7 +1530,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
 /// only a path whose first segment is a Ruby namespace, but which is not
 /// itself a Ruby constant or a class of the app, is reported.
 fn unresolved_test_constants(app: &App, out: &mut Vec<Diagnostic>) {
-    use crate::emit::audit::CORE_CONSTANTS;
+    use crate::ruby_core::CORE_CONSTANTS;
     let app_classes: Vec<&str> = app
         .models
         .iter()
@@ -1935,7 +1965,10 @@ pub fn unknown_receiver_sends(app: &App, classes: &HashMap<ClassId, ClassInfo>) 
                 && !unknown
                 && is_unknown_ty(expr.ty.as_ref())
                 && !method_registered_on(classes, r.ty.as_ref(), method);
+            // `Ractor.make_shareable` and `Ractor.shareable_proc` the analysis read as written (`BodyTyper::ractor_written`).
+            let ractor = matches!(&r.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Ractor");
             if (gradual || known_receiver || unknown)
+                && !ractor
                 && expr.diagnostic().is_none()
                 && !expr.span.is_synthetic()
             {
@@ -2015,8 +2048,8 @@ fn core_value_lacks(ty: &Ty, method: &str) -> bool {
         Ty::Hash { .. } => "Hash",
         _ => return false,
     };
-    !crate::lower::core_method_names::defined_by_every_object(method)
-        && !crate::lower::core_method_names::core_value_definers(method).contains(&class)
+    !crate::ruby_core::instance_methods::object_answers(method)
+        && !crate::ruby_core::instance_methods::core_value_definers(method).contains(&class)
 }
 
 fn diagnose_expr_in(expr: &Expr, out: &mut Vec<Diagnostic>, value_used: bool) {

@@ -132,6 +132,63 @@ pub(crate) enum RuntimeRelation {
     Present,
 }
 
+/// The models whose loaded records keep the synthesized `initialize`'s
+/// column defaults (`schema.rs`, `hydration_skips_defaults`): app code may
+/// run inside their construction or hydration and read a column the factory
+/// has not written yet. That is a module prepended to the model (in its
+/// body, from an initializer, or by a class-body call the emitted class
+/// replays, which the lowering cannot read), or any class below it, lowered
+/// as a library class: the factory builds a subclass's records, and a
+/// subclass brings app code in through its own methods, the modules it
+/// includes or prepends, or the calls its body replays. It is also a model
+/// whose `new` is not known to be the framework's (`constructor_contracts`:
+/// a class-side `new` of its own, from a parent, a `class << self` or a
+/// concern's `class_methods`, or a lookup the analysis cannot follow): the
+/// factory's `new(HYDRATE_ATTRS)` would hand that `new` an argument it may
+/// not take, or a frozen Hash it may write into. And it is a model that
+/// aliases `initialize` or a writer: alias resolution copies an app method
+/// over the synthesized one after the factories are built, so the factory
+/// would call `initialize` with an argument it may not take, or hydration
+/// would run a writer that reads a column whose default was skipped.
+pub(crate) fn hydration_keeps_defaults(app: &crate::App) -> HashSet<ClassId> {
+    use crate::analyze::forwarding::ConstructorContract;
+    let constructors = crate::analyze::forwarding::constructor_contracts(app);
+    let own_new = |model: &ClassId| {
+        matches!(constructors.get(model), Some(ConstructorContract::CustomNew(_) | ConstructorContract::UnknownLookup))
+    };
+    let below = |lc: &crate::dialect::LibraryClass, model: &ClassId| {
+        let mut parent = lc.parent.clone();
+        for _ in 0..32 {
+            let Some(id) = parent else { return false };
+            if &id == model {
+                return true;
+            }
+            parent = app.library_classes.iter().find(|c| c.name == id).and_then(|c| c.parent.clone());
+        }
+        false
+    };
+    app.models
+        .iter()
+        .filter(|model| {
+            !crate::analyze::model_prepends(model).is_empty()
+                || model.body.iter().any(|item| {
+                    matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
+                        if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0)
+                })
+                || app.module_mixins.iter().any(|mixin| {
+                    mixin.kind == crate::app::MixinKind::Prepend && mixin.target.as_str() == model.name.0.as_str()
+                })
+                || app.library_classes.iter().any(|lc| below(lc, &model.name))
+                || own_new(&model.name)
+                || model.body.iter().any(|item| {
+                    matches!(item, crate::dialect::ModelBodyItem::Alias { new, .. }
+                        if new.as_str() == "initialize" || new.as_str().ends_with('='))
+                })
+        })
+        .map(|model| model.name.clone())
+        .collect()
+}
+
 /// Probe bodies expose framework ownership hidden by source overrides,
 /// but register the ordinary production definitions for faithful typing.
 /// Selection bounds retained bodies, never registry or demand inputs.
@@ -209,6 +266,7 @@ pub fn lower_models_with_registry_params_and_views(
         models, schema, extra_class_infos, params_specs, &Default::default(), Materialization::Emit,
         FinderInputs::Scalar, false, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent,
         &crate::lower::view_to_library::PartialStems::of(views),
+        &Default::default(),
     )
 }
 
@@ -407,6 +465,7 @@ pub(crate) fn lower_models_inner(
         models, schema, extra_class_infos, params_specs, unfolded, materialization,
         finder_inputs, false, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent,
         &Default::default(),
+        &Default::default(),
     )
 }
 
@@ -423,6 +482,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     errors_readers: ErrorsReaders,
     runtime_relation: RuntimeRelation,
     partial_stems: &crate::lower::view_to_library::PartialStems,
+    keeps_defaults: &HashSet<ClassId>,
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
     // Every target's lowering holds a NOT NULL integer that `presence:`
     // checks unset until assigned, as Rails reads it nil until then.
@@ -433,7 +493,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     let mut classes: HashMap<ClassId, crate::analyze::ClassInfo> = HashMap::default();
     let _body_names = schema::share_model_body_names(models, &Default::default());
     for model in models {
-        let methods = build_methods_with_finder_inputs(model, models, schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems);
+        let methods = build_methods_with_finder_inputs(model, models, schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults);
         let table = schema.tables.get(&model.table.0);
         // Register actual production definitions, even for unselected
         // models and when source overrides hide framework ownership.
@@ -452,7 +512,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                             if matches!(method.as_str(), "attr_accessor" | "attr_reader" | "attr_writer")),
                     _ => true,
                 });
-                let mut methods = build_methods_with_finder_inputs(&definitions, models, schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems);
+                let mut methods = build_methods_with_finder_inputs(&definitions, models, schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults);
                 // Preserve original source inputs for late derivations
                 // (e.g. raw helpers) without treating them as framework
                 // claims. Both kinds traverse the canonical Arel/typer.
@@ -1420,7 +1480,7 @@ pub(crate) fn build_methods(
     schema: &Schema,
     params_specs: &crate::lower::controller_to_library::params::ParamsSpecs,
 ) -> Vec<MethodDef> {
-    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default())
+    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default(), &Default::default())
 }
 
 /// Return the instance method surface synthesized for a model, for ingest
@@ -1449,6 +1509,7 @@ fn build_methods_with_finder_inputs(
     errors_readers: ErrorsReaders,
     runtime_relation: RuntimeRelation,
     partial_stems: &crate::lower::view_to_library::PartialStems,
+    keeps_defaults: &HashSet<ClassId>,
 ) -> Vec<MethodDef> {
     // No-op outside an emit diagnostics scope, so the many direct
     // test callers of the lowering entries are unaffected.
@@ -1476,7 +1537,7 @@ fn build_methods_with_finder_inputs(
         let writable_fields =
             permitted_fields.map(|fields| writable_permit_fields(model, Some(table), fields));
         let permitted_fields = writable_fields.as_deref();
-        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect);
+        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name));
         // Per-model Level-3 adapter primitives (`_adapter_find_by_id`, etc.)
         // — typed methods that go directly from SQL composition to typed
         // model instances over the `Sqlite` primitive surface. See
@@ -2670,6 +2731,7 @@ fn build_class_info_with_finder_inputs(
     let mut info = crate::analyze::ClassInfo::default();
     info.table = Some(model.table.clone());
     info.default_scoped = crate::lower::default_scope::default_scope(model).is_some();
+    info.coded_columns = crate::lower::serialize::coded_serialize_decls(model).into_iter().map(|d| d.column).collect();
     info.parent = model.parent.clone();
     // The analyzer's registry is not this map. Arel's `ids` / `pluck`
     // and the source-method decline read these two fields, so they have

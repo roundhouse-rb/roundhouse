@@ -372,7 +372,7 @@ pub(super) fn push_association_methods(
                                     m.name == writer_name && m.receiver == MethodReceiver::Instance
                                 })
                             {
-                                methods.push(synth_through_collection_writer(owner, name, target));
+                                methods.push(synth_through_collection_writer(owner, name, target, model_defines_instance_method(model, &Symbol::from(format!("__build_{}", name.as_str())))));
                                 methods.push(synth_through_sync(
                                     owner,
                                     name,
@@ -2394,7 +2394,7 @@ fn synth_belongs_to_writer(
 /// `_preload_<name>` use, so a read-after-write returns the assigned
 /// collection without touching the DB (Rails: the writer marks the
 /// target loaded). `_sync_<name>` consumes the stale flag at save.
-fn synth_through_collection_writer(owner: &ClassId, name: &Symbol, target: &ClassId) -> MethodDef {
+fn synth_through_collection_writer(owner: &ClassId, name: &Symbol, target: &ClassId, drops_built: bool) -> MethodDef {
     let values = Symbol::from("values");
     let values_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: target.clone(), args: vec![].into() }) };
     let ivar_assign = |ivar: String, value: Expr| {
@@ -2406,7 +2406,10 @@ fn synth_through_collection_writer(owner: &ClassId, name: &Symbol, target: &Clas
     let bool_lit = |value: bool| {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value } })
     };
-    let body = seq(vec![
+    // Not kept past a replacement: a record `build` staged and the new collection leaves out is no longer the owner's
+    // (`ingest::has_many_hold`'s `__build_<name>`), and one it keeps is the writer's to save.
+    let drop_built = drops_built.then(|| ivar_assign(format!("__built_{}", name.as_str()), Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })));
+    let body = seq(drop_built.into_iter().chain(vec![
         ivar_assign(
             format!("{}_cache", name.as_str()),
             Expr::new(
@@ -2452,7 +2455,7 @@ fn synth_through_collection_writer(owner: &ClassId, name: &Symbol, target: &Clas
             },
         ),
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
-    ]);
+    ]).collect());
     MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,
@@ -2583,7 +2586,17 @@ fn synth_through_sync(
     //                    __join.<src_fk> = __target.id; __join.save }
     let target_var = Symbol::from("__target");
     let join_var = Symbol::from("__join");
+    // A staged target not saved yet has no id for the join row: Rails' autosave saves it first.
+    let save_new_target = Expr::new(
+        Span::synthetic(),
+        ExprNode::If {
+            cond: send(var_ref(target_var.clone()), "new_record?", vec![]),
+            then_branch: send(var_ref(target_var.clone()), "save", vec![]),
+            else_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+        },
+    );
     let mut insert_stmts = vec![
+        save_new_target,
         Expr::new(
             Span::synthetic(),
             ExprNode::Assign {

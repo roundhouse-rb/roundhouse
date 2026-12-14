@@ -178,7 +178,7 @@ fn a_missing_key_with_key_defaults_answers_as_i18n_does() {
         )
     };
     app()
-        .run_ruby(
+        .run_ruby_development(
             r#"expected = ["Translation missing: en.no.such", "Translation missing. Options considered were:\n- en.articles.nope\n- en.articles.gone\n- en.articles.lost", "Plain text"]
 raise Article.missing_texts.inspect unless Article.missing_texts == expected
 puts "key defaults passed"
@@ -191,7 +191,7 @@ puts "key defaults passed"
             "  # config.i18n.raise_on_missing_translations = true",
             "  config.i18n.raise_on_missing_translations = true",
         )
-        .run_ruby(
+        .run_ruby_development(
             r#"begin
   Article.missing_texts
   raise "no raise"

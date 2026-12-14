@@ -87,7 +87,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
             .iter()
             .filter(|f| if engine { is_engine_initializer_constant(f) } else { f.path.starts_with("config/initializers/") })
             // Not by the lock's holder: an app may name the gem's constant without locking it, and the tree still ships the gem.
-            .filter(|f| (!engine && f.targets.iter().all(|t| boot_configured(t))) || match initializer_ledger::holder_of(&f.targets, lock, app_namespaces) {
+            .filter(|f| (!engine && f.targets.iter().all(|t| boot_configured(t) || runtime_mailer_setting(t))) || match initializer_ledger::holder_of(&f.targets, lock, app_namespaces) {
                 Holder::App => true,
                 // A gem compiled from source runs its own setting, as the real gem would.
                 Holder::Gem { names, .. } if !engine && lock.is_some_and(|l| names.iter().all(|n| l.is_source(n))) => true,
@@ -139,7 +139,11 @@ pub(super) fn build<V: Vfs + ?Sized>(
             }
             // Not the branches alone, which is all the ledger weighs for a conditional: the condition runs at boot too.
             if let Some(predicate) = predicate_of(&node) {
-                if !constant_roots(&predicate).iter().all(|root| root == "Rails" || root == "ENV" || app_namespaces.contains(root)) {
+                let mailer_reads = reads_only_mailer_settings(&predicate);
+                if !constant_roots(&predicate)
+                    .iter()
+                    .all(|root| root == "Rails" || root == "ENV" || app_namespaces.contains(root) || (root == "ActionMailer" && mailer_reads))
+                {
                     continue;
                 }
             }
@@ -181,6 +185,49 @@ pub(super) fn build<V: Vfs + ?Sized>(
 }
 
 /// Whether a ledger target is a statement inside a [`crate::gems::BOOT_CONFIGURED`] gem's `Mod.configure` block.
+/// An ActionMailer delivery setting the runtime's `ActionMailer::Base` answers (runtime/ruby/action_mailer.rb), which
+/// every delivery reads over the environment's config.
+/// Every `ActionMailer` the node names is `ActionMailer::Base` reading a delivery setting the runtime answers
+/// (`ActionMailer::Base.delivery_method == :smtp`), which a condition at boot reads as Rails does.
+fn reads_only_mailer_settings(node: &ruby_prism::Node<'_>) -> bool {
+    struct Reads {
+        ok: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Reads {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if let Some(recv) = node.receiver()
+                && let Some(path) = super::util::constant_path_of(&recv)
+                && path.first().is_some_and(|p| p == "ActionMailer")
+            {
+                let method = super::util::constant_id_str(&node.name()).to_string();
+                self.ok &= path.join("::") == "ActionMailer::Base"
+                    && ["smtp_settings", "delivery_method", "perform_deliveries", "raise_delivery_errors"].contains(&method.as_str())
+                    && node.arguments().is_none();
+                return;
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+        fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
+            // A bare `ActionMailer::…` outside a settings read is something else; any other path (`::Rails`) is not ours.
+            if super::util::constant_path_of(&node.as_node()).is_some_and(|p| p.first().is_some_and(|f| f == "ActionMailer")) {
+                self.ok = false;
+                return;
+            }
+            ruby_prism::visit_constant_path_node(self, node);
+        }
+    }
+    let mut reads = Reads { ok: true };
+    ruby_prism::Visit::visit(&mut reads, node);
+    reads.ok
+}
+
+fn runtime_mailer_setting(target: &str) -> bool {
+    let target = target.trim_start_matches("::");
+    ["smtp_settings=", "delivery_method=", "perform_deliveries=", "raise_delivery_errors="]
+        .iter()
+        .any(|setter| target.strip_prefix("ActionMailer::Base.") == Some(*setter))
+}
+
 fn boot_configured(target: &str) -> bool {
     target.strip_prefix("block:").is_some_and(|within| {
         let within = within.trim_start_matches("::");

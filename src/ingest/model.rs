@@ -18,8 +18,8 @@ use super::expr::{ingest_expr, ingest_expr_strict};
 use super::visibility::{self, Visibility};
 use super::util::{
     class_name_path, collect_comments, constant_id_str, constant_path_of, drain_comments_before,
-    find_first_class, flatten_statements, source_has_blank_line, string_value, symbol_or_string_value,
-    symbol_value,
+    find_first_class, flatten_statements, make_shareable_value, source_has_blank_line, string_value,
+    symbol_or_string_value, symbol_value,
 };
 use super::{IngestError, IngestResult};
 
@@ -170,8 +170,8 @@ pub(super) fn ingest_model_with_enum_constants(
     // naturally attach to the first body item below.
     drain_comments_before(&mut comments, class.location().start_offset());
     let mut body: Vec<ModelBodyItem> = Vec::new();
-    // A nested `JSON` class or value class shadows bare `JSON` for `serialize`.
-    let mut body_json_shadow = false;
+    // A nested `JSON` (or `YAML`, `Array`, …) class or value class shadows the bare name for `serialize`.
+    let mut body_shadows: Vec<Symbol> = Vec::new();
     let mut enums: IndexMap<Symbol, Vec<(String, Literal)>> = IndexMap::new();
     let mut enum_defaults: IndexMap<Symbol, Literal> = IndexMap::new();
     let mut class_attr_defaults: IndexMap<Symbol, Expr> = IndexMap::new();
@@ -562,9 +562,9 @@ pub(super) fn ingest_model_with_enum_constants(
             // under its qualified name. Reaching the expression ingester
             // with it aborted the whole file.
             //
-            // Exception: a nested `class JSON` / `module JSON` shadows
-            // bare `JSON` for `serialize …, coder: JSON` — recorded in
-            // `lexical_json_shadow` so lower::serialize can see the
+            // Exception: a nested `class JSON` / `module JSON` (or `YAML`,
+            // `Array`, …) shadows the bare name for `serialize` — recorded in
+            // `lexical_shadows` so lower::serialize can see the
             // shadow without treating the namespace as a body item.
             // In a hook block, the declaration is a constant the library pass
             // over the model's file never sees: reported, not skipped.
@@ -586,7 +586,7 @@ pub(super) fn ingest_model_with_enum_constants(
                 // Recorded on the model, not as a body item: a constant
                 // write in the body would be emitted (`JSON = nil`) and
                 // collide with the nested class when it loads.
-                body_json_shadow |= crate::lower::serialize::const_path_shadows_bare_json(&path_syms, owner.0.as_str());
+                body_shadows.extend(crate::lower::serialize::bare_names_shadowed(&path_syms, owner.0.as_str()));
                 note_end(&mut prev_end, spliced, stmt);
                 continue;
             }
@@ -595,8 +595,9 @@ pub(super) fn ingest_model_with_enum_constants(
             // `JSON` one shadows bare `JSON`, as a nested `class JSON` does.
             if !spliced && super::library_class::model_value_class(stmt, &enclosing, &owner, file) {
                 let name = stmt.as_constant_write_node().map(|w| Symbol::from(constant_id_str(&w.name())));
-                body_json_shadow |=
-                    name.is_some_and(|name| crate::lower::serialize::const_path_shadows_bare_json(&[name], owner.0.as_str()));
+                if let Some(name) = name {
+                    body_shadows.extend(crate::lower::serialize::bare_names_shadowed(&[name], owner.0.as_str()));
+                }
                 note_end(&mut prev_end, spliced, stmt);
                 continue;
             }
@@ -681,7 +682,22 @@ pub(super) fn ingest_model_with_enum_constants(
         enums,
         enum_defaults,
         class_attr_defaults,
-        lexical_json_shadow: enum_constants.shadows_bare_json(&enum_owners) || body_json_shadow,
+        lexical_shadows: {
+            let mut shadows = enum_constants.shadowed_bare_names(&enum_owners, crate::lower::serialize::SHADOWABLE);
+            // (and a constant a possible ancestor defines: `ApplicationRecord::Array = Hash` is `Array` in its subclasses)
+            let inherited = enum_constants.ancestor_names(class_name.as_str());
+            for name in crate::lower::serialize::SHADOWABLE {
+                if inherited.contains(*name) && !shadows.iter().any(|s| s.as_str() == *name) {
+                    shadows.push(Symbol::from(*name));
+                }
+            }
+            for name in body_shadows {
+                if !shadows.contains(&name) {
+                    shadows.push(name);
+                }
+            }
+            shadows
+        },
         shares_attributes_with_clones: false,
         singleton_coders: Vec::new(),
         span: Span {
@@ -3303,7 +3319,9 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
         let name = constant_id_str(&node.name()).to_string();
         if self.top_level.contains(&node.location().start_offset()) {
-            for read in constant_reads(&node.value()) {
+            // `NAME = Ractor.make_shareable(value)` is `value`, frozen: it aliases what `value` reads, not `Ractor`.
+            let value = make_shareable_value(&node.value()).unwrap_or_else(|| node.value());
+            for read in constant_reads(&value) {
                 self.aliases.push((name.clone(), read));
             }
             // The keys array does not alias the enum's namespace, so namespace
@@ -3318,8 +3336,8 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
                     _ => false,
                 }
             }
-            if !fresh_keys(&node.value()) {
-                self.snapshot_aliases.extend(constant_reads(&node.value()).into_iter().map(|read| (name.clone(), read)));
+            if !fresh_keys(&value) {
+                self.snapshot_aliases.extend(constant_reads(&value).into_iter().map(|read| (name.clone(), read)));
             }
             *self.top_writes.entry(name).or_default() += 1;
         } else {
@@ -3670,7 +3688,8 @@ impl ClassConsts {
             if tainted.contains(&name) {
                 continue;
             }
-            let value = cw.value();
+            // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
+            let value = make_shareable_value(&cw.value()).unwrap_or_else(|| cw.value());
             if let Some(truth) = out.truthiness(&value) {
                 out.truth_values.insert(name.clone(), truth);
             }

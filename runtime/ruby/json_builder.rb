@@ -74,6 +74,12 @@ module JsonBuilder
     escape_html_entities(json)
   end
 
+  # A writer's text (`as_json_str`) as `render json:` sends it. The generic targets keep its escaping as written; Ruby,
+  # JRuby and Spinel replace this in the JSON renderer overlay with the response's policy.
+  def self.render_json_text(json)
+    json
+  end
+
   def self.jsonp(json, callback)
     "/**/#{callback}(#{json})"
   end

@@ -144,3 +144,36 @@ end
     let dispatch = src.split("def process_action").nth(1).expect("dispatcher emitted");
     assert!(!dispatch.contains("begin"), "unchanged for a controller with none:\n{src}");
 }
+
+#[test]
+fn guarded_handlers_fall_back_through_one_chain_not_nested_copies() {
+    let mut src = String::from("class PostsController < ApplicationController\n");
+    for i in 0..16 {
+        src.push_str(&format!("  if Rails.env.development?\n    rescue_from(ArgumentError) {{ head {} }}\n  end\n", 400 + i));
+    }
+    src.push_str("\n  def show\n    @post = Post.find(params[:id])\n  end\nend\n");
+    let out = emitted(&src);
+    // Each handler's body appears in its own clause and once in each later clause's chain: quadratic, not 2^16.
+    let n = out.matches("head(").count() + out.matches("head ").count();
+    assert!(n < 16 * 16 * 2, "{n} handler copies");
+}
+
+#[test]
+fn an_undeclared_handlers_class_is_read_only_where_it_is_declared() {
+    let out = emitted(
+        r#"class PostsController < ApplicationController
+  rescue_from(ArgumentError) { head :unprocessable_entity }
+  if Rails.env.development?
+    rescue_from(RangeError) { head :gone }
+  end
+
+  def show
+    @post = Post.find(params[:id])
+  end
+end
+"#,
+    );
+    let clause = out.lines().find(|l| l.contains("rescue Exception")).expect("one search clause");
+    assert!(!clause.contains("RangeError"), "{clause}");
+    assert!(out.contains("Rails.env.development? && __rescued.is_a?(RangeError)"), "{out}");
+}

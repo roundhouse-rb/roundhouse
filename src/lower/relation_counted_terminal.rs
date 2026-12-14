@@ -25,7 +25,7 @@ fn rewrite(e: &mut Expr) {
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *e.node {
         if recv_is_relation(r) {
             let Some(renamed) =
-                crate::catalog::counted_relation_terminal(method.as_str(), args.len(), false)
+                crate::catalog::relation_terminal_rename(method.as_str(), args.len(), false)
             else {
                 return;
             };

@@ -28,6 +28,7 @@ mod library;
 mod par_render;
 pub(crate) use library::install_lookup_indexes;
 pub(crate) use library::app_presents_time_zoned;
+pub(crate) use library::{models_class_body_call, replayed_class_body_calls};
 mod rbs;
 /// Host-only, like the `project` tree passes that run it and whose RBS
 /// declaration spans it shares; excluded from the wasm build.
@@ -280,6 +281,7 @@ fn materialize_models_with_param_binds(
         crate::lower::model_to_library::ErrorsReaders::CreatedOnFirstRead,
         crate::lower::model_to_library::RuntimeRelation::Present,
         &crate::lower::view_to_library::PartialStems::of(&app.views),
+        &crate::lower::model_to_library::hydration_keeps_defaults(app),
     ).0;
     (lcs, params_specs)
 }

@@ -256,6 +256,52 @@ end
     assert!(!roundhouse::lower::app_broadcasts_live(&app));
 }
 
+/// An app whose only broadcast is its own `Turbo::StreamsChannel.
+/// broadcast_refresh_to(*streamables)`, from a plain module (an auction
+/// house's `Broadcasts.refresh`), still needs the endpoint: stripped,
+/// every refresh was logged and delivered to no browser.
+#[test]
+fn a_refresh_only_app_keeps_the_cable_endpoint() {
+    let mut app = ingest_app_from_tree(tree(&[
+        (
+            "db/schema.rb",
+            r#"ActiveRecord::Schema.define do
+  create_table "rooms", force: :cascade do |t|
+    t.string "name", null: false
+  end
+end
+"#,
+        ),
+        (
+            "app/models/room.rb",
+            "class Room < ApplicationRecord\n  after_create_commit -> { LiveUpdates.room_created(self) }\nend\n",
+        ),
+        (
+            "app/models/live_updates.rb",
+            r#"module LiveUpdates
+  extend self
+
+  def room_created(room)
+    refresh room, :messages
+  end
+
+  private
+    def refresh(*streamables)
+      Turbo::StreamsChannel.broadcast_refresh_to(*streamables)
+    end
+end
+"#,
+        ),
+    ]))
+    .expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+    assert!(
+        app.models.iter().all(|m| roundhouse::lower::lower_broadcasts(m).is_empty()),
+        "no model here DECLARES a broadcast",
+    );
+    assert!(roundhouse::lower::app_broadcasts_live(&app));
+}
+
 /// The two ends of the wire. A publish-side name that does not match the
 /// subscribe side is invisible — the page renders, the broadcast runs,
 /// and nothing arrives — so this pins them to the same spelling.

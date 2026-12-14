@@ -10,8 +10,9 @@
 //! Lowering rewrites only Array / Relation / Tuple receivers — a Hash
 //! (or a gradual receiver that may be one) yields pairs to `index_with`
 //! but keys alone to `to_h`. The contract therefore pins Array-typed
-//! call sites (literals); method-param receivers stay unsupported until
-//! typed.
+//! call sites (literals). A receiver the analyzer could not type (an
+//! ActiveModel attribute, `Tally` below) takes the block form through the
+//! runtime's `ActiveSupport.index_with`, so a Hash there is keyed by its pairs.
 
 pub fn overlay() -> super::emit_and_run::Overlay {
     super::emit_and_run::real_blog().edit(
@@ -137,6 +138,27 @@ pub fn overlay() -> super::emit_and_run::Overlay {
   end
 "#,
     )
+    .write("app/models/tally.rb", r#"class Tally
+  include ActiveModel::Model
+
+  attr_accessor :items, :table
+
+  def sizes
+    items.index_with { |item| item.size }
+  end
+
+  def lengths
+    items.index_with do |item|
+      next :short if item.size < 2
+      :long
+    end
+  end
+
+  def pairs
+    table.index_with { |pair| pair.last }
+  end
+end
+"#)
 }
 
 pub const ASSERTIONS: &str = r#"
@@ -161,5 +183,8 @@ raise "a pattern binding an outer local: #{Article.pattern_bound_outer.inspect}"
 raise "an outer local inside defined?: #{Article.queried_outer.inspect}" unless Article.queried_outer == { 1 => nil }
 raise "an assigned parameter beside an outer local: #{Article.reassigned_beside_an_outer_key.inspect}" unless Article.reassigned_beside_an_outer_key == "kept x,seen"
 raise "an assigned parameter and a next beside an outer local: #{Article.next_beside_an_outer_key.inspect}" unless Article.next_beside_an_outer_key == "kept x,seen"
+raise "an untyped receiver: #{Tally.new(items: %w[a bb]).sizes.inspect}" unless Tally.new(items: %w[a bb]).sizes == { "a" => 1, "bb" => 2 }
+raise "an untyped receiver and next: #{Tally.new(items: %w[a bb]).lengths.inspect}" unless Tally.new(items: %w[a bb]).lengths == { "a" => :short, "bb" => :long }
+raise "an untyped Hash: #{Tally.new(table: { "k" => 1 }).pairs.inspect}" unless Tally.new(table: { "k" => 1 }).pairs == { ["k", 1] => 1 }
 puts "index_with contract passed"
 "#;

@@ -325,8 +325,8 @@ fn sym_key(key: &str, span: crate::span::Span) -> Expr {
 /// holds beyond the segments and the host options is the query, handed
 /// on as `params:` for `RouteHelpers.query_suffix`.
 ///
-/// `anchor:` out of a splat is dropped, not rendered: it is a
-/// fragment, the query is not, and no Core call site puts one there.
+/// `anchor:` out of a splat is the fragment, rendered after the query
+/// (lobsters' `Routes.comment_target_url` builds `{anchor: …}`).
 /// Ruby's `**` raises for a missing required key; the read here is nil.
 ///
 /// Declines when the helper has no segments left to fill and is a
@@ -402,6 +402,13 @@ fn splat_options(arg: &Expr, index: usize, names: &[String], is_url: bool) -> Op
                 kwargs.push((sym_key(key, span), v));
             }
         }
+    }
+    // The fragment rides beside the query (`query_suffix_after` renders it last); not in the literal-only shape, where
+    // the helper takes the keys it was surveyed for.
+    if parts.iter().any(|p| matches!(p, SplatPart::Spread(_)))
+        && let Some(v) = read("anchor")
+    {
+        kwargs.push((sym_key("anchor", span), v));
     }
     // The query: every key that is neither a segment nor reserved.
     let reserved = |k: &str| {
@@ -754,9 +761,12 @@ fn strip_host_options(
     let only_protocol = entries.iter().all(|(k, v)| {
         path_off(k, v)
             || !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
-                if HOST_ONLY_OPTIONS.contains(&value.as_str()) && value.as_str() != "protocol" && value.as_str() != "port")
+                if HOST_ONLY_OPTIONS.contains(&value.as_str()) && value.as_str() != "protocol" && value.as_str() != "port"
+                    && !(value.as_str() == "host" && hash_read(v)))
     });
-    if own_url_options && !chained && host.is_none() && !only_path && only_protocol && method.as_str().ends_with("_url") {
+    // A host read off a spread Hash (`options[:host]`) is nil where the Hash has none, and the class's own answers then.
+    let host_or_own = host.as_ref().is_none_or(hash_read);
+    if own_url_options && !chained && host_or_own && !only_path && only_protocol && method.as_str().ends_with("_url") {
         // Not left on the call: `url_for_own_options` takes only the protocol and port off it, and an
         // `only_path: false` reached the path helper as an argument.
         entries.retain(|(k, v)| !path_off(k, v));

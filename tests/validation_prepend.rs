@@ -30,7 +30,7 @@ fn compare(files: &[(&str, &str)], script: &str) {
     compare_reporting(files, script, None);
 }
 
-/// `compare` where an inherited class method of a DSL's name answers the call, which the output drops and `check` reports.
+/// `compare` where a class method of a DSL's name, inherited or the class's own, answers the call, which the output drops and `check` reports.
 fn compare_reporting(files: &[(&str, &str)], script: &str, dropped: Option<&str>) {
     // Scheduling has no application config dependency: use standalone AR,
     // with its default settings, rather than a Rails application/load_defaults.
@@ -361,17 +361,20 @@ const OWNED_CHILD: &str = r#"class SpecialItem < Item
   end
 end
 "#;
+const OWNED_CHILD_DROPPED: &str =
+    "`validate` in the body of `SpecialItem`, a subclass of a model, is not modelled";
 const CHILD_SCRIPT: &str =
     "record = SpecialItem.new\nputs record.valid?\nputs record.errors.to_a.join('|')\n";
 
 #[test]
 fn ownership_on_an_sti_child_is_respected() {
-    compare(
+    compare_reporting(
         &[
             ("app/models/item.rb", EMPTY_ITEM),
             ("app/models/special_item.rb", OWNED_CHILD),
         ],
         CHILD_SCRIPT,
+        Some(OWNED_CHILD_DROPPED),
     );
 }
 
@@ -557,7 +560,10 @@ raise "case {n}: " + record{n}.errors.to_a.inspect unless record{n}.errors.to_a.
 "#
         ));
     }
-    overlay.run_spinel_with_db(&script).assert_passes();
+    // Case 5 is OWNED_CHILD, whose call of its own `validate` is dropped and reported.
+    overlay
+        .run_spinel_with_db(&script)
+        .assert_runs_reporting(&own(OWNED_CHILD_DROPPED, 5));
 }
 
 const METHODS: &str = r#"class Item < ApplicationRecord

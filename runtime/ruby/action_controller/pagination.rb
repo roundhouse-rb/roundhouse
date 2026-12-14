@@ -82,12 +82,8 @@ module ActionController
     def initialize(scope, number, per_page)
       n = number > 0 ? number : 1
       per = per_page > 0 ? per_page : 1
-      # BEFORE the window is applied, for readability — though not for
-      # correctness: `Relation#count` renders `count_sql`, which drops
-      # LIMIT and OFFSET, so it answers the unwindowed total whichever
-      # order these two run in. That is the same total the gem gets from
-      # `records.unscope(:limit).unscope(:offset).count`.
-      total = scope.count
+      # Not `count`, which counts a LIMIT/OFFSET window: the gem counts `records.unscope(:limit).unscope(:offset)`.
+      total = scope.total_count
       @number = n
       @per_page = per
       @records_count = total

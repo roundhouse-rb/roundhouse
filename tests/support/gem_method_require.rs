@@ -291,3 +291,76 @@ pub fn app_with_git_gem_feature() -> emit_and_run::Overlay {
         .write("app/models/article_box.rb", ARTICLE_BOX)
         .write("app/models/article_gadget.rb", ARTICLE_GADGET)
 }
+
+/// #2136's parser probe and five optional dependencies. Only shelf is in the
+/// tree. A lock entry alone does not put the file on Spinel's load path.
+#[allow(dead_code)]
+pub fn optional_features() -> emit_and_run::Overlay {
+    loader(r#"module Shelf
+  class KitError < StandardError
+  end
+
+  class Box
+    def self.kind
+      "box"
+    end
+
+    def self.parser_name
+      begin
+        require "prism"
+        "prism"
+      rescue LoadError
+        require "parser/current"
+        "parser"
+      end
+    rescue LoadError
+      "none"
+    end
+
+    class << self
+      def runner_available?
+        require "minitest"
+        true
+      rescue LoadError
+        false
+      end
+    end
+
+    def decoder
+      require "aws-eventstream"
+      "stream"
+    rescue LoadError => error
+      raise KitError, error.path
+    end
+
+    def storage
+      require "aws-sdk-s3"
+      "storage"
+    rescue LoadError => error
+      raise KitError, error.path
+    end
+
+    def driver
+      require "websocket/driver"
+      "driver"
+    rescue LoadError => error
+      raise LoadError, "install " + error.path
+    end
+
+    def upload
+      require "faraday/multipart"
+      "upload"
+    end
+  end
+end
+"#)
+}
+
+#[allow(dead_code)]
+pub fn loader(source: &str) -> emit_and_run::Overlay {
+    with_gems(&["shelf", "aws-eventstream", "aws-sdk-s3", "faraday-multipart", "optional_codec"])
+        .write("roundhouse.yml", "extensions:\n  - config/roundhouse\n")
+        .write("config/roundhouse/gems.yml", "source_gems:\n  - {gem: \"shelf\"}\n")
+        .write(GEM, source)
+        .write("app/models/article_box.rb", "class ArticleBox\n  def self.kind\n    Shelf::Box.kind\n  end\nend\n")
+}

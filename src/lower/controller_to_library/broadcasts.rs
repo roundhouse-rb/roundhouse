@@ -37,16 +37,6 @@ use crate::ty::Ty;
 
 use super::rewrites::partial_view_call_with_record;
 
-/// Rewrite every recognized broadcast call in a controller method body.
-#[allow(dead_code)]
-pub(super) fn rewrite_broadcast_to(
-    expr: &Expr,
-    module_name: Option<&str>,
-    partials: &super::PartialMap,
-) -> Expr {
-    super::util::map_expr(expr, &|e| try_rewrite(e, module_name, partials))
-}
-
 pub(super) fn rewrite_broadcast_to_in_place(
     expr: &mut Expr,
     module_name: Option<&str>,

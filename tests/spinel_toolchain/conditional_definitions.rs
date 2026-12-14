@@ -32,7 +32,7 @@ fn the_branch_the_environment_selects_defines_the_method_natively() {
 end
 "#,
         )
-        .run_spinel("p CacheStore.new.report\n");
+        .run_spinel_env("p CacheStore.new.report\n", &[("RAILS_ENV", "development")]);
     run.assert_passes();
     assert_eq!(run.stdout, "[\"development\", \"lenient\"]\n");
 }

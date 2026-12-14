@@ -217,7 +217,17 @@ module ActiveRecord
       # `lock`'s clause (`FOR UPDATE`), after the LIMIT/OFFSET; "" for
       # none, and on SQLite, which takes none (connection.rb's `lock`).
       @lock_clause = ""
-      @shared_lists = false
+      # Which of the lists below `spawn` left shared with another relation
+      # (see `spawn`): the where clauses (with their columns and null
+      # flags), joins, orders, groups, havings, CTEs, includes, references.
+      @shared_wheres = false
+      @shared_joins = false
+      @shared_orders = false
+      @shared_groups = false
+      @shared_havings = false
+      @shared_ctes = false
+      @shared_includes = false
+      @shared_references = false
       @friendly = false
       # The record whose has_many this relation was built off, and the
       # association's name (`_inversed_from`); nil for any other relation.
@@ -386,10 +396,15 @@ module ActiveRecord
       unload_records
     end
 
-    # True when a hash condition contains an empty IN list (`id: []`).
+    # True when a hash condition contains an empty IN list (`id: []`). Not a coded column's value compared whole: an
+    # empty Array under `type: Array` is the NULL it stores, a Hash's Arrays are its contents.
     def hash_has_empty_in?(condition)
-      condition.each do |_key, val|
-        if val.is_a?(Array)
+      condition.each do |key, val|
+        # (`"posts.options" => []` is the column's own, as `where` reads it)
+        own = own_column_name(key.to_s)
+        if coded_column?(own) && @model._coded_forces_equality(own, val)
+          next
+        elsif val.is_a?(Array)
           return true if val.empty?
         elsif val.is_a?(Hash)
           return true if hash_has_empty_in?(val)
@@ -405,15 +420,32 @@ module ActiveRecord
     # `visible.with_ordered_room.without_direct_rooms`) does not let
     # one branch's joins/orders/wheres pollute the other.
     #
-    # Copy-on-write: `clone` already shares the list objects. Mark both
-    # sides shared and copy the lists on the first mutating chain method
-    # instead of copying eight arrays on every scope entry. Accumulators
-    # are copied element-wise (no `Array#dup` — keep the element type
-    # the typer already knows); `@records` is shared until a chain
-    # method clears it, matching Rails' loaded-spawn contract.
+    # Copy-on-write, per list: `clone` already shares the list objects.
+    # Both sides mark every list shared, and a list is copied by the side
+    # that writes to it, just before the write (`own_wheres`, `own_orders`,
+    # …): every in-place write of a list goes through its owner, so no
+    # relation sees another's. A chain method copies only what it writes:
+    # `order` the orders, `where` the where clauses, `limit` nothing, where
+    # copying all ten lists on the first write made ten Arrays per step
+    # (campfire's sidebar takes 32 steps a request). Accumulators are
+    # copied element-wise (no `Array#dup` — keep the element type the
+    # typer already knows); `@records` is shared until a chain method
+    # clears it, matching Rails' loaded-spawn contract.
     def spawn
-      @shared_lists = true
+      share_lists
       clone
+    end
+
+    def share_lists
+      @shared_wheres = true
+      @shared_joins = true
+      @shared_orders = true
+      @shared_groups = true
+      @shared_havings = true
+      @shared_ctes = true
+      @shared_includes = true
+      @shared_references = true
+      nil
     end
 
     # A fork that queries again, as every Rails query method's is
@@ -426,9 +458,13 @@ module ActiveRecord
       fork
     end
 
+    # Every list copied, when any is still shared: for the chain methods
+    # that rework several lists at once (`merge!`, `or!`, `unscope`, …).
+    # Through `take_query_lists`, the copy every list's type is checked on
+    # (called here with this relation's own lists, it keeps their types).
     def own_lists
-      if @shared_lists
-        @shared_lists = false
+      if @shared_wheres || @shared_joins || @shared_orders || @shared_groups ||
+         @shared_havings || @shared_ctes || @shared_includes || @shared_references
         take_query_lists(
           @wheres,
           @where_cols,
@@ -442,6 +478,74 @@ module ActiveRecord
           @references,
           @scope_attributes
         )
+      end
+      self
+    end
+
+    # The where clauses, their columns and null flags are one list each but
+    # are written together (`push_where_cols`, `pop_where`).
+    def own_wheres
+      if @shared_wheres
+        @shared_wheres = false
+        @wheres = copy_string_list(@wheres)
+        @where_cols = copy_cols_list(@where_cols)
+        @where_null = copy_bool_list(@where_null)
+      end
+      self
+    end
+
+    def own_joins
+      if @shared_joins
+        @shared_joins = false
+        @joins = copy_string_list(@joins)
+      end
+      self
+    end
+
+    def own_orders
+      if @shared_orders
+        @shared_orders = false
+        @orders = copy_string_list(@orders)
+      end
+      self
+    end
+
+    def own_groups
+      if @shared_groups
+        @shared_groups = false
+        @groups = copy_string_list(@groups)
+      end
+      self
+    end
+
+    def own_havings
+      if @shared_havings
+        @shared_havings = false
+        @havings = copy_string_list(@havings)
+      end
+      self
+    end
+
+    def own_ctes
+      if @shared_ctes
+        @shared_ctes = false
+        @ctes = copy_string_list(@ctes)
+      end
+      self
+    end
+
+    def own_includes
+      if @shared_includes
+        @shared_includes = false
+        @includes = copy_symbol_list(@includes)
+      end
+      self
+    end
+
+    def own_references
+      if @shared_references
+        @shared_references = false
+        @references = copy_string_list(@references)
       end
       self
     end
@@ -460,6 +564,15 @@ module ActiveRecord
       @includes = copy_symbol_list(includes)
       @references = copy_string_list(references)
       @scope_attributes = copy_scope_attributes(attrs)
+      # Every list is this relation's own now.
+      @shared_wheres = false
+      @shared_joins = false
+      @shared_orders = false
+      @shared_groups = false
+      @shared_havings = false
+      @shared_ctes = false
+      @shared_includes = false
+      @shared_references = false
       self
     end
 
@@ -506,7 +619,6 @@ module ActiveRecord
     end
 
     def with_recursive!(ctes)
-      own_lists
       unload_records
       ctes.each do |name, parts|
         # Build the UNION list with pushes rather than `map.join`: the
@@ -514,6 +626,7 @@ module ActiveRecord
         # terminal would stay Ty::Var under RBS-seeded typing.
         sql_parts = []
         parts.each { |p| sql_parts << p.bound_sql }
+        own_ctes
         @ctes << "#{name} AS (#{sql_parts.join(" UNION ALL ")})"
       end
       self
@@ -573,12 +686,16 @@ module ActiveRecord
 
     # Equality predicates from `where(hash)` that a new record can carry.
     # Later keys win. Arrays / ranges / nested hashes / relations and
-    # qualified `table.col` keys are filters only.
+    # qualified `table.col` keys are filters only, but for the Array or Hash
+    # a coded column compares whole (`where(options: ["a"])` under
+    # `type: Array`): that is an equality, and Rails seeds it as given.
+    # No list is written: `@scope_attributes` is replaced, never changed.
     def merge_seedable_scope(hash)
-      own_lists
       hash.each do |key, val|
-        next if val.is_a?(Hash) || val.is_a?(Array) || val.is_a?(Relation) || val.is_a?(Range)
         name = key.is_a?(Symbol) ? key.to_s : key.to_s
+        whole = coded_column?(name) && @model._coded_forces_equality(name, val)
+        next if val.is_a?(Relation) || val.is_a?(Range)
+        next if (val.is_a?(Hash) || val.is_a?(Array)) && !whole
         next if name.include?(".")
         # Not the record itself: the key was renamed to the foreign key at lower time (`where(story: s)` → `story_id`), so the column wants its id.
         seed = val.is_a?(Base) ? val._primary_key_value : val
@@ -611,7 +728,6 @@ module ActiveRecord
     end
 
     def excluding_value!(val)
-      own_lists
       unload_records
       # Empty exclusion is a no-op (Rails). Never mark_null!: `NOT (1=0)`
       # is always true — sticky null would invert the relation.
@@ -678,7 +794,12 @@ module ActiveRecord
           @opaque_wheres = true
         end
       end
-      other.having_clauses.each { |h| @havings << h unless @havings.include?(h) }
+      other.having_clauses.each do |h|
+        unless @havings.include?(h)
+          own_havings
+          @havings << h
+        end
+      end
       merge_reference_names!(other)
       mark_null! if other.null_relation?
       @none = true if other.explicit_none?
@@ -724,7 +845,6 @@ module ActiveRecord
     # answer: it borrows a predicate and gives it back, so it has to
     # know whether there is one to pop. The chain methods ignore it.
     def add_condition(condition, args, negate)
-      own_lists
       unload_records
       return false if condition.nil?
       @hash_columns = []
@@ -753,6 +873,7 @@ module ActiveRecord
     end
 
     def push_where_cols(sql, cols, null_clause = false)
+      own_wheres
       @wheres << sql
       @where_cols << cols.map { |c| c }
       @where_null << null_clause
@@ -760,6 +881,7 @@ module ActiveRecord
     end
 
     def pop_where
+      own_wheres
       @where_null.pop
       @where_cols.pop
       @wheres.pop
@@ -949,6 +1071,15 @@ module ActiveRecord
       @wheres = kept
       @where_cols = kept_cols
       @where_null = kept_null
+      # A record built through the relation took each of these from a WHERE, so the columns just dropped
+      # seed nothing (`unscope(:where)` clears them all). Replaced, not changed: a spawned relation shares the hash.
+      seeds = @scope_attributes.dup
+      ti = 0
+      while ti < targets.length
+        seeds.delete(targets[ti].to_sym)
+        ti += 1
+      end
+      @scope_attributes = seeds
       # Clear NullRelation when no forcing clause remains (Thermos M1).
       # Tracked structurally — never by searching SQL text for `1=0`.
       # Index walk (not Enumerable#any?) so strict targets keep one
@@ -993,9 +1124,9 @@ module ActiveRecord
     # cache is sorted into a new array, so the receiver of `order` keeps
     # its own rows and order.
     def order_parts!(parts)
-      own_lists
       # Rails drops a blank part: ancestry's `reorder(column, order)` passes a nil `order`.
       terms = parts.compact.map { |p| order_term(p) }
+      own_orders
       terms.each { |t| @orders << t }
       # `@orders` just changed `to_sql`, so any `cache_key`/`cache_version`
       # memo taken before this call is for the OLD ordering (roundhouse
@@ -1040,7 +1171,7 @@ module ActiveRecord
     end
 
     def order_sql!(fragment)
-      own_lists
+      own_orders
       @orders << fragment
       unload_records
       self
@@ -1082,8 +1213,9 @@ module ActiveRecord
 
     # Keeps a loaded cache for the in-memory resort, as `order` does.
     def reorder_parts!(parts)
-      own_lists
+      # A new list, this relation's own: no other list is written.
       @orders = []
+      @shared_orders = false
       @reordering = true
       order_parts!(parts)
     end
@@ -1138,9 +1270,9 @@ module ActiveRecord
     end
 
     # One row's value under `col`, as the database would order it. The
-    # synthesized `attributes` hash carries every column BUT the primary
-    # key, and datetimes as their raw stored text (which orders as the
-    # database orders them); `id` is read off the record itself.
+    # synthesized `attributes` hash carries datetimes as their raw stored
+    # text (which orders as the database orders them); `id` is read off
+    # the record itself.
     def order_key_of(record, col)
       return record.id if col == "id"
       record.attributes[col]
@@ -1267,9 +1399,9 @@ module ActiveRecord
     # ---- page / per / paginate: LIMIT / OFFSET arithmetic ------------
     #
     # The catalog types `page`, `per`, and `paginate` as builders and
-    # the readers below as terminals. `count` already leaves LIMIT and
-    # OFFSET out of its SQL (`count_sql`), which is the unpaginated
-    # total `total_count` needs. Not modeled: `padding`, `without_count`,
+    # the readers below as terminals. `total_count` leaves LIMIT and
+    # OFFSET out of its SQL (`bound_count_sql`), the unpaginated total
+    # Kaminari answers. Not modeled: `padding`, `without_count`,
     # `max_per_page` / `max_pages`, and wrapping a loaded Array.
     #
     # The readers go through locals rather than doing arithmetic on the
@@ -1324,8 +1456,10 @@ module ActiveRecord
       skipped / per_page + 1
     end
 
+    # Not `count`: Kaminari counts the relation without its window (`except(:offset, :limit, :order)`).
     def total_count
-      count
+      return 0 if @null
+      count_rows(bound_count_sql)
     end
 
     # Rounded up; 0 for an empty relation, which makes page 1 of
@@ -1372,13 +1506,13 @@ module ActiveRecord
     end
 
     def group_parts!(parts)
-      own_lists
       unload_records
       # Symbols qualify against this relation's table (Rails renders
       # `GROUP BY "tags"."id"`), so a grouped column stays unambiguous
       # once a join brings in a second table carrying the same column
       # name. Raw strings (expressions, pre-qualified columns) ride
       # verbatim.
+      own_groups
       parts.each do |p|
         @groups << (p.is_a?(Symbol) ? "#{@table}.#{p}" : p.to_s)
       end
@@ -1390,9 +1524,10 @@ module ActiveRecord
     end
 
     def having_args!(condition, args)
-      own_lists
       unload_records
-      @havings << substitute_binds(condition.to_s, args)
+      having = substitute_binds(condition.to_s, args)
+      own_havings
+      @havings << having
       self
     end
 
@@ -1429,10 +1564,12 @@ module ActiveRecord
     end
 
     def joins!(spec)
-      own_lists
       unload_records
       frag = join_fragment(spec)
-      @joins << frag unless @joins.include?(frag)
+      unless @joins.include?(frag)
+        own_joins
+        @joins << frag
+      end
       self
     end
 
@@ -1593,8 +1730,8 @@ module ActiveRecord
     end
 
     def include_names!(names)
-      own_lists
       unload_records
+      own_includes
       names.each { |n| @includes << n }
       self
     end
@@ -1628,8 +1765,8 @@ module ActiveRecord
     end
 
     def reference_names!(names)
-      own_lists
       unload_records
+      own_references
       names.each { |n| @references << n.to_s }
       self
     end
@@ -1640,7 +1777,12 @@ module ActiveRecord
 
     # Rails' `references_values |= other.references_values`, for `or`, `and` and `merge`.
     def merge_reference_names!(other)
-      other.reference_names.each { |n| @references << n unless @references.include?(n) }
+      other.reference_names.each do |n|
+        unless @references.include?(n)
+          own_references
+          @references << n
+        end
+      end
       nil
     end
 
@@ -1651,7 +1793,6 @@ module ActiveRecord
     end
 
     def merge!(other)
-      own_lists
       unload_records
       other.where_clauses.each do |w|
         push_where(w)
@@ -1681,7 +1822,12 @@ module ActiveRecord
       unless other.table_sql == @table
         raise NotImplementedError, "merge: the ordering of a relation on #{other.table_sql} cannot be applied to one on #{@table}"
       end
-      theirs.each { |o| @orders << o unless @orders.include?(o) }
+      theirs.each do |o|
+        unless @orders.include?(o)
+          own_orders
+          @orders << o
+        end
+      end
       nil
     end
 
@@ -1708,7 +1854,6 @@ module ActiveRecord
     # query with `unscope` (`beds.fallow`) is not carried onto this one.
     def merge_through_scope(other)
       return self if other.nil?
-      own_lists
       unload_records
       other.where_clauses.each do |w|
         push_where(w)
@@ -1720,7 +1865,10 @@ module ActiveRecord
         clauses = o.include?("(") || o.include?("'") ? [o] : o.split(",")
         clauses.each do |clause|
           term = qualify_order_term(clause.strip, other.table_sql)
-          @orders << term unless @orders.include?(term)
+          unless @orders.include?(term)
+            own_orders
+            @orders << term
+          end
         end
       end
       self
@@ -1952,10 +2100,7 @@ module ActiveRecord
     # whole-collection identity; a grouped relation does not have one.
     #
     # A LIMITED/OFFSET relation answers over the WINDOW, not the whole
-    # relation (roundhouse #1034, CodeRabbit): `count` here explicitly
-    # drops LIMIT/OFFSET (`bound_count_sql`'s own comment: "page totals
-    # see the unpaginated result set", matching Rails' own `size`), and
-    # `maximum`'s aggregate collapses to one row regardless of a LIMIT
+    # relation (roundhouse #1034, CodeRabbit): `maximum`'s aggregate collapses to one row regardless of a LIMIT
     # on the OUTER query — neither answers "how many rows, and the
     # latest timestamp, ON THIS PAGE". Real Rails' own
     # `compute_cache_version` special-cases exactly this
@@ -2714,6 +2859,7 @@ module ActiveRecord
         i += 1
       end
       if @orders.empty?
+        own_orders
         @orders << "#{@table}.#{@model.primary_key} DESC"
       else
         reversed = []
@@ -2797,8 +2943,75 @@ module ActiveRecord
         return n
       end
       return 0 if @null
-      rows = ActiveRecord.adapter.select_rows(bound_count_sql)
+      return windowed_count unless @limit.nil? && @offset.nil?
+      count_rows(bound_count_sql)
+    end
+
+    # Rails' `count` over a LIMIT/OFFSET window: the rows of that window, counted from a subquery as
+    # `build_count_subquery` does, its ORDER BY dropped.
+    def windowed_count
+      return 0 if @limit == 0
+      prior_orders = @orders
+      prior_select = @select_sql
+      @orders = []
+      # Not `SELECT DISTINCT 1`: it collapses every matching row into one, so the key is projected, against the FROM source.
+      cols = @distinct ? distinct_count_columns : "1 AS one"
+      # Not the relation's own projection unless distinct: Rails counts `1 AS one` rows, and an aggregate would collapse them.
+      @select_sql = nil unless @distinct
+      inner = select_sql_with(cols)
+      @orders = prior_orders
+      @select_sql = prior_select
+      count_rows("SELECT COUNT(*) AS n FROM (#{inner}) AS subquery_for_count")
+    end
+
+    # The `n` a `SELECT COUNT(…) AS n` answers.
+    def count_rows(sql)
+      rows = ActiveRecord.adapter.select_rows(sql)
       rows.length == 0 ? 0 : rows[0]["n"].to_i
+    end
+
+    # `count(:col)` / `count("distinct user_id")`: Rails' COUNT over that column, which skips NULLs. Not `count`'s optional
+    # argument: a call is resolved by its arity on Spinel. A word is a column of this table; anything else is SQL, as
+    # Rails' `aggregate_column` reads a name no attribute has.
+    def count_of(column)
+      raise NotImplementedError, "count(#{column.inspect}) on a grouped relation" unless @groups.empty?
+      name = column.to_s
+      # Not the String "all": only the Symbol is Rails' `*`; the String is SQL, as `aggregate_column` reads it.
+      return count if column.is_a?(Symbol) && name == "all"
+      return 0 if @null
+      raw = name.match?(/[^A-Za-z0-9_]/)
+      term = raw ? name : aggregate_column(name)
+      # Not twice: a String that says DISTINCT itself takes the relation's off (Rails' `distinct_select?`); a Symbol is a column.
+      dist = @distinct && !(column.is_a?(String) && name.match?(/\bdistinct[\s(]/i)) ? "DISTINCT " : ""
+      return windowed_count_of(term, dist) unless @limit.nil? && @offset.nil?
+      count_rows(append_group_having(append_join_where("#{cte_prefix}SELECT COUNT(#{dist}#{term}) AS n FROM #{from_source}")))
+    end
+
+    # Rails' `count(column)` over a window: the column as `count_column` in a subquery that keeps the ORDER BY and window.
+    def windowed_count_of(term, dist)
+      return 0 if @limit == 0
+      # Not `* AS count_column`: a wildcard counts the window's rows.
+      return windowed_count if term == "*"
+      prior_select = @select_sql
+      prior_distinct = @distinct
+      prior_orders = @orders
+      @select_sql = "#{dist}#{term} AS count_column"
+      @distinct = false
+      # Not a bare column as ordered: the projection no longer names it, and a join may hold one of the same name.
+      @orders = prior_orders.map { |t| qualified_order(t) }
+      inner = select_sql_with("")
+      @select_sql = prior_select
+      @distinct = prior_distinct
+      @orders = prior_orders
+      count_rows("SELECT COUNT(count_column) AS n FROM (#{inner}) AS subquery_for_count")
+    end
+
+    # An ORDER BY term on one of this table's columns, qualified by the table as Rails writes `order(:id)`; any other as given.
+    def qualified_order(term)
+      words = term.strip.split(/\s+/)
+      col = order_column(term)
+      return term if col.nil? || words[0].to_s.include?(".") || !@model.schema_columns.include?(col.to_sym)
+      words.length == 2 ? "#{@table}.#{col} #{words[1]}" : "#{@table}.#{col}"
     end
 
     # `sum(:col)` / `sum("<sql expr>")` — SQL SUM over the relation.
@@ -3143,6 +3356,8 @@ module ActiveRecord
     def more_than?(n)
       return false if @null
       return true if n < 0
+      # Not the probe below over a window: it reads past LIMIT/OFFSET, where `count` counts within them.
+      return windowed_count > n unless @limit.nil? && @offset.nil?
       sql = "#{cte_prefix}SELECT 1 AS one FROM #{from_source}"
       joins = rendered_joins
       sql = "#{sql} #{joins.join(" ")}" if joins.length > 0
@@ -3155,27 +3370,11 @@ module ActiveRecord
       loaded_records.length
     end
 
-    # Rails' `Relation#size`: length when loaded; COUNT when unloaded
-    # and unbounded. A LIMIT/OFFSET window must not answer the table
-    # total — `limit(2).size` is at most 2 — so the limited path counts
-    # a `SELECT 1` subquery rather than `count_sql` (which omits LIMIT
-    # so page totals see the unpaginated result set).
+    # Rails' `Relation#size`: length when loaded, else `count` (which counts a LIMIT/OFFSET window).
     def size
       r = @records
       return r.length unless r.nil?
-      return count if @limit.nil? && @offset.nil?
-      prior_orders = @orders
-      @orders = []
-      # Same DISTINCT pitfall as exists_sql: `SELECT DISTINCT 1` collapses
-      # every matching row into one, so `distinct.limit(5).size` would
-      # answer 1. Project the primary key when distinct so the outer
-      # COUNT sees separate rows under LIMIT.
-      cols = @distinct ? "#{@table}.#{@model.primary_key}" : "1 AS one"
-      inner = select_sql_with(cols)
-      @orders = prior_orders
-      sql = "SELECT COUNT(*) AS n FROM (#{inner}) AS __rh_size"
-      rows = ActiveRecord.adapter.select_rows(sql)
-      rows.length == 0 ? 0 : rows[0]["n"].to_i
+      count
     end
 
     # `delete_all` — bulk DELETE scoped by the accumulated WHEREs and
@@ -3229,15 +3428,28 @@ module ActiveRecord
     end
 
     # `update_all(...)` — bulk UPDATE scoped by the accumulated WHEREs.
-    # Hash form (`update_all(user_id: 3)`) escapes values; String form
-    # (`update_all("hits = hits + 1")`) is trusted verbatim, same as
-    # Rails. Returns the affected-row count.
+    # Hash form (`update_all(user_id: 3)`) escapes values, except an Arel
+    # node, which is SQL as Rails' `_substitute_values` keeps it (an
+    # `Arel.sql` fragment in parentheses, as its Grouping writes it, and a
+    # column with its table and name each quoted, as the target is);
+    # String form (`update_all("hits = hits + 1")`) is trusted verbatim,
+    # same as Rails. Returns the affected-row count.
     def update_all(updates)
       return 0 if @null
       set_sql = if updates.is_a?(Hash)
         parts = []
         updates.each do |key, val|
-          parts.push("#{key} = #{@model._written_sql(key, val)}")
+          written = if val.is_a?(Arel::Nodes::SqlLiteral)
+            "(#{val})"
+          elsif val.is_a?(Arel::Attribute)
+            column = val.to_s.split(".", 2)
+            "#{ActiveRecord.adapter.quote_column_name(column[0])}.#{ActiveRecord.adapter.quote_column_name(column[1])}"
+          elsif val.is_a?(Arel::Nodes::Node)
+            val.to_s
+          else
+            @model._written_sql(key, val)
+          end
+          parts.push("#{key} = #{written}")
         end
         parts.join(", ")
       else
@@ -3607,14 +3819,18 @@ module ActiveRecord
       prior_limit = @limit
       @select_sql = nil
       @limit = 1
+      own_joins
       @joins << "INNER JOIN friendly_id_slugs ON friendly_id_slugs.sluggable_id = #{@table}.#{@model.primary_key}"
       push_where("friendly_id_slugs.sluggable_type = #{ActiveRecord.adapter.escape_value(@model.name)} AND friendly_id_slugs.slug = #{ActiveRecord.adapter.escape_value(id)}")
+      own_orders
       @orders << "friendly_id_slugs.id DESC"
       begin
         rows = load_records
       ensure
+        own_orders
         @orders.pop
         pop_where
+        own_joins
         @joins.pop
         @select_sql = prior_select
         @limit = prior_limit
@@ -3967,8 +4183,8 @@ module ActiveRecord
       # DISTINCT / GROUP BY must count the result-set shape, not the
       # underlying rows (#343). Scalar `count` on a grouped relation
       # counts groups; the Hash form is `group_count`. LIMIT/OFFSET
-      # stay off this SQL so a windowed relation still answers the
-      # unwindowed total.
+      # stay off this SQL: `count` takes `windowed_count` for a window,
+      # and `total_count` wants the unwindowed total.
       if !@groups.empty?
         # Keep an explicit projection so HAVING can name selected
         # aliases (`select("COUNT(*) AS n").having("n > 1")`).
@@ -3985,7 +4201,7 @@ module ActiveRecord
         )
         return "SELECT COUNT(*) AS n FROM (#{inner}) AS __rh_count"
       end
-      append_join_where("#{cte_prefix}SELECT COUNT(*) AS n FROM #{from_source}")
+      append_group_having(append_join_where("#{cte_prefix}SELECT COUNT(*) AS n FROM #{from_source}"))
     end
 
     # Projection COUNT(DISTINCT …) / `SELECT DISTINCT` use for a
@@ -3999,7 +4215,10 @@ module ActiveRecord
       elsif @joins.length > 0
         # Bare pk is ambiguous once another joined table also has
         # that column (`from("parents").joins(...).distinct.count`).
-        "#{from_source}.#{@model.primary_key}"
+        # Not the whole source when it is more than a name (`comments AS comments`): Rails qualifies by the table.
+        src = from_source.to_s
+        qualifier = src.include?(" ") || src.include?("(") ? @table : src
+        "#{qualifier}.#{@model.primary_key}"
       else
         @model.primary_key.to_s
       end
@@ -4106,7 +4325,8 @@ module ActiveRecord
       @hash_columns = []
       parts = []
       hash.each do |key, val|
-        if val.is_a?(Hash)
+        # (a Hash on a coded column is its value, as Rails' `has_column?` makes it, not another table's conditions)
+        if val.is_a?(Hash) && !(coded_column?(key.to_s) && @model._coded_forces_equality(key.to_s, val))
           val.each do |col, v|
             qualified = "#{key}.#{col}"
             parts << column_predicate(qualified, v)
@@ -4381,6 +4601,8 @@ module ActiveRecord
       val
     end
 
+    # A value that is the coder's `object_class` (any value under a plain YAML coder, an Array under `type: Array`) is
+    # one serialized value, compared whole (Rails' `force_equality?`). Otherwise
     # Rails' ArrayHandler over a serialized column: one element is that element's predicate (an Array again, so a
     # nested one-element Array unwraps), several an `IN` list of what the coder dumps each to.
     # Of an Array, the nils given are set aside before counting and add `IS NULL`; a value the coder dumps to nil
@@ -4389,7 +4611,7 @@ module ActiveRecord
       # (Rails dumps a Range's bounds; read as an untyped value here, they would leave the runtime's typing)
       raise NotImplementedError, "a Range on serialized column #{col} is not carried by this build" if val.is_a?(Range)
       return coded_predicate(col, qcol, val._primary_key_value) if val.is_a?(Base)
-      if val.is_a?(Array)
+      if val.is_a?(Array) && !@model._coded_forces_equality(col, val)
         given = val.compact.map { |x| x.is_a?(Base) ? x._primary_key_value : x }
         return coded_predicate(col, qcol, given[0]) if given.length == 1 && given.length == val.length
         return "#{qcol} IS NULL" if given.empty? && !val.empty?
@@ -4621,6 +4843,13 @@ module ActiveRecord
     # (`where("a = ?", x)`) and IN lists stay inline, as Rails writes
     # them.
     def bind_literal(val)
+      Relation.marked_literal(val)
+    end
+
+    # The same mark for SQL written outside a Relation (a preload batch's
+    # own SELECT), so the adapter binds those values as it binds this
+    # Relation's.
+    def self.marked_literal(val)
       text = ActiveRecord.adapter.escape_value(val)
       return text if text.include?("\x01") || text.include?("\x02")
       "\x01" + text + "\x02"

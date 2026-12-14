@@ -35,7 +35,8 @@ pub const CLASS_OBJECT_VALUE: u64 = 1 << 5;
 /// The receiver of `base.extend(M)` in a module's `extended(base)` hook: the class Ruby hands the hook, so the
 /// `extend` is that class's, not `Object#extend` (`lower::object_extend`).
 pub const MIXIN_HOOK_BASE: u64 = 1 << 41;
-/// Positive instance provenance for generated model-indexer key lowering.
+/// Positive instance provenance for generated model-indexer key lowering, and
+/// for the side of the model a list call is made on (`lower::alias_attribute_keys::receiver_sides`).
 /// A nominal `Ty::Class` alone is not instance evidence.
 pub const INDEXER_INSTANCE_VALUE: u64 = 1 << 39;
 /// A class-valued query, possibly an unknown subclass. Unlike
@@ -259,6 +260,33 @@ pub const PLATFORM_GUARDED_CONST: u64 = 1 << 63;
 /// format variant for. A `<route>_<word>_url` written in the source is
 /// not a Rails helper, whatever it splits into.
 pub const FORMAT_VARIANT_CALL: u64 = 1 << 37;
+
+/// `Ractor` or `::Ractor`.
+fn is_ractor(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Const { path }
+        if (path.len() == 1 || (path.len() == 2 && path[0].as_str().is_empty())) && path.last().is_some_and(|n| n.as_str() == "Ractor"))
+}
+
+/// The `value` of `Ractor.make_shareable(value)`: one positional argument
+/// and no block. With `copy: true` the call answers a deep copy, so it is
+/// not this one. CRuby keeps the call; every other target reads
+/// it as `value.freeze` (`lower::ractor_shareable`).
+pub fn ractor_make_shareable_value(e: &Expr) -> Option<&Expr> {
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node else { return None };
+    let [value] = args.as_slice() else { return None };
+    let plain = !matches!(&*value.node, ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. } | ExprNode::Hash { kwargs: true, .. });
+    (method.as_str() == "make_shareable" && is_ractor(r) && plain).then_some(value)
+}
+
+/// The literal block of `Ractor.shareable_proc { … }` called with no
+/// arguments. In `define_method`'s block slot it defines the method that
+/// block defines; CRuby keeps the wrapper there, every other
+/// target drops it (`lower::ractor_shareable`).
+pub fn ractor_shareable_proc_block(e: &Expr) -> Option<&Expr> {
+    let ExprNode::Send { recv: Some(r), method, args, block: Some(block), .. } = &*e.node else { return None };
+    (method.as_str() == "shareable_proc" && is_ractor(r) && args.is_empty() && matches!(&*block.node, ExprNode::Lambda { .. }))
+        .then_some(block)
+}
 
 /// Whether `expr` is a [`SELF_BINDING`] cast.
 pub fn is_self_binding(expr: &Expr) -> bool {

@@ -146,3 +146,23 @@ pub fn verify(app: &App, requested: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Keep a compiler-provided feature as written. Without a local Spinel we
+/// cannot rule out any of Ruby's libraries. Native and core names have no
+/// file to find (sp_lib_is_native and sp_require_tolerated).
+pub(crate) fn provides_feature() -> impl Fn(&str) -> bool {
+    let roots = distribution_roots().ok();
+    move |feature| {
+        matches!(feature,
+            "io/console" | "monitor" | "time" | "socket" | "ostruct" | "thread" | "enumerator" |
+            "fiber" | "ffi" | "rational" | "complex" | "io/wait" | "rbconfig" | "rubygems" | "spinel/time_parsers")
+            || feature.starts_with("builtins/")
+            || match &roots {
+                Some(roots) => {
+                    let root = feature.split('/').next().unwrap();
+                    resolve(roots, feature).is_some() || roots.iter().any(|dir| dir.join("packages").join(root).is_dir())
+                }
+                None => super::absence_guards::ships_with_ruby(feature),
+            }
+    }
+}

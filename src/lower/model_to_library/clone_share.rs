@@ -9,7 +9,7 @@
 //! copy as it is), and every method that writes a column ivar hands the
 //! columns to the others when it is done (`__share_columns`). The method
 //! keeps its name and arguments; its body moves to `__unshared_<name>`.
-//! A model never cloned gets none of this.
+//! A model never cloned gets none of this. A `dup` leaves the peers (`_detach_for_dup`): Rails' copy shares nothing.
 
 use crate::dialect::{MethodDef, MethodReceiver, Model};
 use crate::expr::{Expr, ExprNode, LValue};
@@ -28,8 +28,28 @@ pub(super) fn apply(
     classes: &mut HashMap<ClassId, crate::analyze::ClassInfo>,
 ) {
     let Some(table) = table else { return };
-    let columns: Vec<(Symbol, Ty)> =
+    let mut columns: Vec<(Symbol, Ty)> =
         table.columns.iter().map(|c| (super::schema::col_storage_name(c), super::ty_of_column_slot(c))).collect();
+    // Not the columns alone: Rails' clone shares the whole attribute set, an `attribute`'s storage (and whether its
+    // default is spent) with them.
+    let nilable = |ty: Ty| Ty::Union { variants: vec![ty, Ty::Nil].into() };
+    let defaults = super::markers::attribute_api_defaults(&model.body);
+    for (name, ty) in super::markers::attribute_api_decls(&model.body) {
+        if table.columns.iter().any(|c| c.name == name) || columns.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
+        let ty = match ty.as_ref().map(|t| t.as_str()) {
+            Some("string" | "text") => nilable(Ty::Str),
+            Some("integer" | "big_integer") => nilable(Ty::Int),
+            Some("float" | "decimal") => nilable(Ty::Float),
+            Some("boolean") => nilable(Ty::Bool),
+            _ => continue,
+        };
+        if defaults.iter().any(|(n, _)| *n == name) {
+            columns.push((super::markers::default_applied_ivar(&name), nilable(Ty::Bool)));
+        }
+        columns.push((name, ty));
+    }
     let column_ivars: crate::det::HashSet<&str> = columns.iter().map(|(n, _)| n.as_str().trim_start_matches('@')).collect();
 
     let mut taken: crate::det::HashSet<String> = methods.iter().map(|m| m.name.as_str().to_string()).collect();
@@ -84,7 +104,8 @@ pub(super) fn apply(
         "def clone\n  {PEERS} = [self] if {PEERS}.nil?\n  copy = super\n  {PEERS} << copy\n  copy\nend\n\
          def __share_columns\n  peers = {PEERS}\n  return nil if peers.nil?\n  \
          peers.each {{ |peer| peer.__adopt_columns({ivars}) unless peer.equal?(self) }}\n  nil\nend\n\
-         def __adopt_columns({list})\n{assigns}  nil\nend\n",
+         def __adopt_columns({list})\n{assigns}  nil\nend\n\
+         def _detach_for_dup\n  {PEERS} = nil\n  nil\nend\n",
         ivars = columns.iter().map(|(n, _)| format!("@{}", n.as_str().trim_start_matches('@'))).collect::<Vec<_>>().join(", "),
         list = params.join(", "),
     );
@@ -94,6 +115,7 @@ pub(super) fn apply(
     if let Some(info) = classes.get_mut(&model.name) {
         info.instance_methods.insert(Symbol::from("clone"), super::fn_sig(vec![], model_ty));
         info.instance_methods.insert(Symbol::from("__share_columns"), super::fn_sig(vec![], Ty::Nil));
+        info.instance_methods.insert(Symbol::from("_detach_for_dup"), super::fn_sig(vec![], Ty::Nil));
         info.instance_methods.insert(
             Symbol::from("__adopt_columns"),
             super::fn_sig(params.iter().zip(&columns).map(|(p, (_, ty))| (Symbol::from(p.as_str()), ty.clone())).collect(), Ty::Nil),

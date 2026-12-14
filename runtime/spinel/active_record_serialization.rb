@@ -7,7 +7,7 @@ module ActiveRecord
   class Base
     def as_json(options = {})
       only = options && options[:only]
-      only ||= self.class.schema_columns
+      only ||= self.class.schema_columns + self.class.schema_attribute_api_names
       _as_json_only(only)
     end
   end

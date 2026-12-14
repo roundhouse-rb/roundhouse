@@ -53,7 +53,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "Rails::AppPath", &[], &[
         ("join", app_path.clone()), ("+", app_path.clone()), ("expand_path", app_path.clone()), ("mkpath", app_path.clone()),
         ("to_s", Ty::Str), ("to_path", Ty::Str), ("read", Ty::Str),
-        ("readlines", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }), ("exist?", Ty::Bool),
+        ("readlines", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }), ("exist?", Ty::Bool), ("file?", Ty::Bool), ("directory?", Ty::Bool),
     ]);
     // runtime/ruby/rails.rb's `Rails::BacktraceCleaner`.
     let cleaner = class("Rails::BacktraceCleaner");
@@ -979,6 +979,29 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("get", http_response.clone()),
         ("post", http_response.clone()),
     ]);
+    // `Net::SMTP` — CRuby's net-smtp and spinel's `packages/net/net/smtp.rb` (a port of it), for ActionMailer's
+    // `:smtp` delivery (runtime/ruby/action_mailer_delivery.rb). Only the non-block session it uses: `start` without a
+    // block answers the session, `send_message` its response, the TLS and STARTTLS switches the context they keep
+    // (nil to turn one off), and `default_ssl_context` the context Mail adjusts.
+    let smtp = Ty::Class { id: ClassId(Symbol::from("Net::SMTP")), args: vec![].into() };
+    let context = Ty::Class { id: ClassId(Symbol::from("OpenSSL::SSL::SSLContext")), args: vec![].into() };
+    let kept = Ty::Union { variants: vec![context.clone(), Ty::Nil].into() };
+    register_stdlib_class(classes, "Net::SMTP::Response", &[], &[("status", Ty::Str), ("string", Ty::Str), ("success?", Ty::Bool)]);
+    register_stdlib_class(classes, "Net::SMTP", &[("default_ssl_context", context.clone())], &[
+        ("start", smtp),
+        ("send_message", Ty::Class { id: ClassId(Symbol::from("Net::SMTP::Response")), args: vec![].into() }),
+        ("finish", Ty::Nil),
+        ("disable_starttls", Ty::Nil),
+        ("disable_tls", Ty::Nil),
+        ("enable_tls", kept.clone()),
+        ("enable_starttls", kept.clone()),
+        ("enable_starttls_auto", kept),
+        ("open_timeout=", Ty::Float),
+        ("read_timeout=", Ty::Float),
+        ("started?", Ty::Bool),
+    ]);
+    register_stdlib_class(classes, "OpenSSL::SSL::SSLContext", &[], &[("verify_mode=", Ty::Int), ("ca_path=", Ty::Str), ("ca_file=", Ty::Str)]);
+    register_stdlib_class(classes, "Socket", &[("gethostname", Ty::Str)], &[]);
     // The EXCEPTION FAMILY. A `rescue => e` binds `e` as
     // `Class{StandardError}` (see `analyze::body`'s rescue arm) and a
     // `rescue Foo => e` binds the class named — and nothing registered
@@ -1382,6 +1405,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     for parser in ["URI::RFC2396_Parser", "URI::RFC3986_Parser"] {
         register_stdlib_class(classes, parser, &[], &[("escape", Ty::Str), ("unescape", Ty::Str)]);
     }
+    // `extract` answers the URLs found in a string, as Strings; the block form is typed in
+    // `body/send.rs`. RFC3986_Parser's `extract` is an obsolete shim over this one, so it is left out.
+    classes.entry(ClassId(Symbol::from("URI::RFC2396_Parser"))).or_default().instance_methods
+        .insert(Symbol::from("extract"), Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
     // A guard narrows the gradual parse result to this ancestry, and `URI(x)` (Kernel#URI) answers it. Every
     // component can be nil: relative/opaque URIs omit components, and public writers can clear even HTTP's
     // default port and path. Only readers spinel's `packages/uri` defines too are listed, so a typed call has a

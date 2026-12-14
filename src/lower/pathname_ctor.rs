@@ -25,22 +25,9 @@
 //! Only the one-argument form is rewritten, which is the only form
 //! Kernel defines.
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
-
-pub fn apply_pathname_ctor_lowering(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-    for view in &mut app.views {
-        rewrite(&mut view.body);
-    }
-}
-
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
-}
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &mut *expr.node else {

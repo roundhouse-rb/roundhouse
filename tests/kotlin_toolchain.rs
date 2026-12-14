@@ -214,6 +214,72 @@ class I18nProbeTest {
     );
 }
 
+/// Every production connection answers as Rails' SQLite adapter configures its own
+/// (`DEFAULT_PRAGMAS`): WAL journal, `synchronous` NORMAL. SQLite's defaults (a
+/// rollback journal, FULL) cost every committed write an fsync of the database
+/// and one of its journal.
+#[test]
+#[ignore]
+fn real_blog_production_db_opens_in_wal_with_synchronous_normal() {
+    let (emitted, errors) =
+        emit_and_run::real_blog().emit(roundhouse::project::BuildTarget::Kotlin);
+    assert!(errors.is_empty(), "{errors:?}");
+    std::fs::write(emitted.join("src/test/kotlin/PragmaProbeTest.kt"), r#"package roundhouse
+
+class PragmaProbeTest {
+    private fun pragmas(): Pair<String, Long> {
+        val journal = Db.prepare("PRAGMA journal_mode")
+        val synchronous = Db.prepare("PRAGMA synchronous")
+        Db.stepPred(journal)
+        Db.stepPred(synchronous)
+        val seen = Db.columnText(journal, 0) to Db.columnInt(synchronous, 0)
+        Db.finalize(journal)
+        Db.finalize(synchronous)
+        return seen
+    }
+
+    @org.junit.jupiter.api.Test
+    fun productionConnectionsUseWalAndNormal() {
+        val path = java.io.File("storage/pragma_probe.sqlite3").absoluteFile
+        path.parentFile.mkdirs()
+        listOf("", "-wal", "-shm", "-journal").forEach { java.io.File(path.path + it).delete() }
+        // The file a server boots on: it exists already, in the rollback journal, with its tables,
+        // and the opener alone can turn it to WAL.
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${path.path}").use { seed ->
+            seed.createStatement().use { it.execute("CREATE TABLE seeded (id INTEGER PRIMARY KEY)") }
+        }
+        Db.openProductionDb(path.path)
+        // Each thread opens its own connection: three threads, three connections.
+        val seen = arrayOfNulls<Pair<String, Long>>(3)
+        val threads = (0 until 3).map { i -> Thread { seen[i] = pragmas() } }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+        if (seen.toList() != List(3) { "wal" to 1L }) throw AssertionError("journal_mode/synchronous: ${seen.toList()}")
+    }
+}
+"#).expect("write probe test");
+    let mut cmd = Command::new("gradle");
+    cmd.args([
+        "test",
+        "--tests",
+        "roundhouse.PragmaProbeTest",
+        "--console=plain",
+        "--no-daemon",
+        "-q",
+    ])
+    .current_dir(&emitted);
+    if let Ok(jh) = std::env::var("KOTLIN_JAVA_HOME").or_else(|_| std::env::var("JAVA_HOME")) {
+        cmd.env("JAVA_HOME", jh);
+    }
+    let output = cmd.output().expect("run gradle test");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 #[ignore]
 fn real_blog_record_slice_runs() {

@@ -1784,12 +1784,7 @@ fn attribute(attr: &str, key: Option<Key>, offset: usize, at: usize, source: &So
 
 /// A lowercase identifier the expansion can name a method by.
 fn is_plain(s: &str) -> bool {
-    const KEYWORDS: &[&str] = &[
-        "alias", "and", "begin", "break", "case", "class", "def", "defined", "do", "else", "elsif", "end", "ensure", "false",
-        "for", "if", "in", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "return", "self", "super", "then",
-        "true", "undef", "unless", "until", "when", "while", "yield", "__method__", "__FILE__", "__LINE__",
-    ];
-    if KEYWORDS.contains(&s) {
+    if crate::ruby_core::is_keyword(s) || matches!(s, "defined" | "__method__") {
         return false;
     }
     let mut chars = s.chars();
@@ -2622,4 +2617,19 @@ fn rewrite_arrays_in(
         let recv = Expr::new(Span::synthetic(), ExprNode::Const { path });
         Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from("ams_array_as_json"), args: vec![objects, options], block: None, parenthesized: true })
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_plain;
+
+    #[test]
+    fn a_keyword_is_not_a_name_the_expansion_can_use() {
+        for name in ["class", "defined", "yield", "__method__", "__FILE__", "__LINE__", "__ENCODING__", "BEGIN", "Title", "title?", ""] {
+            assert!(!is_plain(name), "{name}");
+        }
+        for name in ["title", "_private", "author_id2"] {
+            assert!(is_plain(name), "{name}");
+        }
+    }
 }

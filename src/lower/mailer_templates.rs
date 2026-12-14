@@ -38,10 +38,6 @@ use crate::ty::Ty;
 
 use super::view_to_library::{ViewArgs, ViewKey};
 
-pub fn apply_mailer_templates(app: &mut App) -> Vec<Diagnostic> {
-    apply_mailer_templates_for(app, crate::build_target::BuildTarget::Ruby)
-}
-
 pub fn apply_mailer_templates_for(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
     // Not on a strict target: `default_params` and `_prefixes` read the ruby family's ActionMailer runtime.
     let ruby_family = target.has_runtime_relation();

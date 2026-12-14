@@ -152,11 +152,11 @@ fn lobsters_zero_constructs_run_natively() {
         )
         .write("app/models/routes.rb", ROUTES)
         .write("app/models/link_builder.rb", LINK_BUILDER)
-        .run_spinel_with_db(&format!(
+        .run_spinel_with_db_env(&format!(
             "{ASSERTIONS}{}{}",
             super::data_paths_contract::ASSERTIONS,
             super::eager_load_filter_contract::ASSERTIONS
-        ));
+        ), &[("RAILS_ENV", "development")]);
     run.assert_passes();
     assert!(run.stdout.contains("lobsters-zero contract passed"));
     assert!(run.stdout.contains("data paths contract passed"), "{}", run.stdout);

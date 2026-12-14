@@ -230,7 +230,7 @@ impl Hook<'_> {
                 if method.as_str() == "extend" {
                     binding.extended.extend(args.iter().filter_map(|a| namespace(a, self.resolver).cloned()));
                 } else if !(value_used && args.is_empty() && block.is_none() && method.as_str().ends_with('?'))
-                    && !crate::emit::audit::CLASS_METHODS.contains(&method.as_str())
+                    && !crate::ruby_core::CLASS_METHODS.contains(&method.as_str())
                     && crate::catalog::lookup(method.as_str(), crate::catalog::ReceiverContext::Class).is_none()
                     && !(self.answers)(method.as_str())
                     && !binding.extended.iter().any(|m| self.methods.instance_method(m, method.as_str()))

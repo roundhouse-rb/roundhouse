@@ -77,6 +77,7 @@ JRUBY_BIND_INPUTS = {
     "tests/param_binds_nil.rb",
     "tests/param_binds_values.rs",
     "tests/param_binds_values.rb",
+    "tests/support/param_binds_apps.rs",
     "tests/param_binds_cleanup.rs",
     "tests/param_binds_cleanup.rb",
     "runtime/spinel/test/statement_cache_cases.rb",
@@ -805,6 +806,9 @@ def native_coverage(path):
                 break
     if path == "runtime/spinel/test/statement_cache_cases.rb":
         suites.add("param_binds")
+    # Not param_binds_values alone: on Spinel its gate runs in param_binds' native_gates_spinel, with the others.
+    if path in {"tests/support/param_binds_apps.rs", "tests/param_binds_values.rb"}:
+        suites.update(("param_binds", "param_binds_values"))
     if path.startswith("runtime/gems/rack_mini_profiler/") or path in {
         "src/gems/rack_mini_profiler.rs",
         "runtime/spinel/request_hooks.rb",
@@ -1413,14 +1417,14 @@ def reap(proc, left):
     return proc.returncode, reaped["usage"].ru_utime + reaped["usage"].ru_stime
 
 
-def run_timed(kind, name, command, charged=0, charged_cpu=0):
+def run_timed(kind, name, command, charged=0, charged_cpu=0, env=None):
     start = time.monotonic()
     left = deadline_left()
     if left is not None and left <= 0:
         print(f"::error::{name} not started: past this shard's deadline")
         return 124
     # Its own process group: killing the test alone would leave its spinel and cc children on the CPUs.
-    proc = subprocess.Popen(command, start_new_session=left is not None)
+    proc = subprocess.Popen(command, start_new_session=left is not None, env=env)
     status, cpu = reap(proc, left)
     if cpu is None:
         print(f"::error::{name} stopped at this shard's deadline")
@@ -1490,6 +1494,14 @@ def run_tests(kind, tests, parallel, command):
     with ThreadPoolExecutor(max_workers=max(parallel, 1)) as pool:
         statuses = list(pool.map(lambda t: run_timed(kind, t, [*command, t], charged.get(t, 0), charged_cpu.get(t, 0)), tests))
     failed = [t for t, status in zip(tests, statuses) if status != 0]
+    # Not the shared build's failure as the test's: other cases' edits ride in that build, so the test is judged again alone.
+    if failed and os.environ.get("RH_SPINEL_BUNDLE"):
+        alone = {k: v for k, v in os.environ.items() if k != "RH_SPINEL_BUNDLE"}
+        print(f"{len(failed)} failed beside a shared build; each runs again alone")
+        with ThreadPoolExecutor(max_workers=max(parallel, 1)) as pool:
+            # Not the retry's seconds alone: the shared build this test failed beside was paid for, and its failed record is not kept.
+            again = list(pool.map(lambda t: run_timed(kind, t, [*command, t], charged.get(t, 0), charged_cpu.get(t, 0), env=alone), failed))
+        failed = [t for t, status in zip(failed, again) if status != 0]
     print(f"{len(tests) - len(failed)} passed, {len(failed)} failed")
     for test in failed:
         print(f"::error::{test} failed")

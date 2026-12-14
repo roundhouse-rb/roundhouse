@@ -48,7 +48,9 @@ module ActiveRecord
       end
 
       # Acquire a handle. Raises if the pool is exhausted; replace
-      # with `wait_for_handle` in scheduled contexts.
+      # with `wait_for_handle` in scheduled contexts. `free[0]` is the
+      # handle that goes out next (the database's unleased work uses
+      # it too).
       def checkout
         if @free.length == 0
           wait_for_handle
@@ -57,9 +59,14 @@ module ActiveRecord
         end
       end
 
-      # Return a handle to the free list.
+      # Return a handle to the free list, at its head: the handle
+      # checked in last goes out first, as Rails' pool hands them out
+      # (ConnectionPool::Queue#remove is `@queue.pop`). Consecutive
+      # requests then run on one SQLite connection whose page cache is
+      # likely still valid, where the one used longest ago can start cold
+      # once another connection has written in between.
       def checkin(handle)
-        @free.push(handle)
+        @free.unshift(handle)
       end
 
       # Pool-exhausted hook. MVP: raise. Override per-target to park.

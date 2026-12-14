@@ -8,7 +8,7 @@
 //! log stops growing while serving. Before any registration, jobs run
 //! inline as the emitted test harness expects.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
@@ -298,4 +298,180 @@ puts "ALL OK"
         "runner-hosted drain failed\n=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}"
     );
     assert!(out.status.success(), "driver exited {:?}", out.status.code());
+}
+
+/// A thread started inside a request does not use the request's query
+/// cache (the CRuby shim, `runtime/spinel/db_cruby.rb`). Fiber storage is
+/// copied into a thread started from a fiber, so the drain thread, which
+/// the first job a request enqueues starts, held that request's cache Hash
+/// for the life of the process: each job's read was answered from it, and
+/// only the drain thread's own writes emptied it. Rails keeps the query
+/// cache per thread. With the real shim on a scratch SQLite file: a thread
+/// the request starts has no cache on, and a job drained after another
+/// connection changed a row reads the new value. A write is another matter:
+/// one made by a fiber or a thread the request starts still empties the
+/// cache the request reads through, as it did before.
+#[test]
+fn a_thread_a_request_starts_does_not_read_its_query_cache() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+module ActiveRecord
+  class ActiveRecordError < StandardError
+  end
+  class StatementInvalid < ActiveRecordError
+  end
+end
+require_relative "runtime/ruby/active_record/connection_pool"
+require_relative "runtime/spinel/db_cruby"
+require_relative "runtime/ruby/active_job"
+require_relative "runtime/spinel/thread_state"
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/active_job_cruby"
+
+path = ARGV[0]
+Db.configure(path)
+Db.with_connection do
+  Db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+  Db.exec("INSERT INTO notes (id, body) VALUES (1, 'old')")
+end
+
+def read_body
+  stmt = Db.prepare("SELECT body FROM notes WHERE id = 1")
+  Db.step?(stmt) ? Db.column_text(stmt, 0) : nil
+ensure
+  Db.finalize(stmt) if stmt
+end
+
+ActiveJob.drain_in_background!
+seen = Queue.new
+
+# A request, as `Main.dispatch_core` runs one: its query cache on; it reads
+# the row, starts a thread, and enqueues the first job, which starts the
+# drain thread.
+Db.query_cache_begin
+in_request = Db.with_connection { read_body }
+started_inside = Thread.new { Db.query_cache_enabled? }.value
+ActiveJob.enqueue(-> { seen << read_body; nil })
+first = seen.pop(timeout: 10) || raise("the first job answered nothing")
+# A write is not asked who owns the cache: a fiber and a thread the request
+# starts still empty the cache the request reads through.
+Fiber.new { Db.with_connection { Db.exec("UPDATE notes SET body = 'mid' WHERE id = 1") } }.resume
+after_fiber = Db.with_connection { read_body }
+Thread.new { Db.with_connection { Db.exec("UPDATE notes SET body = 'late' WHERE id = 1") } }.join
+after_thread = Db.with_connection { read_body }
+Db.query_cache_end
+
+# Another request's thread changes the row on its own connection.
+Thread.new { Db.with_connection { Db.exec("UPDATE notes SET body = 'new' WHERE id = 1") } }.join
+
+ActiveJob.enqueue(-> { seen << read_body; nil })
+second = seen.pop(timeout: 10) || raise("the job after the change answered nothing")
+puts "PROBE in_request=#{in_request} started_inside_cache=#{started_inside} first=#{first} second=#{second} " \
+     "after_fiber=#{after_fiber} after_thread=#{after_thread}"
+raise "a thread started inside the request has its query cache on" if started_inside
+raise "the first job read #{first.inspect}, want 'old'" unless first == "old"
+raise "after a fiber's write the request read #{after_fiber.inspect}, want 'mid'" unless after_fiber == "mid"
+raise "after a thread's write the request read #{after_thread.inspect}, want 'late'" unless after_thread == "late"
+raise "a job after the change read #{second.inspect}, want 'new'" unless second == "new"
+puts "ALL OK"
+"##;
+    let base = option_env!("CARGO_TARGET_TMPDIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("roundhouse-job-qcache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("notes.sqlite3");
+    let _ = std::fs::remove_file(&db);
+    let out = Command::new("ruby")
+        .arg("-e")
+        .arg(script)
+        .arg(&db)
+        .current_dir(root)
+        .output()
+        .expect("ruby is on PATH");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("ALL OK"),
+        "query cache across threads\n=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}"
+    );
+    assert!(out.status.success(), "driver exited {:?}", out.status.code());
+}
+
+/// A job does not run inside the transaction its drain thread was started
+/// in (the CRuby shim, `runtime/spinel/db_cruby.rb`). The first enqueue of
+/// a process starts the drain thread. When that enqueue ran inside a
+/// transaction (an `after_create` callback's `perform_later`, for a job
+/// that does not ask to wait for the commit), the thread copied the
+/// transaction's depth with the rest of the fiber storage, and every job
+/// after it ran at depth 1 on a connection with no transaction open. With
+/// the real shim on a scratch SQLite file: the first job and a later one
+/// both run at depth 0.
+#[test]
+fn a_job_does_not_run_inside_the_transaction_that_started_the_drain() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+module ActiveRecord
+  class ActiveRecordError < StandardError
+  end
+  class StatementInvalid < ActiveRecordError
+  end
+end
+require_relative "runtime/ruby/active_record/connection_pool"
+require_relative "runtime/spinel/db_cruby"
+require_relative "runtime/ruby/active_job"
+require_relative "runtime/spinel/thread_state"
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/active_job_cruby"
+
+path = ARGV[0]
+Db.configure(path)
+Db.with_connection { Db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)") }
+
+ActiveJob.drain_in_background!
+seen = Queue.new
+
+# A request that enqueues its first job from inside its transaction, as
+# `ActiveRecord::Base.transaction` opens one (connection.rb): the enqueue
+# starts the drain thread there.
+Db.with_connection do
+  Db.exec("BEGIN")
+  Db._txn_depth = 1
+  Db.exec("INSERT INTO notes (id, body) VALUES (1, 'request')")
+  ActiveJob.enqueue(-> { seen << Db._txn_depth; nil })
+  Db._txn_depth = 0
+  Db.exec("COMMIT")
+end
+first = seen.pop(timeout: 10) || raise("the job enqueued inside the transaction answered nothing")
+
+ActiveJob.enqueue(-> { seen << Db._txn_depth; nil })
+later = seen.pop(timeout: 10) || raise("the later job answered nothing")
+puts "PROBE first_job_depth=#{first} later_job_depth=#{later}"
+raise "the first job ran at transaction depth #{first}, want 0" unless first == 0
+raise "a later job ran at transaction depth #{later}, want 0" unless later == 0
+puts "ALL OK"
+"##;
+    let base = option_env!("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("roundhouse-job-txn-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("notes.sqlite3");
+    let _ = std::fs::remove_file(&db);
+    let out = Command::new("ruby")
+        .arg("-e")
+        .arg(script)
+        .arg(&db)
+        .current_dir(root)
+        .output()
+        .expect("ruby is on PATH");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("ALL OK"),
+        "transaction depth across threads\n=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}"
+    );
+    assert!(
+        out.status.success(),
+        "driver exited {:?}",
+        out.status.code()
+    );
 }

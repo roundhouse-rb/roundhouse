@@ -703,6 +703,16 @@ module ActiveSupport
     h
   end
 
+  # `list.index_with { |x| value }` on a receiver the analyzer could not type: each element keyed to the block's
+  # value. `lower::enumerable_ext` turns a typed Array into a `to_h` instead; it cannot here, because a Hash yields
+  # each pair to `index_with` (the pair is the key) where `to_h` would take the pair apart. `each` yields what
+  # Rails' `Enumerable#index_with` iterates for either.
+  def self.index_with(list)
+    h = {}
+    list.each { |x| h[x] = yield x }
+    h
+  end
+
   # ActiveSupport's `ERB::Util.json_escape` (core_ext/erb/util.rb), which
   # the `ERB::Util` of the Spinel and CRuby trees calls: the HTML entities
   # as `JsonBuilder.escape_html_entities` escapes them, and the line

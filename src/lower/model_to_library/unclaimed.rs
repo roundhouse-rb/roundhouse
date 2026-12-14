@@ -23,6 +23,7 @@
 //! second time.
 
 pub(crate) mod hooks;
+mod subclasses;
 
 use crate::analyze::ConstResolver;
 use crate::app::App;
@@ -238,6 +239,16 @@ fn calls(
         {
             continue;
         }
+        // `store_accessor :col, :key` over a JSON column — expanded into the model's own reader and writer per key
+        // by `ingest::store_accessor`, which answers for the declarations it expanded.
+        if name == "store_accessor" && crate::ingest::store_accessor::claims(model, schema, expr) {
+            continue;
+        }
+        // `alias_attribute :new, :column` — the alias's reader, writer and predicate written into the model by
+        // `ingest::alias_attribute`, which answers for the declarations it expanded.
+        if name == "alias_attribute" && crate::ingest::alias_attribute::claims(model, schema, expr) {
+            continue;
+        }
         // `serialize :col, coder: JSON` (and legacy positional `JSON`) —
         // claimed by lower::serialize; accessors go through RoundhouseJsonColumn.
         if matches!(name, "serialize" | "store")
@@ -305,7 +316,7 @@ fn calls(
         if recv.is_none() && name == "attribute" {
             if let ExprNode::Send { args, .. } = &*expr.node {
                 if let Some(decl) = super::markers::attribute_api_decl(args)
-                    && !(decl.options.is_some()
+                    && !(super::markers::has_app_options(decl.options)
                         && schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name)))
                     && !super::markers::default_beside_source_writer(&model.body, args)
                 {
@@ -423,6 +434,7 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
         });
         out.extend(diagnostics_for_calls(model, unclaimed));
     }
+    out.extend(subclasses::diagnostics(app));
     // The caller keeps the earlier, more specific error at a declaration's span.
     out.extend(hooks::diagnostics(app, None));
     out
@@ -483,7 +495,7 @@ mod tests {
             enums: Default::default(),
             enum_defaults: Default::default(),
             class_attr_defaults: Default::default(),
-            lexical_json_shadow: false,
+            lexical_shadows: Vec::new(),
             shares_attributes_with_clones: false,
             singleton_coders: Vec::new(),
             sti_subclass_names: Vec::new(),

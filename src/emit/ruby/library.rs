@@ -3135,14 +3135,31 @@ fn keep_target_unless_key_changes(write: &Expr, name: &Symbol, fk: &Symbol) -> E
         span,
         ExprNode::Assign { target: LValue::Var { id: VarId(0), name: was.clone() }, value: fk_read() },
     );
+    // `was.nil? ? <fk>.nil? : <fk> == was`: the same answer as `<fk> == was`,
+    // without asking an Integer key whether it equals nil. A record the
+    // hydration factory loads without its column defaults has no key before
+    // its first write, and `Integer#==` with nil leaves YJIT's fixnum
+    // comparison for a C call on every loaded record's key.
+    let was_read = || Expr::new(span, ExprNode::Var { id: VarId(0), name: was.clone() });
+    let nil_test = |recv: Expr| Expr::new(
+        span,
+        ExprNode::Send { recv: Some(recv), method: Symbol::from("nil?"), args: vec![], block: None, parenthesized: false },
+    );
     let unchanged = Expr::new(
         span,
-        ExprNode::Send {
-            recv: Some(fk_read()),
-            method: Symbol::from("=="),
-            args: vec![Expr::new(span, ExprNode::Var { id: VarId(0), name: was })],
-            block: None,
-            parenthesized: false,
+        ExprNode::If {
+            cond: nil_test(was_read()),
+            then_branch: nil_test(fk_read()),
+            else_branch: Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(fk_read()),
+                    method: Symbol::from("=="),
+                    args: vec![was_read()],
+                    block: None,
+                    parenthesized: false,
+                },
+            ),
         },
     );
     let reset = Expr::new(
@@ -6450,23 +6467,16 @@ fn rewrite_helper_calls(
                 && matches!(&*r.node, ExprNode::Const { path }
                     if path.last().map(|s| s.as_str() == "RouteHelpers").unwrap_or(false)) =>
         {
-            match args.last().map(|a| &*a.node) {
-                Some(ExprNode::Hash { entries, kwargs: true }) if entries.len() == 1 => {
-                    match &*entries[0].0.node {
-                        ExprNode::Lit { value: crate::expr::Literal::Sym { value } }
-                            if value.as_str() == "params" =>
-                        {
-                            Some(entries[0].1.clone())
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
+            args.last().and_then(|last| {
+                let query = crate::lower::controller_to_library::rewrites::route_helper_query_splat_value(last);
+                (!std::ptr::eq(query, last)).then(|| {
+                    (query.clone(), crate::lower::controller_to_library::rewrites::route_helper_query_splat_anchor(last).cloned())
+                })
+            })
         }
         _ => None,
     };
-    if let Some(query) = params_query {
+    if let Some((query, anchor)) = params_query {
         let span = expr.span;
         let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
         let ExprNode::Send { recv, method, mut args, block, parenthesized } = node else {
@@ -6474,26 +6484,7 @@ fn rewrite_helper_calls(
         };
         args.pop();
         let call = Expr::new(span, ExprNode::Send { recv, method, args, block, parenthesized });
-        let suffix = Expr::new(
-            span,
-            ExprNode::Send {
-                recv: Some(Expr::new(
-                    span,
-                    ExprNode::Const { path: vec![Symbol::from("RouteHelpers")] },
-                )),
-                method: Symbol::from("query_suffix"),
-                args: vec![query],
-                block: None,
-                parenthesized: true,
-            },
-        );
-        *expr.node = ExprNode::Send {
-            recv: Some(call),
-            method: Symbol::from("+"),
-            args: vec![suffix],
-            block: None,
-            parenthesized: false,
-        };
+        *expr = crate::lower::controller_to_library::rewrites::query_suffix_after(call, query, anchor, span);
         expr.ty = Some(crate::ty::Ty::Str);
     }
 
@@ -6937,31 +6928,56 @@ fn url_for_options_of(stem: &str, mut args: Vec<Expr>, owner: Option<Expr>) -> E
     if let Some(last) = args.last_mut()
         && let ExprNode::Hash { entries, kwargs: true } = &mut *last.node
     {
-        for key in ["protocol", "port"] {
-            if let Some(i) = entries.iter().position(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key)) {
-                taken.push(entries.remove(i));
-            }
-        }
+        let is_url_key = |k: &Expr| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "host" | "protocol" | "port"));
+        let (url, rest): (Vec<(Expr, Expr)>, Vec<(Expr, Expr)>) = std::mem::take(entries).into_iter().partition(|(k, _)| is_url_key(k));
+        taken = url;
+        *entries = rest;
         if entries.is_empty() {
             args.pop();
         }
     }
-    let path_call = synth(ExprNode::Send {
+    // Not left on the path helper: a `params:` splat (with its `anchor:`) is the query and the fragment, which the
+    // generated helper takes no parameter for.
+    let splat = args.last().and_then(|last| {
+        let query = crate::lower::controller_to_library::rewrites::route_helper_query_splat_value(last);
+        (!std::ptr::eq(query, last))
+            .then(|| (query.clone(), crate::lower::controller_to_library::rewrites::route_helper_query_splat_anchor(last).cloned()))
+    });
+    if splat.is_some() {
+        args.pop();
+    }
+    let mut path_call = synth(ExprNode::Send {
         recv: Some(synth(ExprNode::Const { path: vec![Symbol::from("RouteHelpers")] })),
         method: Symbol::from(format!("{stem}_path")),
         args,
         block: None,
         parenthesized: true,
     });
+    if let Some((query, anchor)) = splat {
+        let span = path_call.span;
+        path_call = crate::lower::controller_to_library::rewrites::query_suffix_after(path_call, query, anchor, span);
+        path_call.ty = Some(crate::ty::Ty::Str);
+    }
     let mut options = synth(ExprNode::Send { recv: owner, method: Symbol::from("default_url_options"), args: vec![], block: None, parenthesized: false });
-    if !taken.is_empty() {
-        options = synth(ExprNode::Send {
-            recv: Some(options),
-            method: Symbol::from("merge"),
-            args: vec![synth(ExprNode::Hash { entries: taken, kwargs: false })],
-            block: None,
-            parenthesized: true,
-        });
+    // A value read off a Hash (`options[:host]`) is nil where the Hash has none, and Rails' `url_for` then keeps
+    // `default_url_options`'; a nil written at the call (`port: nil`) clears the default, so only the reads compact.
+    let read_off = |v: &Expr| matches!(&*v.node, ExprNode::Send { recv: Some(_), method, args, .. }
+        if method.as_str() == "[]" && matches!(args.as_slice(), [k] if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } })));
+    let merge = |options: Expr, given: Expr| synth(ExprNode::Send {
+        recv: Some(options),
+        method: Symbol::from("merge"),
+        args: vec![given],
+        block: None,
+        parenthesized: true,
+    });
+    // Not grouped into one written and one read Hash: each value is evaluated where the call wrote it.
+    for entry in taken {
+        let read = read_off(&entry.1);
+        let mut given = synth(ExprNode::Hash { entries: vec![entry], kwargs: false });
+        if read {
+            given = synth(ExprNode::Send { recv: Some(given), method: Symbol::from("compact"), args: vec![], block: None, parenthesized: false });
+        }
+        options = merge(options, given);
     }
     let mut call = synth(ExprNode::Send {
         recv: Some(synth(ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] })),
@@ -8985,8 +9001,9 @@ fn is_parse_db_time_body(body: &Expr) -> bool {
 /// non-nilable fields — but on the Ruby tree that turns NULL into 0/""
 /// and breaks Rails semantics: `group_by(&:invited_by_user_id)[nil]`
 /// finds no root users (the /u tree renders empty), `banned_at?` is
-/// true for everyone. For NULLABLE, non-primary-key columns, rewrite
-/// the slot assign to `row["col"].nil? ? nil : <original coercion>`.
+/// true for everyone. For NULLABLE columns, and the primary key a
+/// `select` may leave out, rewrite the slot assign to
+/// `row["col"].nil? ? nil : <original coercion>`.
 ///
 /// The fk 0-sentinel convention stays (belongs_to writers store 0 for
 /// nil); readers' `@fk == 0` guards are WIDENED to `@fk.nil? || @fk ==
@@ -9004,16 +9021,19 @@ pub(crate) fn apply_hydration_nil_lowering(lcs: &mut [LibraryClass], app: &App) 
             .filter(|c| c.nullable && !c.primary_key && c.name.as_str() != "id")
             .map(|c| c.name.clone())
             .collect();
-        if nullable.is_empty() {
-            continue;
-        }
+        // Not the 0 sentinel for a primary key a `select` left out: Rails answers nil there.
+        let mut read_nil = nullable.clone();
+        read_nil.extend(table.columns.iter().filter(|c| c.primary_key || c.name.as_str() == "id").map(|c| c.name.clone()));
         let row_id = ClassId(Symbol::from(format!("{}Row", model.name.0.as_str())));
         if let Some(row_lc) = lcs.iter_mut().find(|lc| lc.name == row_id) {
             for m in &mut row_lc.methods {
                 if m.name.as_str() == "from_raw" {
-                    nil_guard_from_raw_slots(&mut m.body, &nullable);
+                    nil_guard_from_raw_slots(&mut m.body, &read_nil);
                 }
             }
+        }
+        if nullable.is_empty() {
+            continue;
         }
         let nullable_fks: BTreeSet<Symbol> = nullable
             .iter()
@@ -11333,21 +11353,10 @@ fn emit_library_class_decl_inner(
             .filter(|call| !is_preserved_external_include(call) && !in_body(call))
             .collect()
     } else {
-        let mut picked = app_extension_calls(lc, app, classes);
-        picked.extend(gem_include_macro_calls(lc));
-        // A call of a class method an ancestor of the program's defines (a Concern's `class_methods` its parent took):
-        // Ruby runs it as the body loads, and the method is in this tree. Not the class's own, written after the call here.
-        picked.extend(lc.unknown_calls.iter().filter(|call| inherited_class_method_call(app, classes, lc, call)));
-        // Source order, each call once: `span_method` prepends its wrapper,
-        // and an app macro written after it may read the ancestors.
-        let own: Vec<&Expr> =
-            lc.unknown_calls.iter().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect();
-        let mut replayed = own.clone();
-        replayed.retain(|call| !in_body(call));
-        for call in dropped_class_body_calls(lc, app, classes, &constant_calls, ordered_body, &replayed_in_place) {
+        for call in &dropped {
             report_dropped_class_body_call(lc, call);
         }
-        replayed
+        replayed_class_body_calls(lc, app, classes).into_iter().filter(|call| !in_body(call)).collect()
     };
     for call in &replayed {
         nested.borrow_mut().write_expr(&mut s, depth, lc, call);
@@ -12145,6 +12154,26 @@ fn replays_foreign_class_body(lc: &LibraryClass, app: &App, classes: &[LibraryCl
     })
 }
 
+/// The class-body calls of `lc` that the Ruby emit writes back, in source order (`span_method` prepends its wrapper,
+/// and an app macro written after it may read the ancestors): an app module's `extend` and the calls to its methods, a
+/// gem `include`'s macros, and a call of a class method an ancestor of the program's defines (a Concern's
+/// `class_methods` its parent took), which Ruby runs as the body loads. Not the class's own, written after the call.
+/// `check` asks it too (`unclaimed::subclasses`), so the two agree on what is dropped.
+pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, classes: &'a [LibraryClass]) -> Vec<&'a Expr> {
+    let mut picked = app_extension_calls(lc, app, classes);
+    picked.extend(gem_include_macro_calls(lc));
+    picked.extend(lc.unknown_calls.iter().filter(|call| inherited_class_method_call(app, classes, lc, call)));
+    lc.unknown_calls.iter().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect()
+}
+
+/// A class-body call of `lc` that isn't written back but that a pass models, so it isn't dropped.
+pub(crate) fn models_class_body_call(app: &App, lc: &LibraryClass, call: &Expr) -> bool {
+    is_preserved_external_include(call)
+        || crate::lower::job_payload::modelled_class_body_call(app, lc, call)
+        || crate::lower::sti_scope::models_class_body_setting(app, lc, call)
+        || crate::ingest::inherited_alias::carried_by_copy(lc, call)
+}
+
 /// The class-body calls of a class whose body this tree already models
 /// (one `replays_foreign_class_body` says is not a gem's — the caller
 /// only reaches this function in that `else` branch) that only the
@@ -12336,22 +12365,11 @@ fn dropped_class_body_calls<'a>(
         constant_calls.iter().any(|kept| std::ptr::eq(*kept, call))
             || (ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, call)))
     };
-    let mut picked = app_extension_calls(lc, app, classes);
-    picked.extend(gem_include_macro_calls(lc));
-    picked.extend(lc.unknown_calls.iter().filter(|call| inherited_class_method_call(app, classes, lc, call)));
-    // A payload job's `queue_as`, `discard_on
-    // ActiveJob::DeserializationError` and, under `:sidekiq`, its
-    // literal handlers and `sidekiq_options` are not dropped: the
-    // plan carries them (`lower::job_payload`).
+    let replayed = replayed_class_body_calls(lc, app, classes);
     lc.unknown_calls
         .iter()
         .filter(|call| {
-            !in_body(*call)
-                && !picked.iter().any(|p| std::ptr::eq(*p, *call))
-                && !is_preserved_external_include(call)
-                && !crate::lower::job_payload::modelled_class_body_call(app, lc, call)
-                && !crate::lower::sti_scope::models_class_body_setting(app, lc, call)
-                && !crate::ingest::inherited_alias::carried_by_copy(lc, call)
+            !in_body(*call) && !replayed.iter().any(|p| std::ptr::eq(*p, *call)) && !models_class_body_call(app, lc, call)
         })
         .collect()
 }
@@ -13573,6 +13591,9 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 && m.name.as_str().strip_suffix('=').is_some_and(|c| held.iter().any(|h| h.as_str() == c))
         };
         for m in &mut lc.methods {
+            if m.receiver == MethodReceiver::Instance {
+                cast_stored_defaults(&mut m.body, &casts);
+            }
             if m.receiver != MethodReceiver::Instance || (m.kind != crate::dialect::AccessorKind::AttributeWriter && !held_writer(m)) {
                 if !checked.is_empty() {
                     read_raw_in_numericality_checks(&mut m.body, &checked);
@@ -13581,11 +13602,20 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 continue;
             }
             let name = m.name.as_str();
+            // Not the writer's name alone: a cloned model's writer body moves to `__unshared<i>_<col>_3d`
+            // (`clone_share`), and the cast belongs there.
             let col = name
                 .strip_prefix("_write_")
                 .and_then(|n| n.strip_suffix("_raw"))
                 .or_else(|| name.strip_suffix('='))
-                .map(Symbol::from);
+                .map(Symbol::from)
+                .or_else(|| {
+                    // The name's stem is escaped (`café=` moves to `…caf_e9_3d`): matched against each cast's name
+                    // escaped the same way. Not a column a numericality check reads raw: its raw input is the writer's
+                    // own, which a moved body would keep on one clone peer only.
+                    let rest = name.strip_prefix("__unshared")?.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix('_')?;
+                    casts.keys().find(|c| !checked.contains(*c) && format!("{}_3d", escaped_method_stem(c.as_str())) == rest).cloned()
+                });
             let Some(col) = col else { continue };
             let Some(cast) = casts.get(&col) else { continue };
             let [param] = m.params.as_slice() else { continue };
@@ -14008,6 +14038,34 @@ fn forget_raw_on_internal_writes(e: &mut Expr, checked: &BTreeSet<Symbol>) {
     *e = sp_expr(ExprNode::Seq { exprs: vec![forget, write] });
 }
 
+/// A method name as `clone_share` spells it inside `__unshared<i>_…`: ASCII letters, digits and `_` kept, any other
+/// character `_<hex>`.
+fn escaped_method_stem(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c.to_string() } else { format!("_{:x}", c as u32) }).collect()
+}
+
+/// `@col = self.class.__default_col` — a default set on the storage beside the model's own writer
+/// (`markers::push_attribute_api_methods`) — cast as the attribute's writer casts an assigned value.
+fn cast_stored_defaults(e: &mut Expr, casts: &HashMap<Symbol, &'static str>) {
+    if let ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, value } = &mut *e.node
+        && let Some(cast) = casts.get(name)
+        && matches!(&*value.node, ExprNode::Send { recv: Some(recv), method, .. }
+            if method.as_str() == format!("__default_{}", name.as_str())
+                && matches!(&*recv.node, ExprNode::Send { recv: Some(r), method: class, .. } if class.as_str() == "class" && matches!(&*r.node, ExprNode::SelfRef)))
+    {
+        let read = std::mem::replace(value, sp_expr(ExprNode::Lit { value: Literal::Nil }));
+        *value = sp_expr(ExprNode::Send {
+            recv: Some(sp_expr(ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+            method: Symbol::from(*cast),
+            args: vec![read],
+            block: None,
+            parenthesized: true,
+        });
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| cast_stored_defaults(c, casts));
+}
+
 /// Replace each read of `param` in `e` with `ActiveSupport.<cast>(param)`.
 fn cast_param_reads(e: &mut Expr, param: &Symbol, cast: &str) {
     if matches!(&*e.node, ExprNode::Var { name, .. } if name == param) {
@@ -14275,15 +14333,16 @@ enum PreloadKind {
     /// reader, as Rails' `Preloader` reads `_read_attribute(foreign_key)`
     /// past a method the model defines under the column's name.
     BelongsTo { fk: String, target: String, table: String, key_list: &'static str },
-    /// (fk column on the target, target class)
-    HasMany { fk: String, owner_key: String, target: String },
+    /// (fk column on the target, target class, `direct_select`: the
+    /// target's table and key helper when the batch can write its SELECT)
+    HasMany { fk: String, owner_key: String, target: String, direct: Option<String> },
     /// `has_one` — same FK-on-target batch as has_many, installing one
     /// record (or nil) per owner through the single-record preload setter.
-    HasOne { fk: String, owner_key: String, target: String },
+    HasOne { fk: String, owner_key: String, target: String, direct: Option<String> },
     /// Batched form of the through-reader join:
     /// `SELECT <t>.*, <thr>.<thr_fk> AS __src FROM <t> JOIN <thr> ON
     /// <thr>.<src_fk> = <t>.id WHERE <thr>.<thr_fk> IN (...)`.
-    Through { target: String, join: String, group_col: String, order: Option<String>, string_key: bool },
+    Through { target: String, table: String, join: String, group_col: String, order: Option<String>, string_key: bool },
     /// A through loaded hop first (`through_hop_preload_kind`): the owner's
     /// `hop` batch, then `hop_model`'s `source` batch over the hop records,
     /// or, when `apart` is `(target column, hop record's key read)`, one
@@ -14313,8 +14372,9 @@ enum PreloadKind {
     /// asking again.
     AttachedMany { attr: String, owner: String, string_key: bool },
     /// `has_rich_text :<attr>`: one `IN` over `action_text_rich_texts`,
-    /// installed through the owner's load-once setter.
-    RichText { attr: String, owner: String },
+    /// installed through the owner's load-once setter (`direct` as for
+    /// has_many, keyed by the owner's id).
+    RichText { attr: String, owner: String, direct: Option<String> },
     /// `has_markdown :<attr>`: one `IN` over `action_text_markdowns`,
     /// installed through the owner's load-once setter.
     PlainText { attr: String, owner: String },
@@ -14335,8 +14395,10 @@ fn touches_default_scoped(model: &crate::dialect::Model, assoc: &crate::dialect:
         }
         _ => return false,
     };
-    // A direct has_many / has_one batch loads through
-    // `Relation.new(<target>)`, which applies the scope itself.
+    // A direct has_many / has_one batch writes its own SELECT only when
+    // `Relation.new(<target>)` would add no condition, and loads through
+    // that Relation, which applies the scope itself, when a default scope
+    // applies (`batch_load`).
     let Some(thr) = through else {
         return matches!(assoc, Association::BelongsTo { .. }) && scoped(target);
     };
@@ -14380,7 +14442,7 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
             Some(PreloadKind::BelongsTo {
                 fk: foreign_key.as_str().to_string(),
                 target: target.0.as_str().to_string(),
-                table: target_model.table.0.as_str().to_string(),
+                table: table_literal(app, target),
                 key_list: if string_key { "escape_string_list" } else { "escape_int_list" },
             })
         }
@@ -14392,6 +14454,7 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
                 fk: foreign_key.as_str().to_string(),
                 owner_key: assoc.owner_key().as_str().to_string(),
                 target: target.0.as_str().to_string(),
+                direct: direct_select(app, model, assoc.owner_key().as_str(), target, foreign_key.as_str()),
             })
         }
         // Same restriction as has_many: FK-only batch. Scoped or
@@ -14402,10 +14465,108 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
                 fk: foreign_key.as_str().to_string(),
                 owner_key: assoc.owner_key().as_str().to_string(),
                 target: target.0.as_str().to_string(),
+                direct: direct_select(app, model, assoc.owner_key().as_str(), target, foreign_key.as_str()),
             })
         }
         _ => None,
     }
+}
+
+/// The target's table, when a batch keyed by its owners' integer ids can
+/// write its own SELECT (`batch_load`). `None` keeps the Relation: an
+/// owner key other than `id`, whose column type the batch does not know,
+/// a uuid / string id, or a foreign key that is a `serialize … coder:`
+/// column, whose coder dumps each id before the Relation compares it, as
+/// Rails' serialized type does: the ids as they are would match no row.
+/// (An enum key needs no such test: Rails writes an id that names no label
+/// as it is, `EnumType#serialize`, as this SELECT does.) Spelled as
+/// the Relation spells it (`_table_sql`: an SQL keyword such as `values`
+/// quoted), with its double quotes escaped for the Ruby string literal the
+/// SELECT is written in.
+fn direct_select(app: &App, owner: &crate::dialect::Model, owner_key: &str, target: &ClassId, fk: &str) -> Option<String> {
+    if owner_key != "id" || string_primary_key(app, owner) {
+        return None;
+    }
+    let target_model = app.models.iter().find(|m| &m.name == target)?;
+    if crate::lower::serialize::coded_serialize_decls(target_model).iter().any(|d| d.column.as_str() == fk) {
+        return None;
+    }
+    Some(table_literal(app, target))
+}
+
+/// A class's table as the Relation spells it (`_table_sql`: the model's own
+/// table, an SQL keyword such as `values` quoted), with its double quotes
+/// escaped for the Ruby string literal a batch's SQL is written in. A class
+/// that is not an app model keeps the conventional name.
+fn table_literal(app: &App, class: &ClassId) -> String {
+    let table = app
+        .models
+        .iter()
+        .find(|m| &m.name == class)
+        .map_or_else(|| crate::naming::pluralize_snake(class.0.as_str()), |m| m.table.0.as_str().to_string());
+    crate::naming::sql_ident(&table).replace('"', "\\\"")
+}
+
+/// A has_many / has_one batch's load: the target's rows whose `fk` is one
+/// of the owners' ids.
+fn fk_batch_load(target: &str, fk: &str, table: Option<&String>) -> String {
+    let sql_where = table.map(|table| (table.as_str(), format!("{table}.\\\"{fk}\\\" IN (\" + Db.escape_int_list(keys) + \")")));
+    batch_load(target, &format!("{fk}: ids"), sql_where.as_ref().map(|(t, w)| (*t, w.as_str())))
+}
+
+/// The rich-text batch's load: the rows for one owner class and attribute
+/// name. Its SELECT writes the owner's class and the name as the
+/// Relation's hash condition does, each marked by `Relation.marked_literal`
+/// (the mark of `Relation#bind_literal`) for the adapter to bind, and the
+/// ids inline, as an IN list is.
+fn rich_text_batch_load(owner: &str, attr: &str, table: Option<&String>) -> String {
+    let hash = format!("record_type: \"{owner}\", name: \"{attr}\", record_id: ids");
+    let sql_where = table.map(|table| {
+        (
+            table.as_str(),
+            format!(
+                "{table}.\\\"record_type\\\" = \" + ActiveRecord::Relation.marked_literal(\"{owner}\") + \" \
+                 AND {table}.\\\"name\\\" = \" + ActiveRecord::Relation.marked_literal(\"{attr}\") + \" \
+                 AND {table}.\\\"record_id\\\" IN (\" + Db.escape_int_list(keys) + \")"
+            ),
+        )
+    });
+    batch_load("ActionText::RichText", &hash, sql_where.as_ref().map(|(t, w)| (*t, w.as_str())))
+}
+
+/// A batch's load of its target's rows into `loaded`: through
+/// `Relation.new(<target>).where(<hash>)`, or, when `direct` gives the
+/// table and the body of a Ruby string literal for the WHERE clause, its
+/// own SELECT of the target's columns, as the belongs_to batch writes.
+/// The SELECT runs only when that Relation would start with no condition
+/// of its own (`Relation#initialize`): no default scope and no `scoping`
+/// of the target on this thread (`_read_through_relation?`, the test the
+/// class-level reads make), and no STI type list. It then reads the
+/// Relation's rows without building one per batch. Today only an STI
+/// subclass lowered as a library class answers a type list, and no batch
+/// loads one (`lower::sti_bases`); the test keeps the batch the
+/// Relation's should a model answer one.
+///
+/// The SELECT lists the owners' keys in `keys`, the ids without the nil
+/// of an owner that has no id yet: `Db.escape_int_list` would write that
+/// nil as 0 and read the rows whose key is 0. With no key left the SELECT
+/// is not sent, as Rails' preloader skips an owner without a key.
+fn batch_load(target: &str, hash: &str, direct: Option<(&str, &str)>) -> String {
+    let relation = format!("ActiveRecord::Relation.new({target}).where({hash}).to_a");
+    let Some((table, sql_where)) = direct else {
+        return format!("    loaded = {relation}");
+    };
+    format!(
+        "    if !{target}._read_through_relation? && {target}._sti_type_names.empty?\n      \
+         keys = []\n      \
+         ids.each do |key|\n        \
+         keys << key unless key.nil?\n      \
+         end\n      \
+         if keys.length > 0\n        \
+         loaded = {target}._hydrate_all(\"SELECT \" + {target}._columns_sql + \" FROM {table} WHERE ({sql_where})\")\n      \
+         end\n    \
+         else\n      loaded = {relation}\n    end"
+    )
 }
 
 /// Rails' through preloader (`Preloader::ThroughAssociation`) for a
@@ -14500,7 +14661,6 @@ fn through_hop_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialec
 /// resolving each against the app model registry and its table metadata.
 fn preload_targets(model: &crate::dialect::Model, app: &App) -> Vec<(String, PreloadKind)> {
     use crate::dialect::Association;
-    use crate::naming::pluralize_snake;
 
     let model_exists = |id: &ClassId| app.models.iter().any(|m| &m.name == id);
     // The owner's own key is a uuid / string: the batches keyed by it
@@ -14553,13 +14713,14 @@ fn preload_targets(model: &crate::dialect::Model, app: &App) -> Vec<(String, Pre
                 else {
                     continue;
                 };
-                let thr_table = pluralize_snake(thr_target.0.as_str());
-                let target_table = pluralize_snake(target.0.as_str());
+                let thr_table = table_literal(app, thr_target);
+                let target_table = table_literal(app, target);
                 let owner_type = through_owner_type_predicate(&thr_table, as_interface, &model.name);
                 out.push((
                     name.as_str().to_string(),
                     PreloadKind::Through {
                         target: target.0.as_str().to_string(),
+                        table: target_table.clone(),
                         join: format!(
                             "INNER JOIN {thr_table} ON {thr_table}.{src_fk} = {target_table}.id{owner_type}"
                         ),
@@ -14603,6 +14764,7 @@ fn preload_targets(model: &crate::dialect::Model, app: &App) -> Vec<(String, Pre
                 PreloadKind::RichText {
                     attr: attr.as_str().to_string(),
                     owner: model.name.0.as_str().to_string(),
+                    direct: direct_select(app, model, "id", &crate::lower::rich_text::record_class(), "record_id"),
                 },
             ));
         }
@@ -14703,19 +14865,28 @@ end
 "#
                 );
             }
-            PreloadKind::HasMany { fk, owner_key, target } => {
-                let collect_keys = collect_owner_keys(owner_key);
+            // An owner whose association is already loaded keeps it and is
+            // not asked for (Rails' preloader: `associate_records_to_owner`
+            // returns for a loaded owner, and its key is left out of the
+            // query); its records are still answered for the next level, as
+            // Rails answers `already_loaded_records`. As the belongs_to
+            // batch above does.
+            PreloadKind::HasMany { fk, owner_key, target, direct } => {
+                let collect_keys = collect_owner_keys(owner_key).replace('\n', "\n  ");
+                let load = fk_batch_load(target, fk, direct.as_ref());
                 let _ = write!(
                     src,
                     r#"
 def self._preload_batch_{name}(records)
   ids = []
   records.each do |r|
-{collect_keys}
+    unless r.{name}_loaded?
+  {collect_keys}
+    end
   end
   loaded = []
   if ids.length > 0
-    loaded = ActiveRecord::Relation.new({target}).where({fk}: ids).to_a
+{load}
   end
   grouped = {{}}
   loaded.each do |rec|
@@ -14724,34 +14895,48 @@ def self._preload_batch_{name}(records)
     grouped[k] << rec
   end
   records.each do |r|
-    r._preload_{name}(grouped[r.{owner_key}] || [])
+    if r.{name}_loaded?
+      r.{name}_target.each do |held|
+        loaded << held
+      end
+    else
+      r._preload_{name}(grouped[r.{owner_key}] || [])
+    end
   end
   loaded
 end
 "#
                 );
             }
-            PreloadKind::HasOne { fk, owner_key, target } => {
-                let collect_keys = collect_owner_keys(owner_key);
+            PreloadKind::HasOne { fk, owner_key, target, direct } => {
+                let collect_keys = collect_owner_keys(owner_key).replace('\n', "\n  ");
+                let load = fk_batch_load(target, fk, direct.as_ref());
                 let _ = write!(
                     src,
                     r#"
 def self._preload_batch_{name}(records)
   ids = []
   records.each do |r|
-{collect_keys}
+    unless r.{name}_loaded?
+  {collect_keys}
+    end
   end
   by_id = {{}}
   loaded = []
   if ids.length > 0
-    loaded = ActiveRecord::Relation.new({target}).where({fk}: ids).to_a
+{load}
   end
   loaded.each do |rec|
     k = rec.{fk}
     by_id[k] = rec if by_id[k].nil?
   end
   records.each do |r|
-    r._preload_{name}(by_id[r.{owner_key}])
+    if r.{name}_loaded?
+      held = r.{name}
+      loaded << held unless held.nil?
+    else
+      r._preload_{name}(by_id[r.{owner_key}])
+    end
   end
   loaded
 end
@@ -14867,9 +15052,8 @@ end
 "#
                 );
             }
-            PreloadKind::Through { target, join, group_col, order, string_key } => {
+            PreloadKind::Through { target, table, join, group_col, order, string_key } => {
                 let (key_list, to_key) = key_helpers(*string_key);
-                let table = crate::naming::pluralize_snake(target.as_str());
                 let order_sql = match order {
                     Some(o) => format!(" ORDER BY {o}"),
                     None => String::new(),
@@ -14880,7 +15064,7 @@ end
 def self._preload_batch_{name}(records)
   ids = []
   records.each do |r|
-    ids << r.id
+    ids << r.id unless r.{name}_loaded?
   end
   grouped = {{}}
   loaded = []
@@ -14895,7 +15079,13 @@ def self._preload_batch_{name}(records)
     end
   end
   records.each do |r|
-    r._preload_{name}(grouped[r.id] || [])
+    if r.{name}_loaded?
+      r.{name}_target.each do |held|
+        loaded << held
+      end
+    else
+      r._preload_{name}(grouped[r.id] || [])
+    end
   end
   loaded
 end
@@ -14909,6 +15099,10 @@ end
             // this query and the proxy's own cannot disagree about the
             // row shape; two typed hashes (attachment id, blob) rather
             // than one hash of rows so every value keeps its own type.
+            // What every proxy of the batch is given but its record's id
+            // is built once: the variants before the loop (Rails builds
+            // them once, on the attachment's reflection), the two names
+            // as frozen literals. Per record, the proxy alone.
             PreloadKind::Attached { attr, owner, variations, string_key } => {
                 let (key_list, to_key) = key_helpers(*string_key);
                 let _ = write!(
@@ -14928,8 +15122,9 @@ def self._preload_batch_{name}(records)
       blobs[rid] = ActiveStorage::Blob.from_row(row)
     end
   end
+  variants = {variations}
   records.each do |r|
-    att = ActiveStorage::Attached.new("{owner}", r.id, "{attr}", {variations})
+    att = ActiveStorage::Attached.new("{owner}".freeze, r.id, "{attr}".freeze, variants)
     found = att_ids[r.id]
     if found.nil?
       att._preload_row(0, nil)
@@ -14943,6 +15138,7 @@ end
 "#
                 );
             }
+            // The names frozen, as for one attachment above.
             PreloadKind::AttachedMany { attr, owner, string_key } => {
                 let (key_list, to_key) = key_helpers(*string_key);
                 let _ = write!(
@@ -14966,7 +15162,7 @@ def self._preload_batch_{name}(records)
     end
   end
   records.each do |r|
-    many = ActiveStorage::AttachedMany.new("{owner}", r.id, "{attr}")
+    many = ActiveStorage::AttachedMany.new("{owner}".freeze, r.id, "{attr}".freeze)
     found = rows_by[r.id]
     many._preload_rows(found.nil? ? [] : found)
     r._preload_{name}(many)
@@ -14979,25 +15175,31 @@ end
             // One IN over the rich-text table; a record with no row is
             // told so, which is the state the load-once reader must not
             // re-query.
-            PreloadKind::RichText { attr, owner } => {
+            PreloadKind::RichText { attr, owner, direct } => {
+                let load = rich_text_batch_load(owner, attr, direct.as_ref());
                 let _ = write!(
                     src,
                     r#"
 def self._preload_batch_{name}(records)
   ids = []
   records.each do |r|
-    ids << r.id
+    ids << r.id unless r.{name}_loaded?
   end
   by_id = {{}}
   loaded = []
   if ids.length > 0
-    loaded = ActiveRecord::Relation.new(ActionText::RichText).where(record_type: "{owner}", name: "{attr}", record_id: ids).to_a
+{load}
   end
   loaded.each do |rec|
     by_id[rec.record_id] = rec
   end
   records.each do |r|
-    r._preload_{name}(by_id[r.id])
+    if r.{name}_loaded?
+      held = r.{name}
+      loaded << held unless held.nil?
+    else
+      r._preload_{name}(by_id[r.id])
+    end
   end
   loaded
 end
@@ -15092,8 +15294,14 @@ end
     let mut joins = String::new();
     for (name, kind) in &targets {
         let (table, on) = match kind {
-            PreloadKind::BelongsTo { fk, table, .. } => (table.clone(), format!("{{t}}.id = {own}.{fk}")),
-            PreloadKind::HasOne { fk, owner_key, target } => {
+            // The target's own table, bare: the batch's `table` is spelled
+            // for the string literal its SELECT is written in
+            // (`table_literal`), and this JOIN is written through `{:?}`.
+            PreloadKind::BelongsTo { fk, target, .. } => {
+                let Some(t) = app.models.iter().find(|m| m.name.0.as_str() == target) else { continue };
+                (t.table.0.as_str().to_string(), format!("{{t}}.id = {own}.{fk}"))
+            }
+            PreloadKind::HasOne { fk, owner_key, target, .. } => {
                 let Some(t) = app.models.iter().find(|m| m.name.0.as_str() == target) else { continue };
                 (t.table.0.as_str().to_string(), format!("{{t}}.{fk} = {own}.{owner_key}"))
             }

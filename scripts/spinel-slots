@@ -1,0 +1,28 @@
+#!/bin/sh
+# Not a limit in each caller: tests, bundle workers and spinel's own split each took every core, and twenty cc1 of up to 4 GB filled a 16 GB runner.
+set -eu
+
+real=${SPINEL_SLOTS_REAL:?SPINEL_SLOTS_REAL names the compiler}
+slots=${SPINEL_SLOTS:-1}
+dir=${SPINEL_SLOTS_DIR:-${TMPDIR:-/tmp}/spinel-slots}
+mkdir -p "$dir"
+case "${1:-}" in
+  # Not behind a slot: `spin` reads the compiler's version before each build, and that compiles nothing.
+  --version|-v) exec "$real" "$@" ;;
+esac
+
+while :; do
+  i=0
+  while [ "$i" -lt "$slots" ]; do
+    exec 9>"$dir/$i"
+    if flock -n 9; then
+      # Not closed before exec: the compiler inherits fd 9, so the slot stays held until it exits. Not split: one slot is one cc1.
+      # Not before "$@": the last -O spinel reads wins, and a caller's own flags would undo the job's.
+      # shellcheck disable=SC2086
+      exec "$real" --jobs=1 "$@" ${SPINEL_SLOTS_FLAGS:-}
+    fi
+    exec 9>&-
+    i=$((i + 1))
+  done
+  sleep 1
+done

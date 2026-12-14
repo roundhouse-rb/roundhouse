@@ -229,6 +229,59 @@ end
     );
 }
 
+/// The production connection answers as Rails' SQLite adapter configures its own
+/// (`DEFAULT_PRAGMAS`): WAL journal, `synchronous` NORMAL. SQLite's defaults (a
+/// rollback journal, FULL; exqlite's build changes neither) cost every committed
+/// write an fsync of the database and one of its journal.
+#[test]
+#[ignore]
+fn real_blog_production_db_opens_in_wal_with_synchronous_normal() {
+    let _g = mix_guard();
+    let (emitted, errors) =
+        emit_and_run::real_blog().emit(roundhouse::project::BuildTarget::Elixir);
+    assert!(errors.is_empty(), "{errors:?}");
+    std::fs::write(emitted.join("test/pragma_probe_test.exs"), r#"
+defmodule PragmaProbeTest do
+  use ExUnit.Case, async: false
+
+  test "the production connection uses WAL and synchronous NORMAL" do
+    path = Path.join(File.cwd!(), "storage/pragma_probe.sqlite3")
+    File.mkdir_p!(Path.dirname(path))
+    for suffix <- ["", "-wal", "-shm", "-journal"], do: File.rm(path <> suffix)
+    # The file a server boots on: it exists already, in the rollback journal, with its tables (so the
+    # opener skips the schema), and the opener alone can turn it to WAL.
+    {:ok, seed} = Exqlite.Sqlite3.open(path)
+    :ok = Exqlite.Sqlite3.execute(seed, "CREATE TABLE seeded (id INTEGER PRIMARY KEY)")
+    :ok = Exqlite.Sqlite3.close(seed)
+    :ok = Roundhouse.Db.open_production_db(path, "")
+    conn = :persistent_term.get({Roundhouse.Db, :conn})
+
+    pragma = fn sql ->
+      {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, sql)
+      {:row, [value]} = Exqlite.Sqlite3.step(conn, stmt)
+      :ok = Exqlite.Sqlite3.release(conn, stmt)
+      value
+    end
+
+    assert {pragma.("PRAGMA journal_mode"), pragma.("PRAGMA synchronous")} == {"wal", 1}
+  end
+end
+"#).expect("write probe");
+    mix_deps_get(&emitted);
+    let output = Command::new("mix")
+        .args(["test", "test/pragma_probe_test.exs"])
+        .current_dir(&*emitted)
+        .env("MIX_HOME", emitted.join(".mix"))
+        .output()
+        .expect("run mix test");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 #[ignore]
 fn real_blog_record_slice_runs() {

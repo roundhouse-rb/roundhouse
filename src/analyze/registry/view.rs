@@ -145,6 +145,7 @@ pub(in crate::analyze) fn register(
         "javascript_importmap_tags", "javascript_tag",
         "stylesheet_pack_tag", "javascript_pack_tag", "csrf_meta_tags",
         "csrf_meta_tag", "csp_meta_tag", "auto_discovery_link_tag",
+        "turbo_refresh_method_tag", "turbo_refresh_scroll_tag",
         "preload_link_tag", "action_cable_meta_tag",
         "content_security_policy_nonce",
         // text / number formatting

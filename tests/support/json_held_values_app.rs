@@ -21,7 +21,7 @@ pub fn app(store: bool) -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/note.rb", &format!("class Note < ApplicationRecord\n{declare}end\n"))
-        .write("app/models/probe.rb", &format!(r##"module Probe
+        .write("app/models/json_held_values_probe.rb", &format!(r##"module JsonHeldValuesProbe
   def self.check(label, ok)
     raise "#{{label}} differs from Rails" unless ok
   end
@@ -63,4 +63,4 @@ end
 "##)
 }
 
-pub const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
+pub const SCRIPT: &str = "JsonHeldValuesProbe.run\nputs \"probe passed\"\n";

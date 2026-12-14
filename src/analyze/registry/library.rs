@@ -243,7 +243,12 @@ pub(in crate::analyze) fn register(
                     let id = ClassId(Symbol::from("ActionMailer::Base"));
                     let cls = classes.entry(id).or_default();
                     // Not left unknown now that the class is: its class side is the runtime's too.
-                    for (m, ty) in methods.iter().filter(|(m, _)| matches!(m.as_str(), "deliveries" | "base_default_params" | "default")) {
+                    // The delivery settings an initializer reads or assigns (`ActionMailer::Base.delivery_method`).
+                    let settings = ["smtp_settings", "delivery_method", "perform_deliveries", "raise_delivery_errors"];
+                    for (m, ty) in methods.iter().filter(|(m, _)| {
+                        matches!(m.as_str(), "deliveries" | "base_default_params" | "default")
+                            || settings.iter().any(|s| m.as_str() == *s || m.as_str().strip_suffix('=') == Some(*s))
+                    }) {
                         cls.class_methods.entry(m.clone()).or_insert_with(|| ty.clone());
                     }
                 }

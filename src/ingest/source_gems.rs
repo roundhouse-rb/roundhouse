@@ -329,6 +329,12 @@ fn required_files<V: Vfs + ?Sized>(
                 pending.push((path, false));
             }
         }
+        // Not only literal features: a top-level `Dir.glob(pattern).each { |f| require f }` requires every file it lists.
+        for path in glob_required(vfs, &text, &file) {
+            if path.starts_with(&lib) {
+                pending.push((path, boot));
+            }
+        }
         for (relative, feature, autoloaded) in requires(&text) {
             let base = if relative { file.parent().unwrap().to_path_buf() } else { lib.clone() };
             let path = base.join(if feature.ends_with(".rb") { feature } else { format!("{feature}.rb") });
@@ -477,6 +483,27 @@ pub(super) fn path_of(node: &ruby_prism::Node<'_>, dir: &Path) -> Option<PathBuf
         return None;
     }
     Some(path_of(base, dir)?.join(rest))
+}
+
+fn glob_required<V: Vfs + ?Sized>(vfs: &V, text: &str, file: &Path) -> Vec<PathBuf> {
+    let list_dir = |dir: &Path| -> Vec<(String, bool)> {
+        vfs.read_dir(dir)
+            .map(|entries| entries.into_iter().filter_map(|e| Some((e.file_name()?.to_str()?.to_string(), vfs.is_dir(&e)))).collect())
+            .unwrap_or_default()
+    };
+    let parsed = ruby_prism::parse(text.as_bytes());
+    let path = file.display().to_string();
+    let mut locals = super::glob_autoload::Locals::default();
+    let mut out = Vec::new();
+    for statement in super::util::flatten_statements(parsed.node().as_program_node().map(|p| p.statements().as_node()).unwrap_or(parsed.node())) {
+        if locals.record(&statement, &path) {
+            continue;
+        }
+        if let Some(files) = super::glob_autoload::glob_requires(&statement, &path, &locals, &list_dir) {
+            out.extend(files.into_iter().map(PathBuf::from));
+        }
+    }
+    out
 }
 
 /// Each `require`, `require_relative` and top-level `autoload` a file makes:

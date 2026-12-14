@@ -309,6 +309,8 @@ const MIXINS_WITHOUT_CONSTRUCTOR_HOOK: &[(&str, bool)] = &[
     ("ActiveModel::Model", true),
     ("ActiveModel::Validations", false),
     ("ActiveModel::Attributes", true),
+    // Included into a model (campfire's `User`): its `class_methods` add finders, not `new`.
+    ("ActionText::Attachable", false),
     ("Sidekiq::Worker", false),
     ("Enumerable", false),
     ("Comparable", false),

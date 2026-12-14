@@ -539,7 +539,7 @@ jobs:
           python3 scripts/ci-resources.py --out "$RUNNER_TEMP/unit-build-resources/build" -- \
             python3 scripts/ci-unit-tests.py build \
               --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
-              --inventory "$RUNNER_TEMP/unit-tests/inventory.json" --shard-count 4
+              --inventory "$RUNNER_TEMP/unit-tests/inventory.json" --shard-count 5
       - name: Check documentation tests
         run: |
           python3 scripts/ci-resources.py --out "$RUNNER_TEMP/unit-build-resources/docs" -- \
@@ -578,9 +578,10 @@ jobs:
     strategy:
       # A failed partition must not cancel the remaining coverage.
       fail-fast: false
-      max-parallel: 4
+      # Not four: a four-way partition was cancelled at the 30-minute timeout on a slow runner with every test passed.
+      max-parallel: 5
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4]
     env:
       # Existing tests embed source and helper-binary paths at compile time.
       # Match the producer's checkout and extraction paths exactly.
@@ -609,6 +610,8 @@ jobs:
       - name: Install gems used by emitted Ruby and Campfire harness tests
         run: |
           gem install --no-document rails-html-sanitizer sqlite3 bcrypt rack ruby-vips markly faraday faraday-multipart faraday-retry retryable jwt rest-client elastic-apm webauthn
+          # net-smtp: the emitted ActionMailer's `:smtp` delivery (tests/emit_and_run/action_mailer_smtp.rs); a bundled gem the hosted Ruby leaves out.
+          gem install --no-document net-smtp
           # mocha: an emitted RSpec suite's rspec-mocks chains run through it (tests/emit_and_run/rspec_specs.rs).
           gem install --no-document mocha
           # The Rails the fixture locks (see generate-fixture), whole: the native Rails controls need
@@ -1090,6 +1093,11 @@ jobs:
       - name: Stage spinel binaries
         run: |
           chmod +x spinel-dist/spinel spinel-dist/spin spinel-dist/spinel_rbs_extract spinel-dist/spinel-cext-build
+          # One gate every compile passes, as `spin build` and the -O0 shim both run spinel-dist/spinel: slots of about 3.5 GB each, at most one per core.
+          mv spinel-dist/spinel spinel-dist/spinel-real
+          cp scripts/spinel-slots spinel-dist/spinel
+          slots=$(awk -v cores="$(nproc)" '/^MemTotal:/ { n = int($2 / 1024 / 1024 / 3.5); if (n < 1) n = 1; if (n > cores) n = cores; print n }' /proc/meminfo)
+          { echo "SPINEL_SLOTS_REAL=$PWD/spinel-dist/spinel-real"; echo "SPINEL_SLOTS=$slots"; echo "SPINEL_SLOTS_DIR=$RUNNER_TEMP/spinel-slots"; } >> "$GITHUB_ENV"
           echo "$PWD/spinel-dist" >> $GITHUB_PATH
       # Full runs select all native suites; targeted runs select their owners.
       # Continue after a failing suite without losing its failure status.
@@ -2090,9 +2098,14 @@ jobs:
         run: |
           chmod +x spinel-dist/spinel spinel-dist/spin spinel-dist/spinel_rbs_extract spinel-dist/spinel-cext-build
           echo "$PWD/spinel-dist" >> $GITHUB_PATH
-      # Not -O2, as in spinel-framework: these tests judge behavior. `spin build` finds the spinel beside it and keeps -O2.
+      # Not -O2, as in spinel-framework: these tests judge behavior. `spin build` runs spinel-dist/spinel, which takes -O0 from SPINEL_SLOTS_FLAGS.
       - name: Compile with spinel at -O0
         run: |
+          # One gate every compile passes, as `spin build` and the -O0 shim both run spinel-dist/spinel: slots of about 3.5 GB each, at most one per core.
+          mv spinel-dist/spinel spinel-dist/spinel-real
+          cp scripts/spinel-slots spinel-dist/spinel
+          slots=$(awk -v cores="$(nproc)" '/^MemTotal:/ { n = int($2 / 1024 / 1024 / 3.5); if (n < 1) n = 1; if (n > cores) n = cores; print n }' /proc/meminfo)
+          { echo "SPINEL_SLOTS_REAL=$PWD/spinel-dist/spinel-real"; echo "SPINEL_SLOTS=$slots"; echo "SPINEL_SLOTS_DIR=$RUNNER_TEMP/spinel-slots"; echo "SPINEL_SLOTS_FLAGS=-O0"; } >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/spinel-shim"
           printf '#!/bin/sh\nexec "%s" -O0 "$@"\n' "$PWD/spinel-dist/spinel" > "$RUNNER_TEMP/spinel-shim/spinel"
           chmod +x "$RUNNER_TEMP/spinel-shim/spinel"
@@ -2135,6 +2148,12 @@ jobs:
           RUST_MIN_STACK: "33554432"
         run: |
           test -x "$SPINEL_TOOLCHAIN_BIN"
+          # Into this step's own log, not a file: a runner that is shut down mid-step uploads nothing, and its live log is all that stays.
+          ( while sleep 30; do
+              echo "mem: $(free -m | awk 'NR==2{printf "used %d/%d MiB, available %d", $3, $2, $7} NR==3{printf ", swap used %d/%d", $3, $2}') load $(cut -d' ' -f1 /proc/loadavg) top: $(ps -eo rss=,comm= --sort=-rss | head -5 | awk '{printf "%s %dM; ", $2, $1/1024}')"
+            done ) &
+          mem_log=$!
+          trap 'kill "$mem_log" 2>/dev/null || true' EXIT
           # The tests, cases and units spinel-toolchain-plan collected once for every shard.
           mapfile -t all < "$RUNNER_TEMP/bundle-plan/tests.txt"
           start=$(date +%s)

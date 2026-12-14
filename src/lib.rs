@@ -74,6 +74,7 @@ pub mod profile;
 pub mod build_target;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project;
+pub mod ruby_core;
 /// Embedded Ruby sources for constant lookup on all targets, plus the
 /// full Ruby and Spinel emit trees on native targets.
 #[cfg(not(target_arch = "wasm32"))]

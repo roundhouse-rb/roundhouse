@@ -14,7 +14,6 @@
 
 use std::sync::OnceLock;
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 
@@ -51,25 +50,6 @@ pub fn status_sym_code(sym: &str) -> Option<u16> {
     status_table().iter().find(|(n, _)| n == sym).map(|(_, c)| *c)
 }
 
-pub fn apply_status_literal_lowering(app: &mut App) {
-    for controller in &mut app.controllers {
-        for item in &mut controller.body {
-            match item {
-                crate::dialect::ControllerBodyItem::Action { action, .. } => {
-                    rewrite(&mut action.body);
-                }
-                crate::dialect::ControllerBodyItem::Unknown { expr, .. } => rewrite(expr),
-                _ => {}
-            }
-        }
-    }
-    for class in &mut app.library_classes {
-        for m in &mut class.methods {
-            rewrite(&mut m.body);
-        }
-    }
-}
-
 fn int_to_sym(e: &mut Expr) {
     let ExprNode::Lit { value: Literal::Int { value } } = &*e.node else { return };
     let Ok(code) = u16::try_from(*value) else { return };
@@ -77,11 +57,6 @@ fn int_to_sym(e: &mut Expr) {
         *e.node = ExprNode::Lit { value: Literal::Sym { value: Symbol::from(sym) } };
         e.ty = None;
     }
-}
-
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {

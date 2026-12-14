@@ -552,6 +552,35 @@ fn resolves_uncached(
     })
 }
 
+/// Not read from `resolves`: it answers Ok for a call left to run time, which is the one `translate_any` may answer.
+pub(crate) fn lowers_to_translate_any(
+    catalog: &Catalog,
+    recv: Option<&Expr>,
+    method: &str,
+    args: &[Expr],
+    block: Option<&Expr>,
+    site: Site<'_>,
+) -> bool {
+    // Not false for a split key: the lowering rewrites each branch as its own call, and either may answer the value.
+    if let Some((_, then_args, else_args)) = split_key(args) {
+        return [then_args, else_args].iter().any(|a| lowers_to_translate_any(catalog, recv, method, a, block, site));
+    }
+    let site = site.for_receiver(recv);
+    if block.is_some() || site.in_view() {
+        return false;
+    }
+    let reason = match parse(recv, method, args, block, site) {
+        None => return false,
+        Some(Err(reason)) => reason,
+        Some(Ok(call)) if counted_by_rule(&call, catalog) => COUNT_BY_RULE.to_string(),
+        Some(Ok(call)) => match plans_ok_at(catalog, &call, false) {
+            Ok(()) => return false,
+            Err(reason) => reason,
+        },
+    };
+    runs_at_run_time(&reason, args, catalog) && runtime_key_may_name_a_value(catalog, args)
+}
+
 /// Whether a call refused for `reason` can be answered by
 /// `I18n.translate_runtime` instead, which reads the app's whole catalog
 /// as the gem does. Not one whose count may meet a locale's plural rule
@@ -1085,7 +1114,14 @@ fn rewrite_one(expr: &mut Expr, catalog: &Catalog, site: Site<'_>) {
             e
         };
         let (then_branch, else_branch) = (branch(then_args), branch(else_args));
-        *expr = typed(Expr::new(expr.span, ExprNode::If { cond, then_branch, else_branch }));
+        // Not a String whatever the branches: one lowered to `translate_any` answers the catalog's value.
+        let ty = match (&then_branch.ty, &else_branch.ty) {
+            (Some(a), Some(b)) if a == b => a.clone(),
+            _ => Ty::Untyped,
+        };
+        let mut joined = Expr::new(expr.span, ExprNode::If { cond, then_branch, else_branch });
+        joined.ty = Some(ty);
+        *expr = joined;
         return;
     }
     let runtime = |reason: &str, expr: &mut Expr| {
@@ -1277,8 +1313,36 @@ fn runtime_call(span: Span, args: &[Expr], catalog: &Catalog, site: Site<'_>) ->
     ]);
     raises.ty = Some(Ty::Bool);
     let flag = Expr { ty: Some(Ty::Bool), ..Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: in_view } }) };
-    let call = typed(const_send(span, "I18n", "translate_runtime", vec![args[0].clone(), options, lazy, flag, raises]));
+    // Not always a String: where the key may name an Array, a number or a boolean the catalog holds, I18n answers that.
+    let any = !in_view && runtime_key_may_name_a_value(catalog, args);
+    let method = if any { "translate_any" } else { "translate_runtime" };
+    let mut call = typed(const_send(span, "I18n", method, vec![args[0].clone(), options, lazy, flag, raises]));
+    if any {
+        call.ty = Some(Ty::Untyped);
+    }
     if in_view { raw(span, call) } else { call }
+}
+
+pub(crate) fn runtime_key_may_name_a_value(catalog: &Catalog, args: &[Expr]) -> bool {
+    args.first().is_some_and(|key| may_name_a_value(catalog, key))
+}
+
+
+/// Not false for a key with no literal head (faker's `I18n.translate(*args)`): it can reach any value.
+fn may_name_a_value(catalog: &Catalog, key: &Expr) -> bool {
+    // Not a prefix match for a literal key: `message` is not `message_options`, and a run-time scope may sit in front of it.
+    let names = |k: &str, whole: &str| k == whole || k.starts_with(&format!("{whole}.")) || k.ends_with(&format!(".{whole}")) || k.contains(&format!(".{whole}."));
+    let literal = literal_text(key);
+    let head = literal.clone().unwrap_or_else(|| dynamic_key(key).map(|(prefix, _, _)| prefix).unwrap_or_default());
+    let catalog = catalog.or_rails_default();
+    let mut locales = catalog.locales();
+    for other in &catalog.others {
+        if !locales.contains(&other.locale) {
+            locales.push(other.locale.clone());
+        }
+    }
+    let hit = |k: &String| if literal.is_some() { names(k, &head) } else { k.starts_with(&head) };
+    locales.iter().filter_map(|l| catalog.catalog_for(l)).any(|c| c.opaque.iter().any(hit))
 }
 
 /// A call whose answer differs by locale as `I18n.translate_site(…)`: its
@@ -2276,3 +2340,4 @@ mod phase_cache_tests {
         });
     }
 }
+

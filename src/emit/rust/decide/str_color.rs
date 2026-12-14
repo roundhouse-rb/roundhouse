@@ -1002,7 +1002,7 @@ fn hash_homogeneous_expect<'a, I: Iterator<Item = &'a Expr>>(entries: I) -> Pare
 mod tests {
     use super::*;
     use crate::dialect::{
-        AccessorKind, LibraryClass, LibraryClassOrigin, MethodDef, MethodReceiver, Param,
+        AccessorKind, LibraryClass, MethodDef, MethodReceiver, Param,
     };
     use crate::effect::EffectSet;
     use crate::expr::{Expr, ExprNode, InterpPart, Literal, LValue};
@@ -1106,12 +1106,6 @@ mod tests {
             block_param: None,
         }
     }
-
-    // Convenience that suppresses the `dead_code` warning on
-    // `LibraryClassOrigin` when the tests don't exercise it; touching
-    // the enum keeps it in the linker graph for the test binary.
-    #[allow(dead_code)]
-    const _: Option<LibraryClassOrigin> = None;
 
     // ----- Coercion-table tests -------------------------------------------
 

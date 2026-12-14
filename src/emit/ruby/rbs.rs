@@ -425,16 +425,25 @@ pub fn ty_to_rbs(ty: &Ty) -> String {
 /// only the shadowed names change.
 fn ty_to_rbs_in(ty: &Ty, enclosing: &[&str]) -> String {
     let rbs = |t: &Ty| ty_to_rbs_in(t, enclosing);
+    // Not bare where a nesting declares the name (faker's `Faker::String`, `Faker::Time`): there it names that class.
+    let core = |name: &str| -> String {
+        let registers = super::library::registers;
+        if (1..=enclosing.len()).any(|depth| registers(&format!("{}::{name}", enclosing[..depth].join("::")))) {
+            format!("::{name}")
+        } else {
+            name.to_string()
+        }
+    };
     match ty {
-        Ty::Int => "Integer".into(),
-        Ty::Float => "Float".into(),
+        Ty::Int => core("Integer"),
+        Ty::Float => core("Float"),
         Ty::Bool => "bool".into(),
-        Ty::Str => "String".into(),
-        Ty::Sym => "Symbol".into(),
-        Ty::Date => "Date".into(),
+        Ty::Str => core("String"),
+        Ty::Sym => core("Symbol"),
+        Ty::Date => core("Date"),
         // Ruby has a native `Time`; datetime columns hydrate to it via
         // apply_datetime_lowering.
-        Ty::Time => "Time".into(),
+        Ty::Time => core("Time"),
         Ty::Nil => "nil".into(),
         // RBS can SPELL this one — `instance` is its own syntax, and
         // it is where roundhouse reads it from. It is still a
@@ -466,8 +475,8 @@ fn ty_to_rbs_in(ty: &Ty, enclosing: &[&str]) -> String {
         // has. The class is non-generic in v1 (its element type is
         // `untyped`), so the `of` is dropped rather than rendered.
         Ty::Relation { .. } => "ActiveRecord::Relation".into(),
-        Ty::Array { elem } => format!("Array[{}]", rbs(elem)),
-        Ty::Hash { key, value } => format!("Hash[{}, {}]", rbs(key), rbs(value)),
+        Ty::Array { elem } => format!("{}[{}]", core("Array"), rbs(elem)),
+        Ty::Hash { key, value } => format!("{}[{}, {}]", core("Hash"), rbs(key), rbs(value)),
         Ty::Tuple { elems } => {
             let inner: Vec<String> = elems.iter().map(rbs).collect();
             format!("[{}]", inner.join(", "))
@@ -579,19 +588,6 @@ fn render_union(variants: &[Ty], enclosing: &[&str]) -> String {
     } else {
         format!("({})", rendered.join(" | "))
     }
-}
-
-/// Convenience: emit `.rbs` sidecars for every `LibraryClass` in
-/// `app.library_classes`. Mirrors `library::emit_library_class_decls`.
-#[allow(dead_code)]
-pub(super) fn emit_library_class_rbs_decls(app: &crate::App) -> Vec<EmittedFile> {
-    app.library_classes
-        .iter()
-        .map(|lc| {
-            let rb_path = super::class_paths::class_rb(lc.name.0.as_str());
-            emit_library_class_rbs(lc, &rb_path)
-        })
-        .collect()
 }
 
 #[cfg(test)]

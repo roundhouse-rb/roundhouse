@@ -28,38 +28,14 @@
 //! but nothing writes it and an unrecognized shape is left for the
 //! ledger rather than guessed at.
 
-use crate::app::App;
 use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, Literal};
 use crate::ident::Symbol;
-
-pub fn apply_dirty_predicate_kwargs(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-    for view in &mut app.views {
-        rewrite(&mut view.body);
-    }
-    for tm in &mut app.test_modules {
-        if let Some(setup) = &mut tm.setup {
-            rewrite(setup);
-        }
-        for t in &mut tm.tests {
-            rewrite(&mut t.body);
-        }
-        for m in &mut tm.helpers {
-            rewrite(&mut m.body);
-        }
-    }
-}
 
 /// The column a Dirty predicate names, in either spelling.
 fn column_of(method: &str) -> Option<&str> {
     method
         .strip_suffix("_previously_changed?")
         .or_else(|| method.strip_prefix("saved_change_to_").and_then(|m| m.strip_suffix('?')))
-}
-
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {

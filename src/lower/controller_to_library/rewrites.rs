@@ -190,6 +190,29 @@ pub(super) fn rewrite_render_to_views(
     // resource name (`HomeController` → module "Home" → "home").
     let current_action = current_action.to_string();
     let controller_name = crate::naming::snake_case(&module_name_owned);
+    // Not in a helper method: Rails' bare `render` names the request's action, which a helper does not know.
+    let named;
+    let expr = if is_action {
+        named = map_expr(expr, &|e| match &*e.node {
+            ExprNode::Send { recv: None, method, args, block: None, .. }
+                if method.as_str() == "render" && (args.is_empty() || only_format_marker(args)) =>
+            {
+                let mut named = vec![Expr::new(e.span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(current_action.as_str()) } })];
+                named.extend(args.iter().cloned());
+                Some(Expr::new(e.span, ExprNode::Send {
+                    recv: None,
+                    method: method.clone(),
+                    args: named,
+                    block: None,
+                    parenthesized: false,
+                }))
+            }
+            _ => None,
+        });
+        &named
+    } else {
+        expr
+    };
     map_expr(expr, &|e| match &*e.node {
         ExprNode::Send { recv: None, method, args, block, .. }
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
@@ -3178,25 +3201,9 @@ fn rewrite_route_helpers_with(
                 id_segments,
                 absolute_urls,
             );
-            Some(to_url(Expr::new(
-                e.span,
-                ExprNode::Send {
-                    recv: Some(call),
-                    method: Symbol::from("+"),
-                    args: vec![Expr::new(
-                        e.span,
-                        ExprNode::Send {
-                            recv: Some(const_path(&["RouteHelpers"], e.span)),
-                            method: Symbol::from("query_suffix"),
-                            args: vec![splat],
-                            block: None,
-                            parenthesized: true,
-                        },
-                    )],
-                    block: None,
-                    parenthesized: false,
-                },
-            )))
+            let anchor = route_helper_query_splat_anchor(&args_all[i])
+                .map(|a| rewrite_route_helpers_with(a, shadowed, id_segments, absolute_urls));
+            Some(to_url(query_suffix_after(call, splat, anchor, e.span)))
         }
         _ => None,
     })
@@ -3290,14 +3297,92 @@ pub fn route_helper_query_splat_value(arg: &Expr) -> &Expr {
     params_option_value(arg).unwrap_or(arg)
 }
 
-/// `params: h` as the ONLY entry of a keyword hash → `h`.
+/// `params: h` as the only entry of a keyword hash (beside an `anchor:`) → `h`.
 fn params_option_value(arg: &Expr) -> Option<&Expr> {
     let ExprNode::Hash { entries, kwargs: true } = &*arg.node else { return None };
-    let [(k, v)] = entries.as_slice() else { return None };
+    if entries.iter().any(|(k, _)| !matches!(option_key_name(k), Some("params" | "anchor"))) {
+        return None;
+    }
+    // Not any anchor: the rewrite reads it twice (its `nil?` and its text), so only one a second read cannot change.
+    if entries.iter().any(|(k, v)| {
+        option_key_name(k) == Some("anchor") && !rereadable(v)
+    }) {
+        return None;
+    }
+    entries.iter().find(|(k, _)| option_key_name(k) == Some("params")).map(|(_, v)| v)
+}
+
+/// `render(format: :turbo_stream)`: a bare `render` its `respond_to` arm marked (`mark_render_format`).
+fn only_format_marker(args: &[Expr]) -> bool {
+    matches!(args, [arg] if matches!(&*arg.node, ExprNode::Hash { entries, kwargs: true }
+        if matches!(entries.as_slice(), [(k, _)] if option_key_name(k) == Some("format"))))
+}
+
+fn rereadable(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } => true,
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. } if method.as_str() == "[]" => {
+            matches!(args.as_slice(), [k] if matches!(&*k.node, ExprNode::Lit { .. })) && rereadable(r)
+        }
+        _ => false,
+    }
+}
+
+fn option_key_name(k: &Expr) -> Option<&str> {
     match &*k.node {
-        ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "params" => Some(v),
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
         _ => None,
     }
+}
+
+/// The `anchor:` beside a `params:` splat (`route_helper_query_splat_index`), which renders after the query.
+pub fn route_helper_query_splat_anchor(arg: &Expr) -> Option<&Expr> {
+    params_option_value(arg)?;
+    let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
+    entries
+        .iter()
+        .find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "anchor"))
+        .map(|(_, v)| v)
+}
+
+/// `path + query_suffix(params)`, then `#anchor` when the call passed one: `path_for` adds the params before the
+/// fragment.
+pub fn query_suffix_after(path: Expr, params: Expr, anchor: Option<Expr>, span: crate::span::Span) -> Expr {
+    let plus = |l: Expr, r: Expr| {
+        Expr::new(span, ExprNode::Send { recv: Some(l), method: Symbol::from("+"), args: vec![r], block: None, parenthesized: false })
+    };
+    let suffix = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(const_path(&["RouteHelpers"], span)),
+            method: Symbol::from("query_suffix"),
+            args: vec![params],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    let joined = plus(path, suffix);
+    let Some(anchor) = anchor else { return joined };
+    let send = |recv: Expr, method: &str, args: Vec<Expr>| {
+        Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true })
+    };
+    // Not escaped as Rails' `escape_fragment`: `url_encode`, the generated helpers' own anchor rendering.
+    let escaped = send(const_path(&["ActionView", "ViewHelpers"], span), "url_encode", vec![send(anchor.clone(), "to_s", vec![])]);
+    let fragment = Expr::new(
+        span,
+        ExprNode::StringInterp {
+            parts: vec![crate::expr::InterpPart::Text { value: "#".to_string() }, crate::expr::InterpPart::Expr { expr: escaped }],
+        },
+    );
+    let arm = Expr::new(
+        span,
+        ExprNode::If {
+            cond: send(anchor, "nil?", vec![]),
+            then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Str { value: String::new() } }),
+            else_branch: fragment,
+        },
+    );
+    plus(joined, arm)
 }
 
 /// A RECORD reaching a route helper projects to its id.

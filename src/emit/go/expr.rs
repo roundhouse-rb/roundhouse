@@ -3811,6 +3811,8 @@ fn is_known_class_method(name: &str) -> bool {
 fn map_go_str_method(method: &str, recv_text: &str) -> Option<String> {
     match method {
         "strip" => Some(format!("strings.TrimSpace({recv_text})")),
+        // A Symbol is its string here, as in the TypeScript, Kotlin, Swift and Crystal emitters.
+        "to_sym" => Some(recv_text.to_string()),
         "lstrip" => Some(format!("strings.TrimLeft({recv_text}, \" \\t\\n\\v\\f\\r\")")),
         "rstrip" => Some(format!("strings.TrimRight({recv_text}, \" \\t\\n\\v\\f\\r\\x00\")")),
         "upcase" => Some(format!("strings.ToUpper({recv_text})")),

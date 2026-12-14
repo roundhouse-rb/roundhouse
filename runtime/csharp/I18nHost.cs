@@ -32,6 +32,8 @@ public static class I18nHost
         return name;
     }
 
+    public static string LocaleSymbol(string name) => name;
+
     public static string ConfigName() => Here().Config;
 
     public static string SetConfigName(string name)

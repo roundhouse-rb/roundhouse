@@ -91,3 +91,51 @@ fn a_value_whose_kind_differs_between_locales_stays_an_error() {
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("`probe.limit` is not a String")), "{errors:#?}");
 }
+
+#[test]
+fn a_key_passed_in_answers_the_catalogs_value_and_is_not_typed_a_string() {
+    let app = || {
+        values_app().edit("app/models/article.rb", "  def self.days\n", "  def self.lookup(key)\n    I18n.t(key)\n  end\n\n  def self.first_day\n    lookup(\"probe.days\").first\n  end\n\n  def self.days\n")
+    };
+    let (emitted, errors) = app().emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let rbs = std::fs::read_to_string(emitted.join("sig/app/models/article.rbs")).expect("article.rbs");
+    let line = rbs.lines().find(|l| l.contains("def self.lookup")).expect("lookup in the sidecar");
+    assert!(!line.trim_end().ends_with("-> String"), "{line}");
+    app().run_ruby("got = Article.lookup(\"probe.days\")\nraise got.inspect unless got == [\"Mon\", \"Tue\"]\nraise \"first\" unless Article.first_day == \"Mon\"\nputs \"lookup passed\"\n").assert_passes();
+}
+
+/// A key chosen by a condition is lowered per branch, and either branch may answer the catalog's value: the method is
+/// not typed a String, and the value reaches its caller as it is.
+#[test]
+fn a_key_split_by_a_condition_answers_the_catalogs_value_from_either_branch() {
+    let app = || {
+        values_app().edit(
+            "app/models/article.rb",
+            "  def self.days\n",
+            "  def self.pick(flag, a, b)\n    I18n.t(flag ? a : b)\n  end\n\n  def self.first_pick\n    pick(true, \"probe.days\", \"probe.order\").first\n  end\n\n  def self.days\n",
+        )
+    };
+    let (emitted, errors) = app().emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let rbs = std::fs::read_to_string(emitted.join("sig/app/models/article.rbs")).expect("article.rbs");
+    let line = rbs.lines().find(|l| l.contains("def self.pick")).expect("pick in the sidecar");
+    assert!(!line.trim_end().ends_with("-> String"), "{line}");
+    app()
+        .run_ruby("got = [Article.pick(true, \"probe.days\", \"x\"), Article.pick(false, \"x\", \"probe.days\")]\nraise got.inspect unless got == [[\"Mon\", \"Tue\"], [\"Mon\", \"Tue\"]]\nraise \"first\" unless Article.first_pick == \"Mon\"\nputs \"pick passed\"\n")
+        .assert_passes();
+}
+
+/// An explicit `I18n.t(key)` in a template answers as it does in a model: the receiver makes it no view lookup.
+#[test]
+fn an_explicit_i18n_t_in_a_template_answers_the_catalogs_value() {
+    values_app()
+        .edit(
+            "app/views/articles/index.html.erb",
+            "<p id=\"days\">",
+            "<% day_key = \"probe.days\" %><p id=\"first\"><%= I18n.t(day_key).first %></p><p id=\"days\">",
+        )
+        .edit("test/controllers/values_controller_test.rb", "    get articles_url\n", "    get articles_url\n    assert_includes response.body, \"<p id=\\\"first\\\">Mon</p>\"\n")
+        .run_test("test/controllers/values_controller_test.rb")
+        .assert_passes();
+}

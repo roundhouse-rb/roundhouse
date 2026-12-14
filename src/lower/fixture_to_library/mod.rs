@@ -594,6 +594,9 @@ fn build_load_method_body(
                 {
                     format!("{}_raw=", field.column.as_str())
                 }
+                LoweredFixtureValue::Ruby(expr) if formats_stored_temporal(temporal, &field.column, expr) => {
+                    format!("{}_raw=", field.column.as_str())
+                }
                 _ => format!("{}=", field.column.as_str()),
             };
             let value_expr = match &field.value {
@@ -728,6 +731,20 @@ pub(crate) fn temporal_columns(app: &App, class: &ClassId) -> HashMap<Symbol, bo
 /// Whether a fixture's text for `column` is already what the column stores, so a loader writes it to `<column>_raw`.
 pub(crate) fn is_stored_temporal(temporal: &HashMap<Symbol, bool>, column: &Symbol, raw: &str) -> bool {
     temporal.get(column).is_some_and(|&date| is_stored_temporal_text(raw, date))
+}
+
+/// Whether an ERB value formats a time as the text `column` stores:
+/// `<%= 1.day.from_now.to_fs(:db) %>`, which the time grounding has
+/// already turned into its `strftime("%Y-%m-%d %H:%M:%S")` (`%Y-%m-%d`
+/// on a date column). Rails inserts that text as it is; the typed
+/// writer would refuse a String on a strict target.
+fn formats_stored_temporal(temporal: &HashMap<Symbol, bool>, column: &Symbol, expr: &Expr) -> bool {
+    let Some(&date_column) = temporal.get(column) else { return false };
+    let ExprNode::Send { recv: Some(_), method, args, block: None, .. } = &*expr.node else { return false };
+    let [format] = args.as_slice() else { return false };
+    let ExprNode::Lit { value: crate::expr::Literal::Str { value } } = &*format.node else { return false };
+    let stored = if date_column { "%Y-%m-%d" } else { "%Y-%m-%d %H:%M:%S" };
+    method.as_str() == "strftime" && value == stored
 }
 
 /// `YYYY-MM-DD` for a date column, and that and ` HH:MM:SS[.fraction]` for a datetime one: the text each stores.

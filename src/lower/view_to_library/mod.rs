@@ -518,12 +518,13 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // present?") and downstream emitters don't need target-specific
     // `defined?` knowledge.
     let mut rewritten = rewritten;
-    // An app override owns pluralize, content_tag or simple_format,
+    // An app override owns pluralize, content_tag, simple_format or a
+    // turbo_refresh_*_tag,
     // including nested ERB calls. Qualify it before the framework
     // classifier consumes bare Sends. A controller's `helper_method` of
     // one of these names that isn't served by its own class-side clone is
     // refused instead (`analyze::diagnostics::controller_shadowed_view_helpers`).
-    for helper in ["pluralize", "content_tag", "simple_format"] {
+    for helper in ["pluralize", "content_tag", "simple_format", "turbo_refresh_method_tag", "turbo_refresh_scroll_tag"] {
         let Some(owner) = app.helper_method_index.get(&Symbol::from(helper)) else { continue };
         fn qualify_helper(e: &mut Expr, helper: &str, owner: &ClassId) {
             e.node.for_each_child_mut(&mut |c| qualify_helper(c, helper, owner));
@@ -5608,7 +5609,6 @@ fn sanitize_object_name(name: &str) -> String {
 // ── ViewCtx ──────────────────────────────────────────────────────
 
 #[derive(Clone)]
-#[allow(dead_code)] // arg_name + resource_dir read in follow-on slices.
 pub(super) struct ViewCtx {
     /// The body walked is a block the emitted view keeps as a block, so its `next` and `break` stay its own.
     pub(super) in_kept_block: bool,
@@ -6523,7 +6523,15 @@ fn store_reader_names(
             set.insert(name.as_str().to_string());
         }
         // Rails' field reads `public_send(field)`: a public hand-written reader callable with no argument, or a delegated one, answers too.
+        // Not each `attr_reader` alike: one under a bare `private` is a private reader, which `public_send` does not reach.
+        let mut public_section = true;
         for item in &m.body {
+            // A later `def` replaces an earlier accessor of the name: one that is private, or takes an argument, reads nothing.
+            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+                && method.receiver == crate::dialect::MethodReceiver::Instance
+            {
+                set.remove(method.name.as_str());
+            }
             match item {
                 crate::dialect::ModelBodyItem::Method { method, .. }
                     if method.receiver == crate::dialect::MethodReceiver::Instance
@@ -6534,6 +6542,19 @@ fn store_reader_names(
                     set.insert(method.name.as_str().to_string());
                 }
                 crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
+                    if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node {
+                        match method.as_str() {
+                            "private" | "protected" if args.is_empty() => public_section = false,
+                            "public" if args.is_empty() => public_section = true,
+                            "attr_reader" | "attr_accessor" if public_section => {
+                                set.extend(args.iter().filter_map(|a| match &*a.node {
+                                    ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+                                    _ => None,
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
                     set.extend(delegated_reader_names(expr));
                 }
                 _ => {}

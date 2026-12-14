@@ -2,6 +2,7 @@ module JsonBuilder
   def self.encode_string: (String) -> String
   def self.escape_html_entities: (String) -> String
   def self.escape_json_response: (String, ?bool) -> String
+  def self.render_json_text: (String json) -> String
   def self.jsonp: (String, String) -> String
   def self.encode_value: (untyped) -> String
   def self.finite_float: (Float?) -> Float?

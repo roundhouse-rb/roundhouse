@@ -1814,3 +1814,268 @@ fn escape_template_output(body: &mut Expr) {
         *last = Expr::new(buf.span, ExprNode::Send { recv: Some(helpers), method: crate::ident::Symbol::from("raw"), args: vec![buf], block: None, parenthesized: true });
     }
 }
+
+/// Not left to `Faker.const_get` and `send`: the names they take are the `#{…}` tokens of the app's faker translations.
+pub(super) fn fold_faker_parse(app: &mut App) {
+    let Some(base) = app.library_classes.iter().position(|c| c.name.0.as_str() == "Faker::Base") else { return };
+    let is_parse = |m: &crate::dialect::MethodDef| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "parse";
+    let Some(parse) = app.library_classes[base].methods.iter().position(is_parse) else { return };
+    let tokens = faker_tokens(&app.i18n);
+    // Not a method that needs an argument: `send(meth)` passes none, and Ruby raises there.
+    let callable = |m: &crate::dialect::MethodDef| {
+        m.receiver == crate::dialect::MethodReceiver::Class
+            && m.unsupported_formals.is_none()
+            && m.params.iter().all(|p| p.default.is_some() || p.rest || (p.keyword && p.default.is_some()))
+    };
+    let faker: Vec<&crate::dialect::LibraryClass> = app.library_classes.iter().filter(|c| c.name.0.as_str().starts_with("Faker::")).collect();
+    let ancestry = |lc: &crate::dialect::LibraryClass| {
+        let mut chain = vec![lc.name.0.as_str().to_string()];
+        let mut at = lc.parent.clone();
+        while let Some(p) = at.filter(|p| !chain.iter().any(|c| c == p.0.as_str())) {
+            chain.push(p.0.as_str().to_string());
+            at = faker.iter().find(|c| c.name == p).and_then(|c| c.parent.clone());
+        }
+        chain
+    };
+    let declared = |name: &str| faker.iter().find(|c| c.name.0.as_str() == name);
+    // Not the declared methods alone: a subclass answers its ancestors' class methods, with itself as the receiver.
+    let mut methods: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+    // A public method `respond_to?` finds but `send(meth)` cannot call with no argument, with Ruby's ArgumentError message.
+    let mut arity_errors: std::collections::BTreeMap<(String, String), String> = Default::default();
+    let mut parsers: HashSet<String> = HashSet::default();
+    for lc in &faker {
+        let entry = methods.entry(lc.name.0.as_str().to_string()).or_default();
+        let mut seen: HashSet<String> = HashSet::default();
+        for c in ancestry(lc).iter().filter_map(|n| declared(n)) {
+            // Not every ancestor's method, nor a class's first `def`: the nearest, last definition decides, private or not.
+            for m in c.methods.iter().rev().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class) {
+                if seen.insert(m.name.as_str().to_string()) && m.visibility == crate::dialect::MethodVisibility::Public {
+                    if callable(m) {
+                        entry.insert(m.name.as_str().to_string());
+                    } else if let Some(message) = zero_arity_error(m) {
+                        entry.insert(m.name.as_str().to_string());
+                        arity_errors.insert((lc.name.0.as_str().to_string(), m.name.as_str().to_string()), message);
+                    }
+                }
+            }
+            if c.methods.iter().any(|m| calls_parse(&m.body)) {
+                parsers.insert(lc.name.0.as_str().to_string());
+            }
+        }
+    }
+    let is_name = |s: &str| {
+        let mut chars = s.chars();
+        chars.next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            && s.trim_end_matches(['?', '!']).chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    // Not every bare arm on Base: on the class that calls `parse`, its arms leave the tree with it when nothing reaches it.
+    let mut named: std::collections::BTreeSet<(String, String)> = Default::default();
+    let mut own: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+    for (class, method) in tokens.iter().filter(|(_, m)| is_name(m)) {
+        match class {
+            Some(short) => {
+                let full = format!("Faker::{short}");
+                if methods.get(&full).is_some_and(|ms| ms.contains(method)) {
+                    named.insert((full, method.clone()));
+                }
+            }
+            None => {
+                for (c, _) in methods.iter().filter(|(c, ms)| parsers.contains(c.as_str()) && ms.contains(method)) {
+                    own.entry(c.clone()).or_default().insert(method.clone());
+                }
+            }
+        }
+    }
+    let dispatch = |name: &str, arms: &mut dyn Iterator<Item = (String, String)>, keyed: bool| -> (String, String) {
+        let (params, test) = if keyed { ("(cls, meth)", "cls == {c:?} && meth == {m:?}") } else { ("(meth)", "meth == {m:?}") };
+        let mut responds = format!("def self.__parse_{name}_responds?{params}\n");
+        let mut sends = format!("def self.__parse_{name}_send{params}\n");
+        for (c, m) in arms {
+            // Not the full name: a `"Faker::…"` string is read as naming that class, which keeps it in the tree.
+            let short = c.strip_prefix("Faker::").unwrap_or(&c);
+            let cond = test.replace("{c:?}", &format!("{short:?}")).replace("{m:?}", &format!("{m:?}"));
+            responds.push_str(&format!("  return true if {cond}\n"));
+            match arity_errors.get(&(c.clone(), m.clone())) {
+                Some(message) => sends.push_str(&format!("  raise ArgumentError, {message:?} if {cond}\n")),
+                None => sends.push_str(&format!("  return {c}.{m} if {cond}\n")),
+            }
+        }
+        responds.push_str("  false\nend\n");
+        sends.push_str("  nil\nend\n");
+        (responds, sends)
+    };
+    let owner = app.library_classes[base].name.clone();
+    // Not left at a synthetic span: a body outside the gem's files is the app's own, which reaches every class it names.
+    let at = |lc: &crate::dialect::LibraryClass| lc.methods.first().map(|m| m.body.span);
+    let mut added: Vec<(String, crate::dialect::MethodDef)> = Vec::new();
+    let (r, s_) = dispatch("named", &mut named.iter().cloned(), true);
+    let (r0, s0) = dispatch("own", &mut std::iter::empty(), false);
+    for src in [r, s_, r0, s0] {
+        let Some(mut def) = synthesized_def(&src, &owner) else { return };
+        let Some(span) = at(&app.library_classes[base]) else { return };
+        respan_def(&mut def, span);
+        added.push((owner.0.as_str().to_string(), def));
+    }
+    for (class, ms) in &own {
+        let Some(lc) = app.library_classes.iter().find(|c| c.name.0.as_str() == class) else { continue };
+        let Some(span) = at(lc) else { continue };
+        let (r, s_) = dispatch("own", &mut ms.iter().map(|m| (class.clone(), m.clone())), false);
+        for src in [r, s_] {
+            let Some(mut def) = synthesized_def(&src, &lc.name) else { return };
+            respan_def(&mut def, span);
+            added.push((class.clone(), def));
+        }
+    }
+    let (Some(class_value), Some(responds_call), Some(send_call)) = (
+        synthesized_expr("kls ? kls.chop : self.to_s"),
+        synthesized_expr("kls ? Faker::Base.__parse_named_responds?(cls, meth) : __parse_own_responds?(meth)"),
+        synthesized_expr("kls ? Faker::Base.__parse_named_send(cls, meth) : __parse_own_send(meth)"),
+    ) else {
+        return;
+    };
+    let mut body = app.library_classes[base].methods[parse].body.clone();
+    let (mut class_value, mut responds_call, mut send_call) = (class_value, responds_call, send_call);
+    for e in [&mut class_value, &mut responds_call, &mut send_call] {
+        respan(e, body.span);
+    }
+    let mut rewrote = 0;
+    rewrite_faker_parse(&mut body, &class_value, &responds_call, &send_call, &mut rewrote);
+    // Not a partial rewrite: a `cls` left a class object would meet a dispatch that takes its name.
+    if rewrote != 3 {
+        return;
+    }
+    app.library_classes[base].methods[parse].body = body;
+    for (class, def) in added {
+        if let Some(lc) = app.library_classes.iter_mut().find(|c| c.name.0.as_str() == class) {
+            lc.methods.push(def);
+        }
+    }
+}
+
+/// Ruby's ArgumentError message for `m` called with no argument, or `None` when it takes none (or a form this does
+/// not spell: a block or anything `unsupported_formals` names).
+fn zero_arity_error(m: &crate::dialect::MethodDef) -> Option<String> {
+    if m.unsupported_formals.is_some() {
+        return None;
+    }
+    // Not a flattened keyword slot (`style: nil`, `**opts` read positionally by the ingest): Ruby counts neither.
+    let positional: Vec<&crate::dialect::Param> =
+        m.params.iter().filter(|p| !p.keyword && !p.forwarding && !p.from_keyword && !p.from_kwrest).collect();
+    let required = positional.iter().filter(|p| p.default.is_none() && !p.rest).count();
+    let keywords: Vec<String> =
+        m.params.iter().filter(|p| p.keyword && p.default.is_none() && !p.rest).map(|p| p.name.as_str().to_string()).collect();
+    if required > 0 {
+        let optional = positional.iter().filter(|p| p.default.is_some()).count();
+        let expected = if positional.iter().any(|p| p.rest) {
+            format!("{required}+")
+        } else if optional > 0 {
+            format!("{required}..{}", required + optional)
+        } else {
+            required.to_string()
+        };
+        let keyword_note = match keywords.len() {
+            0 => String::new(),
+            1 => format!("; required keyword: {}", keywords[0]),
+            _ => format!("; required keywords: {}", keywords.join(", ")),
+        };
+        return Some(format!("wrong number of arguments (given 0, expected {expected}{keyword_note})"));
+    }
+    match keywords.len() {
+        0 => None,
+        1 => Some(format!("missing keyword: :{}", keywords[0])),
+        _ => Some(format!("missing keywords: {}", keywords.iter().map(|k| format!(":{k}")).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+fn faker_tokens(catalog: &crate::i18n::Catalog) -> std::collections::BTreeSet<(Option<String>, String)> {
+    let token = regex::Regex::new(r"#\{([A-Za-z]+\.)?([^}]+)\}").expect("token pattern");
+    let mut out = std::collections::BTreeSet::new();
+    let mut scan = |text: &str| {
+        for c in token.captures_iter(text) {
+            out.insert((c.get(1).map(|k| k.as_str().trim_end_matches('.').to_string()), c[2].to_string()));
+        }
+    };
+    let catalog = catalog.or_rails_default();
+    for c in std::iter::once(catalog).chain(catalog.others.iter()) {
+        for (key, text) in c.ordered_nodes() {
+            if let Some(text) = text.filter(|_| key.starts_with("faker.")) {
+                scan(text);
+            }
+        }
+        for (key, value) in c.values.iter().filter(|(k, _)| k.starts_with("faker.")) {
+            if let crate::i18n::Opaque::Array(items) = value {
+                for (_, text) in items {
+                    scan(text);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn synthesized_def(source: &str, owner: &crate::ident::ClassId) -> Option<crate::dialect::MethodDef> {
+    let parsed = ruby_prism::parse(source.as_bytes());
+    let program = parsed.node().as_program_node()?;
+    let node = program.statements().body().iter().next()?;
+    let def = node.as_def_node()?;
+    let (method, _) = super::prism::scope(|| super::library_class::ingest_library_method_with_keywords(&def, owner, "<faker parse>", true));
+    method.ok()
+}
+
+fn synthesized_expr(source: &str) -> Option<Expr> {
+    let parsed = ruby_prism::parse(source.as_bytes());
+    let program = parsed.node().as_program_node()?;
+    let node = program.statements().body().iter().next()?;
+    let (expr, _) = super::prism::scope(|| super::expr::ingest_expr(&node, "<faker parse>"));
+    expr.ok()
+}
+
+fn rewrite_faker_parse(e: &mut Expr, class_value: &Expr, responds: &Expr, send: &Expr, rewrote: &mut usize) {
+    let local = |e: &Expr, name: &str| matches!(&*e.node, ExprNode::Var { name: n, .. } if n.as_str() == name);
+    match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, .. }, value } if name.as_str() == "cls"
+            && matches!(&*value.node, ExprNode::If { .. }) && sends(value, "const_get") =>
+        {
+            if let ExprNode::Assign { value, .. } = &mut *e.node {
+                *value = class_value.clone();
+            }
+            *rewrote += 1;
+            return;
+        }
+        ExprNode::Send { recv: Some(r), method, args, .. }
+            if local(r, "cls") && matches!(args.as_slice(), [a] if local(a, "meth"))
+                && matches!(method.as_str(), "respond_to?" | "send") =>
+        {
+            let replacement = if method.as_str() == "send" { send } else { responds };
+            let span = e.span;
+            *e = replacement.clone();
+            e.span = span;
+            *rewrote += 1;
+            return;
+        }
+        _ => {}
+    }
+    e.node.for_each_child_mut(&mut |c| rewrite_faker_parse(c, class_value, responds, send, rewrote));
+}
+
+fn calls_parse(e: &Expr) -> bool {
+    let own = matches!(&*e.node, ExprNode::Send { recv, method, .. }
+        if method.as_str() == "parse" && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)));
+    let mut found = own;
+    e.node.for_each_child(&mut |c| found = found || calls_parse(c));
+    found
+}
+
+fn respan_def(def: &mut crate::dialect::MethodDef, span: crate::span::Span) {
+    def.name_span = span;
+    respan(&mut def.body, span);
+}
+
+/// Not resolved by where it is written: the span is borrowed, and the source there names something else.
+fn respan(e: &mut Expr, span: crate::span::Span) {
+    e.span = span;
+    if matches!(&*e.node, ExprNode::Const { .. }) {
+        e.decisions |= crate::expr::GENERATED_CONST_REF;
+    }
+    e.node.for_each_child_mut(&mut |c| respan(c, span));
+}

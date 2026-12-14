@@ -47,7 +47,8 @@
 //!
 //! The keys are static, so the sort happens at COMPILE time and the
 //! emitted body only has to handle the nil-dropping — which it does with
-//! a `Vec<String>` of rendered `k=v` pieces, joined with `&`. A concrete
+//! a `Vec<String>` of rendered `k=v` pieces, joined with `&` (one key
+//! needs no list: `nil? ? base : "#{base}?k=#{…}"`). A concrete
 //! `Array[String]` rather than passing the option hash to some runtime
 //! query-builder: that would be a type-erased bag, and every target
 //! already handles array push/join.
@@ -630,6 +631,52 @@ fn with_query(base: Expr, query: &[(Expr, Expr)], fresh: &FreshLocals, span: Spa
     // sorts below `=` (`x%26y`) comes before its prefix (`x`).
     pairs.sort_by_key(|(key, _)| format!("{}=", form_encode(key)));
 
+    // One key needs no list of pieces: the value, tested and encoded once
+    // as below, and the URL one interpolation after `?key=`.
+    //
+    // ```ruby
+    // q0 = <v expr>
+    // base = RouteHelpers.user_avatar_path(…)
+    // q0.nil? ? base : "#{base}?v=#{ActionView::ViewHelpers.url_encode(q0.to_s)}"
+    // ```
+    //
+    // The list made nine objects a call where this makes two (the
+    // encoded value and the URL): campfire's `fresh_user_avatar_path`,
+    // twenty calls on its sidebar.
+    if let [(key, value)] = pairs.as_slice() {
+        let tmp = fresh.name();
+        let base_name = fresh.name();
+        let mut base_read = var(&base_name, span);
+        base_read.ty = Some(crate::ty::Ty::Str);
+        let url = interp(
+            vec![
+                InterpPart::Expr { expr: base_read },
+                InterpPart::Text { value: format!("?{}=", form_encode(key)) },
+                InterpPart::Expr {
+                    expr: view_helpers_call("url_encode", vec![to_s(var(&tmp, span), span)], span),
+                },
+            ],
+            span,
+        );
+        return Expr::new(
+            span,
+            ExprNode::Seq {
+                exprs: vec![
+                    assign(&tmp, value.clone(), span),
+                    assign(&base_name, base, span),
+                    Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond: send0(var(&tmp, span), "nil?", span),
+                            then_branch: var(&base_name, span),
+                            else_branch: url,
+                        },
+                    ),
+                ],
+            },
+        );
+    }
+
     // Fresh names, so no parameter or local of the helper (its options
     // Hash, say) is overwritten.
     let q = fresh.name();
@@ -828,9 +875,8 @@ fn concat(a: Expr, b: Expr, span: Span) -> Expr {
     e
 }
 
-/// Interpolation helper kept for symmetry with the other builders; the
-/// query path uses `+` concatenation so the pieces stay String-typed.
-#[allow(dead_code)]
+/// An interpolation, stamped String: the one-key query (`with_query`),
+/// whose parts are String-typed (the base read is stamped too).
 fn interp(parts: Vec<InterpPart>, span: Span) -> Expr {
     let mut e = Expr::new(span, ExprNode::StringInterp { parts });
     e.ty = Some(crate::ty::Ty::Str);

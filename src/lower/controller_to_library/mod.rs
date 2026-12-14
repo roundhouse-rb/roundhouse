@@ -605,7 +605,11 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
                 // Class-side helper clones still need the instance pipeline.
                 continue;
             }
-            crate::lower::typing::type_method_body(method, &classes, &framework_ivars);
+            // Not the framework's alone: an ivar a filter writes that is not spliced into this body (one whose target
+            // returns early stays a preamble call) was typed by the analyzer from the filter's binding, and retyping
+            // from scratch would leave every read of it unresolved.
+            let method_ivars = with_analyzed_ivar_reads(&framework_ivars, &method.body);
+            crate::lower::typing::type_method_body(method, &classes, &method_ivars);
             // Bracket, broadcast, and arel all need the first typing
             // pass and do not consume each other's newly-stamped types,
             // so they share one follow-up type when any of them fires.
@@ -629,7 +633,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
                 }
             }
             if rewritten {
-                crate::lower::typing::type_method_body(method, &classes, &framework_ivars);
+                crate::lower::typing::type_method_body(method, &classes, &method_ivars);
             }
             // `helper[:field].humanize` was an untyped read when the
             // String inflections were grounded; the bracket rewrite just
@@ -638,7 +642,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             if bracket_rewritten
                 && crate::lower::string_core_ext::ground_in_place(&mut method.body)
             {
-                crate::lower::typing::type_method_body(method, &classes, &framework_ivars);
+                crate::lower::typing::type_method_body(method, &classes, &method_ivars);
             }
         }
         // After every body is typed: a helper's answer is its body's
@@ -3167,8 +3171,28 @@ fn collect_rescue_handlers(
         let handler_arity = |name: &Symbol| -> Option<usize> {
             c.actions().find(|a| &a.name == name).map(|a| a.params.fields.len())
         };
+        // A declaration under a class-body `if`/`unless Rails.env.<env>?` is registered or not as the class loads; the
+        // environment does not change after, so its handler re-raises where the condition says it was never declared.
+        let mut guards: Vec<Expr> = Vec::new();
+        let mut declarations: Vec<(&Expr, Option<(usize, bool)>)> = Vec::new();
         for item in &c.body {
             let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+            match &*expr.node {
+                ExprNode::If { cond, then_branch, else_branch } if rails_env_guard(cond).is_some() => {
+                    let guard = guards.len();
+                    guards.push(rails_env_guard(cond).expect("checked"));
+                    for (branch, holds) in [(then_branch, true), (else_branch, false)] {
+                        let stmts: Vec<&Expr> = match &*branch.node {
+                            ExprNode::Seq { exprs } => exprs.iter().collect(),
+                            _ => vec![branch],
+                        };
+                        declarations.extend(stmts.into_iter().map(|e| (e, Some((guard, holds)))));
+                    }
+                }
+                _ => declarations.push((expr, None)),
+            }
+        }
+        for (expr, guard) in declarations {
             let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
                 continue;
             };
@@ -3255,8 +3279,74 @@ fn collect_rescue_handlers(
             // reached spinel as a bare `respond_to` in every controller
             // (upstream lobsters: 41 refusals from three handlers).
             let body = unwrap_respond_to_with_format_dispatch(&body, format_breadth);
-            out.push(RescueHandler { classes: class_args.to_vec(), body });
+            let active = guard.map(|(i, holds)| (&guards[i], holds)).map(|(cond, holds)| if holds {
+                cond.clone()
+            } else {
+                Expr::new(span, ExprNode::Send { recv: Some(cond.clone()), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false })
+            });
+            out.push(RescueHandler { classes: class_args.to_vec(), body, active });
         }
+    }
+    out
+}
+
+/// `Rails.env.<name>?`, the one class-body condition whose answer is fixed for the life of the process, as the
+/// condition the runtime can answer: a predicate `Rails::Env` does not define (`review?`) as `Rails.env == "review"`,
+/// which is what Rails' inquirer answers for it.
+fn rails_env_guard(cond: &Expr) -> Option<Expr> {
+    let (inner, negated) = match &*cond.node {
+        ExprNode::Send { recv: Some(inner), method, args, .. } if method.as_str() == "!" && args.is_empty() => (inner, true),
+        _ => (cond, false),
+    };
+    let ExprNode::Send { recv: Some(env), method, args, block: None, .. } = &*inner.node else { return None };
+    let name = method.as_str().strip_suffix('?')?;
+    let on_env = matches!(&*env.node, ExprNode::Send { recv: Some(rails), method: m, args, .. }
+        if m.as_str() == "env" && args.is_empty()
+            && matches!(&*rails.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Rails"));
+    if !on_env || !args.is_empty() || name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        return None;
+    }
+    if matches!(name, "development" | "production" | "test" | "staging" | "local") {
+        return Some(cond.clone());
+    }
+    let span = inner.span;
+    let equal = Expr::new(span, ExprNode::Send {
+        recv: Some(env.clone()),
+        method: Symbol::from("=="),
+        args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Str { value: name.to_string() } })],
+        block: None,
+        parenthesized: false,
+    });
+    Some(if negated {
+        Expr::new(cond.span, ExprNode::Send { recv: Some(equal), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false })
+    } else {
+        equal
+    })
+}
+
+/// `framework`, plus each ivar the analyzer typed where `body` reads it (the union of its reads, unresolved ones left
+/// out); the framework's own entries stand.
+fn with_analyzed_ivar_reads(
+    framework: &crate::det::HashMap<Symbol, Ty>,
+    body: &Expr,
+) -> crate::det::HashMap<Symbol, Ty> {
+    fn walk(e: &Expr, out: &mut crate::det::HashMap<Symbol, Ty>) {
+        if let ExprNode::Ivar { name } = &*e.node
+            && let Some(ty) = e.ty.as_ref().filter(|t| !t.is_open() && !t.is_unknown())
+        {
+            let joined = match out.remove(name) {
+                Some(prev) => crate::analyze::union_of(prev, ty.clone()),
+                None => ty.clone(),
+            };
+            out.insert(name.clone(), joined);
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut reads = crate::det::HashMap::default();
+    walk(body, &mut reads);
+    let mut out = framework.clone();
+    for (name, ty) in reads {
+        out.entry(name).or_insert(ty);
     }
     out
 }

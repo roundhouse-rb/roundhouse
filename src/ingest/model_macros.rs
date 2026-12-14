@@ -563,7 +563,7 @@ pub(super) fn symbol(expr: &Expr) -> Option<&Symbol> {
 
 /// `define_method` / `send` names and bound macro arguments: interned
 /// Symbol or String literals. Interpolation and other literals stay out.
-pub(super) fn interned_name(expr: &Expr) -> Option<Symbol> {
+pub(crate) fn interned_name(expr: &Expr) -> Option<Symbol> {
     match &*expr.node {
         ExprNode::Lit {
             value: Literal::Sym { value },

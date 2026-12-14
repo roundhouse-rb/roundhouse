@@ -1,0 +1,80 @@
+# pages the other step files do not visit, as the fake_data test user (an admin and a moderator)
+#! login test@example.com
+# The domain, message, category, hat and tag names below are one fake_data DB's; another needs its own.
+# Not /hats/1/edit: Rails answers it 500 on that DB, and the Spinel build crashes on it, which ends the replay.
+GET /page/2
+GET /active/page/2
+GET /newest/page/2
+GET /recent/page/2
+GET /hottest.json
+GET /newest.json
+GET /active.json
+GET /comments/page/2
+GET /comments/rss
+GET /comments.json
+GET /top/rss
+GET /top/1w/rss
+GET /top/1w/page/2
+GET /top/1m
+GET /t/ruby/page/2
+GET /t/a
+GET /t/a.json
+GET /t/a,ab
+GET /tags.json
+GET /s/{story}
+GET /s/{story}.json
+GET /s/{story}/a-title-that-is-not-the-slug
+GET /s/does-not-exist -> 404
+GET /stories/{story}
+GET /stories/{story}/suggestions/new
+GET /stories/url/all?url=https://example.com/
+GET /stories/url/latest?url=https://example.com/
+GET /c/{comment}
+GET /c/{comment}.json
+GET /comments/{comment}
+GET /comments/{comment}/reply
+GET /@test
+GET /~test/stories
+GET /~test/stories/page/2
+GET /~test/standing
+GET /u/test/standing
+GET /u/test.json
+GET /~bob
+GET /newest/test
+GET /newest/test/page/2
+GET /domain/cormier.test
+GET /domain/cormier.test/page/2
+GET /domains/cormier.test
+GET /domains/cormier.test/origins
+GET /domains/cormier.test/page/2
+GET /search/hello
+GET /upvoted
+GET /upvoted/page/2
+GET /upvoted/comments/page/2
+GET /upvoted/stories/page/2
+GET /hidden/page/2
+GET /saved/page/2
+GET /replies/page/2
+GET /replies/comments/page/2
+GET /replies/stories/page/2
+GET /replies/unread/page/2
+GET /inbox
+GET /inbox/all/page/2
+GET /messages/qputdd
+GET /moderations/page/2
+GET /invitations/request
+GET /signup/invite
+GET /settings/2fa_verify
+GET /banned-ips
+GET /cabinet
+GET /chat
+GET /categories/new
+GET /categories/Category
+GET /categories/Category/edit
+GET /mod/notes
+GET /mod/notes/1w
+GET /mod/reparents/new
+GET /mod/tags/a/edit
+GET /mod/domains/cormier.test/edit
+GET /404 -> 404
+GET /no/such/page -> 404

@@ -17,6 +17,11 @@
 #
 # Rewrites CAND_DIR in place (lobsters-http-compare's own output). Prints the
 # mapping it applied.
+#
+# With LOBSTERS_ALIGN_MAP naming a JSON file, the ids an earlier replay of the
+# same pair of servers aligned are applied too, and this replay's are added to
+# it: a record one step file made (a mod mail, a message) shows up in a later
+# file's pages, where no redirect of that replay names it.
 
 require "json"
 
@@ -36,7 +41,9 @@ cand_status = load(cand_dir, "_status.json")
 ref_loc = load(ref_dir, "_location.json")
 cand_loc = load(cand_dir, "_location.json")
 
-map = {}
+map_file = ENV["LOBSTERS_ALIGN_MAP"].to_s
+carried = !map_file.empty? && File.exist?(map_file) ? JSON.parse(File.read(map_file)) : {}
+map = carried.dup
 conflicts = []
 record = lambda do |a, b|
   if map.key?(b) && map[b] != a
@@ -69,12 +76,33 @@ learn_exact = lambda do |r, c|
 end
 
 # The path segments a record's short id follows in lobsters' URLs.
-ID_CONTEXTS = %w[s c comments messages stories].freeze
+ID_CONTEXTS = %w[s c comments messages stories mod_mails mails].freeze
+
+# Each record id a page names after a URL segment, with the segment, in page order.
+context_ids = lambda do |t|
+  t.each_index.filter_map { |i| [t[i - 1], t[i]] if i.positive? && ID_CONTEXTS.include?(t[i - 1]) && t[i].match?(ID) }
+end
 
 learn_body = lambda do |r, c|
   rt = tokens.(r)
   ct = tokens.(c)
-  return unless rt.length == ct.length
+  # Not given up where the pages' word counts differ (a relative time, "just now" against "less than a minute ago"):
+  # their record URLs still pair in order, when both name the same segments in the same order.
+  unless rt.length == ct.length
+    ri = context_ids.(rt)
+    ci = context_ids.(ct)
+    return unless ri.length == ci.length && ri.map(&:first) == ci.map(&:first)
+    shared = ri.map(&:last) & ci.map(&:last)
+    # Not a carried pair for an id both pages name: the record is the same on both sides here, so the pair is wrong.
+    shared.each { |id| conflicts << id if map.key?(id) && map[id] != id }
+    ri.zip(ci).each do |(_, a), (_, b)|
+      # Not an id both pages name: that record is on both sides, so a pair by position would only be a reordering.
+      next if a == b || shared.include?(a) || shared.include?(b)
+      pair = id_pair.(a, b)
+      record.(*pair) if pair
+    end
+    return
+  end
   rt.each_index do |i|
     next if i.zero? || rt[i] == ct[i] || rt[i - 1] != ct[i - 1]
     # Not only pages that differ in ids alone: a CSRF token or a clock differs too, so an id pair counts when the token before it agrees.
@@ -100,7 +128,9 @@ pairs.each do |rk, ck|
   next unless rb.valid_encoding? && cb.valid_encoding?
   learn_body.(rb, cb)
 end
+# Not a carried pair this replay contradicts: drop it rather than keep either side.
 conflicts.uniq.each { |b| map.delete(b) }
+File.write(map_file, JSON.pretty_generate(map)) unless map_file.empty?
 
 if map.empty?
   warn "  no ids to align"

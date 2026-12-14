@@ -31,15 +31,17 @@ pub fn apply_fused_independent_rewrites(app: &mut App) {
     let skip_exclude = super::exclude_predicate::app_defines_exclude(app);
     let skip_in = super::in_predicate::app_defines_in(app);
     let skip_including = super::including::app_defines_including(app);
+    let token_generators = super::secure_token::Generators::of(app);
     let fold = super::errors_full_messages::Fold::of(app);
 
     let controllers: HashSet<crate::ident::ClassId> = app.controllers.iter().map(|c| c.name.clone()).collect();
     let own_redirect_back = app.controllers.iter().any(|c| c.actions().any(|a| a.name.as_str() == "redirect_back"));
     super::for_each_owned_hook_body(app, &mut |owner, body| {
         let site = (owner, &fold);
+        let tokens = (owner, &token_generators);
         let in_controller = !own_redirect_back && owner.is_some_and(|o| controllers.contains(o));
         walk_postorder(body, &mut |e| {
-            rewrite_hook_node(e, skip_exclude, skip_in, skip_including, &site);
+            rewrite_hook_node(e, skip_exclude, skip_in, skip_including, &tokens, &site);
             if in_controller {
                 super::redirect_back::rewrite_node(e);
             }
@@ -47,14 +49,27 @@ pub fn apply_fused_independent_rewrites(app: &mut App) {
     });
     for view in &mut app.views {
         let site = (None, &fold);
+        let tokens = (None, &token_generators);
         walk_postorder(&mut view.body, &mut |e| {
-            rewrite_view_node(e, skip_exclude, skip_in, skip_including, &site);
+            rewrite_view_node(e, skip_exclude, skip_in, skip_including, &tokens, &site);
         });
     }
     super::for_each_test_body(app, &mut |body| {
         let site = (None, &fold);
         walk_postorder(body, &mut |e| rewrite_test_node(e, &site));
     });
+    // Every emit-bound root of a test module is a generator call site —
+    // a helper's parameter default (`def token(value =
+    // Article.generate_unique_secure_token(length: 32))`), a constant —
+    // and `for_each_test_body` reaches only the bodies. The other test
+    // rewrites keep the surface of the walks they came from.
+    let tokens = (None, &token_generators);
+    for tm in &mut app.test_modules {
+        super::for_each_test_module_body(tm, &mut |body| {
+            walk_postorder(body, &mut |e| super::secure_token::rewrite_node(e, &tokens));
+        });
+    }
+    super::presence_in::rewrite_test_roots(app);
 }
 
 /// Independent rewrites that must observe ingested (or already
@@ -106,6 +121,38 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool) {
             super::try_guard::rewrite_node(e, &try_definers, &try_parents);
         });
     });
+    // Fixture ERB too: `closes_at: <%= 1.day.from_now.to_fs(:db) %>` is
+    // the fixture idiom for a time column, and the emitted loader
+    // evaluates it like any test body, where `to_fs` would raise.
+    for fixture in &mut app.fixtures {
+        // Fixture ERB is never analyzed, so a preamble local bound to a
+        // Date (`<% due = Date.new(2026, 1, 2) %>`) is typed here, where
+        // `to_fs` reads the type, by the same spelling a direct receiver
+        // is known by. In evaluation order: each read takes the binding
+        // it sees, a write of anything but a Date undoes it, and the
+        // record values, evaluated after the preamble, take what is left.
+        let mut date_locals: BTreeSet<Symbol> = BTreeSet::new();
+        for e in fixture.preamble.iter_mut() {
+            type_date_locals(e, &mut date_locals);
+        }
+        if !date_locals.is_empty() {
+            let values = fixture.records.values_mut().flat_map(|record| record.values_mut()).filter_map(|value| match value {
+                crate::dialect::FixtureValue::Ruby(e) => Some(e),
+                crate::dialect::FixtureValue::Scalar(_) => None,
+            });
+            for e in values {
+                type_date_locals(e, &mut date_locals.clone());
+            }
+        }
+        let records = fixture.records.values_mut().flat_map(|record| record.values_mut());
+        let values = records.filter_map(|value| match value {
+            crate::dialect::FixtureValue::Ruby(e) => Some(e),
+            crate::dialect::FixtureValue::Scalar(_) => None,
+        });
+        for e in fixture.preamble.iter_mut().chain(values) {
+            walk_postorder(e, &mut |e| super::time_current::rewrite_node(e, &formats, zoned_time));
+        }
+    }
     // `try_guard` also rewrites test constants and inner-class methods,
     // which `for_each_test_body` does not reach, and `webmock` the
     // inner-class methods: an included test helper is carried in as
@@ -474,6 +521,7 @@ fn rewrite_hook_node(
     skip_exclude: bool,
     skip_in: bool,
     skip_including: bool,
+    tokens: &super::secure_token::Site<'_>,
     full_messages: &super::errors_full_messages::Site<'_>,
 ) {
     super::pathname_ctor::rewrite_node(e);
@@ -488,6 +536,7 @@ fn rewrite_hook_node(
     super::range_enumerable::rewrite_node(e);
     super::csv_generate::rewrite_node(e);
     super::presence_in::rewrite_node(e);
+    super::secure_token::rewrite_node(e, tokens);
     super::enumerable_ext::rewrite_node(e);
     super::boolean_cast::rewrite_node(e);
     super::values_at_splat::rewrite_node(e);
@@ -523,6 +572,7 @@ fn rewrite_view_node(
     skip_exclude: bool,
     skip_in: bool,
     skip_including: bool,
+    tokens: &super::secure_token::Site<'_>,
     full_messages: &super::errors_full_messages::Site<'_>,
 ) {
     super::pathname_ctor::rewrite_node(e);
@@ -536,6 +586,7 @@ fn rewrite_view_node(
     super::range_enumerable::rewrite_node(e);
     super::csv_generate::rewrite_node(e);
     super::presence_in::rewrite_node(e);
+    super::secure_token::rewrite_node(e, tokens);
     super::enumerable_ext::rewrite_node(e);
     super::boolean_cast::rewrite_node(e);
     if !skip_exclude {
@@ -583,7 +634,88 @@ fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool) {
     super::send_file::rewrite_node(e);
 }
 
-fn walk_postorder(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
+/// One step of the fixture-local Date flow (`apply_fused_context_rewrites`):
+/// `dates` holds the locals bound to a Date at this point. A read is
+/// typed from it; an assignment evaluates its value first (whose own
+/// writes count), then binds or unbinds its target. Anything that is not
+/// straight-line (a branch, a loop, a block) is walked in order from
+/// what holds on entry, and afterwards forgets every local it writes,
+/// since which write ran isn't known after it.
+fn type_date_locals(e: &mut Expr, dates: &mut BTreeSet<Symbol>) {
+    use crate::expr::LValue;
+    match &mut *e.node {
+        ExprNode::Seq { exprs } => {
+            for e in exprs {
+                type_date_locals(e, dates);
+            }
+            return;
+        }
+        ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+            type_date_locals(value, dates);
+            if super::time_current::is_date_receiver(value) {
+                dates.insert(name.clone());
+            } else {
+                dates.remove(name);
+            }
+            return;
+        }
+        ExprNode::MultiAssign { targets, value } => {
+            type_date_locals(value, dates);
+            for target in targets.iter() {
+                if let LValue::Var { name, .. } = target {
+                    dates.remove(name);
+                }
+            }
+            return;
+        }
+        // A bare read, or (each value is parsed on its own) a local
+        // spelled as a bare call.
+        ExprNode::Var { name, .. } => {
+            if e.ty.is_none() && dates.contains(name) {
+                e.ty = Some(crate::ty::Ty::Date);
+            }
+            return;
+        }
+        ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+            if e.ty.is_none() && dates.contains(method) {
+                e.ty = Some(crate::ty::Ty::Date);
+            }
+            return;
+        }
+        _ => {}
+    }
+    let straight = matches!(&*e.node, ExprNode::Send { block: None, .. } | ExprNode::Lit { .. } | ExprNode::Const { .. } | ExprNode::Var { .. });
+    if straight {
+        e.node.for_each_child_mut(&mut |c| type_date_locals(c, dates));
+    } else {
+        // In order inside it, from what holds on entry; nothing it binds
+        // survives it.
+        let mut inside = dates.clone();
+        e.node.for_each_child_mut(&mut |c| type_date_locals(c, &mut inside));
+        forget_written(e, dates);
+    }
+}
+
+/// Unbind every local `e` writes anywhere inside it.
+fn forget_written(e: &Expr, dates: &mut BTreeSet<Symbol>) {
+    use crate::expr::LValue;
+    match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+            dates.remove(name);
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for target in targets {
+                if let LValue::Var { name, .. } = target {
+                    dates.remove(name);
+                }
+            }
+        }
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| forget_written(c, dates));
+}
+
+pub(super) fn walk_postorder(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
     expr.node.for_each_child_mut(&mut |c| walk_postorder(c, f));
     f(expr);
 }

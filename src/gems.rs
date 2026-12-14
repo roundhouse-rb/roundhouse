@@ -801,7 +801,6 @@ const FATES: &[(&str, GemFate)] = &[
     ("elastic-apm", GemFate::Modeled), // catalog/gems: ElasticAPM, SpanHelpers; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target     // ingest/discard: include Discard::Model -> scopes + predicates + discard/undiscard (not discard_all/undiscard_all); Relation#unscope(where:)
     ("faye-websocket", GemFate::Modeled), // Spinel faye_websocket: text/open/message/close; no protocols/error events
     ("eventmachine", GemFate::Modeled), // Spinel faye_websocket: schedule runs on the caller, no reactor
-    ("faker", GemFate::Modeled),       // catalog/gems: Faker::*
     ("friendly_id", GemFate::Modeled), // lower/friendly_id + registry: friendly_id/friendly/to_param, Relation#friendly_find (slugged [+history] finder only; slug generation on save, :scoped/:finders/:simple_i18n unmodeled)
     ("geared_pagination", GemFate::Modeled), // registry/controllers: set_page_and_extract_portion_from
     ("faraday", GemFate::Modeled),     // catalog/gems: Faraday; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
@@ -820,6 +819,8 @@ const FATES: &[(&str, GemFate)] = &[
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
     ("pagy", GemFate::Modeled),        // registry/controllers + analyze/body/pagy + runtime action_controller/pagy.rb: pagy(scope[, limit: n]) offset paginator, Pagy#series_nav/info_tag/readers (English); before 43, pagy9.rb: pagy/pagy_array(limit:, page:, items:), readers, series, vars[k], pagy_url_for, the overflow/array extras; other paginators/options/helpers refused
     ("pdf-reader", GemFate::Modeled),  // catalog/gems: PDF::Reader
+    ("phlex", GemFate::Modeled), // ingest/phlex: never compiled from source; a component is refused until it is lowered
+    ("phlex-rails", GemFate::Modeled), // as phlex
     ("platform_agent", GemFate::Modeled), // useragent port
     ("pretender", GemFate::Modeled), // impersonates with local current_* → true_* wrap + impersonate_*; inherited-only stays unsupported
     ("pushover", GemFate::Modeled),    // catalog/gems: Pushover
@@ -1039,7 +1040,7 @@ pub(crate) fn is_core_constant(written: &[&str]) -> bool {
         [root] => RUBY_CORE.contains(root),
         [root, ..] if RUBY_CORE.contains(root) => {
             let full = path.join("::");
-            crate::emit::audit::CORE_CONSTANTS.binary_search(&full.as_str()).is_ok()
+            crate::ruby_core::CORE_CONSTANTS.binary_search(&full.as_str()).is_ok()
                 || crate::analyze::is_core_value_constant(&full)
         }
         _ => false,

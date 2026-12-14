@@ -34,22 +34,9 @@
 //! `find_by!`, and anything else reaches the runtime's
 //! `Relation#find_sole_by` / `Base.find_sole_by`.
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode};
 use crate::ident::Symbol;
 use crate::ty::Ty;
-
-pub fn apply_destroy_by_lowering(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-    for view in &mut app.views {
-        rewrite(&mut view.body);
-    }
-}
-
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
-}
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else {

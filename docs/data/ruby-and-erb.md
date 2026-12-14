@@ -221,6 +221,69 @@ no app ancestor defines is refused at the alias, including one of a
 core superclass's method (`class Errors < Hash; alias count size`),
 which needs the core classes' signatures.
 
+### `.freeze` and Ruby 4.0's Ractor idioms
+
+`value.freeze` stays a call in the IR. The constant folding that reads a
+list or Hash constant (`MODES = %w[a b].freeze`) looks through it. The
+Ruby, JRuby and Spinel trees write it back; whether Spinel's runtime
+then refuses a mutation is Spinel's. TypeScript drops it (it writes
+`static MODES = ["a", "b"]`), so the value stays mutable there. A
+program that never mutates a frozen value behaves the same, but one
+that rescues the `FrozenError` does not.
+
+An app written for Ruby 4.0 may never start a Ractor and still use two
+of its idioms. The IR keeps both as written, and the analysis types them
+as the plain Ruby they amount to:
+
+- `Ractor.make_shareable(value)` freezes `value` deeply and returns it,
+  so it is typed as `value`. A model body's constant folding
+  (`ClassConsts`) reads `NAME = Ractor.make_shareable(…)` as it reads
+  `NAME = ….freeze`, so a validation naming it still lowers. A class
+  macro's list constants look through it too, which no test pins. The
+  other readers that look through `.freeze` (a library class's or the
+  routes' constants, enum key lists, `delegated_type` types) do not look
+  through this call: there it is a constant whose value is not a
+  literal. A call with `copy: true` returns a deep copy instead, and
+  stays reported.
+- `define_method(name, &Ractor.shareable_proc { … })` defines the same
+  method as `define_method(name) { … }`, since the method's self is its
+  receiver either way. The block is typed as that method's body. What
+  the wrapper adds is that the method can be called from another
+  Ractor.
+
+The CRuby (`ruby`) tree writes both calls back as the source has them,
+so the emitted program is as shareable across Ractors as its source.
+The exceptions are a `define_method` that ingest expands into a `def`
+(a loop over a constant list in `ingest::define_method_loop`, or a
+class macro the app calls in its body). Such a method is a plain
+`def` there, which any Ractor may call.
+
+No other target has `Ractor`. JRuby never shipped it (and
+`shareable_proc` is Ruby 4.0's), so the JRuby tree gets the lowered
+form. Whether Spinel compiles these two calls is undetermined: no
+Spinel run checks `make_shareable` or `shareable_proc`, so Spinel is
+given the lowered form too. For every target but CRuby,
+`lower::ractor_shareable` rewrites the
+calls before the analysis, into `value.freeze` and
+`define_method(name) { … }`, and the analysis then types neither call:
+one the rewrite misses is reported as the unsupported `Ractor` it is.
+The lowered form is where the two divergences apply:
+
+- Ruby freezes `value` deeply: its elements, keys and values. `.freeze`
+  freezes only the value itself, so in
+  `Ractor.make_shareable({ "a" => [1] })` the Hash is frozen but its
+  Array is not. A program differs only if it mutates a nested value,
+  which raises in Ruby, or asks whether one is `frozen?`.
+- For a Proc, Ruby raises `Ractor::IsolationError` unless what it
+  captures is already shareable. `shareable_proc` raises the same way,
+  or when the block captures a local that is assigned again. A program
+  that loads has passed those checks. The lowered program never makes
+  them.
+
+Every other use of `Ractor` stays reported: `Ractor.new`,
+`make_shareable` with `copy: true`, and `shareable_proc` outside
+`define_method`'s block slot (`define_singleton_method`'s included).
+
 ## ERB → Ruby → IR
 
 ### Why compile to Ruby?

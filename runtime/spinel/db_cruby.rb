@@ -267,28 +267,64 @@ module Db
   # (connection.rb) — see the contract note in runtime/ruby/db.rbs.
   # `Fiber[:k]` for the same reason `current_dbh` above uses it.
   def self._txn_depth
+    own_txn_state
     d = Fiber[:ar_txn_depth]
     d.nil? ? 0 : d
   end
 
   def self._txn_depth=(value)
+    own_txn_state
     Fiber[:ar_txn_depth] = value
+  end
+
+  # The transaction state above and below belongs to the thread that
+  # wrote it, as a lease does (`lease_visible?`). Fiber storage is
+  # copied into a thread started from this one, so a thread started
+  # inside a transaction read its depth while leasing a connection of
+  # its own with nothing open on it: a `transaction` block there sent
+  # no BEGIN, and its writes were enlisted in the other thread's list.
+  # One started after the transaction still shared the two lists,
+  # which stay in the storage once they exist. The job drain thread,
+  # which the first enqueue of the process starts, was one or the
+  # other for as long as the process lived. Such a thread starts from
+  # depth 0 with lists of its own, as in Rails, where the transaction
+  # is the connection's.
+  #
+  # The owner is the thread, not the fiber the query cache is kept by
+  # (`own_qcache`): a fiber of the same thread works on the same
+  # connection, so it is inside the same transaction. So is a thread
+  # started inside a pinned transaction (`reserve_txn_connection`),
+  # which reads and writes that transaction's connection. The pin does
+  # not stand in for the owner: it ends with the COMMIT, and the commit
+  # callbacks read these lists after it, so the thread that pins takes
+  # the state as its own first.
+  def self.own_txn_state
+    return nil if Fiber[:ar_txn_owner] == Thread.current || Fiber[:db_txn_pin] == true
+    Fiber[:ar_txn_owner] = Thread.current
+    Fiber[:ar_txn_depth] = nil
+    Fiber[:ar_txn_joinable_bits] = nil
+    Fiber[:ar_txn_records] = nil
+    Fiber[:ar_txn_callbacks] = nil
+    nil
   end
 
   # Bit `depth - 1` of this integer is whether that frame can be joined.
   # Same fiber slot as the depth. See runtime/ruby/db.rbs.
   def self._txn_joinable_bits
+    own_txn_state
     bits = Fiber[:ar_txn_joinable_bits]
     bits.nil? ? 0 : bits
   end
 
   def self._txn_joinable_bits=(value)
+    own_txn_state
     Fiber[:ar_txn_joinable_bits] = value
   end
 
   # The open transaction's enlisted writes (connection.rb), held in the
   # same per-thread storage as the depth.
   def self._txn_records
+    own_txn_state
     records = Fiber[:ar_txn_records]
     if records.nil?
       records = []
@@ -300,6 +336,7 @@ module Db
   # The work `current_transaction.after_commit` holds for the COMMIT
   # (ActiveRecord::Base._after_commit), beside the records above.
   def self._txn_callbacks
+    own_txn_state
     work = Fiber[:ar_txn_callbacks]
     if work.nil?
       work = []
@@ -768,6 +805,10 @@ module Db
       end
       conn = @pool.checkout
     end
+    # Before the pin, which `own_txn_state` trusts: the state a thread
+    # copied from the one that started it is not this transaction's,
+    # and this thread still owns its own once the COMMIT ends the pin.
+    own_txn_state
     Fiber[:db_handle] = conn
     Fiber[:db_owner] = Thread.current
     Fiber[:db_txn_pin] = true
@@ -798,6 +839,8 @@ module Db
     # invalidates the whole query cache on write; so do we.
     complete_before_write(sql)
     Fiber[:rh_qc_gen] = qc_generation + 1
+    # The slot, not `own_qcache`: a write made by a fiber or a thread the
+    # request started still empties the cache the request reads through.
     qcache = Fiber[:rh_qcache]
     qcache.clear unless qcache.nil?
     conn = sql == "BEGIN" && !in_lease? ? reserve_txn_connection : current_dbh
@@ -1330,7 +1373,22 @@ module Db
     # turn the cache back on inside the same request, and a later write
     # must still reach them. A lease's end drops an abandoned request's
     # (`release_open_statements`).
+    Fiber[:rh_qcache_owner] = Fiber.current
     Fiber[:rh_qcache] = {}
+  end
+
+  # This fiber's query cache, or nil. Fiber storage is copied into a
+  # thread or fiber started from this one, and the copy would share the
+  # Hash: the job drain thread, which a request's first job starts, read
+  # that request's cache for the life of the process, and only its own
+  # writes emptied it. The cache carries the fiber that turned it on, as
+  # the partial replays do (`own_partials`); another reads the database.
+  # A write is not asked who owns the cache: whoever copied the slot
+  # still empties it (`write`), as before.
+  def self.own_qcache
+    qcache = Fiber[:rh_qcache]
+    return nil if qcache.nil? || !Fiber[:rh_qcache_owner].equal?(Fiber.current)
+    qcache
   end
   # Whether a statement's SQL writes, for one prepared rather than run
   # through `Db.write`. The Spinel shim asks SQLite (`sqlite3_stmt_readonly`);
@@ -1511,7 +1569,7 @@ module Db
 
   # Is the replay cache on for this fiber? (`ActiveRecord::Base.uncached`)
   def self.query_cache_enabled?
-    !Fiber[:rh_qcache].nil?
+    !own_qcache.nil?
   end
 
   # Statement identity => owning handle, on the leased connection. This
@@ -1563,7 +1621,7 @@ module Db
     # value containing `?` would also skip qcache — a safe miss, never a
     # wrong result.)
     parameterized = sql.include?("?")
-    qcache = Fiber[:rh_qcache]
+    qcache = own_qcache
     if !qcache.nil? && !parameterized && (hit = qcache[sql])
       # A replay is not a round trip, and `capture_sql` does not count
       # it — the same rule as Rails' SQLCounter, which skips CACHE
@@ -1647,7 +1705,7 @@ module Db
     sql = binds[0].to_s
     key = binds[1].to_s
     return prepare_plain(key) if binds.length <= 2
-    qcache = Fiber[:rh_qcache]
+    qcache = own_qcache
     cacheable = !qcache.nil? && !key.include?("?")
     if cacheable && (hit = qcache[key])
       return replay_handle(hit, key)
@@ -1670,7 +1728,7 @@ module Db
   # request result cache still applies. Partial replays already promote
   # to a transient statement, which finalize closes.
   def self.prepare_uncached(sql)
-    qcache = Fiber[:rh_qcache]
+    qcache = own_qcache
     parameterized = sql.include?("?")
     if !qcache.nil? && !parameterized && (hit = qcache[sql])
       return replay_handle(hit, sql)
@@ -1849,7 +1907,7 @@ module Db
       return
     end
     if (c = entry[:capture])
-      qcache = Fiber[:rh_qcache]
+      qcache = own_qcache
       # A capture a write crossed holds rows from both sides of it;
       # Rails' cache never sees those (the write empties it after the
       # read), so it is not published.

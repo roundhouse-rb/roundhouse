@@ -35,7 +35,15 @@ object Db {
     private val tlConn: ThreadLocal<Connection> = ThreadLocal.withInitial {
         val p = path ?: error("Db not opened")
         val c = DriverManager.getConnection("jdbc:sqlite:$p")
-        c.createStatement().use { it.execute("PRAGMA busy_timeout=5000") }
+        c.createStatement().use {
+            it.execute("PRAGMA busy_timeout=5000")
+            // As Rails' SQLite adapter opens its own (DEFAULT_PRAGMAS): SQLite's
+            // rollback journal at FULL fsyncs the database and its journal on every
+            // commit; WAL at NORMAL fsyncs only at a checkpoint, and loses at most
+            // the last commits to a power failure, never to a process crash.
+            it.execute("PRAGMA journal_mode=WAL")
+            it.execute("PRAGMA synchronous=NORMAL")
+        }
         c
     }
     private val tlStatements: ThreadLocal<HashMap<Long, ResultSet>> =

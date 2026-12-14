@@ -539,7 +539,7 @@ fn block_has_file_field(body: &Expr, form_param: &str, ctx: &ViewCtx) -> bool {
 
 /// `method: :get` (or "get") as written: Rails' form then says `method="get"` and carries no
 /// `_method` or authenticity token (mission_control-jobs' job filters).
-fn is_get(method: &Expr) -> bool {
+pub(super) fn is_get(method: &Expr) -> bool {
     str_or_sym_literal(method).is_some_and(|m| m.eq_ignore_ascii_case("get"))
 }
 

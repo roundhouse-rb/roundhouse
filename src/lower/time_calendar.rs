@@ -8,18 +8,6 @@ use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 use crate::ty::Ty;
 
-pub fn apply_time_calendar_grounding(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-    for view in &mut app.views {
-        rewrite(&mut view.body);
-    }
-}
-
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
-}
-
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     // Crystal prints these names literally. The rewrite used to live in
     // `emit/crystal/expr.rs`. `time_current` calls the same function on

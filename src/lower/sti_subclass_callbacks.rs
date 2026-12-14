@@ -90,26 +90,12 @@ pub fn apply_sti_subclass_callbacks(app: &mut App) {
             continue;
         }
         let mut folds: Vec<(&'static str, Vec<Symbol>)> = Vec::new();
-        lc.unknown_calls.retain(|call| {
-            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
-                return true;
-            };
-            let Some(hook) = hook_method(method.as_str()) else { return true };
-            // Every argument must be a bare symbol. A trailing option
-            // hash (`if:`, `on:`) means conditions this fold cannot
-            // honor, so the whole declaration is left alone.
-            let mut targets = Vec::new();
-            for a in args {
-                let ExprNode::Lit { value: Literal::Sym { value } } = &*a.node else {
-                    return true;
-                };
-                targets.push(value.clone());
+        lc.unknown_calls.retain(|call| match folded(call) {
+            Some(fold) => {
+                folds.push(fold);
+                false
             }
-            if targets.is_empty() {
-                return true;
-            }
-            folds.push((hook, targets));
-            false
+            None => true,
         });
         for (hook, targets) in folds {
             for target in targets {
@@ -120,6 +106,26 @@ pub fn apply_sti_subclass_callbacks(app: &mut App) {
             stamp_inheritance_column(lc);
         }
     }
+}
+
+/// Whether [`apply_sti_subclass_callbacks`] folds `call`, a class-body call of `lc`, into a hook.
+pub(crate) fn claims(app: &App, lc: &crate::dialect::LibraryClass, call: &Expr) -> bool {
+    lc.parent.as_ref().is_some_and(|p| app.models.iter().any(|m| &m.name == p)) && folded(call).is_some()
+}
+
+/// A callback declaration's hook and its targets: the bare-symbol form only. A trailing option hash (`if:`, `on:`)
+/// means conditions this fold cannot honor, so the whole declaration is left alone.
+fn folded(call: &Expr) -> Option<(&'static str, Vec<Symbol>)> {
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { return None };
+    let hook = hook_method(method.as_str())?;
+    let targets = args
+        .iter()
+        .map(|a| match &*a.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!targets.is_empty()).then_some((hook, targets))
 }
 
 /// `def initialize(attrs = {}); super(attrs); self.type = "<Name>" if

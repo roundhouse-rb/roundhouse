@@ -81,7 +81,7 @@ fn a_shared_case_waits_on_its_own_group_only() {
 }
 
 #[test]
-fn contract_cases_adding_routes_share_a_build_and_a_rewritten_route_does_not() {
+fn contract_cases_editing_one_app_file_share_a_build_while_the_edits_compose() {
     let dir = std::env::temp_dir().join(format!("rh-bundle-routes-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (base, collected) = (dir.join("base"), dir.join("collected"));
@@ -110,6 +110,64 @@ fn contract_cases_adding_routes_share_a_build_and_a_rewritten_route_does_not() {
     let out = dir.join("plan.json");
     emit_and_run::bundle::plan(&collected, &out);
     let units: Vec<Vec<String>> = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
-    assert_eq!(units, vec![vec!["json".to_string(), "kinds".to_string()]]);
+    // Not `inline`: it rewrites the line the others find their text in.
+    assert_eq!(units, vec![vec!["json".to_string(), "kinds".to_string(), "rewritten".to_string()]]);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn each_case_runs_in_a_method_of_its_own_so_its_locals_are_its_own() {
+    use emit_and_run::bundle::case_entry;
+    assert_eq!(
+        case_entry(2, "klass = Widget\np klass.new"),
+        "def __rh_case_2\nklass = Widget\np klass.new\nend\nif ARGV[0] == \"2\"\n  __rh_case_2\nend\n"
+    );
+}
+
+#[test]
+fn a_script_a_method_body_cannot_hold_stays_at_the_top_level() {
+    use emit_and_run::bundle::{case_entry, runs_in_a_method};
+    for script in [
+        "class Helper\nend\np Helper",
+        "  class Helper\n  end\np Helper",
+        "[1].each do\n  module Kit; end\nend",
+        "A, B = 1, 2\np A",
+        "x, LIMIT = 1, 2",
+        "x = 1; class Helper; end\np Helper",
+        "p(X = 1)",
+        "def helper = 1\np helper",
+        "LIMIT = 3\np LIMIT",
+        "[1].each { |x| return if x }",
+        "p binding.local_variables",
+        "p __method__",
+    ] {
+        assert!(!runs_in_a_method(script), "{script}");
+        assert_eq!(case_entry(0, script), format!("if ARGV[0] == \"0\"\n{script}\nend\n"));
+    }
+    for script in [
+        "x = Widget.new\np x == Widget.new",
+        "  class_name = \"Widget\"\np class_name",
+        "p(defined?(Foo))",
+        "a, b = 1, 2\np a + b",
+        "h = {}\nh[:k] ||= 1\np h",
+        "p(Widget.count >= 1)",
+        "Config::LIMIT ||= 3",
+        "klass = Class.new\nobj = class << klass; self; end\np obj",
+    ] {
+        assert!(runs_in_a_method(script), "{script}");
+    }
+}
+
+#[test]
+fn a_method_two_cases_add_with_different_bodies_is_named_for_the_merge_to_refuse() {
+    use emit_and_run::bundle::added_methods;
+    let find = "class Article < ApplicationRecord\n";
+    let a = added_methods(find, "class Article < ApplicationRecord\n  def label\n    \"a\"\n  end\n");
+    let b = added_methods(find, "class Article < ApplicationRecord\n  def label\n    \"b\"\n  end\n  def other = 1\n");
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].0, "label");
+    assert_eq!(b.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["label", "other"]);
+    assert_ne!(a[0].1, b[0].1);
+    let one_line = added_methods(find, "class Article < ApplicationRecord\n  def label; \"c\"; end\n");
+    assert_eq!(one_line[0].0, "label");
 }

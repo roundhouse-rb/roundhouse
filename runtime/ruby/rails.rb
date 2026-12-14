@@ -162,6 +162,14 @@ module Rails
       File.exist?(@base)
     end
 
+    def file?
+      File.file?(@base)
+    end
+
+    def directory?
+      File.directory?(@base)
+    end
+
     # Pathname#expand_path: the absolute path. Here the root is the
     # directory the app serves from, which `File.expand_path` reads. Rails.root
     # is absolute, so a directory argument never moves the path, but it is
@@ -589,6 +597,24 @@ module Rails
     # it has neither load_defaults nor an explicit setting.
     def action_controller_escape_json_responses
       false
+    end
+
+    # ActionMailer's delivery settings, Rails' defaults; ingest lifts an app's `config.action_mailer.*` per environment
+    # over them (`lift_read_framework_settings`).
+    def action_mailer_delivery_method
+      :smtp
+    end
+
+    def action_mailer_smtp_settings
+      { address: "localhost", port: 25, domain: "localhost.localdomain", user_name: nil, password: nil, authentication: nil, enable_starttls_auto: true }
+    end
+
+    def action_mailer_raise_delivery_errors
+      true
+    end
+
+    def action_mailer_perform_deliveries
+      true
     end
 
     def active_support_escape_js_separators_in_json

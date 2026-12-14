@@ -123,9 +123,18 @@ module ActiveSupport
       nil
     end
 
-    # One statement from `Db.record_query`. A subscriber that itself
-    # queries does not re-enter, or the callback would notify itself.
+    # One statement from `Db.record_query`, for every statement: with no
+    # `sql.active_record` subscriber there is nobody to publish to, so
+    # nothing is built. The subscriber list is read on each call, not the
+    # flag `refresh_listening` keeps: two threads changing subscriptions at
+    # once can leave the flag false with a subscriber in the list. That is
+    # the lookup per statement the flags above avoid: with no subscriber
+    # of any name the list is empty, with subscribers to other events it
+    # is walked and nothing is built, and with one to SQL the publish
+    # walks it anyway. A subscriber that itself queries does not
+    # re-enter, or the callback would notify itself.
     def self.sql(statement)
+      return nil unless listening?("sql.active_record")
       return nil if Thread.current[:active_support_publishing_sql] == true
       Thread.current[:active_support_publishing_sql] = true
       begin

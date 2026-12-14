@@ -11,7 +11,7 @@ end
         .write("app/models/profile.rb", r##"class Profile < ApplicationRecord
 end
 "##)
-        .write("app/models/probe.rb", r##"module Probe
+        .write("app/models/json_update_columns_probe.rb", r##"module JsonUpdateColumnsProbe
   def self.check(label, ok)
     raise "#{label} differs from Rails" unless ok
   end
@@ -43,4 +43,4 @@ end
 "##)
 }
 
-pub const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
+pub const SCRIPT: &str = "JsonUpdateColumnsProbe.run\nputs \"probe passed\"\n";

@@ -253,7 +253,7 @@ impl Names<'_> {
             return None;
         }
         let written = path.iter().map(Symbol::as_str).collect::<Vec<_>>().join("::");
-        if crate::emit::audit::CORE_CONSTANTS.binary_search(&written.as_str()).is_ok() {
+        if crate::ruby_core::CORE_CONSTANTS.binary_search(&written.as_str()).is_ok() {
             return None;
         }
         let written_len: usize = path.iter().map(|s| s.as_str().len()).sum::<usize>() + 2 * (path.len() - 1);

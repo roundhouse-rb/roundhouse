@@ -1,20 +1,7 @@
 // Not passed through: spinel's `csv` package takes no `headers:` / `write_headers:`, so the header row is written as the block's first row.
-use crate::app::App;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
-
-pub fn apply_csv_generate_lowering(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-    for view in &mut app.views {
-        rewrite(&mut view.body);
-    }
-}
-
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
-}
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     let ExprNode::Send {

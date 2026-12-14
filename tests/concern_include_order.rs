@@ -1496,14 +1496,11 @@ fn an_included_hooks_alias_method_copies_the_includers_earlier_def() {
 }
 
 /// The includer's own `value`, written after the `include`, comes after the
-/// hook's alias: Ruby's `label` is the concern's `"real"`. The controller
-/// would copy its own `value`, so the alias is left out and the includer
-/// has no `label`, as before (#2349).
+/// hook's alias, which has copied the concern's: `label` is `"real"` (#2425).
 #[test]
-fn an_included_hooks_alias_method_of_a_def_the_includer_writes_later_gives_nothing() {
+fn an_included_hooks_alias_method_copies_the_concerns_def_under_the_includers_later_def() {
     let source = "module HookAliasLaterHost\n  extend ActiveSupport::Concern\n\n  def value\n    \"real\"\n  end\n\n  included do\n    alias_method :label, :value\n  end\nend\n";
-    let controller = emitted_controller(&[("hook_alias_later_host", source)], "  include HookAliasLaterHost\n\n  def value\n    \"own\"\n  end\n", BuildTarget::Ruby);
-    assert!(!controller.contains("def label"), "{controller}");
+    single_case(&[("hook_alias_later_host", source)], "  include HookAliasLaterHost\n\n  def value\n    \"own\"\n  end\n", "label", "real");
 }
 
 
@@ -1517,14 +1514,163 @@ fn an_included_hooks_alias_method_copies_its_def_over_an_earlier_includes() {
     single_case(&[HOOK_ALIAS_LABELED, HOOK_ALIAS_OTHER], "  include HookAliasOther\n  include HookAliasLabeled\n", "label", "real");
 }
 
-/// A module included after the concern defines `value`: Ruby's `label` is
-/// the concern's `"real"`, but the controller would copy the later
-/// module's, so the alias is left out and the includer has no `label`, as
-/// before (#2349).
+/// A module included after the concern defines `value`: the hook has
+/// copied the concern's by then, so `label` is `"real"` (#2425).
 #[test]
-fn an_included_hooks_alias_method_of_a_def_a_later_include_brings_gives_nothing() {
-    let controller = emitted_controller(&[HOOK_ALIAS_LABELED, HOOK_ALIAS_OTHER], "  include HookAliasLabeled\n  include HookAliasOther\n", BuildTarget::Ruby);
+fn an_included_hooks_alias_method_copies_its_def_under_a_later_includes() {
+    single_case(&[HOOK_ALIAS_LABELED, HOOK_ALIAS_OTHER], "  include HookAliasLabeled\n  include HookAliasOther\n", "label", "real");
+}
+
+/// The includer's `alias label other` and then `alias saved label`, ahead of
+/// the concern whose hook aliases `label` to its `value`: `saved` took
+/// `label` while it was still `other`, so it stays `"own"` (#2425).
+#[test]
+fn an_alias_of_a_name_an_included_hook_rebinds_keeps_the_earlier_method() {
+    single_case(&[HOOK_ALIAS_LABELED], "  def other\n    \"own\"\n  end\n\n  alias label other\n  alias saved label\n\n  include HookAliasLabeled\n", "saved", "own");
+}
+
+/// The same, read through `label`: the hook's alias is the last, `"real"` (#2425).
+#[test]
+fn a_name_an_included_hook_rebinds_after_the_includers_aliases_is_the_hooks() {
+    single_case(&[HOOK_ALIAS_LABELED], "  def other\n    \"own\"\n  end\n\n  alias label other\n  alias saved label\n\n  include HookAliasLabeled\n", "label", "real");
+}
+
+/// The same aliases with `alias saved label` after the `include`: the hook has
+/// rebound `label` by then, so `saved` is the hook's, `"real"` (#2425).
+#[test]
+fn an_alias_after_the_include_whose_hook_rebinds_the_name_takes_the_hooks() {
+    single_case(&[HOOK_ALIAS_LABELED], "  def other\n    \"own\"\n  end\n\n  alias label other\n\n  include HookAliasLabeled\n\n  alias saved label\n", "saved", "real");
+}
+
+/// The includer's own `def label`, then the concern whose hook aliases `label`
+/// to its `value`: the hook runs later, so `label` is `"real"` (#2425).
+#[test]
+fn an_included_hooks_alias_method_replaces_the_includers_earlier_def() {
+    single_case(&[HOOK_ALIAS_LABELED], "  def label\n    \"old\"\n  end\n\n  include HookAliasLabeled\n", "label", "real");
+}
+
+/// The same `def label` with `alias saved label` before the `include`: `saved`
+/// took the includer's method, `"old"` (#2425).
+#[test]
+fn an_alias_of_the_includers_def_a_hook_replaces_keeps_the_def() {
+    single_case(&[HOOK_ALIAS_LABELED], "  def label\n    \"old\"\n  end\n\n  alias saved label\n\n  include HookAliasLabeled\n", "saved", "old");
+}
+
+/// The same, read through `label`: the hook's, `"real"` (#2425).
+#[test]
+fn an_included_hooks_alias_method_replaces_the_includers_aliased_def() {
+    single_case(&[HOOK_ALIAS_LABELED], "  def label\n    \"old\"\n  end\n\n  alias saved label\n\n  include HookAliasLabeled\n", "label", "real");
+}
+
+const HOOK_ALIAS_TEMP: (&str, &str) = ("hook_alias_temp", "module HookAliasTemp\n  extend ActiveSupport::Concern\n\n  def alt\n    \"alt\"\n  end\n\n  included do\n    alias_method :temp, :alt\n  end\nend\n");
+
+/// The includer's `attr_reader :label`, then the concern whose hook aliases
+/// `label` to its `value`: the hook runs later, so `label` is `"real"` (#2425).
+#[test]
+fn an_included_hooks_alias_method_replaces_the_includers_earlier_reader() {
+    single_case(&[HOOK_ALIAS_LABELED], "  attr_reader :label\n\n  include HookAliasLabeled\n", "label", "real");
+}
+
+/// The same reader with `alias saved label` before the include: `label` is
+/// still the hook's, `"real"` (#2425).
+#[test]
+fn an_included_hooks_alias_method_replaces_the_includers_aliased_reader() {
+    single_case(&[HOOK_ALIAS_LABELED], "  attr_reader :label\n  alias saved label\n\n  include HookAliasLabeled\n", "label", "real");
+}
+
+/// `alias temp label` takes the includer's `def label`; `alias saved temp`,
+/// after the include that replaces `label` and before the one that replaces
+/// `temp`, takes that same method: `"old"` (#2425).
+#[test]
+fn an_alias_of_an_alias_of_a_replaced_def_keeps_the_def() {
+    single_case(&[HOOK_ALIAS_LABELED, HOOK_ALIAS_TEMP], "  def label\n    \"old\"\n  end\n\n  alias temp label\n\n  include HookAliasLabeled\n\n  alias saved temp\n\n  include HookAliasTemp\n", "saved", "old");
+}
+
+/// The includer's own `value`, written between an earlier `include` that
+/// defines `value` too and the concern's: the includer's is found first,
+/// so `label` is `"own"` (#2425).
+#[test]
+fn an_included_hooks_alias_method_copies_the_includers_def_over_an_earlier_includes() {
+    single_case(&[HOOK_ALIAS_LABELED, HOOK_ALIAS_OTHER], "  include HookAliasOther\n\n  def value\n    \"own\"\n  end\n\n  include HookAliasLabeled\n", "label", "own");
+}
+
+/// A module prepended before the `include` is found ahead of the
+/// includer's own `value`: `label` is `"pre"` (#2425).
+#[test]
+fn an_included_hooks_alias_method_copies_a_prepended_def_over_the_includers() {
+    let pre = ("hook_alias_pre", "module HookAliasPre\n  def value\n    \"pre\"\n  end\nend\n");
+    single_case(&[HOOK_ALIAS_LABELED, pre], "  prepend HookAliasPre\n\n  def value\n    \"own\"\n  end\n\n  include HookAliasLabeled\n", "label", "pre");
+}
+
+/// `include HookAliasLabeled, HookAliasOther` includes the second first, so
+/// the concern is ahead of it when its hook runs: `label` is `"real"` (#2425).
+#[test]
+fn an_included_hooks_alias_method_copies_its_def_over_a_same_statement_include() {
+    single_case(&[HOOK_ALIAS_LABELED, HOOK_ALIAS_OTHER], "  include HookAliasLabeled, HookAliasOther\n", "label", "real");
+}
+
+/// `include HookAliasOther, HookAliasLabeled` includes the concern first:
+/// its hook runs before the other module is in, so `label` is `"real"` (#2425).
+#[test]
+fn an_included_hooks_alias_method_copies_its_def_under_a_same_statement_include() {
+    single_case(&[HOOK_ALIAS_LABELED, HOOK_ALIAS_OTHER], "  include HookAliasOther, HookAliasLabeled\n", "label", "real");
+}
+
+/// A concern whose hook aliases, reached as another concern's dependency:
+/// `include HookAliasOuter` includes `HookAliasInner` first, whose hook runs
+/// then, so `label` is `"inner"` (#2425).
+#[test]
+fn an_included_hooks_alias_method_copies_its_def_from_a_concern_dependency() {
+    let inner = ("hook_alias_inner", "module HookAliasInner\n  extend ActiveSupport::Concern\n\n  def value\n    \"inner\"\n  end\n\n  included do\n    alias_method :label, :value\n  end\nend\n");
+    let outer = ("hook_alias_outer", "module HookAliasOuter\n  extend ActiveSupport::Concern\n  include HookAliasInner\nend\n");
+    single_case(&[inner, outer], "  include HookAliasOuter\n", "label", "inner");
+}
+
+/// The controller's own `alias label other`, written before the `include`,
+/// is replaced by the hook's alias, which runs later: `label` is `"real"` (#2425).
+#[test]
+fn an_included_hooks_alias_method_replaces_the_includers_earlier_alias() {
+    single_case(&[HOOK_ALIAS_LABELED], "  def other\n    \"own\"\n  end\n\n  alias label other\n\n  include HookAliasLabeled\n", "label", "real");
+}
+
+/// The same with `alias_method :label, :other` (#2425).
+#[test]
+fn an_included_hooks_alias_method_replaces_the_includers_earlier_alias_method() {
+    single_case(&[HOOK_ALIAS_LABELED], "  def other\n    \"own\"\n  end\n\n  alias_method :label, :other\n\n  include HookAliasLabeled\n", "label", "real");
+}
+
+/// The controller `app` emits for Ruby, with the survey lines its ingest recorded.
+fn emitted_controller_with_survey(app: emit_and_run::Overlay) -> (String, Vec<String>) {
+    roundhouse::ingest::survey::activate();
+    let (emitted, errors) = app.emit(BuildTarget::Ruby);
+    let survey: Vec<String> = roundhouse::ingest::survey::drain().iter().map(|gap| gap.to_string()).collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let path = emitted.join("app/controllers/single_controller.rb");
+    (std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())), survey)
+}
+
+/// A `value` that calls `super`: Ruby's copy resolves `super` from the
+/// concern, which the includer's copy can't, so the alias is left out and
+/// the survey says why (#2425).
+#[test]
+fn an_included_hooks_alias_method_of_a_def_calling_super_gives_nothing() {
+    let source = ("hook_alias_super_host", "module HookAliasSuperHost\n  extend ActiveSupport::Concern\n\n  def value\n    \"#{super} real\"\n  end\n\n  included do\n    alias_method :label, :value\n  end\nend\n");
+    let app = single_app(&[source, HOOK_ALIAS_OTHER], "  include HookAliasOther\n  include HookAliasSuperHost\n", "label");
+    let (controller, survey) = emitted_controller_with_survey(app);
     assert!(!controller.contains("def label"), "{controller}");
+    assert!(survey.iter().any(|line| line.contains("`:label` of `:value` calls `super`")), "{survey:#?}");
+}
+
+/// A `value` only the superclass defines: the superclass's chain is left
+/// out, so the alias is too, and the survey says why (#2425).
+#[test]
+fn an_included_hooks_alias_method_of_a_superclass_def_gives_nothing() {
+    let source = ("hook_alias_inherited_host", "module HookAliasInheritedHost\n  extend ActiveSupport::Concern\n\n  included do\n    alias_method :label, :value\n  end\nend\n");
+    let app = single_app(&[source], "  include HookAliasInheritedHost\n", "label")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::API\n  def value\n    \"inherited\"\n  end\nend\n");
+    let (controller, survey) = emitted_controller_with_survey(app);
+    assert!(!controller.contains("def label"), "{controller}");
+    assert!(survey.iter().any(|line| line.contains("`:label` of `:value` is not defined when the hook runs")), "{survey:#?}");
 }
 
 /// A plain module that includes the concern runs its hook: Ruby's `label`
@@ -1568,6 +1714,36 @@ fn an_included_hooks_alias_method_gives_way_to_the_includers_later_alias_method(
 }
 
 const HOOK_ALIAS_SETTER: (&str, &str) = ("hook_alias_setter", "module HookAliasSetter\n  extend ActiveSupport::Concern\n\n  def discard(value)\n    \"discarded\"\n  end\n\n  included do\n    alias_method :value=, :discard\n  end\nend\n");
+
+/// `attr_writer :value`, `alias saved= value=`, the include whose hook aliases
+/// `value=`, then the includer's own `discard`: `saved=` took the writer, so it
+/// writes `"set"` (#2425).
+#[test]
+fn an_alias_of_a_writer_a_hook_replaces_keeps_the_writer() {
+    single_case(&[HOOK_ALIAS_SETTER], "  attr_writer :value\n  alias saved= value=\n\n  include HookAliasSetter\n\n  def discard(v)\n    @value = \"late\"\n  end\n\n  def written\n    @value = \"unset\"\n    self.saved = \"set\"\n    @value\n  end\n", "written", "set");
+}
+
+/// `attr_reader :label`, then `def label` ("old") and `alias saved label`
+/// ahead of the include: `saved` took the def, `"old"` (#2425).
+#[test]
+fn an_alias_of_a_def_over_a_reader_keeps_the_def() {
+    single_case(&[HOOK_ALIAS_LABELED], "  attr_reader :label\n\n  def label\n    \"old\"\n  end\n\n  alias saved label\n\n  include HookAliasLabeled\n\n  def value\n    \"own\"\n  end\n", "saved", "old");
+}
+
+/// `attr_writer :value` ahead of the include whose hook aliases `value=` to
+/// `discard`: the hook's setter replaces the writer, so `@value` stays
+/// `"unset"` (#2425).
+#[test]
+fn an_included_hooks_setter_alias_replaces_the_includers_earlier_writer() {
+    single_case(&[HOOK_ALIAS_SETTER], "  attr_writer :value\n\n  include HookAliasSetter\n\n  def written\n    @value = \"unset\"\n    self.value = \"set\"\n    @value\n  end\n", "written", "unset");
+}
+
+/// The same with `attr_accessor :value`: its writer is replaced, and its
+/// reader stays, `"unset"` (#2425).
+#[test]
+fn an_included_hooks_setter_alias_replaces_the_includers_earlier_accessors_writer() {
+    single_case(&[HOOK_ALIAS_SETTER], "  attr_accessor :value\n\n  include HookAliasSetter\n\n  def written\n    @value = \"unset\"\n    self.value = \"set\"\n    value\n  end\n", "written", "unset");
+}
 
 /// The controller's `attr_accessor :value`, written after the `include`,
 /// defines `value=` over the hook's alias of it: the setter assigns

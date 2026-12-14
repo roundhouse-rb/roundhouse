@@ -28,7 +28,6 @@
 //! and `Random.random_number` are real methods on the PRNG class with
 //! their own meaning, and redirecting those WOULD change behavior.
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
@@ -40,18 +39,6 @@ const FORMATTER_ONLY: &[&str] = &[
     "uuid", "uuid_v4", "uuid_v7", "hex", "base64", "urlsafe_base64", "alphanumeric",
     "random_bytes",
 ];
-
-pub fn apply_random_formatter_grounding(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-    for view in &mut app.views {
-        rewrite(&mut view.body);
-    }
-}
-
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
-}
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &mut *expr.node else { return };

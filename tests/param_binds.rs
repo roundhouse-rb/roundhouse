@@ -9,6 +9,8 @@
 mod emit_and_run;
 #[path = "support/test_subprocess.rs"]
 mod test_subprocess;
+#[path = "support/param_binds_apps.rs"]
+mod apps;
 
 use roundhouse::project::BuildTarget;
 use std::path::PathBuf;
@@ -25,130 +27,7 @@ fn expected_binds(target: BuildTarget) -> bool {
 }
 
 fn overlay() -> emit_and_run::Overlay {
-    emit_and_run::empty_app()
-        .write(
-            "app/models/application_record.rb",
-            "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
-        )
-        .write(
-            "app/models/item.rb",
-            "class Item < ApplicationRecord\n  belongs_to :parent\nend\n",
-        )
-        .write(
-            "app/controllers/application_controller.rb",
-            "class ApplicationController < ActionController::Base\nend\n",
-        )
-        .write(
-            "app/controllers/parents_controller.rb",
-            "class ParentsController < ApplicationController\n  def index\n    @parents = Parent.includes(:items).to_a\n    render plain: \"ok\"\n  end\nend\n",
-        )
-        .write(
-            "config/routes.rb",
-            "Rails.application.routes.draw do\n  get '/parents', to: 'parents#index'\nend\n",
-        )
-        .write(
-            "db/schema.rb",
-            r#"
-ActiveRecord::Schema[8.1].define(version: 1) do
-  create_table "parents", force: :cascade do |t|
-    t.string "name", null: false
-    t.integer "other_id", null: false
-    t.integer "number"
-    t.string "optional_name"
-    t.boolean "flag"
-  end
-  create_table "items", force: :cascade do |t|
-    t.integer "parent_id", null: false
-    t.string "name", null: false
-    t.integer "number"
-    t.string "optional_name"
-    t.boolean "flag"
-    t.boolean "required_flag", null: false
-  end
-end
-"#,
-        )
-        .write(
-            "app/models/parent.rb",
-            r#"
-class Parent < ApplicationRecord
-  has_many :items
-  # Schema-typed ivars are the runtime values the current Arel pass binds.
-  # Arbitrary method parameters deliberately fall back to Relation (IN/nil).
-  def find_id(value)
-    @id = value.to_i
-    Item.find(@id).id
-  end
-  def find_by_id(value)
-    @id = value.to_i
-    row = Item.find_by(id: @id)
-    row.nil? ? -1 : row.id
-  end
-  def rows(value)
-    @id = value.to_i
-    Item.where(id: @id).to_a
-  end
-  def count_id(value)
-    @id = value.to_i
-    Item.where(parent_id: @id).count
-  end
-  def exists_id(value)
-    @id = value.to_i
-    Item.exists?(@id)
-  end
-  def pair(value, parent)
-    @id = value.to_i
-    @other_id = parent.to_i
-    Item.where(id: @id, parent_id: @other_id).count
-  end
-  def reload_id(value)
-    @id = value.to_i
-    row = Item.find(@id)
-    row.name = "dirty"
-    row.reload.name
-  end
-  def children(value)
-    @id = value.to_i
-    Parent.find(@id).items.to_a
-  end
-  def named(value)
-    @name = value.to_s
-    row = Item.find_by(name: @name)
-    row.nil? ? -1 : row.id
-  end
-  def nullable_pair(id, number, name, flag, parent)
-    @id = id.to_i
-    @number = number.nil? ? nil : number.to_i
-    @optional_name = name.nil? ? nil : name.to_s
-    @flag = flag.nil? ? nil : flag == true
-    @other_id = parent.to_i
-    Item.where(id: @id, number: @number, optional_name: @optional_name, flag: @flag, parent_id: @other_id).count
-  end
-  def nullable_key(number)
-    @number = number.nil? ? nil : number.to_i
-    Item.where(id: @number).count
-  end
-  def not_null_number(number)
-    @number = number.nil? ? nil : number.to_i
-    Item.where(parent_id: @number).count
-  end
-  def not_null_name(name)
-    @optional_name = name.nil? ? nil : name.to_s
-    Item.where(name: @optional_name).count
-  end
-  def not_null_flag(flag)
-    @flag = flag.nil? ? nil : flag == true
-    Item.where(required_flag: @flag).count
-  end
-  def nil_key_exists
-    Item.exists?(nil)
-  end
-  def nil_key_find
-    Item.find(nil)
-  end
-end
-"#,
-        )
+    apps::parents(apps::base()).write("db/schema.rb", &apps::schema(&[apps::PARENT_TABLES]))
 }
 
 const STATEMENT_ERRORS: &str = "module ActiveRecord
@@ -283,21 +162,11 @@ fn emitted(test: &str, target: BuildTarget) {
         binds_on,
         "{probe}"
     );
-    let script = format!(
-        r#"require_relative "boot"
-require_relative "app/models/parent"
-SqliteAdapter.configure("file:bind_gate?mode=memory&cache=shared")
-ActiveRecord.adapter = SqliteAdapter
-Schema.statements.each {{ |sql| Db.exec(sql) }}
-{}
-Db.close
-"#,
-        include_str!("param_binds_emit.rb")
-    );
     // JRuby's real JDBC execution is covered by its container contract and
     // compare lane. This host-independent probe pins its compiler policy.
-    if target != BuildTarget::Jruby {
-        run_script(&dir, &script, target == BuildTarget::Spinel);
+    // Not built here on Spinel: `native_gates_spinel` builds it with the other probes, once per mode.
+    if target == BuildTarget::Ruby {
+        run_script(&dir, &apps::program(&[apps::emit_gate()]), false);
     }
     std::fs::remove_dir_all(dir.parent().unwrap()).expect("remove successful overlay");
 }
@@ -351,6 +220,11 @@ fn run_script(dir: &std::path::Path, script: &str, native: bool) {
     println!("gate tree: {}", dir.display());
     if native {
         let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
+        let (seen, mark) = emit_and_run::native_seen(dir);
+        if seen {
+            println!("the same program already passed natively");
+            return;
+        }
         let mut command = Command::new(compiler);
         command
             .args(["bind_gate.rb", "-o", "bind_gate"])
@@ -366,6 +240,10 @@ fn run_script(dir: &std::path::Path, script: &str, native: bool) {
                 // a caller's value of 1 would deadlock our four-lease barrier.
                 .env("DATABASE_POOL_SIZE", "4"),
         );
+        // Not a failure of the probe: a mark that cannot be written only costs the next mode its build.
+        if let Some(mark) = mark {
+            let _ = std::fs::write(mark, "");
+        }
     } else {
         success(emit_and_run::ruby().arg("bind_gate.rb").current_dir(dir));
     }
@@ -646,56 +524,9 @@ fn nullable_associations(test: &str, target: BuildTarget) {
         }
         return;
     }
-    let app = emit_and_run::empty_app()
-        .write(
-            "app/models/application_record.rb",
-            "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
-        )
-        .write(
-            "app/controllers/application_controller.rb",
-            "class ApplicationController < ActionController::Base\nend\n",
-        )
-        .write(
-            "config/routes.rb",
-            "Rails.application.routes.draw do\nend\n",
-        )
-        .write(
-            "app/models/account.rb",
-            "class Account < ApplicationRecord\n  has_many :links\n  has_many :taggings, as: :taggable\nend\n",
-        )
-        .write(
-            "app/models/article.rb",
-            "class Article < ApplicationRecord\n  has_many :links\nend\n",
-        )
-        .write(
-            "app/models/link.rb",
-            "class Link < ApplicationRecord\n  belongs_to :account, optional: true\n  belongs_to :article, optional: true\nend\n",
-        )
-        .write(
-            "app/models/tagging.rb",
-            "class Tagging < ApplicationRecord\n  belongs_to :taggable, polymorphic: true, optional: true\nend\n",
-        )
-        .write(
-            "db/schema.rb",
-            r#"
-ActiveRecord::Schema[8.1].define(version: 1) do
-  create_table "accounts", force: :cascade do |t|
-    t.string "name", null: false
-  end
-  create_table "articles", id: :uuid, force: :cascade do |t|
-    t.string "title", null: false
-  end
-  create_table "links", force: :cascade do |t|
-    t.integer "account_id"
-    t.uuid "article_id"
-  end
-  create_table "taggings", force: :cascade do |t|
-    t.integer "taggable_id"
-    t.string "taggable_type"
-  end
-end
-"#,
-        );
+    let app = apps::associations(apps::base())
+        .write("config/routes.rb", apps::EMPTY_ROUTES)
+        .write("db/schema.rb", &apps::schema(&[apps::ASSOCIATION_TABLES]));
     let (dir, errors) = app.emit(target);
     assert!(errors.is_empty(), "{}", errors.join("\n"));
     let binds_on = expected_binds(target);
@@ -704,42 +535,10 @@ end
     assert_bound(&link, "article", "bind_text", binds_on);
     let tagging = std::fs::read_to_string(dir.join("app/models/tagging.rb")).unwrap();
     assert_bound(&tagging, "taggable", "bind_int", binds_on);
-    // Spinel currently boxes column_int_opt's nil sentinel as an Integer
-    // when passing it to a generated setter. That separate hydration gap
-    // makes .nil? false before this reader runs. Exercise native integer
-    // nil inputs through the post-emission assignments in the shared
-    // script, and retain native SQL-NULL hydration coverage for UUIDs.
-    let integer_hydration = if target == BuildTarget::Spinel {
-        ""
-    } else {
-        r#"
-raise "nil integer FK from SQL resolved an association" unless from_sql.account.nil?
-raise "nil polymorphic FK from SQL resolved an association" unless Tagging.find(1).taggable.nil?
-raise "nil polymorphic type from SQL resolved an association" unless Tagging.find(3).taggable.nil?
-puts "emit: SQL-NULL integer and polymorphic association readers passed"
-"#
-    };
-    let script = format!(
-        r#"require_relative "boot"
-require_relative "app/models/account"
-require_relative "app/models/article"
-require_relative "app/models/link"
-require_relative "app/models/tagging"
-SqliteAdapter.configure("file:nil_associations?mode=memory&cache=shared")
-ActiveRecord.adapter = SqliteAdapter
-Schema.statements.each {{ |sql| Db.exec(sql) }}
-{}
-{}
-from_sql = Link.find(1)
-raise "nil UUID FK from SQL resolved an association" unless from_sql.article.nil?
-puts "emit: SQL-NULL UUID association reader passed"
-{integer_hydration}
-Db.close
-"#,
-        cache_probe(target == BuildTarget::Spinel),
-        include_str!("param_binds_associations.rb")
-    );
-    run_script(&dir, &script, target == BuildTarget::Spinel);
+    // Not built here on Spinel: `native_gates_spinel` builds it with the other probes, once per mode.
+    if target == BuildTarget::Ruby {
+        run_script(&dir, &apps::program(&[apps::associations_gate(false)]), false);
+    }
 }
 
 #[test]
@@ -753,82 +552,49 @@ fn nullable_associations_spinel() {
     nullable_associations(test_subprocess::name!("nullable_associations_spinel"), BuildTarget::Spinel);
 }
 
-fn cache_probe(native: bool) -> &'static str {
-    if native {
-        r#"
-module SQL
-  ffi_func :sqlite3_next_stmt, [:ptr, :ptr], :ptr
-end
-class DbConn
-  def gate_cache_size
-    @entries.length
-  end
-  def gate_live_statements
-    n = 0
-    ptr = SQL.sqlite3_next_stmt(dbh, nil)
-    while !ptr.nil?
-      n += 1
-      ptr = SQL.sqlite3_next_stmt(dbh, ptr)
-    end
-    n
-  end
-end
-module Db
-  def self.gate_cache_size
-    current_conn.gate_cache_size
-  end
-  def self.gate_live_statements
-    current_conn.gate_live_statements
-  end
-  def self.gate_released(stmt)
-    nil
-  end
-end
-"#
-    } else {
-        r#"
-module Db
-  def self.gate_cache_size
-    (current_dbh.instance_variable_get(:@rh_stmt_cache) || {}).size
-  end
-  def self.gate_live_statements
-    0
-  end
-  def self.gate_released(stmt)
-    raise "transient statement was not closed" if stmt[:stmt] && !stmt[:stmt].closed?
-  end
-end
-"#
-    }
-}
-
-fn raw_where_substitution(target: BuildTarget) {
-    let (dir, errors) = overlay().emit(target);
+#[test]
+fn raw_where_substitution_ruby() {
+    let (dir, errors) = overlay().emit(BuildTarget::Ruby);
     assert!(errors.is_empty(), "{}", errors.join("\n"));
-    let script = format!(
-        r#"require_relative "boot"
-require_relative "app/models/item"
-SqliteAdapter.configure("file:raw_where_gate?mode=memory&cache=shared")
-ActiveRecord.adapter = SqliteAdapter
-Schema.statements.each {{ |sql| Db.exec(sql) }}
-{}
-Db.close
-"#,
-        include_str!("param_binds_raw_where.rb")
-    );
-    run_script(&dir, &script, target == BuildTarget::Spinel);
+    run_script(&dir, &apps::program(&[apps::raw_where_gate()]), false);
     std::fs::remove_dir_all(dir.parent().unwrap()).expect("remove successful overlay");
 }
 
-#[test]
-fn raw_where_substitution_ruby() {
-    raw_where_substitution(BuildTarget::Ruby);
-}
-
+// Not one native build per probe and mode: each build analyzes the whole runtime, and the probes' apps share no table.
 #[test]
 #[ignore = "requires Spinel (SPINEL=/path/to/spinel)"]
-fn raw_where_substitution_spinel() {
-    raw_where_substitution(BuildTarget::Spinel);
+fn native_gates_spinel() {
+    let test = test_subprocess::name!("native_gates_spinel");
+    if std::env::var_os("ROUNDHOUSE_BINDS_CHILD").is_none() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let run = format!("{}-{nanos}", std::process::id());
+        for mode in [None, Some("0"), Some("1")] {
+            println!("{test}: ROUNDHOUSE_PARAM_BINDS={mode:?}");
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", test, "--include-ignored", "--nocapture"])
+                .env("ROUNDHOUSE_BINDS_CHILD", "1")
+                .env(emit_and_run::NATIVE_RUN, &run)
+                .env_remove("ROUNDHOUSE_PARAM_BINDS");
+            if let Some(mode) = mode {
+                child.env("ROUNDHOUSE_PARAM_BINDS", mode);
+            }
+            success(&mut child);
+        }
+        return;
+    }
+    let app = apps::readings(apps::associations(apps::parents(apps::base())))
+        .write("db/schema.rb", &apps::schema(&[apps::PARENT_TABLES, apps::ASSOCIATION_TABLES, apps::READING_TABLES]));
+    let (dir, errors) = app.emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let mut gates = vec![apps::emit_gate()];
+    // Only where binds are on, as it ran at Spinel's default alone: the default and `1` then build one program.
+    if expected_binds(BuildTarget::Spinel) {
+        gates.push(apps::raw_where_gate());
+    }
+    gates.push(apps::associations_gate(true));
+    gates.push(apps::values_gate());
+    run_script(&dir, &apps::program(&gates), true);
+    std::fs::remove_dir_all(dir.parent().unwrap()).expect("remove successful overlay");
 }
 
 #[test]

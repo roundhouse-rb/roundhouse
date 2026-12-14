@@ -112,7 +112,7 @@ pub fn writer_body(
     table: Option<&Table>,
     assoc_names: &[Symbol],
 ) -> Result<Vec<Expr>, ShapeError> {
-    writer_body_with(pairs, |pair| {
+    writer_body_with(pairs, false, |pair| {
         // A pair reading an association is a nested record. Declining is
         // what keeps the writer honest: `encode_value` would fall back
         // to `to_s` and quote it, which is valid JSON and wrong data.
@@ -141,6 +141,8 @@ pub enum PairEncoding {
     /// `JsonBuilder.encode_datetime` would spell it in UTC with a `Z`,
     /// which is Rails' answer only for an app that never set a zone.
     ZonedTime,
+    /// A value that is already JSON text (a collection of records, each through its own writer): appended as is.
+    Text,
 }
 
 /// The writer for pairs whose encodings the caller settled from their
@@ -151,8 +153,20 @@ pub fn typed_writer_method(
     pairs: &[JsonPair],
     encodings: &[PairEncoding],
 ) -> Result<MethodDef, ShapeError> {
+    typed_writer_method_named(owner, WRITER_METHOD, Vec::new(), pairs, encodings, false)
+}
+
+/// [`typed_writer_method`] under another name, taking `params` (an `as_json` specialized to the keys a call passes).
+pub fn typed_writer_method_named(
+    owner: &ClassId,
+    name: &str,
+    params: Vec<crate::dialect::Param>,
+    pairs: &[JsonPair],
+    encodings: &[PairEncoding],
+    dynamic_separator: bool,
+) -> Result<MethodDef, ShapeError> {
     assert_eq!(pairs.len(), encodings.len());
-    let stmts = writer_body_with(pairs, |pair| {
+    let stmts = writer_body_with(pairs, dynamic_separator, |pair| {
         let i = pairs.iter().position(|p| std::ptr::eq(p, pair)).expect("pair from this list");
         Ok(typed_value(pair, &encodings[i]))
     })?;
@@ -161,9 +175,9 @@ pub fn typed_writer_method(
         unsupported_formals: None,
         has_anonymous_block: false,
         name_span: Span::synthetic(),
-        name: Symbol::from(WRITER_METHOD),
+        name: Symbol::from(name),
         receiver: MethodReceiver::Instance,
-        params: vec![],
+        params,
         body: with_ty(Expr::new(Span::synthetic(), ExprNode::Seq { exprs: stmts }), Ty::Str),
         signature: None,
         effects: EffectSet::default(),
@@ -204,11 +218,13 @@ fn typed_value(pair: &JsonPair, enc: &PairEncoding) -> Expr {
             };
             json_builder_call("encode_value", text)
         }
+        PairEncoding::Text => value(Ty::Str),
     }
 }
 
 fn writer_body_with(
     pairs: &[JsonPair],
+    dynamic_separator: bool,
     encode: impl Fn(&JsonPair) -> Result<Expr, ShapeError>,
 ) -> Result<Vec<Expr>, ShapeError> {
     if pairs.is_empty() {
@@ -221,17 +237,28 @@ fn writer_body_with(
         io_append_lit("{"),
     ];
 
+    let separated = |i: usize| pairs[..i].iter().any(|p| p.cond.is_none());
+    let dynamic = (1..pairs.len()).any(|i| !separated(i));
+    // Not on every target: a branch that writes the separator flag and the accumulator both loses one on Elixir.
+    if dynamic && !dynamic_separator {
+        return Err("a conditional key precedes every unconditional one");
+    }
+    if dynamic {
+        out.push(assign_bool(SEP, false));
+    }
     for (i, pair) in pairs.iter().enumerate() {
-        let needs_comma = match pairs[..i].iter().any(|p| p.cond.is_none()) {
-            true => true,
-            // Nothing before it always emits. Only safe when P is the
-            // very first pair; otherwise the comma is dynamic.
-            false if i == 0 => false,
-            false => return Err("a conditional key precedes every unconditional one"),
-        };
-
+        let needs_comma = separated(i);
         let key_lit = format!("{}\"{}\":", if needs_comma { "," } else { "" }, pair.key.as_str());
-        let stmts = vec![io_append_lit(&key_lit), io_append_call(encode(pair)?)];
+        let mut stmts = Vec::new();
+        // Not a literal comma: every key before this one is conditional, so whether one was written is known only then.
+        if !needs_comma && i > 0 {
+            stmts.push(if_then(with_ty(var_ref(SEP), Ty::Bool), vec![io_append_lit(",")]));
+        }
+        stmts.push(io_append_lit(&key_lit));
+        stmts.push(io_append_call(encode(pair)?));
+        if dynamic && !needs_comma {
+            stmts.push(assign_bool(SEP, true));
+        }
 
         match &pair.cond {
             None => out.extend(stmts),
@@ -372,6 +399,19 @@ fn assign_local(name: &str, value: Expr) -> Expr {
     );
     e.set_hint(Some(IrHint::StringBuilderInit));
     e
+}
+
+const SEP: &str = "__rh_sep";
+
+fn assign_bool(name: &str, value: bool) -> Expr {
+    let lit = with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value } }), Ty::Bool);
+    with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name: Symbol::from(name) }, value: lit },
+        ),
+        Ty::Bool,
+    )
 }
 
 fn send(recv: Option<Expr>, method: &str, args: Vec<Expr>, parenthesized: bool) -> Expr {

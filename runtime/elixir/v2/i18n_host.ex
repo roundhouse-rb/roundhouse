@@ -15,6 +15,8 @@ defmodule I18nHost do
     name
   end
 
+  def locale_symbol(name), do: String.to_atom(name)
+
   def config_name() do
     Process.get(:roundhouse_i18n_config, "")
   end

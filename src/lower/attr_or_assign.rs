@@ -17,13 +17,7 @@
 //! case: `comment.current_vote ||= @votes[comment.id]` on a parameter
 //! its call sites type as a union of three models.
 
-use crate::app::App;
 use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, LValue, OpAssignOp};
-
-#[allow(dead_code)]
-pub fn apply_attr_or_assign_lowering(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
-}
 
 /// A receiver typed as ONE class, nil allowed — the only kind spinel's
 /// CallOrWrite lowering can read and write a slot on. A union of
@@ -41,12 +35,6 @@ fn one_class(ty: Option<&crate::ty::Ty>) -> bool {
         }
         _ => false,
     }
-}
-
-#[allow(dead_code)]
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {

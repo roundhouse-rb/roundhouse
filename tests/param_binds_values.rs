@@ -6,6 +6,8 @@
 mod emit_and_run;
 #[path = "support/test_subprocess.rs"]
 mod test_subprocess;
+#[path = "support/param_binds_apps.rs"]
+mod apps;
 
 use roundhouse::project::BuildTarget;
 use std::process::Command;
@@ -21,88 +23,9 @@ fn expected_binds(target: BuildTarget) -> bool {
 }
 
 fn overlay() -> emit_and_run::Overlay {
-    emit_and_run::empty_app()
-        .write(
-            "sig/reading.rbs",
-            "class Reading\n  def time_matches_value: (Time value) -> Integer\n  def required_time_matches_value: (Time? value) -> Integer\n  def required_ratio_matches_value: (Float? value) -> Integer\n  def string_time_matches_value: (String? value) -> Integer\nend\n",
-        )
-        .write(
-            "app/models/application_record.rb",
-            "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
-        )
-        .write(
-            "app/controllers/application_controller.rb",
-            "class ApplicationController < ActionController::Base\nend\n",
-        )
-        .write(
-            "config/routes.rb",
-            "Rails.application.routes.draw do\nend\n",
-        )
-        .write(
-            "db/schema.rb",
-            r#"
-ActiveRecord::Schema[8.1].define(version: 1) do
-  create_table "readings", force: :cascade do |t|
-    t.float "ratio", null: false
-    t.float "optional_ratio"
-    t.datetime "recorded_at", null: false
-    t.datetime "optional_at"
-  end
-end
-"#,
-        )
-        .write(
-            "app/models/reading.rb",
-            r#"
-class Reading < ApplicationRecord
-  def ratio_matches
-    @number = ratio.to_f
-    Reading.where(ratio: @number).count
-  end
-  def optional_ratio_matches
-    Reading.where(optional_ratio: @optional_ratio).count
-  end
-  def scalar_optional_ratio_matches
-    @number = ratio.to_f
-    Reading.where(optional_ratio: @number).count
-  end
-  def required_ratio_matches_value(value)
-    @nullable_number = value
-    Reading.where(ratio: @nullable_number).count
-  end
-  def time_matches
-    @needle = recorded_at
-    Reading.where(recorded_at: @needle).count
-  end
-  def optional_time_matches
-    @optional_needle = optional_at
-    Reading.where(optional_at: @optional_needle).count
-  end
-  def time_matches_value(value)
-    @bound_time = value
-    Reading.where(recorded_at: @bound_time).count
-  end
-  def required_time_matches_value(value)
-    @nullable_time = value
-    Reading.where(recorded_at: @nullable_time).count
-  end
-  def string_time_matches
-    @string_needle = "2023-11-14 22:13:20.123456"
-    Reading.where(recorded_at: @string_needle).count
-  end
-  def string_time_matches_value(value)
-    @optional_string_needle = value
-    Reading.where(optional_at: @optional_string_needle).count
-  end
-  def pair_matches
-    @key = id.to_i
-    @number = ratio.to_f
-    @needle = recorded_at
-    Reading.where(id: @key, ratio: @number, recorded_at: @needle).count
-  end
-end
-"#,
-        )
+    apps::readings(apps::base())
+        .write("config/routes.rb", apps::EMPTY_ROUTES)
+        .write("db/schema.rb", &apps::schema(&[apps::READING_TABLES]))
 }
 
 fn success(command: &mut Command) {
@@ -210,30 +133,14 @@ fn emitted(test: &str, target: BuildTarget) {
             );
         }
     }
-    let script = format!(
-        r#"require_relative "boot"
-require_relative "app/models/reading"
-SqliteAdapter.configure("file:bind_values?mode=memory&cache=shared")
-ActiveRecord.adapter = SqliteAdapter
-Schema.statements.each {{ |sql| Db.exec(sql) }}
-{}
-Db.close
-"#,
-        include_str!("param_binds_values.rb")
-    );
-    std::fs::write(dir.join("bind_values.rb"), script).unwrap();
-    println!("value gate tree: {}", dir.display());
+    // Not built here on Spinel: `param_binds::native_gates_spinel` builds it with the other probes, once per mode.
     if target == BuildTarget::Spinel {
-        success(
-            Command::new(std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into()))
-                .args(["bind_values.rb", "-o", "bind_values"])
-                .current_dir(&*dir),
-        );
-        success(Command::new(dir.join("bind_values")).current_dir(&*dir));
-    } else {
-        let ruby = if target == BuildTarget::Jruby { "jruby" } else { "ruby" };
-        success(Command::new(ruby).arg("bind_values.rb").current_dir(&*dir));
+        return;
     }
+    std::fs::write(dir.join("bind_values.rb"), apps::program(&[apps::values_gate()])).unwrap();
+    println!("value gate tree: {}", dir.display());
+    let ruby = if target == BuildTarget::Jruby { "jruby" } else { "ruby" };
+    success(Command::new(ruby).arg("bind_values.rb").current_dir(&*dir));
 }
 
 #[test]

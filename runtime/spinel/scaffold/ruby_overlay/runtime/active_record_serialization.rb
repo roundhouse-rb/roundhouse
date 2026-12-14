@@ -21,8 +21,9 @@ module ActiveRecord
         if options && options[:only]
           options[:only].map { |n| n.to_s }
         else
-          self.class.schema_columns.map { |n| n.to_s }
+          (self.class.schema_columns + self.class.schema_attribute_api_names).map { |n| n.to_s }
         end
+      declared = self.class.schema_attribute_api_names.map { |n| n.to_s }
       h = {}
       # A column a partial `select` left out is not among Rails'
       # `attribute_names`, so it gets no key and its reader, which
@@ -39,7 +40,9 @@ module ActiveRecord
         # value, the JSON has no homepage key). Column storage = the
         # same-named ivar, or the `_raw` ivar the datetime lowering
         # renames storage to.
-        next unless instance_variable_defined?("@#{n}") ||
+        # Not by its ivar for an `attribute` name: its reader sets the ivar on the first read, applying the default.
+        next unless declared.include?(n) ||
+                    instance_variable_defined?("@#{n}") ||
                     instance_variable_defined?("@#{n}_raw")
         if respond_to?(n)
           value = send(n)
@@ -60,8 +63,11 @@ module ActiveRecord
 
     def _as_json_only(only)
       h = _as_json_only_without_dates(only)
+      declared = self.class.schema_attribute_api_names
       only.each do |key|
         name = key.to_s
+        # Not an `attribute` name: the shared method already read it through its reader, and a second read may differ.
+        next if declared.include?(name.to_sym)
         next unless h.key?(name) && respond_to?(name)
         value = send(name)
         h[name] = value.iso8601 if value.instance_of?(Date)

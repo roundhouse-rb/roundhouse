@@ -35,18 +35,9 @@
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 
-pub fn apply_send_file_lowering(app: &mut crate::app::App) {
-    super::for_each_hook_body(app, &mut rewrite_send_file);
-}
-
 /// Options Rails' `send_file` takes that this lowering does not carry.
 /// Seeing one is a refusal, not a drop.
 const UNMODELED_OPTIONS: &[&str] = &["filename", "status", "url_based_filename", "stream", "buffer_size"];
-
-fn rewrite_send_file(e: &mut Expr) {
-    e.node.for_each_child_mut(&mut rewrite_send_file);
-    rewrite_node(e);
-}
 
 pub(crate) fn rewrite_node(e: &mut Expr) {
     let span = e.span;

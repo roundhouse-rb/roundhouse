@@ -54,7 +54,6 @@
 //! matcher (`query:`, `headers:`, a block), a `status:` given as
 //! `[code, message]`, a non-literal `headers:`, and `:any` as the verb.
 
-use crate::app::App;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 
@@ -87,20 +86,6 @@ pub fn stub_clear_lines(indent: &str) -> String {
     format!("{indent}HttpStub.clear\n")
 }
 
-pub fn apply_webmock_lowering(app: &mut App) {
-    for tm in &mut app.test_modules {
-        if let Some(setup) = &mut tm.setup {
-            rewrite(setup);
-        }
-        for t in &mut tm.tests {
-            rewrite(&mut t.body);
-        }
-        for m in &mut tm.helpers {
-            rewrite(&mut m.body);
-        }
-    }
-}
-
 /// `WebMock` / `::WebMock` as a receiver.
 fn is_webmock(recv: &Expr) -> bool {
     let ExprNode::Const { path } = &*recv.node else { return false };
@@ -124,6 +109,7 @@ fn http_stub_call(span: crate::span::Span, method: &str, args: Vec<Expr>) -> Exp
     )
 }
 
+#[cfg(test)]
 /// Peels outside-in, as `mocha::rewrite` does: `to_return` is the
 /// outermost send and `stub_request` its receiver.
 fn rewrite(expr: &mut Expr) {

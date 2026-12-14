@@ -1,0 +1,165 @@
+# Every cell of tests/differential_probes.rs that does not answer as CRuby on this target,
+# one per line: <kind>\t<cell>, and for `wrong` \t<the tuples it answers wrong on>.
+# Kinds: refused (an error diagnostic: the honest boundary), build, panic, wrong, unstable
+# (runs answered differently), varying (an order the target leaves undefined: a wrong or
+# unstable answer accepted, a build, panic or refusal not), dropped (CRuby answered on no
+# tuple: not tested). Rewritten by ROUNDHOUSE_PROBES_BLESS=1 on a run of the whole table;
+# a change here is a change in what this target does with Ruby.
+refused	i:super-inline(i)#and
+refused	i:super-inline(i)#block
+refused	i:super-inline(i)#case
+refused	i:super-inline(i)#cond
+refused	i:super-inline(i)#each-acc
+refused	i:super-inline(i)#if-cond
+refused	i:super-inline(i)#if-else
+refused	i:super-inline(i)#if-no-else
+refused	i:super-inline(i)#interp
+refused	i:super-inline(i)#local
+refused	i:super-inline(i)#memo
+refused	i:super-inline(i)#or
+refused	i:super-inline(i)#return-if
+refused	i:super-inline(i)#tail
+refused	i:super-inline(i)#to_s+
+refused	i:super-inline(i)#unless-cond
+refused	i:super-inline(i)#||=
+dropped	i:yield-self(i)#block
+panic	s:Time.to_fs(:epoch)(i)#and
+panic	s:Time.to_fs(:epoch)(i)#block
+panic	s:Time.to_fs(:epoch)(i)#case
+panic	s:Time.to_fs(:epoch)(i)#cond
+panic	s:Time.to_fs(:epoch)(i)#if-cond
+panic	s:Time.to_fs(:epoch)(i)#if-else
+panic	s:Time.to_fs(:epoch)(i)#if-no-else
+panic	s:Time.to_fs(:epoch)(i)#interp
+panic	s:Time.to_fs(:epoch)(i)#local
+panic	s:Time.to_fs(:epoch)(i)#memo
+panic	s:Time.to_fs(:epoch)(i)#or
+panic	s:Time.to_fs(:epoch)(i)#return-if
+panic	s:Time.to_fs(:epoch)(i)#tail
+panic	s:Time.to_fs(:epoch)(i)#to_s+
+panic	s:Time.to_fs(:epoch)(i)#unless-cond
+panic	s:Time.to_fs(:epoch)(i)#||=
+panic	s:Time.to_fs(i)#and
+panic	s:Time.to_fs(i)#block
+panic	s:Time.to_fs(i)#case
+panic	s:Time.to_fs(i)#cond
+panic	s:Time.to_fs(i)#if-cond
+panic	s:Time.to_fs(i)#if-else
+panic	s:Time.to_fs(i)#if-no-else
+panic	s:Time.to_fs(i)#interp
+panic	s:Time.to_fs(i)#local
+panic	s:Time.to_fs(i)#memo
+panic	s:Time.to_fs(i)#or
+panic	s:Time.to_fs(i)#return-if
+panic	s:Time.to_fs(i)#tail
+panic	s:Time.to_fs(i)#to_s+
+panic	s:Time.to_fs(i)#unless-cond
+panic	s:Time.to_fs(i)#||=
+panic	s:h.concat(s)#and
+panic	s:h.concat(s)#block
+panic	s:h.concat(s)#case
+panic	s:h.concat(s)#cond
+panic	s:h.concat(s)#if-cond
+panic	s:h.concat(s)#if-else
+panic	s:h.concat(s)#if-no-else
+panic	s:h.concat(s)#interp
+panic	s:h.concat(s)#local
+panic	s:h.concat(s)#memo
+panic	s:h.concat(s)#or
+panic	s:h.concat(s)#return-if
+panic	s:h.concat(s)#tail
+panic	s:h.concat(s)#to_s+
+panic	s:h.concat(s)#unless-cond
+panic	s:h.concat(s)#||=
+wrong	s:h.concat-rescued(s)#block	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#if-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.concat-rescued(s)#if-no-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.concat-rescued(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#local	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#memo	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#or	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#return-if	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.concat-rescued(s)#tail	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#to_s+	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.concat-rescued(s)#||=	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.image_tag(s)#block	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.image_tag(s)#if-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.image_tag(s)#if-no-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.image_tag(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.image_tag(s)#local	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.image_tag(s)#memo	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.image_tag(s)#or	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.image_tag(s)#return-if	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.image_tag(s)#tail	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.image_tag(s)#to_s+	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.image_tag(s)#||=	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+panic	s:h.render(s)#and
+panic	s:h.render(s)#block
+panic	s:h.render(s)#case
+panic	s:h.render(s)#cond
+panic	s:h.render(s)#if-cond
+panic	s:h.render(s)#if-else
+panic	s:h.render(s)#if-no-else
+panic	s:h.render(s)#interp
+panic	s:h.render(s)#local
+panic	s:h.render(s)#memo
+panic	s:h.render(s)#or
+panic	s:h.render(s)#return-if
+panic	s:h.render(s)#tail
+panic	s:h.render(s)#to_s+
+panic	s:h.render(s)#unless-cond
+panic	s:h.render(s)#||=
+wrong	s:h.render-rescued(s)#block	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#if-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.render-rescued(s)#if-no-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.render-rescued(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#local	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#memo	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#or	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#return-if	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.render-rescued(s)#tail	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#to_s+	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.render-rescued(s)#||=	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+panic	s:h.simple_format(s)#and
+panic	s:h.simple_format(s)#block
+panic	s:h.simple_format(s)#case
+panic	s:h.simple_format(s)#cond
+panic	s:h.simple_format(s)#if-cond
+panic	s:h.simple_format(s)#if-else
+panic	s:h.simple_format(s)#if-no-else
+panic	s:h.simple_format(s)#interp
+panic	s:h.simple_format(s)#local
+panic	s:h.simple_format(s)#memo
+panic	s:h.simple_format(s)#or
+panic	s:h.simple_format(s)#return-if
+panic	s:h.simple_format(s)#tail
+panic	s:h.simple_format(s)#to_s+
+panic	s:h.simple_format(s)#unless-cond
+panic	s:h.simple_format(s)#||=
+wrong	s:h.simple_format-rescued(s)#block	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#if-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.simple_format-rescued(s)#if-no-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.simple_format-rescued(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#local	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#memo	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#or	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#return-if	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
+wrong	s:h.simple_format-rescued(s)#tail	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#to_s+	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	s:h.simple_format-rescued(s)#||=	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+panic	s:h.tag.span(s)#and
+panic	s:h.tag.span(s)#block
+panic	s:h.tag.span(s)#case
+panic	s:h.tag.span(s)#cond
+panic	s:h.tag.span(s)#if-cond
+panic	s:h.tag.span(s)#if-else
+panic	s:h.tag.span(s)#if-no-else
+panic	s:h.tag.span(s)#interp
+panic	s:h.tag.span(s)#local
+panic	s:h.tag.span(s)#memo
+panic	s:h.tag.span(s)#or
+panic	s:h.tag.span(s)#return-if
+panic	s:h.tag.span(s)#tail
+panic	s:h.tag.span(s)#to_s+
+panic	s:h.tag.span(s)#unless-cond
+panic	s:h.tag.span(s)#||=

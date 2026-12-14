@@ -7,6 +7,7 @@ use crate::expr::{Expr, ExprNode, InterpPart, Literal};
 use crate::ident::Symbol;
 use crate::naming::{singularize, snake_case};
 use crate::span::Span;
+use crate::ty::Ty;
 
 use crate::lower::view::{
     classify_nested_url_element, classify_view_url_arg, NestedUrlElement, ViewHelperKind,
@@ -179,6 +180,24 @@ pub(super) fn emit_turbo_stream_fragment(
     Some(turbo_stream_fragment_call(ts.action, target, html))
 }
 
+/// A bare helper call whose result Rails returns html-safe: an element
+/// (`link_to`, `content_tag`, the meta and link tags,
+/// `turbo_stream_from`'s source) or `content_for`'s capture. Rails'
+/// escape passes such a value through as it is, so `content_tag`'s
+/// content and `<%= h(…) %>` write it unescaped.
+pub(super) fn is_markup_helper_call(e: &Expr, ctx: &ViewCtx) -> bool {
+    use ViewHelperKind::*;
+    matches!(&*e.node,
+        ExprNode::Send { recv: None, method, args, block: None, parenthesized }
+            if matches!(
+                super::walker::classify_template_helper(method.as_str(), args, *parenthesized, ctx),
+                Some(LinkTo { .. } | LinkToIf { .. } | ButtonTo { .. } | ContentTag { .. }
+                    | CsrfMetaTags | CspMetaTag | TurboRefreshTag { .. } | StylesheetLinkTag { .. }
+                    | JavascriptImportmapTags { .. } | EngineImportmapTags { .. }
+                    | TurboStreamFrom { .. } | ContentForGetter { .. })
+            ))
+}
+
 pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) -> Option<Expr> {
     use ViewHelperKind::*;
     match kind {
@@ -276,15 +295,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
             // `+`) is written as it is below, by `safe_buffer_value`; a
             // `pluralize`, a plain String, is escaped once. The other kinds
             // (`dom_id`) are escaped like any String.
-            let is_helper_markup = |e: &Expr| matches!(&*e.node,
-                ExprNode::Send { recv: None, method, args, block: None, parenthesized }
-                    if matches!(
-                        super::walker::classify_template_helper(method.as_str(), args, *parenthesized, ctx),
-                        Some(LinkTo { .. } | LinkToIf { .. } | ButtonTo { .. } | ContentTag { .. }
-                            | CsrfMetaTags | CspMetaTag | StylesheetLinkTag { .. }
-                            | JavascriptImportmapTags { .. } | EngineImportmapTags { .. }
-                            | TurboStreamFrom { .. } | ContentForGetter { .. })
-                    ));
+            let is_helper_markup = |e: &Expr| is_markup_helper_call(e, ctx);
             let helper_markup = is_helper_markup(content);
             let raw_value = match &*content.node {
                 ExprNode::Send { recv: None, method, args, block: None, .. }
@@ -467,6 +478,9 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         // Layout-`<head>` helpers — bare zero-arg ViewHelpers calls.
         CsrfMetaTags => Some(view_helpers_call("csrf_meta_tags", Vec::new())),
         CspMetaTag => Some(view_helpers_call("csp_meta_tag", Vec::new())),
+        // `tag.meta(name:, content:)`: both values are fixed words, so
+        // nothing needs escaping.
+        TurboRefreshTag { name, content } => Some(str_lit(format!(r#"<meta name="{name}" content="{content}">"#))),
         // `javascript_importmap_tags` consumes per-app importmap data:
         // emit `Importmap.pins` and `Importmap.entry` as args. Both
         // are class methods on the generated `Importmap` module
@@ -673,11 +687,15 @@ fn view_stream_name(streamables: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
     // the stream itself — `turbo_stream_from "article_#{@article.id}
     // _comments"` is the blog's, and the name it builds is already the
     // whole convention. Pass it through untouched; only the multi-part
-    // form needs a spelling, because only it has parts to join.
+    // form needs a spelling, because only it has parts to join. A sole
+    // String-typed value is that too; a Symbol-typed one is not, since
+    // the name is its text (`turbo_stream_from Broadcasts::PUBLIC_INDEX`).
     if let [only] = streamables {
         let bare = matches!(&*only.node,
             ExprNode::Lit { value: Literal::Sym { .. } })
-            || streamable_record_name(only).is_some_and(|n| ctx.model_singulars.contains(&n));
+            || streamable_record_name(only).is_some_and(|n| ctx.model_singulars.contains(&n))
+            || is_model_typed(only, ctx)
+            || matches!(only.ty.as_ref(), Some(Ty::Sym));
         if !bare {
             return Some((*only).clone());
         }
@@ -696,13 +714,20 @@ fn view_stream_name(streamables: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
             // not one more element of the stream name.
             ExprNode::Hash { .. } => {}
             _ => {
-                let name = streamable_record_name(arg)?;
-                if !ctx.model_singulars.contains(&name) {
+                // A record by its name (`room`, `@room`, `Current.user`)
+                // or, failing that, by the type the analyzer gave it —
+                // a helper method such as `current_user` names no model.
+                let named = streamable_record_name(arg).is_some_and(|n| ctx.model_singulars.contains(&n));
+                if named || is_model_typed(arg, ctx) {
+                    // Spelled here rather than as a `Record`: a nil one
+                    // is an empty segment on this side of the wire only.
+                    parts.push(Streamable::Text { value: crate::lower::broadcasts::subscribed_gid_param(arg) });
+                } else if matches!(arg.ty.as_ref(), Some(Ty::Sym | Ty::Str)) {
+                    // Rails' `to_param` of a Symbol or String is its text.
+                    parts.push(Streamable::Text { value: arg.clone() });
+                } else {
                     return None;
                 }
-                parts.push(Streamable::Record {
-                    record: arg.clone(),
-                });
             }
         }
     }
@@ -710,6 +735,15 @@ fn view_stream_name(streamables: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
         return None;
     }
     Some(crate::lower::broadcasts::stream_name(&parts))
+}
+
+/// Whether the analyzer typed `e` as one of the app's models (a nilable
+/// one included: a record's GlobalID is what it contributes either way).
+fn is_model_typed(e: &Expr, ctx: &ViewCtx) -> bool {
+    match e.ty.as_ref().map(Ty::peel_nilable) {
+        Some(Ty::Class { id, .. }) => ctx.model_lineage.get(id.0.as_str()).is_some_and(|l| !l.is_empty()),
+        _ => false,
+    }
 }
 
 /// Inline-expand `link_to text, url, opts` into a single
@@ -933,6 +967,8 @@ pub(crate) fn button_to_wrapper_markup(
     // Remaining entries become `<button>` attributes.
     let button_opts = opts_entries;
 
+    // Rails' GET form carries neither a method override nor the token (`button_to_html` reads a computed one).
+    let get = super::form_with::is_get(&method_expr);
     let token_input = super::form_with::csrf_token_input_for(&url_expr, &method_expr);
     let mut parts: Vec<InterpPart> = Vec::new();
     // <form action="<href>" method="post" class="<form_class>">
@@ -943,7 +979,7 @@ pub(crate) fn button_to_wrapper_markup(
         expr: view_helpers_call("html_escape", vec![url_expr]),
     });
     parts.push(InterpPart::Text {
-        value: "\" method=\"post\" class=\"".to_string(),
+        value: format!("\" method=\"{}\" class=\"", if get { "get" } else { "post" }),
     });
     parts.push(InterpPart::Expr {
         expr: view_helpers_call("html_escape", vec![form_class_expr]),
@@ -963,12 +999,11 @@ pub(crate) fn button_to_wrapper_markup(
     parts.push(InterpPart::Text {
         value: ">".to_string(),
     });
-    let suffix = vec![
-        InterpPart::Text { value: "</button>".to_string() },
-        // CSRF authenticity_token hidden input.
-        InterpPart::Expr { expr: token_input },
-        InterpPart::Text { value: "</form>".to_string() },
-    ];
+    let mut suffix = vec![InterpPart::Text { value: "</button>".to_string() }];
+    if !get {
+        suffix.push(InterpPart::Expr { expr: token_input });
+    }
+    suffix.push(InterpPart::Text { value: "</form>".to_string() });
     (parts, suffix)
 }
 

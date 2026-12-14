@@ -121,6 +121,9 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     // `packages/openssl` (same values) on spinel.
     ("OpenSSL::SSL", "VERIFY_NONE", || Ty::Int),
     ("OpenSSL::SSL", "VERIFY_PEER", || Ty::Int),
+    // ActionMailer's SMTP `openssl_verify_mode` names (runtime/ruby/action_mailer_delivery.rb).
+    ("OpenSSL::SSL", "VERIFY_FAIL_IF_NO_PEER_CERT", || Ty::Int),
+    ("OpenSSL::SSL", "VERIFY_CLIENT_ONCE", || Ty::Int),
     // `sock.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)` — a network client's connection options.
     // The values both CRuby and spinel answer on every platform the trees build on (not SOL_TCP or
     // TCP_KEEPIDLE, which one of them lacks on macOS).

@@ -85,7 +85,6 @@ use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver, Para
 use crate::effect::EffectSet;
 use crate::expr::{Expr, ExprNode, InterpPart, IrHint, LValue, Literal, RescueClause};
 use crate::ident::{ClassId, Symbol, VarId};
-use crate::naming::singularize;
 use crate::span::Span;
 
 mod record_partial;
@@ -5846,13 +5845,6 @@ fn rewrite_lvalue(lv: &LValue) -> LValue {
         },
         LValue::Const { path } => LValue::Const { path: path.clone() },
     }
-}
-
-// Silence unused-import warnings until we wire up a future stretch
-// primitive that needs `singularize`.
-#[allow(dead_code)]
-fn _unused() {
-    let _ = singularize;
 }
 
 #[cfg(test)]

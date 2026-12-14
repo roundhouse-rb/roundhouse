@@ -69,6 +69,8 @@ pub struct JsonPair {
     /// Runtime guard on this pair's PRESENCE (not its value). `None`
     /// for the common unconditional pair.
     pub cond: Option<Expr>,
+    /// Named in `super(only: …)`: Rails keeps it only when it is an attribute.
+    pub only: bool,
 }
 
 /// Why an `as_json` body was declined. Carried into the caller's
@@ -91,10 +93,12 @@ pub fn as_json_pairs(body: &Expr) -> Result<Vec<JsonPair>, ShapeError> {
 /// A repeat involving a CONDITIONAL pair is declined rather than
 /// merged: which value survives then depends on which guards fire, and
 /// that is not a question this analysis can answer.
-fn dedupe_keys(pairs: Vec<JsonPair>) -> Result<Vec<JsonPair>, ShapeError> {
+pub(crate) fn dedupe_keys(pairs: Vec<JsonPair>) -> Result<Vec<JsonPair>, ShapeError> {
     let mut out: Vec<JsonPair> = Vec::new();
     for p in pairs {
-        match out.iter_mut().find(|q| q.key == p.key) {
+        // Not folded into an `only:` entry the caller may yet drop (no attribute of that name): the write would go
+        // with it. The caller dedupes again once it has filtered.
+        match out.iter_mut().find(|q| q.key == p.key && q.only == p.only) {
             None => out.push(p),
             Some(prev) => {
                 if prev.cond.is_some() || p.cond.is_some() {
@@ -128,9 +132,23 @@ fn as_json_pairs_raw(body: &Expr) -> Result<Vec<JsonPair>, ShapeError> {
 
 fn pairs_from_attrs_idiom(stmts: &[&Expr]) -> Result<Vec<JsonPair>, ShapeError> {
     let only_at = find_only_call(stmts).ok_or("no `super(only:)` call")?;
-    let attrs_var = only_arg_local(stmts[only_at]).ok_or("`only:` argument is not a local")?;
-
     let mut pairs: Vec<JsonPair> = Vec::new();
+    // `super(only: [:a, :b])`, the list written in place: no statement before the call builds it.
+    if let Some(list) = only_arg_list(stmts[only_at]) {
+        if only_at != 0 {
+            return Err("statements before `super(only: [...])`");
+        }
+        for el in list {
+            let sym = lit_sym(el).ok_or("attrs entry is not a symbol literal")?;
+            pairs.push(JsonPair { key: sym.clone(), value: PairValue::Reader(sym), cond: None, only: true });
+        }
+    }
+    let attrs_var = if pairs.is_empty() {
+        only_arg_local(stmts[only_at]).ok_or("`only:` argument is not a local")?
+    } else {
+        Symbol::from("")
+    };
+
     // Statements BEFORE the super() build the attribute list; every
     // one of them must be recognized, or the key set we derive is not
     // the key set Rails would produce.
@@ -146,7 +164,7 @@ fn pairs_from_attrs_idiom(stmts: &[&Expr]) -> Result<Vec<JsonPair>, ShapeError> 
                 }
                 for el in array_elements(value).ok_or("attrs list is not an array literal")? {
                     let sym = lit_sym(el).ok_or("attrs entry is not a symbol literal")?;
-                    pairs.push(JsonPair { key: sym.clone(), value: PairValue::Reader(sym), cond: None });
+                    pairs.push(JsonPair { key: sym.clone(), value: PairValue::Reader(sym), cond: None, only: true });
                 }
             }
             // `attrs.push :x` / `attrs.push :x, :y`, optionally guarded.
@@ -159,6 +177,7 @@ fn pairs_from_attrs_idiom(stmts: &[&Expr]) -> Result<Vec<JsonPair>, ShapeError> 
                         key: sym.clone(),
                         value: PairValue::Reader(sym),
                         cond: cond.cloned(),
+                        only: true,
                     });
                 }
             }
@@ -189,6 +208,7 @@ fn pairs_from_attrs_idiom(stmts: &[&Expr]) -> Result<Vec<JsonPair>, ShapeError> 
                     key,
                     value: PairValue::Computed(args[1].clone()),
                     cond: cond.cloned(),
+                    only: false,
                 });
             }
             _ => return Err("unrecognized statement after `super(only:)`"),
@@ -219,7 +239,7 @@ fn pairs_from_entry_list_idiom(stmts: &[&Expr]) -> Result<Vec<JsonPair>, ShapeEr
     for el in &els {
         // Bare `:sym` — key and reader are the same name.
         if let Some(sym) = lit_sym(el) {
-            pairs.push(JsonPair { key: sym.clone(), value: PairValue::Reader(sym), cond: None });
+            pairs.push(JsonPair { key: sym.clone(), value: PairValue::Reader(sym), cond: None, only: false });
             continue;
         }
         // `{ key: <value> }` — exactly one entry per Rails' idiom.
@@ -233,7 +253,7 @@ fn pairs_from_entry_list_idiom(stmts: &[&Expr]) -> Result<Vec<JsonPair>, ShapeEr
             Some(reader) => PairValue::Reader(reader),
             None => PairValue::Computed(v.clone()),
         };
-        pairs.push(JsonPair { key, value, cond: None });
+        pairs.push(JsonPair { key, value, cond: None, only: false });
     }
 
     // A `push` onto the entry list after the literal would add pairs
@@ -247,8 +267,38 @@ fn pairs_from_entry_list_idiom(stmts: &[&Expr]) -> Result<Vec<JsonPair>, ShapeEr
     // rides an `if` modifier, and a guard shape this reader does not
     // recognize must not be the reason a push slips past. Missing one
     // would mean emitting a key set that silently disagrees with Rails.
-    for stmt in stmts {
-        if contains_push_to(stmt, &list_var) {
+    // An unguarded top-level `list.push(k: v)` (what `as_json_pairs_for_keyword_call` leaves of a guard the call's keys
+    // decide) is one more entry, read as the literal's are.
+    let mut pushed: Vec<usize> = Vec::new();
+    // Not a push after the walk: the hash holds only the entries the list had when `each` ran.
+    let walk_at = stmts
+        .iter()
+        .position(|s| matches!(&*s.node, ExprNode::Send { recv: Some(r), method, block: Some(_), .. } if method.as_str() == "each" && is_named_local(r, &list_var)))
+        .unwrap_or(stmts.len());
+    for (i, stmt) in stmts.iter().enumerate() {
+        if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*stmt.node
+            && method.as_str() == "push"
+            && is_named_local(recv, &list_var)
+            && i < walk_at
+        {
+            for el in args {
+                if let Some(sym) = lit_sym(el) {
+                    pairs.push(JsonPair { key: sym.clone(), value: PairValue::Reader(sym), cond: None, only: false });
+                    continue;
+                }
+                let (k, v) = single_hash_entry(el).ok_or("pushed entry is neither a symbol nor a 1-key hash")?;
+                let key = lit_sym(&k).ok_or("pushed entry key is not a symbol literal")?;
+                let value = match lit_sym(&v) {
+                    Some(reader) => PairValue::Reader(reader),
+                    None => PairValue::Computed(v.clone()),
+                };
+                pairs.push(JsonPair { key, value, cond: None, only: false });
+            }
+            pushed.push(i);
+        }
+    }
+    for (i, stmt) in stmts.iter().enumerate() {
+        if !pushed.contains(&i) && contains_push_to(stmt, &list_var) {
             return Err("entry list is extended by `push` after the literal");
         }
     }
@@ -263,6 +313,9 @@ fn pairs_from_entry_list_idiom(stmts: &[&Expr]) -> Result<Vec<JsonPair>, ShapeEr
     // does not know could write a key too, so it declines.
     let mut hash_var: Option<Symbol> = None;
     for (i, stmt) in stmts.iter().enumerate() {
+        if pushed.contains(&i) {
+            continue;
+        }
         let (inner, cond) = split_guard(stmt);
         match &*inner.node {
             ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
@@ -287,6 +340,7 @@ fn pairs_from_entry_list_idiom(stmts: &[&Expr]) -> Result<Vec<JsonPair>, ShapeEr
                     key,
                     value: PairValue::Computed(args[1].clone()),
                     cond: cond.cloned(),
+                    only: false,
                 });
             }
             _ if i == stmts.len() - 1
@@ -415,6 +469,23 @@ fn only_arg_local(stmt: &Expr) -> Option<Symbol> {
     }
 }
 
+/// The array literal a `super(only: [...])` (or its `_as_json_only([...])` rewrite) names in place.
+fn only_arg_list(stmt: &Expr) -> Option<&[Expr]> {
+    let ExprNode::Assign { value, .. } = &*stmt.node else { return None };
+    let arg = match &*value.node {
+        ExprNode::Send { args, .. } if args.len() == 1 => &args[0],
+        ExprNode::Super { args: Some(args) } if args.len() == 1 => &args[0],
+        _ => return None,
+    };
+    match &*arg.node {
+        ExprNode::Hash { entries, .. } => match entries.as_slice() {
+            [(k, v)] if lit_sym(k).is_some_and(|s| s.as_str() == "only") => array_elements(v),
+            _ => None,
+        },
+        _ => array_elements(arg),
+    }
+}
+
 /// Recursively true when `e` contains `<name>.push(...)` anywhere.
 fn contains_push_to(e: &Expr, name: &Symbol) -> bool {
     if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node {
@@ -492,6 +563,109 @@ pub fn as_json_pairs_for_no_arg_call(
         _ => return Err("options parameter has no `= {}` default"),
     }
     as_json_pairs(&drop_statements_guarded_false(body, &opts.name))
+}
+
+/// `as_json(k: v, …)`, the keys known and each value a non-nil `ty`: the statements their guards decide are kept
+/// unguarded or dropped, and each `<opts>[:k]` read becomes the local `k` of that type (the writer's parameter).
+pub fn as_json_pairs_for_keyword_call(
+    params: &[crate::dialect::Param],
+    body: &Expr,
+    given: &[(Symbol, crate::ty::Ty)],
+) -> Result<Vec<JsonPair>, ShapeError> {
+    let [opts] = params else { return Err("as_json takes no single options parameter") };
+    let opts = &opts.name;
+    let mut kept: Vec<Expr> = Vec::new();
+    for stmt in seq_stmts(body) {
+        let (inner, cond) = split_guard(stmt);
+        match cond.map(|c| eval_under_keys(c, opts, given)) {
+            None => kept.push(stmt.clone()),
+            // Not kept as one statement: an `if … end` body is a Seq, and the idioms read top-level statements.
+            Some(Truth::True) => kept.extend(seq_stmts(inner).into_iter().cloned()),
+            Some(Truth::False) => {}
+            Some(Truth::Unknown) => return Err("a guard on the options is not decided by the call's keys"),
+        }
+    }
+    // Not read as one list: a second top-level assignment replaces it (`attrs = [:title]` under a kept guard), which
+    // the idioms would read as more entries.
+    let mut assigned: Vec<&Symbol> = Vec::new();
+    for stmt in &kept {
+        if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. } = &*stmt.node {
+            if assigned.contains(&name) {
+                return Err("a local the body reads is assigned again");
+            }
+            assigned.push(name);
+        }
+    }
+    let mut body = Expr::new(body.span, ExprNode::Seq { exprs: kept });
+    let mut stray = false;
+    bind_option_reads(&mut body, opts, given, &mut stray);
+    if stray {
+        return Err("the options are read other than by a key the call passes");
+    }
+    as_json_pairs(&body)
+}
+
+/// The writer's parameter for option `k`: not `k` itself, which the writer's own locals (its `io`) could shadow.
+pub(crate) fn option_param(k: &Symbol) -> Symbol {
+    Symbol::from(format!("option_{}", k.as_str()))
+}
+
+fn option_key(e: &Expr, opts: &Symbol) -> Option<Symbol> {
+    let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node else { return None };
+    if method.as_str() != "[]" || !is_named_local(r, opts) {
+        return None;
+    }
+    match args.as_slice() {
+        [k] => lit_sym(k),
+        _ => None,
+    }
+}
+
+fn eval_under_keys(e: &Expr, opts: &Symbol, given: &[(Symbol, crate::ty::Ty)]) -> Truth {
+    if is_named_local(e, opts) {
+        return Truth::True;
+    }
+    if let Some(k) = option_key(e, opts) {
+        return if given.iter().any(|(g, _)| g == &k) { Truth::True } else { Truth::False };
+    }
+    match &*e.node {
+        ExprNode::BoolOp { op, left, right, .. } => {
+            let (l, r) = (eval_under_keys(left, opts, given), eval_under_keys(right, opts, given));
+            match op {
+                // Not decided by the right operand alone: an unknown left one still runs first (`fail! && options[:k]`).
+                crate::expr::BoolOpKind::And => match (l, r) {
+                    (Truth::False, _) | (Truth::True, Truth::False) => Truth::False,
+                    (Truth::True, Truth::True) => Truth::True,
+                    _ => Truth::Unknown,
+                },
+                crate::expr::BoolOpKind::Or => match (l, r) {
+                    (Truth::True, _) | (Truth::False, Truth::True) => Truth::True,
+                    (Truth::False, Truth::False) => Truth::False,
+                    _ => Truth::Unknown,
+                },
+            }
+        }
+        _ => Truth::Unknown,
+    }
+}
+
+fn bind_option_reads(e: &mut Expr, opts: &Symbol, given: &[(Symbol, crate::ty::Ty)], stray: &mut bool) {
+    if let Some(k) = option_key(e, opts) {
+        match given.iter().find(|(g, _)| g == &k) {
+            Some((_, ty)) => {
+                let span = e.span;
+                *e = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: option_param(&k) });
+                e.ty = Some(ty.clone());
+            }
+            None => *stray = true,
+        }
+        return;
+    }
+    if is_named_local(e, opts) {
+        *stray = true;
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| bind_option_reads(c, opts, given, stray));
 }
 
 /// Truthiness of an expression under `<opts> = {}`, when decidable.

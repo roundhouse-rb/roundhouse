@@ -1325,6 +1325,35 @@ module ActionView
       "<img#{render_attrs(attrs)}>"
     end
 
+    # `image_tag(src, <literal options>)` whose src is known only per call
+    # (a sidebar's avatars): the lowering (`hoist_constants`) keeps the tag
+    # around the src in two constants, built once with these two, and
+    # writes per call only the src, between them (`image_tag_around`).
+    # Both halves are `image_tag`'s own answer for a src that marks the
+    # cut, so the attribute order (a `src:` option keeps its place, `size:`
+    # overwrites a given `width:`) and every option's escape are its own.
+    # The mark is an absolute path, which `image_path` and the escape leave
+    # as it is; the lowering refuses options that spell it. Right while
+    # `image_tag` writes the source in its `src` attribute alone (an `alt`
+    # made from the file name would need the whole call again):
+    # `tests/view_helpers_cruby.rs` compares the two for every option kind.
+    IMAGE_TAG_SRC_MARK = "/roundhouse-image-tag-src"
+
+    def self.image_tag_head(opts)
+      parts = image_tag(IMAGE_TAG_SRC_MARK, opts).split(IMAGE_TAG_SRC_MARK)
+      parts[0]
+    end
+
+    def self.image_tag_tail(opts)
+      parts = image_tag(IMAGE_TAG_SRC_MARK, opts).split(IMAGE_TAG_SRC_MARK)
+      parts[1]
+    end
+
+    # The src as `render_attrs` writes it inside `image_tag`.
+    def self.image_tag_around(head, source, tail)
+      "#{head}#{html_escape(attr_value_text("src", image_path(source)))}#{tail}"
+    end
+
     # `content_tag :span, text, title: "..."` → `<span title="...">text</span>`.
     # Content is escaped (Rails escapes unless the caller passes an
     # html_safe buffer; lowered call sites pass plain strings). Attrs

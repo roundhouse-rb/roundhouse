@@ -290,7 +290,7 @@ mod tests {
             enums: indexmap::IndexMap::new(),
             enum_defaults: indexmap::IndexMap::new(),
             class_attr_defaults: indexmap::IndexMap::new(),
-            lexical_json_shadow: false,
+            lexical_shadows: Vec::new(),
             shares_attributes_with_clones: false,
             singleton_coders: Vec::new(),
             sti_subclass_names: Vec::new(),

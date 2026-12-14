@@ -1851,7 +1851,17 @@ The generator is `SecureRandom.alphanumeric(<length>)`, not Rails'
 `SecureRandom.base58`: base58 is not core Ruby (it arrives with
 `active_support/core_ext/securerandom`, which the emitted app does not
 load), while `alphanumeric` is core and already carried by every target.
-Same length, different alphabet.
+Same length, different alphabet. The runtime's
+`Base.generate_unique_secure_token(length)` — Rails' public spelling of
+the same generator — uses it too; the `length:` keyword is lowered to
+that positional argument (`lower::secure_token::rewrite_node`). Only a
+receiver that holds nothing but models without their own generator is
+respelled; one that may hold such a model besides (untyped, or a union
+with a model that defines its own) keeps the keyword and is reported
+as unsupported (`lower::secure_token::diagnose`). The method lives in
+`active_record/connection.rb`, the Ruby family's: no strict runtime has
+`SecureRandom`, so on a strict target each call that may reach it is
+reported as unsupported instead.
 
 **Why it matters that this expands at all.** A dropped
 `has_secure_token` is not an absent method, it is a wrong column value:

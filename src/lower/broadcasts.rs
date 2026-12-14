@@ -180,9 +180,22 @@ pub fn app_broadcasts_live(app: &crate::app::App) -> bool {
 }
 
 /// True when `expr` — or anything under it — is a send to the
-/// `Broadcasts` module naming one of the four live actions.
+/// `Broadcasts` module naming one of the four live actions, or an app's
+/// own call to `Turbo::StreamsChannel.broadcast_*` (an auction house's
+/// `broadcast_refresh_to(*streamables)`, its only broadcast). Missing
+/// the second stripped `/cable` from a refresh-only app: its refreshes
+/// were logged and reached no browser.
 fn is_live_broadcast_call(expr: &Expr) -> bool {
     if let ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node {
+        let names_streams_channel = matches!(
+            &*recv.node,
+            ExprNode::Const { path } if path.len() >= 2
+                && path[path.len() - 1].as_str() == "StreamsChannel"
+                && matches!(path[path.len() - 2].as_str(), "Turbo" | "::Turbo")
+        );
+        if names_streams_channel && method.as_str().starts_with("broadcast_") {
+            return true;
+        }
         let names_broadcasts = matches!(
             &*recv.node,
             ExprNode::Const { path } if path.last().is_some_and(|s| {
@@ -404,6 +417,9 @@ pub enum Streamable {
     Literal(String),
     /// A record, contributing its runtime GlobalID parameter.
     Record { record: Expr },
+    /// A Symbol or String value known only at run time (a constant, a
+    /// method's result), contributing its text — Rails' `to_param`.
+    Text { value: Expr },
 }
 
 /// Spell a turbo stream name from its streamables — THE convention,
@@ -596,6 +612,73 @@ fn gid_param_call(record: &Expr) -> Expr {
     )
 }
 
+/// A record's GlobalID parameter as the SUBSCRIBE side names it:
+/// `turbo_stream_from <record>, …` through `stream_name_from`, where a
+/// nil record is an empty segment. Not the publish side's: a broadcast
+/// `compact_blank!`s its streamables first, so there a nil record drops
+/// out of the name rather than leaving an empty segment.
+pub fn subscribed_gid_param(record: &Expr) -> Expr {
+    let send = |recv: Expr| {
+        let mut call = Expr::new(
+            crate::span::Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(recv),
+                method: crate::ident::Symbol::from("to_gid_param"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        call.ty = Some(crate::ty::Ty::Str);
+        call
+    };
+    // A record that may be nil (`turbo_stream_from Article.first, :x`)
+    // is an EMPTY segment in turbo-rails' `stream_name_from` —
+    // `nil.try(:to_gid_param) || nil.to_param` is nil, which joins as
+    // "" — so it is read `&.`, the
+    // way ingest spells `a&.b`: `a && a.to_gid_param`, through one local
+    // when the record is not a plain read, so it is evaluated once.
+    let nilable = matches!(&record.ty, Some(t) if !std::ptr::eq(t.peel_nilable(), t));
+    if !nilable {
+        return send(record.clone());
+    }
+    let span = crate::span::Span::synthetic();
+    let (left, read) = match &*record.node {
+        ExprNode::Var { .. } | ExprNode::Ivar { .. } => (record.clone(), record.clone()),
+        _ => {
+            let class = match record.ty.as_ref().map(crate::ty::Ty::peel_nilable) {
+                Some(crate::ty::Ty::Class { id, .. }) => id.0.as_str().replace("::", "_"),
+                _ => String::new(),
+            };
+            // One local per site and model: a shared name holding two
+            // types would be polymorphic on Spinel.
+            let temp = crate::ident::Symbol::from(format!("__stream_record_{class}_{}", record.span.end));
+            let mut read = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: temp.clone() });
+            read.ty = record.ty.clone();
+            let mut bound = Expr::new(
+                span,
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: temp },
+                    value: record.clone(),
+                },
+            );
+            bound.ty = record.ty.clone();
+            (bound, read)
+        }
+    };
+    let mut guarded = Expr::new(
+        span,
+        ExprNode::BoolOp {
+            op: crate::expr::BoolOpKind::And,
+            surface: crate::expr::BoolOpSurface::Symbol,
+            left,
+            right: send(read),
+        },
+    );
+    guarded.ty = Some(crate::ty::Ty::Union { variants: vec![crate::ty::Ty::Str, crate::ty::Ty::Nil].into() });
+    guarded
+}
+
 pub fn stream_name(parts: &[Streamable]) -> Expr {
     let mut interp: Vec<crate::expr::InterpPart> = Vec::new();
     let mut pending = String::new();
@@ -612,6 +695,12 @@ pub fn stream_name(parts: &[Streamable]) -> Expr {
                 interp.push(crate::expr::InterpPart::Expr {
                     expr: gid_param_call(record),
                 });
+            }
+            Streamable::Text { value } => {
+                interp.push(crate::expr::InterpPart::Text {
+                    value: std::mem::take(&mut pending),
+                });
+                interp.push(crate::expr::InterpPart::Expr { expr: value.clone() });
             }
         }
     }

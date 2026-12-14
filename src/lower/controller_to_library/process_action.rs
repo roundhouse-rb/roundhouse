@@ -73,6 +73,8 @@ pub(super) enum PreambleStmt {
 pub(super) struct RescueHandler {
     pub classes: Vec<Expr>,
     pub body: Expr,
+    /// The class-body `Rails.env` condition its declaration runs under, as the condition for it being declared.
+    pub active: Option<Expr>,
 }
 
 /// The around and after filters that fire for this controller, each
@@ -361,16 +363,23 @@ pub(super) fn synthesize_process_action(
     // source order, so the clauses are emitted reversed.
     if !rescues.is_empty() {
         let exc = Symbol::from("__rescued");
-        let mut clauses: Vec<RescueClause> = rescues
-            .iter()
-            .rev()
-            .map(|h| RescueClause {
-                classes: h.classes.clone(),
-                binding: Some(exc.clone()),
-                body: h.body.clone(),
-            })
-            .collect();
-        clauses.extend(cause_fallback_clause(rescues, &exc));
+        // Not one clause per handler when a declaration is environment-conditional: a clause catches by class alone, and
+        // an undeclared handler's exception must still reach the next one, then its cause, as Rails' search does.
+        let clauses: Vec<RescueClause> = if rescues.iter().any(|h| h.active.is_some()) {
+            vec![handler_search_clause(rescues, &exc)]
+        } else {
+            let mut clauses: Vec<RescueClause> = rescues
+                .iter()
+                .rev()
+                .map(|h| RescueClause {
+                    classes: h.classes.clone(),
+                    binding: Some(exc.clone()),
+                    body: h.body.clone(),
+                })
+                .collect();
+            clauses.extend(cause_fallback_clause(rescues, &exc));
+            clauses
+        };
         body = syn(ExprNode::BeginRescue {
             body,
             rescues: clauses,
@@ -527,6 +536,59 @@ fn cause_fallback_clause(rescues: &[RescueHandler], exc: &Symbol) -> Option<Resc
             exprs: vec![assign_rescued(cause_of(var_ref(unhandled))), walk, dispatch],
         }),
     })
+}
+
+/// Rails' `rescue_with_handler` over handlers some of which an environment condition leaves undeclared: the
+/// exception, then each `cause`, until one an active handler names (the last declared first), and that handler with it:
+///
+/// ```ruby
+/// rescue Exception => __unhandled
+///   __rescued = __unhandled
+///   until __rescued.nil? || (<B active> && __rescued.is_a?(B)) || __rescued.is_a?(A)
+///     __rescued = __rescued.cause
+///   end
+///   if <B active> && __rescued.is_a?(B) then <B's handler> elsif __rescued.is_a?(A) then <A's handler>
+///   else raise __unhandled
+///   end
+/// ```
+fn handler_search_clause(rescues: &[RescueHandler], exc: &Symbol) -> RescueClause {
+    let unhandled = "__unhandled";
+    let rescued = || var_ref(exc.as_str());
+    let or = |left: Expr, right: Expr| syn(ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left, right });
+    let and = |left: Expr, right: Expr| syn(ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: Default::default(), left, right });
+    let names = |h: &RescueHandler| {
+        let mut tests = h.classes.iter().map(|class| syn(ExprNode::Send {
+            recv: Some(rescued()),
+            method: Symbol::from("is_a?"),
+            args: vec![class.clone()],
+            block: None,
+            parenthesized: true,
+        }));
+        let first = tests.next().expect("a rescue_from names at least one class");
+        let named = tests.fold(first, or);
+        // Not the class first: an undeclared handler's class may not exist in this environment, so it is not read.
+        match &h.active {
+            Some(active) => and(active.clone(), named),
+            None => named,
+        }
+    };
+    let assign_rescued = |value: Expr| syn(ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name: exc.clone() }, value });
+    let nil_check = syn(ExprNode::Send { recv: Some(rescued()), method: Symbol::from("nil?"), args: vec![], block: None, parenthesized: false });
+    let any_active = rescues.iter().map(names).fold(nil_check, or);
+    let walk = syn(ExprNode::While {
+        cond: any_active,
+        body: assign_rescued(syn(ExprNode::Send { recv: Some(rescued()), method: Symbol::from("cause"), args: vec![], block: None, parenthesized: false })),
+        until_form: true,
+    });
+    let reraise = syn(ExprNode::Send { recv: None, method: Symbol::from("raise"), args: vec![var_ref(unhandled)], block: None, parenthesized: false });
+    let dispatch = rescues.iter().fold(reraise, |else_branch, h| syn(ExprNode::If { cond: names(h), then_branch: h.body.clone(), else_branch }));
+    // Not the handlers' classes: a conditional one is not read where it is undeclared, so the clause takes what Rails'
+    // `process_action` takes, every `Exception`, and re-raises what no active handler names.
+    RescueClause {
+        classes: vec![syn(ExprNode::Const { path: vec![Symbol::from("Exception")] })],
+        binding: Some(Symbol::from(unhandled)),
+        body: syn(ExprNode::Seq { exprs: vec![assign_rescued(var_ref(unhandled)), walk, dispatch] }),
+    }
 }
 
 /// `target do … end`: an around filter's call, `body` the block it

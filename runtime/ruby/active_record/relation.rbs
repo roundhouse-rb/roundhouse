@@ -68,8 +68,18 @@ module ActiveRecord
     # Rails' Relation#spawn — copy query state onto a fresh Relation so
     # a scope fork cannot mutate its caller's accumulators.
     def spawn: () -> Relation
+    def share_lists: () -> nil
     def unloaded_spawn: () -> Relation
     def own_lists: () -> Relation
+    # Each list copied by the side that writes it, just before the write.
+    def own_wheres: () -> Relation
+    def own_joins: () -> Relation
+    def own_orders: () -> Relation
+    def own_groups: () -> Relation
+    def own_havings: () -> Relation
+    def own_ctes: () -> Relation
+    def own_includes: () -> Relation
+    def own_references: () -> Relation
     def take_query_lists: (
         Array[String] wheres,
         Array[Array[String]] where_cols,
@@ -105,7 +115,14 @@ module ActiveRecord
 
     @from: String?
     @ctes: Array[String]
-    @shared_lists: bool
+    @shared_wheres: bool
+    @shared_joins: bool
+    @shared_orders: bool
+    @shared_groups: bool
+    @shared_havings: bool
+    @shared_ctes: bool
+    @shared_includes: bool
+    @shared_references: bool
     @friendly: bool
     @inverse_owner: Base?
     @inverse_name: Symbol?
@@ -385,6 +402,11 @@ module ActiveRecord
     def first_n: (Integer | Float | String n) -> Array[Base]
     def last_n: (Integer | Float | String n) -> Array[Base]
     def count: () ?{ (Base) -> bool } -> Integer
+    def count_of: (String | Symbol column) -> Integer
+    def count_rows: (String sql) -> Integer
+    def windowed_count: () -> Integer
+    def windowed_count_of: (String term, String dist) -> Integer
+    def qualified_order: (String term) -> String
     def sum: (String | Symbol expr) -> Float
     def minimum: (String | Symbol expr) -> untyped
     def maximum: (String | Symbol expr) -> untyped
@@ -510,6 +532,7 @@ module ActiveRecord
     def named_bind_char?: (String ch) -> bool
     def escape_list: (Array[untyped] vals, ?String separator) -> String
     def bind_literal: (untyped val) -> String
+    def self.marked_literal: (untyped val) -> String
     def self.inline_sql: (String sql) -> String
     def self.lift_binds: (String sql) -> Array[String]
     def self.quote_count: (String text) -> Integer

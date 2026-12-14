@@ -4398,7 +4398,7 @@ pub(super) fn record_method(
         "length" | "size" | "count" => Ty::Int,
         "empty?" | "any?" => Ty::Bool,
         "key?" | "has_key?" | "include?" | "member?" if args.len() == 1 => Ty::Bool,
-        "to_h" if args.is_empty() => Ty::Hash {
+        "to_h" if args.is_empty() && block_ret.is_none() => Ty::Hash {
             key: std::sync::Arc::new(Ty::Str),
             value: std::sync::Arc::new(if row.fields.is_empty() {
                 Ty::Untyped

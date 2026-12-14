@@ -985,6 +985,15 @@ pub enum FormBuilderMethod {
     CheckBox,
     RadioButton,
     Select,
+    /// `collection_select(field, collection, value_method, text_method,
+    /// options, html_options)`: `Tags::CollectionSelect`, a `select`
+    /// whose options are `options_from_collection_for_select` over the
+    /// collection, selected by the record's value (or `selected:`).
+    CollectionSelect,
+    /// `collection_check_boxes(field, collection, value_method,
+    /// text_method)`, with or without a block: `Tags::CollectionCheckBoxes`.
+    /// The forms it lowers are `collection_check_boxes_refusal`'s.
+    CollectionCheckBoxes,
     Button,
     UrlField,
     EmailField,
@@ -1221,6 +1230,8 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
         "fields_for" => Some(FormBuilderMethod::FieldsFor),
         "radio_button" => Some(FormBuilderMethod::RadioButton),
         "select" => Some(FormBuilderMethod::Select),
+        "collection_select" => Some(FormBuilderMethod::CollectionSelect),
+        "collection_check_boxes" | "collection_checkboxes" => Some(FormBuilderMethod::CollectionCheckBoxes),
         "button" => Some(FormBuilderMethod::Button),
         "url_field" => Some(FormBuilderMethod::UrlField),
         "email_field" => Some(FormBuilderMethod::EmailField),
@@ -1246,6 +1257,148 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
     }
 }
 
+/// Why a `form.collection_check_boxes` call has no lowering, or `None`
+/// for the forms it has (`form_builder::emit_collection_check_boxes`),
+/// so the analysis refuses exactly what the lowering declines.
+///
+/// Lowered: the field, collection, and value and text methods named by
+/// literals, the value method `:id` (a primary key's `to_s` is already
+/// the sanitized suffix Rails' `sanitize_attribute_name` gives the box's
+/// id); no options but a literal `include_hidden:`; and a block, if any,
+/// that uses its builder only as `check_box`/`checkbox`, `label`, `text`,
+/// `value` or `object`, each without arguments.
+pub fn collection_check_boxes_refusal(args: &[Expr], block: Option<&Expr>) -> Option<&'static str> {
+    let literal = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        _ => None,
+    };
+    let [field, _collection, value_method, text_method, rest @ ..] = args else {
+        return Some("it needs the field, the collection, and the value and text methods");
+    };
+    if literal(field).is_none() || literal(text_method).is_none() {
+        return Some("the field and the text method must be literal Symbols or Strings");
+    }
+    if literal(value_method).as_deref() != Some("id") {
+        return Some("only an `:id` value method is lowered: another value's box id is sanitized at render (`sanitize_attribute_name`), which has no lowering");
+    }
+    for option in rest {
+        let ExprNode::Hash { entries, .. } = &*option.node else {
+            return Some("its options must be literal Hashes");
+        };
+        for (k, v) in entries {
+            let allowed = literal(k).as_deref() == Some("include_hidden")
+                && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { .. } });
+            if !allowed {
+                return Some("an option other than a literal `include_hidden:` (`checked:`, html attributes, …) is not modeled");
+            }
+        }
+    }
+    let Some(block) = block else { return None };
+    let ExprNode::Lambda { params, extra_params, rest_param: None, body, .. } = &*block.node else {
+        return Some("its block must take the builder as its one parameter");
+    };
+    let [builder] = params.as_slice() else {
+        return Some("its block must take the builder as its one parameter");
+    };
+    if !extra_params.is_empty() {
+        return Some("its block must take the builder as its one parameter");
+    }
+    fn uses_only_known(e: &Expr, builder: &crate::ident::Symbol) -> bool {
+        // An inner block naming its own parameter like the builder would
+        // shadow it: its calls are on another object.
+        if let ExprNode::Lambda { params, extra_params, rest_param, block_param, block_locals, .. } = &*e.node
+            && (params.contains(builder)
+                || extra_params.iter().any(|p| &p.name == builder)
+                || rest_param.as_ref() == Some(builder)
+                || block_param.as_ref() == Some(builder)
+                || block_locals.contains(builder))
+        {
+            return false;
+        }
+        if let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*e.node
+            && matches!(&*r.node, ExprNode::Var { name, .. } if name == builder)
+        {
+            return args.is_empty()
+                && block.is_none()
+                && matches!(method.as_str(), "check_box" | "checkbox" | "label" | "text" | "value" | "object");
+        }
+        if matches!(&*e.node, ExprNode::Var { name, .. } if name == builder) {
+            return false;
+        }
+        let mut ok = true;
+        e.node.for_each_child(&mut |c| ok &= uses_only_known(c, builder));
+        ok
+    }
+    if !uses_only_known(body, builder) {
+        return Some("its block uses the builder other than as `check_box`, `label`, `text`, `value` or `object` without arguments, or rebinds its name");
+    }
+    None
+}
+
+/// Why a `form.collection_select` call has no lowering, or `None` for the
+/// forms `form_builder::emit_collection_select` writes as Rails does.
+///
+/// Lowered: the field, value and text methods named by literals; options,
+/// if any, a literal Hash of `include_blank:`, `prompt:` and `selected:`
+/// (Rails' collection options), then a literal Hash of HTML attributes.
+/// Refused: `disabled:` among the options (it disables options, which the
+/// lowering does not model), a `multiple:` select (its selection compares
+/// as a collection), and options passed in a variable (the split between
+/// the two hashes is positional).
+pub fn collection_select_refusal(args: &[Expr]) -> Option<&'static str> {
+    let literal = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } });
+    let [field, _collection, value_method, text_method, rest @ ..] = args else {
+        return Some("it needs the field, the collection, and the value and text methods");
+    };
+    if !literal(field) || !literal(value_method) || !literal(text_method) {
+        return Some("needs its collection, then its value and text methods as literal Symbols or Strings: each option reads them by name, and a method named at render has no lowering");
+    }
+    // Symbol keys only: the lowering reads options and attributes by Symbol
+    // and would drop a String-keyed one (`"class" => "pick"`) unwritten.
+    let keys = |e: &Expr| -> Option<Vec<String>> {
+        let ExprNode::Hash { entries, .. } = &*e.node else { return None };
+        entries
+            .iter()
+            .map(|(k, _)| match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    let (options, html) = (rest.first(), rest.get(1));
+    if rest.len() > 2 {
+        return Some("takes at most its options and its HTML attributes");
+    }
+    if let Some(options) = options {
+        let Some(keys) = keys(options) else {
+            return Some("its options must be a literal Hash with Symbol keys: which keys are options and which HTML attributes is decided by position");
+        };
+        if keys.iter().any(|k| !matches!(k.as_str(), "include_blank" | "prompt" | "selected")) {
+            return Some("an option other than `include_blank:`, `prompt:` or `selected:` (`disabled:` disables options) is not modeled");
+        }
+        // The lowering writes the blank option for a literal; one decided
+        // at render it would leave out.
+        if let ExprNode::Hash { entries, .. } = &*options.node
+            && entries.iter().any(|(k, v)| {
+                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "include_blank")
+                    && !matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { .. } | Literal::Str { .. } | Literal::Nil })
+            })
+        {
+            return Some("an `include_blank:` that is not a literal true, false or String is decided at render, which the lowering does not model");
+        }
+    }
+    if let Some(html) = html {
+        let Some(keys) = keys(html) else {
+            return Some("its HTML attributes must be a literal Hash with Symbol keys");
+        };
+        if keys.iter().any(|k| matches!(k.as_str(), "multiple" | "include_blank" | "prompt" | "selected" | "include_hidden")) {
+            return Some("a `multiple:` select (its selection compares as a collection) is not modeled");
+        }
+    }
+    None
+}
+
 /// The builder methods Rails' default `field_error_proc` wraps in
 /// `<div class="field_with_errors">` when their field has errors: every
 /// control that goes through `Tags::Base#tag`, and the label. A hidden
@@ -1265,6 +1418,7 @@ impl FormBuilderMethod {
                 | FormBuilderMethod::CheckBox
                 | FormBuilderMethod::RadioButton
                 | FormBuilderMethod::Select
+                | FormBuilderMethod::CollectionSelect
                 | FormBuilderMethod::UrlField
                 | FormBuilderMethod::EmailField
                 | FormBuilderMethod::NumberField

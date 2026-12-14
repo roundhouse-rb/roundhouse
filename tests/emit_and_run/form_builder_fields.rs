@@ -56,7 +56,6 @@ fn a_builder_method_with_no_lowering_is_refused() {
     for field in [
         "<%= form.date_select :created_at %>",
         "<%= form.date_field :created_at %>",
-        "<%= form.collection_select :title, Article.all, :id, :title %>",
         "<%= form.tel_field :title %>",
     ] {
         let errors = app(&format!("    {field}\n")).check_errors();

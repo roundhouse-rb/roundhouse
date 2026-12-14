@@ -196,6 +196,7 @@ mod tableless_inheritance;
 mod sti_validations;
 mod with_options;
 pub(crate) mod nested_attributes;
+pub(crate) mod column_attribute_defaults;
 pub mod test;
 pub(crate) mod rake_tasks;
 pub mod util;

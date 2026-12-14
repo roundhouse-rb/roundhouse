@@ -1645,7 +1645,7 @@ module ActionView
       if method_str == "get" || method_str == "post"
         ""
       else
-        %(<input type="hidden" name="_method" value="#{method_str}"#{hidden_autocomplete_attr}>)
+        %(<input type="hidden" name="_method" value="#{html_escape(method_str)}"#{hidden_autocomplete_attr}>)
       end
     end
 

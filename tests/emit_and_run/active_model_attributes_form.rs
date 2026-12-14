@@ -418,10 +418,12 @@ fn reported_default(decl: &str) -> Vec<String> {
         .collect()
 }
 
+/// Over a column of its type, the default seeds a new record (`emit_and_run::column_attribute_default`), so nothing is
+/// reported.
 #[test]
-fn a_default_over_a_column_is_reported() {
+fn a_default_over_a_column_is_claimed() {
     let warnings = reported_default("  attribute :title, :string, default: \"untitled\"\n");
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 #[test]

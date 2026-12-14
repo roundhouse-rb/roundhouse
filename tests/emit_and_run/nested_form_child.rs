@@ -23,10 +23,10 @@ env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/articles/#{hello.id}", "QUER
 r = Main.dispatch_core(env, StringIO.new(""))
 raise "status #{r[0]}" unless r[0] == 200
 body = r[1].is_a?(Array) ? r[1].join : r[1].to_s
-raise body[0, 3000] unless body.include?("<form action=\"/articles/#{hello.id}/comments\"")
+raise body[0, 3000] unless body.include?("<form class=\"space-y-4\" action=\"/articles/#{hello.id}/comments\"")
 raise body[0, 3000] unless body.include?("<p id=\"held-before\">0</p>") && body.include?("<p id=\"held\">1</p>")
 raise body[-3000, 3000] unless body.include?("<form action=\"/custom\"")
-raise body[-3000, 3000] unless body.include?("<form id=\"nil-url\" action=\"/articles/#{hello.id}/comments\"") || body.include?("action=\"/articles/#{hello.id}/comments\" accept-charset=\"UTF-8\" method=\"post\" id=\"nil-url\"")
+raise body[-3000, 3000] unless body.include?("<form id=\"nil-url\" action=\"/articles/#{hello.id}/comments\"")
 puts "nested child passed"
 "#;
 

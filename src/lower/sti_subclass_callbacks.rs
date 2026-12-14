@@ -84,6 +84,7 @@ pub fn apply_sti_subclass_callbacks(app: &mut App) {
     // which subclasses are STI ones — it is what checks for the column.
     let sti: crate::det::HashSet<ClassId> =
         crate::lower::sti_bases(app).into_keys().collect();
+    let tables = subclass_tables(app);
     for lc in &mut app.library_classes {
         // An STI subclass is a library class whose parent IS a model.
         if !lc.parent.as_ref().is_some_and(|p| models.contains(p)) {
@@ -102,15 +103,98 @@ pub fn apply_sti_subclass_callbacks(app: &mut App) {
                 fold(lc, hook, &target);
             }
         }
-        if sti.contains(&lc.name) {
-            stamp_inheritance_column(lc);
+        let mut defaults: Vec<(Symbol, Expr)> = Vec::new();
+        if let Some(base) = tables.get(&lc.name) {
+            let owner: Vec<Symbol> = lc.name.0.as_str().split("::").map(Symbol::from).collect();
+            let methods = lc.methods.clone();
+            lc.unknown_calls.retain(|call| match subclass_column_default(call, &methods, base) {
+                Some((name, default)) => {
+                    defaults.push((name, crate::ingest::column_attribute_defaults::as_class_body(default, &owner)));
+                    false
+                }
+                None => true,
+            });
         }
+        // Not every declaration of a column: Rails' last replaces the earlier ones, whose lambdas never run.
+        let mut last: Vec<(Symbol, Expr)> = Vec::new();
+        for (name, default) in defaults {
+            last.retain(|(n, _)| *n != name);
+            last.push((name, default));
+        }
+        synthesize_initialize(lc, sti.contains(&lc.name), &last);
     }
+}
+
+/// What a subclass's column default is read against: its base's table and enums, and the columns whose default the
+/// subclass may not take over.
+struct SubclassBase {
+    table: crate::schema::Table,
+    enums: indexmap::IndexMap<Symbol, Vec<(String, Literal)>>,
+    /// A `default_scope` literal (it stays above the subclass's default) or a base default that is not a literal
+    /// (`super` would run it first): Rails' order is not kept, so the declaration stays reported.
+    held: crate::det::HashSet<Symbol>,
+    /// The base runs `after_initialize`, which would see the base's value before the subclass's.
+    after_initialize: bool,
+    /// A constructor of the base's or of another of its subclasses, written by the app: hydration passes
+    /// `HYDRATE_ATTRS` to every `new` of the hierarchy once a subclass default exists, which such a constructor may not
+    /// take.
+    own_constructor: bool,
+    /// The base's own writers (`def title=`): the subclass default would run through them, which Rails does not.
+    base_writers: crate::det::HashSet<String>,
+}
+
+/// Each model subclass's base, by subclass.
+fn subclass_tables(app: &App) -> crate::det::HashMap<ClassId, SubclassBase> {
+    let bases: crate::det::HashMap<ClassId, ClassId> =
+        crate::lower::sti_bases(app).into_iter().chain(crate::lower::plain_subclass_bases(app)).collect();
+    bases
+        .into_iter()
+        .filter_map(|(sub, base)| {
+            let model = app.models.iter().find(|m| m.name == base)?;
+            let table = app.schema.tables.get(&model.table.0)?.clone();
+            let mut held: crate::det::HashSet<Symbol> = crate::lower::default_scope::static_default_scope(model)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(col, _)| col)
+                .collect();
+            held.extend(
+                model.attribute_defaults.iter().filter(|(_, d)| !matches!(&*d.node, ExprNode::Lit { .. })).map(|(c, _)| c.clone()),
+            );
+            let after_initialize = crate::lower::model_to_library::schema::model_declares_after_initialize(model);
+            let defines_initialize = |methods: &[crate::dialect::MethodDef]| {
+                methods.iter().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)
+            };
+            let own_constructor = model.methods().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)
+                || app.library_classes.iter().any(|lc| lc.parent.as_ref() == Some(&base) && defines_initialize(&lc.methods));
+            let base_writers = model
+                .methods()
+                .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str().ends_with('='))
+                .map(|m| m.name.as_str().to_string())
+                .collect();
+            Some((sub, SubclassBase { table, enums: model.enums.clone(), held, after_initialize, own_constructor, base_writers }))
+        })
+        .collect()
+}
+
+/// A subclass's `attribute :column, default: v` over its base's table. Not when the subclass writes the column or its
+/// own constructor (the default would have nowhere to go), nor where `SubclassBase` says Rails' order is not kept.
+fn subclass_column_default(call: &Expr, methods: &[crate::dialect::MethodDef], base: &SubclassBase) -> Option<(Symbol, Expr)> {
+    if base.after_initialize || base.own_constructor {
+        return None;
+    }
+    let class_methods = crate::ingest::column_attribute_defaults::public_class_methods(methods.iter());
+    let (name, default) = crate::ingest::column_attribute_defaults::column_default(call, &[], &base.table, &base.enums, &class_methods)?;
+    let setter = format!("{}=", name.as_str());
+    let writes_it = methods.iter().any(|m| m.name.as_str() == setter && m.receiver == crate::dialect::MethodReceiver::Instance)
+        || base.base_writers.contains(&setter);
+    (!writes_it && !base.held.contains(&name)).then_some((name, default))
 }
 
 /// Whether [`apply_sti_subclass_callbacks`] folds `call`, a class-body call of `lc`, into a hook.
 pub(crate) fn claims(app: &App, lc: &crate::dialect::LibraryClass, call: &Expr) -> bool {
-    lc.parent.as_ref().is_some_and(|p| app.models.iter().any(|m| &m.name == p)) && folded(call).is_some()
+    lc.parent.as_ref().is_some_and(|p| app.models.iter().any(|m| &m.name == p))
+        && (folded(call).is_some()
+            || subclass_tables(app).get(&lc.name).is_some_and(|base| subclass_column_default(call, &lc.methods, base).is_some()))
 }
 
 /// A callback declaration's hook and its targets: the bare-symbol form only. A trailing option hash (`if:`, `on:`)
@@ -139,8 +223,8 @@ fn folded(call: &Expr) -> Option<(&'static str, Vec<Symbol>)> {
 ///
 /// Declines when the subclass writes its own `initialize` — a
 /// hand-written constructor is somebody else's contract.
-fn stamp_inheritance_column(lc: &mut crate::dialect::LibraryClass) {
-    if lc.methods.iter().any(|m| m.name.as_str() == "initialize") {
+fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool, defaults: &[(Symbol, Expr)]) {
+    if (!stamp_type && defaults.is_empty()) || lc.methods.iter().any(|m| m.name.as_str() == "initialize") {
         return;
     }
     let span = crate::span::Span::synthetic();
@@ -182,21 +266,40 @@ fn stamp_inheritance_column(lc: &mut crate::dialect::LibraryClass) {
         block: None,
         parenthesized: true,
     });
-    let body = syn(ExprNode::Seq {
-        exprs: vec![
-            syn(ExprNode::Super {
-                args: Some(vec![syn(ExprNode::Var {
-                    id: crate::ident::VarId(0),
-                    name: attrs.clone(),
-                })]),
+    let attrs_ref = || syn(ExprNode::Var { id: crate::ident::VarId(0), name: attrs.clone() });
+    let send = |recv: Expr, method: &str, args: Vec<Expr>| {
+        syn(ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true })
+    };
+    let mut exprs = vec![syn(ExprNode::Super { args: Some(vec![attrs_ref()]) })];
+    if stamp_type {
+        exprs.push(syn(ExprNode::If {
+            cond: unset,
+            then_branch: stamp,
+            else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+        }));
+    }
+    // A record read back keeps its row; one built from attributes that name the column keeps what they say.
+    for (name, default) in defaults {
+        let hydrate = syn(ExprNode::Const { path: ["ActiveRecord", "Base", "HYDRATE_ATTRS"].map(Symbol::from).to_vec() });
+        let given = |key: Literal| send(attrs_ref(), "key?", vec![syn(ExprNode::Lit { value: key })]);
+        let skip = syn(ExprNode::BoolOp {
+            op: crate::expr::BoolOpKind::Or,
+            surface: crate::expr::BoolOpSurface::default(),
+            left: send(attrs_ref(), "equal?", vec![hydrate]),
+            right: syn(ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::Or,
+                surface: crate::expr::BoolOpSurface::default(),
+                left: given(Literal::Sym { value: name.clone() }),
+                right: given(Literal::Str { value: name.as_str().to_string() }),
             }),
-            syn(ExprNode::If {
-                cond: unset,
-                then_branch: stamp,
-                else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
-            }),
-        ],
-    });
+        });
+        exprs.push(syn(ExprNode::If {
+            cond: skip,
+            then_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+            else_branch: send(syn(ExprNode::SelfRef), &format!("{}=", name.as_str()), vec![default.clone()]),
+        }));
+    }
+    let body = syn(ExprNode::Seq { exprs });
     lc.methods.insert(
         0,
         crate::dialect::MethodDef {

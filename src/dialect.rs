@@ -102,6 +102,13 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub enum_defaults: IndexMap<Symbol, crate::expr::Literal>,
 
+    /// `attribute :column, default: v` over one of the table's own columns:
+    /// the value an unset attribute of a new record starts at, which Rails
+    /// prefers over the column default (`ingest::column_attribute_defaults`).
+    /// A lambda's body, its implicit `self` already read as this class.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub attribute_defaults: IndexMap<Symbol, crate::expr::Expr>,
+
     /// `mattr_*` / `cattr_*` seeds lowered into
     /// `LibraryClass::class_ivar_initializers` as `@@attr = <expr>`.
     /// Plain (no `default:`) declarations store `nil` so first read

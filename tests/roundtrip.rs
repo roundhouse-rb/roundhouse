@@ -84,6 +84,7 @@ fn tiny_blog_round_trips() {
         body: vec![],
         enums: Default::default(),
         enum_defaults: Default::default(),
+        attribute_defaults: Default::default(),
         class_attr_defaults: Default::default(),
         lexical_shadows: Vec::new(),
         shares_attributes_with_clones: false,

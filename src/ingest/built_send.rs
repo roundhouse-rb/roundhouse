@@ -24,6 +24,10 @@ pub(super) const DIRTY_AFFIXES: &[(&str, &str)] = &[
     ("clear_", "_change"),
     ("restore_", "!"),
     ("", "_will_change!"),
+    ("", "_change"),
+    ("", "_in_database"),
+    ("saved_change_to_", ""),
+    ("", "_before_last_save"),
 ];
 
 /// The attribute methods every column has (`email`, `email=`, `email?`), which the model lowering synthesizes.

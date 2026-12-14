@@ -308,9 +308,10 @@ fn calls(
         // `attribute :name` — claimed by
         // markers::push_attribute_api_methods (virtual attributes),
         // with an optional type and a supported `default:`. A
-        // default over an existing column (Rails makes it the column's
-        // default; the column's reader is kept here, so it would be
-        // dropped) or beside the model's own writer
+        // default over an existing column of the column's type has left
+        // the body for `Model::attribute_defaults`
+        // (`ingest::column_attribute_defaults`); one of another type, one
+        // this lowering does not read, or one beside the model's own writer
         // (`markers::default_beside_source_writer`) stays unclaimed and
         // warns, as other arities do.
         if recv.is_none() && name == "attribute" {
@@ -494,6 +495,7 @@ mod tests {
                 .collect(),
             enums: Default::default(),
             enum_defaults: Default::default(),
+            attribute_defaults: Default::default(),
             class_attr_defaults: Default::default(),
             lexical_shadows: Vec::new(),
             shares_attributes_with_clones: false,

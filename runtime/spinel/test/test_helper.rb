@@ -927,6 +927,10 @@ class ActionResponse
   # way the header is spelled on the wire that read is nil.
   # Rails' `response.media_type`: the content type without its
   # parameters (`text/html`, not `text/html; charset=utf-8`).
+  def stream
+    [@body]
+  end
+
   def media_type
     @content_type.split(";").first.to_s.strip
   end

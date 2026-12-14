@@ -24,7 +24,7 @@ class NestedRecordFormsControllerTest < ActionDispatch::IntegrationTest
     article = articles(:one)
     get article_url(article)
     assert_response :success
-    assert_includes response.body, "<form action=\"/articles/#{article.id}/comments\" accept-charset=\"UTF-8\" method=\"post\" class=\"nested-record\">\n  <input type=\"text\""
+    assert_includes response.body, "<form class=\"nested-record\" action=\"/articles/#{article.id}/comments\" accept-charset=\"UTF-8\" method=\"post\">\n  <input type=\"text\""
   end
 
   test "a persisted record patches its nested member" do
@@ -32,7 +32,7 @@ class NestedRecordFormsControllerTest < ActionDispatch::IntegrationTest
     comment = comments(:one)
     get article_url(article)
     assert_response :success
-    assert_includes response.body, "<form action=\"/articles/#{article.id}/comments/#{comment.id}\" accept-charset=\"UTF-8\" method=\"post\" class=\"nested-record\"><input type=\"hidden\" name=\"_method\" value=\"patch\">"
+    assert_includes response.body, "<form class=\"nested-record\" action=\"/articles/#{article.id}/comments/#{comment.id}\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"_method\" value=\"patch\">"
     assert_includes response.body, "value=\"#{comment.body}\" name=\"comment[body]\" id=\"comment_body\""
   end
 
@@ -40,7 +40,21 @@ class NestedRecordFormsControllerTest < ActionDispatch::IntegrationTest
     article = articles(:one)
     get article_url(article)
     assert_response :success
-    assert_includes response.body, "<form action=\"/articles/#{article.id}\" accept-charset=\"UTF-8\" method=\"post\" class=\"nested-url\"><input type=\"hidden\" name=\"_method\" value=\"patch\">"
+    assert_includes response.body, "<form class=\"nested-url\" action=\"/articles/#{article.id}\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"_method\" value=\"patch\">"
+  end
+
+  test "an html: action or enctype keeps its slot and takes the form's own value" do
+    article = articles(:one)
+    get article_url(article)
+    assert_response :success
+    assert_includes response.body, "<form class=\"over\" action=\"/articles/#{article.id}\" enctype=\"multipart/form-data\" accept-charset=\"UTF-8\" method=\"post\">"
+  end
+
+  test "the caller's attributes lead in slice order, then enctype, action and method" do
+    article = articles(:one)
+    get article_url(article)
+    assert_response :success
+    assert_includes response.body, "<form id=\"ordered-form\" class=\"ordered\" data-turbo=\"false\" title=\"t\" enctype=\"multipart/form-data\" action=\"/articles/#{article.id}\" accept-charset=\"UTF-8\" method=\"post\">"
   end
 end
 "##;
@@ -82,8 +96,8 @@ class AdminNestedFormsControllerTest < ActionDispatch::IntegrationTest
     comment = comments(:one)
     get article_url(article)
     assert_response :success
-    assert_includes response.body, "<form action=\"/admin/articles/#{article.id}/comments\" accept-charset=\"UTF-8\" method=\"post\" class=\"admin-form\">\n  <input type=\"text\""
-    assert_includes response.body, "<form action=\"/admin/articles/#{article.id}/comments/#{comment.id}\" accept-charset=\"UTF-8\" method=\"post\" class=\"admin-form\"><input type=\"hidden\" name=\"_method\" value=\"patch\">"
+    assert_includes response.body, "<form class=\"admin-form\" action=\"/admin/articles/#{article.id}/comments\" accept-charset=\"UTF-8\" method=\"post\">\n  <input type=\"text\""
+    assert_includes response.body, "<form class=\"admin-form\" action=\"/admin/articles/#{article.id}/comments/#{comment.id}\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"_method\" value=\"patch\">"
   end
 end
 "##,

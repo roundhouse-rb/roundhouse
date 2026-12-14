@@ -90,7 +90,6 @@ fn unsupported_omitted_type_defaults_remain_reported() {
         "  attribute :files, default: ->(record) { record }",
         "  attribute :files, default: -> { [] }, unknown: true",
         "  attribute :files, default: -> { [] }\n  def files=(value)\n    super(value)\n  end",
-        "  attribute :title, default: -> { \"untitled\" }",
     ] {
         let (_, lowering) = lower(declaration);
         let diagnostics = [lowering, unclaimed(declaration)].concat();
@@ -99,5 +98,16 @@ fn unsupported_omitted_type_defaults_remain_reported() {
                 && d.severity == roundhouse::diagnostic::Severity::Error),
             "{declaration}: {diagnostics:?}"
         );
+    }
+}
+
+/// Over a table column, the default seeds a new record instead (`ingest::column_attribute_defaults`), a String one with
+/// no type too: the column's type casts it.
+#[test]
+fn a_column_default_leaves_the_body_unreported() {
+    for declaration in ["  attribute :title, default: -> { \"untitled\" }", "  attribute :title, default: \"untitled\""] {
+        let (_, lowering) = lower(declaration);
+        let diagnostics = [lowering, unclaimed(declaration)].concat();
+        assert!(diagnostics.is_empty(), "{declaration}: {diagnostics:?}");
     }
 }

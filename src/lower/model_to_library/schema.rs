@@ -484,7 +484,9 @@ pub(super) fn push_schema_methods(
             // false/nil on those lanes anyway.
             let demanded = demanded.get_or_insert_with(|| demanded_names(models));
             for (name, runtime, ret) in pending_change_methods(col) {
+                // Not over a column of that name (`foo_change` beside `foo`): its reader answers it.
                 if demanded.contains(&name)
+                    && !table.columns.iter().any(|c| c.name == name)
                     && !super::associations::model_defines_instance_method(model, &name)
                 {
                     methods.push(synth_column_delegate(owner, col, name, runtime, ret));
@@ -2900,6 +2902,10 @@ pub(crate) fn is_pending_change_spelling(name: &str) -> bool {
         || (name.starts_with("clear_") && name.ends_with("_change"))
         || (name.starts_with("restore_") && name.ends_with('!'))
         || name.ends_with("_will_change!")
+        || name.ends_with("_change")
+        || name.ends_with("_in_database")
+        || name.starts_with("saved_change_to_")
+        || name.ends_with("_before_last_save")
 }
 
 fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
@@ -2916,6 +2922,12 @@ fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
         // `<col>_will_change!`: marks the column pending, so the next
         // save writes it even when its value is unchanged.
         (Symbol::from(format!("{n}_will_change!")), "attribute_will_change!", Ty::Untyped),
+        // `<col>_change`, `<col>_in_database`, `saved_change_to_<col>` and `<col>_before_last_save`: the pair pending,
+        // the stored value, the last save's pair and the value before it.
+        (Symbol::from(format!("{n}_change")), "attribute_change", Ty::Untyped),
+        (Symbol::from(format!("{n}_in_database")), "attribute_in_database", Ty::Untyped),
+        (Symbol::from(format!("saved_change_to_{n}")), "saved_change_to_attribute", Ty::Untyped),
+        (Symbol::from(format!("{n}_before_last_save")), "attribute_before_last_save", Ty::Untyped),
     ]
 }
 
@@ -3377,7 +3389,11 @@ fn synth_initialize(
                 Expr::new(Span::synthetic(), ExprNode::Lit { value: l.clone() }),
                 ty_of_column(&col.col_type),
             )),
-            None => column_default_literal(model, col),
+            // Not the column's default: `attribute :col, default:` replaces it for a new record (`Model::attribute_defaults`).
+            None => match model.attribute_defaults.get(&col.name) {
+                Some(default) => Some(with_ty(default.clone(), ty_of_column(&col.col_type))),
+                None => column_default_literal(model, col),
+            },
         };
         let has_default = schema_default.is_some();
         let nullable = matches!(super::ty_of_column_slot(col), Ty::Union { .. })

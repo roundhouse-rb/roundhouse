@@ -186,6 +186,7 @@ module ActionController
     def body: () -> String
     def response_body: () -> String
     def response_body=: (String? value) -> String
+    def stream: () -> Array[String]
     def location: () -> String?
     def content_type: () -> String
     def media_type: () -> String

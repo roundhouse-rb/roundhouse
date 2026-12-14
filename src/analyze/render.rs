@@ -235,6 +235,7 @@ pub(super) fn content_partial_view_name(literal: &str, prefix: &str) -> Symbol {
 pub(super) fn collect_action_render_views(expr: &Expr, prefix: &str, out: &mut Vec<Symbol>) {
     if let ExprNode::Send { recv, method, args, .. } = &*expr.node {
         if recv.is_none() && matches!(method.as_str(), "render" | "render_to_string") {
+            let mut has_explicit_target = false;
             for arg in args {
                 if let ExprNode::Hash { entries, .. } = &*arg.node {
                     for (k, v) in entries {
@@ -242,21 +243,60 @@ pub(super) fn collect_action_render_views(expr: &Expr, prefix: &str, out: &mut V
                             ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
                             _ => continue,
                         };
-                        let ExprNode::Lit { value: Literal::Str { value } } = &*v.node else {
-                            continue;
+                        if matches!(
+                            key,
+                            "partial"
+                                | "json"
+                                | "xml"
+                                | "plain"
+                                | "html"
+                                | "inline"
+                                | "body"
+                                | "file"
+                                | "js"
+                                | "turbo_stream"
+                                | "nothing"
+                        ) {
+                            has_explicit_target = true;
+                        }
+                        let value = match &*v.node {
+                            ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                            ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                            _ => continue,
                         };
                         match key {
                             "action" => {
+                                has_explicit_target = true;
                                 let name = if value.contains('/') {
-                                    value.clone()
+                                    value.to_string()
                                 } else {
                                     format!("{}/{}", prefix, value)
                                 };
                                 out.push(Symbol::from(name));
                             }
-                            "template" => out.push(Symbol::from(value.clone())),
+                            "template" => {
+                                has_explicit_target = true;
+                                out.push(Symbol::from(value.to_string()));
+                            }
                             _ => {}
                         }
+                    }
+                }
+            }
+            if !has_explicit_target {
+                if let Some(first) = args.first() {
+                    let target = match &*first.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                        ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+                        _ => None,
+                    };
+                    if let Some(target) = target {
+                        let name = if target.contains('/') {
+                            target.to_string()
+                        } else {
+                            format!("{}/{}", prefix, target)
+                        };
+                        out.push(Symbol::from(name));
                     }
                 }
             }

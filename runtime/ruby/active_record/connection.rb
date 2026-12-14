@@ -2933,7 +2933,7 @@ module ActiveRecord
     # makes it the baseline again, and that drops it here
     # (`_restore_after_rollback`), as Rails answers nil then.
     #
-    # An Array goes out as a copy, from the pair too: until the
+    # An Array or a String goes out as a copy, from the pair too: until the
     # transaction of the save ends, the replaced baseline is also the one
     # a rollback puts back, and a caller that appended to the answer
     # would change what Dirty compares after that rollback.
@@ -2941,7 +2941,7 @@ module ActiveRecord
       pair = saved_changes[name]
       before = _before_last_save
       value = pair.nil? ? (before.nil? ? nil : before[name]) : pair[0]
-      value.is_a?(Array) ? value.dup : value
+      value.is_a?(Array) || value.is_a?(String) ? value.dup : value
     end
 
     # The baseline the last save replaced; nil with no save yet, and
@@ -3205,6 +3205,22 @@ module ActiveRecord
     def attribute_was(name)
       pair = changes_to_save[name]
       pair.nil? ? attributes[name] : pair[0]
+    end
+
+    # Rails' `attribute_change`: the pending `[old, new]` pair, or nil. A copy of an Array or String baseline, as
+    # `attribute_previously_was` hands out: a caller appending to it would change what Dirty compares and a rollback
+    # restores.
+    def attribute_change(name)
+      pair = changes_to_save[name.to_s]
+      return nil if pair.nil?
+      old = pair[0]
+      [old.is_a?(Array) || old.is_a?(String) ? old.dup : old, pair[1]]
+    end
+
+    # Rails' `attribute_before_last_save`: the value as the last save found it, whether or not that save changed it
+    # (`attribute_previously_was`'s read), nil with no save yet.
+    def attribute_before_last_save(name)
+      attribute_previously_was(name.to_s)
     end
 
     # Rails' `changed_attributes`: each pending column with its value

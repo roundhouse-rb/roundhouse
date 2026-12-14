@@ -32,6 +32,54 @@ thread_local! {
     static INCLUDED_HOISTS: std::cell::RefCell<Vec<IncludedHoist>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The app's actionview major version from its `Gemfile.lock`, which `field_helpers`' spelling follows.
     static ACTIONVIEW_MAJOR: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The value spans of `X = v unless defined?(X)` writes this ingest kept (`settle_conditional_constants`).
+    static CONDITIONAL_CONSTANTS: std::cell::RefCell<crate::det::HashSet<Span>> = std::cell::RefCell::new(Default::default());
+}
+
+/// Forget the conditional writes an earlier ingestion recorded: file ids restart with each app.
+pub(super) fn reset_conditional_constants() {
+    CONDITIONAL_CONSTANTS.with(|c| c.borrow_mut().clear());
+}
+
+/// A conditional write (`X = v unless defined?(X)`) stays the definition only where it is the class's or module's one
+/// write of `X` in the app: another plain write of `X` is the value Ruby ends with whichever loads first, and of two
+/// conditional writes only the one loaded first counts, an order the reopenings here do not carry, so neither is kept
+/// and the constant is reported as it was before. Nor where an enclosing namespace or the top level already holds `X`:
+/// `defined?(X)` finds that one, and Ruby skips the write. A `class << self` body's constant is the singleton's own.
+pub(super) fn settle_conditional_constants(classes: &mut [LibraryClass]) {
+    let conditional = CONDITIONAL_CONSTANTS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if conditional.is_empty() {
+        return;
+    }
+    let singleton = |value: &Expr| value.decisions & crate::expr::SINGLETON_BODY != 0;
+    let mut writes: crate::det::HashMap<(String, String, bool), usize> = Default::default();
+    let mut defined: crate::det::HashSet<String> = Default::default();
+    for class in classes.iter() {
+        defined.insert(class.name.0.as_str().to_string());
+        for (name, value) in &class.constants {
+            *writes.entry((class.name.0.as_str().to_string(), name.as_str().to_string(), singleton(value))).or_default() += 1;
+            if !singleton(value) {
+                defined.insert(format!("{}::{}", class.name.0.as_str(), name.as_str()));
+            }
+        }
+    }
+    let outer_holds = |owner: &str, name: &str| {
+        let parts: Vec<&str> = owner.split("::").filter(|s| !s.is_empty()).collect();
+        (0..parts.len()).any(|k| {
+            let scope = parts[..k].join("::");
+            defined.contains(&if scope.is_empty() { name.to_string() } else { format!("{scope}::{name}") })
+        })
+    };
+    for class in classes.iter_mut() {
+        let owner = class.name.0.as_str().to_string();
+        class.constants.retain(|(name, value)| {
+            if !conditional.contains(&value.span) {
+                return true;
+            }
+            let key = (owner.clone(), name.as_str().to_string(), singleton(value));
+            writes.get(&key).is_none_or(|n| *n == 1) && (singleton(value) || !outer_holds(&owner, name.as_str()))
+        });
+    }
 }
 
 pub(crate) fn set_actionview_major(major: Option<u32>) {
@@ -4305,7 +4353,9 @@ fn walk_decl_body_hosted<'pr>(
             && !out.constants.iter().any(|(n, _)| n.as_str() == constant_id_str(&cw.name()))
         {
             let name = Symbol::from(constant_id_str(&cw.name()));
-            out.constants.push((name, ingest_expr(&cw.value(), file)?));
+            let value = ingest_expr(&cw.value(), file)?;
+            CONDITIONAL_CONSTANTS.with(|c| c.borrow_mut().insert(value.span));
+            out.constants.push((name, value));
             continue;
         }
         // A load-time conditional whose branches define methods: each is
@@ -9520,7 +9570,7 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
 }
 
 /// `NAME = value unless defined?(NAME)`, no `else`: the write.
-fn constant_write_unless_defined<'pr>(stmt: &ruby_prism::Node<'pr>) -> Option<ruby_prism::ConstantWriteNode<'pr>> {
+pub(super) fn constant_write_unless_defined<'pr>(stmt: &ruby_prism::Node<'pr>) -> Option<ruby_prism::ConstantWriteNode<'pr>> {
     let unless = stmt.as_unless_node()?;
     if unless.else_clause().is_some() {
         return None;

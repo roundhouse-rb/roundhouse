@@ -80,6 +80,12 @@ mod render_notifications;
 mod session_cookie_key;
 #[path = "emit_and_run/turbo_refresh_streams.rs"]
 mod turbo_refresh_streams;
+#[path = "emit_and_run/test_helper_reopens.rs"]
+mod test_helper_reopens;
+#[path = "emit_and_run/collection_select.rs"]
+mod collection_select;
+#[path = "emit_and_run/collection_check_boxes.rs"]
+mod collection_check_boxes;
 #[path = "emit_and_run/inertia_runtime_props.rs"]
 mod inertia_runtime_props;
 #[path = "emit_and_run/form_builder_fields.rs"]
@@ -15012,6 +15018,10 @@ end
         .assert_passes();
 }
 
+#[path = "support/range_define_loop_app.rs"]
+mod range_define_loop_app;
+#[path = "emit_and_run/range_define_loop.rs"]
+mod range_define_loop;
 #[path = "emit_and_run/concern_accessors.rs"]
 mod concern_accessors;
 
@@ -21838,6 +21848,10 @@ mod concern_class_side;
 mod controller_concern_class_methods;
 #[path = "support/concern_define_loop.rs"]
 mod concern_define_loop_contract;
+#[path = "support/column_dirty_affixes_app.rs"]
+mod column_dirty_affixes_app;
+#[path = "emit_and_run/column_dirty_affixes.rs"]
+mod column_dirty_affixes;
 #[path = "emit_and_run/concern_define_loop.rs"]
 mod concern_define_loop;
 #[path = "emit_and_run/mutated_loop_constant.rs"]
@@ -23794,8 +23808,16 @@ mod url_class_side_options;
 mod enumerable_many;
 #[path = "emit_and_run/validate_blocks.rs"]
 mod validate_blocks;
+#[path = "support/column_attribute_default_app.rs"]
+mod column_attribute_default_app;
+#[path = "emit_and_run/column_attribute_default.rs"]
+mod column_attribute_default;
 #[path = "emit_and_run/serialize_coder.rs"]
 mod serialize_coder;
+#[path = "support/module_conditional_constant_app.rs"]
+mod module_conditional_constant_app;
+#[path = "emit_and_run/module_conditional_constant.rs"]
+mod module_conditional_constant;
 #[path = "emit_and_run/serialize_yaml.rs"]
 mod serialize_yaml;
 #[path = "support/nested_record_form_app.rs"]

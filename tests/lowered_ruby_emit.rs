@@ -1665,9 +1665,10 @@ fn lowered_form_partial_form_with_inline_expansion() {
         !src.contains("form_record = article"),
         "should reuse `article` local directly when model is a Var; got:\n{src}",
     );
-    // Opening `<form ...>` tag.
+    // Opening `<form ...>` tag: the caller's `class:` ahead of the `action` Rails adds (html_options_for_form_with).
+    let open = src.find("<form class=").and_then(|start| src[start..].find(" action=").map(|a| (start, a)));
     assert!(
-        src.contains("<form action=\\\""),
+        open.is_some_and(|(start, a)| src[start..start + a].contains("contents")),
         "expected inline open-form tag; got:\n{src}",
     );
     assert!(

@@ -909,6 +909,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     super::library_class::included_hoist_conflicts(&[]);
     super::configured_superclass::reset();
     super::sources::reset();
+    super::library_class::reset_conditional_constants();
     super::each_validator::reset();
     let _source_root = super::sources::set_root(dir);
     let config = roundhouse_config(vfs, dir)?;
@@ -3001,6 +3002,11 @@ end
         super::test::TestConcerns { concerns, case_wide, unharnessed: Vec::new(), harnessed: Vec::new() }
     };
 
+    // Methods the helper defines on Rails' own test bases by reopening
+    // them (`class ActionDispatch::IntegrationTest; def sign_in_as(user)`),
+    // spliced into each test class that descends from the base reopened.
+    let reopened_bases = reopened_test_base_methods(vfs, dir)?;
+
     // Test classes left out for a base the emitted harness lacks.
     let mut unharnessed: Vec<String> = Vec::new();
     // A test-case base the helper DEFINES (`class GemCompat::TestCase
@@ -3019,7 +3025,26 @@ end
                     if drop_unharnessed(&mut app, &tm, &helper_rb, &mut unharnessed) {
                         continue;
                     }
-                    splice_test_helpers(&mut tm, &shared_test_helpers);
+                    let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs)| cs.iter())).collect();
+                    let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases, &shared_test_helpers, &modules);
+                    splice_test_helpers(&mut tm, &helpers);
+                    // The helper's other classes ride along, the reopened
+                    // Rails bases among them: a module they include for
+                    // every test case is spliced, not emitted, so the
+                    // `include` would name nothing.
+                    for ic in &mut tm.inner_classes {
+                        let keep: Vec<bool> = ic.includes.iter().map(|i| !shared_test_helpers.iter().any(|lc| &lc.name == i)).collect();
+                        let mut k = keep.iter();
+                        ic.includes.retain(|_| *k.next().unwrap_or(&true));
+                        if ic.include_spans.len() == keep.len() {
+                            let mut k = keep.iter();
+                            ic.include_spans.retain(|_| *k.next().unwrap_or(&true));
+                        }
+                        if ic.include_statements.len() == keep.len() {
+                            let mut k = keep.iter();
+                            ic.include_statements.retain(|_| *k.next().unwrap_or(&true));
+                        }
+                    }
                     app.test_modules.push(tm);
                 }
             }
@@ -3158,11 +3183,19 @@ end
                 // again: a no-op in Ruby, and spliced rather than
                 // carried here, so the `include` would name nothing.
                 tm.includes.retain(|i| !shared_test_helpers.iter().any(|lc| &lc.name == i));
-                splice_test_helpers(&mut tm, &shared_test_helpers);
-                carry_included_test_helpers(&mut tm, &included_test_helpers);
+                // The app-wide setup first: what it calls is reached, so
+                // the helper splice below copies it.
                 if let Some(case_setup) = &test_case_setup {
                     splice_test_case_setup(&mut tm, case_setup);
                 }
+                // The modules the class includes itself next: their bodies
+                // are reachability roots, and they answer ahead of its
+                // superclass and the modules every test case includes, so
+                // a name they define is not copied over from those.
+                carry_included_test_helpers(&mut tm, &included_test_helpers);
+                let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs)| cs.iter())).collect();
+                let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases, &shared_test_helpers, &modules);
+                splice_test_helpers(&mut tm, &helpers);
                 app.test_modules.push(tm);
             }
         }
@@ -3938,12 +3971,15 @@ end
     // After every library class exists: the additions name constants
     // (campfire's `ContentFilters::EDITOR_FORMATTING_ATTRIBUTES`) that
     // are resolved to their literal here.
+    // Before the folds below read constants: a conditional write settlement drops must not be the value they take.
+    super::library_class::settle_conditional_constants(&mut app.library_classes);
     app.content_helper_allowed_attributes = content_helper_attribute_additions(vfs, dir, &app);
     app.content_helper_allowed_tags = content_helper_tag_additions(vfs, dir, &app);
     fold_concern_enums_into_models(&mut app, &concern_enums);
     // Include each base's Concern maps, and retain a child's own maps
     // (direct or Concern-declared) before filling inherited columns.
     inherit_enums(&mut app.models);
+    super::column_attribute_defaults::apply(&mut app);
     // Last: needs every model's complete `enums` table, including the
     // columns an included concern declared.
     map_enum_labels(&mut app);
@@ -14690,8 +14726,12 @@ fn content_helper_allow_list_additions<V: Vfs + ?Sized>(
         let ExprNode::Const { path } = &*e.node else { return None };
         let (last, owner) = path.split_last()?;
         let owner = owner.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
-        let lc = app.library_classes.iter().find(|lc| lc.name.0.as_str() == owner)?;
-        let (_, value) = lc.constants.iter().find(|(n, _)| n == last)?;
+        // Not the first opening alone: the constant may be in another (one settlement left without it).
+        let value = app
+            .library_classes
+            .iter()
+            .filter(|lc| lc.name.0.as_str() == owner)
+            .find_map(|lc| lc.constants.iter().find(|(n, _)| n == last).map(|(_, v)| v))?;
         string_list(value)
     };
 
@@ -17455,6 +17495,156 @@ fn test_case_wide_includes<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
     Ok(wanted)
 }
 
+/// Rails' test-case bases, each with the Rails base it inherits from
+/// (actionpack, actionmailer, activejob, actionview, actioncable 8.1).
+/// `ActiveSupport::TestCase` is the root a reopen can reach.
+const RAILS_TEST_BASES: &[(&str, &str)] = &[
+    ("ActionDispatch::IntegrationTest", "ActiveSupport::TestCase"),
+    ("ActionDispatch::SystemTestCase", "ActiveSupport::TestCase"),
+    ("ActionController::TestCase", "ActiveSupport::TestCase"),
+    ("ActionMailer::TestCase", "ActiveSupport::TestCase"),
+    ("ActiveJob::TestCase", "ActiveSupport::TestCase"),
+    ("ActionView::TestCase", "ActiveSupport::TestCase"),
+    ("ActionCable::Channel::TestCase", "ActiveSupport::TestCase"),
+    ("ActionCable::Connection::TestCase", "ActiveSupport::TestCase"),
+    ("ActiveSupport::TestCase", ""),
+];
+
+/// The instance methods `test/test_helper.rb` defines on a Rails test
+/// base it reopens (no superclass): `class ActiveSupport::TestCase;
+/// def capture_sql` and `class ActionDispatch::IntegrationTest; def
+/// sign_in_as(user)`. As library classes, one per base, so they splice
+/// the way a shared helper module does.
+fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<LibraryClass>> {
+    let helper_rb = dir.join("test/test_helper.rb");
+    if !vfs.exists(&helper_rb) {
+        return Ok(Vec::new());
+    }
+    let Some(source) = read_or_ledger(vfs, &helper_rb)? else { return Ok(Vec::new()) };
+    let Some(classes) = unwrap_or_record(ingest_library_classes(&source, &helper_rb.display().to_string()))? else {
+        return Ok(Vec::new());
+    };
+    let reopened: Vec<LibraryClass> = classes
+        .into_iter()
+        .filter(|lc| {
+            let name = lc.name.0.as_str().trim_start_matches("::");
+            !lc.is_module
+                && lc.parent.is_none()
+                && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name)
+                // An opening of constants alone too: a reopened helper's
+                // body or default can name them.
+                && (lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance) || !lc.constants.is_empty())
+        })
+        .collect();
+    // A reopened method whose `super` reaches a farther reopened base's
+    // definition of the name (`IntegrationTest#value` calling
+    // `ActiveSupport::TestCase#value`): the splice copies the nearer one
+    // alone onto the test, so its `super` would have no target.
+    let base = |lc: &LibraryClass| lc.name.0.as_str().trim_start_matches("::").to_string();
+    // Only the definition the splice keeps: a base's last `def` of a name,
+    // across its openings (`reopened` is in source order). A default runs
+    // `super` too when a call leaves its argument out.
+    let reaches_super = |m: &crate::dialect::MethodDef| {
+        calls_super(&m.body) || m.params.iter().filter_map(|p| p.default.as_ref()).any(calls_super)
+    };
+    for (i, lc) in reopened.iter().enumerate() {
+        for (j, m) in lc.methods.iter().enumerate().filter(|(_, m)| m.receiver == MethodReceiver::Instance && reaches_super(m)) {
+            let redefined = lc.methods[j + 1..].iter().any(|later| later.receiver == MethodReceiver::Instance && later.name == m.name)
+                || reopened[i + 1..].iter().any(|later| {
+                    base(later) == base(lc) && later.methods.iter().any(|l| l.receiver == MethodReceiver::Instance && l.name == m.name)
+                });
+            if redefined {
+                continue;
+            }
+            let mut current = RAILS_TEST_BASES.iter().find(|(b, _)| *b == base(lc)).map(|(_, parent)| parent.to_string());
+            while let Some(name) = current.filter(|n| !n.is_empty()) {
+                if reopened.iter().any(|far| base(far) == name && far.methods.iter().any(|f| f.receiver == MethodReceiver::Instance && f.name == m.name)) {
+                    super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                        m.name_span,
+                        None,
+                        "test helper super",
+                        format!(
+                            "`{}#{}` calls `super` into `{name}#{}`, which test_helper.rb also reopens: each test gets the nearer method alone, so its `super` would reach nothing",
+                            base(lc),
+                            m.name.as_str(),
+                            m.name.as_str()
+                        ),
+                    ));
+                    break;
+                }
+                current = RAILS_TEST_BASES.iter().find(|(b, _)| *b == name).map(|(_, parent)| parent.to_string());
+            }
+        }
+    }
+    Ok(reopened)
+}
+
+/// What a test class gains from the helper: the methods reopened onto
+/// each Rails base it descends from, the nearest first (Ruby's lookup
+/// order), then the modules mixed into every test case. Its ancestry
+/// runs through bases the helper itself defines (`class
+/// GemCompat::TestCase < ActiveSupport::TestCase`), then Rails' own.
+fn test_case_helpers(
+    tm: &TestModule,
+    bases: &[TestModule],
+    reopened: &[LibraryClass],
+    shared: &[LibraryClass],
+    modules: &[&LibraryClass],
+) -> Vec<LibraryClass> {
+    // The instance methods of the modules a class includes: they answer
+    // ahead of its superclass, the reopened Rails bases and the modules
+    // every test case includes, so those do not copy a name over them.
+    let included = |owner: &TestModule| -> Vec<Symbol> {
+        owner
+            .includes
+            .iter()
+            .filter_map(|i| {
+                owner.inner_classes.iter().find(|c| &c.name == i).or_else(|| modules.iter().copied().find(|c| c.is_module && &c.name == i))
+            })
+            .flat_map(|c| c.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.clone()))
+            .collect()
+    };
+    let mut shadowed: Vec<Symbol> = included(tm);
+    let mut out: Vec<LibraryClass> = Vec::new();
+    if !reopened.is_empty() {
+        let mut current = tm.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::").to_string());
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(name) = current {
+            if seen.contains(&name) {
+                break;
+            }
+            // Every opening of the base, the later first: Ruby's last `def`
+            // of a name is the method, and the splice takes the first it
+            // meets. A name a nearer, app-defined base already defines is
+            // that base's, inherited as it is, so the farther one is not
+            // copied over it.
+            for lc in reopened.iter().rev().filter(|lc| lc.name.0.as_str().trim_start_matches("::") == name) {
+                let mut lc = lc.clone();
+                lc.methods.retain(|m| !shadowed.contains(&m.name));
+                out.push(lc);
+            }
+            current = match bases.iter().find(|b| b.name.0.as_str() == name) {
+                Some(base) => {
+                    shadowed.extend(base.helpers.iter().map(|h| h.name.clone()));
+                    shadowed.extend(included(base));
+                    base.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::").to_string())
+                }
+                None => RAILS_TEST_BASES
+                    .iter()
+                    .find(|(base, _)| *base == name)
+                    .map(|(_, parent)| parent.to_string())
+                    .filter(|p| !p.is_empty()),
+            };
+            seen.push(name);
+        }
+    }
+    out.extend(shared.iter().cloned().map(|mut lc| {
+        lc.methods.retain(|m| !shadowed.contains(&m.name));
+        lc
+    }));
+    out
+}
+
 fn ingest_test_helper_modules<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
@@ -17743,12 +17933,20 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
     if let Some(setup) = &tm.setup {
         collect_referenced_names(setup, &mut wanted, &mut consts);
     }
+    // A method's body and its parameters' defaults: a default runs when a
+    // call leaves its argument out (`def wrapper(value = default_value)`).
+    let collect_method = |m: &crate::dialect::MethodDef, wanted: &mut crate::det::HashSet<Symbol>, consts: &mut crate::det::HashSet<Symbol>| {
+        collect_referenced_names(&m.body, wanted, consts);
+        for default in m.params.iter().filter_map(|p| p.default.as_ref()) {
+            collect_referenced_names(default, wanted, consts);
+        }
+    };
     for h in &tm.helpers {
-        collect_referenced_names(&h.body, &mut wanted, &mut consts);
+        collect_method(h, &mut wanted, &mut consts);
     }
     for ic in &tm.inner_classes {
         for m in &ic.methods {
-            collect_referenced_names(&m.body, &mut wanted, &mut consts);
+            collect_method(m, &mut wanted, &mut consts);
         }
     }
 
@@ -17760,7 +17958,7 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
             if taken.iter().any(|t| t.name == m.name) || !wanted.contains(&m.name) {
                 continue;
             }
-            collect_referenced_names(&m.body, &mut wanted, &mut consts);
+            collect_method(m, &mut wanted, &mut consts);
             let mut m = (*m).clone();
             m.enclosing_class = Some(tm.name.0.clone());
             taken.push(m);
@@ -17811,6 +18009,9 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
     }
     for h in &mut tm.helpers {
         unqualify_helper_constants(&mut h.body, &qualified);
+        for default in h.params.iter_mut().filter_map(|p| p.default.as_mut()) {
+            unqualify_helper_constants(default, &qualified);
+        }
     }
 }
 

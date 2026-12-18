@@ -327,6 +327,18 @@ module ActiveStorage
     end
   end
 
+  class Analyzer
+    def self.accept?(_blob)
+      false
+    end
+
+    class NullAnalyzer < Analyzer
+      def self.accept?(_blob)
+        true
+      end
+    end
+  end
+
   # The video previewer's swap point. Drawing is the class-side
   # `Previewer.poster` (ffmpeg on the ruby family); Rails' instance API
   # lives under the nested `VideoPreviewer` so an app can subclass it

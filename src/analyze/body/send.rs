@@ -2741,10 +2741,10 @@ impl<'a> BodyTyper<'a> {
                         // is the call.
                         if cid == id
                             && !source_here
-                            && let Some(defined) = source_ancestor
+                            && let Some(ref defined) = source_ancestor
                             && let Some(ancestor_ty) = self
                                 .classes()
-                                .get(&defined)
+                                .get(defined)
                                 .and_then(|ancestor| ancestor.class_methods.get(method))
                             && !gradual_array(ancestor_ty)
                         {
@@ -2754,10 +2754,31 @@ impl<'a> BodyTyper<'a> {
                         if cid.0.as_str() == "Time" && cid != id && matches!(ty, Ty::Time) && time_subclass_constructor(method) {
                             return Ty::Class { id: id.clone(), args: args.clone() };
                         }
+                        if cid == id
+                            && !instance_receiver
+                            && !source_here
+                            && source_ancestor.is_none()
+                            && cid.0.as_str() == "Tempfile"
+                            && matches!(method.as_str(), "create" | "open")
+                            && let Some(ret) = block_ret
+                            && !matches!(ret, Ty::Var { .. })
+                        {
+                            return ret.clone();
+                        }
                         return unwrap_fn_ret(&subst(ty));
                     }
                     if !kernel_class_side && !class_dynamic_finder && let Some(ty) = cls.instance_methods.get(method) {
                         if !controller_writer || instance_receiver {
+                            if cid == id
+                                && instance_receiver
+                                && !cls.source_instance_methods.contains(method)
+                                && cid.0.as_str() == "Tempfile"
+                                && method.as_str() == "read"
+                                && !call_args.is_empty()
+                                && !matches!(call_args[0].ty, Some(Ty::Nil))
+                            {
+                                return Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+                            }
                             return unwrap_fn_ret(&subst(ty));
                         }
 
@@ -2880,6 +2901,15 @@ impl<'a> BodyTyper<'a> {
                         "Array" => return Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
                         _ => {}
                     }
+                }
+                if method.as_str() == "try_convert" && id.0.as_str() == "Array" {
+                    return Ty::Union {
+                        variants: vec![
+                            Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
+                            Ty::Nil,
+                        ]
+                        .into(),
+                    };
                 }
                 // Module/Class introspection built-ins — fall through
                 // when no user-defined method shadows them. `name` on

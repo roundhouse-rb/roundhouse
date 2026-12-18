@@ -303,23 +303,27 @@ module Turbo
     # calls this directly (an auction house's `Broadcasts.refresh(*s)`),
     # so the name is built here, by the one runtime spelling.
     #
-    # NOT YET: the `request-id` attribute. turbo-rails stamps the refresh
-    # with the id of the request that caused it (`Turbo.current_request
-    # _id`, from the `X-Turbo-Request-Id` header), so the browser that
-    # made the change skips the refresh it already has. Without it that
-    # browser refetches its page once more; every other subscriber sees
-    # exactly what Rails sends.
-    #
-    # `**attributes` is turbo-rails' signature, and it is here so a
-    # caller's `request_id:` (or any attribute) binds to it rather than
-    # landing in `streamables` as a Hash and renaming the stream. The
-    # attributes are not yet written onto the element, the gap above.
-    def self.broadcast_refresh_to(*streamables, **attributes)
+    # `request_id:` and any extra keyword attributes (`method: :morph`,
+    # `scroll: :preserve`, …) render onto `<turbo-stream … action="refresh">`
+    # via `ViewHelpers.tag_attr` (hyphenating `_` to `-` and escaping values).
+    # Keeping `**attributes` also ensures keyword arguments never fall into
+    # `streamables` as a Hash and corrupt the stream name.
+    def self.broadcast_refresh_to(*streamables, request_id: nil, **attributes)
       parts = streamables.flatten.reject do |streamable|
         streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
       end
       return nil if parts.empty?
-      Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "")
+      attrs = ActionView::ViewHelpers.tag_attr("request-id", request_id)
+      attributes.each do |key, value|
+        attrs = "#{attrs}#{ActionView::ViewHelpers.tag_attr(key.to_s.tr("_", "-"), value)}"
+      end
+      Broadcasts.record(
+        action: :refresh,
+        stream: Turbo::Streams::StreamName.stream_name_from(parts),
+        target: "",
+        html: "",
+        attributes: attrs
+      )
     end
 
     def self.broadcast_append_to(stream, target:, html:, attributes: "")

@@ -151,6 +151,7 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     ("URI", "DEFAULT_PARSER", uri_rfc3986_parser),
     ("URI", "RFC3986_PARSER", uri_rfc3986_parser),
     ("URI", "RFC2396_PARSER", uri_rfc2396_parser),
+    ("URI::MailTo", "EMAIL_REGEXP", regexp_ty),
     // `RbConfig::CONFIG["host_os"]` — a gem's platform branch. Ruby's own on the ruby family, spinel's
     // `builtins/rbconfig.rb` (the machine it compiled for, String values throughout) on spinel.
     ("RbConfig", "CONFIG", str_str_hash),
@@ -194,10 +195,15 @@ const CORE_VALUE_CLASSES: &[(&str, &str)] = &[
     ("Socket", "IO"),
     ("Regexp", "Object"),
     ("Date", "Object"),
+    ("URI::MailTo", "Object"),
 ];
 
 fn encoding_ty() -> Ty {
     Ty::Class { id: ClassId(Symbol::from("Encoding")), args: vec![].into() }
+}
+
+fn regexp_ty() -> Ty {
+    Ty::Class { id: ClassId(Symbol::from("Regexp")), args: vec![].into() }
 }
 
 fn rbs_type_name(ty: &Ty) -> &'static str {
@@ -205,6 +211,7 @@ fn rbs_type_name(ty: &Ty) -> &'static str {
         Ty::Float => "Float",
         Ty::Int => "Integer",
         Ty::Str => "String",
+        Ty::Class { id, .. } if id.0.as_str() == "Regexp" => "Regexp",
         Ty::Class { id, .. } if id.0.as_str() == "Encoding" => "Encoding",
         Ty::Hash { key, value } if matches!((&**key, &**value), (Ty::Str, Ty::Str)) => "Hash[String, String]",
         Ty::Array { elem } if matches!(&**elem, Ty::Str) => "Array[String]",

@@ -1,0 +1,7 @@
+module ActiveSupport
+  class Digest
+    def self.hash_digest_class: () -> untyped
+    def self.hash_digest_class=: (untyped klass) -> untyped
+    def self.hexdigest: (String arg) -> String
+  end
+end

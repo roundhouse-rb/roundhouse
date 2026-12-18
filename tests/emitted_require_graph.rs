@@ -288,6 +288,7 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveSupport::IsolatedExecutionState, ActiveSupport::Notifications,
      ActiveSupport::Notifications::Event, ActiveSupport::ConfigurationFile,
      ActiveSupport::OrderedOptions, ActiveSupport::Gzip,
+     ActiveStorage::Analyzer, ActiveStorage::Analyzer::NullAnalyzer,
      ActiveStorage::Transformers, ActiveStorage::Transformers::Transformer,
      ActiveStorage::Transformers::ImageProcessingTransformer,
      ActiveStorage::Service::GCSService,
@@ -302,6 +303,7 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveStorage::Transformers::ImageProcessingTransformer::UnsupportedImageProcessingArgument,
      ActiveJob::EnqueueError, ActiveJob::Continuable,
      ActionDispatch::Http::Parameters::ParseError,
+     ActionView::Template, ActionView::Template::Error,
      ActionView::OutputBuffer, ActionView::LookupContext]
   end
 end

@@ -1717,12 +1717,13 @@ fn resolve_format_regex(
 /// unescaped `/…\/…/` source equals Ruby's `Regexp#source`, `\#`
 /// included). Any other constant stays the gap; a method that builds a
 /// regex is [`stdlib_regexp_call`]'s.
+/// `URI::MailTo::EMAIL_REGEXP.source` on Ruby 4.0, shared between validation
+/// format folding and the post-analyze lowering for general constant reads.
+pub(crate) const URI_MAILTO_EMAIL_REGEXP_SOURCE: &str = r"\A[a-zA-Z0-9.!\#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\z";
+
 fn stdlib_regexp_constant(node: &Node<'_>, class_consts: &super::ClassConsts) -> Option<(String, String)> {
     let (source, flags) = match stdlib_path(node, class_consts)?.as_str() {
-        "URI::MailTo::EMAIL_REGEXP" => (
-            r"\A[a-zA-Z0-9.!\#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\z",
-            "",
-        ),
+        "URI::MailTo::EMAIL_REGEXP" => (URI_MAILTO_EMAIL_REGEXP_SOURCE, ""),
         _ => return None,
     };
     Some((source.to_string(), flags.to_string()))

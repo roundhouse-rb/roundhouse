@@ -173,6 +173,14 @@ module ActiveStorage
     end
   end
 
+  class Analyzer
+    def self.accept?: (untyped blob) -> bool
+
+    class NullAnalyzer < ActiveStorage::Analyzer
+      def self.accept?: (untyped blob) -> bool
+    end
+  end
+
   class Previewer
     def self.poster: (String path) -> String
 

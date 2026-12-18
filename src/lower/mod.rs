@@ -797,6 +797,10 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // the test tree, answered from the analyzer's registry for a target
     // with no runtime method table (`respond_to.rs`).
     ("respond_to", &[]),
+    // Lower general reads of `URI::MailTo::EMAIL_REGEXP` to its Regexp literal
+    // so every target (Spinel, Rust, TypeScript, …) emits a concrete regex
+    // rather than an undefined `EMAIL_REGEXP` identifier.
+    ("stdlib_regexp_consts", &[]),
 ];
 
 /// True iff `POST_ANALYZE_PASS_ORDER` is a valid topological order —
@@ -1191,6 +1195,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("relation_residue");
     respond_to::apply(app, registry, target);
     ran!("respond_to");
+    lower_stdlib_regexp_consts(app);
+    ran!("stdlib_regexp_consts");
     #[cfg(debug_assertions)]
     debug_assert_eq!(
         executed,
@@ -1202,6 +1208,42 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     );
     crate::analyze::dedup_keyword_refusals(&mut diags);
     diags
+}
+
+/// Lower general reads of `URI::MailTo::EMAIL_REGEXP` to a concrete `Regexp`
+/// literal so every target (Spinel, Rust, TypeScript, …) emits a valid regex
+/// instead of referencing an undefined `EMAIL_REGEXP` identifier.
+/// Skips lowering when the app itself defines `URI` or `URI::MailTo`, or when
+/// the resolved expression was not typed as `Regexp`.
+fn lower_stdlib_regexp_consts(app: &mut crate::App) {
+    let app_shadows_uri = app.library_classes.iter().any(|c| matches!(c.name.0.as_str(), "URI" | "URI::MailTo"))
+        || app.models.iter().any(|m| matches!(m.name.0.as_str(), "URI" | "URI::MailTo"))
+        || app.controllers.iter().any(|c| matches!(c.name.0.as_str(), "URI" | "URI::MailTo"))
+        || app.test_modules.iter().flat_map(|tm| tm.inner_classes.iter()).any(|c| matches!(c.name.0.as_str(), "URI" | "URI::MailTo"));
+    if app_shadows_uri {
+        return;
+    }
+    fn rewrite(expr: &mut crate::expr::Expr) {
+        let is_email_regexp = matches!(&*expr.node, crate::expr::ExprNode::Const { path }
+            if path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(["URI", "MailTo", "EMAIL_REGEXP"]))
+            && expr.ty.as_ref().is_none_or(|ty| {
+                matches!(ty, crate::ty::Ty::Class { id, .. } if id.0.as_str() == "Regexp")
+            });
+        if is_email_regexp {
+            *expr.node = crate::expr::ExprNode::Lit {
+                value: crate::expr::Literal::Regex {
+                    pattern: crate::ingest::model::URI_MAILTO_EMAIL_REGEXP_SOURCE.to_string(),
+                    flags: String::new(),
+                },
+            };
+            return;
+        }
+        expr.node.for_each_child_mut(&mut rewrite);
+    }
+    for_each_emit_body(app, &mut rewrite);
+    for stmt in &mut app.boot_program {
+        rewrite(stmt);
+    }
 }
 
 /// Every app body the post-analyze hook owns: model methods, scope

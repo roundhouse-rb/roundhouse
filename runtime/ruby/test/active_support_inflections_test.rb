@@ -66,7 +66,15 @@ class ActiveSupportInflectionsTest < Minitest::Test
         ActiveSupport::Inflector.upcase_first(text), "upcase_first(#{text.inspect})"
       assert_equal ActiveSupport::Inflector.rails_814_downcase_first(text),
         ActiveSupport::Inflector.downcase_first(text), "downcase_first(#{text.inspect})"
+      assert_equal ActiveSupport::Inflector.rails_814_upcase_first(text),
+        ActiveSupport.upcase_first(text), "ActiveSupport.upcase_first(#{text.inspect})"
+      assert_equal ActiveSupport::Inflector.rails_814_downcase_first(text),
+        ActiveSupport.downcase_first(text), "ActiveSupport.downcase_first(#{text.inspect})"
     end
+    assert_raises(NoMethodError) { ActiveSupport.upcase_first(nil) }
+    assert_raises(NoMethodError) { ActiveSupport.downcase_first(nil) }
+    refute ActiveSupport.upcase_first("".freeze).frozen?, "upcase_first('') should return an unfrozen copy"
+    refute ActiveSupport.downcase_first("".freeze).frozen?, "downcase_first('') should return an unfrozen copy"
   end
 
   def test_ordinalize_matches_rails_integer_rules

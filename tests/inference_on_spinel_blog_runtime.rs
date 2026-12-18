@@ -813,7 +813,8 @@ fn untyped_subexpressions_baseline() {
     // `values`, `texts` and `attr` as `enum_int` does (+9, in active_record/base.rb); base.rbs types them for the RBS-paired
     // gate.
     // MEASURED 1657 merging origin/main's sum_sql and sum_integer (+3) with the above.
-    const CEILING: usize = 1657;
+    // MEASURED 1664 with ActiveRecord dirty tracking (`attribute_was`, `*_was`, `*_in_database`) on origin/main (2a33b2c9a).
+    const CEILING: usize = 1664;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

@@ -3726,7 +3726,7 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
     let Some(lock) = app.gem_lock.as_ref() else { return };
     let census = crate::gems::GemCensus::of(lock);
     let carried = crate::gems::native_extension_gem_namespaces(app);
-    let unknown: crate::det::HashSet<&str> = census
+    let mut unknown: crate::det::HashSet<&str> = census
         .unknown()
         .map(|gem| gem.name.as_str())
         .chain(
@@ -3738,6 +3738,20 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
         .filter(|gem| !carried.contains(&crate::gems::namespace_of(gem)))
         .filter(|gem| !app.extension_gems.iter().any(|e| e == *gem))
         .collect();
+    // `rack` is Framework so `auto_source_gems` does not compile it from source,
+    // but Spinel only ships the Rack constants in `spinel_carried_constants()`
+    // (`Rack::Utils`, `Rack::BodyProxy`, `Rack::Request`, `Rack::Response`). Keep
+    // unported `Rack::*` constants (such as `Rack::Builder`) refused on Spinel
+    // unless `rack` itself is compiled from source.
+    if lock.dependencies.iter().any(|d| d == "rack")
+        && !lock.is_source("rack")
+        && !lock.is_in_repo("rack")
+        && !lock.is_from_git("rack")
+        && !app.extension_gems.iter().any(|g| g == "rack")
+        && !carried.contains("Rack")
+    {
+        unknown.insert("rack");
+    }
     if unknown.is_empty() {
         return;
     }

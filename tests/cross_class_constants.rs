@@ -451,6 +451,43 @@ end
 }
 
 #[test]
+fn def_only_class_eval_block_keeps_owner_constants_folding_while_reflecting_eval_taints() {
+    let comment = "class Comment < ApplicationRecord\n  AUTHOR_KINDS = %w[user agent].freeze\nend\n";
+    let widget = "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Comment::AUTHOR_KINDS }\nend\n";
+
+    // A method-definition-only class_eval block (e.g. regexp_parser's
+    // `Comment.class_eval { def human_name; 'comment' end }`) cannot modify constants.
+    let (app, gaps) = ingest(&[
+        ("app/models/comment.rb", comment),
+        ("lib/ext.rb", "module Ext\n  Comment.class_eval { def human_name; 'comment' end }\nend\n"),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert_eq!(rules(&app, "Widget", "kind").len(), 1, "{gaps:?}");
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+
+    // Any constant write, reflection inside a def, eval inside a def, block parameter
+    // default reflection, string eval, or block-pass still taints.
+    for (case, ext) in [
+        ("string eval", "Comment.class_eval(\"AUTHOR_KINDS = []\")\n"),
+        ("const write in block", "Comment.class_eval { AUTHOR_KINDS = [] }\n"),
+        ("reflection inside def", "Comment.class_eval { def sneak; const_set(:AUTHOR_KINDS, []); end }\n"),
+        ("binding.eval inside def", "Comment.class_eval do\n  def self.reset_kinds\n    binding.eval('self.const_set(:AUTHOR_KINDS, [])')\n  end\nend\nComment.reset_kinds\n"),
+        ("block param default reflection", "module Ext\n  Comment.class_exec { |unused = const_set(:AUTHOR_KINDS, [])| def human_name; 'comment'; end }\nend\n"),
+        ("unbound instance_method lookup", "Comment.class_eval do\n  def self.reset_kinds\n    Module.instance_method(:const_set).bind_call(self, :AUTHOR_KINDS, [])\n  end\nend\nComment.reset_kinds\n"),
+        ("unbound public_instance_method lookup", "Comment.class_eval do\n  def self.reset_kinds\n    Module.public_instance_method(:const_set).bind_call(self, :AUTHOR_KINDS, [])\n  end\nend\nComment.reset_kinds\n"),
+        ("block pass", "blk = -> {}; Comment.class_eval(&blk)\n"),
+    ] {
+        let (app, gaps) = ingest(&[
+            ("app/models/comment.rb", comment),
+            ("lib/ext.rb", ext),
+            ("app/models/widget.rb", widget),
+        ]);
+        assert!(rules(&app, "Widget", "kind").is_empty(), "{case}: {gaps:?}");
+        assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")), "{case}: {gaps:?}");
+    }
+}
+
+#[test]
 fn chained_cross_owner_aliases_list_concat_splat_ranges_and_interpolated_regex_fold() {
     let (app, gaps) = ingest(&[
         (
@@ -643,4 +680,137 @@ end
         "expected [\"x\", 3], got: {:?}",
         rules(&app, "Widget", "kind")
     );
+}
+
+/// A bare `KINDS` in a body that wrote its own `KINDS = …` before it is
+/// Ruby's lexical lookup of that owner's constant: a variable holding it
+/// (`fields = KINDS.fetch(kind)`) or a mutation of it may change that one
+/// only, and another owner's `KINDS` still folds. Every other shape keeps
+/// tainting the name: a body without its own write, a read before the
+/// body's write, a singleton class, a qualified class inside another
+/// body, a path, and a constant that aliases the owned one.
+#[test]
+fn a_bare_read_after_the_bodys_own_write_taints_only_that_owner() {
+    let operation = "class Operation\n  KINDS = %w[tool form].freeze\nend\n";
+    let model = "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Operation::KINDS }\nend\n";
+    let folds = |text: &str| {
+        let (app, gaps) = ingest(&[
+            ("app/models/operation.rb", operation),
+            ("app/models/config_text.rb", text),
+            ("app/models/widget.rb", model),
+        ]);
+        let folded = !rules(&app, "Widget", "kind").is_empty();
+        assert_eq!(folded, !gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")), "{gaps:?}");
+        folded
+    };
+    let owned = [
+        "class ConfigText\n  KINDS = { a: { fields: %w[x] } }.freeze\n\n  def fields(kind)\n    fields = KINDS.fetch(kind).fetch(:fields)\n    fields\n  end\nend\n",
+        "module Admin\n  class ConfigText\n    KINDS = %w[a]\n\n    def self.add(kind) = KINDS << kind\n  end\nend\n",
+    ];
+    for text in owned {
+        assert!(folds(text), "{text}");
+    }
+    let by_name = [
+        // No write of its own: `KINDS` may be an ancestor's, or the top level's.
+        "class ConfigText\n  def self.add(kind) = KINDS << kind\nend\n",
+        // Read before the body's write: Ruby has not defined the body's yet.
+        "class ConfigText\n  KINDS.push(\"a\")\n  KINDS = %w[a]\nend\n",
+        // A singleton class's own lookup.
+        "class ConfigText\n  KINDS = %w[a]\n\n  class << self\n    def add(kind) = KINDS << kind\n  end\nend\n",
+        // A qualified class inside another body may reopen another owner.
+        "module Wrapper\n  class Admin::ConfigText\n    KINDS = %w[a]\n\n    def self.add(kind) = KINDS << kind\n  end\nend\n",
+        // A path is not resolved here.
+        "class ConfigText\n  KINDS = %w[a]\n\n  def self.add(kind) = ConfigText::KINDS << kind\nend\n",
+        // A constant whose value may be the owned one: a mutation through
+        // it is a mutation of whatever it aliases.
+        "class ConfigText\n  KINDS = Operation::KINDS\n\n  def self.add(kind) = KINDS << kind\nend\n",
+    ];
+    for text in by_name {
+        assert!(!folds(text), "{text}");
+    }
+}
+
+/// Reopening a class or module through a namespace alias (`ConfigText =
+/// Operation; class ConfigText; KINDS = …; end`) writes and mutates the
+/// target owner's constants, so neither the alias's own write nor its bare
+/// read stays isolated to `ConfigText::KINDS`. Distinct non-aliased owners
+/// (even when another namespace defines a constant with the same short name)
+/// still keep narrowed taint.
+#[test]
+fn a_namespace_alias_keeps_name_wide_taint() {
+    let operation = "class Operation\n  KINDS = %w[tool form].freeze\nend\n";
+    let model = "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Operation::KINDS }\nend\n";
+    let folds = |extra: &[(&str, &str)]| {
+        let mut files = vec![
+            ("app/models/operation.rb", operation),
+            ("app/models/widget.rb", model),
+        ];
+        files.extend_from_slice(extra);
+        let (app, gaps) = ingest(&files);
+        let folded = !rules(&app, "Widget", "kind").is_empty();
+        assert_eq!(folded, !gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")), "{gaps:?}");
+        folded
+    };
+
+    // Same-file namespace alias with bare-read mutation.
+    assert!(!folds(&[(
+        "app/models/config_text.rb",
+        "ConfigText = Operation\nclass ConfigText\n  KINDS = %w[changed]\n  def self.add(kind) = KINDS << kind\nend\n",
+    )]));
+    // Same-file namespace alias rewriting KINDS even without a mutation method.
+    assert!(!folds(&[(
+        "app/models/config_text.rb",
+        "ConfigText = Operation\nclass ConfigText\n  KINDS = %w[changed].freeze\nend\n",
+    )]));
+    // Cross-file namespace alias written in another file.
+    assert!(!folds(&[
+        (
+            "app/models/config_text.rb",
+            "class ConfigText\n  KINDS = %w[changed]\n  def self.add(kind) = KINDS << kind\nend\n",
+        ),
+        ("app/models/aliases.rb", "ConfigText = Operation\n"),
+    ]));
+    // Unresolvable path alias (`Object::ConfigText = Operation`).
+    assert!(!folds(&[
+        (
+            "app/models/config_text.rb",
+            "class ConfigText\n  KINDS = %w[changed]\n  def self.add(kind) = KINDS << kind\nend\n",
+        ),
+        ("app/models/aliases.rb", "Object::ConfigText = Operation\n"),
+    ]));
+    // Reflective alias (`Object.const_set(:ConfigText, Operation)`).
+    assert!(!folds(&[
+        (
+            "app/models/config_text.rb",
+            "class ConfigText\n  KINDS = %w[changed]\n  def self.add(kind) = KINDS << kind\nend\n",
+        ),
+        ("app/models/aliases.rb", "Object.const_set(:ConfigText, Operation)\n"),
+    ]));
+    // Enclosing namespace alias (`AliasOuter = Outer`).
+    let (app_enclosing, gaps_enclosing) = ingest(&[
+        ("app/models/outer.rb", "module Outer\n  class Operation\n    KINDS = %w[tool form].freeze\n  end\nend\n"),
+        (
+            "app/models/alias_outer.rb",
+            "AliasOuter = Outer\nmodule AliasOuter\n  class Operation\n    KINDS = %w[changed]\n    def self.add(kind) = KINDS << kind\n  end\nend\n",
+        ),
+        ("app/models/widget.rb", "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Outer::Operation::KINDS }\nend\n"),
+    ]);
+    assert!(rules(&app_enclosing, "Widget", "kind").is_empty(), "{gaps_enclosing:?}");
+    // Qualified open inheriting an intermediate namespace through a superclass (`C < P`).
+    let (app_inherited, gaps_inherited) = ingest(&[
+        ("app/models/p.rb", "class P\n  module Sub\n    class Leaf\n      KINDS = %w[tool form].freeze\n    end\n  end\nend\n"),
+        ("app/models/c.rb", "class C < P\nend\nclass C::Sub::Leaf\n  KINDS = %w[changed]\n  def self.add(kind) = KINDS << kind\nend\n"),
+        ("app/models/widget.rb", "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: P::Sub::Leaf::KINDS }\nend\n"),
+    ]);
+    assert!(rules(&app_inherited, "Widget", "kind").is_empty(), "{gaps_inherited:?}");
+
+    // Control: an unrelated constant with the same short name in another
+    // namespace does not alias `Admin::ConfigText`, so `Operation::KINDS` folds.
+    assert!(folds(&[
+        ("app/models/other.rb", "module Other\n  ConfigText = 42\nend\n"),
+        (
+            "app/models/admin_config_text.rb",
+            "module Admin\n  class ConfigText\n    KINDS = %w[a]\n    def self.add(kind) = KINDS << kind\n  end\nend\n",
+        ),
+    ]));
 }

@@ -2,27 +2,12 @@
 # ActionView 8.1.4 under load_defaults 8.1, one per line: <kind>\t<cell>, and for `wrong`
 # \t<the values it renders otherwise on>. Kinds as in ruby.ledger; dropped: ActionView
 # rendered it on no value. Rewritten by ROUNDHOUSE_PROBES_BLESS=1 on a run of the whole table.
-wrong	html:button_to(s)#attr	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	html:button_to(s)#block	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	html:button_to(s)#tag	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-panic	html:button_to(url)(s)#attr
-panic	html:button_to(url)(s)#block
-panic	html:button_to(url)(s)#tag
-wrong	html:button_to-do(s)#attr	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	html:button_to-do(s)#block	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	html:button_to-do(s)#tag	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
 panic	html:concat(s)#attr
 panic	html:concat(s)#block
 panic	html:concat(s)#tag
-wrong	html:form_with(s)#attr	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	html:form_with(s)#block	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	html:form_with(s)#tag	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
 panic	html:form_with{}(s)#attr
 panic	html:form_with{}(s)#block
 panic	html:form_with{}(s)#tag
-wrong	html:image_tag(s)#attr	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	html:image_tag(s)#block	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	html:image_tag(s)#tag	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
 panic	html:tag(s)#attr
 panic	html:tag(s)#block
 panic	html:tag(s)#tag

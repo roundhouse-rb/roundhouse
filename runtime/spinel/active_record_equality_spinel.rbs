@@ -4,5 +4,6 @@ module ActiveRecord
     def ==: (untyped other) -> bool
     def eql?: (untyped other) -> bool
     def hash: () -> Integer
+    def <=>: (untyped other) -> Integer?
   end
 end

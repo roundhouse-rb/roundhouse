@@ -72,7 +72,8 @@ pub fn lower_delegates(app: &mut crate::App, resolver: &crate::analyze::ConstRes
     }
 
     spell_static_splats(app);
-    lower_library_class_delegates(app, &model_concerns, resolver);
+    let concern_class_shapes = super::model_delegate::concern_class_shapes(app, &model_concerns);
+    lower_library_class_delegates(app, &model_concerns, &concern_class_shapes, resolver);
 }
 
 /// A `delegate(*names, to: …)` whose splat the source spells statically, written as its names: a literal Array, or the
@@ -208,6 +209,7 @@ fn spell_static_splats(app: &mut crate::App) {
 fn lower_library_class_delegates(
     app: &mut crate::App,
     model_concerns: &crate::det::HashSet<crate::ident::ClassId>,
+    concern_class_shapes: &crate::det::HashMap<crate::ident::ClassId, crate::det::HashMap<String, Option<usize>>>,
     resolver: &crate::analyze::ConstResolver,
 ) {
     fn raises_no_method_error(expr: &Expr) -> bool {
@@ -280,7 +282,7 @@ fn lower_library_class_delegates(
                 continue;
             }
             lc.unknown_calls = fixed;
-            let methods = expand_delegates_with(lc, false);
+            let methods = expand_delegates_with(lc, false, concern_class_shapes.get(&lc.name));
             let left = std::mem::take(&mut lc.unknown_calls);
             lc.unknown_calls = others.into_iter().chain(left).collect();
             if !methods.is_empty() {
@@ -289,7 +291,7 @@ fn lower_library_class_delegates(
             continue;
         }
         let is_enumerable = enumerable.contains(&lc.name);
-        let methods = expand_delegates_with(lc, is_enumerable);
+        let methods = expand_delegates_with(lc, is_enumerable, None);
         if !methods.is_empty() {
             generated.push((i, methods));
         }
@@ -300,7 +302,7 @@ fn lower_library_class_delegates(
 }
 
 /// A `delegate` whose `to:` is `"self.<reads>"` or a constant: what it reads does not depend on the includer's associations.
-fn includer_free_target(expr: &Expr) -> bool {
+pub(super) fn includer_free_target(expr: &Expr) -> bool {
     let ExprNode::Send { args, .. } = &*expr.node else { return false };
     args.iter().any(|arg| {
         let ExprNode::Hash { entries, .. } = &*arg.node else { return false };
@@ -308,7 +310,10 @@ fn includer_free_target(expr: &Expr) -> bool {
             matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "to")
                 && match &*v.node {
                     // Not any `self.` read: `self.profile` may name the includer's association.
-                    ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value == "self.class" || value.starts_with("self.class."),
+                    ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str() == "class",
+                    ExprNode::Lit { value: crate::expr::Literal::Str { value } } => {
+                        value == "class" || value == "self.class" || value.starts_with("self.class.")
+                    }
                     ExprNode::Const { .. } => true,
                     _ => false,
                 }
@@ -360,7 +365,7 @@ fn record_synthesis_failure(delegates: &[Delegation], diags: &[crate::diagnostic
 /// with the result).
 pub(crate) fn expand_delegates_in_class(lc: &mut LibraryClass) -> Vec<MethodDef> {
     let enumerable = lc.includes.iter().any(|m| m.0.as_str() == "Enumerable");
-    expand_delegates_with(lc, enumerable)
+    expand_delegates_with(lc, enumerable, None)
 }
 
 fn delegate_target_class(value: &Expr, resolver: &crate::analyze::ConstResolver) -> Option<crate::ident::ClassId> {
@@ -419,7 +424,11 @@ const ENUMERABLE_BLOCK_METHODS: &[&str] = &[
     "find_index", "inject", "reduce", "filter_map", "index_by",
 ];
 
-fn expand_delegates_with(lc: &mut LibraryClass, enumerable: bool) -> Vec<MethodDef> {
+fn expand_delegates_with(
+    lc: &mut LibraryClass,
+    enumerable: bool,
+    class_shapes: Option<&crate::det::HashMap<String, Option<usize>>>,
+) -> Vec<MethodDef> {
     // Enumerable calls `each` with a block, a call no source site of the class shows; a delegate replacing one of
     // Enumerable's own block-taking methods is called with one from outside the class (lobsters' `CommentVoteHydrator`
     // delegates `any?`, which the controller calls with a block).
@@ -433,6 +442,7 @@ fn expand_delegates_with(lc: &mut LibraryClass, enumerable: bool) -> Vec<MethodD
         &crate::det::HashSet::default(),
         None,
         &crate::det::HashSet::default(),
+        class_shapes,
         &[],
         implicit_block,
         nil_errors,
@@ -447,6 +457,7 @@ pub(super) fn expand_delegates(
     blocked_names: &crate::det::HashSet<String>,
     supported_target_methods: Option<&crate::det::HashSet<(String, String, usize)>>,
     method_targets: &crate::det::HashSet<String>,
+    class_shapes: Option<&crate::det::HashMap<String, Option<usize>>>,
     sources: &[crate::span::SourceFile],
     implicit_block: &[&str],
     nil_errors: bool,
@@ -468,7 +479,8 @@ pub(super) fn expand_delegates(
         supported_target_methods,
         method_targets,
         sources,
-    );
+    )
+    .with_class_shapes(class_shapes);
     let delegates = take_delegate_decls_from_calls(unknown_calls, &mut eligibility);
     if delegates.is_empty() {
         return Vec::new();
@@ -715,7 +727,7 @@ mod tests {
             .into_iter()
             .collect();
 
-        lower_library_class_delegates(&mut app, &model_concerns, &crate::App::default().const_resolver.for_sources(&[]));
+        lower_library_class_delegates(&mut app, &model_concerns, &Default::default(), &crate::App::default().const_resolver.for_sources(&[]));
 
         let concern = &app.library_classes[0];
         assert!(

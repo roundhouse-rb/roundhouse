@@ -839,6 +839,21 @@ fn rack_mount_rebound_constants_are_refused_including_qualified_writes() {
             assert!(!out.exists(), "{label}: strict refusal wrote an output");
         }
     }
+    // A configured route file that rebinds the target ahead of the one that mounts it, config/routes.rb mounting nothing.
+    std::fs::write(app.join("app/controllers/static_files.rb"), endpoint).unwrap();
+    std::fs::write(app.join("config/routes.rb"), "Rails.application.routes.draw do\nend\n").unwrap();
+    std::fs::create_dir_all(app.join("config/extra")).unwrap();
+    std::fs::write(app.join("config/extra/a.rb"), "StaticFiles = ->(env) { [202, {}, ['replacement']] }\nRails.application.routes.draw do\nend\n").unwrap();
+    std::fs::write(app.join("config/extra/b.rb"), "Rails.application.routes.draw do\n  mount StaticFiles, at: '/files'\nend\n").unwrap();
+    let application = app.join("config/application.rb");
+    assert!(!application.exists());
+    std::fs::write(&application, "module RebindApp\n  class Application < Rails::Application\n    config.paths[\"config/routes.rb\"].concat(Dir[Rails.root.join(\"config/extra/*.rb\")])\n  end\nend\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_roundhouse")).args(["check", "--continue"]).arg(&app)
+        .env_remove("ROUNDHOUSE_INGEST_SURVEY").output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("may be rebound by a source constant write") && stderr.contains("config/extra/b.rb:2:3"), "{stderr}");
+    std::fs::remove_file(&application).unwrap();
+    std::fs::remove_dir_all(app.join("config/extra")).unwrap();
     std::fs::write(app.join("app/controllers/static_files.rb"), endpoint).unwrap();
     std::fs::write(app.join("config/routes.rb"), "Rails.application.routes.draw do\nmount StaticFiles, at: '/files'\nend\n").unwrap();
     std::fs::create_dir_all(app.join("config/initializers")).unwrap();

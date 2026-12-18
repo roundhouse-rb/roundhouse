@@ -53,6 +53,7 @@ pub(super) fn expand(app: &mut App) {
             &crate::det::HashSet::default(),
             None,
             &crate::det::HashSet::default(),
+            None,
             sources,
             &[],
             false,

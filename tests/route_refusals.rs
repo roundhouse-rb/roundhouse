@@ -78,7 +78,8 @@ fn defaults_the_table_has_no_slot_for_are_refused() {
         ("root to: 'catalog#show', defaults: { format: :json }", 2),
         ("resources :catalog, only: [:show], defaults: { kind: 'fixed' }", 2),
         ("resource :catalog, only: [:show], controller: 'catalog', defaults: { format: :json }", 2),
-        ("namespace :admin, defaults: { format: :json } do\nend", 2),
+        ("namespace :admin, defaults: { format: nil } do\nend", 2),
+        ("namespace :admin, defaults: { user_id: 1 } do\nend", 2),
         ("scope defaults: { user_id: 1 } do\nend", 2),
         ("concern :catalog do |options|\n  scope defaults: { kind: options[:kind] } do\n  end\nend\nconcerns :catalog, kind: 'fixed'", 3),
         ("concern :catalog do |options|\n  options[:format] = :html\n  get '/catalog', to: 'catalog#show', defaults: { format: options[:format] }\nend\nconcerns :catalog, format: :json", 4),
@@ -110,7 +111,7 @@ fn a_scope_default_must_fill_a_required_segment_of_every_route_under_it() {
         ("scope '(/:kind)', defaults: { kind: 'fixed' } do\n  get '/catalog', to: 'catalog#show'\nend", 2),
         ("resources :users do\n  scope defaults: { user_id: 'me' } do\n    collection do\n      get '/catalog', to: 'catalog#show'\n    end\n  end\nend", 3),
         ("resources :users, only: [] do\n  scope defaults: { user_id: 'me' } do\n    get :catalog, to: 'catalog#show', on: :collection\n  end\nend", 3),
-        ("scope defaults: { format: :json } do\n  root to: 'catalog#show'\nend", 2),
+        ("namespace :admin, defaults: { kind: 'fixed' } do\n  get '/catalog', to: 'catalog#show'\nend", 2),
     ] {
         refused(&drawn(body), "route defaults", &format!("config/routes.rb:{line}:"));
     }
@@ -135,7 +136,12 @@ fn defaults_the_table_carries_emit_without_a_diagnostic() {
         "get '/catalog', to: 'catalog#show', defaults: {}",
         "get '/catalog', to: 'catalog#show', format: :json",
         "get '/catalog', to: 'catalog#show', format: false",
-        "scope defaults: { format: :json } do\n  get '/catalog', to: 'catalog#show'\nend",
+        ("scope defaults: { format: :json } do\n  get '/catalog', to: 'catalog#show'\nend"),
+        ("namespace :admin, defaults: { format: :json } do\n  get '/catalog', to: 'catalog#show'\nend"),
+        // A root carries its scope's format default too (`route_files` runs it).
+        ("scope defaults: { format: :json } do\n  root to: 'catalog#show'\nend"),
+        ("namespace :admin, defaults: { format: :json } do\n  root to: 'catalog#show'\nend"),
+        ("namespace :admin, path: ':kind', defaults: { kind: 'fixed' } do\n  get '/catalog', to: 'catalog#show'\nend"),
         "scope path: ':bot_key', as: :bot, defaults: { format: :json } do\n  resources :messages, only: :create, controller: 'catalog'\nend",
         "resources :users, only: :show do\n  scope module: 'users' do\n    scope defaults: { user_id: 'me' } do\n      resource :sidebar, only: :show\n      resource :profile\n      resources :push_subscriptions do\n        scope module: 'push_subscriptions' do\n          resources :test_notifications, only: :create\n        end\n      end\n    end\n  end\nend",
         "resource :account, only: [] do\n  resources :users do\n    scope defaults: { user_id: 'me' } do\n      get '/catalog', to: 'catalog#show'\n    end\n  end\nend",
@@ -352,16 +358,44 @@ fn replacing_a_defaults_hash_is_not_mistaken_for_merging_it() {
 }
 
 #[test]
-fn plain_option_defaults_and_scope_formats_cannot_disappear() {
+fn plain_option_defaults_cannot_disappear() {
     for body in [
         "get '/catalog', to: 'catalog#show', 'kind' => 'fixed'",
-        "scope format: 'json' do\n  get '/catalog', to: 'catalog#show'\nend",
         "root to: 'catalog#show', kind: 'fixed'",
         "namespace :admin, kind: 'fixed' do\nend",
         "resources :catalog, only: :show, kind: 'fixed'",
         "resource :catalog, only: :show, kind: 'fixed'",
     ] {
         refused(&drawn(body), "route defaults", "config/routes.rb:2:");
+    }
+}
+
+/// `scope format: "json"` / `namespace …, format: "json"`: Rails' `match` takes `@scope[:format]` for a route that names
+/// none, so the routes inside are kept, answering json (`emit_and_run::route_files` checks the dispatch).
+#[test]
+fn a_scope_string_format_reaches_the_routes_inside() {
+    for body in [
+        "scope format: 'json' do\n  get '/catalog', to: 'catalog#show'\nend",
+        "namespace :api, format: 'json', module: nil do\n  get '/catalog', to: 'catalog#show'\nend",
+    ] {
+        let app = drawn(body);
+        kept(&app);
+        let route = roundhouse::lower::routes::flatten_routes_for_helpers(&app).into_iter().next().expect("one route");
+        assert_eq!(route.format.as_ref().map(|f| f.as_str()), Some("json"), "{body}");
+    }
+}
+
+/// Under a scope's `constraints: { format: }`, Rails requires the constraint of a route with its own `format:` as
+/// well (railties 8.1: `format: :xml` serves `.xml`, `format: "rss"` serves bare and `.xml` but not `.rss`), and a
+/// `format: false` route matches nothing, which one pattern cannot say, so that one is refused.
+#[test]
+fn a_scope_format_constraint_holds_over_a_route_s_own_format() {
+    let app = drawn("scope 'a', format: 'json', constraints: { format: /xml/ } do\n  get 'own', to: 'feeds#show', format: :xml\n  get 'off', to: 'feeds#show', format: false\n  get 'plain', to: 'feeds#show'\nend");
+    let flat = roundhouse::lower::routes::flatten_routes_for_helpers(&app);
+    let route = |path: &str| flat.iter().find(|r| r.path == path).expect(path);
+    assert!(route("/a/off").refused.is_some(), "{flat:#?}");
+    for path in ["/a/own", "/a/plain"] {
+        assert!(route(path).refused.is_none() && route(path).seg_patterns.iter().any(|(n, _)| n == "format"), "{path}: {flat:#?}");
     }
 }
 

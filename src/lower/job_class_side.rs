@@ -37,7 +37,15 @@ use crate::ident::Symbol;
 use crate::ty::{FnTy, Ty};
 
 pub fn apply_job_class_side(app: &mut App) -> Vec<Diagnostic> {
-    let mut diags = Vec::new();
+    apply_job_class_side_for(app, true)
+}
+
+/// `drains`: the target's server drains the in-process queue (the Ruby
+/// family registers a drain at boot), so a job scheduled for later waits
+/// for its time. Elsewhere a job runs inline, at once.
+pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> {
+    // From config/recurring.yml alone, so an app with no job class gets them too.
+    let mut diags = super::recurring_tasks::diagnostics(app, drains);
 
     // Transitive parent-chain closure (ApplicationJob names
     // ActiveJob::Base; concrete jobs name ApplicationJob).
@@ -61,6 +69,7 @@ pub fn apply_job_class_side(app: &mut App) -> Vec<Diagnostic> {
             break;
         }
     }
+    resolve_own_class(app, &jobs);
     let workers = sidekiq_workers(app);
     let wrapped = workers_with_positional_perform(app, &workers);
     let has_perform = workers_with_any_perform(app, &workers);
@@ -84,8 +93,24 @@ pub fn apply_job_class_side(app: &mut App) -> Vec<Diagnostic> {
     // (`lower::job_payload`). `at` is the epoch in seconds as a Float,
     // 0.0 for none; `queue` a String, "" for the job's own.
     let sidekiq = app.queue_adapter.as_deref() == Some("sidekiq");
-    // Not dropped under solid_queue: `SolidQueue::Queue#clear` reads the queue a job was put on.
-    let solid_queue = app.queue_adapter.as_deref() == Some("solid_queue");
+    // A literal `set(wait:/wait_until:/queue:)` is kept, as
+    // `perform_later_with`, under every adapter that queues: the
+    // in-process queue holds a job until its time (`ActiveJob.enqueue_at_on`).
+    // Rails' `:inline` adapter has no later (it raises), so it keeps the
+    // fold. Its `:test` adapter holds the job with its time
+    // (`ActiveJob.hold_at`) for `assert_enqueued_with(at:)` to read.
+    // Per job: a job's own `self.queue_adapter = :test` keeps its wait
+    // under an `:inline` app, and its own `:inline` drops it.
+    let inline_jobs: BTreeSet<String> = if sidekiq {
+        BTreeSet::new()
+    } else {
+        jobs.iter()
+            .filter(|j| {
+                super::job_payload::job_adapter(app, j).or_else(|| app.queue_adapter.clone()).as_deref() == Some("inline")
+            })
+            .cloned()
+            .collect()
+    };
     let own_queues: crate::det::HashMap<String, String> = app
         .library_classes
         .iter()
@@ -115,12 +140,12 @@ pub fn apply_job_class_side(app: &mut App) -> Vec<Diagnostic> {
     let mut unfolded: BTreeSet<String> = BTreeSet::new();
     let mut folded: Vec<crate::span::Span> = Vec::new();
     let mut delayed: Vec<crate::span::Span> = Vec::new();
-    let mut scheduled = SetFolds::default();
+    let mut scheduled = SetFolds { in_process: !sidekiq, inline: inline_jobs, ..SetFolds::default() };
     let mut native = super::sidekiq_native::NativeFolds::default();
     let mut refused_folds = super::sidekiq_native::NativeFolds::default();
     let native_models = super::sidekiq_native::native_models(app);
     super::for_each_hook_body(app, &mut |body| {
-        fold_set_chains(body, &jobs, &mut unfolded, &mut folded, (sidekiq || solid_queue).then_some(&mut scheduled));
+        fold_set_chains(body, &jobs, &mut unfolded, &mut folded, Some(&mut scheduled));
         // Under `:sidekiq` a worker's enqueues keep their delay, queue
         // and retry, folded to `perform_async_with`; what's left (a
         // splat) drops its delay below, as before.
@@ -133,22 +158,31 @@ pub fn apply_job_class_side(app: &mut App) -> Vec<Diagnostic> {
         }
         fold_delayed_enqueues(body, &delay_folds, &mut delayed);
     });
-    diags.extend(super::sidekiq_native::rejected_diagnostics(&native));
-    for worker in &refused_folds.workers {
-        if let Some(own) = own_async.get(worker) {
-            diags.push(super::sidekiq_native::own_perform_async_error(worker, own));
+    // A test's own `Job.set(wait_until: t).perform_later(x)` too: the test
+    // adapter holds it with its time, and nothing defines a class-side `set`.
+    for tm in app.test_modules.iter_mut() {
+        let bodies = tm.tests.iter_mut().map(|t| &mut t.body).chain(tm.setup.iter_mut()).chain(tm.helpers.iter_mut().map(|h| &mut h.body));
+        for body in bodies {
+            fold_set_chains(body, &jobs, &mut unfolded, &mut folded, Some(&mut scheduled));
         }
     }
-    for span in scheduled.waits.iter().filter(|_| !sidekiq) {
+    // With no drain, the wrapper runs the job inline: its time is not kept.
+    for span in scheduled.waits.iter().filter(|_| !sidekiq && !drains) {
         diags.push(crate::lower::residue_diagnostic(
             "job_class_side",
             "job-set-options",
             *span,
             "in-process queue",
-            "`set(wait:/wait_until:)` is dropped: the in-process queue runs its jobs in order, \
-             with no scheduled time"
+            "`set(wait:/wait_until:)` is dropped on this target: no server drains its job queue, \
+             so the job runs inline, at once (the Ruby-family lanes hold it until its time)"
                 .to_string(),
         ));
+    }
+    diags.extend(super::sidekiq_native::rejected_diagnostics(&native));
+    for worker in refused_folds.workers.union(&refused_folds.splatted) {
+        if let Some(own) = own_async.get(worker) {
+            diags.push(super::sidekiq_native::own_perform_async_error(worker, own));
+        }
     }
     for span in &scheduled.priority {
         diags.push(crate::lower::residue_diagnostic(
@@ -708,8 +742,8 @@ pub fn apply_job_class_side(app: &mut App) -> Vec<Diagnostic> {
             payload_jobs.insert(lc.name.0.as_str().to_string());
         }
         // `perform_later_with(at, queue, args)`, for a job a `set(...)`
-        // was folded into: `perform_later`'s body, which ignores both on
-        // every target but the Ruby family's push.
+        // was folded into: `perform_later`'s body, enqueued on `queue`
+        // and held until `at` (`ActiveJob.enqueue_at_on`, `hold_at`).
         if scheduled.jobs.contains(lc.name.0.as_str()) && !class_side.contains("perform_later_with") {
             if let Some(later) = wrappers.iter().find(|w| w.name.as_str() == "perform_later") {
                 wrappers.push(perform_later_with(later));
@@ -779,6 +813,13 @@ fn refused_call_sites(
 /// `set(...)` it couldn't honor.
 #[derive(Default)]
 struct SetFolds {
+    /// `wait:` counts from `ActiveJob.clock` (the clock the test harness
+    /// travels) rather than `Time.now`: on every adapter but `:sidekiq`,
+    /// whose push reads the wall clock with no ActiveJob runtime behind it.
+    in_process: bool,
+    /// Jobs on `:inline` (their own adapter, else the app's): it has no
+    /// later, so their `set(...)` folds away as before.
+    inline: BTreeSet<String>,
     jobs: BTreeSet<String>,
     priority: Vec<crate::span::Span>,
     waits: Vec<crate::span::Span>,
@@ -817,14 +858,19 @@ fn set_options(args: &[Expr], span: crate::span::Span, folds: &mut SetFolds) -> 
             // `wait_until:` wins over `wait:` whichever comes first,
             // as Rails' `set` reads them.
             "wait" if !entries.iter().any(|(k, _)| is_sym(k, "wait_until")) => {
-                let time = typed(ExprNode::Const { path: vec![Symbol::from("Time")] }, Ty::Untyped);
-                let now = send(
-                    time,
-                    "now",
-                    vec![],
-                    Ty::Class { id: crate::ident::ClassId(Symbol::from("Time")), args: vec![].into() },
-                );
-                let now_f = send(now, "to_f", vec![], Ty::Float);
+                let now_f = if folds.in_process {
+                    let job = typed(ExprNode::Const { path: vec![Symbol::from("ActiveJob")] }, Ty::Untyped);
+                    send(job, "clock", vec![], Ty::Float)
+                } else {
+                    let time = typed(ExprNode::Const { path: vec![Symbol::from("Time")] }, Ty::Untyped);
+                    let now = send(
+                        time,
+                        "now",
+                        vec![],
+                        Ty::Class { id: crate::ident::ClassId(Symbol::from("Time")), args: vec![].into() },
+                    );
+                    send(now, "to_f", vec![], Ty::Float)
+                };
                 // A literal Duration (`2.seconds`, `5.minutes`) folds to
                 // its seconds here, so a target with no Duration (go)
                 // still gets a plain Float.
@@ -873,14 +919,84 @@ fn perform_later_with(later: &crate::dialect::MethodDef) -> crate::dialect::Meth
     if let Some(Ty::Fn(fn_ty)) = &later.signature {
         let FnTy { params: tys, block, ret, effects } = &**fn_ty;
         let mut all = vec![
-            crate::ty::Param { name: at, ty: Ty::Float.into(), kind: crate::ty::ParamKind::Required },
+            crate::ty::Param { name: at.clone(), ty: Ty::Float.into(), kind: crate::ty::ParamKind::Required },
             crate::ty::Param { name: queue.clone(), ty: Ty::Str.into(), kind: crate::ty::ParamKind::Required },
         ];
         all.extend(tys.iter().cloned());
         w.signature = Some(Ty::Fn(Box::new(FnTy { params: all.into(), block: block.clone(), ret: ret.clone(), effects: effects.clone() })));
     }
     queue_from_param(&mut w.body, &queue);
+    at_from_param(&mut w.body, &at);
     w
+}
+
+/// The wrapper's enqueue and test-adapter hold, given the job's time:
+/// `ActiveJob.enqueue_on(q, work)` becomes `enqueue_at_on(at, q, work)`
+/// and `ActiveJob.hold(name, work)` becomes `hold_at(name, at, work)`.
+fn at_from_param(e: &mut Expr, at: &Symbol) {
+    if let ExprNode::Send { recv: Some(r), method, args, .. } = &mut *e.node
+        && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveJob")
+        && matches!(method.as_str(), "enqueue_on" | "hold")
+        && args.len() == 2
+    {
+        let span = e.span;
+        let mut var = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: at.clone() });
+        var.ty = Some(Ty::Float);
+        let (name, position) = if method.as_str() == "enqueue_on" { ("enqueue_at_on", 0) } else { ("hold_at", 1) };
+        *method = Symbol::from(name);
+        args.insert(position, var);
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| at_from_param(c, at));
+}
+
+/// `self.class` in a job's own instance method, when nothing subclasses
+/// the job, is the job: `self.class.set(wait_until: t).perform_later(x)`
+/// (a job rescheduling itself) names its class, so it folds and its
+/// payload plan sees the call, as `CloseAuctionJob.set(...)` would. A job
+/// with a subclass keeps `self.class`, which could be either.
+fn resolve_own_class(app: &mut App, jobs: &BTreeSet<String>) {
+    fn rewrite(e: &mut Expr, class: &str) {
+        if let ExprNode::Send { recv: Some(r), method, .. } = &mut *e.node
+            && matches!(method.as_str(), "set" | "perform_later" | "perform_now")
+            && let ExprNode::Send { recv: Some(me), method: class_method, args, block: None, .. } = &*r.node
+            && class_method.as_str() == "class"
+            && args.is_empty()
+            && matches!(&*me.node, ExprNode::SelfRef)
+        {
+            let span = r.span;
+            let ty = r.ty.clone();
+            *r = Expr::new(span, ExprNode::Const { path: class.split("::").map(Symbol::from).collect() });
+            r.ty = ty;
+        }
+        e.node.for_each_child_mut(&mut |c| rewrite(c, class));
+    }
+    let subclassed: BTreeSet<String> = app
+        .library_classes
+        .iter()
+        .filter_map(|lc| lc.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::").to_string()))
+        .collect();
+    // A test file's own subclass counts too: it may override what the
+    // job's `self.class` would reach. Its parent is the name as written
+    // (`class ChildJob < NotifyJob` inside `module Admin` means
+    // `Admin::NotifyJob`), so it is matched by its last segment: a job
+    // any test class may subclass keeps `self.class`.
+    let test_parent_tails: BTreeSet<String> = app
+        .test_modules
+        .iter()
+        .flat_map(|tm| tm.inner_classes.iter())
+        .filter_map(|lc| lc.parent.as_ref().map(|p| p.0.as_str().rsplit("::").next().unwrap_or_default().to_string()))
+        .collect();
+    for lc in app.library_classes.iter_mut() {
+        let name = lc.name.0.as_str().to_string();
+        let tail = name.rsplit("::").next().unwrap_or_default();
+        if !jobs.contains(&name) || subclassed.contains(&name) || test_parent_tails.contains(tail) {
+            continue;
+        }
+        for m in lc.methods.iter_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+            rewrite(&mut m.body, &name);
+        }
+    }
 }
 
 fn queue_from_param(e: &mut Expr, queue: &Symbol) {
@@ -938,7 +1054,7 @@ fn fold_set_chains(
             };
             if let Some((j, set_args)) = job_recv {
                 match sidekiq.as_deref_mut() {
-                    Some(folds) if method.as_str() == "perform_later" => {
+                    Some(folds) if method.as_str() == "perform_later" && !folds.inline.contains(&job_of(&j).unwrap()) => {
                         match set_options(&set_args, inner.span, folds) {
                             Some((at, queue)) => {
                                 folds.jobs.insert(job_of(&j).unwrap());

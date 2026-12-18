@@ -1713,7 +1713,13 @@ fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
         {
             format!("({l} ? ({r} as Any?) : (false as Any?))")
         }
-        BoolOpKind::And => format!("{l} && {r}"),
+        BoolOpKind::And => {
+            // Not bare: Ruby's `(a || b) && c` keeps its parens only in the tree, and Swift's `&&` binds tighter.
+            let group = |side: &Expr, s: String| {
+                if matches!(&*side.node, ExprNode::BoolOp { op: BoolOpKind::Or, .. }) { format!("({s})") } else { s }
+            };
+            format!("{} && {}", group(left, l), group(right, r))
+        }
         // `||` is logical-or for Bool results, but Ruby's `x || default`
         // nil-coalescing idiom maps to Swift's `??` when the result
         // isn't a Bool. A map read coalesced with a scalar literal uses
@@ -2760,6 +2766,49 @@ fn emit_lambda(params: &[crate::ident::Symbol], body: &Expr) -> String {
     }
 }
 
+/// [`emit_lambda`] for a block whose params split one Array row (`|url, slug|` over `[[…]]`).
+/// A name for a generated row parameter that no local or param of `body` already spells.
+fn fresh_row_name(params: &[crate::ident::Symbol], body: &Expr) -> String {
+    fn mentions(e: &Expr, name: &str) -> bool {
+        let here = match &*e.node {
+            ExprNode::Var { name: n, .. } | ExprNode::Ivar { name: n } => n.as_str() == name || camel(n.as_str()) == name,
+            ExprNode::Assign { target: LValue::Var { name: n, .. } | LValue::Ivar { name: n }, .. }
+            | ExprNode::OpAssign { target: LValue::Var { name: n, .. } | LValue::Ivar { name: n }, .. } => {
+                n.as_str() == name || camel(n.as_str()) == name
+            }
+            _ => false,
+        };
+        let mut found = here;
+        e.node.for_each_child(&mut |c| found |= mentions(c, name));
+        found
+    }
+    (0..)
+        .map(|i| if i == 0 { "__row".to_string() } else { format!("__row{i}") })
+        .find(|n| !params.iter().any(|p| camel(p.as_str()) == *n || p.as_str() == n) && !mentions(body, n))
+        .expect("an unused row name")
+}
+
+fn emit_row_lambda(params: &[crate::ident::Symbol], body: &Expr, value_used: bool) -> String {
+    // Not `(url, slug) in`: a Swift closure destructures a tuple, never an Array, so that is a two-argument closure.
+    let row = fresh_row_name(params, body);
+    let binds: Vec<String> =
+        params.iter().enumerate().map(|(i, p)| format!("let {} = {row}[{i}]", camel(p.as_str()))).collect();
+    let outer = DECLARED.with(|d| d.borrow().clone());
+    IN_LAMBDA.with(|d| *d.borrow_mut() += 1);
+    // Not left implicit: the bindings make the closure multi-statement, so a value-producing tail needs its `return`.
+    let tail = match &*body.node {
+        ExprNode::Seq { exprs } if value_used => emit_stmts(exprs, true),
+        ExprNode::Seq { .. } | ExprNode::If { .. } | ExprNode::Case { .. } | ExprNode::While { .. } | ExprNode::Assign { .. }
+        | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. } | ExprNode::Return { .. } | ExprNode::Raise { .. }
+        | ExprNode::Next { .. } | ExprNode::Break { .. } => emit_expr(body),
+        _ if value_used => format!("return {}", emit_expr(body)),
+        _ => emit_expr(body),
+    };
+    IN_LAMBDA.with(|d| *d.borrow_mut() -= 1);
+    DECLARED.with(|d| *d.borrow_mut() = outer);
+    format!("{{ ({row}) in {}; {tail} }}", binds.join("; "))
+}
+
 /// Methods that look like 0-arg attribute reads but are real method calls
 /// (need `()` in Swift). Everything else with a receiver and no args is
 /// emitted as property access.
@@ -3095,8 +3144,13 @@ fn emit_send(
         // String split — components(separatedBy:) keeps Ruby's leading
         // empty field ("/a".split("/") → ["", "a"]), which
         // split(separator:) would drop.
+        // Not the components as they come: Ruby drops the trailing empty fields (`"/v720/"` is two segments).
         if method == "split" {
-            return format!("{}.components(separatedBy: {})", emit_expr(r), args_s[0]);
+            return format!(
+                "Array(Array({}.components(separatedBy: {}).reversed().drop(while: {{ $0.isEmpty }})).reversed())",
+                emit_expr(r),
+                args_s[0]
+            );
         }
         if method == "start_with?" {
             return format!("{}.hasPrefix({})", emit_expr(r), args_s[0]);
@@ -3355,7 +3409,15 @@ fn emit_send(
             "find" | "detect" => "first".to_string(),
             _ => camel(method),
         };
-        let lam = emit_expr(b);
+        // Not `inject` / `each_with_index`: their block takes the row beside another value, not split.
+        let rows = crate::emit::shared::row_block::yields_one_row(method)
+            && recv.is_some_and(|r| {
+                matches!(r.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if matches!(&**elem, crate::ty::Ty::Array { .. }))
+            });
+        let lam = match &*b.node {
+            ExprNode::Lambda { params, body, .. } if rows && params.len() > 1 => emit_row_lambda(params, body, method != "each"),
+            _ => emit_expr(b),
+        };
         let base = match recv {
             // Hash#each iterates SORTED by key: Ruby hashes are
             // insertion-ordered but Swift Dictionary is not — and worse,

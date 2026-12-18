@@ -962,6 +962,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         ivar_locals: std::rc::Rc::new(ivar_locals),
         own_flash,
         held_ivars,
+        temp_seq: std::rc::Rc::new(std::cell::Cell::new(0)),
     };
 
     // A partial that receives a form builder as a local re-derives the
@@ -1468,6 +1469,9 @@ pub fn insert_db_stub(
     // opened or one opened beneath it (connection.rb's
     // `self.transaction` joins the latter instead of nesting a BEGIN).
     db_info.class_methods.insert(Symbol::from("transaction_open?"), fn_sig(vec![], Ty::Bool));
+    // Whether this thread is being killed (connection.rb's `transaction`
+    // rolls back rather than committing a block that never finished).
+    db_info.class_methods.insert(Symbol::from("thread_aborting?"), fn_sig(vec![], Ty::Bool));
     // The open transaction's enlisted writes (connection.rb's
     // `_commit_enlisted`), boxed per thread the same way.
     db_info.class_methods.insert(
@@ -1687,6 +1691,7 @@ pub(crate) fn insert_framework_stubs(
         "pagy_url_for",
         "link_to",
         "button_to",
+        "button_to_raw",
         "html_escape",
         "builder_text",
         "builder_attr",
@@ -1710,6 +1715,7 @@ pub(crate) fn insert_framework_stubs(
         "hidden_field",
         "render",
         "time_ago_in_words",
+        "distance_of_time_in_words_to_now",
         "number_to_currency",
         "number_to_human",
         "number_to_human_size",
@@ -1747,6 +1753,7 @@ pub(crate) fn insert_framework_stubs(
     let opts_hash_helpers: &[(&str, &[(&str, &Ty)])] = &[
         ("link_to", &[("text", &untyped), ("href", &Ty::Str), ("opts", &any_hash)]),
         ("button_to", &[("text", &untyped), ("href", &Ty::Str), ("opts", &any_hash)]),
+        ("button_to_raw", &[("text", &Ty::Str), ("href", &Ty::Str), ("opts", &any_hash)]),
         ("stylesheet_link_tag", &[("name", &Ty::Str), ("opts", &any_hash)]),
         ("content_tag_html", &[("name", &Ty::Sym), ("html", &Ty::Str), ("opts", &any_hash)]),
         ("simple_format", &[("text", &Ty::Str), ("wrapper_tag", &Ty::Sym), ("opts", &any_hash)]),
@@ -1807,6 +1814,22 @@ pub(crate) fn insert_framework_stubs(
         Symbol::from("optional_value_attr"),
         fn_sig(
             vec![(Symbol::from("value"), Ty::Untyped)],
+            Ty::Str,
+        ),
+    );
+    vh.class_methods.insert(
+        Symbol::from("sanitize_to_id"),
+        fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
+    );
+    vh.class_methods.insert(
+        Symbol::from("radio_button_tag"),
+        fn_sig(
+            vec![
+                (Symbol::from("name"), Ty::Untyped),
+                (Symbol::from("value"), Ty::Untyped),
+                (Symbol::from("checked"), Ty::Untyped),
+                (Symbol::from("options"), Ty::Untyped),
+            ],
             Ty::Str,
         ),
     );
@@ -1923,6 +1946,32 @@ pub(crate) fn insert_framework_stubs(
         Symbol::from("pluralize_formatted"),
         fn_sig(
             vec![(Symbol::from("count"), Ty::Str), (Symbol::from("word"), Ty::Str)],
+            Ty::Str,
+        ),
+    );
+    inf.class_methods.insert(
+        Symbol::from("pluralize_count_label"),
+        fn_sig(
+            vec![(
+                Symbol::from("count"),
+                Ty::Union {
+                    variants: vec![Ty::Str, Ty::Int, Ty::Float, Ty::Bool, Ty::Nil].into(),
+                },
+            )],
+            Ty::Str,
+        ),
+    );
+    inf.class_methods.insert(
+        Symbol::from("pluralize_formatted_with"),
+        fn_sig(
+            vec![
+                (Symbol::from("count"), Ty::Str),
+                (Symbol::from("singular"), Ty::Str),
+                (
+                    Symbol::from("plural"),
+                    Ty::Union { variants: vec![Ty::Str, Ty::Bool, Ty::Nil].into() },
+                ),
+            ],
             Ty::Str,
         ),
     );
@@ -3548,12 +3597,19 @@ pub(crate) fn view_uses_dynamic_url_hash(body: &Expr) -> bool {
 
 /// The views that need the request's controller, action and path
 /// parameters for a [`dynamic_url_hash`] URL or a recalled route segment
-/// (`route_param_recall`): those reading one, and those rendering a
-/// partial that does, so the values reach the partial.
+/// (`route_param_recall`), or a partial reading `action_name` /
+/// `controller_name` itself (auction-rails' form marks itself submitted
+/// `if action_name == "create"`): those reading one, and those rendering
+/// a partial that does, so the values reach the partial.
 pub(crate) fn request_context_views(views: &[View]) -> crate::det::HashSet<String> {
     let mut out: crate::det::HashSet<String> = views
         .iter()
-        .filter(|v| view_uses_dynamic_url_hash(&v.body) || view_uses_bare_name(&v.body, "path_parameters"))
+        .filter(|v| {
+            view_uses_dynamic_url_hash(&v.body)
+                || view_uses_bare_name(&v.body, "path_parameters")
+                || (split_view_name(v.name.as_str()).1.starts_with('_')
+                    && (view_uses_bare_name(&v.body, "action_name") || view_uses_bare_name(&v.body, "controller_name")))
+        })
         .map(|v| v.name.as_str().to_string())
         .collect();
     let pools = crate::det::HashMap::default();
@@ -5170,6 +5226,7 @@ pub(super) fn rewrite_ivars_to_locals(expr: &Expr, locals: &IvarLocals) -> Expr 
     out.decisions |= expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
     // Not a fresh, untyped node: the i18n lowering's `[]` names and values are typed `Array[String]`
     out.ty = expr.ty.clone();
+    out.set_hint(*expr.hint());
     out
 }
 
@@ -5908,6 +5965,11 @@ pub(super) struct ViewCtx {
     /// these may stand for the ivar a partial it renders reads
     /// (`caller_record_ivar`).
     pub(super) held_ivars: Vec<String>,
+    /// Per-render-method counter for synthetic helper temps (e.g.
+    /// `radio_button_tag` single-eval bindings). Shared via `Rc<Cell>` across
+    /// cloned sub-contexts of the same render method so sequential or nested
+    /// expansions never reuse the same local binding with a different Rust type.
+    pub(super) temp_seq: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 /// The app's html-safe-marked definitions (`App::html_safe_method_defs`)

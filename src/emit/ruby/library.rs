@@ -2351,8 +2351,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         unique_keys: &unique_keys,
         // The Ruby family's attrs Hash holds a record (see the field).
         owner_objects: true,
+        controller_body: false,
         relation_params: Some(&app.relation_params),
     };
+    let controller_names: crate::det::HashSet<&crate::ident::ClassId> =
+        app.controllers.iter().map(|c| &c.name).collect();
     query_arguments.rewrite(lcs, &regs);
     let sole_includers = app.sole_includer_of_modules();
     // Concern → the models including it, for a concern two or more models
@@ -2371,6 +2374,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     for lc in lcs.iter_mut() {
         // Models gain their scope class methods (already chain-normalized).
         let is_model = model_named.contains_key(&lc.name);
+        // A controller's association builds are the controller lowering's
+        // (see `Registries::controller_body`).
+        let regs = crate::lower::scope_chain::Registries { controller_body: controller_names.contains(&lc.name), ..regs };
         // A model CONCERN is a model body too — the third family
         // `lower::for_each_model_body` names. `module User::Bannable`'s
         // instance methods run on a `User`, so a bare `bans.create!` in
@@ -3237,6 +3243,13 @@ pub(crate) fn apply_sti_hydration(lcs: &mut [LibraryClass], app: &App) {
     for base in plain.values() { subs_of.entry(base.clone()).or_default(); }
     let mixed: std::collections::HashSet<_> = plain.values()
         .filter(|base| subs_of.get(*base).is_some_and(|subs| !subs.is_empty())).cloned().collect();
+    // The bases one of whose subclasses (STI or plain) applies column defaults in a constructor of its own making.
+    let defaulted_bases: std::collections::HashSet<ClassId> = app
+        .library_classes
+        .iter()
+        .filter(|lc| lc.methods.iter().any(|m| m.name.as_str() == "initialize" && m.name_span.is_synthetic() && mentions_hydrate_attrs(&m.body)))
+        .filter_map(|lc| bases.get(&lc.name).or_else(|| plain.get(&lc.name)).cloned())
+        .collect();
     // Deterministic arm order — the map's iteration order is not.
     for v in subs_of.values_mut() {
         v.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
@@ -3293,6 +3306,10 @@ pub(crate) fn apply_sti_hydration(lcs: &mut [LibraryClass], app: &App) {
         }
         let Some(subs) = subs_of.get(&lc.name) else { continue };
         let base = lc.name.clone();
+        // A subclass whose constructor applies column defaults (`sti_subclass_callbacks`) is built from a row through
+        // `HYDRATE_ATTRS`, so a loaded row never runs them; every `new` of the hierarchy passes it, as the base's own
+        // constructor already takes it.
+        let defaulted = defaulted_bases.contains(&base);
         for m in lc.methods.iter_mut() {
             if !m.name_span.is_synthetic() { continue; }
             if m.receiver == crate::dialect::MethodReceiver::Class {
@@ -3350,6 +3367,11 @@ pub(crate) fn apply_sti_hydration(lcs: &mut [LibraryClass], app: &App) {
                     }
                     _ => continue,
                 };
+                let new_args = if defaulted && new_args.is_empty() {
+                    vec![Expr::new(value.span, ExprNode::Const { path: ["ActiveRecord", "Base", "HYDRATE_ATTRS"].map(Symbol::from).to_vec() })]
+                } else {
+                    new_args
+                };
                 let construct = Expr::new(value.span, ExprNode::Send {
                         recv: Some(Expr::new(value.span, ExprNode::SelfRef)),
                         method: Symbol::from("new"), args: new_args.clone(), block: None, parenthesized: true,
@@ -3383,6 +3405,16 @@ fn self_from_row(body: &mut Expr, base: &ClassId) {
             *r = Expr::new(r.span, ExprNode::SelfRef);
         }
     }
+}
+
+/// Whether `e` reads `ActiveRecord::Base::HYDRATE_ATTRS` anywhere.
+fn mentions_hydrate_attrs(e: &Expr) -> bool {
+    if is_hydrate_attrs(e) {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || mentions_hydrate_attrs(c));
+    found
 }
 
 /// `ActiveRecord::Base::HYDRATE_ATTRS`, the sentinel a hooked model's
@@ -5340,6 +5372,8 @@ fn is_framework_view_helper(name: &str) -> bool {
             // way, one per reaction on every message.
             | "hidden_field_tag"
             | "text_area_tag"
+            | "select_tag"
+            | "options_for_select"
             // Rails' array-of-fragments concat. campfire's
             // `current_user_meta_tags` builds the two `<meta>` tags the
             // page's `<head>` needs and joins them with it.
@@ -5359,6 +5393,7 @@ fn is_framework_view_helper(name: &str) -> bool {
             | "content_tag"
             | "time_ago_in_words"
             | "distance_of_time_in_words"
+            | "distance_of_time_in_words_to_now"
             | "raw"
             | "link_to"
             // campfire's user page links the address with a bare
@@ -5697,7 +5732,7 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
 fn is_view_helper_element(method: &str) -> bool {
     matches!(
         method,
-            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "mail_to" | "image_tag" | "content_tag"
+            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "button_to_raw" | "mail_to" | "image_tag" | "content_tag"
                 | "javascript_include_tag" | "label_tag" | "submit_tag" | "form_tag" | "form_with"
                 // The rest of FormTagHelper — the BUILDER-LESS field
                 // tags, which return an element exactly the way
@@ -5720,6 +5755,7 @@ fn is_view_helper_element(method: &str) -> bool {
                 | "check_box_tag"
                 | "radio_button_tag"
                 | "select_tag"
+                | "select_tag_html"
                 | "button_tag"
                 | "field_set_tag"
                 | "file_field_tag"
@@ -6370,14 +6406,15 @@ fn rewrite_helper_calls(
                 None
             } else if let Some(module) = index.get(method) {
                 Some(module.0.as_str().split("::").map(Symbol::from).collect())
-            } else if method.as_str() == "pluralize" && args.len() == 2 {
-                // Count-labeling `pluralize(count, word)` in a helper
-                // body — the same home the view pipeline's classifier
-                // already grounds to (`Inflector.pluralize`, the
-                // spinel-blog convention), NOT a second ViewHelpers
-                // impl. Two-arg form only: the optional plural-word /
-                // locale variants aren't in the runtime's surface, so
-                // they stay verbatim rather than mis-bind arity.
+            } else if method.as_str() == "pluralize"
+                && crate::lower::view::pluralize_call_args_valid(args)
+            {
+                // Count-labeling `pluralize(count, word [, plural])` and
+                // `pluralize(count, word, plural: expr)` in a helper body —
+                // the same home the view pipeline's classifier already grounds
+                // to (`Inflector.pluralize_formatted[_with]`), NOT a second
+                // ViewHelpers impl. Other keyword options like `locale:` stay
+                // verbatim rather than mis-bind arity.
                 Some(vec![Symbol::from("Inflector")])
             } else if is_framework_view_helper(method.as_str()) {
                 Some(view_helpers_path())
@@ -6394,10 +6431,22 @@ fn rewrite_helper_calls(
         let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
         let ExprNode::Send { method, mut args, block, .. } = node else { unreachable!() };
         if path.len() == 1 && path[0].as_str() == "Inflector"
-            && method.as_str() == "pluralize" && args.len() == 2 && !index.contains_key(&method)
+            && method.as_str() == "pluralize"
+            && crate::lower::view::pluralize_call_args_valid(&args)
+            && !index.contains_key(&method)
         {
+            let plural = if args.len() == 3 {
+                let raw = args.pop().unwrap();
+                Some(
+                    crate::lower::view::extract_pluralize_plural_arg(&raw)
+                        .expect("validated above")
+                        .clone(),
+                )
+            } else {
+                None
+            };
             let word = args.pop().unwrap();
-            *expr = crate::lower::view::pluralize_helper_call(args.pop().unwrap(), word);
+            *expr = crate::lower::view::pluralize_helper_call(args.pop().unwrap(), word, plural);
             return;
         }
         // `link_to(37, url)` — Rails stringifies the text arg; the runtime
@@ -6570,6 +6619,13 @@ fn rewrite_helper_calls(
         // `content_tag(:a, how_long_ago_label(t), href: url)`: the same for an element's content.
         if method.as_str() == "content_tag" && is_view_helpers_const(r) && args.len() >= 2 && is_html_safe_text(&args[1], index) {
             *method = Symbol::from("content_tag_html");
+            let inner = strip_to_s(&args[1]).clone();
+            args[1] = inner;
+        }
+        // `select_tag(name, options_for_select(...))`: pass trusted option markup unescaped;
+        // ordinary String option_tags stay on `select_tag`, which HTML-escapes them.
+        if method.as_str() == "select_tag" && is_view_helpers_const(r) && args.len() >= 2 && is_html_safe_text(&args[1], index) {
+            *method = Symbol::from("select_tag_html");
             let inner = strip_to_s(&args[1]).clone();
             args[1] = inner;
         }
@@ -7211,7 +7267,7 @@ fn is_url_helpers_chain(e: &Expr) -> bool {
 pub(crate) fn apply_time_current_lowering(lcs: &mut [LibraryClass], app: &App) {
     for lc in lcs.iter_mut() {
         for m in &mut lc.methods {
-            crate::lower::time_current::rewrite_time_current(&mut m.body, &app.time_formats, true);
+            crate::lower::time_current::rewrite_time_current(&mut m.body, &crate::lower::time_current::TimeFormats::of(app), true);
         }
     }
 }
@@ -9408,8 +9464,33 @@ pub(crate) fn apply_constant_rooting(
         .map(|m| m.name.0.as_str().to_string())
         .chain(app.library_classes.iter().map(|c| c.name.0.as_str().to_string()))
         .chain(lcs.iter().map(|c| c.name.0.as_str().to_string()))
+        // …and every namespace the view emit opens on the way to a view
+        // module. `app/views/api/v1/audit/events/` makes the module
+        // `Views::Api::V1::Audit` though no template is named after it,
+        // and inside `Views::Api::V1::Widgets` Ruby's lexical lookup of
+        // `Audit` stops there all the same (#2494).
+        .chain(lcs.iter().flat_map(|c| {
+            let segs: Vec<&str> = c.name.0.as_str().split("::").collect();
+            let view = segs.first() == Some(&"Views");
+            (2..segs.len()).filter(move |_| view).map(move |i| segs[..i].join("::"))
+        }))
         .collect();
     let known = |n: &str| class_names.contains(n);
+    // A top-level path the app defines, counting a namespace it only
+    // opens on the way to a class: `module Audit; module Events; class
+    // Item` gives `Audit::Events` no record of its own, yet a template's
+    // `Audit::Events` means it. Only the view rule below reads this.
+    let app_namespaces: crate::det::HashSet<String> = app
+        .models
+        .iter()
+        .map(|m| m.name.0.as_str())
+        .chain(app.library_classes.iter().map(|c| c.name.0.as_str()))
+        .flat_map(|n| {
+            let segs: Vec<&str> = n.split("::").collect();
+            (1..segs.len()).map(move |i| segs[..i].join("::"))
+        })
+        .collect();
+    let top_level = |n: &str| known(n) || app_namespaces.contains(n);
     for lc in lcs.iter_mut() {
         let name = if matches!(lc.origin, Some(LibraryClassOrigin::DataFactory { .. })) {
             lc.name.0.as_str().rsplit_once("::").unwrap().0
@@ -9446,9 +9527,9 @@ pub(crate) fn apply_constant_rooting(
         // scope, as its body is: `def tag(value = Util.tag)` in a
         // compact `class Gadget::Thing` reads `::Util`.
         for m in &mut lc.methods {
-            root_shadowed_constants(&mut m.body, name, &shadowing, &prefixes, &known);
+            root_shadowed_constants(&mut m.body, name, &shadowing, &prefixes, &known, &top_level);
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
-                root_shadowed_constants(default, name, &shadowing, &prefixes, &known);
+                root_shadowed_constants(default, name, &shadowing, &prefixes, &known, &top_level);
             }
         }
     }
@@ -9460,9 +9541,11 @@ fn root_shadowed_constants(
     shadowing: &[String],
     prefixes: &[String],
     known: &dyn Fn(&str) -> bool,
+    top_level: &dyn Fn(&str) -> bool,
 ) {
-    expr.node
-        .for_each_child_mut(&mut |c| root_shadowed_constants(c, own, shadowing, prefixes, known));
+    expr.node.for_each_child_mut(&mut |c| {
+        root_shadowed_constants(c, own, shadowing, prefixes, known, top_level)
+    });
     let ExprNode::Const { path } = &mut *expr.node else {
         return;
     };
@@ -9516,8 +9599,15 @@ fn root_shadowed_constants(
     // … or an ENCLOSING namespace defines it and the full path under
     // that namespace does not exist, which is the nesting the emit
     // introduced. See the prefix note at the call site.
+    //
+    // A view roots it even when the inner path DOES exist, if the
+    // top-level reading has a target too: `Audit::Events` in a template
+    // means the top-level class, never the `Views::…::Audit::Events`
+    // view module a sibling directory happens to create. A template has
+    // no lexical scope of its own, so the top level always wins there.
     let by_enclosing = prefixes.iter().map(String::as_str).chain(view.then_some(own)).any(|p| {
-        known(&format!("{p}::{}", head.as_str())) && !known(&format!("{p}::{joined}"))
+        known(&format!("{p}::{}", head.as_str()))
+            && (!known(&format!("{p}::{joined}")) || (view && top_level(&joined)))
     });
     if !by_own_segment && !by_enclosing {
         return;
@@ -9945,13 +10035,13 @@ fn synthesize_module_lc(
 #[test]
 fn module_adapter_preserves_parameter_declaration_facts() {
     let source = crate::ingest::ingest_library_class(
-        b"class Probe; def self.call((a,b)); 7; end; end",
+        b"class Probe; def self.call(**nil); 7; end; end",
         "probe.rb",
     ).unwrap().unwrap();
     let functions = crate::lower::view_to_library::flatten_lcs_to_functions(&[source]);
     let restored = synthesize_module_lc(&functions);
     assert_eq!(restored.methods[0].unsupported_formals,
-        Some(crate::dialect::UnsupportedFormal::Destructured));
+        Some(crate::dialect::UnsupportedFormal::NoKeywords));
 }
 
 thread_local! {
@@ -11546,10 +11636,20 @@ fn methods_traveling_with_constant_call<'a>(
 /// method of `lc`, of either side, the hook names. `None` keeps it first.
 fn hooked_include_position(lc: &LibraryClass, inc: &ClassId, app: &App, classes: &[LibraryClass]) -> Option<usize> {
     let bare = |c: &ClassId| c.0.as_str().trim_start_matches("::").to_string();
-    let module = first_module_bare_named(&bare(inc), app, classes)?;
-    let hook = module.methods.iter().find(|m| {
-        m.receiver == MethodReceiver::Class && m.name.as_str() == "included" && m.params.len() == 1
-    })?;
+    let target = bare(inc);
+    fn included_hook(module: &LibraryClass) -> Option<&MethodDef> {
+        module.methods.iter().find(|m| {
+            m.receiver == MethodReceiver::Class && m.name.as_str() == "included" && m.params.len() == 1
+        })
+    }
+    let hook = first_module_bare_named(&target, app, classes)
+        .and_then(included_hook)
+        .or_else(|| {
+            classes
+                .iter()
+                .filter(|c| c.is_module && bare(&c.name) == target)
+                .find_map(included_hook)
+        })?;
     let base = hook.params[0].name.clone();
     let mut called: Vec<Symbol> = Vec::new();
     let mut named: Vec<Symbol> = Vec::new();
@@ -12971,6 +13071,10 @@ fn require_path_for_body_const(
         // so every file that names the client loads the reopen; the ruby
         // family's copy of the file is a bare `require "net/http"`.
         "Net" => Some("runtime/net_http".to_string()),
+        // `OpenSSL::PKey::RSA` — reopened on spinel by `runtime/spinel/openssl_spinel.rb`
+        // to support PEM/DER `RSA.new(pem[, ""])` via `OpenSSL::PKey.read`; the ruby
+        // family's copy is a bare `require "openssl"`.
+        "OpenSSL" => Some("runtime/openssl_spinel".to_string()),
         // `WebPush` — the web-push gem. On spinel, runtime/spinel/
         // web_push.rb: the façade's stub slot plus a port of the gem's
         // delivery over the openssl package. On the ruby family the
@@ -13010,6 +13114,10 @@ fn require_path_for_body_const(
         // swapped for the gem on the ruby family. Anchored for the same
         // reason Zlib is: nothing else writes a require for it.
         "Concurrent" => Some("runtime/concurrent".to_string()),
+        // `Zip` — rubyzip's File/Entry/OutputStream/Error, ported over Zlib in
+        // `runtime/spinel/rubyzip.rb` for spinel and swapped for `require "zip"`
+        // on the ruby family.
+        "Zip" => Some("runtime/rubyzip".to_string()),
         // `Mime::Type` — actionpack's registry, ported into
         // `runtime/ruby/mime.rb`. Anchored for every target: the
         // constant is actionpack's, not the stdlib's, so no bare
@@ -13881,7 +13989,7 @@ fn writer_column(name: &Symbol) -> Symbol {
 /// `x` in the `ActiveRecord.enum_*(x.to_s, ...)` a write casts through.
 fn enum_cast_input(e: &Expr) -> Option<Expr> {
     if let ExprNode::Send { method, args, .. } = &*e.node
-        && matches!(method.as_str(), "enum_int" | "enum_int_or_nil" | "enum_str" | "enum_str_or_nil")
+        && matches!(method.as_str(), "enum_int" | "enum_int_or_nil" | "enum_str" | "enum_str_or_nil" | "enum_str_kept" | "enum_str_kept_or_nil" | "enum_int_kept")
         && let Some(first) = args.first()
     {
         // The text is `x.to_s`, or a String cast of `x`.

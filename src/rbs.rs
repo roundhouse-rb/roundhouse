@@ -769,9 +769,11 @@ fn resolve_class_ref(bare_name: String, path_segments: &[String], absolute: bool
     }
 }
 
-/// Names mapped by `map_class_instance` to primitive `Ty` variants.
-/// They live at the top level in Ruby; bare references should never
-/// absorb enclosing module scope.
+/// Names mapped by `map_class_instance` to primitive `Ty` variants,
+/// and Ruby's own classes a signature names without a namespace
+/// (`-> Class`, `-> Time`). They live at the top level in Ruby; bare
+/// references should never absorb enclosing module scope, which would
+/// name a `Vendor::Class` nothing defines.
 fn is_builtin_class_name(name: &str) -> bool {
     matches!(
         name,
@@ -785,6 +787,18 @@ fn is_builtin_class_name(name: &str) -> bool {
             | "NilClass"
             | "Array"
             | "Hash"
+            | "Class"
+            | "Module"
+            | "Object"
+            | "BasicObject"
+            | "Numeric"
+            | "Time"
+            | "Proc"
+            | "Range"
+            | "Regexp"
+            | "Exception"
+            | "Struct"
+            | "Set"
     )
 }
 
@@ -1119,7 +1133,7 @@ fn map_class_instance(name: &str, args: Vec<Ty>) -> Ty {
     match (name, args.as_slice()) {
         ("Integer", []) => Ty::Int,
         ("Float", []) => Ty::Float,
-        ("String", []) => Ty::Str,
+        ("String" | "ActiveSupport::SafeBuffer", []) => Ty::Str,
         ("Symbol", []) => Ty::Sym,
         ("Date", []) => Ty::Date,
         ("TrueClass" | "FalseClass", []) => Ty::Bool,
@@ -1405,6 +1419,32 @@ mod tests {
         } else {
             panic!("expected Ty::Fn, got {ty:?}");
         }
+    }
+
+    #[test]
+    fn a_bare_core_class_stays_top_level_inside_a_namespace() {
+        // A bare name in a nested declaration is read as the nearest enclosing namespace's, since no registry says
+        // otherwise here. Ruby's own classes are not that: `-> Class` inside `module Vendor` named a `Vendor::Class`
+        // nothing defines, and a method typed with it lost whatever inference had given it.
+        let core = [
+            "Class", "Module", "Object", "BasicObject", "Numeric", "Time", "Proc", "Range", "Regexp", "Exception", "Struct", "Set",
+        ];
+        for name in core {
+            let src = format!("module Vendor\n  class Facade\n    def answer: () -> {name}\n  end\nend\n");
+            let sigs = parse_app_signatures(&src).expect("parses");
+            let answer = &sigs[&ClassId(Symbol::new("Vendor::Facade"))][&Symbol::new("answer")];
+            let Ty::Fn(f) = answer else { panic!("{name}: not a method type: {answer:?}") };
+            assert!(
+                matches!(&*f.ret, Ty::Class { id, .. } if id.0.as_str() == name),
+                "{name} read as {:?}",
+                f.ret
+            );
+        }
+        // A name the app defines is still read as the namespace's.
+        let src = "module Vendor\n  class Facade\n    def answer: () -> Settings\n  end\nend\n";
+        let sigs = parse_app_signatures(src).expect("parses");
+        let Ty::Fn(f) = &sigs[&ClassId(Symbol::new("Vendor::Facade"))][&Symbol::new("answer")] else { panic!() };
+        assert!(matches!(&*f.ret, Ty::Class { id, .. } if id.0.as_str() == "Vendor::Settings"), "{:?}", f.ret);
     }
 
     #[test]

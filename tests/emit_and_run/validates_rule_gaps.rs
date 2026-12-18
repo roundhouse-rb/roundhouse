@@ -50,7 +50,7 @@ end
 "#;
 
 const COMMENT: &str = r#"class Comment < ApplicationRecord
-  BODY_RANGE = 1..20
+  BODY_RANGE = Range.new(1, 20)
 
   validates :body, presence: true, length: { in: BODY_RANGE }
   validates :author, presence: true, length: { in: 1..20, too_long: "is long", too_short: "is short" }

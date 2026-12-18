@@ -251,8 +251,7 @@ puts "ALL OK"
 /// write option names through `xml_name_escape`, as Rails' `tag_option`
 /// does. The attribute texts are MEASURED against actionview 8.1.4
 /// (`submit_tag("Go", data: { "x onmouseover=alert(1) z": "v" }, "a b=c":
-/// "w")`, `form_tag("/s", "a b=c": "w")`); the overlay orders the attributes
-/// differently from Rails, so each is checked on its own.
+/// "w")`, `form_tag("/s", "a b=c": "w")`); each is checked on its own.
 #[test]
 fn cruby_submit_tag_and_form_tag_escape_attribute_names() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -297,6 +296,49 @@ puts "ALL OK"
         stdout.contains("ALL OK"),
         "attribute names were not escaped\n=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}"
     );
+    assert!(out.status.success(), "driver exited {:?}", out.status.code());
+}
+
+/// The overlay's `form_tag` lays its attributes out as Rails'
+/// `html_options_for_form` does: the caller's options as given, `multipart`
+/// as a trailing `enctype`, `action` and `accept-charset` in the caller's
+/// slot when named (their values replaced), then `method`. A GET form carries
+/// no token; PATCH rides `_method` ahead of it. Open tags MEASURED against
+/// actionview 8.1.4.1 with the same calls.
+#[test]
+fn cruby_form_tag_orders_and_overrides_its_attributes_as_rails_does() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+require_relative "runtime/ruby/action_view/view_helpers"
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/action_view_helpers_cruby"
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/action_view_form_builder_extras"
+VH = ActionView::ViewHelpers
+VH.define_singleton_method(:csrf_token_hidden_input_for) { |action, method| "<token #{action} #{method}>" }
+
+def expect_start(out, want)
+  raise "#{out.inspect} does not start with #{want.inspect}" unless out.start_with?(want)
+end
+
+get = VH.form_tag("/x", method: :get, class: "c")
+raise get unless get == %(<form class="c" action="/x" accept-charset="UTF-8" method="get"></form>)
+patch = VH.form_tag("/x", class: "c", action: "/y", method: :patch)
+expect_start(patch, %(<form class="c" action="/x" accept-charset="UTF-8" method="post"><input type="hidden" name="_method" value="patch"))
+raise patch unless patch.end_with?("><token /x patch></form>")
+multi = VH.form_tag("/x", id: "i", enctype: "text/plain", multipart: true, "accept-charset": "x")
+expect_start(multi, %(<form id="i" enctype="multipart/form-data" accept-charset="UTF-8" action="/x" method="post"><token /x post>))
+# Rails' method_tag writes the verb through tag(), escaped.
+quoted = VH.form_tag("/x", method: %(pa"tch))
+raise quoted unless quoted.include?(%(name="_method" value="pa&quot;tch"))
+# The action is fixed before the block runs; the token reads the same copy.
+url = +"/before"
+held = VH.form_tag(url) { url.replace("/after"); "" }
+raise held unless held == %(<form action="/before" accept-charset="UTF-8" method="post"><token /before post></form>)
+puts "ALL OK"
+"##;
+    let out = Command::new("ruby").arg("-e").arg(script).current_dir(root).output().expect("ruby is on PATH");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("ALL OK"), "=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}");
     assert!(out.status.success(), "driver exited {:?}", out.status.code());
 }
 

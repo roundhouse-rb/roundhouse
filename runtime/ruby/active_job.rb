@@ -159,6 +159,119 @@ module ActiveJob
     nil
   end
 
+  # ---- Scheduled jobs ------------------------------------------------
+  #
+  # `set(wait:/wait_until:).perform_later` puts the job down for later,
+  # which is what Rails' queue adapters do with `enqueue_at`. An entry
+  # that is due goes on the queue at once; one that is not waits here
+  # until a drain's pass finds it due (`promote_due`), then goes on the
+  # queue it would have gone on.
+  #
+  # THE ENTRY IS A RELEASE, a zero-argument Proc that does the enqueue
+  # itself, so a closure job and a payload job wait the same way and are
+  # released onto whichever queue their own path writes (the in-process
+  # list, or solid_queue's tables under its SQL runner). Like the queue,
+  # it lives in process: a scheduled job does not survive a restart (the
+  # ledgered limit, docs/pipeline/runtime.md).
+  SCHEDULED = []
+  SCHEDULED_AT = []
+  # The queue each waits for, so clearing a queue clears its later jobs.
+  SCHEDULED_QUEUES = []
+
+  # The clock a scheduled job is due by, in epoch seconds. The
+  # Ruby-family lanes read `ActiveSupport.now` instead (thread_state.rb),
+  # the one clock the test harness's `travel_to` moves.
+  def self.clock
+    Time.now.to_f
+  end
+
+  def self.enqueue_at_on(at, queue, work)
+    if at > clock
+      schedule(at, queue, -> { enqueue_on(queue, work)
+      nil })
+    else
+      enqueue_on(queue, work)
+    end
+    nil
+  end
+
+  def self.schedule(at, queue, release)
+    SCHEDULED_AT << at
+    SCHEDULED_QUEUES << queue
+    SCHEDULED << release
+    nil
+  end
+
+  # A recurring task (config/recurring.yml, synthesized into
+  # `Rails::Application#start_recurring_tasks`): `work` enqueues its job
+  # at each multiple of `every` seconds past `offset` from the epoch, as
+  # Solid Queue's cron line fires, the first one after now. It waits
+  # with the scheduled jobs, on no queue, so no queue's `clear` drops it.
+  #
+  # Each firing schedules the next before it enqueues, so a job that
+  # raises (run inline, say) doesn't end the task; and from the later of
+  # its own time and the clock, so a drain that comes late fires once
+  # and skips the times it missed, as Solid Queue's scheduler does.
+  def self.recur(every, offset, work)
+    recur_after(clock, every, offset, work)
+  end
+
+  def self.recur_after(now, every, offset, work)
+    at = ((now - offset) / every).floor * every + every + offset
+    schedule(at, "", -> { fired = ActiveJob.clock
+    fired = at if at > fired
+    ActiveJob.recur_after(fired, every, offset, work)
+    work.call
+    nil })
+    nil
+  end
+
+  # Release every scheduled job that is due, earliest-written first, and
+  # answer how many.
+  def self.promote_due
+    moved = 0
+    i = due_index
+    while i >= 0
+      release = SCHEDULED.delete_at(i)
+      SCHEDULED_AT.delete_at(i)
+      SCHEDULED_QUEUES.delete_at(i)
+      # A release that raises (a payload's row write, say) is reported
+      # and dropped, as `drain` reports a job that raises: the loop that
+      # promotes goes on to the next.
+      begin
+        release.call
+        moved = moved + 1
+      rescue StandardError => e
+        warn "[job] a scheduled job could not be enqueued: " + e.message
+      end
+      i = due_index
+    end
+    moved
+  end
+
+  # Where the first scheduled job that is due sits, or -1.
+  def self.due_index
+    now = clock
+    found = -1
+    SCHEDULED_AT.each_with_index do |at, i|
+      found = i if found < 0 && at.to_f <= now
+    end
+    found
+  end
+
+  # Seconds until the next scheduled job is due (0.0 when one is), or
+  # -1.0 when none waits: how long a drain that sleeps may sleep.
+  def self.next_due_in
+    soonest = -1.0
+    SCHEDULED_AT.each do |at|
+      due = at.to_f
+      soonest = due if soonest < 0.0 || due < soonest
+    end
+    return -1.0 if soonest < 0.0
+    wait = soonest - clock
+    wait > 0.0 ? wait : 0.0
+  end
+
   # ---- Serialized payloads --------------------------------------------
   #
   # An ActiveJob-format JSON payload (the `job.serialize` hash Rails
@@ -182,6 +295,19 @@ module ActiveJob
     nil })
   end
 
+  # A payload for later: released through `enqueue_payload_on`, so an
+  # adapter that redefines that one (solid_queue's SQL runner) takes it
+  # when it is due.
+  def self.enqueue_payload_at_on(at, queue, json)
+    if at > clock
+      schedule(at, queue, -> { enqueue_payload_on(queue, json)
+      nil })
+    else
+      enqueue_payload_on(queue, json)
+    end
+    nil
+  end
+
   # A payload whose job asks to be enqueued after commit. This default
   # holds nothing; the Ruby-family job registry redefines it to hold the
   # payload while `Model.transaction` is open.
@@ -191,6 +317,10 @@ module ActiveJob
 
   def self.enqueue_payload_after_commit_on(queue, json)
     enqueue_payload_on(queue, json)
+  end
+
+  def self.enqueue_payload_after_commit_at_on(at, queue, json)
+    enqueue_payload_at_on(at, queue, json)
   end
 
   def self.queue_or(queue, own)
@@ -273,10 +403,36 @@ module ActiveJob
   # the job's name beside it for `only:`.
   HELD_NAMES = []
   HELD = []
+  # When each held job was scheduled for, in epoch seconds; 0.0 for one
+  # enqueued without `wait:`/`wait_until:`. Rails' test adapter keeps a
+  # scheduled job's `at` for `assert_enqueued_with(at:)` to read.
+  HELD_AT = []
 
   def self.hold(job_name, work)
+    hold_at(job_name, 0.0, work)
+  end
+
+  def self.hold_at(job_name, at, work)
     HELD_NAMES << job_name
+    HELD_AT << at
     HELD << work
+    HOLD_LOG_NAMES << job_name
+    HOLD_LOG_AT << at
+    nil
+  end
+
+  # Every hold since the test began, in order, never shortened by a
+  # job's running: `assert_enqueued_with(at:)` reads the holds its block
+  # made here, where `perform_held` removing an entry cannot shift them.
+  HOLD_LOG_NAMES = []
+  HOLD_LOG_AT = []
+
+  # The log starts over with each test, and only then: `clear_held`
+  # (Rails' `clear_enqueued_jobs`, which a block may call) leaves it, so
+  # an assertion's place in it stays put.
+  def self.reset_hold_log
+    HOLD_LOG_NAMES.clear
+    HOLD_LOG_AT.clear
     nil
   end
 
@@ -296,6 +452,7 @@ module ActiveJob
         work = HELD[i]
         HELD.delete_at(i)
         HELD_NAMES.delete_at(i)
+        HELD_AT.delete_at(i)
         limit = limit - 1
         work.call
         ran = ran + 1
@@ -310,6 +467,7 @@ module ActiveJob
   def self.clear_held
     HELD.clear
     HELD_NAMES.clear
+    HELD_AT.clear
     nil
   end
 

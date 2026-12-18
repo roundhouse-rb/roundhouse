@@ -809,21 +809,13 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             // auto-reborrows. Fired after the adapter write so `self.id`
             // (and the persisted row) are in place.
             let has_method = |n: &str| lc.methods.iter().any(|m| m.name.as_str() == n);
-            let after_create_commit = if has_method("after_create_commit") {
-                " self.after_create_commit();"
-            } else {
-                ""
+            // In the runtime Base's order: the lifecycle's own hook, then `after_save_commit`, then `after_commit`.
+            let hooks = |names: &[&str]| -> String {
+                names.iter().filter(|n| has_method(n)).map(|n| format!(" self.{n}();")).collect()
             };
-            let after_update_commit = if has_method("after_update_commit") {
-                " self.after_update_commit();"
-            } else {
-                ""
-            };
-            let after_destroy_commit = if has_method("after_destroy_commit") {
-                " self.after_destroy_commit();"
-            } else {
-                ""
-            };
+            let after_create_commit = hooks(&["after_create_commit", "after_save_commit", "after_commit"]);
+            let after_update_commit = hooks(&["after_update_commit", "after_save_commit", "after_commit"]);
+            let after_destroy_commit = hooks(&["after_destroy_commit", "after_commit"]);
             // A model gets `validate` only with validations and
             // `fill_timestamps` only with timestamp columns; with neither
             // there is nothing to run, as `ActiveRecord::Base`'s would.

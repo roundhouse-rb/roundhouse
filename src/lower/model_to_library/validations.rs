@@ -42,6 +42,7 @@ pub(super) fn push_validate_method(
         .collect();
     let defaulted_attrs: crate::det::HashSet<Symbol> =
         super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
+    let encrypted_attrs: crate::det::HashSet<Symbol> = crate::lower::encrypts::encrypted_columns(model);
 
     // Unprepended validations and belongs_to checks keep declaration order.
     for item in model.validation_order() {
@@ -82,6 +83,21 @@ pub(super) fn push_validate_method(
                     matches!(a, Association::HasMany { name, .. } if name == &v.attribute)
                 });
                 for rule in &v.rules {
+                    // The enum's own `validate: true` check lists the stored values, which is what the slot holds. A reader the
+                    // model writes answers the label, as Rails' enum reader does, and Rails validates through it.
+                    let labels;
+                    let rule = match (rule, model.enums.get(&v.attribute)) {
+                        (ValidationRule::Inclusion { range: None, .. }, Some(mapping))
+                            if own_reader && span.is_synthetic() && model.enum_validated.contains(&v.attribute) =>
+                        {
+                            labels = ValidationRule::Inclusion {
+                                values: mapping.iter().map(|(label, _)| Literal::Str { value: label.clone() }).collect(),
+                                range: None,
+                            };
+                            &labels
+                        }
+                        _ => rule,
+                    };
                     let mut produced = if is_assoc && matches!(rule, ValidationRule::Presence) {
                         let reader = Expr::new(
                             Span::synthetic(),
@@ -168,9 +184,18 @@ pub(super) fn push_validate_method(
                     // Nor for an attribute no column holds (Devise's `password`): Rails validates what its reader answers.
                     let virtual_attr = attr_ty.is_none() && !is_assoc && attachment.is_none() && !is_collection && !own_ivar_accessor(model, &v.attribute);
                     // Nor where the model writes its own reader over the column's or the accessor's: Rails validates what that answers.
-                    if store_attrs.contains(&v.attribute) || defaulted_attrs.contains(&v.attribute) || virtual_attr || own_reader {
+                    if store_attrs.contains(&v.attribute) || defaulted_attrs.contains(&v.attribute) || encrypted_attrs.contains(&v.attribute) || virtual_attr || own_reader {
                         for check in &mut produced {
                             read_through_reader(check, &v.attribute);
+                        }
+                    }
+                    if let ValidationRule::Uniqueness { scope, .. } = rule {
+                        for scope_attr in scope {
+                            if encrypted_attrs.contains(scope_attr) {
+                                for check in &mut produced {
+                                    read_through_reader(check, scope_attr);
+                                }
+                            }
                         }
                     }
                     // A column held unset for its presence check is validated
@@ -1000,7 +1025,16 @@ fn inline_uniqueness_check(
         Some(Ty::Union { variants }) => variants.iter().any(|v| matches!(v, Ty::Str)),
         _ => false,
     };
-    let mut relation = if case_sensitive || (association && !string_key) {
+    // Encrypted columns store ciphertext in SQL, so `LOWER(col) = LOWER(?)`
+    // would compare ciphertext against plaintext. With `deterministic: true,
+    // downcase: true`, encrypted equality already enforces case-insensitive
+    // uniqueness (and respects `extend_queries`). Other encrypted columns with
+    // `case_sensitive: false` are refused by `encrypts_diagnostics` and also
+    // avoid emitting `LOWER(...)` here.
+    let encrypted_decl = crate::lower::encrypts::encrypts_decls(model)
+        .into_iter()
+        .find(|d| d.column == column);
+    let mut relation = if case_sensitive || (association && !string_key) || encrypted_decl.is_some() {
         send(finder, "where", vec![hash(column.as_str(), value.clone())])
     } else {
         let lowered = Expr::new(

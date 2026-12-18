@@ -3,7 +3,8 @@
 //! Symbol reads work on it. The bodies and answers below are that version's.
 //! The nested keys are Strings, as a JSON body's are: the in-process test
 //! request keeps a Ruby Hash's own keys.
-//! A refusal raises out of `post` in this test (#1519); Rails answers 400.
+//! A refusal answers 400, as Rails does under real-blog's
+//! `show_exceptions = :rescuable` (#1519).
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
 
@@ -81,15 +82,18 @@ class ItemsControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "expect refuses a missing key" do
-    assert_raises(ActionController::ParameterMissing) { post "/items/expect_value", params: { list: [{ "name" => "a" }, { "price" => 3 }] }, as: :json }
+    post "/items/expect_value", params: { list: [{ "name" => "a" }, { "price" => 3 }] }, as: :json
+    assert_response :bad_request
   end
 
   test "expect refuses a blank string" do
-    assert_raises(ActionController::ParameterMissing) { post "/items/expect_permit", params: { list: [{ "name" => "" }] }, as: :json }
+    post "/items/expect_permit", params: { list: [{ "name" => "" }] }, as: :json
+    assert_response :bad_request
   end
 
   test "expect refuses a nested value" do
-    assert_raises(ActionController::ParameterMissing) { post "/items/expect_permit", params: { list: [{ "name" => { "deep" => 1 } }] }, as: :json }
+    post "/items/expect_permit", params: { list: [{ "name" => { "deep" => 1 } }] }, as: :json
+    assert_response :bad_request
   end
 
   test "nested filters" do

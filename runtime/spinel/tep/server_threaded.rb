@@ -246,6 +246,14 @@ module Tep
           return false
         end
 
+        status = Tep.admission_status(req)
+        if status != 0
+          denied = Response.new
+          denied.set_status(status)
+          Tep::Server::Threaded.write_response(client, io, req, denied, false, input)
+          return false
+        end
+
         unless req.consume_body_via_io(io, client, input)
           failure = req.body_failure_status
           Tep::Server::Threaded.send_simple(client, failure, failure == 413 ? "request body too large" : "bad request") if failure != 0

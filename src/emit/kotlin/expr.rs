@@ -1012,6 +1012,10 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
         ExprNode::Let { name, value, body, .. } => {
             format!("run {{\n{}\n}}", indent(&format!("val {} = {}\n{}", camel(name.as_str()), emit_expr(value), emit_expr(body))))
         }
+        // Not `continue` alone: `next puts(x)` in an `each` still runs its value for the side effect.
+        ExprNode::Next { value: Some(v) } if LOOP_DEPTH.with(|l| l.get()) > 0 && !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) => {
+            format!("{}\ncontinue", emit_expr(v))
+        }
         ExprNode::Next { .. } if LOOP_DEPTH.with(|l| l.get()) > 0 => "continue".to_string(),
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
             emit_begin_rescue(body, rescues, else_branch.as_deref(), ensure.as_deref())
@@ -1386,8 +1390,13 @@ fn emit_string_interp(parts: &[InterpPart]) -> String {
 }
 
 fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
-    let l = emit_expr(left);
-    let r = emit_expr(right);
+    // Not bare under `&&`: Ruby's `(a || b) && c` keeps its parens only in the tree, and Kotlin's `&&` binds tighter.
+    let operand = |side: &Expr| {
+        let s = emit_expr(side);
+        if op == BoolOpKind::And && matches!(&*side.node, ExprNode::BoolOp { op: BoolOpKind::Or, .. }) { format!("({s})") } else { s }
+    };
+    let l = operand(left);
+    let r = operand(right);
     match op {
         // `true && "hot"` is a value, not a Boolean: the right operand when
         // the left holds, else the left's `false`.
@@ -1700,6 +1709,27 @@ fn emit_slice_range(
     }
 }
 
+/// A name for a generated row parameter that no local or param of `body` already spells.
+fn fresh_row_name(params: &[crate::ident::Symbol], body: &Expr) -> String {
+    fn mentions(e: &Expr, name: &str) -> bool {
+        let here = match &*e.node {
+            ExprNode::Var { name: n, .. } | ExprNode::Ivar { name: n } => n.as_str() == name || camel(n.as_str()) == name,
+            ExprNode::Assign { target: LValue::Var { name: n, .. } | LValue::Ivar { name: n }, .. }
+            | ExprNode::OpAssign { target: LValue::Var { name: n, .. } | LValue::Ivar { name: n }, .. } => {
+                n.as_str() == name || camel(n.as_str()) == name
+            }
+            _ => false,
+        };
+        let mut found = here;
+        e.node.for_each_child(&mut |c| found |= mentions(c, name));
+        found
+    }
+    (0..)
+        .map(|i| if i == 0 { "__row".to_string() } else { format!("__row{i}") })
+        .find(|n| !params.iter().any(|p| camel(p.as_str()) == *n || p.as_str() == n) && !mentions(body, n))
+        .expect("an unused row name")
+}
+
 fn emit_lambda(params: &[crate::ident::Symbol], body: &Expr, destructure: bool) -> String {
     // A local the block declares is the block's own (Ruby scopes it the
     // same way), so a sibling block assigning the same name declares its
@@ -1713,6 +1743,13 @@ fn emit_lambda(params: &[crate::ident::Symbol], body: &Expr, destructure: bool) 
         format!("{{ {body_s} }}")
     } else {
         let ps: Vec<String> = params.iter().map(|p| camel(p.as_str())).collect();
+        // Not destructured past five: a List has `component1` through `component5` only.
+        if destructure && ps.len() > 5 {
+            let row = fresh_row_name(params, body);
+            // Not bound under `_`: Kotlin reserves it. Not `val`: the block may reassign its param.
+            let binds: Vec<String> = ps.iter().enumerate().filter(|(_, p)| p.as_str() != "_").map(|(i, p)| format!("var {p} = {row}[{i}]")).collect();
+            return format!("{{ {row} -> {}\n{body_s} }}", binds.join("\n"));
+        }
         // Kotlin `Map.forEach` yields a single `Map.Entry`; destructure it.
         let head = if destructure {
             format!("({})", ps.join(", "))
@@ -2025,6 +2062,10 @@ fn emit_send(
             // patterns once at construction rather than once per request) and
             // it is an assignment-type mismatch. `toMutableList()` makes the
             // value match the type the rest of the emit already assumes.
+            // Not Kotlin's own `split` on a String: it keeps the trailing empty strings Ruby drops (`"/v720/"` is two segments).
+            "split" if matches!(r.ty.as_ref(), Some(crate::ty::Ty::Str)) => {
+                return format!("{}.split({}).dropLastWhile {{ it.isEmpty() }}.toMutableList()", emit_expr(r), args_s[0])
+            }
             "split" => return format!("{}.split({}).toMutableList()", emit_expr(r), args_s[0]),
             _ => {}
         }
@@ -2275,19 +2316,36 @@ fn emit_send(
     if let Some(b) = block {
         let recv_arr = recv.is_some_and(|r| ty_is(r.ty.as_ref(), |t| matches!(t, crate::ty::Ty::Array { .. })));
         let recv_hash = recv.is_some_and(|r| ty_is(r.ty.as_ref(), |t| matches!(t, crate::ty::Ty::Hash { .. })));
+        // Not bare `a, b` over a List of Lists: that is a lambda of several arguments, where Ruby splats one row.
+        // Not `inject` / `each_with_index`: their block takes the row beside another value, not split.
+        let recv_rows = crate::emit::shared::row_block::yields_one_row(method) && recv.is_some_and(|r| {
+            ty_is(r.ty.as_ref(), |t| matches!(t, crate::ty::Ty::Array { elem } if matches!(&**elem, crate::ty::Ty::Array { .. })))
+        });
+        let unpack = |params: &[crate::ident::Symbol]| recv_hash || (recv_rows && params.len() > 1);
         // Not `forEach`: the JVM backend's inliner crashes on a loop nested in a large inlined lambda, and `next` needs a loop to continue
         if method == "each"
             && args_s.is_empty()
             && let (Some(r), ExprNode::Lambda { params, body, .. }) = (recv, &*b.node)
-            && ((recv_arr && params.len() == 1) || (recv_hash && params.len() == 2))
+            && ((recv_arr && (params.len() == 1 || (recv_rows && params.len() > 1))) || (recv_hash && params.len() == 2))
         {
             let ps: Vec<String> = params.iter().map(|p| camel(p.as_str())).collect();
-            let head = if recv_hash { format!("({})", ps.join(", ")) } else { ps[0].clone() };
+            // Not destructured past five: a List has `component1` through `component5` only.
+            let row = (recv_rows && ps.len() > 5).then(|| fresh_row_name(params, body));
+            let head = match &row {
+                Some(row) => row.clone(),
+                None if unpack(params) => format!("({})", ps.join(", ")),
+                None => ps[0].clone(),
+            };
             let outer = DECLARED.with(|d| d.borrow().clone());
             LOOP_DEPTH.with(|l| l.set(l.get() + 1));
-            let body_s = emit_expr(body);
+            let mut body_s = emit_expr(body);
             LOOP_DEPTH.with(|l| l.set(l.get() - 1));
             DECLARED.with(|d| *d.borrow_mut() = outer);
+            if let Some(row) = &row {
+                // Not bound under `_`: Kotlin reserves it. Not `val`: the block may reassign its param.
+                let binds: Vec<String> = ps.iter().enumerate().filter(|(_, p)| p.as_str() != "_").map(|(i, p)| format!("var {p} = {row}[{i}]")).collect();
+                body_s = format!("{}\n{body_s}", binds.join("\n"));
+            }
             return format!("for ({head} in {}) {{\n{}\n}}", emit_expr(r), indent(&body_s));
         }
         let kt_method = if method == "each" && (recv_arr || recv_hash) {
@@ -2296,7 +2354,7 @@ fn emit_send(
             camel(method)
         };
         let lam = match &*b.node {
-            ExprNode::Lambda { params, body, .. } => emit_lambda(params, body, recv_hash),
+            ExprNode::Lambda { params, body, .. } => emit_lambda(params, body, unpack(params)),
             _ => emit_expr(b),
         };
         let base = match recv {

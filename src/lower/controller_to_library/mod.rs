@@ -54,8 +54,11 @@ use crate::lower::controller::body::{
 
 use self::params::{helper_spec_map, ParamsSpec, ParamsSpecs};
 use self::process_action::{
-    dispatcher_bodies, halt_if_performed, lower_dispatcher_bodies, synthesize_process_action, PreambleStmt,
-    RescueHandler,
+    dispatcher_bodies, halt_if_performed, lower_dispatcher_bodies, normalize_user_process_action,
+    pick_unique_method_name, synthesize_abstract_process_action_dispatcher,
+    synthesize_process_action, synthesize_process_action_entry, PreambleStmt,
+    ProcessActionSuperTarget, RescueHandler, INTERNAL_PROCESS_ACTION,
+    INTERNAL_PROCESS_ACTION_HOOK, ROUTED_ACTION,
 };
 use self::rewrites::{
     rewrite_assoc_through_parent_typed, rewrite_destroy_bang,
@@ -571,6 +574,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
         .collect();
 
     let permitted_fields = self::params::permitted_field_tys(&params_specs);
+    let value_map_scalar_fields = self::params::value_map_scalar_fields(&params_specs);
 
     let string_enums = match schema {
         Some(schema) if ruby_read_values => crate::lower::arel::StringEnums::of_models(models, schema),
@@ -638,11 +642,17 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             // `helper[:field].humanize` was an untyped read when the
             // String inflections were grounded; the bracket rewrite just
             // made it `helper.field`, a String. Ground them now, then type
-            // the grounded calls.
-            if bracket_rewritten
-                && crate::lower::string_core_ext::ground_in_place(&mut method.body)
-            {
-                crate::lower::typing::type_method_body(method, &classes, &method_ivars);
+            // the grounded calls. A class that keeps its value map keeps
+            // the `[]` read (nil when the key is absent): an inflection on
+            // it reads it through the class's String check first.
+            let value_map_typed = self::params::guard_value_map_string_receivers_in_place(
+                &mut method.body, &value_map_scalar_fields,
+            );
+            if bracket_rewritten || value_map_typed {
+                let grounded = crate::lower::string_core_ext::ground_in_place(&mut method.body);
+                if grounded || value_map_typed {
+                    crate::lower::typing::type_method_body(method, &classes, &method_ivars);
+                }
             }
         }
         // After every body is typed: a helper's answer is its body's
@@ -825,6 +835,68 @@ fn collect_delegate_calls(controller: &Controller) -> Vec<Expr> {
         let ExprNode::Send { recv: None, method, .. } = &*expr.node else { continue };
         if method.as_str() == "delegate" {
             out.push(expr.clone());
+        }
+    }
+    out
+}
+
+/// Pure, side-effect-free extraction of instance method names that `delegate`
+/// declarations on `controller` will synthesize, used to reserve collision-free
+/// internal helper names across a controller inheritance family.
+fn collect_delegate_method_names(controller: &Controller) -> Vec<Symbol> {
+    use crate::expr::Literal;
+    let sym_or_str = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for call in collect_delegate_calls(controller) {
+        let ExprNode::Send { args, .. } = &*call.node else { continue };
+        let Some(ExprNode::Hash { entries, .. }) = args.last().map(|a| &*a.node) else {
+            continue;
+        };
+        let mut target: Option<String> = None;
+        let mut prefix_target = false;
+        let mut prefix_explicit: Option<String> = None;
+        for (k, v) in entries {
+            match sym_or_str(k).as_deref() {
+                Some("to") => target = sym_or_str(v),
+                Some("prefix") => match &*v.node {
+                    ExprNode::Lit { value: Literal::Bool { value: true } } => {
+                        prefix_target = true;
+                        prefix_explicit = None;
+                    }
+                    ExprNode::Lit { value: Literal::Sym { value } } => {
+                        prefix_target = false;
+                        prefix_explicit = Some(value.as_str().to_string());
+                    }
+                    ExprNode::Lit { value: Literal::Str { value } } => {
+                        prefix_target = false;
+                        prefix_explicit = Some(value.clone());
+                    }
+                    _ => {
+                        prefix_target = false;
+                        prefix_explicit = None;
+                    }
+                },
+                _ => {}
+            }
+        }
+        let prefix = if let Some(p) = prefix_explicit {
+            Some(p)
+        } else if prefix_target {
+            target.clone()
+        } else {
+            None
+        };
+        for arg in &args[..args.len().saturating_sub(1)] {
+            let Some(method) = sym_or_str(arg) else { continue };
+            let name = match &prefix {
+                Some(p) => format!("{p}_{method}"),
+                None => method,
+            };
+            out.push(Symbol::from(name.as_str()));
         }
     }
     out
@@ -1276,7 +1348,16 @@ fn build_methods(
     // `own_filter_inlining_is_ordered`. When it declines, every own
     // filter falls through to the preamble, which emits them in
     // declaration order.
-    let inlining_ordered = own_filter_inlining_is_ordered(controller, &privs);
+    //
+    // Nor in a controller another controller inherits from: the subclass
+    // inherits the action with the filter already spliced in, runs the
+    // same filter again from its own chain, and the splice is the parent's
+    // target even where the subclass overrides it (#2688).
+    let has_descendants = all_controllers
+        .iter()
+        .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
+    let inlining_ordered = own_filter_inlining_is_ordered(controller, &privs) && !has_descendants;
+    let own_skipped = own_skipped_before_targets(controller);
     let resolve_own = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
         if let Some(a) = privs
             .iter()
@@ -1290,7 +1371,7 @@ fn build_methods(
         .iter()
         .map(|a| {
             if inlining_ordered {
-                inline_before_filters(a, &before_filters, &privs, &resolve_own)
+                inline_before_filters(a, &before_filters, &privs, &own_skipped, &resolve_own)
             } else {
                 a.clone()
             }
@@ -1310,7 +1391,7 @@ fn build_methods(
     // same controller also names it.
     let called_target_names: crate::det::HashSet<&Symbol> = before_filters
         .iter()
-        .filter(|f| !filter_is_spliceable(f, &privs))
+        .filter(|f| !filter_is_spliceable(f, &privs, &own_skipped))
         .map(|f| &f.target)
         .collect();
     // A target that some method body also calls by name (a strong-params
@@ -1340,10 +1421,7 @@ fn build_methods(
     // inherit the before_action and their preambles call the target
     // BY NAME (`default_periods` in ModNotesController's dispatcher,
     // defined on ModController) — inline-and-drop would leave those
-    // calls dangling.
-    let has_descendants = all_controllers
-        .iter()
-        .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
+    // calls dangling. (`has_descendants`, above: it inlines nothing.)
     let privs_kept: Vec<Action> = privs
         .iter()
         .filter(|a| {
@@ -1473,6 +1551,18 @@ fn build_methods(
             &deferred_renders, &mut deferred_tails, responders_with_behavior,
         ));
     }
+    let has_user_pa = |c: &Controller| c.actions().any(|a| a.name.as_str() == "process_action");
+    let pa_ancestors = ancestor_chain(controller, all_controllers);
+    let ancestor_has_pa = pa_ancestors.iter().any(|c| has_user_pa(c));
+    let self_has_pa = has_user_pa(controller);
+    let has_descendants = all_controllers
+        .iter()
+        .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
+    let wrapped_pa = self_has_pa || ancestor_has_pa;
+    let chained_pa = wrapped_pa && (ancestor_has_pa || has_descendants);
+
+    let mut has_dispatcher = false;
+    let mut dispatcher_reads_action_name = false;
     if let Some((mut preamble, mut wraps)) = pending_dispatcher {
         let mut rescues = collect_rescue_handlers(controller, all_controllers, format_breadth);
         lower_dispatcher_bodies(&mut preamble, &mut wraps, &mut rescues, |body| {
@@ -1493,6 +1583,7 @@ fn build_methods(
             view_ivars,
             partials,
         );
+        dispatcher_reads_action_name = reads;
         let mut dispatcher = synthesize_process_action(
             &preamble,
             &publics_inlined,
@@ -1504,6 +1595,7 @@ fn build_methods(
             reads,
             &missing,
             controller.csp_header,
+            /*emit_entry_guards=*/ !wrapped_pa,
         );
         // Assembly adds expressions after action lowering. Route-helper
         // rewriting is idempotent and must still cover the final dispatcher;
@@ -1511,6 +1603,7 @@ fn build_methods(
         dispatcher.body =
             rewrite_controller_route_helpers(&dispatcher.body, &shadows, route_id_segments);
         methods.insert(dispatcher_at, dispatcher);
+        has_dispatcher = true;
     }
     // The empty set for both non-public loops below: `is_public: false`
     // already suppresses the implicit render, so there is never one to
@@ -1537,6 +1630,144 @@ fn build_methods(
             partials, format_breadth, &shadows, route_id_segments, inferred_params,
             &no_deferred, &mut crate::det::HashMap::default(), responders_with_behavior,
         ));
+    }
+
+    // If this controller or an ancestor defines a user `def process_action(...)`
+    // hook, wire the final source-order override(s) in front of a collision-free
+    // internal dispatcher so:
+    // - duplicate definitions collapse to the final source definition (no duplicate RBS),
+    // - missing actions fail with ActionNotFound and `action_name` is initialized
+    //   before any hook runs (without being overwritten by `super(:other)`),
+    // - ancestor hooks run in superclass order and enter the concrete controller's
+    //   dispatcher once at the end of the chain.
+    if wrapped_pa && (has_dispatcher || chained_pa) {
+        let family_root = pa_ancestors.first().copied().unwrap_or(controller).name.clone();
+        let mut family_names: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        for c in all_controllers {
+            let c_root = ancestor_chain(c, all_controllers)
+                .first()
+                .copied()
+                .unwrap_or(c);
+            if c_root.name == family_root {
+                for a in c.actions() {
+                    family_names.insert(a.name.clone());
+                }
+                for m in collect_attr_accessor_methods(c) {
+                    if m.receiver == MethodReceiver::Instance {
+                        family_names.insert(m.name);
+                    }
+                }
+                for (new_name, _) in alias_method_pairs(c) {
+                    family_names.insert(new_name);
+                }
+                for name in collect_delegate_method_names(c) {
+                    family_names.insert(name);
+                }
+            }
+        }
+        for m in &methods {
+            if m.receiver == MethodReceiver::Instance {
+                family_names.insert(m.name.clone());
+            }
+        }
+        let disp_name = pick_unique_method_name(INTERNAL_PROCESS_ACTION, &family_names);
+        family_names.insert(Symbol::from(disp_name.as_str()));
+        let hook_name = pick_unique_method_name(INTERNAL_PROCESS_ACTION_HOOK, &family_names);
+
+        let last_source_span = controller
+            .actions()
+            .filter(|a| a.name.as_str() == "process_action")
+            .map(|a| a.name_span)
+            .last();
+        let mut disp_idx_opt = has_dispatcher.then_some(dispatcher_at);
+        let mut user_candidates: Vec<MethodDef> = Vec::new();
+        let mut idx = 0usize;
+        while idx < methods.len() {
+            let is_disp = disp_idx_opt == Some(idx);
+            if !is_disp
+                && methods[idx].receiver == MethodReceiver::Instance
+                && methods[idx].name.as_str() == "process_action"
+            {
+                user_candidates.push(methods.remove(idx));
+                if let Some(d) = disp_idx_opt.as_mut() {
+                    if idx < *d {
+                        *d -= 1;
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        let user_method = last_source_span
+            .and_then(|span| {
+                user_candidates
+                    .iter()
+                    .rposition(|m| m.name_span == span)
+                    .map(|pos| user_candidates.remove(pos))
+            })
+            .or_else(|| user_candidates.pop());
+
+        if !chained_pa {
+            if let (Some(disp_idx), Some(user_method)) = (disp_idx_opt, user_method) {
+                methods[disp_idx].name = Symbol::from(disp_name.as_str());
+                let disp_param = methods[disp_idx]
+                    .params
+                    .first()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| Symbol::from("action_name"));
+                let disp_mutates = methods[disp_idx].mutates_self;
+                let wrapped = normalize_user_process_action(
+                    user_method,
+                    "process_action",
+                    ProcessActionSuperTarget::Dispatcher(disp_name.as_str()),
+                    &disp_param,
+                    Some((&missing, &controller.name.0, dispatcher_reads_action_name)),
+                    disp_mutates,
+                );
+                methods.insert(disp_idx, wrapped);
+            }
+        } else {
+            let disp_mutates = disp_idx_opt.is_some_and(|i| methods[i].mutates_self);
+            if let Some(disp_idx) = disp_idx_opt {
+                methods[disp_idx].name = Symbol::from(disp_name.as_str());
+                let entry = synthesize_process_action_entry(
+                    controller.name.0.clone(),
+                    hook_name.as_str(),
+                    &missing,
+                    dispatcher_reads_action_name,
+                );
+                methods.insert(disp_idx, entry);
+            }
+            if let Some(user_method) = user_method {
+                let hook_reads = dispatcher_reads_action_name
+                    || body_calls_method(&user_method.body, &Symbol::from("action_name"));
+                let default_param = if hook_reads {
+                    Symbol::from(ROUTED_ACTION)
+                } else {
+                    Symbol::from("action_name")
+                };
+                let super_target = if ancestor_has_pa {
+                    ProcessActionSuperTarget::ParentHook
+                } else {
+                    ProcessActionSuperTarget::Dispatcher(disp_name.as_str())
+                };
+                let hook = normalize_user_process_action(
+                    user_method,
+                    hook_name.as_str(),
+                    super_target,
+                    &default_param,
+                    None,
+                    disp_mutates,
+                );
+                methods.push(hook);
+                if !has_dispatcher && !ancestor_has_pa {
+                    methods.push(synthesize_abstract_process_action_dispatcher(
+                        controller.name.0.clone(),
+                        disp_name.as_str(),
+                    ));
+                }
+            }
+        }
     }
 
     // `helper_method :name` exposes a controller method to templates.
@@ -1950,6 +2181,43 @@ fn filter_is_guarded(f: &Filter) -> bool {
         || f.unless_cond_expr.is_some()
 }
 
+/// The condition under which a guarded skip skips: its `if:` and the
+/// negation of its `unless:`, in either spelling, and-ed. `None` for an
+/// unguarded skip.
+fn skip_condition(skip: &Filter) -> Option<Expr> {
+    let syn = |node: ExprNode| Expr::new(crate::span::Span::synthetic(), node);
+    let predicate = |name: &Symbol| syn(ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false });
+    let not = |e: Expr| syn(ExprNode::Send { recv: Some(e), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false });
+    let parts: Vec<Expr> = [
+        skip.if_cond.as_ref().map(predicate),
+        skip.unless_cond.as_ref().map(|c| not(predicate(c))),
+        skip.if_cond_expr.clone(),
+        skip.unless_cond_expr.clone().map(not),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    parts.into_iter().reduce(|l, r| {
+        syn(ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: crate::expr::BoolOpSurface::Symbol, left: l, right: r })
+    })
+}
+
+fn or_expr(left: Expr, right: Expr) -> Expr {
+    Expr::new(
+        crate::span::Span::synthetic(),
+        ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: crate::expr::BoolOpSurface::Symbol, left, right },
+    )
+}
+
+/// The targets this controller's own `skip_before_action` calls name.
+fn own_skipped_before_targets(controller: &Controller) -> crate::det::HashSet<Symbol> {
+    controller
+        .filters()
+        .filter(|f| f.kind.skipped_kind() == Some(FilterKind::Before))
+        .map(|f| f.target.clone())
+        .collect()
+}
+
 /// May `f`'s target body be spliced into the actions it applies to?
 /// Not when the filter is guarded (`filter_is_guarded`), and not when
 /// its target method leaves early with `return`: spliced into an action,
@@ -1964,9 +2232,15 @@ fn filter_is_guarded(f: &Filter) -> bool {
 /// Nor a `prepend_before_action`: Rails runs it ahead of every filter
 /// registered before it, which the preamble's hoist does and splicing
 /// in declaration order does not.
-fn filter_is_spliceable(f: &Filter, privs: &[Action]) -> bool {
+///
+/// Nor a filter the controller's own `skip_before_action` names
+/// (`own_skipped_before_targets`): the preamble applies the skip's
+/// `only:`/`except:`/`if:` (`narrow`), and a splice would run the
+/// filter regardless (#2687).
+fn filter_is_spliceable(f: &Filter, privs: &[Action], own_skipped: &crate::det::HashSet<Symbol>) -> bool {
     !f.prepend
         && !filter_is_guarded(f)
+        && !own_skipped.contains(&f.target)
         && !privs
             .iter()
             .find(|a| a.name == f.target)
@@ -2008,13 +2282,14 @@ fn filter_is_spliceable(f: &Filter, privs: &[Action]) -> bool {
 /// controller's own, which is exactly where the preamble puts them.
 fn own_filter_inlining_is_ordered(controller: &Controller, privs: &[Action]) -> bool {
     let own_priv = |target: &Symbol| privs.iter().any(|a| &a.name == target);
+    let own_skipped = own_skipped_before_targets(controller);
     let mut seen_inlinable = false;
     for f in controller.filters().filter(|f| matches!(f.kind, FilterKind::Before)) {
         // A guarded or early-returning own-private filter is never
         // inlined (see `filter_is_spliceable`): it stays in the
         // preamble exactly like an ancestor-target filter, so it doesn't
         // count as "inlinable" for this ordering check either.
-        if own_priv(&f.target) && filter_is_spliceable(f, privs) {
+        if own_priv(&f.target) && filter_is_spliceable(f, privs, &own_skipped) {
             seen_inlinable = true;
         } else if seen_inlinable {
             return false;
@@ -2091,12 +2366,13 @@ fn inline_before_filters(
     action: &Action,
     filters: &[&Filter],
     privs: &[Action],
+    own_skipped: &crate::det::HashSet<Symbol>,
     resolve: &dyn Fn(&Symbol, &mut dyn FnMut(&Expr)),
 ) -> Action {
     let action_name = &action.name;
     let mut prepended: Vec<Expr> = Vec::new();
     for f in filters {
-        if !filter_applies(f, action_name) || !filter_is_spliceable(f, privs) {
+        if !filter_applies(f, action_name) || !filter_is_spliceable(f, privs, own_skipped) {
             continue;
         }
         // Look up the filter's target action by name in privs.
@@ -2175,13 +2451,16 @@ fn build_filter_preamble(
     // filter still runs everywhere else. Dropping the filter outright
     // would sign every other action out of its own authentication —
     // `destroy` (sign OUT) among them.
-    let skips: Vec<&Filter> = chain
-        .iter()
-        .copied()
-        .chain(std::iter::once(controller))
-        .flat_map(|c| c.filters())
-        .filter(|f| f.kind.is_skip())
-        .collect();
+    //
+    // Each filter and skip also keeps its place in the chain's
+    // registrations (ancestors first, each body in order): a skip removes
+    // only what was registered before it, so `before_action :x`,
+    // `skip_before_action :x`, `before_action :x` still runs `x` (#2687).
+    // Places count from 1, so a filter not found there (the default
+    // forgery check, place 0) comes before every skip.
+    let registered: Vec<&Filter> = chain.iter().copied().chain(std::iter::once(controller)).flat_map(|c| c.filters()).collect();
+    let place = |f: &Filter| registered.iter().position(|r| std::ptr::eq(*r, f)).map_or(0, |at| at + 1);
+    let skips: Vec<(usize, &Filter)> = registered.iter().enumerate().filter(|(_, f)| f.kind.is_skip()).map(|(at, f)| (at + 1, *f)).collect();
 
     // Resolve a filter target's body — self first, then nearest ancestor
     // (Ruby method resolution order) — so the halting check can be
@@ -2209,13 +2488,31 @@ fn build_filter_preamble(
         if f.only_present && f.only.is_empty() {
             return None;
         }
+        let at = place(f);
         let mut f = f.clone();
         for skip in skips
             .iter()
+            .filter(|(skip_at, _)| *skip_at > at)
+            .map(|(_, s)| *s)
             .filter(|s| s.target == f.target && s.kind.skipped_kind().as_ref() == Some(&f.kind))
             // A skip with `only: []` skips no action.
             .filter(|s| !(s.only_present && s.only.is_empty()))
         {
+            // A skip with `if:`/`unless:` skips the filter only while its
+            // condition holds, so the filter runs unless that condition
+            // does, or-ed with the conditions of any other guarded skip
+            // and the filter's own `unless:` (#2687). Read for an
+            // unscoped skip; a guarded skip with `only:`/`except:` is read
+            // as main reads it, as if it had no guard.
+            if skip.only.is_empty() && skip.except.is_empty() && !skip.unread_guard {
+                if let Some(cond) = skip_condition(skip) {
+                    f.unless_cond_expr = Some(match f.unless_cond_expr.take() {
+                        Some(earlier) => or_expr(earlier, cond),
+                        None => cond,
+                    });
+                    continue;
+                }
+            }
             if skip.only.is_empty() && skip.except.is_empty() {
                 return None;
             }
@@ -2338,6 +2635,7 @@ fn build_filter_preamble(
     // `Current.request = request` never ran in any emitted controller.
     let own_priv_targets: crate::det::HashSet<&Symbol> =
         own_privs.iter().map(|a| &a.name).collect();
+    let own_skipped = own_skipped_before_targets(controller);
     // `prepend_before_action` filters, collected separately and hoisted
     // to the front of the WHOLE chain at the end — Rails registers each
     // one at the head, ahead of every inherited filter too, so the
@@ -2351,7 +2649,11 @@ fn build_filter_preamble(
     let mut prepends: Vec<PreambleStmt> = Vec::new();
     let bodies = chain.iter().map(|c| (*c, false)).chain(std::iter::once((controller, true)));
     for (c, is_own) in bodies {
+        let mut scope_consts = crate::ingest::controller::ScopeConsts::for_controller(c);
         for item in &c.body {
+            if let ControllerBodyItem::Unknown { expr, .. } = item {
+                crate::ingest::controller::record_expr_scope_const(expr, Some(&c.name), &mut scope_consts);
+            }
             match item {
                 ControllerBodyItem::Filter { filter, .. }
                     if matches!(filter.kind, FilterKind::Before) =>
@@ -2359,7 +2661,7 @@ fn build_filter_preamble(
                     if is_own
                         && own_privs_inlined
                         && own_priv_targets.contains(&filter.target)
-                        && filter_is_spliceable(filter, own_privs)
+                        && filter_is_spliceable(filter, own_privs, &own_skipped)
                     {
                         continue; // inlined into action bodies upstream
                     }
@@ -2413,10 +2715,14 @@ fn build_filter_preamble(
                 // recognizes both the block-attached and the
                 // argument-lambda surface).
                 ControllerBodyItem::Unknown { expr, .. } => {
-                    let Some(target) = crate::ingest::controller::lambda_filter_target(expr)
+                    let Some(target) =
+                        crate::ingest::controller::lambda_filter_target_with_consts(expr, Some(&c.name), &scope_consts)
                     else {
                         continue;
                     };
+                    if target.only_present && target.only.is_empty() {
+                        continue;
+                    }
                     let is_after = target.is_after();
                     let is_prepend = target.is_prepend();
                     let halt_check = can_respond(&target.body);
@@ -2654,6 +2960,27 @@ fn resolve_formats_only_render(e: &mut Expr, template: &Symbol) {
     *args = vec![template_arg, options];
 }
 
+/// The ancestors' `<x>_params` helpers `controller` reaches and does not
+/// declare a permit list for itself, nearest ancestor first: the
+/// inherited half of the helper set its call sites are rewritten with.
+pub(super) fn inherited_params_helpers(controller: &Controller, all: &[Controller]) -> Vec<Action> {
+    let settled: crate::det::HashSet<Symbol> = controller
+        .actions()
+        .filter(|a| self::params::first_permit_in(&a.body).is_some())
+        .map(|a| a.name.clone())
+        .collect();
+    let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+    let mut out = Vec::new();
+    for c in ancestor_chain(controller, all).iter().rev() {
+        for a in c.actions() {
+            if a.name.as_str().ends_with("_params") && !settled.contains(&a.name) && seen.insert(a.name.clone()) {
+                out.push(a.clone());
+            }
+        }
+    }
+    out
+}
+
 /// The params spec an OVERRIDING `<x>_params` helper should yield —
 /// the one an ancestor's helper of the same name declares.
 ///
@@ -2769,7 +3096,7 @@ fn ancestor_view_modules(controller: &Controller, all: &[Controller]) -> Vec<Str
 
 /// Every method name a controller below this one defines (its own or a concern's): an inherited action
 /// calling one of these by name runs that subclass's definition on the subclass's routes.
-fn descendant_method_names(controller: &Controller, all: &[Controller]) -> crate::det::HashSet<Symbol> {
+pub(super) fn descendant_method_names(controller: &Controller, all: &[Controller]) -> crate::det::HashSet<Symbol> {
     all.iter()
         .filter(|c| ancestor_chain(c, all).iter().any(|p| p.name == controller.name))
         .flat_map(|c| c.actions().map(|a| a.name.clone()))
@@ -2848,7 +3175,11 @@ fn reads_action_name(
         || LAYOUT_READS_ACTION_NAME.with(|c| c.get())
         || chain.iter().any(|c| {
             c.actions().any(|a| {
-                reads(&a.body) || renders_partial(&a.body) || renders_with_action_name(c, &a.body)
+                reads(&a.body)
+                    || a.opt_params.iter().any(|(_, d)| reads(d))
+                    || a.kw_params.iter().filter_map(|(_, d)| d.as_ref()).any(reads)
+                    || renders_partial(&a.body)
+                    || renders_with_action_name(c, &a.body)
             })
                 || c.filters().any(|f| {
                     [&f.block, &f.if_cond_expr, &f.unless_cond_expr]
@@ -3910,8 +4241,17 @@ fn lower_action_body(
     // polymorphic location form without runtime class dispatch.
     let with_response_location = rewrite_response_location_kwarg(&with_render, route_id_segments);
     let with_response_location = inertia::encode_inertia_values(&with_response_location);
+    // `as_json` / `to_json` resolve through the helpers this controller
+    // defines and the inherited ones it does not override: an override
+    // `params_privs` replaced with its parent's helper is not that class.
+    // Nor is a helper a subclass overrides: an inherited action runs this
+    // body with the subclass's helper.
+    let json_privs: Vec<Action> = privs.iter()
+        .chain(params_privs.iter().filter(|a| !controller.actions().any(|own| own.name == a.name)))
+        .filter(|a| !overridden_below.contains(&a.name))
+        .cloned().collect();
     let with_nested_params = self::params::rewrite_nested_lookups(
-        &with_response_location, params_privs, params_specs,
+        &with_response_location, params_privs, &json_privs, params_specs,
     );
     let with_params = rewrite_params(&with_nested_params);
     // After bare `params.expect(...)` / `params.require(:r).permit(...)`

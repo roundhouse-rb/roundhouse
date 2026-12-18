@@ -92,9 +92,27 @@ module Net
       v = @headers["content-length"]
       v.nil? ? nil : v.to_i
     end
+
+    # Blockless `response.each_header` (e.g. `response.each_header.to_h`):
+    # Spinel's `packages/net` only yields to a block, where CRuby's
+    # `Net::HTTPHeader#each_header` returns an Enumerator without a block.
+    def each_header
+      if block_given?
+        @fields.each { |k, values| yield k, values.join(", ") }
+        nil
+      else
+        out = {}
+        @fields.each { |k, values| out[k] = values.join(", ") }
+        out.each
+      end
+    end
   end
 
   class HTTP
+    def self.default_configuration
+      {}
+    end
+
     # CRuby's positional form, `Net::HTTP.start(address, port, p_addr,
     # opt)`: the proxy fields come before a trailing options Hash.
     # `Opengraph::Fetch` writes `start(host, port, nil, ipaddr:, use_ssl:,
@@ -103,23 +121,26 @@ module Net
     # keyword form stays as it was for a call that names them directly.
     #
     # `p_addr` nil is "no proxy", the only kind served; a proxy raises
-    # rather than connecting direct. Of the options, `write_timeout` is
-    # accepted and not enforced (the package bounds connects and reads,
-    # not writes), and `max_retries` is moot: the package never retries.
+    # rather than connecting direct. `write_timeout:` is forwarded to the
+    # package's `write_timeout=`, and `max_retries` is moot: the package
+    # never retries.
     def self.start(address, port = nil, p_addr = nil, opt = nil,
-                   use_ssl: false, ipaddr: nil, open_timeout: 60, read_timeout: 60)
+                   use_ssl: false, ipaddr: nil, open_timeout: 60, read_timeout: 60,
+                   write_timeout: 60)
       raise NotImplementedError, "Net::HTTP.start through a proxy is not supported here" unless p_addr.nil?
       unless opt.nil?
         use_ssl = opt[:use_ssl] == true
         ipaddr = opt[:ipaddr] unless opt[:ipaddr].nil?
         open_timeout = HTTP.timeout_seconds(opt[:open_timeout], open_timeout)
         read_timeout = HTTP.timeout_seconds(opt[:read_timeout], read_timeout)
+        write_timeout = HTTP.timeout_seconds(opt[:write_timeout], write_timeout)
       end
       http = new(address, port.nil? ? (use_ssl ? 443 : 80) : port)
       http.use_ssl = use_ssl
       http.ipaddr = ipaddr.to_s
       http.open_timeout = open_timeout
       http.read_timeout = read_timeout
+      http.write_timeout = write_timeout
       http.start { |h| yield h }
     end
 
@@ -229,6 +250,9 @@ module Net
     def connect_with_timeout
       limit = @open_timeout.nil? ? 0 : @open_timeout
       target = @ipaddr.empty? ? @address : @ipaddr
+      if target.start_with?("[") && target.end_with?("]")
+        target = target[1, target.length - 2].to_s
+      end
       # Spinel tip (9bac0daa+): `@port` is Integer? (sp_oint) while
       # `TcpSocketStub.check` / `TCPSocket.new` take Integer. Default to
       # the scheme port the same way `stub_url` does, so a definite
@@ -239,21 +263,65 @@ module Net
       end
       TcpSocketStub.check(target, port)
       return TCPSocket.new(target, port) if limit <= 0
-      s = Socket.new(Socket::AF_INET, Socket::SOCK_STREAM, 0)
-      begin
-        s.connect_nonblock(target, port)
-      rescue IO::WaitWritable
-        if IO.select(nil, [s], nil, limit).nil?
-          s.close
-          raise OpenTimeout
-        end
+      families = [Socket::AF_INET]
+      families.pop
+      addrs = [""]
+      addrs.pop
+      if target.include?(":")
+        families << Socket::AF_INET6
+        addrs << target
+      else
         begin
-          s.connect_nonblock(target, port)
-        rescue Errno::EISCONN
-          # already connected: the wait above is what completed it
+          Socket.getaddrinfo(target, port).each do |row|
+            ip = row[3].to_s
+            next if ip.empty? || addrs.include?(ip)
+            fam = (row[0].to_s == "AF_INET6" || ip.include?(":")) ? Socket::AF_INET6 : Socket::AF_INET
+            families << fam
+            addrs << ip
+          end
+        rescue StandardError
+          families.clear
+          addrs.clear
+        end
+        if addrs.empty?
+          families << Socket::AF_INET
+          addrs << target
         end
       end
-      s
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + limit
+      last_err = nil
+      i = 0
+      while i < addrs.length
+        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        raise OpenTimeout if remaining <= 0.0
+        s = Socket.new(families[i], Socket::SOCK_STREAM, 0)
+        begin
+          s.connect_nonblock(addrs[i], port)
+          return s
+        rescue IO::WaitWritable
+          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          if remaining <= 0.0 || IO.select(nil, [s], nil, remaining).nil?
+            s.close
+            raise OpenTimeout
+          end
+          begin
+            s.connect_nonblock(addrs[i], port)
+            return s
+          rescue Errno::EISCONN
+            # already connected: the wait above is what completed it
+            return s
+          rescue StandardError => e
+            s.close
+            last_err = e
+          end
+        rescue StandardError => e
+          s.close
+          last_err = e
+        end
+        i += 1
+      end
+      raise last_err unless last_err.nil?
+      raise OpenTimeout
     end
 
     # The package's `#request`, re-stated: a request on an unstarted

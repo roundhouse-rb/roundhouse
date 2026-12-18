@@ -940,6 +940,11 @@ impl<'a> Gems<'a> {
         for class in app.gem_middlewares.iter().chain(&app.app_outermost_middlewares) {
             consts.push((None, class.clone()));
         }
+        // The runtime's delivery calls the dispatch a root mailer gets (`ingest::mail_delivery_classes`), a gem's
+        // (`Devise::Mailer`) too, though no code of the app names it.
+        if app.library_classes.iter().any(|c| c.methods.iter().any(|m| m.name.as_str() == "__deliver_through")) {
+            calls.push((Target::Any, "__deliver_through".to_string()));
+        }
         // Then Rails finalizes the routes (`ActionDispatch::Routing::RouteSet.finalize_app!`), which a gem prepends to.
         if !app.gem_middlewares.is_empty() {
             calls.push((Target::Any, "finalize!".to_string()));

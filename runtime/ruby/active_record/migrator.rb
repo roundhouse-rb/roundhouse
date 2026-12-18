@@ -100,8 +100,9 @@ module ActiveRecord
         if !gap.empty?
           raise MigrationError, "migration " + version + " cannot run here: " + gap
         end
+        applied = false
         begin
-          run_in_transaction(m.drop(2) + ["INSERT INTO \"schema_migrations\" (\"version\") VALUES ('" + version + "')"])
+          applied = run_migration(version, m.drop(2) + ["INSERT INTO \"schema_migrations\" (\"version\") VALUES ('" + version + "')"])
         rescue MigrationError => e
           raise e
         rescue StandardError => e
@@ -109,7 +110,7 @@ module ActiveRecord
           # after it did not run
           raise MigrationError, "migration " + version + " failed and was rolled back; it and all later migrations were canceled: " + e.to_s
         end
-        ran += 1
+        ran += 1 if applied
       end
       record_environment(environment)
       ran
@@ -170,6 +171,25 @@ module ActiveRecord
     end
 
     # The statements in one transaction; any failure rolls them all back.
+    # One migration under SQLite's write lock (`BEGIN IMMEDIATE`): answers false, running nothing, when its version is
+    # recorded by then. Not trusted from the pending list read before the lock: a `db:migrate` running beside this
+    # one may have applied it since, and running its DDL again would fail this one.
+    def self.run_migration(version, statements)
+      ActiveRecord.adapter.execute_ddl("BEGIN IMMEDIATE")
+      begin
+        if applied_versions.include?(version)
+          ActiveRecord.adapter.execute_ddl("COMMIT")
+          return false
+        end
+        statements.each { |sql| ActiveRecord.adapter.execute_ddl(sql) }
+        ActiveRecord.adapter.execute_ddl("COMMIT")
+      rescue StandardError => e
+        ActiveRecord.adapter.execute_ddl("ROLLBACK")
+        raise e
+      end
+      true
+    end
+
     def self.run_in_transaction(statements)
       ActiveRecord.adapter.execute_ddl("BEGIN")
       begin

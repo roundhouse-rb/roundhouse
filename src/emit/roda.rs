@@ -563,6 +563,12 @@ fn model_for(model: &Model, schema: &Schema) -> String {
             }
         }
     }
+    // `attribute :col, default:` declarations ingest lifted out of the body
+    // (`Model::attribute_defaults`): Sequel has no counterpart emitted here,
+    // so each stays a TODO rather than vanishing with the body item.
+    for (name, default) in &model.attribute_defaults {
+        lines.push(format!("  # ROUNDHOUSE-TODO: unconverted: attribute :{name}, default: {}", emit_expr(default).replace('\n', " ")));
+    }
 
     if !presence.is_empty() {
         let joined = presence.join(", ");

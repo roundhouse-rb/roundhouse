@@ -855,3 +855,546 @@ fn nested_fields_for_subclass_inherits_belongs_to_through_library_classes() { su
 fn nested_fields_for_subclass_uses_own_association_target() { subclass_nested_association_case("override"); }
 #[test]
 fn nested_fields_for_subclass_unknown_override_stays_unresolved() { subclass_nested_association_case("unknown_override"); }
+
+#[test]
+fn top_level_active_record_base_include_not_duplicated_and_preserves_validate() {
+    let marker = "module Tagging\n  module Marker\n    def tagged_marker\n      true\n    end\n  end\nend\n";
+    let hook = "ActiveRecord::Base.include Tagging::Marker\n";
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n";
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil? || name.empty?\n  end\nend\n";
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("lib/tagging/marker.rb", marker),
+        ("lib/tagging/active_record.rb", hook),
+        ("app/models/application_record.rb", base),
+        ("app/models/category.rb", category),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    let ar_entries = app.library_classes.iter().filter(|c| c.name.0.as_str() == "ActiveRecord::Base").count();
+    assert_eq!(ar_entries, 1, "top-level ActiveRecord::Base.include must not create duplicate openings");
+    let model = app.models.iter().find(|m| m.name.0.as_str() == "Category").unwrap();
+    assert_eq!(model.validations().count(), 1, "Category must retain its validate declaration");
+
+    let (_, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("lib/tagging/marker.rb", marker)
+        .write("lib/tagging/active_record.rb", hook)
+        .write("app/models/application_record.rb", base)
+        .write("app/models/category.rb", category)
+        .emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "expected clean emit after ActiveRecord::Base.include: {errors:?}");
+
+    let check = r#"
+bad = Category.new(name: "")
+raise "expected invalid" if bad.valid?
+good = Category.new(name: "ok")
+raise "expected valid" unless good.valid?
+raise "expected mixin method" unless good.tagged_marker
+"#;
+    emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("lib/tagging/marker.rb", marker)
+        .write("lib/tagging/active_record.rb", hook)
+        .write("app/models/application_record.rb", base)
+        .write("app/models/category.rb", category)
+        .run_ruby(check)
+        .assert_passes();
+}
+
+#[test]
+fn top_level_rooted_framework_include_not_duplicated() {
+    let marker = "module Tagging\n  module ViewHelper\n    def helper_tag\n      'ok'\n    end\n  end\nend\n";
+    let hook = "::ActionView::Base.include Tagging::ViewHelper\n::ActiveRecord::Base.include Tagging::ViewHelper\n";
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n";
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil?\n  end\nend\n";
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("lib/tagging/view_helper.rb", marker),
+        ("lib/tagging/wire.rb", hook),
+        ("app/models/application_record.rb", base),
+        ("app/models/category.rb", category),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    assert_eq!(
+        app.library_classes.iter().filter(|c| c.name.0.as_str() == "ActionView::Base").count(),
+        1,
+        "rooted ActionView::Base.include must not be duplicated"
+    );
+    assert_eq!(
+        app.library_classes.iter().filter(|c| c.name.0.as_str() == "ActiveRecord::Base").count(),
+        1,
+        "rooted ActiveRecord::Base.include must not be duplicated"
+    );
+    let model = app.models.iter().find(|m| m.name.0.as_str() == "Category").unwrap();
+    assert_eq!(model.validations().count(), 1);
+}
+
+#[test]
+fn carried_framework_include_preserves_call_span_for_unresolved_include_diagnostic() {
+    let padding = "# padding line to shift byte offsets well past the synthetic wrapper\n".repeat(6);
+    let call_line = "ActiveRecord::Base.include MissingMarker\n";
+    let hook = format!("{padding}{call_line}");
+    let expected_start = padding.len() as u32;
+    let expected_end = expected_start + "ActiveRecord::Base.include MissingMarker".len() as u32;
+
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("lib/tagging/wire.rb", hook.as_str()),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n"),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    let ar = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "ActiveRecord::Base")
+        .expect("carried ActiveRecord::Base");
+    assert_eq!(ar.include_spans.len(), 1);
+    assert_eq!(ar.include_spans[0].start, expected_start);
+    assert_eq!(ar.include_spans[0].end, expected_end);
+    assert!(
+        ar.include_statements.is_empty()
+            || ar.include_statements
+                == roundhouse::dialect::include_statements::of_spans(&ar.include_spans),
+        "include_statements must stay consistent with include_spans: {:?}",
+        ar.include_statements
+    );
+
+    let mut analyzer = Analyzer::new(&app);
+    analyzer.analyze(&mut app);
+    let ar = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "ActiveRecord::Base")
+        .expect("carried ActiveRecord::Base after analyze");
+    let unresolved = ar
+        .unknown_calls
+        .iter()
+        .find(|call| {
+            matches!(
+                call.diagnostic(),
+                Some(roundhouse::diagnostic::DiagnosticKind::Unsupported { construct, detail, .. })
+                    if construct.as_str() == "include"
+                        && detail.contains("ActiveRecord::Base includes unresolved MissingMarker")
+            )
+        })
+        .expect("expected unresolved-include diagnostic on ActiveRecord::Base");
+    assert_eq!(unresolved.span.start, expected_start);
+    assert_eq!(unresolved.span.end, expected_end);
+}
+
+#[test]
+fn included_hook_pure_extend_preserves_model_validate() {
+    let mixin = "module AuditStyle\n  def self.included(base)\n    base.extend ClassMethods\n  end\n  module ClassMethods\n    def audited_marker\n      true\n    end\n  end\nend\n";
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  include AuditStyle\nend\n";
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil? || name.empty?\n  end\nend\n";
+    let check = r#"
+bad = Category.new(name: "")
+raise "expected invalid" if bad.valid?
+good = Category.new(name: "ok")
+raise "expected valid" unless good.valid?
+"#;
+    let (_, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("app/models/audit_style.rb", mixin)
+        .write("app/models/application_record.rb", base)
+        .write("app/models/category.rb", category)
+        .emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "pure base.extend(ClassMethods) hook must not decline model validate: {errors:?}");
+    emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("app/models/audit_style.rb", mixin)
+        .write("app/models/application_record.rb", base)
+        .write("app/models/category.rb", category)
+        .run_ruby(check)
+        .assert_passes();
+}
+
+#[test]
+fn included_hook_extending_validate_override_still_declines_validate() {
+    let mixin = "module CustomValidateStyle\n  def self.included(base)\n    base.extend ClassMethods\n  end\n  module ClassMethods\n    def validate(*args)\n      @recorded = args\n    end\n  end\nend\n";
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  include CustomValidateStyle\nend\n";
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil?\n  end\nend\n";
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("app/models/custom_validate_style.rb", mixin),
+        ("app/models/application_record.rb", base),
+        ("app/models/category.rb", category),
+    ].into_iter().map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec())).collect();
+    let app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    let model = app.models.iter().find(|m| m.name.0.as_str() == "Category").unwrap();
+    assert_eq!(
+        model.validations().count(),
+        0,
+        "hook-extended ClassMethods overriding validate must still decline ActiveModel validate"
+    );
+}
+
+#[test]
+fn included_hook_extending_missing_module_keeps_validate_ownership_unknown() {
+    let mixin = "module MissingExtendStyle\n  def self.included(base)\n    base.extend ExternalClassMethods\n  end\nend\n";
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  include MissingExtendStyle\nend\n";
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil?\n  end\nend\n";
+    let (_, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("app/models/missing_extend_style.rb", mixin)
+        .write("app/models/application_record.rb", base)
+        .write("app/models/category.rb", category)
+        .emit(BuildTarget::Ruby);
+    assert!(
+        errors.iter().any(|e| e.contains("`validate` in the body of `Category` is not modelled")),
+        "hook extending an absent module must keep ownership unknown and decline model validate: {errors:?}"
+    );
+}
+
+#[test]
+fn explicit_and_hook_extend_preserve_ruby_execution_order() {
+    use roundhouse::analyze::Analyzer;
+    use roundhouse::ty::Ty;
+
+    let hook_and_modules = r#"module HookCM
+  def find_by(*args)
+    123
+  end
+end
+
+module ExplicitCM
+  def find_by(*args)
+    "from_explicit"
+  end
+end
+
+module HookMixin
+  def self.included(base)
+    base.extend HookCM
+  end
+end
+"#;
+    let probe = "class Probe\n  def self.run\n    Category.find_by(id: 1)\n  end\nend\n";
+    let category = "class Category < ApplicationRecord\nend\n";
+
+    let run_order = |body_lines: &str| -> Ty {
+        let base = format!(
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n{body_lines}end\n"
+        );
+        let tree: HashMap<PathBuf, Vec<u8>> = [
+            ("db/schema.rb", CATEGORIES),
+            ("app/models/hook_mixin.rb", hook_and_modules),
+            ("app/models/application_record.rb", base.as_str()),
+            ("app/models/category.rb", category),
+            ("app/models/probe.rb", probe),
+        ]
+        .into_iter()
+        .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+        .collect();
+        let mut app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+        Analyzer::new(&app).analyze(&mut app);
+        let probe_lc = app.library_classes.iter().find(|c| c.name.0.as_str() == "Probe").unwrap();
+        let run_m = probe_lc.methods.iter().find(|m| m.name.as_str() == "run").unwrap();
+        run_m.body.ty.clone().expect("Probe.run return type")
+    };
+
+    // `include HookMixin` then `extend ExplicitCM` -> ExplicitCM runs second and wins (String).
+    assert_eq!(
+        run_order("  include HookMixin\n  extend ExplicitCM\n"),
+        Ty::Str,
+        "extend after include HookMixin must take precedence over hook-installed extension"
+    );
+    // `extend ExplicitCM` then `include HookMixin` -> HookCM runs second and wins (Integer).
+    assert_eq!(
+        run_order("  extend ExplicitCM\n  include HookMixin\n"),
+        Ty::Int,
+        "include HookMixin after extend must take precedence over earlier explicit extension"
+    );
+
+    // External `PlainBase.include HookMixin` from another module (synthetic include span)
+    // mixed with `extend ExplicitCM` in `PlainBase`: relative execution order is unavailable,
+    // so extension ownership must stay unknown rather than guessing either module.
+    let cross_tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("app/models/hook_mixin.rb", hook_and_modules),
+        (
+            "app/models/plain_base.rb",
+            "class PlainBase\n  extend ExplicitCM\nend\n",
+        ),
+        (
+            "app/models/installer.rb",
+            "module Installer\n  PlainBase.include HookMixin\n  def self.noop; end\nend\n",
+        ),
+        (
+            "app/models/probe.rb",
+            "class Probe\n  def self.run\n    PlainBase.find_by(id: 1)\n  end\nend\n",
+        ),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut cross_app = roundhouse::ingest::ingest_app_from_tree(cross_tree).unwrap();
+    let mut cross_analyzer = Analyzer::new(&cross_app);
+    cross_analyzer.analyze(&mut cross_app);
+    let plain_base = cross_analyzer
+        .class_registry()
+        .get(&roundhouse::ident::ClassId(roundhouse::ident::Symbol::from("PlainBase")))
+        .expect("PlainBase info");
+    assert!(
+        plain_base.class_extension_order_unknown,
+        "synthetic external include mixed with explicit extend must mark extension order unknown; includes={:?} hook_ext={:?} explicit_ext={:?}",
+        plain_base.includes, plain_base.hook_extensions, plain_base.class_method_extensions
+    );
+    let probe_lc = cross_app.library_classes.iter().find(|c| c.name.0.as_str() == "Probe").unwrap();
+    let run_m = probe_lc.methods.iter().find(|m| m.name.as_str() == "run").unwrap();
+    assert!(
+        !matches!(run_m.body.ty, Some(Ty::Str | Ty::Int)),
+        "unknown extension order must not guess either HookCM or ExplicitCM as find_by owner: {:?}",
+        run_m.body.ty
+    );
+}
+
+#[test]
+fn hook_extend_multi_arg_gives_first_argument_precedence() {
+    use roundhouse::analyze::Analyzer;
+    use roundhouse::ty::Ty;
+
+    let mixin = r#"module FirstCM
+  def find_by(*args)
+    "first"
+  end
+end
+
+module SecondCM
+  def find_by(*args)
+    42
+  end
+end
+
+module MultiExtendHook
+  def self.included(base)
+    base.extend FirstCM, SecondCM
+  end
+end
+"#;
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  include MultiExtendHook\nend\n";
+    let category = "class Category < ApplicationRecord\nend\n";
+    let probe = "class Probe\n  def self.run\n    Category.find_by(id: 1)\n  end\nend\n";
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("app/models/multi_extend_hook.rb", mixin),
+        ("app/models/application_record.rb", base),
+        ("app/models/category.rb", category),
+        ("app/models/probe.rb", probe),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    Analyzer::new(&app).analyze(&mut app);
+    let probe_lc = app.library_classes.iter().find(|c| c.name.0.as_str() == "Probe").unwrap();
+    let run_m = probe_lc.methods.iter().find(|m| m.name.as_str() == "run").unwrap();
+    assert_eq!(
+        run_m.body.ty,
+        Some(Ty::Str),
+        "base.extend FirstCM, SecondCM must select FirstCM over SecondCM"
+    );
+}
+
+#[test]
+fn hook_extension_respond_to_missing_prevents_superclass_never_responds_folding() {
+    use roundhouse::analyze::Analyzer;
+    use roundhouse::ty::Ty;
+
+    let code = r#"module DynamicResponder
+  def respond_to_missing?(name, include_private = false)
+    name == :magic || super
+  end
+
+  def method_missing(name, *args)
+    name == :magic ? "yes" : super
+  end
+end
+
+module HookInstaller
+  def self.included(base)
+    base.extend DynamicResponder
+  end
+end
+
+class ParentBase
+  include HookInstaller
+end
+
+class LeafChild < ParentBase
+  def self.check
+    if superclass.respond_to?(:magic)
+      1
+    else
+      "fallback"
+    end
+  end
+end
+"#;
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("app/models/leaf_child.rb", code),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    Analyzer::new(&app).analyze(&mut app);
+    let leaf = app.library_classes.iter().find(|c| c.name.0.as_str() == "LeafChild").unwrap();
+    let check = leaf.methods.iter().find(|m| m.name.as_str() == "check").unwrap();
+    assert_ne!(
+        check.body.ty,
+        Some(Ty::Str),
+        "respond_to_missing? on a hook-installed extension must prevent folding superclass.respond_to? to the else branch: {:?}",
+        check.body.ty
+    );
+}
+
+#[test]
+fn hook_base_include_distinguishes_missing_and_known_targets() {
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil? || name.empty?\n  end\nend\n";
+
+    // Missing `External` target keeps ownership unknown and declines `validate`.
+    let missing_mixin = "module MissingIncludeStyle\n  def self.included(base)\n    base.include External\n  end\nend\n";
+    let missing_base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  include MissingIncludeStyle\nend\n";
+    let (_, missing_errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("app/models/missing_include_style.rb", missing_mixin)
+        .write("app/models/application_record.rb", missing_base)
+        .write("app/models/category.rb", category)
+        .emit(BuildTarget::Ruby);
+    assert!(
+        missing_errors.iter().any(|e| e.contains("`validate` in the body of `Category` is not modelled")),
+        "base.include External must keep ownership unknown and decline model validate: {missing_errors:?}"
+    );
+
+    // Known module without hooks resolves cleanly and preserves `validate`.
+    let known_mixin = "module KnownNoHook\n  def helper_label\n    'ok'\n  end\nend\nmodule KnownIncludeStyle\n  def self.included(base)\n    base.include KnownNoHook\n  end\nend\n";
+    let known_base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  include KnownIncludeStyle\nend\n";
+    let (_, known_errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("app/models/known_include_style.rb", known_mixin)
+        .write("app/models/application_record.rb", known_base)
+        .write("app/models/category.rb", category)
+        .emit(BuildTarget::Ruby);
+    assert!(
+        known_errors.is_empty(),
+        "base.include KnownNoHook (known module without hooks) must keep model validate clean: {known_errors:?}"
+    );
+}
+
+#[test]
+fn included_hook_with_rest_param_is_not_treated_as_target_extend() {
+    use roundhouse::analyze::Analyzer;
+
+    let mixin = r#"module RestCM
+  def custom_from_rest
+    "should_not_attach"
+  end
+end
+
+module RestParamHook
+  def self.included(*base)
+    base.extend RestCM
+  end
+end
+"#;
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  include RestParamHook\nend\n";
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil?\n  end\nend\n";
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("app/models/rest_param_hook.rb", mixin),
+        ("app/models/application_record.rb", base),
+        ("app/models/category.rb", category),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    let mut analyzer = Analyzer::new(&app);
+    analyzer.analyze(&mut app);
+    let app_record = analyzer
+        .class_registry()
+        .get(&roundhouse::ident::ClassId(roundhouse::ident::Symbol::from("ApplicationRecord")))
+        .expect("ApplicationRecord info");
+    assert!(
+        app_record.hook_extensions.is_empty(),
+        "def self.included(*base) extends the Array, not ApplicationRecord: {:?}",
+        app_record.hook_extensions
+    );
+    assert!(
+        app_record.unknown_class_side_hook,
+        "def self.included(*base) must remain an unresolved class-side hook"
+    );
+}
+
+#[test]
+fn included_hook_with_impure_if_predicate_is_not_resolved_as_pure() {
+    let impure_mixin = r#"module ImpureGuardStyle
+  def self.included(base)
+    nil if base.define_singleton_method(:validate) { |*args| nil }
+  end
+end
+"#;
+    let base = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  include ImpureGuardStyle\nend\n";
+    let category = "class Category < ApplicationRecord\n  validate :must_have_name\n  private\n  def must_have_name\n    errors.add(:name, 'missing') if name.nil?\n  end\nend\n";
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", CATEGORIES),
+        ("app/models/impure_guard_style.rb", impure_mixin),
+        ("app/models/application_record.rb", base),
+        ("app/models/category.rb", category),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
+    let model = app.models.iter().find(|m| m.name.0.as_str() == "Category").unwrap();
+    assert_eq!(
+        model.validations().count(),
+        0,
+        "hook installing validate inside an if predicate must not be resolved as pure"
+    );
+
+    // Side-effect-free guard (`defined?(base::VERSION)`) stays resolved and preserves validate.
+    let pure_guard_mixin = r#"module PureGuardStyle
+  def self.included(base)
+    raise ArgumentError, "missing" unless defined?(base::MARKER)
+    base.extend ClassMethods
+  end
+  module ClassMethods
+    def marker_ok
+      true
+    end
+  end
+end
+"#;
+    let pure_base = "class ApplicationRecord < ActiveRecord::Base\n  MARKER = true\n  primary_abstract_class\n  include PureGuardStyle\nend\n";
+    let (_, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", CATEGORIES)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("app/models/pure_guard_style.rb", pure_guard_mixin)
+        .write("app/models/application_record.rb", pure_base)
+        .write("app/models/category.rb", category)
+        .emit(BuildTarget::Ruby);
+    assert!(
+        errors.is_empty(),
+        "side-effect-free defined?(base::MARKER) guard must stay resolved: {errors:?}"
+    );
+}

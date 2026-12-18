@@ -23,6 +23,18 @@ pub const CONTROLLER: &str = r#"class WidgetsController < ApplicationController
   def member
     render plain: "member:#{params[:format]}"
   end
+
+  def site
+    render plain: "site:#{params[:slug]}|#{params[:path]}|#{params[:format]}"
+  end
+
+  def cli
+    render plain: "cli:#{params[:file]}|#{params[:format]}"
+  end
+
+  def glob_csv
+    render plain: "glob_csv:#{params[:path]}|#{params[:format]}"
+  end
 end
 "#;
 
@@ -31,6 +43,9 @@ pub const ROUTES: &str = r#"Rails.application.routes.draw do
   get "/raw/:id", to: "widgets#raw", format: false
   get "/pinned/:id", to: "widgets#pinned", format: "json"
   get "/members/:id", to: "widgets#member", constraints: { format: /json|xml/ }
+  get "/sites/:slug(/*path)", to: "widgets#site", constraints: { slug: /[a-z0-9-]+/ }, format: false
+  get "/cli/:file", to: "widgets#cli", constraints: { file: /vquick-[\w.-]+/ }, format: false
+  get "/glob_csv/*path", to: "widgets#glob_csv", constraints: { format: /csv/ }
 end
 "#;
 
@@ -52,6 +67,20 @@ pub const CASES: &[(&str, &str)] = &[
     ("/members/1.xml", "200|member:xml"),
     ("/members/1.json", "200|member:json"),
     ("/members/1.csv", "404|"),
+    // `format: false` on a `*glob` tail keeps registered extensions as part of the path.
+    ("/sites/v720", "200|site:v720||"),
+    ("/sites/v720/css/app.css", "200|site:v720|css/app.css|"),
+    ("/sites/v720/material.html", "200|site:v720|material.html|"),
+    ("/sites/v720/dir/.html", "200|site:v720|dir/.html|"),
+    ("/sites/v720/.css", "200|site:v720|.css|"),
+    ("/sites/v720.html", "404|"),
+    // `format: false` on a constrained `:param` lets the param's own constraint decide dots.
+    ("/cli/vquick-1.0.json", "200|cli:vquick-1.0.json|"),
+    ("/cli/vquick-1.0.zip", "200|cli:vquick-1.0.zip|"),
+    ("/cli/other.json", "404|"),
+    // A `*glob` route with a format regex takes matching extensions as `:format` and keeps others in `*path`.
+    ("/glob_csv/a/b.csv", "200|glob_csv:a/b|csv"),
+    ("/glob_csv/a/b.css", "200|glob_csv:a/b.css|"),
 ];
 
 pub fn overlay() -> Overlay {

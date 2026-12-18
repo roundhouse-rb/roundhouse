@@ -20,8 +20,21 @@ module ActiveJob
   def self.enqueue_on: (String queue, ^() -> nil work) -> nil
   def self.enqueue_payload: (String json) -> nil
   def self.enqueue_payload_on: (String queue, String json) -> nil
+  def self.enqueue_payload_at_on: (Float at, String queue, String json) -> nil
   def self.enqueue_payload_after_commit: (String json) -> nil
   def self.enqueue_payload_after_commit_on: (String queue, String json) -> nil
+  def self.enqueue_payload_after_commit_at_on: (Float at, String queue, String json) -> nil
+  SCHEDULED: Array[^() -> nil]
+  SCHEDULED_AT: Array[Float]
+  SCHEDULED_QUEUES: Array[String]
+  def self.enqueue_at_on: (Float at, String queue, ^() -> nil work) -> nil
+  def self.schedule: (Float at, String queue, ^() -> nil release) -> nil
+  def self.recur: (Float every, Float offset, ^() -> nil work) -> nil
+  def self.recur_after: (Float now, Float every, Float offset, ^() -> nil work) -> nil
+  def self.promote_due: () -> Integer
+  def self.due_index: () -> Integer
+  def self.next_due_in: () -> Float
+  def self.clock: () -> Float
   def self.queue_or: (String queue, String own) -> String
   def self.pending_count: () -> Integer
   def self.perform_payload: (String json) -> bool
@@ -41,7 +54,12 @@ module ActiveJob
   end
   HELD_NAMES: Array[String]
   HELD: Array[^() -> nil]
+  HELD_AT: Array[Float]
+  HOLD_LOG_NAMES: Array[String]
+  HOLD_LOG_AT: Array[Float]
+  def self.reset_hold_log: () -> nil
   def self.hold: (String job_name, ^() -> nil work) -> nil
+  def self.hold_at: (String job_name, Float at, ^() -> nil work) -> nil
   def self.perform_held: (Array[String] only) -> Integer
   def self.clear_held: () -> nil
 

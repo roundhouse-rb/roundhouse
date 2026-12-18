@@ -183,3 +183,31 @@ fn a_config_yjit_behind_a_trailing_if_leaves_yjit_off() {
     );
     assert_eq!(yjit_in(overlay, "production"), "yjit false");
 }
+
+#[test]
+fn a_config_yjit_inside_an_uncalled_method_is_not_read() {
+    let overlay = app("7.1").write(
+        "config/initializers/yjit.rb",
+        "def configure_yjit\n  Rails.application.config.yjit = true\nend\nyjit_later = -> { Rails.application.config.yjit = true }\n",
+    );
+    assert_eq!(yjit_in(overlay, "test"), "yjit false");
+}
+
+#[test]
+fn a_config_yjit_on_the_right_of_a_short_circuit_leaves_yjit_off() {
+    let overlay = app("7.1").write(
+        "config/initializers/yjit.rb",
+        "false && (Rails.application.config.yjit = true)\ntrue || (Rails.application.config.yjit = true)\n",
+    );
+    assert_eq!(yjit_in(overlay, "test"), "yjit false");
+}
+
+#[test]
+fn a_config_yjit_in_a_rescue_leaves_yjit_off() {
+    let overlay = app("7.1").write(
+        "config/initializers/yjit.rb",
+        "begin\n  nil\nrescue StandardError\n  Rails.application.config.yjit = true\nend\n",
+    );
+    assert_eq!(yjit_in(overlay, "test"), "yjit false");
+}
+

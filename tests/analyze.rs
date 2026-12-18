@@ -448,6 +448,8 @@ fn actions_without_db_calls_stay_pure() {
             layout: Default::default(),
             sibling_classes: Vec::new(),
             csp_header: false,
+            enclosing_nesting: Vec::new(),
+            scope_const_barriers: Vec::new(),
         });
         analyzer.analyze(&mut app);
         app.controllers[0].actions().next().unwrap().effects.clone()
@@ -782,6 +784,8 @@ fn analyze_action_body(body: roundhouse::expr::Expr) -> roundhouse::expr::Expr {
         layout: Default::default(),
         sibling_classes: Vec::new(),
         csp_header: false,
+        enclosing_nesting: Vec::new(),
+        scope_const_barriers: Vec::new(),
     });
     let mut analyzer = Analyzer::new(&app);
     analyzer.analyze(&mut app);
@@ -3889,7 +3893,9 @@ end
     let mut consts = Vec::new();
     collect_const_paths(&spliced.body, &mut consts);
     assert!(
-        consts.iter().any(|p| p == &["IntervalConcern", "TIME_INTERVALS"]),
+        // Rooted (`::IntervalConcern::TIME_INTERVALS`): the includer's own
+        // constant named like the module doesn't answer (#2614).
+        consts.iter().any(|p| p == &["", "IntervalConcern", "TIME_INTERVALS"]),
         "the module's own constant is qualified to it; got {consts:?}"
     );
     assert!(

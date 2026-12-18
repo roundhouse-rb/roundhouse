@@ -229,15 +229,22 @@ pub(in crate::analyze) fn register(
                 let id = ClassId(Symbol::from("ActionMailer::Base"));
                 if let Some(methods) = parsed.get(&id) {
                     let cls = classes.entry(id).or_default();
-                    for (m, ty) in methods.iter().filter(|(m, _)| m.as_str() == "default_params") {
+                    // What a mailer's own code (or a concern it includes) reads off itself: Rails' `message`, `mail`,
+                    // `params` and the delivery switches, which the runtime's Base answers.
+                    let own = ["default_params", "message", "mail", "attachments", "params", "action_name", "perform_deliveries", "perform_deliveries=", "raise_delivery_errors", "raise_delivery_errors="];
+                    let switches = parsed.get(&ClassId(Symbol::from("ActionMailer::DeliverySwitches")));
+                    for (m, ty) in methods.iter().chain(switches.into_iter().flatten()).filter(|(m, _)| own.contains(&m.as_str())) {
                         cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
                     }
                     // The mails `deliveries` holds: the runtime's `Message`, read as its signature says.
-                    let message = ClassId(Symbol::from("ActionMailer::Message"));
-                    if let Some(message_methods) = parsed.get(&message).cloned() {
-                        let mc = classes.entry(message).or_default();
-                        for (m, ty) in message_methods {
-                            mc.instance_methods.entry(m).or_insert(ty);
+                    // And what `mail.delivery_method` answers, whose `settings` the app's code changes.
+                    for name in ["ActionMailer::Message", "ActionMailer::DeliveryMethod", "ActionMailer::MailAttachments", "ActionMailer::MailAttachment"] {
+                        let id = ClassId(Symbol::from(name));
+                        if let Some(own_methods) = parsed.get(&id).cloned() {
+                            let mc = classes.entry(id).or_default();
+                            for (m, ty) in own_methods {
+                                mc.instance_methods.entry(m).or_insert(ty);
+                            }
                         }
                     }
                     let id = ClassId(Symbol::from("ActionMailer::Base"));
@@ -339,6 +346,8 @@ pub(in crate::analyze) fn register(
             ("multipart?", Ty::Bool),
             ("text_part", part.clone()),
             ("html_part", part),
+            ("message", Ty::Class { id: ClassId(Symbol::from("ActionMailer::Message")), args: vec![].into() }),
+            ("attachments", Ty::Class { id: ClassId(Symbol::from("ActionMailer::MailAttachments")), args: vec![].into() }),
         ] {
             delivery_cls.instance_methods.insert(Symbol::from(m), ty);
         }

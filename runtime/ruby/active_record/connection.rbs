@@ -132,6 +132,8 @@ module ActiveRecord
     def readonly!: () -> Base
     def _raise_readonly_record_error: () -> nil
     def assign_attributes: (Hash[String | Symbol, untyped] attributes) -> nil
+    def attributes=: (Hash[String | Symbol, untyped] attributes) -> nil
+    def _assign_attributes_hash: (Hash[String | Symbol, untyped] attributes) -> nil
     def _assign_mass_attribute: (String name, untyped value) -> nil
     def _unknown_mass_attribute: (String name) -> nil
     def read_attribute: (Symbol | String name) -> untyped
@@ -265,9 +267,10 @@ module ActiveRecord
     def self.reorder: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation
     def self.select: (*(String | Symbol) specs) -> Relation
     def self.sum: (String | Symbol expr) -> Float
+    def self.sum_integer: (String | Symbol expr) -> Integer
     def self.touch_all: (?Symbol? name) -> Integer
     def self.unscope: (?where: Symbol | String | Array[Symbol | String]?) -> Relation
-    def self.update_all: (Hash[Symbol, untyped] | String updates) -> Integer
+    def self.update_all: (Hash[Symbol, untyped] | String | Array[untyped] updates) -> Integer
     def self.with_recursive: (Hash[Symbol, Array[Relation]] ctes) -> Relation
     def self.without: (*untyped records) -> Relation
     def self.all: () -> Relation
@@ -335,7 +338,9 @@ module ActiveRecord
     def self._take_enlisted: (Integer from) -> Array[ActiveRecord::EnlistedRecord]?
     def self._commit_enlisted_from: (Integer from) -> nil
     def self._rollback_enlisted: (Integer from) -> nil
-    def _rolled_back: (Integer kind, bool run_callback, Object pass) -> Exception?
+    def self._kinds_of: (Array[ActiveRecord::EnlistedRecord] undone, Base record) -> Array[Integer]
+    def _rolled_back: (Array[Integer] kinds, bool run_callback) -> Exception?
+    def _restore_kinds: (Array[Integer] kinds) -> nil
     def _restore_after_rollback: (Integer kind) -> nil
     # Ruby-family overrides of base.rb's dirty-tracking stubs.
     def __track_saved_changes: (bool was_new) -> void
@@ -346,6 +351,8 @@ module ActiveRecord
     def _take_unchanged_attributes: (Base row) -> Base
     def _columns_to_write: () -> Array[String]
     def attribute_was: (String name) -> untyped
+    def attribute_change: (Symbol | String name) -> untyped
+    def attribute_before_last_save: (Symbol | String name) -> untyped
     def changed_attributes: () -> Hash[String, untyped]
     def attribute_will_change!: (Symbol | String name) -> nil
     def clear_attribute_change: (String name) -> nil

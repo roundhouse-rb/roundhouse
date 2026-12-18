@@ -5,6 +5,9 @@
 //! stamp writes the discovered signature onto the helper `MethodDef`
 //! so the emitted RBS carries it.
 
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
 use roundhouse::analyze::Analyzer;
 use roundhouse::dialect::View;
 use roundhouse::expr::{Expr, ExprNode, Literal};
@@ -360,4 +363,588 @@ fn a_singleton_only_helper_does_not_erase_framework_instance_typing() {
                 if method.as_str() == "div" && recv_ty == &Ty::Str
         )), "a singleton definition must not turn String#div into a gradual escape");
     }
+}
+
+#[test]
+fn array_of_arrays_multi_param_block_auto_splats_element_type() {
+    use roundhouse::analyze::{diagnose, Analyzer};
+    use roundhouse::diagnostic::Severity;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    let model = r#"
+class GroupSummary
+  def initialize(label)
+    @label = label
+  end
+
+  def label
+    @label.to_s
+  end
+end
+"#;
+    let controller = r#"
+class ReportsController < ActionController::Base
+  def show
+    pairs = [[GroupSummary.new("A"), [1, 2]], [GroupSummary.new("B"), [3]]]
+    @labels = pairs.map { |group, _rows| group.label }
+    @sizes = pairs.map { |pair| pair.length }
+    @strict_lens = [[1, 2]].map(&->(pair, *unused) { pair.length })
+    @missing_slot = [[1]].map { |_a, b| b }
+    @mixed_slot = [[1], [2, 3]].map { |_a, b| b }
+    @nil_row = [[1, "ok"], nil].map { |a, b| [a, b] }
+  end
+end
+"#;
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/models/group_summary.rb", model),
+        ("app/controllers/reports_controller.rb", controller),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "pairs.map {{ |group, rows| group.label }} and strict lambdas must analyze cleanly: {errors:?}"
+    );
+    let show = app
+        .controllers
+        .iter()
+        .find(|c| c.name.0.as_str() == "ReportsController")
+        .and_then(|c| c.actions().find(|a| a.name.as_str() == "show"))
+        .expect("ReportsController#show");
+    let mut ivar_tys = std::collections::HashMap::new();
+    fn collect_ivars(expr: &roundhouse::expr::Expr, out: &mut std::collections::HashMap<String, Option<roundhouse::ty::Ty>>) {
+        if let roundhouse::expr::ExprNode::Assign { target: roundhouse::expr::LValue::Ivar { name }, value } = &*expr.node {
+            out.insert(name.as_str().to_string(), value.ty.clone());
+        }
+        expr.node.for_each_child(&mut |c| collect_ivars(c, out));
+    }
+    collect_ivars(&show.body, &mut ivar_tys);
+    use roundhouse::ty::Ty;
+    assert_eq!(
+        ivar_tys.get("strict_lens"),
+        Some(&Some(Ty::Array { elem: std::sync::Arc::new(Ty::Int) })),
+        "strict lambda with rest param must keep whole inner Array: {ivar_tys:#?}"
+    );
+    assert_eq!(
+        ivar_tys.get("missing_slot"),
+        Some(&Some(Ty::Array { elem: std::sync::Arc::new(Ty::Nil) })),
+        "[[1]].map {{ |_a, b| b }} must infer Array[Nil]: {ivar_tys:#?}"
+    );
+    assert_eq!(
+        ivar_tys.get("mixed_slot"),
+        Some(&Some(Ty::Array {
+            elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        })),
+        "[[1], [2, 3]].map {{ |_a, b| b }} must infer Array[Int | Nil]: {ivar_tys:#?}"
+    );
+}
+
+#[test]
+fn tuple_element_multi_param_block_binds_each_positional_slot() {
+    use roundhouse::analyze::diagnose;
+    use roundhouse::diagnostic::Severity;
+    use std::sync::Arc;
+
+    let app = analyzed_app(&[
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        (
+            "app/helpers/tuple_helper.rb",
+            r#"
+module TupleHelper
+  def first_slot
+    { "a" => 1 }.to_a.map { |k, _v| k }
+  end
+
+  def second_slot
+    { "a" => 1 }.to_a.map { |_k, v| v }
+  end
+
+  def extra_slot
+    { "a" => 1 }.to_a.map { |_k, _v, extra| extra }
+  end
+
+  def nilable_first_slot
+    [{ "a" => 1 }.first].map { |k, _v| k }
+  end
+
+  def nilable_second_slot
+    [{ "a" => 1 }.first].map { |_k, v| v }
+  end
+end
+"#,
+        ),
+    ]);
+
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(errors.is_empty(), "unexpected diagnostics for Tuple block destructuring: {errors:?}");
+
+    assert_eq!(
+        returns(&app, "TupleHelper", "first_slot", false),
+        Some(Ty::Array { elem: Arc::new(Ty::Str) }),
+    );
+    assert_eq!(
+        returns(&app, "TupleHelper", "second_slot", false),
+        Some(Ty::Array { elem: Arc::new(Ty::Int) }),
+    );
+    assert_eq!(
+        returns(&app, "TupleHelper", "extra_slot", false),
+        Some(Ty::Array { elem: Arc::new(Ty::Nil) }),
+    );
+    assert_eq!(
+        returns(&app, "TupleHelper", "nilable_first_slot", false),
+        Some(Ty::Array {
+            elem: Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+        }),
+    );
+    assert_eq!(
+        returns(&app, "TupleHelper", "nilable_second_slot", false),
+        Some(Ty::Array {
+            elem: Arc::new(Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        }),
+    );
+}
+
+#[test]
+fn partial_locals_shadow_view_helpers_even_when_untyped() {
+    use roundhouse::analyze::{diagnose, Analyzer};
+    use roundhouse::diagnostic::Severity;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let controller = r#"
+class InboxController < ActionController::Base
+  def show
+    @alerts = untyped_source
+    @changes = untyped_source
+    @decision = untyped_source
+  end
+
+  private
+
+  def untyped_source
+    JSON.parse("[]")
+  end
+end
+"#;
+    let show = r#"<%= render "inbox/pane", alerts: @alerts, changes: @changes, request: @decision %>"#;
+    let pane = r#"
+<% alerts.each do |alert| %><%= render "inbox/loop_alert", alert: alert %><% end %>
+<% changes.each do |notice| %><%= render "inbox/loop_change", notice: notice %><% end %>
+<%= render "inbox/decision", request: request %>
+"#;
+    let loop_alert = r#"<%= alert.loop_title %>"#;
+    let loop_change = r#"<%# locals: (notice:) -%><%= notice.loop_title %>"#;
+    let decision = r#"<%= request.question %>"#;
+
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/controllers/inbox_controller.rb", controller),
+        ("app/views/inbox/show.html.erb", show),
+        ("app/views/inbox/_pane.html.erb", pane),
+        ("app/views/inbox/_loop_alert.html.erb", loop_alert),
+        ("app/views/inbox/_loop_change.html.erb", loop_change),
+        ("app/views/inbox/_decision.html.erb", decision),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "partial locals named alert/notice/request must shadow ActionView helpers: {errors:?}"
+    );
+}
+
+#[test]
+fn attachable_partial_with_strict_local_keeps_framework_class_type() {
+    use roundhouse::analyze::Analyzer;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let schema = r#"
+ActiveRecord::Schema.define do
+  create_table :users do |t|
+    t.string :name
+  end
+end
+"#;
+    let user = r#"
+class User < ActiveRecord::Base
+  include ActionText::Attachable
+
+  def to_attachable_partial_path
+    "users/mention"
+  end
+
+  def badge_code
+    42
+  end
+end
+"#;
+    let mention = r#"<%# locals: (user:, notice: nil) -%><%= user.badge_code %>"#;
+
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", schema),
+        ("app/models/user.rb", user),
+        ("app/views/users/_mention.html.erb", mention),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+
+    let view = app
+        .views
+        .iter()
+        .find(|v| v.name.as_str() == "users/_mention")
+        .expect("users/_mention view");
+    fn find_badge_call_ty(e: &Expr) -> Option<Ty> {
+        if let ExprNode::Send { method, .. } = &*e.node
+            && method.as_str() == "badge_code"
+        {
+            return e.ty.clone();
+        }
+        let mut found = None;
+        e.node.for_each_child(&mut |c| {
+            if found.is_none() {
+                found = find_badge_call_ty(c);
+            }
+        });
+        found
+    }
+    assert_eq!(
+        find_badge_call_ty(&view.body),
+        Some(Ty::Int),
+        "strict local `user:` on attachable partial must receive Class(User) framework binding before Untyped fallback"
+    );
+}
+
+#[test]
+fn concrete_helper_partial_observation_replaces_nested_untyped_seed_but_preserves_concrete_view() {
+    use roundhouse::analyze::Analyzer;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let schema = r#"
+ActiveRecord::Schema.define do
+  create_table :links do |t|
+    t.string :url
+  end
+end
+"#;
+    let link_model = "class Link < ActiveRecord::Base\nend\n";
+    let helper = r#"
+module BadgeHelper
+  def render_badge
+    render "shared/badge", link: "https://example.com", count: "ignored_by_concrete_view"
+  end
+end
+"#;
+    let wrapper = r#"<%= render "shared/badge", link: JSON.parse("{}"), count: 7 %>"#;
+    let badge = r#"<%# locals: (link:, count: 0) -%><%= link %><%= count %>"#;
+    let show = r#"<%= render "shared/wrapper" %><%= render_badge %>"#;
+
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", schema),
+        ("app/models/link.rb", link_model),
+        ("app/helpers/badge_helper.rb", helper),
+        ("app/views/pages/show.html.erb", show),
+        ("app/views/shared/_wrapper.html.erb", wrapper),
+        ("app/views/shared/_badge.html.erb", badge),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+
+    let badge_locals = app
+        .partial_local_types
+        .get(&Symbol::from("shared/_badge"))
+        .expect("shared/_badge partial_local_types");
+    assert_eq!(
+        badge_locals.get(&Symbol::from("link")),
+        Some(&Ty::Str),
+        "concrete helper observation `Str` must replace nested `Untyped` seed: {badge_locals:?}"
+    );
+    assert_eq!(
+        badge_locals.get(&Symbol::from("count")),
+        Some(&Ty::Int),
+        "concrete view observation `Int` must be preserved over helper observation: {badge_locals:?}"
+    );
+}
+
+#[test]
+fn chained_ivar_and_local_assignment_binds_both() {
+    use roundhouse::analyze::{diagnose, Analyzer};
+    use roundhouse::diagnostic::Severity;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let model = r#"
+class BoardInbox
+  def self.build
+    new
+  end
+
+  def items
+    ["a", "b"]
+  end
+end
+"#;
+    let controller = r#"
+class InboxController < ActionController::Base
+  def show
+    @inbox = inbox = BoardInbox.build
+    @items = inbox.items
+    @first = @items.first
+    if params[:extra]
+      @alt = alt = BoardInbox.build
+      @alt_items = alt.items
+    end
+  end
+end
+"#;
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/models/board_inbox.rb", model),
+        ("app/controllers/inbox_controller.rb", controller),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "chained `@inbox = inbox = BoardInbox.build` must bind local `inbox` as well as `@inbox`: {errors:?}"
+    );
+}
+
+#[test]
+fn chained_class_object_assignment_preserves_class_side_dispatch() {
+    use roundhouse::analyze::{diagnose, Analyzer};
+    use roundhouse::diagnostic::Severity;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let widget = r#"
+class Widget
+  def self.pick
+    "picked"
+  end
+
+  def pick
+    42
+  end
+end
+"#;
+    let probe = r#"
+class WidgetProbe
+  def check
+    @klass = klass = Widget
+    from_class = klass.pick + "!"
+    @inst = inst = Widget.new
+    from_inst = inst.pick + 1
+    [from_class, from_inst]
+  end
+end
+"#;
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/models/widget.rb", widget),
+        ("app/models/widget_probe.rb", probe),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+    let errors: Vec<_> = diagnose(&app)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "chained `@klass = klass = Widget` must preserve class-object dispatch and keep instance path separate: {errors:?}"
+    );
+}
+
+#[test]
+fn branch_join_flow_accounts_for_writes_inside_attr_assignment_receiver() {
+    use roundhouse::analyze::Analyzer;
+    use roundhouse::ingest::ingest_app_from_tree;
+    use roundhouse::ty::Ty;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let code = r#"
+class Holder
+  attr_accessor :attr
+end
+
+class FlowProbe
+  def check(c, pair)
+    x = 0
+    if c
+      x = 1
+      (x = Holder.new).attr, *rest = pair
+    end
+    x
+  end
+end
+"#;
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/models/flow_probe.rb", code),
+    ]
+    .into_iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let mut analyzer = Analyzer::for_source(&app);
+    analyzer.analyze(&mut app);
+    let cls = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "FlowProbe")
+        .unwrap();
+    let method = cls.methods.iter().find(|m| m.name.as_str() == "check").unwrap();
+    assert_ne!(
+        method.body.ty.as_ref(),
+        Some(&Ty::Int),
+        "write `(x = Holder.new).attr` inside branch must prevent exporting bare Int for `x`: {:?}",
+        method.body.ty
+    );
+}
+
+#[test]
+fn chained_assignment_bindings_and_post_conditional_flow_run_under_cruby() {
+    let model = r#"
+class BoardInbox
+  def self.build(label)
+    new(label)
+  end
+
+  def initialize(label)
+    @label = label
+  end
+
+  def items
+    [@label, "b"]
+  end
+end
+
+class Widget
+  def self.pick
+    "picked"
+  end
+
+  def pick
+    42
+  end
+end
+"#;
+    let controller = r#"
+class InboxController < ActionController::API
+  def show
+    @inbox = inbox = BoardInbox.build("main")
+    @items = inbox.items
+    if params[:extra].present?
+      @alt = alt = BoardInbox.build("alt")
+    end
+    after_items = alt ? alt.items : []
+    @klass = klass = Widget
+    picked_class = klass.pick + "!"
+    @inst = inst = Widget.new
+    picked_inst = inst.pick + 1
+    render json: {
+      items: @items,
+      after_items: after_items,
+      picked_class: picked_class,
+      picked_inst: picked_inst,
+    }
+  end
+end
+"#;
+    let routes = "Rails.application.routes.draw do\n  get \"/inbox\", to: \"inbox#show\"\nend\n";
+
+    emit_and_run::empty_app()
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::API\nend\n",
+        )
+        .write("app/models/board_inbox.rb", model)
+        .write("app/controllers/inbox_controller.rb", controller)
+        .write("config/routes.rb", routes)
+        .run_ruby(
+            r#"
+require "json"
+def get_inbox(query)
+  status, _h, body = Main.run_rack({
+    "REQUEST_METHOD" => "GET",
+    "PATH_INFO" => "/inbox",
+    "QUERY_STRING" => query,
+    "rack.input" => StringIO.new(""),
+  })
+  raise "expected 200, got #{status}: #{body.join}" unless status == 200
+  JSON.parse(body.join)
+end
+
+plain = get_inbox("")
+raise "plain: #{plain.inspect}" unless plain == {
+  "items" => ["main", "b"],
+  "after_items" => [],
+  "picked_class" => "picked!",
+  "picked_inst" => 43,
+}
+
+extra = get_inbox("extra=1")
+raise "extra: #{extra.inspect}" unless extra == {
+  "items" => ["main", "b"],
+  "after_items" => ["alt", "b"],
+  "picked_class" => "picked!",
+  "picked_inst" => 43,
+}
+"#,
+        )
+        .assert_passes();
 }

@@ -384,6 +384,20 @@ resource is an empty one, the model's validation usually refuses it, and
 the request answers 422 where Rails says 400. The capability is
 `FormatBreadth::raises_param_missing` (`src/lower/controller/body.rs`).
 
+### Dynamic and non-literal `params.expect` filters stay unlowered
+
+Strong-params lowering recognizes literal `params.expect(resource: [...])`
+filters whose trailing nested hash uses literal scalar lists (`tags: []`),
+nested symbol hashes (`settings: [:theme]`), empty deep hashes (`prefs: {}`),
+or record lists (`items: [[:name]]`), as well as the bare-Symbol shorthand
+(`params.expect(article: :title)`) and the flat double-array form
+(`params.expect(items: [[:name, { labels: [] }]])`). Dynamic filter
+expressions (for example `dynamic: KEYS`), whole-resource empty hashes
+(`params.expect(article: {})`), and nested double-array filters inside
+`expect(items: [[...]])` are not lowered and remain `@params.expect(...)`;
+source type analysis intentionally keeps their diagnostics until runtime
+lowering exists for those shapes.
+
 ### Spinel `Date` is Spinel's `date` package
 
 The Spinel target loads Spinel's own `date` package (`require "date"`):
@@ -1964,7 +1978,8 @@ evaluate, at run time) gets no wrapper, and each call to its
 
 - **Durability requires a durable adapter.** By default the payloads
   sit in a process-local Array. Nothing is retried (`retry_on` is
-  inert), nothing is scheduled (`set(wait:)` is dropped), and nothing
+  inert), a job scheduled with a literal `set(wait:)` or
+  `set(wait_until:)` waits in process for its time (below), and nothing
   survives a restart. An app whose `ApplicationJob` sets
   `self.queue_adapter = :sidekiq` (or `config.active_job.queue_adapter
   = :sidekiq`) pushes each payload to Redis instead, in Sidekiq 8's
@@ -2078,6 +2093,74 @@ evaluate, at run time) gets no wrapper, and each call to its
   closure behavior. No new serializers are supplied here.
 - **One queue in process.** `queue_name` is recorded, but every entry
   drains in arrival order. Under `:sidekiq` it names the Redis queue.
+- **Scheduled jobs wait in process.** Under every adapter but `:inline`
+  and `:sidekiq` (whose push writes Redis's `schedule`, above), a literal
+  `set(wait:)` or `set(wait_until:)` before `perform_later` folds to
+  `perform_later_with(at, queue, …)`, which enqueues through
+  `ActiveJob.enqueue_at_on` (and, for a payload job, through
+  `enqueue_payload_at_on`, held to COMMIT as any payload is). A job that is due goes on
+  the queue at once; a later one waits in `ActiveJob::SCHEDULED` as a
+  release (a Proc that enqueues it the way it would have gone, closure
+  or payload, and so onto solid_queue's tables under its SQL runner)
+  until a drain releases it (`promote_due`): the Spinel server's job
+  loop each poll, the CRuby drain thread when it wakes for the soonest
+  one. A job held for COMMIT keeps its time. A scheduled job does not
+  survive a restart, including under solid_queue's SQL runner, where
+  it reaches the tables only when due. Clearing a queue
+  (`SolidQueue::Queue#clear`) clears the jobs waiting for it too, on the
+  in-process stand-in; under the SQL runner the gem's own `clear` reads
+  only the tables, so a job still waiting in process for its time
+  survives it and runs when due. A
+  release that raises is reported and dropped, as a job that raises is.
+  Only the Ruby family drains a queue: on the other targets the job runs
+  inline at once, and the wait is ledgered as dropped. `self.class.set(...)` in a job's
+  own method names the job when nothing subclasses it. The test
+  adapter (an `ActiveJob::TestCase`, or `queue_adapter = :test`) holds
+  a scheduled job with its time (`ActiveJob::HELD_AT`, and the
+  append-only `HOLD_LOG_AT` the assertion reads):
+  `assert_enqueued_with(at:)` matches one its block enqueued within a
+  second, as Rails does, and `perform_enqueued_jobs` runs it whatever
+  its time.
+- **Recurring tasks run in process.** Solid Queue's
+  `config/recurring.yml` is read as its scheduler reads it: the section
+  for `Rails.env` when the file has one, else the whole file, every
+  entry with a `schedule:` a task. Ingest synthesizes
+  `Rails::Application#start_recurring_tasks`
+  (`ingest::recurring_schedule`), a branch per section, each task an
+  `ActiveJob.recur(every, offset, -> { Job.perform_later(args) })`
+  (with `.set(queue:)` for a `queue:`, and
+  `SolidQueue::RecurringJob.perform_later(command)` for a `command:` when
+  the app carries Solid Queue's source). The servers call it once they
+  drain jobs: the Spinel server after starting `Main.job_loop`, CRuby's
+  config.ru after `drain_in_background!`. A task waits with the
+  scheduled jobs, on no queue, and each time it is due schedules its
+  next time and then enqueues its job: a job that raises doesn't end the
+  task, and a drain that comes late fires it once, skipping the times it
+  missed, as Solid Queue's scheduler does. It fires on the multiples of its period
+  from the epoch, as the cron line Fugit makes of the schedule does,
+  so only the schedules whose cron line fires evenly in any whole-hour
+  time zone are run: `every N seconds` and `every N minutes` with N
+  dividing 60 (`every second`, `every minute`), `every hour` and
+  `every hour at minute M`. Under several processes it fires in one:
+  the Spinel parent, whose job loop thread its prefork children do not
+  inherit; under CRuby the process that loaded config.ru when it
+  serves alone, and in a clustered Puma or under Falcon the one worker
+  that takes a lock file at boot (config/puma.rb, falcon.rb; config.ru
+  leaves them to it under `ROUNDHOUSE_RECURRING=0`), so its jobs drain
+  and broadcast as any worker's do; the others retry every five
+  seconds (`ActiveJob.claim_recurring_tasks`), so when it exits a
+  surviving or replacement worker takes over.
+  The Spinel parent's job loop runs while it waits on its children only
+  when the process has more than one OS worker (the default on a
+  multi-core host): under `SPINEL_WORKERS=1 --workers N` the tasks do
+  not fire until the children exit. `lower::recurring_tasks` ledgers, as warnings,
+  every task not run: another schedule, a `command:` without
+  `SolidQueue::RecurringJob`, `args:` holding a Hash or a list, a file
+  with ERB, all of them under `:sidekiq` (no Solid Queue scheduler) or
+  on a target with no queue drain; and a `priority:`, which is not
+  modeled. Like a scheduled job, a recurring task's next time does not
+  survive a restart; it is computed again at boot, so a firing due while
+  the server was down is skipped, as Solid Queue skips it.
 - **The test adapter keeps closures.** `assert_enqueued_with` still
   checks the job and not its arguments (above).
 - **`enqueue_after_transaction_commit`** is honored for payload jobs
@@ -3800,13 +3883,38 @@ With that, the rest of the app compiles. Integration tests of the emitted
 harness call the router directly, so the middleware is not in their path
 on either tree; Rails' integration tests go through it.
 
+### Request admission on Spinel
+
+The threaded, fiber-scheduled and blocking Tep servers call
+`RequestHooks.admit` for hooks [registered for admission](../guide/spinel.md)
+after the parser and `body_refusal` accept the headers, even on a bodyless
+request. The header read may already have buffered body or pipeline bytes.
+The first refusal closes the connection without draining or dispatching
+either request. An invalid status or a raised `StandardError` or
+`ScriptError` goes through Tep’s error logger and answers 500.
+
+On acceptance Tep reads the body, then checks the cache. A hit uses the
+cached response and skips the database lease and all later hooks. On a miss
+Tep takes the lease and runs `request_begin` until a hook answers or the
+list ends. If none answers, the outermost app middleware (`insert_before 0`),
+when present, wraps `Main.dispatch_app`. It sets the request ID before gem
+middleware and routing, and restores the session there unless
+`Main.static_asset?` matches. On a normal return, `request_end` runs in
+reverse for the hooks begun. Tep releases the lease before storing a
+cacheable response.
+
+Only admission needs an early request ID. Dispatch reuses it unless Tep’s
+parsed `X-Request-Id` value changed. A controller may still replace it. A
+refusal, or an outermost middleware that answers before dispatch, gets no
+automatic ID or runtime header.
+
 ### rack-mini-profiler: the panel, request, SQL and render timings on Spinel, nothing on CRuby
 
 On the Spinel tree the gem is a package, `runtime/gems/rack_mini_profiler/`
 (registered by `src/gems/rack_mini_profiler.rs`, shipped when
 `Gemfile.lock` pins the gem). It ports the gem 4.0.0's middleware over
 the framework's gem-agnostic request hooks (`runtime/spinel/request_hooks.rb`,
-run by `Main.dispatch` outside everything else, where the Railtie inserts
+run by `Main.dispatch` inside the database lease, where the Railtie inserts
 the middleware) and vendors the gem's `includes.js`, `includes.css` and
 `vendor.js`. Its Railtie's production setup applies (`:allow_authorized`,
 the file store under `tmp/miniprofiler`), and the app's literal

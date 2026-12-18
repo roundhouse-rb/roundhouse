@@ -49,5 +49,17 @@ module ActionView
         "#{url_encode(name)}=#{url_encode(value.to_s)}"
       end
     end
+
+    def self.button_to_param_entry(name, position, value)
+      param_val = if value.nil?
+        nil
+      elsif value.respond_to?(:to_param)
+        value.to_param
+      else
+        ActiveSupport.to_param(value)
+      end
+      value_attr = param_val.nil? ? "" : %( value="#{button_to_attr_escape(param_val.to_s)}")
+      "#{name.split("\u0000").join}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
+    end
   end
 end

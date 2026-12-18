@@ -175,26 +175,30 @@ fn parent_for(spec_type: Option<&str>) -> ClassId {
 /// rspec-rails' `infer_spec_type_from_file_location!`: the type a spec
 /// gets from the folder under `spec/` it sits in.
 fn inferred_type(file: &str) -> Option<&'static str> {
-    let path = std::path::Path::new(file);
-    let parts: Vec<String> = path.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    let dir = parts.iter().rposition(|p| p == "spec").and_then(|i| parts.get(i + 1))?;
-    Some(match dir.as_str() {
-        "models" => "model",
-        "requests" | "integration" | "api" => "request",
-        "controllers" => "controller",
-        "helpers" => "helper",
-        "mailers" => "mailer",
-        "routing" => "routing",
-        "views" => "view",
-        "features" => "feature",
-        "system" => "system",
-        "jobs" => "job",
-        "channels" => "channel",
-        "mailboxes" => "mailbox",
-        "generators" => "generator",
-        _ => return None,
-    })
+    let path = file.replace('\\', "/");
+    // Not the first `spec/<dir>/` in the path: each mapping's `||=` runs in DIRECTORY_MAPPINGS' order (rspec-rails
+    // 8.0.2), so `spec/requests/x/spec/models/` is a model spec, and its pattern is an unanchored match.
+    DIRECTORY_MAPPINGS
+        .iter()
+        .find(|(_, dirs)| dirs.iter().any(|dir| path.contains(&format!("spec/{dir}/"))))
+        .map(|(ty, _)| *ty)
 }
+
+const DIRECTORY_MAPPINGS: [(&str, &[&str]); 13] = [
+    ("channel", &["channels"]),
+    ("controller", &["controllers"]),
+    ("generator", &["generator"]),
+    ("helper", &["helpers"]),
+    ("job", &["jobs"]),
+    ("mailer", &["mailers"]),
+    ("model", &["models"]),
+    ("request", &["requests", "integration", "api"]),
+    ("routing", &["routing"]),
+    ("view", &["views"]),
+    ("feature", &["features"]),
+    ("system", &["system"]),
+    ("mailbox", &["mailboxes"]),
+];
 
 /// What the expectation reader needs besides the expression.
 struct Ctx<'a> {
@@ -612,16 +616,11 @@ impl Reader<'_> {
         let mut included: Vec<LibraryClass> = Vec::new();
         for depth in 0..chain.len() {
             let at = chain[..=depth].iter().rev().find_map(|f| f.spec_type.clone()).or_else(|| file_type.clone());
-            let mut here: Vec<LibraryClass> = self
-                .config
-                .includes
-                .iter()
-                .filter(|(f, _)| f.applies_to(at.as_deref()))
-                .filter_map(|(_, name)| self.config.support_modules.iter().find(|lc| &lc.name == name).cloned())
-                .filter(|lc| !included.iter().any(|i| i.name == lc.name))
-                .collect();
             // Ruby's lookup order: a module the inner group includes, and of those the one included last, answers first.
-            here.reverse();
+            let mut here: Vec<LibraryClass> = Vec::new();
+            for (_, name) in self.config.includes.iter().filter(|(f, _)| f.applies_to(at.as_deref())) {
+                here = include_ancestors(here, &included, support_ancestors(&self.config.support_modules, name));
+            }
             here.append(&mut included);
             included = here;
         }
@@ -736,6 +735,7 @@ impl Reader<'_> {
             helpers,
             constants: Vec::new(),
             includes: Vec::new(),
+            prepends: Vec::new(),
             unharnessed: None,
         };
         // `config.include` modules, then the helper files' own `def`s
@@ -1242,6 +1242,65 @@ fn metadata_filter(metadata: &[&Node<'_>]) -> Option<TypeFilter> {
     Some(filter)
 }
 
+/// Every opening of a support module, in load order, as one: not only the first, as Ruby's reopening adds the
+/// later methods and a later definition of a name replaces the earlier.
+/// Ruby's `include`: the included module's ancestors not already in the chain (or in `outer`) go in front of it.
+fn include_ancestors(chain: Vec<LibraryClass>, outer: &[LibraryClass], ancestors: Vec<LibraryClass>) -> Vec<LibraryClass> {
+    let mut front: Vec<LibraryClass> =
+        ancestors.into_iter().filter(|lc| !chain.iter().chain(outer).any(|c| c.name == lc.name)).collect();
+    front.extend(chain);
+    front
+}
+
+/// A support module's ancestors among the support modules: itself, then what its `include`s insert, as Ruby orders
+/// them (`include B; include C` with both including X gives C, B, X).
+fn support_ancestors(modules: &[LibraryClass], name: &ClassId) -> Vec<LibraryClass> {
+    type Done = HashMap<ClassId, Vec<LibraryClass>>;
+    // A list cut short at a cycle is not kept: from another start the cut module would belong in it.
+    fn walk(modules: &[LibraryClass], name: &ClassId, visiting: &mut Vec<ClassId>, done: &mut Done) -> (Vec<LibraryClass>, bool) {
+        if let Some(found) = done.get(name) {
+            return (found.clone(), false);
+        }
+        if visiting.contains(name) {
+            return (Vec::new(), true);
+        }
+        let Some(lc) = merged_support_module(modules, name) else { return (Vec::new(), false) };
+        visiting.push(name.clone());
+        let mut chain = Vec::new();
+        let mut cut = false;
+        for inc in &lc.includes {
+            let (ancestors, inner_cut) = walk(modules, inc, visiting, done);
+            cut |= inner_cut;
+            chain = include_ancestors(chain, &[], ancestors);
+        }
+        visiting.pop();
+        let mut out = vec![lc];
+        out.extend(chain.into_iter().filter(|c| c.name != *name));
+        if !cut {
+            done.insert(name.clone(), out.clone());
+        }
+        (out, cut)
+    }
+    walk(modules, name, &mut Vec::new(), &mut HashMap::default()).0
+}
+
+fn merged_support_module(modules: &[LibraryClass], name: &ClassId) -> Option<LibraryClass> {
+    let mut openings = modules.iter().filter(|lc| &lc.name == name);
+    let mut merged = openings.next()?.clone();
+    for later in openings {
+        for method in &later.methods {
+            merged.methods.retain(|m| !(m.name == method.name && m.receiver == method.receiver));
+            merged.methods.push(method.clone());
+        }
+        for (constant, value) in &later.constants {
+            merged.constants.retain(|(c, _)| c != constant);
+            merged.constants.push((constant.clone(), value.clone()));
+        }
+        merged.includes.extend(later.includes.iter().filter(|i| !merged.includes.contains(i)).cloned().collect::<Vec<_>>());
+    }
+    Some(merged)
+}
+
 fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default().trim()
 }
@@ -1383,27 +1442,23 @@ fn teardown_method(hooks: Vec<Expr>, owner: &ClassId) -> MethodDef {
     for (i, hook) in hooks.into_iter().rev().enumerate() {
         // Only the outermost is the method body's own `ensure`: a nested one needs its `begin`/`end`.
         let implicit = i + 1 == count;
-        // In a block of its own (`tap { … }`, self unchanged): a hook's locals are not another's, as each RSpec hook is its own block.
+        // In a lambda of its own, called (`-> { … }.call`, self unchanged): a hook's locals are not another's, as each
+        // RSpec hook is its own block. Not `tap { … }`: a group's `def tap` or `let(:tap)` would take the call and skip it.
+        let lambda = Expr::new(
+            syn,
+            ExprNode::Lambda {
+                params: Vec::new(),
+                rest_param: None,
+                extra_params: Vec::new(),
+                block_param: None,
+                block_locals: Vec::new(),
+                body: hook,
+                block_style: crate::expr::BlockStyle::Brace,
+            },
+        );
         let scoped = Expr::new(
             syn,
-            ExprNode::Send {
-                recv: None,
-                method: Symbol::from("tap"),
-                args: Vec::new(),
-                block: Some(Expr::new(
-                    syn,
-                    ExprNode::Lambda {
-                        params: Vec::new(),
-                        rest_param: None,
-                        extra_params: Vec::new(),
-                        block_param: None,
-                        block_locals: Vec::new(),
-                        body: hook,
-                        block_style: crate::expr::BlockStyle::Brace,
-                    },
-                )),
-                parenthesized: false,
-            },
+            ExprNode::Send { recv: Some(lambda), method: Symbol::from("call"), args: Vec::new(), block: None, parenthesized: false },
         );
         body = Expr::new(
             syn,
@@ -1793,6 +1848,9 @@ fn mocha_argument(arg: Expr) -> Result<Expr, String> {
                 name if !is_argument_matcher(name) => return Ok(arg),
                 other => return Err(format!("the argument matcher `{other}`")),
             };
+            if rename != "anything" && args.iter().any(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Str { .. } })) {
+                return Err(format!("a String operand to `{method}` (rspec's matcher raises TypeError on it)"));
+            }
             let args = args.clone();
             Ok(send(None, rename, args, arg.span))
         }
@@ -1863,8 +1921,8 @@ fn is_bare_call(expr: &Expr, name: &str) -> bool {
 ///   names (`:success` / `:successful`, `:redirect`, `:missing` /
 ///   `:not_found`, `:error` / `:server_error`), any other Symbol through
 ///   the status code table. A status held in a variable goes to
-///   `assert_response` too (if it holds `:redirect`, Rails' 3xx range
-///   answers); in `not_to` it is refused;
+///   `assert_response` too, except a held `:redirect`, which takes the
+///   five redirect codes as the literal does; in `not_to` it is refused;
 /// - `redirect_to(x)` is `assert_redirected_to(x)`, which rspec-rails
 ///   delegates to;
 /// - `be_<predicate>` for the status predicates of
@@ -1928,7 +1986,20 @@ fn response_matcher(span: Span, matcher: &Expr, positive: bool, ctx: &Ctx<'_>) -
                     ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "server_error" => {
                         return Ok(Some(assert_response(sym("error"))));
                     }
-                    _ => return Ok(Some(assert_response(expected.clone()))),
+                    ExprNode::Lit { .. } => return Ok(Some(assert_response(expected.clone()))),
+                    // A status held in a variable: rspec-rails' `:redirect` is the five redirect codes where Rails'
+                    // `assert_response` takes the 3xx range, so a held `:redirect` is tested as the literal is.
+                    // Read once: the expression is the matcher's one argument, evaluated once by rspec-rails.
+                    _ => {
+                        let bound = format!("__rspec_status_{}", span.start);
+                        let held_redirect = send(Some(var(&bound, span)), "==", vec![sym("redirect")], span);
+                        let test = Expr::new(span, ExprNode::If {
+                            cond: held_redirect,
+                            then_branch: check(one_of(&[301, 302, 303, 307, 308])),
+                            else_branch: assert_response(var(&bound, span)),
+                        });
+                        return Ok(Some(Expr::new(span, ExprNode::Seq { exprs: vec![assign_var(&bound, expected.clone(), span), test] })));
+                    }
                 }
             }
             match &*expected.node {
@@ -1955,6 +2026,10 @@ fn response_matcher(span: Span, matcher: &Expr, positive: bool, ctx: &Ctx<'_>) -
             let [expected] = args.as_slice() else {
                 return Err("`redirect_to` without exactly one argument".into());
             };
+            // Not compared as its text: rspec-rails matches a Regexp against the Location, which the harness does not.
+            if matches!(&*expected.node, ExprNode::Lit { value: Literal::Regex { .. } }) {
+                return Err("`redirect_to` with a Regexp".into());
+            }
             send(None, "assert_redirected_to", vec![expected.clone()], span)
         }
         _ if args.is_empty() => {
@@ -1985,7 +2060,9 @@ fn response_matcher(span: Span, matcher: &Expr, positive: bool, ctx: &Ctx<'_>) -
                 "request_timeout" => one_of(&[408]),
                 "precondition_failed" => one_of(&[412]),
                 "unprocessable" => one_of(&[422]),
-                "empty" => one_of(&[201, 204, 304]),
+                // Not a status test: Rack's `empty?` is on `Rack::Response` and reads the body, which Rails' response does not
+                // answer through `Rack::Response::Helpers`.
+                "empty" => return Err("`be_empty` on a request spec's `response`".into()),
                 _ => return Ok(None),
             };
             check(cond)
@@ -2527,6 +2604,17 @@ end
         assert!(err.to_string().contains("contain_exactly"), "{err}");
     }
 
+    #[test]
+    fn a_string_class_operand_is_refused() {
+        for m in ["instance_of", "an_instance_of", "kind_of"] {
+            let src = format!("describe Article do\n  it \"x\" do\n    allow(Article).to receive(:find).with({m}(\"Integer\"))\n  end\nend\n");
+            let err = ingest_spec_files(src.as_bytes(), "/app/spec/models/article_spec.rb").unwrap_err();
+            assert!(err.to_string().contains("a String operand"), "{err}");
+            let ok = src.replace("(\"Integer\")", "(Integer)");
+            assert!(ingest_spec_files(ok.as_bytes(), "/app/spec/models/article_spec.rb").is_ok(), "{ok}");
+        }
+    }
+
     fn body_of(src: &str) -> String {
         let tms = ingest(src);
         format!("{:?}", tms[0].tests[0].body)
@@ -2628,7 +2716,7 @@ end
         let mut at = &teardown.body;
         while let ExprNode::BeginRescue { body, ensure: Some(ensure), .. } = &*at.node {
             let inner = match &*body.node {
-                ExprNode::Send { method, block: Some(b), .. } if method.as_str() == "tap" => match &*b.node {
+                ExprNode::Send { method, recv: Some(r), .. } if method.as_str() == "call" => match &*r.node {
                     ExprNode::Lambda { body, .. } => body,
                     _ => body,
                 },
@@ -2695,10 +2783,10 @@ end
     }
 
     fn sends(e: &Expr) -> Vec<String> {
-        // One hook's body: its own block (`tap { … }`, each `after` hook in its own `ensure`), then a single call.
-        if let ExprNode::Send { method, block: Some(b), .. } = &*e.node
-            && method.as_str() == "tap"
-            && let ExprNode::Lambda { body, .. } = &*b.node
+        // One hook's body: its own lambda (`-> { … }.call`, each `after` hook in its own `ensure`), then a single call.
+        if let ExprNode::Send { method, recv: Some(r), .. } = &*e.node
+            && method.as_str() == "call"
+            && let ExprNode::Lambda { body, .. } = &*r.node
         {
             return sends(body);
         }
@@ -2717,6 +2805,37 @@ end
 
     // `config.before` hooks run ahead of the groups' own, filtered by
     // type; a hook filtered by other metadata reaches no supported example.
+    #[test]
+    fn a_nested_spec_directory_keeps_the_inferred_type() {
+        assert_eq!(super::inferred_type("spec/requests/admin/spec/articles_spec.rb"), Some("request"));
+        assert_eq!(super::inferred_type("spec/models/article_spec.rb"), Some("model"));
+        assert_eq!(super::inferred_type("spec/lib/thing_spec.rb"), None);
+        assert_eq!(super::inferred_type("spec/requests/outer/spec/models/article_spec.rb"), Some("model"));
+        assert_eq!(super::inferred_type("spec/models/outer/spec/channels/x_spec.rb"), Some("channel"));
+    }
+
+    // `include B; include C`, both including X: Ruby's ancestors are A, C, B, X.
+    #[test]
+    fn support_ancestors_follow_ruby_s_include_order() {
+        let src = "module X\n  def label\n    \"X\"\n  end\nend\nmodule B\n  include X\nend\nmodule C\n  include X\nend\nmodule A\n  include B\n  include C\nend\n";
+        let modules = crate::ingest::library_class::ingest_library_classes(src.as_bytes(), "spec/support/a.rb").unwrap();
+        let names: Vec<String> =
+            super::support_ancestors(&modules, &ClassId(Symbol::from("A"))).iter().map(|lc| lc.name.0.as_str().to_string()).collect();
+        assert_eq!(names, ["A", "C", "B", "X"]);
+    }
+
+    #[test]
+    fn a_shared_support_module_is_walked_once() {
+        let mut src = String::from("module M0\n  def m0\n    0\n  end\nend\nmodule M1\n  include M0\nend\n");
+        for i in 2..60 {
+            src.push_str(&format!("module M{i}\n  include M{}\n  include M{}\nend\n", i - 1, i - 2));
+        }
+        let modules = crate::ingest::library_class::ingest_library_classes(src.as_bytes(), "spec/support/m.rb").unwrap();
+        let names: Vec<String> =
+            super::support_ancestors(&modules, &ClassId(Symbol::from("M59"))).iter().map(|lc| lc.name.0.as_str().to_string()).collect();
+        assert_eq!(names, (0..60).rev().map(|i| format!("M{i}")).collect::<Vec<_>>());
+    }
+
     #[test]
     fn helper_hooks_apply_by_inferred_type() {
         let config = config(RAILS_HELPER, SUPPORT).expect("config");
@@ -2883,6 +3002,17 @@ end
         assert!(body.contains("assert_redirected_to") && body.contains("articles_path"), "{body}");
         let err = request_body("expect(response).not_to redirect_to(articles_path)").unwrap_err();
         assert!(err.contains("not_to redirect_to"), "{err}");
+        // A held `:redirect` takes the five codes, as the literal does; Rails' 3xx range would also take a 304.
+        let body = request_body("status = :redirect\n    expect(response).to have_http_status(status)").unwrap();
+        assert!(body.contains("307") && body.contains("308") && body.contains("assert_response"), "{body}");
+        // Its expression is read once, then tested.
+        let body = request_body("expect(response).to have_http_status(next_status)").unwrap();
+        assert_eq!(body.matches("next_status").count(), 1, "{body}");
+        // Not read as statuses: `be_empty` (Rack's reads the body) and a Regexp `redirect_to` (matched against the Location).
+        let err = request_body("expect(response).to be_empty").unwrap_err();
+        assert!(err.contains("be_empty"), "{err}");
+        let err = request_body("expect(response).to redirect_to(/articles/)").unwrap_err();
+        assert!(err.contains("Regexp"), "{err}");
     }
 
     // Only a request spec's own `response` is the session's.

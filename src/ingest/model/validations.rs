@@ -548,8 +548,15 @@ const BUILT_IN_VALIDATORS: &[&str] =
 /// message renders (`%{count}` on numericality's "is not a number"). A
 /// Symbol (an i18n key), a Proc, or an interpolated Ruby String stays the
 /// gap.
-fn push_message(value: &Node<'_>, kind: &str, counted: bool, slot: &mut Option<String>, gaps: &mut Vec<String>) {
-    let Some(text) = string_value(value) else {
+fn push_message(
+    value: &Node<'_>,
+    kind: &str,
+    counted: bool,
+    class_consts: &super::ClassConsts,
+    slot: &mut Option<String>,
+    gaps: &mut Vec<String>,
+) {
+    let Some(text) = class_consts.string_expr(value) else {
         gaps.push(format!("{kind}: message"));
         return;
     };
@@ -706,7 +713,7 @@ pub(super) fn and_guard(a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {
 /// allow_blank:, if:, unless: }`. `conditions:` (a relation callable) and
 /// `message:` stay gaps. A model with a `default_scope` lowers too: the
 /// check queries `Model.unscoped`, as Rails' UniquenessValidator does.
-fn parse_uniqueness(value: &Node<'_>, file: &str, _class_consts: &super::ClassConsts) -> RuleParse {
+fn parse_uniqueness(value: &Node<'_>, file: &str, class_consts: &super::ClassConsts) -> RuleParse {
     use crate::dialect::ValidationRule;
     let rule = |scope, case_sensitive, allow_nil, allow_blank| ValidationRule::Uniqueness {
         scope,
@@ -775,7 +782,7 @@ fn parse_uniqueness(value: &Node<'_>, file: &str, _class_consts: &super::ClassCo
             },
             "if" => push_condition(&child, file, &mut built.if_cond, "if", &mut gaps),
             "unless" => push_condition(&child, file, &mut built.unless_cond, "unless", &mut gaps),
-            "message" => push_message(&child, "uniqueness", false, &mut built.message, &mut built.message_gaps),
+            "message" => push_message(&child, "uniqueness", false, class_consts, &mut built.message, &mut built.message_gaps),
             other => gaps.push(format!("uniqueness: {other}")),
         }
     }
@@ -1041,10 +1048,10 @@ fn parse_of_options<'a>(
 fn parse_validator(key: &str, value: &Node<'_>, file: &str, class_consts: &super::ClassConsts) -> RuleParse {
     use crate::dialect::ValidationRule;
     let mut parsed = match key {
-        "presence" => parse_bool_or_hash(value, ValidationRule::Presence, "presence", file),
-        "absence" => parse_bool_or_hash(value, ValidationRule::Absence, "absence", file),
-        "confirmation" => parse_confirmation(value, file),
-        "acceptance" => parse_acceptance(value, file),
+        "presence" => parse_bool_or_hash(value, ValidationRule::Presence, "presence", file, class_consts),
+        "absence" => parse_bool_or_hash(value, ValidationRule::Absence, "absence", file, class_consts),
+        "confirmation" => parse_confirmation(value, file, class_consts),
+        "acceptance" => parse_acceptance(value, file, class_consts),
         "length" => parse_length_rule(value, file, class_consts),
         "numericality" => parse_numericality(value, file, class_consts),
         "inclusion" => parse_set(value, file, false, class_consts),
@@ -1075,7 +1082,7 @@ fn parse_validator(key: &str, value: &Node<'_>, file: &str, class_consts: &super
 /// default and an unset `allow_nil:` stays `None` (read as `true`). An
 /// `accept:` value is a literal String, Integer or Boolean, or an Array of
 /// them; anything else stays the gap.
-fn parse_acceptance(value: &Node<'_>, file: &str) -> RuleParse {
+fn parse_acceptance(value: &Node<'_>, file: &str, class_consts: &super::ClassConsts) -> RuleParse {
     use crate::dialect::ValidationRule;
     let default_accept = || vec![Literal::Str { value: "1".to_string() }, Literal::Bool { value: true }];
     match super::super::util::bool_value(value) {
@@ -1121,7 +1128,7 @@ fn parse_acceptance(value: &Node<'_>, file: &str) -> RuleParse {
             },
             "if" => push_condition(&child, file, &mut built.if_cond, "if", &mut gaps),
             "unless" => push_condition(&child, file, &mut built.unless_cond, "unless", &mut gaps),
-            "message" => push_message(&child, "acceptance", false, &mut built.message, &mut built.message_gaps),
+            "message" => push_message(&child, "acceptance", false, class_consts, &mut built.message, &mut built.message_gaps),
             other => gaps.push(format!("acceptance: {other}")),
         }
     }
@@ -1145,7 +1152,7 @@ fn acceptance_values(node: &Node<'_>) -> Option<Vec<Literal>> {
 }
 
 /// `presence: true`, `presence: false`, or `presence: { if: :live? }`.
-fn parse_confirmation(value: &Node<'_>, file: &str) -> RuleParse {
+fn parse_confirmation(value: &Node<'_>, file: &str, class_consts: &super::ClassConsts) -> RuleParse {
     let mut case_sensitive = None;
     for el in hash_elements(value).iter().flat_map(|e| e.iter()) {
         let Some(assoc) = el.as_assoc_node() else { continue };
@@ -1156,7 +1163,13 @@ fn parse_confirmation(value: &Node<'_>, file: &str) -> RuleParse {
             }
         }
     }
-    parse_bool_or_hash(value, crate::dialect::ValidationRule::Confirmation { case_sensitive }, "confirmation", file)
+    parse_bool_or_hash(
+        value,
+        crate::dialect::ValidationRule::Confirmation { case_sensitive },
+        "confirmation",
+        file,
+        class_consts,
+    )
 }
 
 fn parse_bool_or_hash(
@@ -1164,6 +1177,7 @@ fn parse_bool_or_hash(
     rule: crate::dialect::ValidationRule,
     name: &str,
     file: &str,
+    class_consts: &super::ClassConsts,
 ) -> RuleParse {
     match super::super::util::bool_value(value) {
         Some(true) => return RuleParse::Rule(BuiltRule::bare(rule)),
@@ -1201,7 +1215,7 @@ fn parse_bool_or_hash(
                 Some(false) => built.own_allow_nil = true,
                 _ => gaps.push("allow_nil".to_string()),
             },
-            "message" => push_message(&child, name, false, &mut built.message, &mut built.message_gaps),
+            "message" => push_message(&child, name, false, class_consts, &mut built.message, &mut built.message_gaps),
             "allow_blank" | "strict" | "except_on" => gaps.push(format!("{name}: {key}")),
             // Not a gap: Rails' presence and absence validators read no other key (lobsters' `presence: { with: true }`)
             _ => {}
@@ -1363,7 +1377,7 @@ fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassC
                 Some(flag) => allow_blank = Some(flag),
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, "numericality", false, &mut built.message, &mut built.message_gaps),
+            "message" => push_message(&child, "numericality", false, class_consts, &mut built.message, &mut built.message_gaps),
             other if NUMERICALITY_OPTIONS.contains(&other) => gaps.push(format!("numericality: {other}")),
             other => ignored_validator_option("numericality", other, NUMERICALITY_OPTIONS, &assoc, file),
         }
@@ -1442,7 +1456,7 @@ fn parse_set(value: &Node<'_>, file: &str, exclusion: bool, class_consts: &super
                 }
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, label, false, &mut built.message, &mut built.message_gaps),
+            "message" => push_message(&child, label, false, class_consts, &mut built.message, &mut built.message_gaps),
             other => gaps.push(format!("{label}: {other}")),
         }
     }
@@ -1640,7 +1654,7 @@ fn parse_format(value: &Node<'_>, file: &str, class_consts: &super::ClassConsts)
                 Some(flag) => allow_blank = Some(flag),
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, "format", false, &mut built.message, &mut built.message_gaps),
+            "message" => push_message(&child, "format", false, class_consts, &mut built.message, &mut built.message_gaps),
             other => gaps.push(format!("format: {other}")),
         }
     }
@@ -1826,7 +1840,7 @@ fn parse_length_rule(value: &ruby_prism::Node<'_>, file: &str, class_consts: &su
                 Some(flag) => allow_nil = Some(flag),
                 None => gaps.push("length: allow_nil".to_string()),
             },
-            "message" => match string_value(&child) {
+            "message" => match class_consts.string_expr(&child) {
                 Some(text) => message = Some(text),
                 None => built.message_gaps.push("length: message".to_string()),
             },
@@ -1890,20 +1904,7 @@ fn bound_value(node: &Node<'_>, class_consts: &super::ClassConsts) -> Option<f64
 /// with `Range#inspect`, which shows `1.0..3.0` where an Integer range
 /// shows `1..3`.
 fn bound_range(node: &Node<'_>, class_consts: &super::ClassConsts) -> Option<crate::dialect::InclusionRange> {
-    if let Some(paren) = node.as_parentheses_node() {
-        let body = paren.body()?;
-        let stmts = body.as_statements_node()?;
-        let parts: Vec<Node<'_>> = stmts.body().iter().collect();
-        let [only] = parts.as_slice() else { return None };
-        return bound_range(only, class_consts);
-    }
-    let range = node.as_range_node()?;
-    let end = |node: Node<'_>| class_consts.int_expr(&node).and_then(|_| bound_value(&node, class_consts));
-    Some(crate::dialect::InclusionRange {
-        begin: end(range.left()?)?,
-        end: end(range.right()?)?,
-        exclusive: range.is_exclude_end(),
-    })
+    class_consts.range(node)
 }
 
 fn number_value(node: &Node<'_>) -> Option<f64> {
@@ -1949,11 +1950,14 @@ fn inclusion_values(node: &Node<'_>, class_consts: &super::ClassConsts) -> Optio
     if let Some(inner) = super::single_parenthesized(node) {
         return inclusion_values(&inner, class_consts);
     }
-    // A list constant of the class (`in: MODES`, `MODES = %w[a b].freeze`),
-    // or of another owner (`in: Fasp::DATA_CATEGORIES`).
+    // A list, range, or hash constant of the class (`in: MODES`, `MODES = %w[a b].freeze`),
+    // or of another owner (`in: Fasp::DATA_CATEGORIES`, `in: CaseQueue::SAMPLE_RANGE`).
     if node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() || node.as_call_node().is_some() {
         if let Some(list) = class_consts.list(node) {
             return Some(InclusionSpec::List(list));
+        }
+        if let Some(range) = class_consts.range(node) {
+            return Some(InclusionSpec::Range(range));
         }
         // A Hash constant: Rails asks `NAME.include?(value)`, which is
         // `key?`. That compares with `eql?`, so a numeric key does not
@@ -1965,15 +1969,8 @@ fn inclusion_values(node: &Node<'_>, class_consts: &super::ClassConsts) -> Optio
         }
         return Some(InclusionSpec::List(keys));
     }
-    if let Some(array) = node.as_array_node() {
-        let mut out = Vec::new();
-        for element in array.elements().iter() {
-            out.push(
-                literal_atom(&element)
-                    .or_else(|| super::super::util::duration_seconds(&element).map(|value| Literal::Int { value }))?,
-            );
-        }
-        return Some(InclusionSpec::List(out));
+    if node.as_array_node().is_some() {
+        return class_consts.list(node).map(InclusionSpec::List);
     }
     let range = node.as_range_node()?;
     let left = number_value(&range.left()?)?;

@@ -3511,7 +3511,6 @@ build	i:sym-hash-nested(i)#to_s+
 build	i:sym-hash-nested(i)#unless-cond
 build	i:sym-hash-nested(i)#||=
 refused	i:yield-self(i)#and
-dropped	i:yield-self(i)#block
 refused	i:yield-self(i)#case
 refused	i:yield-self(i)#cond
 refused	i:yield-self(i)#each-acc

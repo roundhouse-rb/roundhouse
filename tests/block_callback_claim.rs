@@ -59,11 +59,15 @@ fn reports_unlowered(messages: &[String]) -> bool {
     messages.iter().any(|m| m.contains("in the body of `Article` is not modelled"))
 }
 
-/// `if:` is an option the block form does not lower; the callback used to
-/// count as claimed and vanish with no hook and no report.
+/// `if:` on a block callback now lowers cleanly, while an unknown option
+/// still reports instead of vanishing.
 #[test]
-fn a_block_callback_with_an_if_option_reports_instead_of_vanishing() {
+fn a_block_callback_with_an_if_option_lowers_and_unknown_option_reports() {
     let (messages, hooked) = lower_with("if", "  before_save(if: :title?) { self.body = \"x\" }");
+    assert!(hooked, "before_save(if: :title?) should lower: {messages:#?}");
+    assert!(!reports_unlowered(&messages), "{messages:#?}");
+
+    let (messages, hooked) = lower_with("unknown-opt", "  before_save(unknown_option: :title?) { self.body = \"x\" }");
     assert!(!hooked);
     assert!(reports_unlowered(&messages), "{messages:#?}");
 }

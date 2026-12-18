@@ -357,8 +357,29 @@ impl ParamsSpec {
             self.lookup_methods.contains(&Symbol::from(*method)))
     }
 
+    /// `as_json` / `to_json` on this list: Rails answers the permitted
+    /// keys the request provided, which the value map holds (the
+    /// record's `to_h` has every permitted scalar, provided or not, and
+    /// no nested key). A list the value map cannot serve keeps the
+    /// record's `as_json`, so this is no value lookup. Only the ruby
+    /// family (Spinel included) switches: Go cannot emit the value
+    /// map's assignment, so other targets keep the record.
+    fn json_demand(&self) -> bool {
+        self.ruby_values && ["as_json", "to_json"].iter().any(|method|
+            self.lookup_methods.contains(&Symbol::from(*method)))
+    }
+
     pub(crate) fn scalar_lookup(&self) -> bool {
-        self.value_demand() && !self.lookup_blocked && self.file_fields.is_empty() && self.file_array_fields.is_empty()
+        (self.value_demand() || self.json_demand()) && self.lookup_allowed()
+    }
+
+    /// [`Self::scalar_lookup`] on value lookups alone, JSON demand aside.
+    fn value_lookup(&self) -> bool {
+        self.value_demand() && self.lookup_allowed()
+    }
+
+    fn lookup_allowed(&self) -> bool {
+        !self.lookup_blocked && self.file_fields.is_empty() && self.file_array_fields.is_empty()
     }
 
     pub(crate) fn value_map(&self) -> bool {
@@ -656,7 +677,7 @@ fn collect_specs_impl(controllers: &[Controller], report: bool) -> ParamsSpecs {
             collect_from_expr(&action.body, &c.name, &mut index, &mut specs, report);
         }
     }
-    assign_class_ids(&mut specs);
+    assign_class_ids(&mut specs, &mixed_in_names(controllers));
     let mut specs = ParamsSpecs { specs, ..Default::default() };
     scan_create_demand(controllers, &mut specs);
     scan_lookup_demand(controllers, &mut specs);
@@ -670,7 +691,13 @@ pub(crate) fn lower_value_reads(app: &mut crate::app::App) {
     for controller in &mut app.controllers {
         let helpers: Vec<_> = controller.actions().cloned().collect();
         for action in controller.actions_mut() {
-            action.body = rewrite_nested_lookups(&action.body, &helpers, &specs);
+            // `as_json` only on a list a lookup already gives its value
+            // map (these specs carry no JSON demand, so that is what
+            // `scalar_lookup` answers here): the analyzer must not meet
+            // `as_json` on the params class. `to_json` waits for the
+            // controller lowering, whose helper set leaves out a helper
+            // a subclass overrides.
+            action.body = rewrite_nested_lookups_with(&action.body, &helpers, &helpers, &specs, false);
         }
     }
 }
@@ -680,6 +707,23 @@ fn params_write(expr: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
         ExprNode::Assign { target: LValue::Index { recv, index }, value } => Some((recv, index, value)),
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
             if method.as_str() == "[]=" && args.len() == 2 => Some((recv, &args[0], &args[1])),
+        _ => None,
+    }
+}
+
+/// The receiver `expr` writes into: an index or attribute assignment,
+/// or a mutating call (`merge!`, `delete`, a setter).
+fn mutated_receiver(expr: &Expr) -> Option<&Expr> {
+    if let Some((recv, _, _)) = params_write(expr) {
+        return Some(recv);
+    }
+    match &*expr.node {
+        ExprNode::Assign { target: LValue::Attr { recv, .. } | LValue::Index { recv, .. }, .. }
+        | ExprNode::OpAssign { target: LValue::Attr { recv, .. } | LValue::Index { recv, .. }, .. } => Some(recv),
+        ExprNode::Send { recv: Some(recv), method, .. }
+            if matches!(method.as_str(), "merge!" | "reverse_merge!" | "delete")
+                || (method.as_str().ends_with('=')
+                    && !matches!(method.as_str(), "==" | "===" | "!=" | "<=" | ">=")) => Some(recv),
         _ => None,
     }
 }
@@ -774,11 +818,30 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
         let actions: Vec<_> = controller.actions().cloned().collect();
         let helpers: BTreeMap<Symbol, ClassId> = helper_spec_map(&actions, specs).into_iter()
             .map(|(name, spec)| (name, spec.class_id.clone())).collect();
+        let json_helpers = json_helpers_of(controller, controllers, &actions, specs);
+        // The write lowering reads the `<x>_params` helpers the controller
+        // inherits as well as its own: a write into an inherited helper's
+        // value keeps that list a record, which has the writers.
+        let inherited = super::inherited_params_helpers(controller, controllers);
+        let write_helpers: BTreeMap<Symbol, ClassId> = helper_spec_map(inherited.iter().chain(&actions), specs)
+            .into_iter().map(|(name, spec)| (name, spec.class_id.clone())).collect();
         for action in actions {
             let sources = super::params_sources::ParamsSources::new(
                 &action.body, helpers.clone(), specs,
             );
+            let json_sources = super::params_sources::ParamsSources::new(
+                &action.body, json_helpers.clone(), specs,
+            );
+            let write_sources = super::params_sources::ParamsSources::new(
+                &action.body, write_helpers.clone(), specs,
+            );
             walk_all(&action.body, &mut |expr| {
+                if let Some(recv) = mutated_receiver(expr)
+                    && sources.class(recv, specs).is_none()
+                    && let Some(class) = write_sources.class(recv, specs)
+                {
+                    blocked.push(class);
+                }
                 if let Some((recv, key, value)) = params_write(expr) {
                     let class = sources.class(recv, specs);
                     if let (Some(class), Some(key), Some(ty)) = (class, literal_key(key), written_ty(value)) {
@@ -842,6 +905,12 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node else {
                     return;
                 };
+                if matches!(method.as_str(), "as_json" | "to_json") && args.is_empty() && block.is_none() {
+                    if let Some(class) = json_receiver_class(recv, &json_sources, specs) {
+                        calls.push((class, method.clone()));
+                    }
+                    return;
+                }
                 let class = sources.class(recv, specs).or_else(|| {
                     match_reverse_merge(expr).or_else(|| match_permit_call_full(expr))
                         .and_then(|(resource, fields, _)| {
@@ -940,9 +1009,13 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
         // exactly the one that has to be counted.
         let helper_classes: BTreeMap<Symbol, ClassId> =
             helpers.iter().map(|(n, s)| (n.clone(), s.class_id.clone())).collect();
+        let json_helpers = json_helpers_of(c, controllers, &actions, specs_ro);
         for action in &actions {
             let sources = super::params_sources::ParamsSources::new(
                 &action.body, helper_classes.clone(), specs_ro,
+            );
+            let json_sources = super::params_sources::ParamsSources::new(
+                &action.body, json_helpers.clone(), specs_ro,
             );
             walk_all(&action.body, &mut |e| {
                 if let ExprNode::Assign { .. } = &*e.node {
@@ -974,9 +1047,15 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     }
                     return;
                 }
-                // `<params-source>.as_json`: Rails' `Parameters#as_json`.
-                if method.as_str() == "as_json" && args.is_empty() {
-                    if let Some(class) = sources.class(recv, specs_ro) {
+                // `<params-source>.as_json`: Rails' `Parameters#as_json`;
+                // `to_json` encodes it.
+                // A receiver the JSON helper set leaves out keeps the
+                // `as_json` it had before JSON demand.
+                if matches!(method.as_str(), "as_json" | "to_json") && args.is_empty() {
+                    let class = json_receiver_class(recv, &json_sources, specs_ro).or_else(|| {
+                        (method.as_str() == "as_json").then(|| sources.class(recv, specs_ro)).flatten()
+                    });
+                    if let Some(class) = class {
                         as_json.push(class);
                     }
                     return;
@@ -1259,7 +1338,33 @@ fn warn_nested_keys(resource: &Symbol, nested: &[Symbol], controller: &ClassId, 
 /// controller's name as a prefix: `Accounts::BotsController` →
 /// `AccountsBotsUserParams`. If no controller is named for the resource,
 /// every list is qualified and the model keeps its untyped `update`.
-fn assign_class_ids(specs: &mut [ParamsSpec]) {
+/// The modules the controllers `include` / `extend` / `prepend`, by
+/// their written name: constants the app defines, which a synthesized
+/// params class must not take (auction-rails' `AuctionParams` concern
+/// holds the `auction` form's field list, the name `<Resource>Params`
+/// gives that resource's class). Only mixins: lowering names its own
+/// params classes in action bodies, never in a mixin.
+fn mixed_in_names(controllers: &[Controller]) -> crate::det::HashSet<ClassId> {
+    let mut out = crate::det::HashSet::default();
+    for c in controllers {
+        for item in &c.body {
+            let crate::dialect::ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            if !matches!(method.as_str(), "include" | "extend" | "prepend") {
+                continue;
+            }
+            for arg in args {
+                if let ExprNode::Const { path } = &*arg.node {
+                    let name = path.iter().map(Symbol::as_str).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+                    out.insert(ClassId(Symbol::from(name)));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn assign_class_ids(specs: &mut [ParamsSpec], reserved: &crate::det::HashSet<ClassId>) {
     let mut by_resource: BTreeMap<Symbol, Vec<usize>> = BTreeMap::new();
     for (i, spec) in specs.iter().enumerate() {
         by_resource.entry(spec.resource.clone()).or_default().push(i);
@@ -1288,7 +1393,9 @@ fn assign_class_ids(specs: &mut [ParamsSpec]) {
     // Backstop: one controller declaring two different lists for the
     // same resource would qualify to the same name. Rare enough that a
     // positional suffix is a better answer than another naming rule.
-    let mut taken: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+    // An app's own mixin holds its name, as a second list of one
+    // controller does: the class takes the next suffix.
+    let mut taken: crate::det::HashSet<ClassId> = reserved.clone();
     for spec in specs.iter_mut() {
         if taken.insert(spec.class_id.clone()) {
             continue;
@@ -1368,6 +1475,12 @@ pub fn model_assign_name(spec: &ParamsSpec) -> Symbol {
 /// walk: it also reaches a permit in a condition, pattern, rescue list,
 /// loop or lambda, which the helper does not return.
 pub fn first_permit_in(body: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<String>)> {
+    returned_permits(body)?.into_iter().next()
+}
+
+/// Every permit list `body` can return, or None when one of its
+/// returned values is not a permit.
+fn returned_permits(body: &Expr) -> Option<Vec<(Symbol, Vec<Symbol>, Vec<String>)>> {
     let mut returned = Vec::new();
     for_each_outside_lambdas(body, &mut |e| {
         if let ExprNode::Return { value } = &*e.node {
@@ -1377,7 +1490,7 @@ pub fn first_permit_in(body: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<String>)
     returned.push(body);
     let mut permits = Vec::new();
     let only_permits = returned.into_iter().all(|value| collect_returned_permits(value, body, &mut Vec::new(), &mut permits));
-    if only_permits { permits.into_iter().next() } else { None }
+    if only_permits { Some(permits) } else { None }
 }
 
 /// Push the permit list of each value `expr` can evaluate to, or answer
@@ -1707,21 +1820,133 @@ where
     out
 }
 
-pub(super) fn rewrite_nested_lookups(body: &Expr, helpers: &[crate::dialect::Action], specs: &ParamsSpecs) -> Expr {
+/// Every helper whose returned values are all one permit list, under
+/// any name (`def new_attrs; params.require(:widget).permit(...); end`):
+/// the receivers an `as_json` / `to_json` call resolves through. Every
+/// other params rewrite keeps [`helper_spec_map`]'s `_params` naming.
+fn json_helper_classes<'b, I>(actions: I, specs: &ParamsSpecs) -> BTreeMap<Symbol, ClassId>
+where
+    I: IntoIterator<Item = &'b crate::dialect::Action>,
+{
+    actions.into_iter().filter_map(|a| {
+        // One list on every path: a helper that branches between two
+        // lists answers either class, so neither is its class.
+        let permits = returned_permits(&a.body)?;
+        let (first, rest) = permits.split_first()?;
+        if rest.iter().any(|other| other != first) { return None; }
+        let (resource, fields, nested) = first;
+        let spec = specs.find(resource, fields, nested)?;
+        Some((a.name.clone(), spec.class_id.clone()))
+    }).collect()
+}
+
+/// [`json_helper_classes`] over the helpers `controller`'s call sites are
+/// rewritten with: its own, and the `<x>_params` helpers it inherits and
+/// does not define itself. An override that returns no permit list is
+/// no params class here, whatever its parent's helper returns, and a
+/// helper a subclass overrides is none either: the subclass's version
+/// answers the call in an inherited action, and its own body may build
+/// the record with its writers.
+fn json_helpers_of(
+    controller: &Controller,
+    all: &[Controller],
+    actions: &[crate::dialect::Action],
+    specs: &ParamsSpecs,
+) -> BTreeMap<Symbol, ClassId> {
+    let inherited: Vec<_> = super::inherited_params_helpers(controller, all).into_iter()
+        .filter(|a| !actions.iter().any(|own| own.name == a.name))
+        .collect();
+    let mut out = json_helper_classes(&inherited, specs);
+    out.extend(json_helper_classes(actions, specs));
+    let overridden = super::descendant_method_names(controller, all);
+    out.retain(|name, _| !overridden.contains(name));
+    out
+}
+
+/// The params class an `as_json` / `to_json` receiver holds, read off
+/// `json_sources`: provenance built over the JSON helper set (see
+/// [`json_helper_classes`]), so a local bound to such a helper's value
+/// counts as well as the bare call.
+fn json_receiver_class(
+    recv: &Expr,
+    json_sources: &super::params_sources::ParamsSources,
+    specs: &ParamsSpecs,
+) -> Option<ClassId> {
+    json_sources.class(recv, specs)
+}
+
+/// `json_helpers` are the helpers an `as_json` / `to_json` receiver
+/// resolves through: `helpers` without an inherited helper the
+/// controller overrides (see [`json_helpers_of`]).
+pub(super) fn rewrite_nested_lookups(
+    body: &Expr,
+    helpers: &[crate::dialect::Action],
+    json_helpers: &[crate::dialect::Action],
+    specs: &ParamsSpecs,
+) -> Expr {
+    rewrite_nested_lookups_with(body, helpers, json_helpers, specs, true)
+}
+
+fn rewrite_nested_lookups_with(
+    body: &Expr,
+    helpers: &[crate::dialect::Action],
+    json_helpers: &[crate::dialect::Action],
+    specs: &ParamsSpecs,
+    json: bool,
+) -> Expr {
+    let json_helpers = json_helper_classes(json_helpers, specs);
     let helpers = helper_spec_map(helpers, specs).into_iter()
         .map(|(name, spec)| (name, spec.class_id.clone())).collect();
     let sources = super::params_sources::ParamsSources::new(body, helpers, specs);
+    let json_sources = super::params_sources::ParamsSources::new(body, json_helpers, specs);
     map_expr(body, &|expr| {
         let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else {
             return None;
         };
-        if method.as_str() == "as_json" && args.is_empty() {
-            let class = sources.class(recv, specs)?;
-            if !specs.by_class(&class)?.scalar_lookup() { return None; }
-            return Some(with_ty(Expr::new(expr.span, ExprNode::Send {
-                recv: Some(recv.clone()), method: Symbol::from("to_h"),
+        // Rails' `Parameters#as_json`: the provided permitted keys,
+        // String-keyed, nested permits as Hashes and Arrays. The value
+        // map is that Hash; a record keeps its own `as_json`.
+        // `to_json` is the JSON of it, the core_ext `to_json` of a Hash.
+        if matches!(method.as_str(), "as_json" | "to_json") && args.is_empty() {
+            let Some(class) = json_receiver_class(recv, &json_sources, specs) else {
+                // A receiver only the full helper set gives a class (an
+                // override that returns no permit list): `as_json` reads
+                // the value map when a value lookup already gives it one,
+                // as before JSON demand; `to_json` stays as written.
+                let class = sources.class(recv, specs)?;
+                if method.as_str() != "as_json" || !specs.by_class(&class)?.value_lookup() { return None; }
+                return Some(with_ty(Expr::new(expr.span, ExprNode::Send {
+                    recv: Some(recv.clone()), method: Symbol::from("to_h"),
+                    args: vec![], block: None, parenthesized: true,
+                }), params_hash_ty()));
+            };
+            // The early value-read pass (`json` false) rewrites only
+            // `as_json`, as before JSON demand. It runs before the
+            // controller lowering leaves out a helper a subclass
+            // overrides, so a `to_json` it encoded through this class
+            // would reach the subclass's override in an inherited
+            // action; the controller lowering encodes it instead.
+            if !json && method.as_str() == "to_json" { return None; }
+            let value_map = specs.by_class(&class)?.scalar_lookup();
+            if !json && !value_map { return None; }
+            if method.as_str() == "as_json" && !value_map { return None; }
+            let (reader, hash_ty) = if value_map {
+                ("to_h", params_hash_ty())
+            } else {
+                ("as_json", Ty::Hash { key: Ty::Str.into(), value: Ty::Str.into() })
+            };
+            let hash = with_ty(Expr::new(expr.span, ExprNode::Send {
+                recv: Some(recv.clone()), method: Symbol::from(reader),
                 args: vec![], block: None, parenthesized: true,
-            }), params_hash_ty()));
+            }), hash_ty);
+            if method.as_str() == "as_json" { return Some(hash); }
+            // The app-level `to_json` lowering has run by now: encode here.
+            let mut encoded = with_ty(Expr::new(expr.span, ExprNode::Send {
+                recv: Some(hash), method: Symbol::from("to_json"),
+                args: vec![], block: None, parenthesized: false,
+            }), Ty::Str);
+            crate::lower::to_json::rewrite_node_now(&mut encoded);
+            return Some(encoded);
         }
         if method.as_str() != "[]" || args.len() != 1 || !sources.nested(recv, specs) {
             return None;
@@ -3576,6 +3801,104 @@ pub(crate) fn permitted_field_tys(
         permitted_fields.insert(spec.class_id.clone(), set);
     }
     permitted_fields
+}
+
+/// The scalar fields of every params class that keeps its value map (a
+/// value lookup, or `as_json` / `to_json`, on it), whose `[]` read
+/// answers the request's value as given, or nil when the request left
+/// it out. [`permitted_field_tys`] leaves these classes out, since a
+/// reader answers `""` for an absent key where Rails answers nil.
+pub(crate) fn value_map_scalar_fields(
+    specs: &ParamsSpecs,
+) -> crate::det::HashMap<ClassId, crate::det::HashSet<String>> {
+    specs.iter()
+        .filter(|spec| spec.value_map())
+        .map(|spec| {
+            let fields = spec.scalar_fields().into_iter()
+                .filter(|f| !spec.file_fields.contains(f))
+                .map(|f| f.as_str().to_string())
+                .collect();
+            (spec.class_id.clone(), fields)
+        })
+        .collect()
+}
+
+/// A String inflection with no argument on a value map's `[]` read of a
+/// scalar field (`widget_params[:status].humanize`) reads it through the class's
+/// `__rh_string_receiver`, a `String`, so the inflection grounds on it
+/// (`ActiveSupport.humanize(WidgetParams.__rh_string_receiver(...))`) as
+/// it does on the record form's typed reader. The value is the request's
+/// as given: a String passes, and nil (the key left out) or another
+/// scalar (an Integer from a JSON body) raises NoMethodError, as the
+/// method called on it does in Rails.
+pub(crate) fn guard_value_map_string_receivers_in_place(
+    expr: &mut Expr,
+    fields: &crate::det::HashMap<ClassId, crate::det::HashSet<String>>,
+) -> bool {
+    if fields.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    guard_value_map_string_receivers(expr, fields, &mut changed);
+    changed
+}
+
+fn guard_value_map_string_receivers(
+    expr: &mut Expr,
+    fields: &crate::det::HashMap<ClassId, crate::det::HashSet<String>>,
+    changed: &mut bool,
+) {
+    expr.node.for_each_child_mut(&mut |child| guard_value_map_string_receivers(child, fields, changed));
+    if !crate::lower::string_core_ext::grounds_on_a_string(expr) {
+        return;
+    }
+    // Only an inflection with no argument: Ruby evaluates the arguments
+    // before calling the method on the receiver, and the check, as the
+    // grounded call's first argument, would run before them. A call
+    // with an argument (`remove(pattern)`) keeps its raw form.
+    let ExprNode::Send { recv: Some(read), method, args, .. } = &mut *expr.node else { return };
+    if !args.is_empty() {
+        return;
+    }
+    let Some(class) = value_map_scalar_read(read, fields) else { return };
+    let span = read.span;
+    let name = with_ty(
+        Expr::new(span, ExprNode::Lit { value: Literal::Str { value: method.as_str().to_string() } }),
+        Ty::Str,
+    );
+    let guarded = with_ty(Expr::new(span, ExprNode::Send {
+        recv: Some(with_ty(
+            Expr::new(span, ExprNode::Const { path: vec![class.0.clone()] }),
+            Ty::Class { id: class.clone(), args: vec![].into() },
+        )),
+        method: Symbol::from("__rh_string_receiver"),
+        args: vec![read.clone(), name],
+        block: None,
+        parenthesized: true,
+    }), Ty::Str);
+    *read = guarded;
+    *changed = true;
+}
+
+/// The value-map class `read` (`widget_params[:status]`) reads a scalar
+/// field of, by a literal key.
+fn value_map_scalar_read(
+    read: &Expr,
+    fields: &crate::det::HashMap<ClassId, crate::det::HashSet<String>>,
+) -> Option<ClassId> {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*read.node else {
+        return None;
+    };
+    if method.as_str() != "[]" || args.len() != 1 {
+        return None;
+    }
+    let Some(Ty::Class { id, .. }) = recv.ty.as_ref() else { return None };
+    let key = match &*args[0].node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_string(),
+        ExprNode::Lit { value: Literal::Str { value } } => value.clone(),
+        _ => return None,
+    };
+    fields.get(id)?.contains(&key).then(|| id.clone())
 }
 
 pub(crate) fn rewrite_typed_bracket_to_field_in_place(

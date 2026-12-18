@@ -17,11 +17,36 @@ module ActionView
     def self.number_helper_for_template: (Symbol method, Object value, ?Hash[Symbol | String, number_option_value] options) -> String?
     def self.number_with_delimiter: (Object value, ?Hash[Symbol | String, number_option_value] options) -> String?
     def self.sanitize_to_id: (String name) -> String
+    type html_option_value = String | Symbol | Integer | Float | bool | nil | Hash[Symbol | String, String | Symbol | Integer | Float | bool | nil] | Array[String | Symbol | nil]
+    type radio_arg = String | Symbol | Integer | Float | bool | nil | Hash[Symbol | String, html_option_value]
+    def self.radio_button_tag_build: (String | Symbol | Integer | Float | bool | nil name, String | Symbol | Integer | Float | bool | nil value, bool is_checked, radio_arg opts) -> String
+    def self.radio_button_tag: (String | Symbol | Integer | Float | bool | nil name, String | Symbol | Integer | Float | bool | nil value, *radio_arg args) -> String
     def self.capture: () { () -> untyped } -> String
     def self.concat: (String string) -> String
     def self.polymorphic_url: (untyped record, ?only_path: bool) -> String
     def self.hidden_field_tag: (String | Symbol name, ?(String | Integer | Float | bool | nil) value, ?Hash[Symbol, untyped] opts) -> String
     def self.text_area_tag: (String | Symbol name, ?String? content, ?Hash[Symbol, untyped] opts) -> String
+    type select_scalar = String | Symbol | Integer | Float | bool | nil
+    type select_attr_value = select_scalar | Hash[Symbol | String, select_scalar]
+    type select_attr_hash = Hash[Symbol | String, select_attr_value]
+    type select_option_element = select_scalar | Array[select_scalar | select_attr_hash]
+    type select_selected_value = select_scalar | Array[select_scalar]
+    type select_selected_hash = Hash[Symbol | String, select_selected_value]
+    type select_selected = select_selected_value | select_selected_hash | Array[select_scalar | select_selected_hash]
+    class SafeOptionTags
+      @html: String
+      def initialize: (String html) -> void
+      def html_safe?: () -> bool
+      def html_safe: () -> SafeOptionTags
+      def to_s: () -> String
+      def +: (String | SafeOptionTags other) -> String
+      def ==: (Object other) -> bool
+    end
+    def self.mark_option_tags: (String | SafeOptionTags html) -> (String | SafeOptionTags)
+    def self.options_for_select: (String | SafeOptionTags | Array[select_option_element] | Hash[select_scalar, select_scalar] | nil container, ?select_selected selected) -> (String | SafeOptionTags)
+    def self.select_tag: (String | Symbol name, ?(String | SafeOptionTags | select_attr_hash | nil) option_tags, ?select_attr_hash opts) -> (String | SafeOptionTags)
+    def self.select_tag_html: (String | Symbol name, ?(String | SafeOptionTags | select_attr_hash | nil) option_tags, ?select_attr_hash opts) -> (String | SafeOptionTags)
+    def self.build_select_tag: (String | Symbol name, (String | SafeOptionTags | select_attr_hash | nil) option_tags, select_attr_hash opts, bool trusted_options) -> (String | SafeOptionTags)
     def self.number_with_precision: (Object value, ?Hash[Symbol | String, number_option_value] options) -> String?
     def self.number_to_currency: (Object value, ?Hash[Symbol | String, number_option_value] options) -> String?
     def self.number_to_human: (Object value, ?Hash[Symbol | String, number_option_value] options) -> String?
@@ -35,6 +60,7 @@ module ActionView
     # untyped. (Same shadowing shape the view-constant rooting fixes on
     # the emit side.)
     def self.time_ago_in_words: (::Time from_time, ?include_seconds: bool) -> String
+    def self.distance_of_time_in_words_to_now: (::Time from_time, ?include_seconds: bool) -> String
     def self.distance_of_time_in_words: (::Time from_time, ::Time to_time, ?include_seconds: bool) -> String
     def self.distance_of_seconds_in_words: (Integer from_seconds, Integer to_seconds, ?include_seconds: bool) -> String
     def self.distance_in_words: (Float elapsed, Integer leap_minutes, bool include_seconds) -> String

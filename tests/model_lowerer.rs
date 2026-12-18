@@ -638,6 +638,9 @@ fn assert_not_self_persisted(cond: &roundhouse::Expr) {
 fn self_call_name(e: &roundhouse::Expr) -> &str {
     match &*e.node {
         roundhouse::ExprNode::Send { recv: None, method, .. } => method.as_str(),
+        roundhouse::ExprNode::Send { recv: Some(recv), method, .. } if matches!(&*recv.node, roundhouse::ExprNode::SelfRef) => {
+            method.as_str()
+        }
         other => panic!("expected self-call; got {other:?}"),
     }
 }
@@ -797,8 +800,10 @@ end
         .expect("after_create_commit");
     assert_eq!(
         body_stmts(acc).iter().map(self_call_name).collect::<Vec<_>>(),
-        vec!["recreate_links"]
+        vec!["__commit_callback_user_0"]
     );
+    let block = lc.methods.iter().find(|m| m.name.as_str() == "__commit_callback_user_0").expect("the block's method");
+    assert_eq!(body_stmts(block).iter().map(self_call_name).collect::<Vec<_>>(), vec!["recreate_links"]);
     assert!(!names.contains(&"after_commit"), "{names:?}");
 
     // Optionless block form is unchanged by this path.
@@ -808,10 +813,11 @@ end
         vec!["mark_submitter"]
     );
 
-    // Rails doesn't accept `on:` on before_save, and an `if:`
-    // condition drops the callback rather than run it unguarded.
+    // Rails doesn't accept `on:` on before_save; `after_validation if: :active?`
+    // now lowers with its `if:` guard.
     assert!(!names.contains(&"before_save"), "{names:?}");
-    assert!(!names.contains(&"after_validation"), "{names:?}");
+    let av = lc.methods.iter().find(|m| m.name.as_str() == "after_validation").expect("after_validation");
+    assert!(matches!(&*body_stmts(av)[0].node, roundhouse::ExprNode::If { .. }), "{av:?}");
 }
 
 /// A column's SCHEMA default is the value Rails gives an unset

@@ -678,7 +678,7 @@ fn lower_route_helpers(app: &App, hash_query: bool, id_models: IdModels) -> Vec<
     // by us, rather than written by the app, is the one place it never
     // gets lowered.
     for f in &mut funcs {
-        crate::lower::time_current::rewrite_time_current(&mut f.body, &app.time_formats, false);
+        crate::lower::time_current::rewrite_time_current(&mut f.body, &crate::lower::time_current::TimeFormats::of(app), false);
     }
     funcs
 }

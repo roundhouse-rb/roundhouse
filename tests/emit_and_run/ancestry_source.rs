@@ -82,9 +82,18 @@ check("roots", titles(Article.roots), ["Root"])
 puts "ok"
 "##,
         );
-    for gap in ["`after_touch` in the body of `Article`", "`attribute` in the body of `Article`"] {
-        assert_eq!(run.errors.iter().filter(|e| e.contains(gap)).count(), 1, "{gap}: {:#?}", run.errors);
-    }
-    assert_eq!(run.errors.len(), 2, "{:#?}", run.errors);
+    assert_eq!(
+        run.errors.iter().filter(|e| e.contains("`after_touch` in the body of `Article`")).count(),
+        0,
+        "after_touch is modelled: {:#?}",
+        run.errors
+    );
+    assert_eq!(
+        run.errors.iter().filter(|e| e.contains("`attribute` in the body of `Article`")).count(),
+        1,
+        "`attribute` in the body of `Article`: {:#?}",
+        run.errors
+    );
+    assert_eq!(run.errors.len(), 1, "{:#?}", run.errors);
     assert!(run.program_succeeded(), "{}\n{}", run.stdout, run.stderr);
 }

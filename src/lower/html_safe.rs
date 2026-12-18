@@ -82,10 +82,12 @@ pub fn apply_html_safe_lowering(app: &mut App) {
     let mut safe: Vec<(String, Symbol, bool)> = Vec::new();
     let mut whole: Vec<(String, Symbol, bool)> = Vec::new();
     let singleton = |m: &crate::dialect::MethodDef| m.receiver == crate::dialect::MethodReceiver::Class;
+    let (instance, class) = readers(app);
     for model in &app.models {
         for item in &model.body {
             if let ModelBodyItem::Method { method, .. } = item {
-                if returns_html_safe(&method.body) {
+                let own = if singleton(method) { &class } else { &instance };
+                if returns_html_safe(&method.body, own) {
                     safe.push((model.name.0.as_str().to_string(), method.name.clone(), singleton(method)));
                 }
             }
@@ -93,7 +95,8 @@ pub fn apply_html_safe_lowering(app: &mut App) {
     }
     for lc in &app.library_classes {
         for m in &lc.methods {
-            if returns_html_safe(&m.body) {
+            let own = if singleton(m) { &class } else { &instance };
+            if returns_html_safe(&m.body, own) {
                 safe.push((lc.name.0.as_str().to_string(), m.name.clone(), singleton(m)));
             }
             if wholly_html_safe(&m.body) {
@@ -101,6 +104,7 @@ pub fn apply_html_safe_lowering(app: &mut App) {
             }
         }
     }
+    drop((instance, class));
     for (owner, name, singleton) in whole {
         app.html_safe_whole_defs.insert((owner, name.as_str().to_string(), singleton));
     }
@@ -222,22 +226,171 @@ pub fn lower_for_target(app: &App, target: crate::build_target::BuildTarget) -> 
     Some(app)
 }
 
+/// Helpers that build markup and escape what they are handed, so Rails answers their result html-safe. Deliberately
+/// not `raw`, which marks its argument safe unescaped (that stays an explicit `.html_safe`'s decision), nor `sanitize`,
+/// `highlight`, `simple_format`, `escape_once` or `safe_join`: Rails answers those html-safe too, but the runtime
+/// here has no sanitizer, no `highlight` or `escape_once`, a `simple_format` that writes its text as given
+/// (`ViewHelpers.simple_format`, the `sanitize: false` form), and a `safe_join` that only joins (Ruby lowers the
+/// view context to `ViewHelpers`), so an inferred mark would leave caller text unescaped with nothing behind the
+/// claim. Nor `label_tag` or `submit_tag`: `ViewHelpers` has no such method, only the Ruby emitter's lowering of a
+/// view context call reaches them, so Spinel can't compile a call to either. Nor `button_to`: the runtime writes its `method:` value into a hidden input's attribute unescaped. Add one
+/// here together with the runtime that makes it true.
+const SAFE_BUFFER_HELPERS: &[&str] = &[
+    "link_to", "link_to_if", "mail_to", "image_tag", "content_tag", "javascript_include_tag",
+    "stylesheet_link_tag",
+];
+
+/// Every definition, across the app's classes, of each method by name, so a presenter's `h` can be read through.
+/// Instance and class methods are kept apart: a bare `h` in a `def self.x` is the class-level `h`. Every definition is
+/// kept, not the enclosing class's: a subclass that overrides `h` answers the inherited method's `h.link_to` with its
+/// own, so a name counts only if each definition of it does. A definition that takes parameters is kept too, flagged:
+/// `def h(_x = nil)` is answered by a call with none, and what it returns isn't read, so it fails the name.
+/// The proof of a name is cached by `(name, depth)`: a chain of readers each with many definitions would otherwise be
+/// re-scanned once per caller and per level.
+#[derive(Default)]
+struct OwnMethods<'a> {
+    defs: crate::det::HashMap<&'a str, Vec<(&'a Expr, bool)>>,
+    proved: std::cell::RefCell<crate::det::HashMap<(String, usize), bool>>,
+    /// The app defines `ActionController::Base.helpers` or `ActiveDecorator::ViewContext.current` itself: the path
+    /// then names the app's method, not the framework's, and the matching form is not a view context.
+    helpers_shadowed: bool,
+    current_shadowed: bool,
+}
+
+fn readers(app: &App) -> (OwnMethods<'_>, OwnMethods<'_>) {
+    let methods = app
+        .models
+        .iter()
+        .flat_map(|m| m.body.iter())
+        .filter_map(|i| match i {
+            ModelBodyItem::Method { method, .. } => Some(method),
+            _ => None,
+        })
+        .chain(app.library_classes.iter().flat_map(|lc| lc.methods.iter()));
+    let (mut instance, mut class) = (OwnMethods::default(), OwnMethods::default());
+    for m in methods {
+        let into = if m.receiver == crate::dialect::MethodReceiver::Class { &mut class } else { &mut instance };
+        into.defs.entry(m.name.as_str()).or_default().push((&m.body, m.params.is_empty()));
+    }
+    // `extend M` (on the class or on a subclass) answers a class-level `h` from `M`'s INSTANCE methods, ahead of an
+    // inherited `def self.h`. The IR doesn't say which module is extended where, so every module's instance method is
+    // also a definition of that name at class level: a name counts only if each of them does too. Unrelated names keep
+    // their two maps apart.
+    for lc in app.library_classes.iter().filter(|lc| lc.is_module) {
+        for m in lc.methods.iter().filter(|m| m.receiver != crate::dialect::MethodReceiver::Class) {
+            class.defs.entry(m.name.as_str()).or_default().push((&m.body, m.params.is_empty()));
+        }
+    }
+    let defines = |owner: &str, name: &str| {
+        app.library_classes.iter().any(|lc| {
+            lc.name.0.as_str() == owner
+                && lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == name)
+        })
+    };
+    let (helpers, current) = (defines("ActionController::Base", "helpers"), defines("ActiveDecorator::ViewContext", "current"));
+    for o in [&mut instance, &mut class] {
+        o.helpers_shadowed = helpers;
+        o.current_shadowed = current;
+    }
+    (instance, class)
+}
+
+/// Does EVERY return of `body` satisfy `leaf`: each branch's tail, and each explicit `return`? One that doesn't
+/// (an early `return Linker.new if x`, a branch of caller text) fails the whole body.
+fn every_return(body: &Expr, leaf: &dyn Fn(&Expr) -> bool) -> bool {
+    fn tail(e: &Expr, leaf: &dyn Fn(&Expr) -> bool) -> bool {
+        match &*e.node {
+            ExprNode::Seq { exprs } => exprs.last().is_some_and(|l| tail(l, leaf)),
+            ExprNode::Let { body, .. } => tail(body, leaf),
+            ExprNode::If { then_branch, else_branch, .. } => tail(then_branch, leaf) && tail(else_branch, leaf),
+            ExprNode::Case { arms, .. } => !arms.is_empty() && arms.iter().all(|a| tail(&a.body, leaf)),
+            ExprNode::Return { value } => tail(value, leaf),
+            _ => leaf(e),
+        }
+    }
+    fn returns(e: &Expr, leaf: &dyn Fn(&Expr) -> bool) -> bool {
+        let mut ok = match &*e.node {
+            ExprNode::Return { value } => tail(value, leaf),
+            _ => true,
+        };
+        e.node.for_each_child(&mut |c| ok &= returns(c, leaf));
+        ok
+    }
+    tail(body, leaf) && returns(body, leaf)
+}
+
+fn const_is(e: &Expr, want: &[&str]) -> bool {
+    // A rooted `::Foo::Bar` arrives with an empty leading segment; `::Baz::Foo::Bar` still doesn't match.
+    matches!(&*e.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).skip_while(|p| p.is_empty()).eq(want.iter().copied()))
+}
+
+/// Is this expression positively the view context? Only the framework's own forms count, by their full constant
+/// path: `ActionController::Base.helpers` and `ActiveDecorator::ViewContext.current`; either side of an `||` of
+/// those; or a bare call to a zero-argument method of the same class (a presenter's `h`) every return of which is
+/// one. A method named `helpers` or `view_context` is not special: if the class defines it, it is read like any
+/// other, and if it doesn't, nothing here says what it answers. Anything else, an untyped receiver included, is
+/// not: a mark taken on a guess is a mark on text a user wrote.
+fn is_view_context(e: &Expr, own: &OwnMethods, depth: usize) -> bool {
+    match &*e.node {
+        ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. } => {
+            is_view_context(left, own, depth) && is_view_context(right, own, depth)
+        }
+        ExprNode::Send { recv, method, args, block: None, .. } if args.is_empty() => match (recv, method.as_str()) {
+            (Some(r), "helpers") if const_is(r, &["ActionController", "Base"]) => !own.helpers_shadowed,
+            (Some(r), "current") if const_is(r, &["ActiveDecorator", "ViewContext"]) => !own.current_shadowed,
+            (None, name) => reads_view_context(name, own, depth),
+            (Some(r), name) if matches!(&*r.node, ExprNode::SelfRef) => reads_view_context(name, own, depth),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn reads_view_context(name: &str, own: &OwnMethods, depth: usize) -> bool {
+    if depth >= 3 {
+        return false;
+    }
+    let key = (name.to_string(), depth);
+    if let Some(&known) = own.proved.borrow().get(&key) {
+        return known;
+    }
+    let proved = own
+        .defs
+        .get(name)
+        .is_some_and(|defs| defs.iter().all(|(b, bare)| *bare && every_return(b, &|l| is_view_context(l, own, depth + 1))));
+    own.proved.borrow_mut().insert(key, proved);
+    proved
+}
+
+fn is_view_helper_call(e: &Expr, own: &OwnMethods) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(r), method, block: None, .. }
+        if SAFE_BUFFER_HELPERS.contains(&method.as_str()) && is_view_context(r, own, 0))
+}
+
+/// Does EVERY return of this body come from a view-context helper? A mark is per method, so one branch that returns
+/// caller text would be written unescaped with the rest: unlike an explicit `.html_safe`, which the author wrote,
+/// this mark is inferred and has to hold for each branch.
+fn wholly_view_helper(body: &Expr, own: &OwnMethods) -> bool {
+    every_return(body, &|l| is_view_helper_call(l, own))
+}
+
 /// Can this body return a marked value? Every tail position is a
 /// candidate — `if`/`case` branches included, since any of them can be
 /// the value the caller sees.
-fn returns_html_safe(body: &Expr) -> bool {
-    match &*body.node {
-        ExprNode::Send { method, args, block: None, recv: Some(_), .. } => {
-            method.as_str() == "html_safe" && args.is_empty()
+fn returns_html_safe(body: &Expr, own: &OwnMethods) -> bool {
+    fn marked(body: &Expr) -> bool {
+        match &*body.node {
+            ExprNode::Send { method, args, block: None, recv: Some(_), .. } => {
+                method.as_str() == "html_safe" && args.is_empty()
+            }
+            ExprNode::Seq { exprs } => exprs.last().map(marked).unwrap_or(false),
+            ExprNode::Let { body, .. } => marked(body),
+            ExprNode::If { then_branch, else_branch, .. } => marked(then_branch) || marked(else_branch),
+            ExprNode::Case { arms, .. } => arms.iter().any(|a| marked(&a.body)),
+            _ => false,
         }
-        ExprNode::Seq { exprs } => exprs.last().map(returns_html_safe).unwrap_or(false),
-        ExprNode::Let { body, .. } => returns_html_safe(body),
-        ExprNode::If { then_branch, else_branch, .. } => {
-            returns_html_safe(then_branch) || returns_html_safe(else_branch)
-        }
-        ExprNode::Case { arms, .. } => arms.iter().any(|a| returns_html_safe(&a.body)),
-        _ => false,
     }
+    marked(body) || wholly_view_helper(body, own)
 }
 
 /// Every return marked, each branch's tail and each explicit `return` (unlike `returns_html_safe`, where one is enough).

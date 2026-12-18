@@ -176,7 +176,105 @@ fn ingest_test_class(
             }
         }
     }
-    let ClassBody { tests, setup, mut inner_classes, mut helpers, constants, includes, teardowns, target, .. } = acc;
+    let ClassBody { mut tests, mut setup, mut inner_classes, mut helpers, mut constants, mut includes, mut teardowns, target, prepends, hoisted_modules, .. } = acc;
+    // A hoisted module is read by its file-scope name everywhere the class
+    // body could name it, and a hook module, now outside the test class,
+    // reads the class's own constants through the class.
+    if !hoisted_modules.is_empty() || !prepends.is_empty() {
+        let owner: Vec<&str> = name.0.as_str().split("::").collect();
+        let own_constants: Vec<String> = constants.iter().map(|(c, _)| c.as_str().to_string()).collect();
+        let renamed = |leaf: &str| {
+            hoisted_modules.iter().find(|(w, _)| w.as_str() == leaf).map(|(_, h)| vec![h.0.clone()])
+        };
+        let qualified = |leaf: &str| {
+            renamed(leaf).or_else(|| {
+                own_constants.iter().any(|c| c == leaf).then(|| {
+                    owner.iter().map(|s| Symbol::from(*s)).chain(std::iter::once(Symbol::from(leaf))).collect()
+                })
+            })
+        };
+        let hooks: Vec<&ClassId> = prepends.iter().map(|(_, m, _)| m).collect();
+        for test in &mut tests {
+            rewrite_const_reads(&mut test.body, &owner, &|leaf, _| renamed(leaf));
+        }
+        for body in setup.iter_mut().chain(teardowns.iter_mut()).chain(constants.iter_mut().map(|(_, v)| v)) {
+            rewrite_const_reads(body, &owner, &|leaf, _| renamed(leaf));
+        }
+        for method in &mut helpers {
+            rewrite_const_reads(&mut method.body, &owner, &|leaf, _| renamed(leaf));
+        }
+        // `include Helpers` of a module declared in the class body.
+        let rename_include = |inc: &mut ClassId| {
+            let path: Vec<Symbol> = inc.0.as_str().split("::").map(Symbol::from).collect();
+            if let Some(at) = lexical_head(&path, &owner)
+                && path.len() == at + 1
+                && let Some(new) = renamed(path[at].as_str())
+            {
+                *inc = ClassId(new[0].clone());
+            }
+        };
+        includes.iter_mut().for_each(rename_include);
+        // A hoisted module's constants, class instance variables and
+        // `self.prepended` hook run before the test class exists, so none
+        // of them can read the class's constants.
+        for class in inner_classes.iter().filter(|c| is_hoisted_module(c, &hoisted_modules, &hooks)) {
+            let own: Vec<&str> = class.constants.iter().map(|(c, _)| c.as_str()).collect();
+            let reads_owner = |path: &[Symbol]| {
+                let Some(at) = lexical_head(path, &owner) else { return false };
+                let qualified_here = at > 0;
+                path.get(at).is_some_and(|h| (qualified_here || !own.contains(&h.as_str())) && own_constants.iter().any(|c| c == h.as_str()))
+            };
+            let load_time = class
+                .constants
+                .iter()
+                .map(|(c, v)| (format!("constant `{}`", c.as_str()), v))
+                .chain(class.class_ivar_initializers.iter().map(|v| ("a class instance variable".to_string(), v)))
+                .chain(
+                    class
+                        .methods
+                        .iter()
+                        .filter(|m| m.receiver == MethodReceiver::Class && ["prepended", "included", "extended"].contains(&m.name.as_str()))
+                        .map(|m| (format!("`self.{}`", m.name.as_str()), &m.body)),
+                );
+            for (what, value) in load_time {
+                if const_paths(value).iter().any(|p| reads_owner(p)) {
+                    return Err(IngestError::Unsupported {
+                        file: file.into(),
+                        message: format!(
+                            "{what} of module `{}` in test class `{}` reads the test class's constants, which a module hoisted out of the class cannot read",
+                            hoisted_modules.iter().find(|(_, h)| *h == class.name).map(|(w, _)| w.as_str()).unwrap_or(class.name.0.as_str()),
+                            name.0.as_str()
+                        ),
+                    });
+                }
+            }
+        }
+        for class in &mut inner_classes {
+            class.includes.iter_mut().for_each(rename_include);
+            if !is_hoisted_module(class, &hoisted_modules, &hooks) {
+                for method in &mut class.methods {
+                    rewrite_const_reads(&mut method.body, &owner, &|leaf, _| renamed(leaf));
+                }
+                continue;
+            }
+            // Read as in the class body: the module's own constants first,
+            // then the class's modules and constants.
+            let own: Vec<String> = class.constants.iter().map(|(c, _)| c.as_str().to_string()).collect();
+            // `HookTest::Labels` names the class's, whatever the module has.
+            let in_module = |leaf: &str, through_class: bool| {
+                if !through_class && own.iter().any(|c| c == leaf) { None } else { qualified(leaf) }
+            };
+            for method in &mut class.methods {
+                rewrite_const_reads(&mut method.body, &owner, &in_module);
+            }
+            for (_, value) in &mut class.constants {
+                rewrite_const_reads(value, &owner, &in_module);
+            }
+            for value in &mut class.class_ivar_initializers {
+                rewrite_const_reads(value, &owner, &in_module);
+            }
+        }
+    }
     let body_classes = inner_classes.iter().map(|c| c.name.clone()).collect();
 
     // ActiveSupport runs `teardown do … end` blocks after every test,
@@ -359,8 +457,357 @@ fn ingest_test_class(
         helpers,
         constants,
         includes,
+        prepends,
         unharnessed: unharnessed_base.map(|b| ClassId(Symbol::from(b.as_str()))),
     })
+}
+
+/// The record callbacks a test class body may add to a model with a
+/// block (`Bid.after_create { … }`): each is the base class's no-op hook
+/// method of the same name, which the model's own callbacks override, so
+/// the block runs after them as Rails runs a callback registered later.
+const TEST_BODY_RECORD_CALLBACKS: &[&str] =
+    &["after_validation", "after_save", "after_create", "after_update", "after_destroy"];
+
+/// `Model.prepend(Hooks)`, Hooks a module this test class body declared,
+/// and `Model.after_create { … }`, which becomes such a module of its
+/// own: a method of the callback's name that runs the model's callbacks
+/// (`super`) and then the block, with the record as `self`. Ruby runs
+/// both as the class body loads, so the model carries them for every
+/// test after; so does the emitted file. `None` when the statement is
+/// neither.
+fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &ClassId) -> IngestResult<Option<bool>> {
+    let Some(call) = stmt.as_call_node() else { return Ok(None) };
+    let method = constant_id_str(&call.name()).to_string();
+    if method != "prepend" && !TEST_BODY_RECORD_CALLBACKS.contains(&method.as_str()) {
+        return Ok(None);
+    }
+    let Some(receiver) = call.receiver() else { return Ok(None) };
+    let Some(model) = constant_path_of(&receiver) else { return Ok(None) };
+    // Under a namespaced test class a bare `Bid` may be `Admin::Bid`; the
+    // registration, emitted at file scope, would hook `::Bid`. Only a
+    // rooted name means the same in both places.
+    if name.0.as_str().contains("::") && !super::util::is_rooted(&receiver) {
+        return Ok(None);
+    }
+    let model = ClassId(Symbol::from(model.join("::")));
+    let span = super::util::node_span(stmt, file);
+    if method == "prepend" {
+        let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        let [arg] = args.as_slice() else { return Ok(None) };
+        if call.block().is_some() {
+            return Ok(None);
+        }
+        let Some(written) = constant_path_of(arg) else { return Ok(None) };
+        // `Hooks`, or the class's own path to it (`Admin::HookTest::Hooks`);
+        // a rooted `::Hooks` is a top-level module, not the class's.
+        let owner: Vec<&str> = name.0.as_str().split("::").collect();
+        let mut path: Vec<Symbol> = written.iter().map(|s| Symbol::from(s.as_str())).collect();
+        if super::util::is_rooted(arg) {
+            path.insert(0, Symbol::from(""));
+        }
+        let leaf = lexical_head(&path, &owner).filter(|at| path.len() == at + 1).map(|at| path[at].clone());
+        let Some((_, module)) = acc.hoisted_modules.iter().find(|(w, _)| Some(w) == leaf.as_ref()) else {
+            return Ok(None);
+        };
+        let module = module.clone();
+        acc.prepends.push((model, module, span));
+        return Ok(Some(true));
+    }
+    if call.arguments().is_some() {
+        return Ok(None);
+    }
+    let expr = ingest_expr(stmt, file)?;
+    let ExprNode::Send { block: Some(block), .. } = &*expr.node else { return Ok(None) };
+    let ExprNode::Lambda { params, rest_param: None, block_param: None, body, extra_params, .. } = &*block.node else {
+        return Ok(None);
+    };
+    if params.len() > 1 || !extra_params.is_empty() {
+        return Ok(None);
+    }
+    // A numbered-parameter block (`{ _1.title = … }`) has no parameter
+    // list; `_1` is the record, as `|record|` is. `_2` and up are not
+    // passed by Rails.
+    let numbered = if params.is_empty() { numbered_reads(body) } else { Vec::new() };
+    if numbered.iter().any(|n| n != "_1") {
+        return Ok(None);
+    }
+    let mut params = params.clone();
+    let mut body = body.clone();
+    if !numbered.is_empty() {
+        // `_1` cannot be assigned: the record goes in a local of its own,
+        // one no name in the block already is.
+        let mut names = Vec::new();
+        local_names(&body, &mut names);
+        let mut record = "__record".to_string();
+        let mut n = 1;
+        while names.iter().any(|v| v.as_str() == record) {
+            record = format!("__record_{n}");
+            n += 1;
+        }
+        let record = Symbol::from(record);
+        rename_numbered_one(&mut body, &record);
+        params.push(record);
+    }
+    // The block becomes a method: a local it reads from the class body
+    // around it would be unbound there.
+    if captures_outer_local(&body, &params) {
+        return Ok(None);
+    }
+    let syn = Span::synthetic();
+    let mut exprs = vec![Expr::new(syn, ExprNode::Super { args: Some(Vec::new()) })];
+    // `after_create { |record| … }` is handed the record: here, self.
+    if let Some(param) = params.first() {
+        exprs.push(Expr::new(
+            syn,
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: param.clone() },
+                value: Expr::new(syn, ExprNode::SelfRef),
+            },
+        ));
+    }
+    // The block's own `next` leaves the callback; in the method, after
+    // `super`, that is `return`. A `break`, `redo` or `return` of its own
+    // raises LocalJumpError in Rails' proc callback: not modelled.
+    if !callback_exits_as_method(&mut body) {
+        return Ok(None);
+    }
+    exprs.push(body);
+    // `ConcurrencyTestBidAfterCreate`, numbered from the second of its kind.
+    let base = format!(
+        "{}{}{}",
+        name.0.as_str().replace("::", ""),
+        model.0.as_str().replace("::", ""),
+        camelize_callback(&method),
+    );
+    let module = unique_module_name(ClassId(Symbol::from(base)), &acc.inner_classes);
+    let hook = MethodDef {
+        name_span: span,
+        name: Symbol::from(method.as_str()),
+        receiver: MethodReceiver::Instance,
+        visibility: MethodVisibility::Public,
+        params: Vec::new(),
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        body: Expr::new(span, ExprNode::Seq { exprs }),
+        signature: None,
+        effects: EffectSet::default(),
+        enclosing_class: Some(module.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    };
+    let lc = LibraryClass {
+        name: module.clone(),
+        is_module: true,
+        parent: None,
+        parent_span: Span::synthetic(),
+        includes: Vec::new(),
+        include_spans: Vec::new(),
+        include_statements: Vec::new(),
+        methods: vec![hook],
+        nullable_columns: Vec::new(),
+        origin: None,
+        constants: Vec::new(),
+        conditional_definitions: Vec::new(),
+        unknown_calls: Vec::new(),
+        class_ivar_initializers: Vec::new(),
+    };
+    acc.inner_classes.push(lc);
+    acc.prepends.push((model, module, span));
+    Ok(Some(true))
+}
+
+/// A module declared in test class `owner`'s body, hoisted to file scope
+/// under the owner's name (`ConcurrencyTest` + `BidHooks`): under its own
+/// bare name it would reopen an app module of that name.
+fn hoisted_module_name(owner: &ClassId, written: &Symbol) -> ClassId {
+    ClassId(Symbol::from(format!("{}{}", owner.0.as_str().replace("::", ""), written.as_str())))
+}
+
+/// The numbered block parameters (`_1` … `_9`) `expr` reads outside any
+/// nested block, which has its own.
+fn numbered_reads(expr: &Expr) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(expr: &Expr, out: &mut Vec<String>) {
+        match &*expr.node {
+            ExprNode::Lambda { .. } => return,
+            ExprNode::Var { name, .. } => {
+                let n = name.as_str();
+                if n.len() == 2 && n.starts_with('_') && n.as_bytes()[1].is_ascii_digit() && n != "_0" && !out.iter().any(|o| o == n) {
+                    out.push(n.to_string());
+                }
+            }
+            _ => {}
+        }
+        expr.node.for_each_child(&mut |child| walk(child, out));
+    }
+    walk(expr, &mut out);
+    out
+}
+
+/// `_1` read outside any nested block, as `to`.
+fn rename_numbered_one(expr: &mut Expr, to: &Symbol) {
+    match &mut *expr.node {
+        ExprNode::Lambda { .. } => return,
+        ExprNode::Var { name, .. } if name.as_str() == "_1" => *name = to.clone(),
+        _ => {}
+    }
+    expr.node.for_each_child_mut(&mut |child| rename_numbered_one(child, to));
+}
+
+/// Every local name `expr` reads, assigns or binds as a block parameter.
+fn local_names(expr: &Expr, out: &mut Vec<Symbol>) {
+    match &*expr.node {
+        ExprNode::Var { name, .. } | ExprNode::Assign { target: LValue::Var { name, .. }, .. } => out.push(name.clone()),
+        ExprNode::Lambda { params, .. } => out.extend(params.iter().cloned()),
+        _ => {}
+    }
+    expr.node.for_each_child(&mut |child| local_names(child, out));
+}
+
+/// Whether a callback block reads a local it neither binds (`params`, an
+/// assignment, a nested block's parameters, a numbered or `it` one) nor
+/// is a global: one captured from the class body.
+fn captures_outer_local(body: &Expr, params: &[Symbol]) -> bool {
+    let mut bound: Vec<Symbol> = params.to_vec();
+    fn binds(expr: &Expr, out: &mut Vec<Symbol>) {
+        match &*expr.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. } => out.push(name.clone()),
+            ExprNode::Lambda { params, .. } => out.extend(params.iter().cloned()),
+            _ => {}
+        }
+        expr.node.for_each_child(&mut |child| binds(child, out));
+    }
+    binds(body, &mut bound);
+    fn reads(expr: &Expr, bound: &[Symbol]) -> bool {
+        if let ExprNode::Var { name, .. } = &*expr.node {
+            let n = name.as_str();
+            let implicit = n == "it" || n.starts_with('$') || (n.len() == 2 && n.starts_with('_') && n.as_bytes()[1].is_ascii_digit());
+            if !implicit && !bound.contains(name) {
+                return true;
+            }
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |child| found = found || reads(child, bound));
+        found
+    }
+    reads(body, &bound)
+}
+
+/// Where in a `Const` path the name the test class body would resolve
+/// sits: 0 for a bare lookup (`Hooks::X`), past the class for a path
+/// through it (`HookTest::Hooks::X`, `::HookTest::Hooks::X`). `None` for
+/// any other rooted path (`::Hooks`), which names a top-level constant.
+fn lexical_head(path: &[Symbol], owner: &[&str]) -> Option<usize> {
+    let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
+    let from = usize::from(rooted);
+    let rel = &path[from..];
+    let through_owner = rel.len() > owner.len() && rel.iter().zip(owner).all(|(a, b)| a.as_str() == *b);
+    match (rooted, through_owner) {
+        (_, true) => Some(from + owner.len()),
+        (false, false) if !path.is_empty() => Some(0),
+        _ => None,
+    }
+}
+
+/// A module the test class body declared or a callback synthesized, now
+/// at file scope: its reads are resolved as the class body would.
+fn is_hoisted_module(class: &LibraryClass, hoisted: &[(Symbol, ClassId)], hooks: &[&ClassId]) -> bool {
+    hoisted.iter().any(|(_, h)| *h == class.name) || hooks.contains(&&class.name)
+}
+
+/// Every `Const` path `expr` reads.
+fn const_paths(expr: &Expr) -> Vec<Vec<Symbol>> {
+    let mut out = Vec::new();
+    fn walk(expr: &Expr, out: &mut Vec<Vec<Symbol>>) {
+        if let ExprNode::Const { path } = &*expr.node {
+            out.push(path.clone());
+        }
+        expr.node.for_each_child(&mut |child| walk(child, out));
+    }
+    walk(expr, &mut out);
+    out
+}
+
+/// `name`, or `name` numbered from 2, whichever no class or module the
+/// test file hoists already has: a declared module and a synthesized
+/// callback module must not merge.
+fn unique_module_name(name: ClassId, hoisted: &[LibraryClass]) -> ClassId {
+    let taken = |candidate: &str| hoisted.iter().any(|c| c.name.0.as_str() == candidate);
+    if !taken(name.0.as_str()) {
+        return name;
+    }
+    let mut n = 2;
+    while taken(&format!("{}{n}", name.0.as_str())) {
+        n += 1;
+    }
+    ClassId(Symbol::from(format!("{}{n}", name.0.as_str())))
+}
+
+/// Whether `expr` holds a `return` anywhere, in nested blocks and loops too:
+/// in a block callback each is a LocalJumpError in Rails.
+fn holds_return(expr: &Expr) -> bool {
+    if matches!(&*expr.node, ExprNode::Return { .. }) {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |child| found = found || holds_return(child));
+    found
+}
+
+/// Rewrites a callback block's own `next` (one in no nested block or
+/// loop) to `return`. False when the block has a `break` or `redo` of its
+/// own, or a `return` anywhere.
+fn callback_exits_as_method(expr: &mut Expr) -> bool {
+    match &mut *expr.node {
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => return !holds_return(expr),
+        ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Return { .. } => return false,
+        ExprNode::Next { value } => {
+            let value = value.take().unwrap_or_else(|| Expr::new(expr.span, ExprNode::Lit { value: Literal::Nil }));
+            *expr.node = ExprNode::Return { value };
+        }
+        _ => {}
+    }
+    let mut ok = true;
+    expr.node.for_each_child_mut(&mut |child| {
+        if !callback_exits_as_method(child) {
+            ok = false;
+        }
+    });
+    ok
+}
+
+/// Each `Const` read whose first name, as the test class body would see
+/// it (bare, or under the test class), `to` maps: that name is replaced by
+/// `to`'s path and the rest of the path kept (`Hooks::TOKEN` →
+/// `ConcurrencyTestHooks::TOKEN`).
+fn rewrite_const_reads(expr: &mut Expr, owner: &[&str], to: &dyn Fn(&str, bool) -> Option<Vec<Symbol>>) {
+    if let ExprNode::Const { path } = &mut *expr.node
+        && let Some(at) = lexical_head(path, owner)
+        && let Some(new) = to(path[at].as_str(), at > 0)
+    {
+        let rest: Vec<Symbol> = path[at + 1..].to_vec();
+        *path = new.into_iter().chain(rest).collect();
+    }
+    // `defined?(Hooks)` names the constant without reading it; the
+    // generic walk leaves that operand alone.
+    if let ExprNode::Defined { operand } = &mut *expr.node {
+        rewrite_const_reads(operand, owner, to);
+    }
+    expr.node.for_each_child_mut(&mut |child| rewrite_const_reads(child, owner, to));
+}
+
+/// `after_create` → `AfterCreate`, for a synthesized module's name.
+fn camelize_callback(method: &str) -> String {
+    method
+        .split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars.next().map(|c| c.to_ascii_uppercase().to_string() + chars.as_str()).unwrap_or_default()
+        })
+        .collect()
 }
 
 /// A test class body statement the ingest does not model, ledgered by
@@ -675,6 +1122,11 @@ struct ClassBody {
     includes: Vec<ClassId>,
     teardowns: Vec<Expr>,
     target: Option<ClassId>,
+    /// `Model.prepend(Hooks)` statements, see [`TestModule::prepends`].
+    prepends: Vec<(ClassId, ClassId, Span)>,
+    /// Modules declared in the body, by the name the source gives and the
+    /// file-scope name they are hoisted under (see `hoisted_module_name`).
+    hoisted_modules: Vec<(Symbol, ClassId)>,
     /// Concerns whose `included` block already ran on this class: Ruby
     /// includes a module once, so a second `include` runs nothing.
     applied: Vec<String>,
@@ -741,6 +1193,33 @@ fn class_body_statement(
         }
         acc.inner_classes.push(lc);
         return Ok(true);
+    }
+    // A module declared in the test class body, for a `prepend` below it
+    // (`module BidHooks … end` then `Bid.prepend(BidHooks)`). Hoisted to
+    // file scope beside the inner classes.
+    if depth == 0
+        && let Some(module) = stmt.as_module_node()
+    {
+        let mut lc = super::library_class::library_class_from_module_node_with_scope(&module, &[], file)?;
+        if acc.hoisted_modules.iter().any(|(written, _)| *written == lc.name.0) {
+            return Err(IngestError::Unsupported {
+                file: file.into(),
+                message: format!("module `{}` is defined twice in the test class", lc.name.0),
+            });
+        }
+        let hoisted = unique_module_name(hoisted_module_name(name, &lc.name.0), &acc.inner_classes);
+        acc.hoisted_modules.push((lc.name.0.clone(), hoisted.clone()));
+        for method in &mut lc.methods {
+            method.enclosing_class = Some(hoisted.0.clone());
+        }
+        lc.name = hoisted;
+        acc.inner_classes.push(lc);
+        return Ok(true);
+    }
+    if depth == 0
+        && let Some(taken) = test_body_prepend(stmt, file, acc, name)?
+    {
+        return Ok(taken);
     }
     // Non-test, non-setup `def` — instance helper method
     // (e.g. `setup_adapter_with_stub_row(id)`). Capture as
@@ -918,9 +1397,8 @@ fn test_case_wide_concerns() -> Vec<TestConcern> {
 /// Framework test-case bases the emitted test harness does not define
 /// (`runtime/spinel/test/test_helper.rb` has `ActiveSupport::TestCase`'s,
 /// the integration, controller, view and cable ones).
-pub(crate) const UNHARNESSED_TEST_BASES: [&str; 4] = [
+pub(crate) const UNHARNESSED_TEST_BASES: [&str; 3] = [
     "ActionMailer::TestCase",
-    "ActiveJob::TestCase",
     "ActionMailbox::TestCase",
     "ActionDispatch::SystemTestCase",
 ];
@@ -1679,6 +2157,123 @@ class RoomMessagesViaStockTurboChannelTest < ActionCable::Channel::TestCase
   end
 end
 "#;
+
+    /// A hoisted module's constants are set before the test class exists:
+    /// one set from the class's constants is refused, not emitted to raise
+    /// NameError. Its own constants, and ones its methods read, are fine.
+    #[test]
+    fn a_hoisted_module_constant_set_from_the_test_class_is_refused() {
+        let src = |copy: &str| format!(r#"
+class HookTest < ActiveSupport::TestCase
+  TOKEN = "hooked"
+
+  module Hooks
+    OWN = "own"
+    COPY = {copy}
+
+    def after_create
+      self.title = TOKEN
+    end
+  end
+
+  Bid.prepend(Hooks)
+
+  test "x" do
+    assert true
+  end
+end
+"#);
+        for refused in ["HookTest::TOKEN", "::HookTest::TOKEN", "TOKEN"] {
+            let err = ingest_test_files(src(refused).as_bytes(), "hook_test.rb").expect_err(refused);
+            assert!(format!("{err:?}").contains("constant `COPY` of module `Hooks`"), "{err:?}");
+        }
+        let tms = ingest_test_files(src("OWN").as_bytes(), "hook_test.rb").expect("own constant");
+        assert_eq!(tms[0].prepends.len(), 1);
+        // A class instance variable and a `self.prepended` hook also run
+        // when the module is defined and prepended.
+        for load_time in ["@copy = TOKEN", "def self.prepended(base)\n      TOKEN\n    end"] {
+            let src = src("OWN").replace("    OWN = \"own\"", &format!("    OWN = \"own\"\n    {load_time}"));
+            let err = ingest_test_files(src.as_bytes(), "hook_test.rb").expect_err(load_time);
+            assert!(format!("{err:?}").contains("reads the test class's constants"), "{err:?}");
+        }
+    }
+
+    fn paths_in(tm: &TestModule, class: &str) -> Vec<String> {
+        let lc = tm.inner_classes.iter().find(|c| c.name.0.as_str() == class).expect(class);
+        lc.methods
+            .iter()
+            .map(|m| &m.body)
+            .chain(lc.constants.iter().map(|(_, v)| v))
+            .flat_map(const_paths)
+            .map(|p| p.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"))
+            .collect()
+    }
+
+    /// Hoisted modules keep the class body's lexical reads: their own
+    /// constants first, then the class's modules (in `include`, initializers
+    /// and `defined?` too) and constants.
+    #[test]
+    fn hoisted_modules_read_as_the_class_body_did() {
+        let src = r#"
+class HookTest < ActiveSupport::TestCase
+  TOKEN = "hooked"
+
+  module Labels
+    TOKEN = "label"
+  end
+
+  module Helpers
+    def self.marker
+      TOKEN
+    end
+  end
+
+  module Hooks
+    Labels = "inner"
+    COPY = HookTest::Labels::TOKEN
+
+    def after_create
+      self.title = Labels
+    end
+  end
+
+  include Helpers
+  Bid.prepend(Hooks)
+
+  test "x" do
+    assert defined?(Hooks)
+  end
+end
+"#;
+        let tm = &ingest_test_files(src.as_bytes(), "hook_test.rb").expect("ingest")[0];
+        assert!(tm.includes.iter().any(|i| i.0.as_str() == "HookTestHelpers"), "{:?}", tm.includes);
+        assert_eq!(paths_in(tm, "HookTestHelpers"), ["HookTest::TOKEN"]);
+        let hooks = paths_in(tm, "HookTestHooks");
+        assert!(hooks.contains(&"Labels".to_string()) && hooks.contains(&"HookTestLabels::TOKEN".to_string()), "{hooks:?}");
+        let body = format!("{:?}", tm.tests[0].body);
+        assert!(body.contains("\"HookTestHooks\"") && !body.contains("Symbol(\"Hooks\")"), "{body}");
+    }
+
+    /// Which registrations stay test-local hooks, and which are left to the
+    /// not-modelled report.
+    #[test]
+    fn prepend_and_callback_registrations_resolve_as_ruby_does() {
+        let in_class = |body: &str| format!("class HookTest < ActiveSupport::TestCase\n  module Hooks\n  end\n{body}\n  test \"x\" do\n    assert true\n  end\nend\n");
+        let prepends = |src: String| ingest_test_files(src.as_bytes(), "hook_test.rb").expect("ingest")[0].prepends.len();
+        assert_eq!(prepends(in_class("  Bid.prepend(HookTest::Hooks)")), 1);
+        assert_eq!(prepends(in_class("  Bid.prepend(::Hooks)")), 0);
+        assert_eq!(prepends(in_class("  label = \"x\"\n  Bid.after_create { |r| r.title = label }")), 0);
+        assert_eq!(prepends(in_class("  Bid.after_create { |r| t = \"x\"; r.title = [t].map { |s| s }.first }")), 1);
+        let nested = |body: &str| format!("module Admin\n  class HookTest < ActiveSupport::TestCase\n    module Hooks\n    end\n{body}\n    test \"x\" do\n      assert true\n    end\n  end\nend\n");
+        assert_eq!(prepends(nested("    Bid.after_create { title }")), 0);
+        assert_eq!(prepends(nested("    ::Bid.after_create { title }")), 1);
+        assert_eq!(prepends(nested("    ::Bid.prepend(Admin::HookTest::Hooks)")), 1);
+        // `_1` goes in a local no name of the block already is.
+        let src = in_class("  Bid.after_create { __record = \"t\"; _1.title = __record }");
+        let tm = &ingest_test_files(src.as_bytes(), "hook_test.rb").expect("ingest")[0];
+        let body = format!("{:?}", tm.inner_classes.iter().find(|c| c.name.0.as_str() == "HookTestBidAfterCreate").unwrap().methods[0].body);
+        assert!(body.contains("\"__record_1\""), "{body}");
+    }
 
     #[test]
     fn every_test_class_in_a_file_is_its_own_module() {

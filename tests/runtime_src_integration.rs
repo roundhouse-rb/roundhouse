@@ -1515,6 +1515,17 @@ fn every_runtime_method_body_concretely_typed() {
     // `other` on to Object's with a bare `super`, the read untyped (+1 in
     // active_record/connection.rb). The ceiling is the measure.
     // MEASURED 1171 on merging main d975d60c5c (main's 1170, this branch's +1 above). The ceiling is the measure.
+    // MEASURED 1171 on `Hash#extract!` (1165): `ActiveSupport.hash_extract!`
+    // takes any receiver, as `index_with` does, since a value that is not a
+    // plain Hash is sent its own `extract!`; the receiver, the keys it reads
+    // and the values it deletes are untyped (+6 in active_support_ext.rb,
+    // all in the new method).
+    // MEASURED 1177 on merging main 855f136448 (main's 1171, this branch's +6 above). The ceiling is the measure.
+    // MEASURED 1181 on a BasicObject receiver for `hash_extract!` (1177):
+    // the helper asks `case`/`when Hash` before `instance_of?`, so a
+    // receiver without `instance_of?` is sent its own `extract!`; the two
+    // untyped sends and their splatted keys add +4 in active_support_ext.rb.
+    // The ceiling is the measure.
     // MEASURED 1161 on `I18n.translate_any` (1159): a key built at run time
     // reads untyped as `translate_runtime`'s does, and the method answers
     // whatever value the catalog holds there (+2 in i18n_locale.rb).
@@ -1533,7 +1544,29 @@ fn every_runtime_method_body_concretely_typed() {
     // value on a coded column is the coder's object class before an Array is an `IN` list or a Hash another table's
     // conditions, and its three calls in `hash_conditions`, `hash_has_empty_in?` and `coded_predicate` pass the
     // untyped value as `_coded_where_value`'s do). The ceiling is the measure.
-    const CEILING: usize = 1185;
+    // MEASURED 1188 on a mail's own delivery options (1185): the options Hash is copied as the message is built and the
+    // `:file` delivery reads its `location`, both values of a mixed-value settings Hash as `smtp_settings`' are (+3 in
+    // action_mailer.rb and action_mailer_delivery.rb). The ceiling is the measure.
+    // MEASURED 1201 with the column dirty affixes beside it (+13): the strict stubs of `attribute_change`,
+    // `attribute_in_database` and `attribute_before_last_save` in active_record/base.rb read the Dirty diff's untyped
+    // value, and `attribute_change` in active_record/connection.rb reads the pending pair's halves and copies an Array
+    // or String baseline, as `attribute_previously_was` does. The ceiling is the measure.
+    // MEASURED 1204 on scheduled jobs over main (1201): a job `set(wait:/wait_until:)` puts down waits in
+    // `ActiveJob::SCHEDULED`, and its three reads of a queue constant's element (`promote_due`'s release, and
+    // the time `due_index` and `next_due_in` read) are untyped as `drain`'s and `perform_held`'s `work` are (+3 in
+    // active_job.rb). The ceiling is the measure.
+    // MEASURED 1214 on merging main into this branch (main's 1204, this branch's +10). The ceiling is the measure.
+    // MEASURED 1226 with `button_to`'s `params:` hidden inputs (+12 in action_view/view_helpers.rb):
+    // `button_to_params` reads the params Hash's keys and values, and a nested Hash's or Array's, which are
+    // as mixed as any options Hash's. The ceiling is the measure.
+    // MEASURED 1229 with an Array inside a Hash value (`article[tag_ids][]`, +3 in action_view/view_helpers.rb):
+    // its elements are as mixed as the Hash's values. The ceiling is the measure.
+    // MEASURED 1230 on `Model.sum_integer` (1229): the class-level delegate of `sum(:col)` on an integer column hands its
+    // unseeded `expr` to the relation's, as `self.sum` does (+1, in active_record/connection.rb).
+    // MEASURED 1231 on merging origin/main (71487ab0f).
+    // MEASURED 1233 with ActionDispatch::Request#set_header ending in a value read (+2 in action_dispatch/request.rb: Seq + trailing untyped value).
+    // MEASURED 1234 merging origin/main's sum_integer delegate (+1) with the above.
+    const CEILING: usize = 1234;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

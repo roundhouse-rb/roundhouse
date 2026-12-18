@@ -125,10 +125,19 @@ class AuthenticityTokenTest < Minitest::Test
     assert_equal "/settings/edit/save", at.action_path("./save")
   end
 
+  # The runtime `form_with`'s GET form still posts (Rails' writes method="get" and no token), so the token it carries
+  # must pass for POST.
   def test_a_get_form_that_posts_carries_posts_token
-    html = ActionView::ViewHelpers.button_to("Go", "/search", method: :get)
+    html = ActionView::ViewHelpers.form_with(url: "/search", method: :get)
     token = html[/name="authenticity_token" value="([^"]+)"/, 1]
     secret = ActionController::Current.session[:_csrf_token].to_s
     assert ActionController::AuthenticityToken.valid_for?(token, secret, "/search", "POST")
+  end
+
+  # Rails' GET `button_to` is a GET form: no token input, so no session token minted for it.
+  def test_a_get_button_carries_no_token
+    html = ActionView::ViewHelpers.button_to("Go", "/search", method: :get)
+    assert_equal %(<form class="button_to" method="get" action="/search"><button type="submit">Go</button></form>), html
+    assert_nil ActionController::Current.session[:_csrf_token]
   end
 end

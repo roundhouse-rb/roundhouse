@@ -292,6 +292,12 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
         assigned_constants(stmt, &mut boot_assigned);
     }
     declared.extend(boot_assigned.iter().cloned());
+    // Of `own_roots`, the whole names and first segments only: a nested name's last segment (simple_form's
+    // `SimpleForm::Helpers::Validators`) is found from inside its namespace, not from another gem's class.
+    let reachable_roots: crate::det::HashSet<&str> = own
+        .iter()
+        .flat_map(|o| std::iter::once(o.as_str()).chain(o.split("::").next().filter(|_| o.contains("::"))))
+        .collect();
     // Not a constant some gem of the app, Ruby's standard library or the app itself may define: only one nothing could.
     let absent = |written: &[&Symbol]| {
         let written = rooted_tail(written).1;
@@ -302,6 +308,18 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
             && !crate::gems::is_stdlib_namespace(root)
             && !crate::gems::is_core_constant(&segments)
             && !own_roots.contains(root)
+            && !declared.contains(root)
+    };
+    // `absent` for a gem's own read whose root no scope of its class's chain holds: Ruby looks it up there and at the
+    // top level, so only a whole name or a namespace's first segment can answer it.
+    let absent_beyond_nested_leaves = |written: &[&Symbol]| {
+        let written = rooted_tail(written).1;
+        let Some(root) = written.first().map(|r| r.as_str()) else { return false };
+        let segments: Vec<&str> = written.iter().map(|p| p.as_str()).collect();
+        index.owners(&segments.join("::")).is_empty()
+            && !crate::gems::is_stdlib_namespace(root)
+            && !crate::gems::is_core_constant(&segments)
+            && !reachable_roots.contains(root)
             && !declared.contains(root)
     };
     // Every class and constant by its full name: a gem's relative read names one only from where it is looked up.
@@ -368,7 +386,23 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
                 // where the framework may define it (responders' `Renderers::RENDERERS` in `ActionController::Responder`).
                 [] => {
                     let framework = owner.split("::").next().is_some_and(|r| super::app::FRAMEWORK_ROOTS.contains(&r));
-                    return !framework && absent(written);
+                    // Not where an ancestor's namespace holds the root: Ruby finds it there as it does a bare read.
+                    let mut seen: crate::det::HashSet<String> = crate::det::HashSet::default();
+                    let mut pending: Vec<String> = ancestry.get(owner).into_iter().flatten().cloned().collect();
+                    while let Some(scope) = pending.pop() {
+                        if !seen.insert(scope.clone()) {
+                            continue;
+                        }
+                        // Not absent on a search that stopped short: an unread ancestor may hold the root.
+                        if seen.len() > 1024 {
+                            return false;
+                        }
+                        if full_names.contains(&format!("{scope}::{root}")) {
+                            return false;
+                        }
+                        pending.extend(ancestry.get(&scope).into_iter().flatten().cloned());
+                    }
+                    return !framework && absent_beyond_nested_leaves(written);
                 }
                 _ => return false,
             };

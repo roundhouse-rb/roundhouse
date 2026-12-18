@@ -50,6 +50,9 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
     let mut extensions: BTreeSet<String> = BTreeSet::new();
     // Whether a gem's `lib/` declares a constant, per gem and path: asked only for a name the app declares too.
     let mut declared: crate::det::HashMap<(String, String), bool> = Default::default();
+    // Direct dependencies of the root Gemfile and of every reachable in-repo PATH engine.
+    let direct_list: Vec<&str> = lock.direct_and_in_repo_dependencies();
+    let direct_deps: HashSet<&str> = direct_list.iter().copied().collect();
     let mut consider = |path: &str, from_gem: bool, required: bool| {
         if !required && ported.contains(path) {
             return;
@@ -69,8 +72,8 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
             return;
         }
         // Not every standard-library gem the app names: Spinel serves most of those itself, so only a source gem's own needs reach one.
-        // Not an unlisted transitive gem: the fate table classifies an app's direct dependencies, so a transitive one reads as unknown whatever it is (rack).
-        let direct = lock.dependencies.iter().any(|d| d == gem);
+        // Not an unlisted transitive gem: the fate table classifies direct app and in-repo engine dependencies, so an external gem's transitive dep reads as unknown whatever it is (rack).
+        let direct = direct_deps.contains(gem);
         // A dependency a sourced gem declares (typeid's uuid7) comes with it, whatever the table says of it.
         let needed_by_source = from_gem && sourced.iter().any(|s| lock.spec_deps.get(*s).is_some_and(|deps| deps.iter().any(|d| d == gem)));
         match crate::gems::fate_of(gem) {
@@ -182,18 +185,18 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
     for dep in required {
         consider(dep, true, true);
     }
-    // Not only gems the app names: Bundler requires every direct dependency, and one that depends on a gem compiled from source can extend it as it loads (devise_invitable's `Devise.add_module :invitable`).
+    // Not only gems the app names: Bundler requires every direct dependency (including an in-repo engine's), and one that depends on a gem compiled from source can extend it as it loads (devise_invitable's `Devise.add_module :invitable`).
     let mut extenders: Vec<String> = Vec::new();
-    for gem in &lock.dependencies {
+    for &gem in &direct_list {
         // Not only this pass's: a gem an earlier pass brought in (`app.auto_source_gems`) is compiled too.
         let sourced = |d: &str| out.contains(d) || lock.source.iter().any(|s| s == d) || app.auto_source_gems.iter().any(|g| g == d);
-        let depends_on_sourced = lock.spec_deps.get(gem.as_str()).is_some_and(|deps| deps.iter().any(|d| sourced(d)));
+        let depends_on_sourced = lock.spec_deps.get(gem).is_some_and(|deps| deps.iter().any(|d| sourced(d)));
         if !depends_on_sourced || sourced(gem) || !matches!(crate::gems::fate_of(gem), GemFate::Unknown) {
             continue;
         }
         // Not a Rails plugin the lockfile alone marks: compiled from source, it no longer loads Rails (devise-two-factor).
         if lock.is_in_repo(gem) || lock.is_from_git(gem) || lock.is_source(gem)
-            || app.extensions.rails_dependent.iter().any(|row| row.gem == *gem && !row.inferred)
+            || app.extensions.rails_dependent.iter().any(|row| row.gem == gem && !row.inferred)
         {
             continue;
         }
@@ -203,12 +206,12 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
             continue;
         }
         let lib = installed.join("lib");
-        let has_entry = match lock.gemfile_requires.get(gem.as_str()).filter(|f| !f.is_empty()) {
+        let has_entry = match lock.gemfile_requires.get(gem).filter(|f| !f.is_empty()) {
             Some(features) => features.iter().all(|f| vfs.exists(&lib.join(if f.ends_with(".rb") { f.clone() } else { format!("{f}.rb") }))),
             None => [gem.to_string(), gem.replace('-', "/")].iter().any(|f| vfs.exists(&lib.join(format!("{f}.rb")))),
         };
         if has_entry {
-            extenders.push(gem.clone());
+            extenders.push(gem.to_string());
         }
     }
     out.extend(extenders);

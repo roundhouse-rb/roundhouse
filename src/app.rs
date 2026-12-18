@@ -140,6 +140,11 @@ pub struct App {
     /// unknown keywords through `super` into `Data#initialize`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_data_super_keywords: bool,
+    /// True when the target natively supports runtime `Object#extend` on any
+    /// live object (CRuby / JRuby), so `lower::object_extend` leaves instance
+    /// `extend` calls in place instead of replacing them with raise stubs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_object_extend: bool,
     /// Each gem-source file whose top level runs more than declarations
     /// when Ruby loads it (`ingest::library_class::file_program`): its
     /// declarations, statements and requires, in source order. The Ruby
@@ -470,6 +475,14 @@ pub struct App {
     /// worker makes reaches the web processes' sockets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cable_redis: Option<CableRedisConfig>,
+    /// `config/cable.yml`'s production `adapter: solid_cable`, read at
+    /// ingest by `ingest::cable_yml::parse_solid`, with the SQLite file of
+    /// the database it writes (config/database.yml's production
+    /// configuration that `connects_to` names, else the primary). The
+    /// Ruby tree then sends every broadcast through that file, so one a
+    /// Puma worker makes reaches the sockets of the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cable_solid: Option<CableSolidConfig>,
     /// Model names whose attachment sgid the app resolves even when
     /// its SIGNATURE fails — campfire's `%w[ User ]`, read by
     /// [`crate::ingest::on_load_reopen`] from the `from_node` reopen
@@ -588,6 +601,17 @@ pub struct App {
     /// call site from this. Empty for apps that register no formats.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub time_formats: BTreeMap<Symbol, TimeFormat>,
+    /// The names an app registers in `Date::DATE_FORMATS`, the Date's own
+    /// table, which a Date's `to_fs` reads instead of the Time one. Only
+    /// the names are kept: a Date's call under one of them is left as
+    /// written (`lower::time_current`), not formatted.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub date_format_names: BTreeSet<Symbol>,
+    /// The `typed_store` attributes declared `date`. They are typed `Time`
+    /// like a `time` one, so `lower::time_current` keeps this list to tell
+    /// their bare `to_fs` from a Time's. Filled by that lowering.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub typed_store_date_attrs: BTreeSet<Symbol>,
     /// `X.prepend Y` / `X.include Y` registered by a
     /// `config/initializers/` file — the one initializer shape that
     /// CHANGES METHOD LOOKUP, and therefore the one a tree cannot
@@ -692,6 +716,12 @@ pub struct App {
     /// `ingest::database_yml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub database_pragmas: Vec<(String, Vec<String>)>,
+    /// `config/database.yml`'s per-environment pool size for the primary
+    /// database (`max_connections:`, or `pool:`), when a literal: the
+    /// Db shims' pool when `configure` is not given one (see
+    /// `ingest::database_yml::database_pool_sizes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub database_pool_sizes: Vec<(String, u32)>,
     /// `config/database.yml`'s configurations, every environment's,
     /// resolved at build time ([`crate::database`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1562,6 +1592,7 @@ impl App {
             native_library_keywords: false,
             partial_rows: false,
             native_data_super_keywords: false,
+            native_object_extend: false,
             file_programs: Vec::new(),
             boot_gem_entries: Vec::new(),
             controllers: Vec::new(),
@@ -1615,6 +1646,7 @@ impl App {
             sidekiq_redis: SidekiqRedisConfig::default(),
             sidekiq_worker: SidekiqWorkerDefaults::default(),
             cable_redis: None,
+            cable_solid: None,
             attachable_unsigned_models: Vec::new(),
             pending_attachment_on_load: Vec::new(),
             load_hook_class_macros: Vec::new(),
@@ -1631,6 +1663,8 @@ impl App {
             html_safe_method_defs: BTreeSet::new(),
             html_safe_whole_defs: BTreeSet::new(),
             time_formats: BTreeMap::new(),
+            date_format_names: BTreeSet::new(),
+            typed_store_date_attrs: BTreeSet::new(),
             module_mixins: Vec::new(),
             rake_tasks_source: None,
             rake_task_gaps: Vec::new(),
@@ -1645,6 +1679,7 @@ impl App {
             app_requires: Vec::new(),
             sql_functions: Vec::new(),
             database_pragmas: Vec::new(),
+            database_pool_sizes: Vec::new(),
             databases: Vec::new(),
             model_databases: indexmap::IndexMap::new(),
             database_refusals: Vec::new(),
@@ -1768,6 +1803,36 @@ mod includers_of_modules_tests {
         ClassId(Symbol::from(name))
     }
 
+    /// Thirty modules, each reopened twice and including the one below in both openings: each module is walked once,
+    /// not once per path (2^30), and the chain is the thirty in order.
+    #[test]
+    fn a_module_reached_by_many_paths_is_walked_once() {
+        let names: Vec<String> = (0..30).map(|i| format!("Level{i}")).collect();
+        let mut classes = vec![opening(&names[0], true, &[])];
+        for pair in names.windows(2) {
+            classes.push(opening(&pair[1], true, &[pair[0].as_str()]));
+            classes.push(opening(&pair[1], true, &[pair[0].as_str()]));
+        }
+        let top = id(&names[29]);
+        let chain = super::include_ancestors(vec![vec![top]], &Default::default(), &classes);
+        let expected: Vec<ClassId> = names.iter().rev().map(|n| id(n)).collect();
+        assert_eq!(chain, expected);
+    }
+
+    /// `Shared` first reached at the depth limit, where its own include of `Leaf` is cut, then included directly: the
+    /// direct include still brings `Leaf`.
+    #[test]
+    fn a_walk_cut_at_the_depth_limit_is_not_reused_by_a_shallower_include() {
+        let names: Vec<String> = (0..32).map(|i| format!("Deep{i}")).collect();
+        let mut classes = vec![opening("Leaf", true, &[]), opening("Shared", true, &["Leaf"])];
+        for pair in names.windows(2) {
+            classes.push(opening(&pair[0], true, &[pair[1].as_str()]));
+        }
+        classes.push(opening(&names[31], true, &["Shared"]));
+        let chain = super::include_ancestors(vec![vec![id(&names[0])], vec![id("Shared")]], &Default::default(), &classes);
+        assert!(chain.contains(&id("Leaf")), "{chain:?}");
+    }
+
     /// `C` includes `Leaf`, and a later opening of `C` that includes
     /// nothing (the one a lifted `C.class_eval { def x … }` adds) leaves
     /// `C` an includer of `Leaf`, and of `Inner` through it.
@@ -1860,6 +1925,28 @@ impl SidekiqRedisConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CableRedisConfig {
     pub url: RedisSetting,
+    pub channel_prefix: String,
+}
+
+/// `config/cable.yml`'s production `adapter: solid_cable` settings, as
+/// solid_cable 4.1's `SolidCable::Configuration` reads them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CableSolidConfig {
+    /// `connects_to: { database: { writing: <name> } }`, or `None` for
+    /// the primary (`SolidCable::Record` without `connects_to`).
+    pub database: Option<String>,
+    /// The SQLite file that configuration names in production, resolved
+    /// at ingest once config/database.yml is read (empty until then).
+    pub database_file: String,
+    /// Seconds between polls (`polling_interval`, default 0.1).
+    pub polling_interval: f64,
+    /// Seconds a message is kept (`message_retention`, default 1 day).
+    pub message_retention: f64,
+    /// Rows a trim deletes at once (`trim_batch_size`, default 100).
+    pub trim_batch_size: i64,
+    /// Whether writes trim old messages (`autotrim`, default true).
+    pub autotrim: bool,
+    /// Action Cable's `channel_prefix` (`""` for none).
     pub channel_prefix: String,
 }
 
@@ -2008,7 +2095,8 @@ pub(crate) fn model_include_groups(model: &Model) -> Vec<Vec<crate::ident::Class
 /// below it. One already there below the point moves the point below
 /// itself, once a module has gone in (`include_modules_at`'s `c_seen`).
 /// One call's arguments go in last to first, so `include A, B` looks in
-/// `A`, then `B`. A module's own includes are taken one call each.
+/// `A`, then `B`. A module's own include calls are read the same way,
+/// across all of its openings.
 ///
 /// An `ActiveSupport::Concern` defers the concerns it includes: its
 /// includer includes them first, in the order it named them, then the
@@ -2020,21 +2108,43 @@ pub(crate) fn model_include_ancestors(
     model: &Model,
     library_classes: &[crate::dialect::LibraryClass],
 ) -> Vec<crate::ident::ClassId> {
+    include_ancestors(model_include_groups(model), &crate::det::HashSet::default(), library_classes)
+}
+
+/// [`model_include_ancestors`] for any class's include calls (one group per call), above what its superclasses
+/// already hold: Ruby skips a module the superclass chain has, and a concern its includer's superclass includes.
+pub(crate) fn include_ancestors(
+    groups: Vec<Vec<crate::ident::ClassId>>,
+    inherited: &crate::det::HashSet<crate::ident::ClassId>,
+    library_classes: &[crate::dialect::LibraryClass],
+) -> Vec<crate::ident::ClassId> {
     use crate::ident::ClassId;
     struct Modules<'a> {
-        includes: crate::det::HashMap<&'a ClassId, &'a Vec<ClassId>>,
+        includes: crate::det::HashMap<&'a ClassId, Vec<Vec<ClassId>>>,
         concerns: crate::det::HashSet<&'a ClassId>,
+        inherited: &'a crate::det::HashSet<ClassId>,
+        // Not re-walked per edge: a module several modules include would be expanded once per path, exponentially.
+        walked: std::cell::RefCell<crate::det::HashMap<ClassId, (Vec<ClassId>, Vec<ClassId>)>>,
+        walking: std::cell::RefCell<crate::det::HashSet<ClassId>>,
+        // Not cached when set: a walk the depth limit or a cycle cut short would lend its gap to a shallower include.
+        cut: std::cell::Cell<bool>,
     }
     impl Modules<'_> {
         /// A module's ancestors below it, and, for a concern, the concerns
         /// it defers to its includer.
         fn own(&self, id: &ClassId, depth: usize) -> (Vec<ClassId>, Vec<ClassId>) {
+            if let Some(walked) = self.walked.borrow().get(id) {
+                return walked.clone();
+            }
             let (mut chain, mut deferred) = (Vec::new(), Vec::new());
-            if depth > 32 {
+            if depth > 32 || !self.walking.borrow_mut().insert(id.clone()) {
+                self.cut.set(true);
                 return (chain, deferred);
             }
+            let outer_cut = self.cut.replace(false);
             let concern = self.concerns.contains(id);
-            for n in self.includes.get(id).into_iter().flat_map(|v| v.iter()) {
+            // One call's arguments last to first, as `Module#include(*mods)` takes them.
+            for n in self.includes.get(id).into_iter().flatten().flat_map(|group| group.iter().rev()) {
                 if n == id {
                     continue;
                 }
@@ -2044,6 +2154,11 @@ pub(crate) fn model_include_ancestors(
                     self.include(&mut chain, n, depth + 1);
                 }
             }
+            self.walking.borrow_mut().remove(id);
+            if !self.cut.get() {
+                self.walked.borrow_mut().insert(id.clone(), (chain.clone(), deferred.clone()));
+            }
+            self.cut.set(outer_cut || self.cut.get());
             (chain, deferred)
         }
 
@@ -2051,11 +2166,12 @@ pub(crate) fn model_include_ancestors(
         /// or the including module) sits just above index 0.
         fn include(&self, chain: &mut Vec<ClassId>, m: &ClassId, depth: usize) {
             if depth > 32 {
+                self.cut.set(true);
                 return;
             }
             let (below, deferred) = self.own(m, depth);
             if self.concerns.contains(m) {
-                if chain.contains(m) {
+                if chain.contains(m) || self.inherited.contains(m) {
                     return;
                 }
                 for dep in &deferred {
@@ -2064,6 +2180,9 @@ pub(crate) fn model_include_ancestors(
             }
             let mut point = 0;
             for a in std::iter::once(m.clone()).chain(below) {
+                if self.inherited.contains(&a) {
+                    continue;
+                }
                 match chain.iter().position(|present| *present == a) {
                     Some(at) => {
                         if point > 0 && at >= point {
@@ -2078,20 +2197,25 @@ pub(crate) fn model_include_ancestors(
             }
         }
     }
+    // Not the last opening's includes alone: a reopened module includes what each of its openings does.
+    let mut includes: crate::det::HashMap<&ClassId, Vec<Vec<ClassId>>> = crate::det::HashMap::default();
+    for lc in library_classes.iter().filter(|lc| lc.is_module && !lc.includes.is_empty()) {
+        includes.entry(&lc.name).or_default().extend(crate::ingest::app::include_statements(lc));
+    }
     let modules = Modules {
-        includes: library_classes
-            .iter()
-            .filter(|lc| lc.is_module && !lc.includes.is_empty())
-            .map(|lc| (&lc.name, &lc.includes))
-            .collect(),
+        includes,
         concerns: library_classes
             .iter()
             .filter(|lc| lc.is_module && extends_active_support_concern(lc))
             .map(|lc| &lc.name)
             .collect(),
+        inherited,
+        walked: Default::default(),
+        walking: Default::default(),
+        cut: Default::default(),
     };
     let mut chain: Vec<ClassId> = Vec::new();
-    for group in model_include_groups(model) {
+    for group in groups {
         for id in group.iter().rev() {
             modules.include(&mut chain, id, 0);
         }

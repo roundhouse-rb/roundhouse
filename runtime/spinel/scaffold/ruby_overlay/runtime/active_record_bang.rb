@@ -87,6 +87,16 @@ module ActiveRecord
       _equality_key? ? [self.class, id].hash : super
     end
 
+    # AR core's `<=>`: records of one class order by their keys
+    # (`to_key`, nil for a record without one), so `[bob, dave].sort`
+    # sorts by id; another class compares as Object's does.
+    def <=>(other)
+      return super unless other.is_a?(self.class)
+      mine = _equality_key? ? [id] : nil
+      theirs = other._equality_key? ? [other.id] : nil
+      mine <=> theirs
+    end
+
     def _equality_key?
       persisted? || destroyed? || !(id.nil? || id == 0 || id == "")
     end

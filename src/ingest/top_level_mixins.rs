@@ -145,6 +145,14 @@ fn is_opening(lc: &LibraryClass) -> bool {
         && lc.constants.iter().all(|(_, v)| marked(v))
 }
 
+/// Whether `lc` is the single-statement top-level mixin opening created from `span`.
+pub(super) fn is_opening_at(lc: &LibraryClass, span: Span) -> bool {
+    is_opening(lc)
+        && lc.constants.is_empty()
+        && lc.unknown_calls.len() == 1
+        && lc.unknown_calls[0].span == span
+}
+
 /// Each opening takes the kind of `X`'s declaration; one whose `X` or module the program does not declare, or whose
 /// `X` is a model, is reported and left out.
 pub(super) fn settle(app: &mut App) {

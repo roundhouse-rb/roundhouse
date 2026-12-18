@@ -138,6 +138,10 @@ S << scenario("in_float", "PlainWorker.perform_in(1.5, 2)") { PlainWorker.perfor
 S << scenario("in_epoch", "OkWorker.perform_in(#{FUTURE}, 2)") { OkWorker.perform_in(FUTURE, 2) }
 S << scenario("at_epoch", "OkWorker.perform_at(#{FUTURE}, 3)") { OkWorker.perform_at(FUTURE, 3) }
 S << scenario("at_time", "OkWorker.perform_at(Time.at(#{FUTURE}), 3)") { OkWorker.perform_at(Time.at(FUTURE), 3) }
+# A later delay replaces an earlier one only when it lands in the future (`Setter#at`).
+S << scenario("set_wait_in_zero", "OkWorker.set(wait: 60).perform_in(0, 4)") { OkWorker.set(wait: 60).perform_in(0, 4) }
+S << scenario("set_wait_in_later", "OkWorker.set(wait: 60).perform_in(120, 4)") { OkWorker.set(wait: 60).perform_in(120, 4) }
+S << scenario("set_wait_then_zero", "OkWorker.set(wait: 60).set(wait: 0).perform_async(4)") { OkWorker.set(wait: 60).set(wait: 0).perform_async(4) }
 S << scenario("in_zero", "OkWorker.perform_in(0, 4)") { OkWorker.perform_in(0, 4) }
 S << scenario("at_past", "OkWorker.perform_at(Time.now - 60, 4)") { OkWorker.perform_at(Time.now - 60, 4) }
 S << scenario("in_all_options", "OptionsWorker.perform_in(60, 5)") { OptionsWorker.perform_in(60, 5) }

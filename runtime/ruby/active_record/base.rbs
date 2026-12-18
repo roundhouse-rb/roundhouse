@@ -62,6 +62,9 @@ module ActiveRecord
   def self.enum_int_or_nil: (String text, Array[String] labels, Array[Integer] values, Array[String] texts, String attr) -> Integer?
   def self.enum_str: (String text, Array[String] labels, Array[String] values, String attr) -> String
   def self.enum_str_or_nil: (String text, Array[String] labels, Array[String] values, String attr) -> String?
+  def self.enum_str_kept: (String text, Array[String] labels, Array[String] values, String attr) -> String
+  def self.enum_int_kept: (String text, Array[String] labels, Array[Integer] values, Array[String] texts, String attr) -> Integer?
+  def self.enum_str_kept_or_nil: (String text, Array[String] labels, Array[String] values, String attr) -> String?
   def self.enum_label_str: (String value, Array[String] labels, Array[String] values) -> String?
   def self.enum_label: (Integer value, Array[String] labels, Array[Integer] values) -> String?
 
@@ -185,7 +188,7 @@ module ActiveRecord
     def self.schema_decimal_columns: () -> Array[Symbol]
     def self.schema_enum_columns: () -> Array[Symbol]
     def self.schema_coded_columns: () -> Array[Symbol]
-    def self._coded_where_value: (String col, untyped value) -> String?
+    def self._coded_where_values: (String col, untyped value) -> Array[String]
     def self._coded_forces_equality: (String col, untyped value) -> bool
     def self._enum_where_value: (String _col, Integer | Float | bool | Symbol | String | nil _value) -> (Integer | String)?
     def self.instantiate: (Hash[String, untyped] _row) -> Base
@@ -221,6 +224,9 @@ module ActiveRecord
     def has_changes_to_save?: () -> bool
     def changes_applied: () -> void
     def attribute_was: (String name) -> untyped
+    def attribute_change: (String name) -> untyped
+    def attribute_in_database: (String name) -> untyped
+    def attribute_before_last_save: (String name) -> untyped
     def attribute_will_change!: (Symbol | String name) -> nil
     def clear_attribute_change: (String name) -> nil
     def restore_attribute!: (String name) -> nil

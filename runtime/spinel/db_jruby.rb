@@ -120,9 +120,21 @@ module Db
   # capturing; an Array ⇒ accumulate each issued SQL string.
   @query_log = nil
 
+  # The app's own pool size for this environment, config/database.yml's
+  # `max_connections:` (or `pool:`) when a literal there, else `fallback`
+  # (generated: `project::apply_database_pool_sizes`). Rails sizes its
+  # pool from that key; a test that runs its own threads states one.
+  def self.configured_pool_size(fallback)
+    size = fallback
+    # >>> generated: database-pool-size
+    # <<< generated: database-pool-size
+    size
+  end
+
   # Pool size defaults to the Puma thread count (RAILS_MAX_THREADS) so
-  # every concurrently-serving thread can hold its own JDBC connection.
-  def self.configure(path, pool_size: ENV.fetch("RAILS_MAX_THREADS", "3").to_i)
+  # every concurrently-serving thread can hold its own JDBC connection, unless the app's database.yml
+  # names one for this environment.
+  def self.configure(path, pool_size: configured_pool_size(ENV.fetch("RAILS_MAX_THREADS", "3").to_i))
     @mutex = Mutex.new
     @cv    = ConditionVariable.new
     @free  = []
@@ -312,6 +324,13 @@ module Db
   # One database: a connection handle is the shared one (db.rbs).
   def self.connection_slot(_base)
     -1
+  end
+
+  # Whether this thread is being killed: its `ensure` clauses run with
+  # status "aborting". Rails' `within_new_transaction` rolls back then,
+  # rather than committing a block that never finished.
+  def self.thread_aborting?
+    Thread.current.status == "aborting"
   end
 
   def self.transaction_open?
@@ -1369,7 +1388,15 @@ module Db
     log
   end
 
+  # Transaction control as Rails' SQLite adapter logs it (activerecord 8,
+  # `SQLite3::DatabaseStatements`: `"BEGIN #{mode} TRANSACTION"`, and every
+  # transaction here begins IMMEDIATE, as Rails 8's do), for what a
+  # `sql.active_record` subscriber or a query capture sees. The statement
+  # run is the bare word.
+  LOGGED_TRANSACTION_SQL = { "BEGIN" => "BEGIN immediate TRANSACTION", "COMMIT" => "COMMIT TRANSACTION", "ROLLBACK" => "ROLLBACK TRANSACTION" }.freeze
+
   def self.record_query(sql)
+    sql = LOGGED_TRANSACTION_SQL.fetch(sql, sql)
     @query_log.push(sql) unless @query_log.nil?
     if defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
       ActiveSupport::Notifications.sql(sql)

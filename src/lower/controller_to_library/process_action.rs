@@ -92,7 +92,7 @@ pub(super) struct WrapFilters {
 }
 
 /// The dispatcher's parameter in a controller that reads `action_name`.
-const ROUTED_ACTION: &str = "routed_action";
+pub(super) const ROUTED_ACTION: &str = "routed_action";
 
 /// Lower only source expressions. The dispatcher also contains synthesized
 /// wrapper code and already lowered action tails, which must not be lowered
@@ -166,6 +166,7 @@ pub(super) fn synthesize_process_action(
     reads_action_name: bool,
     missing: &[Symbol],
     csp_header: bool,
+    emit_entry_guards: bool,
 ) -> MethodDef {
     let mut stmts: Vec<Expr> = Vec::new();
 
@@ -177,18 +178,8 @@ pub(super) fn synthesize_process_action(
     // this method, so a parameter named `action_name` would hide the
     // String reader from a bare `action_name` in the body.
     let param = if reads_action_name { ROUTED_ACTION } else { "action_name" };
-    if reads_action_name {
-        // Explicit `self` so Rust emits `self.assign_action_name(...)`
-        // against the shim's `&mut self` method (a receiverless Send
-        // becomes a bare function call). Also feeds `mutates_self`
-        // propagation so `process_action` is not classified static.
-        stmts.push(syn(ExprNode::Send {
-            recv: Some(syn(ExprNode::SelfRef)),
-            method: Symbol::from("assign_action_name"),
-            args: vec![var_ref(param)],
-            block: None,
-            parenthesized: true,
-        }));
+    if emit_entry_guards && reads_action_name {
+        stmts.push(assign_action_name_stmt(param));
     }
 
     // A route naming an action this controller does not define (no
@@ -199,33 +190,11 @@ pub(super) fn synthesize_process_action(
     // `case` below falls through and the request answers 200 with an
     // empty body. Only controllers with such a route get the guard;
     // every other dispatcher is unchanged.
-    let not_found_guard = (!missing.is_empty()).then(|| {
-        let raise = syn(ExprNode::Send {
-            recv: None,
-            method: Symbol::from("raise"),
-            args: vec![
-                syn(ExprNode::Const {
-                    path: vec![Symbol::from("AbstractController"), Symbol::from("ActionNotFound")],
-                }),
-                syn(ExprNode::StringInterp {
-                    parts: vec![
-                        crate::expr::InterpPart::Text { value: "The action '".to_string() },
-                        crate::expr::InterpPart::Expr { expr: var_ref(param) },
-                        crate::expr::InterpPart::Text {
-                            value: format!("' could not be found for {}", enclosing_class.as_str()),
-                        },
-                    ],
-                }),
-            ],
-            block: None,
-            parenthesized: false,
-        });
-        syn(ExprNode::If {
-            cond: include_check(missing, &[], param),
-            then_branch: raise,
-            else_branch: empty_seq(),
-        })
-    });
+    let not_found_guard = if emit_entry_guards {
+        action_not_found_guard(missing, &enclosing_class, param)
+    } else {
+        None
+    };
 
     // Each `prepend_around_action`, with the index in `stmts` where its
     // block begins; folded once the statements after it are built.
@@ -444,6 +413,1021 @@ pub(super) fn synthesize_process_action(
         // True when the dispatcher writes `action_name` via the shim.
         mutates_self: reads_action_name,
         block_param: None,
+    }
+}
+
+/// Default internal name for Roundhouse's synthesized dispatcher when a
+/// controller hierarchy also defines its own `def process_action(...)` override.
+pub(super) const INTERNAL_PROCESS_ACTION: &str = "_roundhouse_process_action";
+/// Default internal name for normalized user `process_action` hooks when a
+/// controller hierarchy shares/chains overrides across inheritance.
+pub(super) const INTERNAL_PROCESS_ACTION_HOOK: &str = "_roundhouse_process_action_hook";
+
+/// Where `super` inside a normalized user `process_action` hook dispatches.
+#[derive(Clone, Copy)]
+pub(super) enum ProcessActionSuperTarget<'a> {
+    /// Call `self.<disp_name>(arg)` — the topmost user hook enters the concrete
+    /// controller's synthesized dispatcher.
+    Dispatcher(&'a str),
+    /// Call `super(arg)` — a subclass hook delegates to its parent controller's
+    /// normalized hook method of the same name.
+    ParentHook,
+}
+
+fn assign_action_name_stmt(param: &str) -> Expr {
+    // Explicit `self` so Rust emits `self.assign_action_name(...)`
+    // against the shim's `&mut self` method (a receiverless Send
+    // becomes a bare function call). Also feeds `mutates_self`
+    // propagation so `process_action` is not classified static.
+    syn(ExprNode::Send {
+        recv: Some(syn(ExprNode::SelfRef)),
+        method: Symbol::from("assign_action_name"),
+        args: vec![var_ref(param)],
+        block: None,
+        parenthesized: true,
+    })
+}
+
+fn action_not_found_guard(missing: &[Symbol], enclosing_class: &Symbol, param: &str) -> Option<Expr> {
+    (!missing.is_empty()).then(|| {
+        let raise = syn(ExprNode::Send {
+            recv: None,
+            method: Symbol::from("raise"),
+            args: vec![
+                syn(ExprNode::Const {
+                    path: vec![Symbol::from("AbstractController"), Symbol::from("ActionNotFound")],
+                }),
+                syn(ExprNode::StringInterp {
+                    parts: vec![
+                        crate::expr::InterpPart::Text { value: "The action '".to_string() },
+                        crate::expr::InterpPart::Expr { expr: var_ref(param) },
+                        crate::expr::InterpPart::Text {
+                            value: format!("' could not be found for {}", enclosing_class.as_str()),
+                        },
+                    ],
+                }),
+            ],
+            block: None,
+            parenthesized: false,
+        });
+        syn(ExprNode::If {
+            cond: include_check(missing, &[], param),
+            then_branch: raise,
+            else_branch: empty_seq(),
+        })
+    })
+}
+
+/// Pick a collision-free internal method name starting from `base`.
+pub(super) fn pick_unique_method_name(
+    base: &str,
+    used: &crate::det::HashSet<Symbol>,
+) -> String {
+    if !used.contains(&Symbol::from(base)) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if !used.contains(&Symbol::from(candidate.as_str())) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Synthesize a thin public `process_action(action_name)` entry point for a
+/// routed controller participating in an inherited/chained `process_action`
+/// hook hierarchy. Validates missing actions and initializes `action_name`
+/// once before entering `hook_name`.
+pub(super) fn synthesize_process_action_entry(
+    enclosing_class: Symbol,
+    hook_name: &str,
+    missing: &[Symbol],
+    reads_action_name: bool,
+) -> MethodDef {
+    let param = if reads_action_name { ROUTED_ACTION } else { "action_name" };
+    let mut stmts: Vec<Expr> = Vec::new();
+    if let Some(guard) = action_not_found_guard(missing, &enclosing_class, param) {
+        stmts.push(guard);
+    }
+    if reads_action_name {
+        stmts.push(assign_action_name_stmt(param));
+    }
+    stmts.push(syn(ExprNode::Send {
+        recv: Some(syn(ExprNode::SelfRef)),
+        method: Symbol::from(hook_name),
+        args: vec![var_ref(param)],
+        block: None,
+        parenthesized: true,
+    }));
+    let body = if stmts.len() == 1 {
+        stmts.pop().unwrap()
+    } else {
+        syn(ExprNode::Seq { exprs: stmts })
+    };
+    let param_sym = Symbol::from(param);
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("process_action"),
+        receiver: MethodReceiver::Instance,
+        params: vec![Param::positional(param_sym.clone())],
+        body,
+        signature: Some(crate::lower::typing::fn_sig(
+            vec![(param_sym, Ty::Sym)],
+            Ty::Nil,
+        )),
+        effects: EffectSet::default(),
+        enclosing_class: Some(enclosing_class),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: true,
+        block_param: None,
+    }
+}
+
+/// Abstract dispatcher stub emitted on an unrouted base controller (e.g.
+/// `ApplicationController`) whose normalized `process_action` hook calls
+/// `self.<disp_name>(arg)`, so every target sees the method on that base class.
+pub(super) fn synthesize_abstract_process_action_dispatcher(
+    enclosing_class: Symbol,
+    disp_name: &str,
+) -> MethodDef {
+    let param_sym = Symbol::from("_action_name");
+    let body = syn(ExprNode::Seq {
+        exprs: vec![
+            syn(ExprNode::Send {
+                recv: None,
+                method: Symbol::from("raise"),
+                args: vec![
+                    syn(ExprNode::Const { path: vec![Symbol::from("NotImplementedError")] }),
+                    syn(ExprNode::Lit {
+                        value: Literal::Str {
+                            value: "process_action must be overridden by subclass".to_string(),
+                        },
+                    }),
+                ],
+                block: None,
+                parenthesized: false,
+            }),
+            syn(ExprNode::Lit { value: Literal::Nil }),
+        ],
+    });
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from(disp_name),
+        receiver: MethodReceiver::Instance,
+        params: vec![Param::positional(param_sym.clone())],
+        body,
+        signature: Some(crate::lower::typing::fn_sig(
+            vec![(param_sym, Ty::Sym)],
+            Ty::Nil,
+        )),
+        effects: EffectSet::default(),
+        enclosing_class: Some(enclosing_class),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    }
+}
+
+/// Normalize a user-defined `def process_action(...)` hook into a `(Symbol) -> nil`
+/// method named `emitted_name` (`"process_action"` for a standalone leaf
+/// controller, or `hook_name` when chained across controller inheritance).
+///
+/// Rewrites `super` (in both body and materialized parameter defaults) to
+/// `super_target`, eliminates leftover `...`/`**` forwarding args after
+/// normalizing formals, keeps implicit `super` tied to the method binding when
+/// shadowed by block parameters, forwards mutated `*rest` arrays on bare `super`,
+/// and (when `entry_guards` is `Some`) validates missing actions and initializes
+/// `action_name` before executing the hook.
+pub(super) fn normalize_user_process_action(
+    mut user: MethodDef,
+    emitted_name: &str,
+    super_target: ProcessActionSuperTarget<'_>,
+    default_param_base: &Symbol,
+    entry_guards: Option<(&[Symbol], &Symbol, bool)>,
+    dispatcher_mutates_self: bool,
+) -> MethodDef {
+    let mut used_locals = collect_method_local_names(&user);
+    let forwarding_includes_action = user.params.first().is_some_and(|p| p.forwarding);
+
+    // Normalize the user's formals to the single routed action symbol param
+    // that every dispatcher caller passes (`controller.process_action(sym)`).
+    // When we synthesize the parameter name (forwarding `...`, leading `*rest`,
+    // keyword-only, or zero-arg hooks), pick a fresh name that cannot collide
+    // with any binding in the hook (`def process_action(*action_name)`).
+    let (mut param_name, mut rest_binding, tail_start): (Symbol, Option<(Symbol, bool)>, usize) =
+        if forwarding_includes_action {
+            (pick_fresh_param(default_param_base, &used_locals), None, 1)
+        } else if user.params.first().is_some_and(|p| p.rest && !p.keyword) {
+            let rest = user.params[0].name.clone();
+            let rest_binding = (!rest.as_str().is_empty()).then_some((rest, true));
+            (pick_fresh_param(default_param_base, &used_locals), rest_binding, 1)
+        } else if user.params.first().is_some_and(|p| !p.keyword && !p.rest && !p.forwarding) {
+            let first = if user.params[0].name.as_str().is_empty() {
+                pick_fresh_param(default_param_base, &used_locals)
+            } else {
+                user.params[0].name.clone()
+            };
+            let rest = user.params[1..]
+                .iter()
+                .find(|p| p.rest && !p.keyword && !p.name.as_str().is_empty())
+                .map(|p| (p.name.clone(), false));
+            (first, rest, 1)
+        } else {
+            (pick_fresh_param(default_param_base, &used_locals), None, 0)
+        };
+    used_locals.insert(param_name.clone());
+
+    let mut tail_params: Vec<crate::dialect::Param> = user.params[tail_start..].to_vec();
+
+    // If a block parameter shadows `param_name` around an implicit-forwarding
+    // `super` (`def process_action(name); [:show].each { |name| super }; end`),
+    // rename the method-level binding to a fresh non-shadowed local so bare
+    // `super` still forwards the method parameter while explicit `super(name)`
+    // keeps reading the block local.
+    let param_shadowed = block_shadows_local_around_implicit_super(&user.body, &param_name)
+        || tail_params
+            .iter()
+            .filter_map(|p| p.default.as_ref())
+            .any(|d| block_shadows_local_around_implicit_super(d, &param_name));
+    if param_shadowed {
+        let fresh = pick_fresh_param(&Symbol::from("__rh_action_name"), &used_locals);
+        used_locals.insert(fresh.clone());
+        rename_unshadowed_local(&mut user.body, &param_name, &fresh);
+        for p in &mut tail_params {
+            if let Some(d) = &mut p.default {
+                rename_unshadowed_local(d, &param_name, &fresh);
+            }
+        }
+        param_name = fresh;
+    }
+
+    // Same shadow protection when a leading `*rest` binding holds the routed
+    // action and a nested block shadows that rest name around bare `super`.
+    if let Some((ref rest_name, true)) = rest_binding {
+        let rest_shadowed = block_shadows_local_around_implicit_super(&user.body, rest_name)
+            || tail_params
+                .iter()
+                .filter_map(|p| p.default.as_ref())
+                .any(|d| block_shadows_local_around_implicit_super(d, rest_name));
+        if rest_shadowed {
+            let fresh = pick_fresh_param(&Symbol::from("__rh_action_rest"), &used_locals);
+            used_locals.insert(fresh.clone());
+            rename_unshadowed_local(&mut user.body, rest_name, &fresh);
+            for p in &mut tail_params {
+                if let Some(d) = &mut p.default {
+                    rename_unshadowed_local(d, rest_name, &fresh);
+                }
+            }
+            rest_binding = Some((fresh, true));
+        }
+    }
+
+    // Check whether the leading `*rest` array must be materialized before the
+    // hook body runs: whenever any default or the body reads it (including
+    // `OpAssign` targets and index/attr writes), OR assigns to it alongside a
+    // bare `super` (`args = [:show]; super`).
+    let has_bare_super = expr_has_bare_super(&user.body)
+        || tail_params
+            .iter()
+            .filter_map(|p| p.default.as_ref())
+            .any(expr_has_bare_super);
+    let materialize_leading_rest = match &rest_binding {
+        Some((rest_name, true)) => {
+            expr_reads_local(&user.body, rest_name)
+                || tail_params
+                    .iter()
+                    .filter_map(|p| p.default.as_ref())
+                    .any(|d| expr_reads_local(d, rest_name))
+                || (has_bare_super
+                    && (expr_writes_local(&user.body, rest_name)
+                        || tail_params
+                            .iter()
+                            .filter_map(|p| p.default.as_ref())
+                            .any(|d| expr_writes_local(d, rest_name))))
+        }
+        _ => false,
+    };
+
+    let rest_ref = rest_binding.as_ref().map(|(n, inc)| (n, *inc, materialize_leading_rest));
+    let kwrest_name = tail_params
+        .iter()
+        .find(|p| p.rest && p.keyword && !p.name.as_str().is_empty())
+        .map(|p| p.name.clone());
+    rewrite_process_action_super(
+        &mut user.body,
+        &param_name,
+        rest_ref,
+        rest_ref,
+        kwrest_name.as_ref(),
+        super_target,
+        forwarding_includes_action,
+    );
+
+    // Materialize entry guards (ActionNotFound + assign_action_name) first,
+    // then omitted rest, optional, keyword, and block parameters in source
+    // order so stripping them from the `(Symbol) -> nil` entry point never
+    // leaves dangling local reads. Reject additional required parameters that
+    // Rails' single-argument `process_action(action_name)` call cannot satisfy.
+    let mut prelude: Vec<Expr> = Vec::new();
+    let mut entry_mutates_self = false;
+    if let Some((missing, enclosing_class, reads_action_name)) = entry_guards {
+        if let Some(guard) = action_not_found_guard(missing, enclosing_class, param_name.as_str()) {
+            prelude.push(guard);
+        }
+        if reads_action_name {
+            prelude.push(assign_action_name_stmt(param_name.as_str()));
+            entry_mutates_self = true;
+        }
+    }
+
+    let tail_reads = |name: &Symbol, after_idx: usize, body: &Expr| -> bool {
+        expr_reads_local(body, name)
+            || tail_params[after_idx..]
+                .iter()
+                .filter_map(|p| p.default.as_ref())
+                .any(|d| expr_reads_local(d, name))
+    };
+
+    if materialize_leading_rest {
+        if let Some((ref rest_name, true)) = rest_binding {
+            let rhs = syn(ExprNode::Array {
+                elements: vec![var_ref(param_name.as_str())],
+                style: ArrayStyle::Brackets,
+            });
+            prelude.push(syn(ExprNode::Assign {
+                target: crate::expr::LValue::Var { id: VarId(0), name: rest_name.clone() },
+                value: rhs,
+            }));
+        }
+    }
+
+    for (idx, p) in tail_params.iter().enumerate() {
+        if p.forwarding {
+            continue;
+        }
+        if p.rest && !p.keyword {
+            if !p.name.as_str().is_empty() && tail_reads(&p.name, idx + 1, &user.body) {
+                let rhs = syn(ExprNode::Array { elements: vec![], style: ArrayStyle::Brackets });
+                prelude.push(syn(ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: VarId(0), name: p.name.clone() },
+                    value: rhs,
+                }));
+            }
+        } else if p.rest && p.keyword {
+            if !p.name.as_str().is_empty() && tail_reads(&p.name, idx + 1, &user.body) {
+                let rhs = syn(ExprNode::Hash { entries: vec![], kwargs: false });
+                prelude.push(syn(ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: VarId(0), name: p.name.clone() },
+                    value: rhs,
+                }));
+            }
+        } else if let Some(default_expr) = &p.default {
+            if !p.name.as_str().is_empty() {
+                let mut rewritten_default = default_expr.clone();
+                rewrite_process_action_super(
+                    &mut rewritten_default,
+                    &param_name,
+                    rest_ref,
+                    rest_ref,
+                    kwrest_name.as_ref(),
+                    super_target,
+                    forwarding_includes_action,
+                );
+                prelude.push(syn(ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: VarId(0), name: p.name.clone() },
+                    value: rewritten_default,
+                }));
+            }
+        } else if !p.name.as_str().is_empty() {
+            let kind = crate::diagnostic::DiagnosticKind::Unsupported {
+                construct: Symbol::from("process_action"),
+                detail: format!(
+                    "process_action override requires unsupported additional parameter `{}`",
+                    p.name.as_str()
+                ),
+                target: None,
+            };
+            crate::emit::diagnostics::push(crate::diagnostic::Diagnostic {
+                span: user.name_span,
+                severity: crate::diagnostic::Severity::Error,
+                message: format!(
+                    "unsupported process_action override: additional required parameter `{}` cannot be supplied by controller dispatch",
+                    p.name.as_str()
+                ),
+                kind,
+            });
+        }
+    }
+
+    if let Some(ref blk) = user.block_param {
+        if !blk.name.as_str().is_empty() && expr_reads_local(&user.body, &blk.name) {
+            prelude.push(syn(ExprNode::Assign {
+                target: crate::expr::LValue::Var { id: VarId(0), name: blk.name.clone() },
+                value: syn(ExprNode::Lit { value: Literal::Nil }),
+            }));
+        }
+    }
+
+    if !prelude.is_empty() {
+        let prev = std::mem::replace(&mut user.body, empty_seq());
+        user.body = match *prev.node {
+            ExprNode::Seq { mut exprs } => {
+                prelude.append(&mut exprs);
+                syn(ExprNode::Seq { exprs: prelude })
+            }
+            other => {
+                prelude.push(Expr::new(prev.span, other));
+                syn(ExprNode::Seq { exprs: prelude })
+            }
+        };
+    }
+
+    if !tail_returns_nil_or_target(&user.body, super_target) {
+        let prev = std::mem::replace(&mut user.body, empty_seq());
+        let nil_expr = syn(ExprNode::Lit { value: Literal::Nil });
+        user.body = match *prev.node {
+            ExprNode::Seq { mut exprs } => {
+                exprs.push(nil_expr);
+                syn(ExprNode::Seq { exprs })
+            }
+            other => syn(ExprNode::Seq { exprs: vec![Expr::new(prev.span, other), nil_expr] }),
+        };
+    }
+
+    user.name = Symbol::from(emitted_name);
+    user.visibility = crate::dialect::MethodVisibility::Public;
+    user.params = vec![Param::positional(param_name.clone())];
+    user.unsupported_formals = None;
+    user.has_anonymous_block = false;
+    user.block_param = None;
+    user.signature = Some(crate::lower::typing::fn_sig(
+        vec![(param_name, Ty::Sym)],
+        Ty::Nil,
+    ));
+    user.mutates_self = user.mutates_self || dispatcher_mutates_self || entry_mutates_self;
+    user
+}
+
+fn pick_fresh_param(base: &Symbol, used: &crate::det::HashSet<Symbol>) -> Symbol {
+    if !used.contains(base) {
+        return base.clone();
+    }
+    let fallback = Symbol::from("__rh_action_name");
+    if !used.contains(&fallback) {
+        return fallback;
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = Symbol::from(format!("__rh_action_name_{n}"));
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn collect_method_local_names(method: &MethodDef) -> crate::det::HashSet<Symbol> {
+    let mut out = crate::det::HashSet::default();
+    for p in &method.params {
+        if !p.name.as_str().is_empty() {
+            out.insert(p.name.clone());
+        }
+        if let Some(d) = &p.default {
+            collect_expr_local_names(d, &mut out);
+        }
+    }
+    if let Some(blk) = &method.block_param {
+        if !blk.name.as_str().is_empty() {
+            out.insert(blk.name.clone());
+        }
+    }
+    collect_expr_local_names(&method.body, &mut out);
+    out
+}
+
+fn collect_expr_local_names(expr: &Expr, out: &mut crate::det::HashSet<Symbol>) {
+    match &*expr.node {
+        ExprNode::Var { name, .. } => {
+            out.insert(name.clone());
+        }
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+            if let crate::expr::LValue::Var { name, .. } = target {
+                out.insert(name.clone());
+            }
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for target in targets {
+                if let crate::expr::LValue::Var { name, .. } = target {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
+            for p in params {
+                out.insert(p.clone());
+            }
+            if let Some(r) = rest_param {
+                out.insert(r.clone());
+            }
+            for p in extra_params {
+                if !p.name.as_str().is_empty() {
+                    out.insert(p.name.clone());
+                }
+            }
+            if let Some(b) = block_param {
+                out.insert(b.clone());
+            }
+            for l in block_locals {
+                out.insert(l.clone());
+            }
+        }
+        ExprNode::BeginRescue { rescues, .. } => {
+            for r in rescues {
+                if let Some(b) = &r.binding {
+                    out.insert(b.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    expr.node.for_each_child(&mut |child| collect_expr_local_names(child, out));
+}
+
+fn block_shadows_local_around_implicit_super(expr: &Expr, target: &Symbol) -> bool {
+    fn walk(e: &Expr, target: &Symbol, shadowed: bool) -> bool {
+        match &*e.node {
+            ExprNode::Super { args } if shadowed => match args {
+                None => return true,
+                Some(list)
+                    if list.first().is_some_and(|a| matches!(&*a.node, ExprNode::ForwardArgs)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            },
+            ExprNode::Send { args, .. } if shadowed => {
+                if args.iter().any(|a| matches!(&*a.node, ExprNode::ForwardArgs)) {
+                    return true;
+                }
+            }
+            ExprNode::Lambda {
+                params,
+                rest_param,
+                extra_params,
+                block_param,
+                block_locals,
+                body,
+                ..
+            } => {
+                let here = shadowed
+                    || params.contains(target)
+                    || rest_param.as_ref() == Some(target)
+                    || extra_params.iter().any(|ep| &ep.name == target)
+                    || block_param.as_ref() == Some(target)
+                    || block_locals.contains(target);
+                for ep in extra_params {
+                    if let Some(d) = &ep.default {
+                        if walk(d, target, shadowed) {
+                            return true;
+                        }
+                    }
+                }
+                return walk(body, target, here);
+            }
+            _ => {}
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found = found || walk(c, target, shadowed));
+        found
+    }
+    walk(expr, target, false)
+}
+
+fn rename_unshadowed_local(expr: &mut Expr, from: &Symbol, to: &Symbol) {
+    fn walk_lv(lv: &mut crate::expr::LValue, from: &Symbol, to: &Symbol) {
+        match lv {
+            crate::expr::LValue::Var { name, .. } if name == from => *name = to.clone(),
+            crate::expr::LValue::Attr { recv, .. } => rename_unshadowed_local(recv, from, to),
+            crate::expr::LValue::Index { recv, index } => {
+                rename_unshadowed_local(recv, from, to);
+                rename_unshadowed_local(index, from, to);
+            }
+            _ => {}
+        }
+    }
+    match &mut *expr.node {
+        ExprNode::Var { name, .. } if name == from => {
+            *name = to.clone();
+        }
+        ExprNode::Assign { target, value } | ExprNode::OpAssign { target, value, .. } => {
+            walk_lv(target, from, to);
+            rename_unshadowed_local(value, from, to);
+        }
+        ExprNode::MultiAssign { targets, value } => {
+            for target in targets.iter_mut() {
+                walk_lv(target, from, to);
+            }
+            rename_unshadowed_local(value, from, to);
+        }
+        ExprNode::Lambda {
+            params,
+            rest_param,
+            extra_params,
+            block_param,
+            block_locals,
+            body,
+            ..
+        } => {
+            // Match Ruby's left-to-right parameter scope: required positionals,
+            // then optional positionals, then `*rest`, then keywords, then `&block`
+            // and `; block_locals`. A default referencing an earlier parameter of
+            // the same block must stay bound to the block parameter.
+            let mut shadowed = params.contains(from);
+            for ep in extra_params.iter_mut() {
+                if !ep.keyword {
+                    if !shadowed {
+                        if let Some(d) = &mut ep.default {
+                            rename_unshadowed_local(d, from, to);
+                        }
+                    }
+                    if &ep.name == from {
+                        shadowed = true;
+                    }
+                }
+            }
+            if rest_param.as_ref() == Some(from) {
+                shadowed = true;
+            }
+            for ep in extra_params.iter_mut() {
+                if ep.keyword {
+                    if !shadowed {
+                        if let Some(d) = &mut ep.default {
+                            rename_unshadowed_local(d, from, to);
+                        }
+                    }
+                    if &ep.name == from {
+                        shadowed = true;
+                    }
+                }
+            }
+            if block_param.as_ref() == Some(from) || block_locals.contains(from) {
+                shadowed = true;
+            }
+            if !shadowed {
+                rename_unshadowed_local(body, from, to);
+            }
+        }
+        ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+            rename_unshadowed_local(body, from, to);
+            for r in rescues.iter_mut() {
+                if r.binding.as_ref() == Some(from) {
+                    r.binding = Some(to.clone());
+                }
+                for cls in r.classes.iter_mut() {
+                    rename_unshadowed_local(cls, from, to);
+                }
+                rename_unshadowed_local(&mut r.body, from, to);
+            }
+            if let Some(el) = else_branch {
+                rename_unshadowed_local(el, from, to);
+            }
+            if let Some(en) = ensure {
+                rename_unshadowed_local(en, from, to);
+            }
+        }
+        _ => {
+            expr.node
+                .for_each_child_mut(&mut |child| rename_unshadowed_local(child, from, to));
+        }
+    }
+}
+
+fn expr_has_bare_super(expr: &Expr) -> bool {
+    if matches!(&*expr.node, ExprNode::Super { args: None }) {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| found = found || expr_has_bare_super(c));
+    found
+}
+
+fn expr_writes_local(expr: &Expr, target: &Symbol) -> bool {
+    let mut found = false;
+    fn walk(e: &Expr, target: &Symbol, found: &mut bool) {
+        if *found {
+            return;
+        }
+        match &*e.node {
+            ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. }
+            | ExprNode::OpAssign { target: crate::expr::LValue::Var { name, .. }, .. }
+                if name == target =>
+            {
+                *found = true;
+                return;
+            }
+            ExprNode::MultiAssign { targets, .. }
+                if targets
+                    .iter()
+                    .any(|lv| matches!(lv, crate::expr::LValue::Var { name, .. } if name == target)) =>
+            {
+                *found = true;
+                return;
+            }
+            ExprNode::BeginRescue { rescues, .. }
+                if rescues.iter().any(|r| r.binding.as_ref() == Some(target)) =>
+            {
+                *found = true;
+                return;
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, target, found));
+    }
+    walk(expr, target, &mut found);
+    found
+}
+
+fn rewrite_process_action_super(
+    expr: &mut Expr,
+    param_name: &Symbol,
+    bare_super_rest: Option<(&Symbol, bool, bool)>,
+    splat_rest: Option<(&Symbol, bool, bool)>,
+    kwrest_name: Option<&Symbol>,
+    super_target: ProcessActionSuperTarget<'_>,
+    forwarding_includes_action: bool,
+) {
+    if let ExprNode::Lambda {
+        params,
+        rest_param,
+        extra_params,
+        block_param,
+        block_locals,
+        body,
+        ..
+    } = &mut *expr.node
+    {
+        let mut active_splat_rest = splat_rest;
+        let mut active_kwrest = kwrest_name;
+        let shadow_name = |name: &Symbol, sr: &mut Option<(&Symbol, bool, bool)>, kr: &mut Option<&Symbol>| {
+            if sr.is_some_and(|(rn, _, _)| rn == name) {
+                *sr = None;
+            }
+            if *kr == Some(name) {
+                *kr = None;
+            }
+        };
+        for p in params.iter() {
+            shadow_name(p, &mut active_splat_rest, &mut active_kwrest);
+        }
+        for ep in extra_params.iter_mut() {
+            if !ep.keyword {
+                if let Some(d) = &mut ep.default {
+                    rewrite_process_action_super(
+                        d,
+                        param_name,
+                        bare_super_rest,
+                        active_splat_rest,
+                        active_kwrest,
+                        super_target,
+                        forwarding_includes_action,
+                    );
+                }
+                shadow_name(&ep.name, &mut active_splat_rest, &mut active_kwrest);
+            }
+        }
+        if let Some(r) = rest_param.as_ref() {
+            shadow_name(r, &mut active_splat_rest, &mut active_kwrest);
+        }
+        for ep in extra_params.iter_mut() {
+            if ep.keyword {
+                if let Some(d) = &mut ep.default {
+                    rewrite_process_action_super(
+                        d,
+                        param_name,
+                        bare_super_rest,
+                        active_splat_rest,
+                        active_kwrest,
+                        super_target,
+                        forwarding_includes_action,
+                    );
+                }
+                shadow_name(&ep.name, &mut active_splat_rest, &mut active_kwrest);
+            }
+        }
+        if let Some(bp) = block_param.as_ref() {
+            shadow_name(bp, &mut active_splat_rest, &mut active_kwrest);
+        }
+        for bl in block_locals.iter() {
+            shadow_name(bl, &mut active_splat_rest, &mut active_kwrest);
+        }
+        rewrite_process_action_super(
+            body,
+            param_name,
+            bare_super_rest,
+            active_splat_rest,
+            active_kwrest,
+            super_target,
+            forwarding_includes_action,
+        );
+        return;
+    }
+
+    expr.node.for_each_child_mut(&mut |child| {
+        rewrite_process_action_super(
+            child,
+            param_name,
+            bare_super_rest,
+            splat_rest,
+            kwrest_name,
+            super_target,
+            forwarding_includes_action,
+        );
+    });
+    match &mut *expr.node {
+        ExprNode::Send { args, .. } => {
+            let mut rewritten: Vec<Expr> = Vec::with_capacity(args.len());
+            for arg in std::mem::take(args) {
+                match *arg.node {
+                    ExprNode::ForwardArgs => {
+                        if forwarding_includes_action {
+                            rewritten.push(var_ref(param_name.as_str()));
+                        }
+                    }
+                    ExprNode::ForwardKeywords => {}
+                    ExprNode::ForwardKeywordsWithPairs { entries } => {
+                        if !entries.is_empty() {
+                            rewritten.push(Expr::new(
+                                arg.span,
+                                ExprNode::Hash { entries, kwargs: true },
+                            ));
+                        }
+                    }
+                    other => rewritten.push(Expr::new(arg.span, other)),
+                }
+            }
+            *args = rewritten;
+        }
+        ExprNode::Super { args } => {
+            let call_first = |target: Expr| {
+                syn(ExprNode::Send {
+                    recv: Some(target),
+                    method: Symbol::from("first"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                })
+            };
+            let rest_first = |rest_name: &Symbol| call_first(var_ref(rest_name.as_str()));
+            let is_empty_forwarded_extra = |arg: &Expr| -> bool {
+                match &*arg.node {
+                    ExprNode::ForwardArgs | ExprNode::ForwardKeywords => true,
+                    ExprNode::Splat { value } => matches!(
+                        &*value.node,
+                        ExprNode::Var { name, .. }
+                            if splat_rest.is_some_and(|(rn, includes_action, _)| !includes_action && rn == name)
+                    ),
+                    ExprNode::KeywordSplat { value } => matches!(
+                        &*value.node,
+                        ExprNode::Var { name, .. } if kwrest_name == Some(name)
+                    ),
+                    _ => false,
+                }
+            };
+            if let Some(list) = args.as_ref()
+                && list.len() > 1
+                && list[1..].iter().any(|a| !is_empty_forwarded_extra(a))
+            {
+                let kind = crate::diagnostic::DiagnosticKind::Unsupported {
+                    construct: Symbol::from("process_action"),
+                    detail: "process_action `super` call passes explicit extra arguments beyond the routed action name".to_string(),
+                    target: None,
+                };
+                crate::emit::diagnostics::push(crate::diagnostic::Diagnostic {
+                    span: expr.span,
+                    severity: crate::diagnostic::Severity::Error,
+                    message: "unsupported process_action override: `super` with explicit extra arguments beyond the action name cannot be forwarded through the single-argument hook".to_string(),
+                    kind,
+                });
+            }
+            let call_arg = match args {
+                None => match bare_super_rest {
+                    Some((rest_name, true, true)) => rest_first(rest_name),
+                    _ => var_ref(param_name.as_str()),
+                },
+                Some(list) if list.is_empty() => var_ref(param_name.as_str()),
+                Some(list) => match &*list[0].node {
+                    ExprNode::ForwardArgs => var_ref(param_name.as_str()),
+                    ExprNode::Splat { value }
+                        if matches!(
+                            &*value.node,
+                            ExprNode::Var { name, .. } if splat_rest.is_some_and(|(rn, _, _)| rn == name)
+                        ) =>
+                    {
+                        let (rest_name, includes_action, _) = splat_rest.expect("matched above");
+                        if includes_action {
+                            rest_first(rest_name)
+                        } else {
+                            var_ref(param_name.as_str())
+                        }
+                    }
+                    // Explicit splat of a non-rest or block-shadowed local
+                    // (e.g. `[[:show]].each { |args| super(*args) }`): pass
+                    // its first element rather than substituting `param_name`.
+                    ExprNode::Splat { value } => call_first(value.clone()),
+                    _ => list[0].clone(),
+                },
+            };
+            match super_target {
+                ProcessActionSuperTarget::Dispatcher(disp_name) => {
+                    *expr.node = ExprNode::Send {
+                        recv: Some(syn(ExprNode::SelfRef)),
+                        method: Symbol::from(disp_name),
+                        args: vec![call_arg],
+                        block: None,
+                        parenthesized: true,
+                    };
+                }
+                ProcessActionSuperTarget::ParentHook => {
+                    *args = Some(vec![call_arg]);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expr_reads_local(expr: &Expr, target: &Symbol) -> bool {
+    let mut found = false;
+    fn walk_lv_reads(lv: &crate::expr::LValue, target: &Symbol, found: &mut bool) {
+        match lv {
+            crate::expr::LValue::Attr { recv, .. } => walk(recv, target, found),
+            crate::expr::LValue::Index { recv, index } => {
+                walk(recv, target, found);
+                walk(index, target, found);
+            }
+            _ => {}
+        }
+    }
+    fn walk(e: &Expr, target: &Symbol, found: &mut bool) {
+        if *found {
+            return;
+        }
+        match &*e.node {
+            ExprNode::Var { name, .. } if name == target => {
+                *found = true;
+                return;
+            }
+            ExprNode::OpAssign { target: crate::expr::LValue::Var { name, .. }, .. }
+                if name == target =>
+            {
+                *found = true;
+                return;
+            }
+            ExprNode::Assign { target: lv, .. } | ExprNode::OpAssign { target: lv, .. } => {
+                walk_lv_reads(lv, target, found);
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for lv in targets {
+                    walk_lv_reads(lv, target, found);
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |child| walk(child, target, found));
+    }
+    walk(expr, target, &mut found);
+    found
+}
+
+fn tail_returns_nil_or_target(expr: &Expr, super_target: ProcessActionSuperTarget<'_>) -> bool {
+    match &*expr.node {
+        ExprNode::Lit { value: Literal::Nil } => true,
+        ExprNode::Send { method, .. } => match super_target {
+            ProcessActionSuperTarget::Dispatcher(disp_name) => method.as_str() == disp_name,
+            ProcessActionSuperTarget::ParentHook => false,
+        },
+        ExprNode::Super { .. } => matches!(super_target, ProcessActionSuperTarget::ParentHook),
+        ExprNode::Seq { exprs } => {
+            exprs.last().is_some_and(|e| tail_returns_nil_or_target(e, super_target))
+        }
+        ExprNode::BeginRescue { body, rescues, else_branch, .. } => {
+            tail_returns_nil_or_target(body, super_target)
+                && rescues.iter().all(|r| tail_returns_nil_or_target(&r.body, super_target))
+                && else_branch
+                    .as_deref()
+                    .is_none_or(|e| tail_returns_nil_or_target(e, super_target))
+        }
+        _ => false,
     }
 }
 

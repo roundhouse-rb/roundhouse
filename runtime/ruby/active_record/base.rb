@@ -83,6 +83,25 @@ module ActiveRecord
     text == "" ? nil : enum_str(text, labels, values, attr)
   end
 
+  # `enum …, validate: true` (Rails 7.1): an unknown value is kept, not
+  # raised on, for the enum's inclusion validation to reject, as Rails'
+  # EnumType skips `assert_valid_value` then. Its reader answers nil for
+  # it (`enum_label_str`), which no label matches.
+  def self.enum_str_kept(text, labels, values, attr)
+    labels.include?(text) || values.include?(text) ? enum_str(text, labels, values, attr) : text + ""
+  end
+
+  def self.enum_str_kept_or_nil(text, labels, values, attr)
+    text == "" ? nil : enum_str_kept(text, labels, values, attr)
+  end
+
+  # The Integer mapping's form: no String fits the column's slot, so an
+  # unknown value, a blank one included, is nil, which the inclusion
+  # validation rejects.
+  def self.enum_int_kept(text, labels, values, texts, attr)
+    labels.include?(text) || texts.include?(text) ? enum_int(text, labels, values, texts, attr) : nil
+  end
+
   def self.enum_label_str(value, labels, values)
     found = -1
     i = 0
@@ -595,15 +614,17 @@ module ActiveRecord
       []
     end
 
-    # The `serialize … coder:` columns, whose `where` value Rails serializes through the coder (`_coded_where_value`).
+    # The `serialize … coder:` and deterministic `encrypts` columns, whose
+    # `where` value Rails serializes through the coder (`_coded_where_values`).
     def self.schema_coded_columns
       []
     end
 
-    # A `where` value on coded column `col` as the coder dumps it. Only a column `schema_coded_columns` names reaches
-    # it, and a model with one overrides both, so this default never dumps.
-    def self._coded_where_value(_col, _value)
-      nil
+    # The candidate database values a `where` predicate on coded/encrypted
+    # column `col` compares against. Only a column `schema_coded_columns` names
+    # reaches it, and a model with one overrides both, so this default is empty.
+    def self._coded_where_values(_col, _value)
+      []
     end
 
     # Whether a `where` value on coded column `col` is one serialized value (Rails' `Type::Serialized#force_equality?`:
@@ -1288,6 +1309,23 @@ module ActiveRecord
 
     def attribute_was(name)
       changes = changes_to_save
+      changes[name]
+    end
+
+    # Rails' `attribute_change` (`<col>_change`): the pending `[old, new]` pair, nil when nothing is pending.
+    def attribute_change(name)
+      changes = changes_to_save
+      changes[name]
+    end
+
+    # Rails' `attribute_in_database` (`<col>_in_database`) and `attribute_before_last_save`
+    # (`<col>_before_last_save`): nil here, as `attribute_was` is; the ruby-family reopen reads the stored value.
+    def attribute_in_database(name)
+      attribute_was(name)
+    end
+
+    def attribute_before_last_save(name)
+      changes = saved_changes
       changes[name]
     end
 

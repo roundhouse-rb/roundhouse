@@ -373,6 +373,7 @@ module ActiveRecord
     def partition: () { (Base) -> bool } -> Array[Array[Base]]
     def detect: () { (Base) -> bool } -> Base?
     def sort_by: () ?{ (Base) -> untyped } -> (Array[Base] | Enumerator[Base, Array[Base]])
+    def sort: () -> Array[Base]
     def inject: (untyped initial) { (untyped, Base) -> untyped } -> untyped
     def reduce: (untyped initial) { (untyped, Base) -> untyped } -> untyped
     def each_with_object: (untyped memo) { (Base, untyped) -> untyped } -> untyped
@@ -407,7 +408,10 @@ module ActiveRecord
     def windowed_count: () -> Integer
     def windowed_count_of: (String term, String dist) -> Integer
     def qualified_order: (String term) -> String
+    def quoted_table: () -> String
     def sum: (String | Symbol expr) -> Float
+    def sum_integer: (String | Symbol expr) -> Integer
+    private def sum_sql: (String | Symbol expr) -> String
     def minimum: (String | Symbol expr) -> untyped
     def maximum: (String | Symbol expr) -> untyped
     private def extreme: (String | Symbol expr, String function) -> untyped
@@ -437,7 +441,7 @@ module ActiveRecord
     def destroy_by: (Hash[Symbol, untyped] | String conditions) -> Array[Base]
     def delete_by: (Hash[Symbol, untyped] | String conditions) -> Integer
     def delete: ((Integer | String | Array[Integer | String])? id_or_array) -> Integer
-    def update_all: (Hash[Symbol, untyped] | String updates) -> Integer
+    def update_all: (Hash[Symbol, untyped] | String | Array[untyped] updates) -> Integer
     def touch_all: (?Symbol? name) -> Integer
     # The WHERE a bulk write takes — a plain clause, or an
     # `IN (SELECT …)` subquery when the scope carries a join.

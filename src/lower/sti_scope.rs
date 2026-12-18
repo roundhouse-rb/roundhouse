@@ -79,7 +79,7 @@ use crate::ty::Ty;
 const STI_RELATION_METHODS: &[&str] = &[
     "all", "count", "pluck", "ids", "where", "find_by", "find_by!", "first", "last", "exists?",
     "any?", "none?", "empty?", "order", "limit", "offset", "joins", "includes", "distinct",
-    "group", "maximum", "minimum", "destroy_all", "delete_all", "update_all", "sum", "take",
+    "group", "maximum", "minimum", "destroy_all", "delete_all", "update_all", "sum", "sum_integer", "take",
     "pick", "select", "none", "find_each", "find",
 ];
 
@@ -718,7 +718,7 @@ const RELATION_CHAIN_METHODS: &[&str] = &[
 /// Aggregates that answer a value from a relation, not its records: the
 /// relation they're called on loads nothing (`Feature.where(…).count`).
 const VALUE_METHODS: &[&str] = &[
-    "count", "pluck", "pick", "ids", "sum", "minimum", "maximum", "average", "calculate",
+    "count", "pluck", "pick", "ids", "sum", "sum_integer", "minimum", "maximum", "average", "calculate",
     "exists?", "any?", "none?", "empty?", "many?", "size", "delete_all", "update_all",
 ];
 

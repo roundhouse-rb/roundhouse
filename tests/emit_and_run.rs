@@ -80,6 +80,16 @@ mod render_notifications;
 mod session_cookie_key;
 #[path = "emit_and_run/turbo_refresh_streams.rs"]
 mod turbo_refresh_streams;
+#[path = "emit_and_run/test_helper_reopens.rs"]
+mod test_helper_reopens;
+#[path = "emit_and_run/collection_select.rs"]
+mod collection_select;
+#[path = "emit_and_run/collection_check_boxes.rs"]
+mod collection_check_boxes;
+#[path = "emit_and_run/scheduled_jobs.rs"]
+mod scheduled_jobs;
+#[path = "emit_and_run/recurring_tasks.rs"]
+mod recurring_tasks;
 #[path = "emit_and_run/inertia_runtime_props.rs"]
 mod inertia_runtime_props;
 #[path = "emit_and_run/form_builder_fields.rs"]
@@ -89,6 +99,8 @@ mod time_zone_tzinfo;
 
 #[path = "support/singleton_url_options_app.rs"]
 mod singleton_url_options_app;
+#[path = "emit_and_run/slot_macro_constructor.rs"]
+mod slot_macro_constructor;
 #[path = "emit_and_run/singleton_url_options.rs"]
 mod singleton_url_options;
 #[path = "support/layout_controller_name_app.rs"]
@@ -123,6 +135,8 @@ mod cookie_jar_each;
 mod create_block;
 #[path = "emit_and_run/active_model_attribute_alias.rs"]
 mod active_model_attribute_alias;
+#[path = "emit_and_run/frozen_view_literals.rs"]
+mod frozen_view_literals;
 #[path = "emit_and_run/active_model_attributes.rs"]
 mod active_model_attributes;
 #[path = "emit_and_run/active_model_attributes_form.rs"]
@@ -137,6 +151,8 @@ mod splatted_accessor_params;
 mod active_model_superclass;
 #[path = "emit_and_run/arel_nodes.rs"]
 mod arel_nodes;
+#[path = "emit_and_run/destructured_params.rs"]
+mod destructured_params;
 #[path = "emit_and_run/permit_private_writer.rs"]
 mod permit_private_writer;
 #[path = "emit_and_run/database_tasks.rs"]
@@ -151,6 +167,8 @@ mod rescue_surface;
 mod dispatcher_json_contract;
 #[path = "emit_and_run/dispatcher_json.rs"]
 mod dispatcher_json;
+#[path = "emit_and_run/phlex_component.rs"]
+mod phlex_component;
 #[path = "emit_and_run/preloader_runtime.rs"]
 mod preloader_runtime;
 #[path = "support/previewer_open_tempfile_app.rs"]
@@ -666,6 +684,14 @@ mod action_dispatch_request_put;
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
 mod action_mailer_smtp_app;
+#[path = "emit_and_run/after_commit_on_list.rs"]
+mod after_commit_on_list;
+#[path = "support/after_commit_on_list_app.rs"]
+mod after_commit_on_list_app;
+#[path = "emit_and_run/attributes_writer.rs"]
+mod attributes_writer;
+#[path = "support/attributes_writer_app.rs"]
+mod attributes_writer_app;
 #[path = "emit_and_run/after_rollback.rs"]
 mod after_rollback;
 #[path = "support/after_rollback_app.rs"]
@@ -694,6 +720,8 @@ mod through_source_class;
 mod assoc_pluck_typed;
 #[path = "emit_and_run/action_controller_head.rs"]
 mod action_controller_head;
+#[path = "emit_and_run/render_body_option.rs"]
+mod render_body_option;
 #[path = "support/conditional_get.rs"]
 mod conditional_get_contract;
 #[path = "emit_and_run/conditional_get.rs"]
@@ -766,6 +794,8 @@ mod sidekiq_native_push;
 mod sidekiq_native_run;
 #[path = "emit_and_run/silent_lowerings.rs"]
 mod silent_lowerings;
+#[path = "emit_and_run/solid_cable.rs"]
+mod solid_cable;
 #[path = "emit_and_run/validates_options.rs"]
 mod validates_options;
 #[path = "emit_and_run/validates_uniqueness.rs"]
@@ -1473,6 +1503,53 @@ puts "nullable sites passed"
         .run_ruby(script);
     run.assert_passes();
     assert!(run.stdout.contains("nullable sites passed"));
+}
+
+/// `try` asks the receiver's own class, and an app class that defines the
+/// name is no reason to answer nil for the rest. `Stack` defines `push` and
+/// `to_param`: a Hash holds no `push` (the nil guard called it, and the call
+/// diagnosed as an error), while every object has a param (the narrowing to
+/// `is_a?(Stack)` answered nil for an Integer and a String). `duplicable?` is
+/// every object's in Rails too, but the emitted Ruby defines none on an
+/// Integer, so that one stays narrowed: nil rather than a NoMethodError.
+#[test]
+fn try_asks_the_receivers_own_class_beside_an_app_class_that_defines_the_name() {
+    let script = r#"raise "hash push: #{Article.push_onto_hash.inspect}" unless Article.push_onto_hash.nil?
+raise "integer param: #{Article.param_of(7).inspect}" unless Article.param_of(7) == "7"
+raise "string param: #{Article.param_of("a").inspect}" unless Article.param_of("a") == "a"
+raise "stack param: #{Article.param_of(Stack.new).inspect}" unless Article.param_of(Stack.new) == "stack param"
+raise "nil param: #{Article.param_of(nil).inspect}" unless Article.param_of(nil).nil?
+raise "integer duplicable: #{Article.duplicable_of(7).inspect}" unless Article.duplicable_of(7).nil?
+raise "stack duplicable: #{Article.duplicable_of(Stack.new).inspect}" unless Article.duplicable_of(Stack.new) == false
+puts "try receiver class passed"
+"#;
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/models/stack.rb",
+            "class Stack\n  def push(item)\n    \"stack push\"\n  end\n\n  def to_param\n    \"stack param\"\n  end\n\n  def duplicable?\n    false\n  end\nend\n",
+        )
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true\n",
+            "  validates :title, presence: true
+
+  def self.push_onto_hash
+    h = { a: 1 }
+    h.try(:push, 2)
+  end
+
+  def self.param_of(value)
+    value.try(:to_param)
+  end
+
+  def self.duplicable_of(value)
+    value.try(:duplicable?)
+  end
+",
+        )
+        .run_ruby(script);
+    run.assert_passes();
+    assert!(run.stdout.contains("try receiver class passed"));
 }
 
 /// With a date column the Date package loads and an aggregate over it
@@ -10570,7 +10647,7 @@ seen.clear
 titles = rel.last_n(2).map(&:title)
 raise "tail in relation order: #{titles.inspect}" unless titles == ["tail-d", "tail-e"]
 raise "last_n poisoned the chain: #{rel.to_sql}" unless rel.to_sql == prior
-sql = seen.find { |s| s.include?("FROM articles") && s.include?("LIMIT") }
+sql = seen.find { |s| s.include?(%(FROM "articles")) && s.include?("LIMIT") }
 raise "last_n did not LIMIT in SQL: #{seen.inspect}" if sql.nil?
 raise "reversed order missing: #{sql}" unless sql.upcase.include?("TITLE DESC")
 raise "LIMIT 2 missing: #{sql}" unless sql.include?("LIMIT 2")
@@ -10583,7 +10660,7 @@ rel.to_a
 seen.clear
 loaded = rel.last_n(2).map(&:title)
 raise "loaded tail: #{loaded.inspect}" unless loaded == ["tail-d", "tail-e"]
-raise "loaded last_n re-queried: #{seen.inspect}" if seen.any? { |s| s.include?("FROM articles") && s.include?("LIMIT") }
+raise "loaded last_n re-queried: #{seen.inspect}" if seen.any? { |s| s.include?(%(FROM "articles")) && s.include?("LIMIT") }
 
 off = ActiveRecord::Relation.new(Article).where("title LIKE 'tail-%'").order(:title).offset(1)
 raise "offset tail" unless off.last_n(2).map(&:title) == ["tail-d", "tail-e"]
@@ -15012,6 +15089,10 @@ end
         .assert_passes();
 }
 
+#[path = "support/range_define_loop_app.rs"]
+mod range_define_loop_app;
+#[path = "emit_and_run/range_define_loop.rs"]
+mod range_define_loop;
 #[path = "emit_and_run/concern_accessors.rs"]
 mod concern_accessors;
 
@@ -16868,6 +16949,8 @@ mod relation_finders;
 mod attach_hash;
 #[path = "emit_and_run/attached_record.rs"]
 mod attached_record;
+#[path = "emit_and_run/attachment_read_binds.rs"]
+mod attachment_read_binds;
 #[path = "emit_and_run/many_attached.rs"]
 mod many_attached;
 
@@ -21838,6 +21921,10 @@ mod concern_class_side;
 mod controller_concern_class_methods;
 #[path = "support/concern_define_loop.rs"]
 mod concern_define_loop_contract;
+#[path = "support/column_dirty_affixes_app.rs"]
+mod column_dirty_affixes_app;
+#[path = "emit_and_run/column_dirty_affixes.rs"]
+mod column_dirty_affixes;
 #[path = "emit_and_run/concern_define_loop.rs"]
 mod concern_define_loop;
 #[path = "emit_and_run/mutated_loop_constant.rs"]
@@ -23794,10 +23881,44 @@ mod url_class_side_options;
 mod enumerable_many;
 #[path = "emit_and_run/validate_blocks.rs"]
 mod validate_blocks;
+#[path = "support/auction_runtime_app.rs"]
+mod auction_runtime_app;
+#[path = "emit_and_run/auction_runtime.rs"]
+mod auction_runtime;
+#[path = "emit_and_run/auction_forms.rs"]
+mod auction_forms;
+#[path = "emit_and_run/auction_concurrency.rs"]
+mod auction_concurrency;
+#[path = "support/column_attribute_default_app.rs"]
+mod column_attribute_default_app;
+#[path = "emit_and_run/column_attribute_default.rs"]
+mod column_attribute_default;
 #[path = "emit_and_run/serialize_coder.rs"]
 mod serialize_coder;
+#[path = "support/module_conditional_constant_app.rs"]
+mod module_conditional_constant_app;
+#[path = "emit_and_run/module_conditional_constant.rs"]
+mod module_conditional_constant;
 #[path = "emit_and_run/serialize_yaml.rs"]
 mod serialize_yaml;
+#[path = "emit_and_run/static_data_macro.rs"]
+mod static_data_macro;
+#[path = "support/loaded_framework_branch_app.rs"]
+mod loaded_framework_branch_app;
+#[path = "emit_and_run/loaded_framework_branch.rs"]
+mod loaded_framework_branch;
+#[path = "support/alias_delegated_method_app.rs"]
+mod alias_delegated_method_app;
+#[path = "emit_and_run/alias_delegated_method.rs"]
+mod alias_delegated_method;
+#[path = "support/class_variable_beside_class_attribute_app.rs"]
+mod class_variable_beside_class_attribute_app;
+#[path = "emit_and_run/class_variable_beside_class_attribute.rs"]
+mod class_variable_beside_class_attribute;
+#[path = "support/route_files.rs"]
+mod route_files_contract;
+#[path = "emit_and_run/route_files.rs"]
+mod route_files;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "emit_and_run/nested_record_form.rs"]
@@ -23927,6 +24048,8 @@ mod route_param_suffix;
 mod button_to_get_app;
 #[path = "emit_and_run/button_to_get.rs"]
 mod button_to_get;
+#[path = "emit_and_run/button_to_form_order.rs"]
+mod button_to_form_order;
 #[path = "support/ivar_yield_helper_app.rs"]
 mod ivar_yield_helper_app;
 #[path = "emit_and_run/ivar_yield_helper.rs"]

@@ -35,6 +35,31 @@ module ActiveSupport
       value.is_a?(Duration) ? value.seconds : value
     end
 
+    def self.add(receiver, duration)
+      receiver.is_a?(Time) ? receiver + duration.value : receiver + duration
+    end
+
+    def self.sub(receiver, duration)
+      if receiver.is_a?(Time)
+        receiver - duration.value
+      elsif receiver.is_a?(Integer) || receiver.is_a?(Float)
+        receiver - duration.value
+      elsif receiver.is_a?(ActiveSupport::Duration)
+        # Keep to_i/to_f on the poly receiver for Spinel compatibility;
+        # compare `i.to_f == f` (not `f == i`) so Integers above 2**53 keep
+        # exact integer subtraction while fractional Floats still take `f`.
+        f = receiver.to_f
+        i = receiver.to_i
+        if i.to_f == f
+          new(i - duration.value)
+        else
+          new(f - duration.value)
+        end
+      else
+        raise TypeError, "cannot subtract ActiveSupport::Duration from #{receiver.class}"
+      end
+    end
+
     def self.seconds(n)
       new(n)
     end
@@ -159,6 +184,75 @@ module ActiveSupport
 
     def value
       @seconds
+    end
+
+    # Unit conversions matching ActiveSupport::Duration#in_*.
+    def in_milliseconds
+      @seconds * 1000
+    end
+
+    def in_seconds
+      @seconds
+    end
+
+    def in_minutes
+      @seconds / SECONDS_PER_MINUTE.to_f
+    end
+
+    def in_hours
+      @seconds / SECONDS_PER_HOUR.to_f
+    end
+
+    def in_days
+      @seconds / SECONDS_PER_DAY.to_f
+    end
+
+    def in_weeks
+      @seconds / SECONDS_PER_WEEK.to_f
+    end
+
+    def in_months
+      @seconds / SECONDS_PER_MONTH.to_f
+    end
+
+    def in_years
+      @seconds / SECONDS_PER_YEAR.to_f
+    end
+
+    def self.value_of(other)
+      if other.is_a?(Duration)
+        other.seconds
+      elsif other.is_a?(Integer) || other.is_a?(Float)
+        other
+      else
+        raise TypeError, "#{other.class} can't be coerced into ActiveSupport::Duration"
+      end
+    end
+
+    # Arithmetic with a number or another duration, mirroring the Ruby overlay
+    # (`1.hour + 15`, `7.seconds - 0.5`, `1.hour / 30.minutes`).
+    def +(other)
+      Duration.new(@seconds + Duration.value_of(other))
+    end
+
+    def -(other)
+      Duration.new(@seconds - Duration.value_of(other))
+    end
+
+    def *(other)
+      Duration.new(@seconds * Duration.value_of(other))
+    end
+
+    def /(other)
+      if other.is_a?(Duration)
+        @seconds / other.seconds
+      else
+        Duration.new(@seconds / Duration.value_of(other))
+      end
+    end
+
+    def -@
+      Duration.new(-@seconds)
     end
 
     # Rails parity, the overlay's rule: a Duration IS its seconds count

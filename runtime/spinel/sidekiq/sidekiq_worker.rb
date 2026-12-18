@@ -1083,7 +1083,8 @@ module SidekiqHeartbeat
   def self.run
     while !STOPPING[0]
       begin
-        SidekiqWorker.with_control { |conn| beat(conn, Time.now.to_f) }
+        # Not only the loop's test: a beat waiting on the control lock while shutdown clears the process would write it back.
+        SidekiqWorker.with_control { |conn| beat(conn, Time.now.to_f) unless STOPPING[0] }
         if DOWN[0]
           SidekiqWorker.log("INFO", "Heartbeat: Redis is back")
           DOWN[0] = false

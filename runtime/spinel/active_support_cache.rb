@@ -20,15 +20,16 @@
 # normalized as `Store#expanded_key` does: a record by its `cache_key`, an
 # Array by its elements joined with "/", a Hash as sorted `k=v` pairs.
 #
-# NOT HERE: entry options (`expires_in:`, `version:`, `race_condition_ttl:`,
-# `namespace:`) — a call passing one raises ArgumentError rather than
-# being cached with the option ignored. Counters support `increment` with
-# `expires_in:` through the typed store protocol; `decrement` is not here.
-# Instrumentation (`cache_read.active_support`) is not carried. Non-String values are
-# limited to recursively copied Arrays/Hashes and immutable scalars; other
-# object types fail closed rather than being retained by reference. Rails
-# counts a Marshal dump for non-Strings; this port counts the copied value's
-# `to_s` bytes.
+# Entry options supported on `write` and `fetch`: `expires_in:` (Integer,
+# Float, or ActiveSupport::Duration seconds) and `unless_exist:`. Other
+# entry options (`version:`, `race_condition_ttl:`, `namespace:`) still
+# raise ArgumentError rather than being silently ignored. Counters support
+# `increment` with `expires_in:` through the typed store protocol;
+# `decrement` is not here. Instrumentation (`cache_read.active_support`)
+# is not carried. Non-String values are limited to recursively copied
+# Arrays/Hashes and immutable scalars; other object types fail closed
+# rather than being retained by reference. Rails counts a Marshal dump for
+# non-Strings; this port counts the copied value's `to_s` bytes.
 #
 # A SUBCLASS OF `Rails::Cache`, so one stands wherever the runtime's own
 # store does: campfire's caching tests assign a fresh MemoryStore to
@@ -100,47 +101,68 @@ module ActiveSupport
         @data = {}
         @max_size = size
         @cache_size = 0
-        @counter_expires = {}
+        @expires = {}
         @lock = Mutex.new
       end
 
-      # `options` is Rails' entry-options Hash; none is modeled (see the
-      # header), so a call carrying one raises rather than being read
-      # with it ignored. `nil` or `{}` is the call Jbuilder makes.
+      # `options` is Rails' entry-options Hash; `read` carries no entry
+      # options here, so a call passing one raises rather than ignoring
+      # it. `nil` or `{}` is the call Jbuilder makes.
       def read(name, options = nil)
         MemoryStore.reject_options(options)
         key = ActiveSupport::Cache.expanded_key(name)
         value = @lock.synchronize do
-          expire_counter_locked(key)
+          expire_entry_locked(key)
           @data.key?(key) ? touch_locked(key) : nil
         end
         MemoryStore.copy(value)
       end
 
-      def exist?(name)
+      def exist?(name, options = nil)
+        MemoryStore.reject_options(options)
         key = ActiveSupport::Cache.expanded_key(name)
         @lock.synchronize do
-          expire_counter_locked(key)
+          expire_entry_locked(key)
           @data.key?(key)
         end
       end
 
       def write(name, value, options = nil)
-        MemoryStore.reject_options(options)
+        expires_in = nil
+        unless_exist = false
+        if options && !options.empty?
+          MemoryStore.reject_write_options(options)
+          expires_in = options.key?(:expires_in) ? options[:expires_in] : options["expires_in"]
+          raw_ue = options.key?(:unless_exist) ? options[:unless_exist] : options["unless_exist"]
+          unless_exist = !!raw_ue
+        end
+        ttl = expires_in.nil? ? nil : expires_in.to_f
         key = ActiveSupport::Cache.expanded_key(name)
         payload = MemoryStore.copy(value)
+        stored = true
         @lock.synchronize do
-          @counter_expires.delete(key)
-          if @data.key?(key)
-            @cache_size -= MemoryStore.bytes(@data[key]) - MemoryStore.bytes(payload)
-            @data.delete(key)
+          expire_entry_locked(key)
+          if unless_exist && @data.key?(key)
+            stored = false
+          elsif !ttl.nil? && ttl <= 0.0
+            delete_locked(key)
           else
-            @cache_size += key.bytesize + MemoryStore.bytes(payload) + PER_ENTRY_OVERHEAD
+            if @data.key?(key)
+              @cache_size -= MemoryStore.bytes(@data[key]) - MemoryStore.bytes(payload)
+              @data.delete(key)
+            else
+              @cache_size += key.bytesize + MemoryStore.bytes(payload) + PER_ENTRY_OVERHEAD
+            end
+            @data[key] = payload
+            if ttl.nil?
+              @expires.delete(key)
+            else
+              @expires[key] = Time.now.to_f + ttl
+            end
+            prune_locked(@max_size * 3 / 4) if @cache_size > @max_size
           end
-          @data[key] = payload
-          prune_locked(@max_size * 3 / 4) if @cache_size > @max_size
         end
-        true
+        stored
       end
 
       # Rails::Cache#increment forwards here. Keep the integer in this
@@ -149,7 +171,7 @@ module ActiveSupport
       def increment_str(key, amount, ttl)
         k = ActiveSupport::Cache.expanded_key(key)
         @lock.synchronize do
-          expire_counter_locked(k)
+          expire_entry_locked(k)
           if @data.key?(k)
             old = @data.delete(k)
             count = old.to_i + amount
@@ -157,7 +179,7 @@ module ActiveSupport
           else
             count = amount
             @cache_size += k.bytesize + MemoryStore.bytes(count) + PER_ENTRY_OVERHEAD
-            @counter_expires[k] = Time.now.to_f + ttl if ttl > 0
+            @expires[k] = Time.now.to_f + ttl if ttl > 0
           end
           @data[k] = count
           prune_locked(@max_size * 3 / 4) if @cache_size > @max_size
@@ -166,7 +188,8 @@ module ActiveSupport
       end
 
       # The cached value, or the block's — which is then written.
-      def fetch(name)
+      def fetch(name, options = nil)
+        MemoryStore.reject_write_options(options) if options && !options.empty?
         key = ActiveSupport::Cache.expanded_key(name)
         found, cached = @lock.synchronize { read_locked(key) }
         # Keep one result path: Spinel inlines yield-bearing methods at
@@ -175,13 +198,14 @@ module ActiveSupport
           MemoryStore.copy(cached)
         else
           computed = yield
-          write(key, computed)
+          write(key, computed, options)
           computed
         end
         value
       end
 
-      def delete(name)
+      def delete(name, options = nil)
+        MemoryStore.reject_options(options)
         key = ActiveSupport::Cache.expanded_key(name)
         @lock.synchronize { delete_locked(key) }
       end
@@ -191,31 +215,30 @@ module ActiveSupport
         names.each do |name|
           key = ActiveSupport::Cache.expanded_key(name)
           @lock.synchronize do
-            expire_counter_locked(key)
+            expire_entry_locked(key)
             out[name] = MemoryStore.copy(touch_locked(key)) if @data.key?(key)
           end
         end
         out
       end
 
-      def write_multi(hash)
-        hash.each { |name, value| write(name, value) }
+      def write_multi(hash, options = nil)
+        hash.each { |name, value| write(name, value, options) }
         true
       end
 
       def clear
         @lock.synchronize do
           @data.clear
-          @counter_expires.clear
+          @expires.clear
           @cache_size = 0
         end
         super
       end
 
-      # Only counters carry expiry; other entry options remain refused.
       def cleanup
         @lock.synchronize do
-          @counter_expires.keys.each { |key| expire_counter_locked(key) }
+          @expires.keys.each { |key| expire_entry_locked(key) }
         end
         nil
       end
@@ -272,6 +295,20 @@ module ActiveSupport
         raise ArgumentError, "MemoryStore does not carry entry options (#{options.keys.join(", ")})"
       end
 
+      def self.reject_write_options(options)
+        return nil if options.nil? || options.empty?
+        unsupported = nil
+        options.each_key do |k|
+          next if k == :expires_in || k == "expires_in" || k == :unless_exist || k == "unless_exist"
+          unsupported ||= []
+          unsupported << k
+        end
+        if unsupported
+          raise ArgumentError, "MemoryStore does not carry entry options (#{unsupported.join(", ")})"
+        end
+        nil
+      end
+
       def self.bytes(value)
         return 0 if value.nil?
         value.is_a?(String) ? value.bytesize : value.to_s.bytesize
@@ -282,7 +319,7 @@ module ActiveSupport
       # Return presence separately because a cached nil is still a hit.
       # Call only while holding @lock.
       def read_locked(key)
-        expire_counter_locked(key)
+        expire_entry_locked(key)
         return [false, nil] unless @data.key?(key)
         [true, touch_locked(key)]
       end
@@ -297,15 +334,15 @@ module ActiveSupport
       end
 
       def delete_locked(key)
-        @counter_expires.delete(key)
+        @expires.delete(key)
         return false unless @data.key?(key)
         payload = @data.delete(key)
         @cache_size -= key.bytesize + MemoryStore.bytes(payload) + PER_ENTRY_OVERHEAD
         true
       end
 
-      def expire_counter_locked(key)
-        expires = @counter_expires[key]
+      def expire_entry_locked(key)
+        expires = @expires[key]
         delete_locked(key) if expires && Time.now.to_f >= expires
         nil
       end
@@ -334,15 +371,15 @@ module ActiveSupport
         true
       end
 
-      def fetch(name)
+      def fetch(name, options = nil)
         yield
       end
 
-      def delete(name)
+      def delete(name, options = nil)
         false
       end
 
-      def exist?(name)
+      def exist?(name, options = nil)
         false
       end
 

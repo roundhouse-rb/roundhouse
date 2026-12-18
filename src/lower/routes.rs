@@ -130,6 +130,16 @@ pub struct FlatRoute {
 /// [`RouteSpec::Scope`] (not a legal segment name, so it never fills one).
 pub const FORMAT_REQUIRED_KEY: &str = "format!";
 
+/// The `defaults` key that carries `scope format: "json"`'s forced format: kept apart from a `defaults: { format: }`,
+/// which wins over it, and which a route naming its own `format:` does not inherit.
+pub const SCOPE_FORMAT_KEY: &str = "format?";
+/// A scope's `constraints: { format: }`, which Rails applies over a route's own `format:` as well.
+pub const SCOPE_FORMAT_CONSTRAINT_KEY: &str = "format~";
+
+/// The constraint a route with its own non-String `format:` (a Symbol, nil) carries: Rails' `match` takes the scope's
+/// format only when the option is absent, and such a value forces no format and holds no extension.
+pub const FORMAT_OPTION_GIVEN: &str = "format=";
+
 /// The `refused` parameter name of a route whose endpoint is Ruby code
 /// (`UNMODELED_ENDPOINT_CONTROLLER`); the value is the endpoint kind.
 pub const ENDPOINT_REFUSAL: &str = "endpoint";
@@ -225,9 +235,25 @@ fn last_segment_param(path: &str) -> Option<&str> {
 /// as any other does; a route already refused stays so.
 fn with_format_requirement(
     constraints: &indexmap::IndexMap<Symbol, String>,
+    scope_defaults: &[(String, (String, crate::span::Span))],
     (mut seg_patterns, refused): (Vec<(String, String)>, Option<(String, String)>),
 ) -> (Vec<(String, String)>, Option<(String, String)>) {
-    let Some(src) = constraints.get(&Symbol::from(crate::dialect::FORMAT_REQUIREMENT)) else {
+    // Not the route's alone: one that names no format takes its scope's (`namespace :api, format: "json"`).
+    let own = constraints.contains_key(&Symbol::from(FORMAT_OPTION_GIVEN));
+    // Not the route's own `format:` over a scope's `constraints: { format: }`: Rails requires the constraint there
+    // too (railties 8.1), and with `format: false` the route matches nothing, which one pattern cannot say.
+    let scope_constraint = scope_defaults.iter().rev().find(|(n, _)| n == SCOPE_FORMAT_CONSTRAINT_KEY).map(|(_, (v, _))| v);
+    // A string `format: "rss"` is the route's own option too, though it marks no `FORMAT_OPTION_GIVEN`.
+    let own_option = own || constraints.contains_key(&Symbol::from("format"));
+    if own_option
+        && scope_constraint.is_some()
+        && refused.is_none()
+        && constraints.get(&Symbol::from(crate::dialect::FORMAT_REQUIREMENT)).is_some_and(|v| v == crate::dialect::FORMAT_NONE)
+    {
+        return (Vec::new(), Some(("format".to_string(), crate::dialect::FORMAT_NONE.to_string())));
+    }
+    let scoped = || scope_defaults.iter().rev().find(|(n, _)| !own && n == crate::dialect::FORMAT_REQUIREMENT).map(|(_, (v, _))| v);
+    let Some(src) = scope_constraint.filter(|_| own_option).or_else(|| constraints.get(&Symbol::from(crate::dialect::FORMAT_REQUIREMENT)).or_else(scoped)) else {
         return (seg_patterns, refused);
     };
     if refused.is_some() {
@@ -579,11 +605,13 @@ impl Ctx {
     }
 
     fn default_format(&self) -> Option<Symbol> {
-        self.param_defaults
-            .iter()
-            .rev()
-            .find(|(n, _)| n == "format")
-            .map(|(_, (v, _))| Symbol::from(v.as_str()))
+        self.default_format_for(false)
+    }
+
+    /// An explicit `defaults: { format: }` first, then a scope's `format: "json"` unless the route named its own.
+    fn default_format_for(&self, own_format_option: bool) -> Option<Symbol> {
+        let last = |key: &str| self.param_defaults.iter().rev().find(|(n, _)| n == key).map(|(_, (v, _))| Symbol::from(v.as_str()));
+        last("format").or_else(|| if own_format_option { None } else { last(SCOPE_FORMAT_KEY) })
     }
 
     /// `account_bot_` — every enclosing level's singular, in order.
@@ -907,7 +935,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                 // that advertises `[^@/.]+` but can't actually check
                 // it is exactly the original bug.
                 let (seg_patterns, refused) =
-                    with_format_requirement(constraints_map, compile_seg_patterns(&constraints, &vpath));
+                    with_format_requirement(constraints_map, &param_defaults, compile_seg_patterns(&constraints, &vpath));
                 // An endpoint written in Ruby (lambda, proc, redirect
                 // block) has no controller action to dispatch: the route
                 // keeps its helper and is refused by name like an
@@ -928,7 +956,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     as_name: if ctx.helpers_enabled { derived_name.clone() } else { String::new() },
                     named: named && i == 0 && ctx.helpers_enabled,
                     helpers_enabled: ctx.helpers_enabled,
-                    format: forced_format.clone().or_else(|| ctx.default_format()),
+                    format: forced_format.clone().or_else(|| ctx.default_format_for(constraints_map.contains_key(&Symbol::from(FORMAT_OPTION_GIVEN)))),
                     required_params,
                     required_path: if i == 0 { required_path.clone() } else { None },
                     param_defaults: param_defaults.clone(),
@@ -983,6 +1011,8 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             // `scope "(/locale/:locale)"` answers each of its expansions,
             // named once, on the longest, as an explicit route is.
             let variants = expand_optional_paths(&path);
+            // Not without the scope's format (`namespace :api, format: "json"`): Rails refuses `/api.xml` here too.
+            let (seg_patterns, refused) = with_format_requirement(&indexmap::IndexMap::new(), &ctx.param_defaults, (Vec::new(), None));
             let shortest = variants.last().cloned().unwrap_or_else(|| path.clone());
             let optional = variants.len() > 1;
             for (i, vpath) in variants.into_iter().enumerate() {
@@ -1006,12 +1036,12 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     path_params,
                     named,
                     helpers_enabled: ctx.helpers_enabled,
-                    format: None,
+                    format: ctx.default_format_for(false),
                     required_path: (i == 0 && optional).then(|| shortest.clone()),
                     int_params: vec![],
                     constraints: vec![],
-                    seg_patterns: vec![],
-                    refused: ctx.guard_refusal(),
+                    seg_patterns: seg_patterns.clone(),
+                    refused: ctx.guard_refusal().or_else(|| refused.clone()),
                     format_required: false,
                     guards: ctx.guards.clone(),
                 });
@@ -1231,6 +1261,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                         .collect();
                     let (seg_patterns, refused) = with_format_requirement(
                         resource_constraints,
+                        &ctx.param_defaults,
                         compile_seg_patterns(&vconstraints, &vpath),
                     );
                     let verbs: &[(HttpMethod, bool)] = if action_name == "update" {

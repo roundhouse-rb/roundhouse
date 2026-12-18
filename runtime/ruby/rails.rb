@@ -210,8 +210,10 @@ module Rails
     @cache_store ||= Cache.new
   end
 
+  # One logger per process, as `Rails.cache`'s store: a level set
+  # through it (`Rails.logger.level = :info`) holds for the next read.
   def self.logger
-    Logger.new
+    @logger ||= Logger.new
   end
 
   # The Logger's one write path, hoisted to module level so the bare
@@ -470,11 +472,20 @@ module Rails
       nil
     end
 
+    # Atomic write-if-absent in the typed store (backs `write(..., unless_exist: true,
+    # expires_in: ...)`). Returns true when stored, false when an unexpired entry exists.
+    def write_if_absent_str(key, value, ttl)
+      k = key.to_s
+      hit = read_str(k)
+      return false unless hit.nil?
+      write_str(k, value, ttl)
+      true
+    end
+
     # `opts` is Rails' entry-options Hash (`expires_in:`, `raw:`,
-    # `namespace:` ...) on every entry call, as on `fetch`. This store
-    # keeps nothing, so there is nothing to read them against; taking
-    # them is what keeps `write(k, v, expires_in: 30.minutes)` from
-    # raising on arity.
+    # `namespace:`, `unless_exist:` ...) on every entry call, as on `fetch`.
+    # The Spinel and CRuby overlays reopen `write` with synchronized storage
+    # and `unless_exist: true` compare-and-set semantics.
     def read(key, opts = {})
       nil
     end
@@ -523,22 +534,47 @@ module Rails
   # optional block is its own hazard on the strict targets.
   # Not a required message: Ruby's Logger takes none (lobsters' seeds write a bare `Rails.logger.debug`).
   class Logger
+    # Ruby Logger's severities, in order: `level` is the index of the
+    # least severe one written (0, debug, by default).
+    SEVERITIES = ["debug", "info", "warn", "error", "fatal", "unknown"].freeze
+
+    def initialize
+      @level = 0
+    end
+
+    def level
+      @level
+    end
+
+    # An Integer severity, or its name as a Symbol or String in any case
+    # (`:info`, "WARN"), as Ruby's `Logger#level=` takes; anything else
+    # raises its ArgumentError.
+    def level=(value)
+      if value.is_a?(Integer)
+        @level = value
+      else
+        index = SEVERITIES.index(value.to_s.downcase)
+        raise ArgumentError, "invalid log level: " + value.to_s if index.nil?
+        @level = index
+      end
+    end
+
     def info(message = nil)
-      Rails.log_line("[rails] INFO " + message.to_s)
+      Rails.log_line("[rails] INFO " + message.to_s) if @level <= 1
     end
 
     def error(message = nil)
-      Rails.log_line("[rails] ERROR " + message.to_s)
+      Rails.log_line("[rails] ERROR " + message.to_s) if @level <= 3
     end
 
     def warn(message = nil)
-      Rails.log_line("[rails] WARN " + message.to_s)
+      Rails.log_line("[rails] WARN " + message.to_s) if @level <= 2
     end
 
     def debug(message = nil); end
 
     def fatal(message = nil)
-      Rails.log_line("[rails] FATAL " + message.to_s)
+      Rails.log_line("[rails] FATAL " + message.to_s) if @level <= 4
     end
   end
 
@@ -690,6 +726,15 @@ module Rails
       "app"
     end
 
+    # Solid Queue's recurring tasks (config/recurring.yml): ingest
+    # synthesizes an override that schedules each one with
+    # `ActiveJob.recur` (`ingest::recurring_schedule`). The server calls
+    # it once it drains jobs. With no file, or no task that runs in
+    # process, there is nothing to start.
+    def start_recurring_tasks
+      nil
+    end
+
     # The key every signed message derives from — see the parked slot
     # on `Rails` itself, which the scaffold fills from the environment.
     def secret_key_base
@@ -783,6 +828,15 @@ module Rails
     # boot makes it the runtime's default zone before any render.
     def config_time_zone
       "UTC"
+    end
+
+    # `config.action_dispatch.show_exceptions` in the test environment, as a
+    # String ("all", "rescuable" or "none"; `true`/`false` read as "all" and
+    # "none"). Rails' own default is "all"; ingest lifts an app's
+    # `config/environments/test.rb` line into an override on the reopen. The
+    # test harness answers a mapped exception with its status unless "none".
+    def config_test_show_exceptions
+      "all"
     end
 
     # `config.filter_parameters`: the keys `request.filtered_parameters`

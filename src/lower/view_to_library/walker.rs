@@ -13,6 +13,7 @@ use crate::lower::view::{
 
 use super::form_builder::{
     emit_button_tag, emit_button_tag_block, emit_check_box_tag, emit_form_builder_block_inline, emit_form_builder_inline, emit_label_tag,
+    emit_radio_button_tag,
     emit_submit_tag,
 };
 use super::form_with::{
@@ -1005,6 +1006,9 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         }
         if method.as_str() == "check_box_tag" {
             return emit_check_box_tag(sa, ctx);
+        }
+        if method.as_str() == "radio_button_tag" && !ctx.app_helper_names.contains(method.as_str()) {
+            return emit_radio_button_tag(sa, ctx);
         }
         // Blockless `<%= label_tag name, content[, opts] %>` — the
         // settings page's labeled fields. No-content non-literal
@@ -2044,8 +2048,11 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 // `"#{pluralize(n, w)}"`, a `link_to` label) it is plain
                 // text, escaped once where the whole is written. Only a
                 // whole `<%= pluralize(…) %>` takes the arm's escape.
-                if let ViewHelperKind::Pluralize { count, word } = &kind {
-                    let mut call = crate::lower::view::pluralize_helper_call((*count).clone(), (*word).clone());
+                if let ViewHelperKind::Pluralize { count, word, plural } = &kind {
+                    let count = rewrite_helpers_in_expr(*count, ctx);
+                    let word = rewrite_helpers_in_expr(*word, ctx);
+                    let plural = plural.cloned().map(|p| rewrite_helpers_in_expr(&p, ctx));
+                    let mut call = crate::lower::view::pluralize_helper_call(count, word, plural);
                     call.inherit_span(e.span);
                     return call;
                 }
@@ -2203,6 +2210,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
     out.decisions |= e.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
     // Not a fresh, untyped node: a rebuilt `[]` the i18n lowering typed `Array[String]` would read as `Array[untyped]`
     out.ty = e.ty.clone();
+    out.set_hint(*e.hint());
     out
 }
 
@@ -2460,7 +2468,7 @@ fn emit_link_to_if_block(method: &str, args: &[Expr], block: &Expr, ctx: &ViewCt
 /// Whether `e` reads or binds the local `name`: a `Var`, an assignment
 /// to it, a bare argument-less `Send` (Prism's shape for a local it hasn't
 /// seen assigned), or a block parameter.
-fn reads_name(e: &Expr, name: &str) -> bool {
+pub(super) fn reads_name(e: &Expr, name: &str) -> bool {
     let here = match &*e.node {
         ExprNode::Var { name: n, .. } | ExprNode::Assign { target: LValue::Var { name: n, .. }, .. } => n.as_str() == name,
         ExprNode::Send { recv: None, method, args, block: None, .. } => args.is_empty() && method.as_str() == name,
@@ -2604,6 +2612,7 @@ mod tests {
             ivar_locals: Default::default(),
             own_flash: Default::default(),
             held_ivars: Vec::new(),
+            temp_seq: Default::default(),
         }
     }
 
@@ -3082,7 +3091,7 @@ mod tests {
         // method to land on.
         let emitted = inline_helper_block_emit("button_to");
 
-        assert!(emitted.contains("<form action="), "the wrapping form opens inline:\n{emitted}");
+        assert!(emitted.contains("<form class="), "the wrapping form opens inline:\n{emitted}");
         assert!(
             emitted.contains("<button type=\\\"submit\\\""),
             "the button opens before the block body:\n{emitted}"

@@ -1780,6 +1780,14 @@ pub fn synthesize_implicit_render_with_html(
     html_exists: bool,
     negotiate: bool,
 ) -> Expr {
+    let routed;
+    let body = if returns_early(body) {
+        let terminal = implicit_terminal(action_name, body.span, variants, html_template_exists, html_exists, negotiate);
+        routed = render_before_returns(body, &performed_guard(body.span, terminal));
+        &routed
+    } else {
+        body
+    };
     if has_toplevel_terminal(body) {
         return body.clone();
     }
@@ -2024,6 +2032,55 @@ pub fn implicit_render_statement(
             else_branch: terminal,
         },
     ))
+}
+
+fn performed_guard(span: crate::span::Span, terminal: Expr) -> Expr {
+    Expr::new(
+        span,
+        ExprNode::If {
+            cond: Expr::new(
+                span,
+                ExprNode::Send { recv: None, method: Symbol::from("performed?"), args: Vec::new(), block: None, parenthesized: false },
+            ),
+            then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+            else_branch: terminal,
+        },
+    )
+}
+
+/// A `return` the action makes without responding, outside any block: Rails' `default_render` still runs after it.
+fn returns_early(body: &Expr) -> bool {
+    match &*body.node {
+        ExprNode::Return { value } => !contains_terminal(value),
+        ExprNode::Lambda { .. } => false,
+        _ => {
+            let mut found = false;
+            body.node.for_each_child(&mut |c| found = found || returns_early(c));
+            found
+        }
+    }
+}
+
+/// Each early `return` of `body` runs `guarded`, the default render, first: the appended one is never reached past it.
+fn render_before_returns(body: &Expr, guarded: &Expr) -> Expr {
+    let mut out = body.clone();
+    fn walk(e: &mut Expr, guarded: &Expr) {
+        match &*e.node {
+            ExprNode::Lambda { .. } => {}
+            ExprNode::Return { value } if !contains_terminal(value) => {
+                let mut stmts = Vec::new();
+                if !matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) {
+                    stmts.push(value.clone());
+                }
+                stmts.push(guarded.clone());
+                stmts.push(Expr::new(e.span, ExprNode::Return { value: Expr::new(e.span, ExprNode::Lit { value: Literal::Nil }) }));
+                *e = Expr::new(e.span, ExprNode::Seq { exprs: stmts });
+            }
+            _ => e.node.for_each_child_mut(&mut |c| walk(c, guarded)),
+        }
+    }
+    walk(&mut out, guarded);
+    out
 }
 
 /// True when a response terminal (`render` / `redirect_to` / `head` /

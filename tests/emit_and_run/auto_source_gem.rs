@@ -98,6 +98,43 @@ fn a_gem_s_bare_read_of_a_constant_nested_elsewhere_is_ruby_s_name_error() {
     assert!(errors.is_empty(), "{errors:#?}");
 }
 
+/// A gem's read whose root is only another namespace's last segment is Ruby's NameError where it runs.
+#[test]
+fn a_gem_s_read_of_a_root_only_nested_elsewhere_is_ruby_s_name_error() {
+    let (_emitted, errors) = auto_source_gem::nested_leaf_overlay().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+/// A gem class that mixes in a module named relatively (`include Shared` inside `module Greetings`) reads that
+/// module's `Rules::Check` through its ancestors, as Ruby does: plain Ruby answers 7, not a NameError.
+#[test]
+fn a_gem_s_read_through_a_relatively_named_mixin_is_not_absent() {
+    let run = auto_source_gem::misnamed_overlay()
+        .write(
+            "vendor/bundle/ruby/3.4.0/gems/greetings-1.0/lib/greetings/shared.rb",
+            "module Greetings\n  module Shared\n    module Rules\n      Check = 7\n    end\n  end\n\n  module Codec\n    class Reader\n      include Shared\n\n      def check\n        Rules::Check\n      end\n    end\n  end\nend\n",
+        )
+        .edit("vendor/bundle/ruby/3.4.0/gems/greetings-1.0/lib/greetings.rb", "require \"greetings/codec\"\n", "require \"greetings/codec\"\nrequire \"greetings/shared\"\n")
+        .write("app/models/widgets.rb", "module Widgets\n  module Rules\n    LIMIT = 1\n  end\nend\n")
+        .edit("app/models/article.rb", "  def shouted_title\n", "  def mixed_check\n    Greetings::Codec::Reader.new.check\n  end\n\n  def shouted_title\n")
+        .emit(BuildTarget::Spinel);
+    let (emitted, errors) = run;
+    let raised = |dir: &std::path::Path| -> bool {
+        walk(dir).iter().any(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains("uninitialized constant Greetings::Codec::Reader::Rules")))
+    };
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert!(!raised(&emitted), "the mixin's Rules::Check was rewritten to a NameError: {errors:#?}");
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() { out.extend(walk(&path)); } else { out.push(path); }
+    }
+    out
+}
+
 /// A gem's `const_set` of a name built with a literal prefix (aasm's `klass.const_set("STATE_#{name.upcase}", …)`,
 /// through a local) makes only names with that prefix, so the constants nothing defines stay Ruby's NameError; a name
 /// of no known shape may be any, and the read stays unsupported.

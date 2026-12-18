@@ -18,6 +18,7 @@ use crate::ty::Ty;
 
 mod anonymous;
 mod constructor;
+mod inherited_receiver;
 pub(crate) use anonymous::restore_anonymous_forward_contracts;
 pub(crate) use constructor::ConstructorContract;
 

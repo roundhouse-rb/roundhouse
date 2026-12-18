@@ -776,7 +776,8 @@ pub const ENCODERS: &[(Ty, &str)] = &[
     (Ty::NS, "def self.fz_enc_ns(v)\n  v.nil? ? \"nil\" : \"s:\" + v\nend\n"),
     (Ty::SY, "def self.fz_enc_sy(v)\n  \"y:\" + v.to_s\nend\n"),
     (Ty::AI, "def self.fz_enc_ai(v)\n  out = \"ai:\"\n  v.each { |x| out += x.to_s + \";\" }\n  out\nend\n"),
-    (Ty::AS, "def self.fz_enc_as(v)\n  out = \"as:\"\n  v.each { |x| out += x + \";\" }\n  out\nend\n"),
+    // The element count first: `["b;a", "b"]` and `["b", "a", "b"]` join to the same text.
+    (Ty::AS, "def self.fz_enc_as(v)\n  out = \"as:\" + v.length.to_s + \":\"\n  v.each { |x| out += x + \";\" }\n  out\nend\n"),
     // `keys.each`, not `each_key`: the encoder must be what every target builds, and Go refuses a block on `each_key`.
     (Ty::H, "def self.fz_enc_h(v)\n  out = \"h:\"\n  v.keys.each { |k| out += k + \"=\" + v[k].to_s + \";\" }\n  out\nend\n"),
 ];
@@ -859,18 +860,33 @@ fn edge_tuples(params: &[(String, Ty)]) -> Vec<Vec<String>> {
     picked
 }
 
-/// The whole table, or the cells whose name contains `ROUNDHOUSE_PROBES`.
-/// `ROUNDHOUSE_PROBES=<substring>[ | <substring>...]`: whether a cell is kept.
-fn cell_filter() -> impl Fn(&str) -> bool {
-    let filter: Option<Vec<String>> = std::env::var("ROUNDHOUSE_PROBES")
-        .ok()
-        .filter(|f| !f.is_empty())
-        .map(|f| f.split(" | ").map(String::from).collect());
+/// `ROUNDHOUSE_PROBES=<substring>[ | <substring>...]`: the substrings a kept cell's name contains.
+fn env_filter() -> Option<Vec<String>> {
+    std::env::var("ROUNDHOUSE_PROBES").ok().filter(|f| !f.is_empty()).map(|f| f.split(" | ").map(String::from).collect())
+}
+
+/// Whether a cell is kept by `filter` (every cell without one).
+fn cell_filter_of(filter: Option<Vec<String>>) -> impl Fn(&str) -> bool {
     move |cell: &str| filter.as_ref().is_none_or(|fs| fs.iter().any(|f| cell.contains(f.as_str())))
 }
 
+/// Whether `ROUNDHOUSE_PROBES` keeps a cell.
+fn cell_filter() -> impl Fn(&str) -> bool {
+    cell_filter_of(env_filter())
+}
+
+/// The whole table, or the cells whose name contains `ROUNDHOUSE_PROBES`.
 pub fn matrix() -> Vec<Probe> {
-    let keep = cell_filter();
+    matrix_of(env_filter())
+}
+
+/// The whole table, whatever `ROUNDHOUSE_PROBES` selects.
+pub fn full_matrix() -> Vec<Probe> {
+    matrix_of(None)
+}
+
+fn matrix_of(filter: Option<Vec<String>>) -> Vec<Probe> {
+    let keep = cell_filter_of(filter);
     let mut probes = Vec::new();
     let mut id = 0;
     for &(name, ret, template, args) in PRODUCTIONS {
@@ -890,6 +906,11 @@ pub fn matrix() -> Vec<Probe> {
             let expr = fill(template, &names);
             let signature: Vec<&str> = types.iter().map(|t| t.code()).collect();
             for &(context, apply) in CONTEXTS {
+                // Not with a context that changes the type: the cell's call to itself would answer the wrapped value
+                // (`[[3, 3], [3, 3]]` for `block`), which CRuby's type check drops on every target.
+                if expr.contains("{self}") && context == "block" {
+                    continue;
+                }
                 let Some((result, body)) = apply(&expr, ret, id) else { continue };
                 // `{self}`: the cell's own method, for a production that calls itself.
                 let body: Vec<String> = body.into_iter().map(|l| l.replace("{self}", &format!("fz_{id}"))).collect();
@@ -1369,7 +1390,7 @@ pub fn run_within(mut command: Command, limit: Limit) -> Option<Ran> {
             let mut line = Vec::new();
             while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
                 sink.lock().unwrap().extend_from_slice(&line);
-                last.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                last.fetch_max(start.elapsed().as_millis() as u64, Ordering::Relaxed);
                 line.clear();
             }
         });
@@ -1403,11 +1424,20 @@ pub fn run_within(mut command: Command, limit: Limit) -> Option<Ran> {
     while !(out_handle.is_finished() && err_handle.is_finished()) && waited.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(20));
     }
+    let drained = out_handle.is_finished() && err_handle.is_finished();
+    if !drained {
+        #[cfg(unix)]
+        // SAFETY: a signal to the process group this function created for the child.
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+    }
     let take = |b: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&b.lock().unwrap()).into_owned();
     Some(Ran {
         stdout: take(&out),
         stderr: take(&err),
-        success: status.is_some_and(|s| s.success()),
+        // Output still arriving after the grace is not all of it, whatever the exit code said.
+        success: drained && status.is_some_and(|s| s.success()),
         code: status.and_then(|s| s.code()),
         timed_out,
     })
@@ -1753,11 +1783,6 @@ pub fn run(target: &dyn Target) -> Option<Outcome> {
         }
         let outputs = match result {
             Attempt::Exec(Exec::Ran(outputs)) => outputs,
-            Attempt::Exec(Exec::Crash { stdout, .. })
-                if active.iter().all(|p| printed_answers(&stdout).contains_key(&p.id)) =>
-            {
-                vec![stdout]
-            }
             other => {
                 // `None`: a prerequisite went missing midway, as for `attempt` above.
                 let settled = failures(target, &active, &expected, other, &mut budget)?;
@@ -1800,13 +1825,30 @@ fn same_answer(want: &str, got: &str) -> bool {
     }
 }
 
+/// Each answer the same as CRuby's but for the order of its entries (`h:b=0;a=-2;` for `h:a=-2;b=0;`): what a target
+/// that leaves the order undefined may answer, where a changed value may not.
+pub fn same_up_to_order(want: &[String], got: &[String]) -> bool {
+    let entries = |a: &str| -> Option<(String, Vec<String>)> {
+        let (kind, rest) = a.split_once(':')?;
+        let mut parts: Vec<String> = rest.split(';').map(String::from).collect();
+        parts.sort();
+        Some((kind.to_string(), parts))
+    };
+    want.len() == got.len()
+        && want.iter().zip(got).all(|(w, g)| same_answer(w, g) || entries(w).is_some_and(|e| Some(e) == entries(g)))
+}
+
 fn compare(active: &[&Probe], expected: &BTreeMap<usize, Expected>, outputs: &[String]) -> BTreeMap<usize, Verdict> {
     let runs: Vec<BTreeMap<usize, String>> = outputs.iter().map(|o| printed_answers(o)).collect();
     let mut out = BTreeMap::new();
     for p in active {
         let want = &expected[&p.id].answers;
         let seen: Vec<Option<&String>> = runs.iter().map(|r| r.get(&p.id)).collect();
-        let verdict = if seen.windows(2).any(|w| w[0] != w[1]) {
+        let failed = seen.iter().find(|a| a.is_none_or(|a| a.starts_with("PANIC")));
+        let verdict = if let Some(&failed) = failed.filter(|_| seen.windows(2).any(|w| w[0] != w[1])) {
+            // A run that panicked is a panic even when the others answered: `varying` accepts only answers.
+            Verdict::Panic(failed.cloned().unwrap_or_else(|| "no answer printed on one run".into()))
+        } else if seen.windows(2).any(|w| w[0] != w[1]) {
             Verdict::Unstable(seen.iter().map(|a| vec![a.cloned().unwrap_or_else(|| "-".into())]).collect())
         } else {
             match seen.first().copied().flatten() {
@@ -1893,7 +1935,16 @@ fn judge(name: &str, header: &str, outcome: &Outcome, known: &[Known], varying: 
     let mut actual: BTreeMap<String, (&str, String)> = BTreeMap::new();
     for (id, verdict) in &outcome.verdicts {
         let cell = &by_id[id].cell;
-        let order_only = matches!(verdict, Verdict::Ok | Verdict::Wrong { .. } | Verdict::Unstable(_));
+        let order_only = match verdict {
+            Verdict::Ok => true,
+            Verdict::Wrong { want, got } => same_up_to_order(want, got),
+            Verdict::Unstable(runs) => runs.iter().all(|run| {
+                run.first()
+                    .and_then(|a| serde_json::from_str::<Vec<String>>(a).ok())
+                    .is_some_and(|got| same_up_to_order(&outcome.expected[id].answers, &got))
+            }),
+            _ => false,
+        };
         let entry = if order_only && varying.iter().any(|v| glob(v, cell)) {
             ("varying", String::new())
         } else if let Verdict::Wrong { want, got } = verdict {
@@ -1909,7 +1960,7 @@ fn judge(name: &str, header: &str, outcome: &Outcome, known: &[Known], varying: 
         actual.insert(cell.clone(), ("dropped", String::new()));
     }
     let path = ledger_path(name);
-    if std::env::var("ROUNDHOUSE_PROBES_BLESS").is_ok_and(|b| !b.is_empty()) {
+    if std::env::var("ROUNDHOUSE_PROBES_BLESS").is_ok_and(|b| b == "1") {
         assert!(!filtered, "ROUNDHOUSE_PROBES_BLESS rewrites the whole ledger: unset ROUNDHOUSE_PROBES");
         let mut text = String::from(header);
         for (cell, (kind, detail)) in &actual {
@@ -2146,6 +2197,12 @@ fn tail(text: &str) -> String {
     lines[lines.len().saturating_sub(5)..].join("\n")
 }
 
+/// The driver printed its last line and the process then exited cleanly: a shutdown that fails or hangs after
+/// `FZ-DONE` is a crash of the run, not an answer.
+fn finished(ran: &Ran) -> bool {
+    ran.success && !ran.timed_out && ran.stdout.lines().any(|l| l == "FZ-DONE")
+}
+
 fn ran_or_timed_out(ran: &Ran, what: &str) {
     assert!(ran.success, "{what}{}:\n{}", if ran.timed_out { " timed out" } else { " failed" }, tail(&ran.stderr));
 }
@@ -2193,7 +2250,7 @@ impl Target for Ruby {
         let mut command = emit_and_run::ruby();
         command.args(["-W0", "differential_probes.rb"]).current_dir(emitted).env("BLOG_DB", ":memory:");
         let ran = timed("ruby run", || run_within(command, run_limit()))?;
-        if ran.stdout.lines().any(|l| l == "FZ-DONE") {
+        if finished(&ran) {
             return Some(Exec::Ran(vec![ran.stdout]));
         }
         if ran.stdout.lines().any(|l| l == "FZ-LOADED") {
@@ -2334,7 +2391,7 @@ impl Target for Go {
             let mut test = Command::new(emitted.join("differential_probes.test"));
             test.args(["-test.run", "^TestDifferentialProbes$", "-test.v"]).current_dir(emitted.join("app/v2"));
             let ran = timed("go run", || run_within(test, run_limit()))?;
-            if ran.stdout.lines().any(|l| l == "FZ-DONE") {
+            if finished(&ran) {
                 outputs.push(ran.stdout);
                 continue;
             }
@@ -2410,7 +2467,7 @@ impl Target for TypeScript {
             let mut run = Command::new("npx");
             run.args(["tsx", "differential_probes.ts"]).current_dir(emitted);
             let ran = timed("tsx run", || run_within(run, run_limit()))?;
-            if ran.stdout.lines().any(|l| l == "FZ-DONE") {
+            if finished(&ran) {
                 return Some(wrap(Exec::Ran(vec![ran.stdout]), pruned));
             }
             if ran.stdout.lines().any(|l| l == "FZ-LOADED") {

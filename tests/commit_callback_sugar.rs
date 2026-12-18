@@ -61,27 +61,28 @@ end
         .expect("thing.rb")
 }
 
-/// Each spelling overrides the runtime hook of the SAME name, which
-/// `save_after_validation` / `destroy` already fire in Rails' order.
+/// Each spelling lands in the runtime hook of each lifecycle it fires on, which `save_after_validation` / `destroy`
+/// fire: `after_save_commit` in create's and update's, beside the sugar of the same lifecycle in declared order.
 #[test]
-fn each_sugar_spelling_overrides_its_own_hook() {
+fn each_sugar_spelling_lands_in_its_lifecycles_hooks() {
     let src = thing_src();
-    for (hook, target) in [
-        ("after_create_commit", "on_create"),
-        ("after_update_commit", "on_update"),
-        ("after_destroy_commit", "on_destroy"),
-        ("after_save_commit", "on_save"),
-    ] {
+    let body = |hook: &str| {
         let needle = format!("def {hook}");
-        assert!(src.contains(&needle), "expected `{needle}`:\n{src}");
-        let idx = src.find(&needle).unwrap();
-        let end = (idx + 120).min(src.len());
-        assert!(
-            src[idx..end].contains(target),
-            "`{hook}` must call `{target}`:\n{}",
-            &src[idx..end]
-        );
+        let idx = src.find(&needle).unwrap_or_else(|| panic!("expected `{needle}`:\n{src}"));
+        let rest = &src[idx..];
+        rest[..rest.find("\n  end").unwrap_or(rest.len())].to_string()
+    };
+    for (hook, calls) in [
+        ("after_create_commit", &["on_create", "on_save"][..]),
+        ("after_update_commit", &["on_update", "on_save"][..]),
+        ("after_destroy_commit", &["on_destroy"][..]),
+    ] {
+        let body = body(hook);
+        let at: Vec<usize> = calls.iter().map(|c| body.find(c).unwrap_or_else(|| panic!("`{hook}` must call `{c}`:\n{body}"))).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "`{hook}` calls out of declared order:\n{body}");
+        assert!(calls.len() == 2 || !body.contains("on_save"), "`{hook}` must not call `on_save`:\n{body}");
     }
+    assert!(!src.contains("def after_save_commit"), "{src}");
 }
 
 /// `after_save_commit` must NOT collapse onto the bare `after_commit`
@@ -131,13 +132,13 @@ fn a_zero_arity_lambda_argument_is_the_block_form() {
         src.contains("def after_create_commit"),
         "the lambda-argument spelling must fold:\n{src}"
     );
-    let idx = src.find("def after_create_commit").unwrap();
-    let end = (idx + 120).min(src.len());
-    assert!(
-        src[idx..end].contains("on_create"),
-        "the hook must call the lambda's body:\n{}",
-        &src[idx..end]
-    );
+    // The body is its own method, which the hook calls: inlined, a `next` in it would skip the hook's later callbacks.
+    let body = |def: &str| {
+        let idx = src.find(def).unwrap_or_else(|| panic!("expected `{def}`:\n{src}"));
+        src[idx..idx + src[idx..].find("\n  end").unwrap_or(src.len() - idx)].to_string()
+    };
+    assert!(body("def after_create_commit").contains("__commit_callback_thing_0"), "{src}");
+    assert!(body("def __commit_callback_thing_0").contains("on_create"), "the hook must run the lambda's body:\n{src}");
 }
 
 /// A lambda WITH PARAMETERS declines: Rails `instance_exec`s the
@@ -151,4 +152,46 @@ fn a_lambda_with_parameters_still_declines() {
         !src.contains("def after_create_commit"),
         "an arity-1 lambda must not fold:\n{src}"
     );
+}
+
+/// Whether `config/application.rb` makes Rails run the app's transaction callbacks in reverse declared order.
+fn reversed_under(application: &str) -> bool {
+    let app = ingest_app_from_tree(tree(&[
+        ("config/application.rb", application),
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema.define do\n  create_table \"things\", force: :cascade do |t|\n    t.string \"name\"\n  end\nend\n",
+        ),
+        ("app/models/thing.rb", "class Thing < ApplicationRecord\nend\n"),
+    ]))
+    .expect("ingest");
+    app.models.iter().find(|m| m.name.0.as_str() == "Thing").expect("Thing").commit_callbacks_reversed
+}
+
+/// `load_defaults` before 7.1 reverses; a setting read in source order overrides it, and `config.x.…` is not the setting.
+#[test]
+fn the_reverse_order_follows_load_defaults_and_the_setting_in_source_order() {
+    let app = |body: &str| format!("module Blog\n  class Application < Rails::Application\n{body}  end\nend\n");
+    assert!(!reversed_under(&app("    config.load_defaults 8.1\n")));
+    assert!(reversed_under(&app("    config.load_defaults 7.0\n")));
+    assert!(reversed_under(&app(
+        "    config.load_defaults 8.1\n    config.active_record.run_after_transaction_callbacks_in_order_defined = false\n"
+    )));
+    assert!(!reversed_under(&app(
+        "    config.active_record.run_after_transaction_callbacks_in_order_defined = false\n    config.load_defaults 8.1\n"
+    )));
+    assert!(reversed_under(&app(
+        "    config.load_defaults 7.0\n    config.x.active_record.run_after_transaction_callbacks_in_order_defined = true\n"
+    )));
+    assert!(!reversed_under(&app(
+        "    config.active_record.run_after_transaction_callbacks_in_order_defined = true\n    config.load_defaults 7.0\n"
+    )));
+}
+
+/// A block's helper takes a name no method of the model holds, even one the model writes with the next number.
+#[test]
+fn a_block_helper_skips_a_name_the_model_already_defines() {
+    let src = lambda_thing_src("after_create_commit -> { on_create }\n  def __commit_callback_thing_0; end\n  def __commit_callback_thing_1; end");
+    let hook = src.split("def after_create_commit").nth(1).expect("hook").split("\n  end").next().unwrap();
+    assert!(hook.contains("__commit_callback_thing_2"), "{src}");
 }

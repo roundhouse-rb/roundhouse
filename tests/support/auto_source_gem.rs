@@ -87,6 +87,31 @@ raise got.inspect unless got == ["hello", "uninitialized constant Greetings::Cod
 puts "misnamed gem constant OK"
 "#;
 
+/// A gem's read of `Rules::Check`, a root its class's chain and ancestors do not hold, when the only `Rules` is the
+/// last segment of an app module elsewhere (`Widgets::Rules`): Ruby does not look there, so it is the NameError Ruby
+/// raises, `uninitialized constant Greetings::Codec::Base::Rules`, not an unsupported constant. simple_form's
+/// `SimpleForm::Helpers::Validators` made phony's `Validators::NDC` read this way.
+pub fn nested_leaf_overlay() -> emit_and_run::Overlay {
+    misnamed_overlay()
+        .write("app/models/widgets.rb", "module Widgets\n  module Rules\n    LIMIT = 1\n  end\nend\n")
+        .edit(
+            &format!("{GEMS}/greetings-1.0/lib/greetings/codec.rb"),
+            "      def encode(text)\n        raise MustImplement\n      end\n",
+            "      def encode(text)\n        raise MustImplement\n      end\n\n      def check\n        Rules::Check.new\n      end\n",
+        )
+        .edit(
+            "app/models/article.rb",
+            "  def shouted_title\n",
+            "  def checked\n    Greetings::Codec::Base.new.check\n  rescue NameError => e\n    e.message\n  end\n\n  def widget_limit\n    Widgets::Rules::LIMIT\n  end\n\n  def shouted_title\n",
+        )
+}
+
+pub const NESTED_LEAF_ASSERTIONS: &str = r#"a = Article.new(title: "hello", body: "a body that is long enough")
+got = [a.checked, a.widget_limit]
+raise got.inspect unless got == ["uninitialized constant Greetings::Codec::Base::Rules", 1]
+puts "nested leaf constant OK"
+"#;
+
 /// message_bus's `MessageBus::BACKENDS = {}` and redis-client's
 /// `CommandError::ERRORS = { … }` in `class RedisClient`: a constant a gem
 /// assigns into another class, at a file's top level and in a class body.

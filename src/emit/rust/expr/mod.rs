@@ -991,18 +991,28 @@ fn emit_expr_inner(e: &Expr) -> String {
                         // no `.iter()` — route through `.as_object()`
                         // for a `serde_json::Map<String, Value>` whose
                         // `.iter()` yields `(&String, &Value)`.
-                        let value_shaped = matches!(
-                            r.ty.as_ref(),
-                            Some(crate::ty::Ty::Hash { key, value })
-                                if matches!(**key, crate::ty::Ty::Untyped)
-                                    && matches!(**value, crate::ty::Ty::Untyped)
+                        let decl_value_shaped = matches!(
+                            &*r.node,
+                            ExprNode::Var { name, .. }
+                                if var_decl_ty(name.as_str())
+                                    .is_some_and(|t| super::ty::rust_value_shaped(&t))
                         );
+                        let value_shaped = decl_value_shaped
+                            || matches!(
+                                r.ty.as_ref(),
+                                Some(crate::ty::Ty::Hash { key, value })
+                                    if matches!(**key, crate::ty::Ty::Untyped)
+                                        && matches!(**value, crate::ty::Ty::Untyped)
+                            );
                         if value_shaped {
                             // `.as_object()` yields a serde_json `Map`,
                             // which is a BTreeMap — iteration is already
-                            // key-sorted (deterministic).
+                            // key-sorted (deterministic). Cloning the Map
+                            // yields owned `(String, Value)` pairs so both
+                            // read-only loops (`render_attrs`) and map
+                            // inserts (`attrs[k] = v`) typecheck cleanly.
                             return format!(
-                                "{recv_s}.as_object().unwrap().iter().for_each({closure})"
+                                "{recv_s}.as_object().unwrap().clone().into_iter().for_each({closure})"
                             );
                         }
                         // String-keyed `HashMap` iterates in a random

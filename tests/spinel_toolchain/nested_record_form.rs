@@ -14,6 +14,8 @@ raise saved unless saved.include?("name=\"comment[body]\"")
 explicit = Views::Comments.url_form(comment, nil, nil, article)
 raise explicit unless explicit.include?("action=\"/articles/#{article.id}\"")
 raise explicit unless explicit.include?("name=\"_method\" value=\"patch\"")
+ordered = Views::Comments.ordered_form(nil, nil, nil, article)
+raise ordered unless ordered.start_with?("<form id=\"ordered-form\" class=\"ordered\" data-turbo=\"false\" title=\"t\" enctype=\"multipart/form-data\" action=\"/articles/#{article.id}\" accept-charset=\"UTF-8\" method=\"post\">")
 puts "nested record form passed"
 "##;
 

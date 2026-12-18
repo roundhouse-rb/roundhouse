@@ -115,6 +115,14 @@ module SidekiqPush
   # job of a bulk push, held for its batch while one is open. Only a bulk
   # job is held: another push the bulk block makes goes out as it would
   # anywhere else.
+  # Sidekiq's `Setter#at` for a delay after an earlier one (`set(wait: 60).perform_in(0, …)`): the new time only when
+  # it is in the future, as an epoch, else the time already held.
+  def self.later_at(held, at)
+    now = Time.now.to_f
+    ts = at < 1_000_000_000.0 ? now + at : at
+    ts > now ? ts : held
+  end
+
   def self.enqueue_native(job_class, retry_json, queue, extra, at, shape, args_json)
     open = bulks
     if shape == 2 && open.length > 0

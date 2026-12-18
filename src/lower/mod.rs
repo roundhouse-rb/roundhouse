@@ -59,6 +59,7 @@ mod as_json_record;
 pub use as_json_writer::WRITER_METHOD as JSON_WRITER_METHOD;
 mod as_json_value;
 pub mod active_model_model;
+pub mod encrypts;
 pub mod enumerable_ext;
 mod fused;
 pub mod time_calendar;
@@ -106,6 +107,7 @@ pub mod errors_safe_nav;
 pub mod human_attribute_name;
 pub mod i18n_translate;
 pub mod assoc_attr_key;
+pub mod record_validate;
 pub mod attachable;
 pub mod attachables_grep;
 pub mod errors_index;
@@ -113,6 +115,7 @@ pub mod job_class_side;
 pub mod transaction_after_commit;
 pub mod module_mattr_storage;
 pub mod job_payload;
+mod recurring_tasks;
 pub mod sidekiq_native;
 pub mod broadcast_job;
 pub mod mailer_class_side;
@@ -137,6 +140,7 @@ pub mod method_missing_calls;
 pub mod dynamic_try;
 pub mod primary_key_send;
 pub(crate) mod active_record_instance_methods;
+pub(crate) mod active_support_instance_methods;
 pub mod route_param_recall;
 pub mod expect_string_key;
 pub mod defined_ivar_memo;
@@ -171,6 +175,7 @@ pub mod view_test_case;
 pub mod controller_test_case;
 pub mod current_set;
 pub mod update_writer_check;
+pub mod uploaded_copy_stream;
 pub mod unscope_check;
 pub mod route_format_suffix;
 pub mod route_url_options;
@@ -513,6 +518,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Last in the fused pre-tag walk so new `to_a`/`sum` children are
     // not fed to the other fused rewrites.
     ("sum_symbol", &[]),
+    // `IO.copy_stream(src, dst)` → `ActionDispatch::Http::UploadedFile.copy_stream(src, dst)`
+    // on Ruby-family targets (splat-free 2-arg calls only).
+    ("uploaded_copy_stream", &[]),
     // `tag.div(…)` → the HTML string it builds. BEFORE `html_safe`
     // (whose fold would erase the `.html_safe` marker it reads on
     // content, and which must SEE the marker this pass writes so the
@@ -684,6 +692,10 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // running second leaves exactly the sites it declined, which is the
     // division of labour intended.
     ("assoc_attr_key", &["update_kwargs"]),
+    // `record.validate` -> `record.valid?`, ActiveModel's alias. Reads
+    // a receiver typed as a model, which analysis left; produces a
+    // `valid?` no pass reads specially. No constraints.
+    ("record_validate", &[]),
     // `obj.extend Mod` on an instance -> a raise stub with the report.
     // Consumes a shape no pass produces or reads; no constraints.
     ("object_extend", &[]),
@@ -1012,6 +1024,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("test_cookie_jar");
     ran!("controller_class_render");
     ran!("sum_symbol");
+    ran!("uploaded_copy_stream");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
@@ -1117,9 +1130,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("active_model_model");
     diags.extend(update_kwargs::apply_update_kwargs_inline(app));
     ran!("update_kwargs");
-    diags.extend(assoc_attr_key::apply_assoc_attr_key_lowering(app));
+    diags.extend(assoc_attr_key::apply_assoc_attr_key_lowering(app, target.has_runtime_relation()));
     ran!("assoc_attr_key");
-    diags.extend(object_extend::apply_object_extend_stub(app));
+    record_validate::apply_record_validate_lowering(app);
+    ran!("record_validate");
+    diags.extend(object_extend::apply_object_extend_stub_for(app, target));
     ran!("object_extend");
     diags.extend(nested_def::apply_nested_def_test_stub(app));
     ran!("nested_def");
@@ -1137,7 +1152,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("mailer_class_side");
     diags.extend(mailer_templates::apply_mailer_templates_for(app, target));
     ran!("mailer_templates");
-    diags.extend(job_class_side::apply_job_class_side(app));
+    diags.extend(job_class_side::apply_job_class_side_for(app, target.has_runtime_relation()));
     ran!("job_class_side");
     transaction_after_commit::apply_transaction_after_commit(app);
     ran!("transaction_after_commit");

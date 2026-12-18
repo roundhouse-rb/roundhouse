@@ -245,7 +245,7 @@ fn failing_response_matchers_fail_the_emitted_test() {
 fn every_after_hook_runs_when_one_raises() {
     let spec = SPEC.replacen(
         "  describe \"let\" do\n",
-        "  describe \"let\" do\n    after { raise \"second hook ran #{defined?(local_of_first) ? \"seeing\" : \"blind to\"} the first's local\" }\n    after { local_of_first = 1; raise \"first hook ran\" }\n",
+        "  describe \"let\" do\n    after { puts \"second hook ran #{defined?(local_of_first) ? \"seeing\" : \"blind to\"} the first's local\" }\n    after { local_of_first = 1; raise \"first hook ran\" }\n",
         1,
     );
     let run = app(&spec).run_test("test/models/models_article_let_spec_test.rb");
@@ -255,6 +255,22 @@ fn every_after_hook_runs_when_one_raises() {
     assert!(!out.contains("syntax error") && !out.contains("SyntaxError"), "{out}");
     // RSpec runs `after` hooks in reverse: the one written last first, and the other after it raises.
     assert!(out.contains("second hook ran blind to the first's local"), "the hook after the raising one did not run on its own locals:\n{out}");
+    // Both ran: the first-run hook's error fails the test, and the second still prints, so dropping either fails here.
+    assert!(out.contains("first hook ran"), "the first-run hook did not run:\n{out}");
+}
+
+// A group's own `tap` does not take the `after` hook's call: the raising hook still fails the example.
+#[test]
+fn a_group_tap_does_not_skip_an_after_hook() {
+    let spec = SPEC.replacen(
+        "  describe \"let\" do\n",
+        "  describe \"let\" do\n    def tap\n      nil\n    end\n\n    after { raise \"cleanup failed\" }\n",
+        1,
+    );
+    let run = app(&spec).run_test("test/models/models_article_let_spec_test.rb");
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    let out = format!("{}{}", run.stdout, run.stderr);
+    assert!(!run.program_succeeded() && out.contains("cleanup failed"), "the after hook was skipped:\n{out}");
 }
 
 // An `after` hook runs after the example: one that raises fails it.
@@ -281,6 +297,12 @@ RSpec.describe Article, type: :model do
     expect(Article.count).to eq(42)
     expect(Article).to receive(:find_by).with(title: "Wanted").and_return(nil)
     expect(Article.find_by(title: "Wanted")).to be_nil
+    expect(Article).to receive(:find).with(instance_of(Integer)).and_return(nil)
+    expect(Article.find(1)).to be_nil
+    expect(Article).to receive(:find).with(instance_of(::Integer)).and_return(nil)
+    expect(Article.find(2)).to be_nil
+    allow(Article).to receive(:first).and_raise("::ArgumentError")
+    expect { Article.first }.to raise_error(RuntimeError, "::ArgumentError")
     expect(Article).not_to receive(:destroy_all)
     thing = double("thing", name: "Named")
     expect(thing.name).to eq("Named")
@@ -524,5 +546,90 @@ end
         .write("spec/support/picks.rb", "module Picks\n  def pick\n    \"module\"\n  end\nend\n")
         .write("spec/models/article_spec.rb", spec)
         .run_test("test/models/models_article_picks_spec_test.rb")
+        .assert_passes();
+}
+
+/// Two support files that open one module: both openings' methods reach the example, the later definition of a name
+/// winning, as Ruby's reopening gives.
+#[test]
+fn a_support_module_opened_twice_keeps_both_openings() {
+    let helper = RAILS_HELPER.replace("  config.include ArticleHelpers\n", "  config.include ArticleHelpers\n  config.include Twice\n");
+    let spec = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  describe "Twice" do
+    it "reads both openings" do
+      expect(first_label + " " + second_label).to eq("first later")
+    end
+  end
+end
+"#;
+    emit_and_run::real_blog()
+        .write("roundhouse.yml", CONFIG)
+        .write("spec/rails_helper.rb", &helper)
+        .write("spec/spec_helper.rb", SPEC_HELPER)
+        .write("spec/support/article_helpers.rb", SUPPORT)
+        .write("spec/support/twice_a.rb", "module Twice\n  def first_label\n    \"first\"\n  end\n\n  def second_label\n    \"earlier\"\n  end\nend\n")
+        .write("spec/support/twice_b.rb", "module Twice\n  def second_label\n    \"later\"\n  end\nend\n")
+        .write("spec/models/article_spec.rb", spec)
+        .run_test("test/models/models_article_twice_spec_test.rb")
+        .assert_passes();
+}
+
+/// A support module's own `include` of another support module: its methods reach the example ahead of a helper
+/// file's top-level `def` of the same name, as Ruby's lookup through the module's ancestors finds them.
+#[test]
+fn a_support_module_s_included_module_answers_first() {
+    let helper = RAILS_HELPER.replace("  config.include ArticleHelpers\n", "  config.include ArticleHelpers\n  config.include Outer\n");
+    let spec = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  describe "Outer" do
+    it "reaches the included module" do
+      expect(outer_label).to eq("outer inner")
+    end
+  end
+end
+"#;
+    emit_and_run::real_blog()
+        .write("roundhouse.yml", CONFIG)
+        .write("spec/rails_helper.rb", &helper)
+        .write("spec/spec_helper.rb", SPEC_HELPER)
+        .write("spec/support/article_helpers.rb", SUPPORT)
+        .write("spec/support/inner.rb", "module Inner\n  def inner_label\n    \"inner\"\n  end\nend\n")
+        .write("spec/support/outer.rb", "module Outer\n  include Inner\n\n  def outer_label\n    \"outer \" + inner_label\n  end\nend\n")
+        .write("spec/support/object_helpers.rb", "def inner_label\n  \"object\"\nend\n")
+        .write("spec/models/article_spec.rb", spec)
+        .run_test("test/models/models_article_outer_spec_test.rb")
+        .assert_passes();
+}
+
+/// Two included modules that each define a bare `LABEL`: each module's method reads its own, in a parameter's
+/// default too; `LabelA::LABEL` in the example is LabelA's; the copy's name doesn't take an existing constant's; and a
+/// value that reads another constant loads after it.
+#[test]
+fn included_modules_keep_their_own_constants() {
+    let helper = RAILS_HELPER.replace("  config.include ArticleHelpers\n", "  config.include ArticleHelpers\n  config.include LabelA\n  config.include LabelB\n");
+    let spec = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  describe "Labels" do
+    it "reads each module's constant" do
+      expect(label_a + label_b + LabelA::LABEL + saved).to eq("pa-bpa-kept")
+      expect(object_label.equal?(LabelA::LABEL)).to eq(true)
+    end
+  end
+end
+"#;
+    emit_and_run::real_blog()
+        .write("roundhouse.yml", CONFIG)
+        .write("spec/rails_helper.rb", &helper)
+        .write("spec/spec_helper.rb", SPEC_HELPER)
+        .write("spec/support/article_helpers.rb", SUPPORT)
+        .write("spec/support/label_a.rb", "module LabelA\n  PREFIX = \"p\"\n  LABEL = PREFIX + \"a\"\n  LABELA_LABEL = \"-kept\"\n\n  def label_a(text = LABEL)\n    text\n  end\n\n  def saved\n    LABELA_LABEL\n  end\nend\n")
+        .write("spec/support/object_label.rb", "def object_label\n  LabelA::LABEL\nend\n")
+        .write("spec/support/label_b.rb", "module LabelB\n  LABEL = \"-b\"\n\n  def label_b\n    LABEL\n  end\nend\n")
+        .write("spec/models/article_spec.rb", spec)
+        .run_test("test/models/models_article_labels_spec_test.rb")
         .assert_passes();
 }

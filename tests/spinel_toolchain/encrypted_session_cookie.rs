@@ -3,6 +3,8 @@
 //! server, the `/cable` handshake included (101 or 401). The overlay twin
 //! is `emit_and_run/encrypted_session_cookie.rs`.
 
+#[path = "../support/prerequisite.rs"]
+mod prerequisite;
 use super::encrypted_session_cookie_contract as contract;
 use super::native_http;
 use roundhouse::project::BuildTarget;
@@ -58,7 +60,7 @@ fn the_session_cookie_is_rails_encrypted_cookie_store_natively() {
 
     assert_eq!(transcript, contract::EXPECTED, "server log:\n{}", server.log());
     if !contract::rails_available() {
-        eprintln!("skipping the Rails read: ruby with railties and actionpack not available");
+        prerequisite::missing("ruby with railties and actionpack 8.1, for the Rails read");
         return;
     }
     let read = contract::rails_reads(&contract::unescape(&signed_in));

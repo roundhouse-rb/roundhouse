@@ -157,3 +157,25 @@ get "/also", to: "widgets#also"
         table.entries
     );
 }
+
+// --- A scope's `constraints: { format: }` reads through the same reader ---
+
+#[test]
+fn scope_format_constraint_regex_with_a_modifier_is_refused() {
+    expect_unsupported(
+        r#"scope "a", format: "json", constraints: { format: /xml/i } do
+  get "feed", to: "feeds#show"
+end"#,
+        "regex modifiers",
+    );
+}
+
+#[test]
+fn scope_format_constraint_with_an_unparseable_value_is_a_located_gap() {
+    expect_unsupported(
+        r#"scope "a", constraints: { format: FORMAT_PATTERN }, format: "json" do
+  get "feed", to: "feeds#show"
+end"#,
+        "is not a literal regex",
+    );
+}

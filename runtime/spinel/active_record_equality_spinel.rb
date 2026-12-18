@@ -37,5 +37,16 @@ module ActiveRecord
     def hash
       id.nil? ? object_id : "#{self.class.name}##{id}".hash
     end
+
+    # AR core's `<=>`: records of one class order by id (`to_key`), two
+    # without one are equal and one without one against one with it is
+    # unordered; another class is unordered too, as Object's `<=>`
+    # answers for anything but the same object.
+    def <=>(other)
+      return nil unless other.is_a?(self.class)
+      return (other.persisted? ? nil : 0) unless persisted?
+      return nil unless other.persisted?
+      id <=> other.id
+    end
   end
 end

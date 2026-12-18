@@ -94,6 +94,19 @@ const RELATION_SCENARIOS: &[(&str, &str)] = &[
     ),
 ];
 
+/// A row computed from the item: the block's parameter takes `items`' element type, so `i + 1` is an Integer. Each
+/// pushes what the oracle's scenario named beside it does.
+const COMPUTED_SCENARIOS: &[(&str, &str, &str)] = &[
+    ("computed_from_item", "push_bulk_block", "OkWorker.push_bulk([0, 1, 2, 3, 4], limit: 2) { |i| n = i + 1; [n, \"n#{n}\"] }"),
+    (
+        "computed_from_record",
+        "push_bulk_no_block",
+        r##"PlainWorker.push_bulk(Article.where(body: "A long enough article body.").order(:id).to_a) do |article|
+      [article.id * 1]
+    end"##,
+    ),
+];
+
 const RELATION_SETUP: &str = r##"SidekiqPush.start_recording
 3.times { |i| Article.create!(title: "Article #{i}", body: "A long enough article body.") }
 Article.create!(title: "Skipped", body: "Another long enough body.")
@@ -102,6 +115,9 @@ Article.create!(title: "Skipped", body: "Another long enough body.")
 
 /// The oracle scenario a scenario here is held to, when not its own name.
 fn oracle_name(name: &str) -> &str {
+    if let Some((_, oracle, _)) = COMPUTED_SCENARIOS.iter().find(|(n, _, _)| *n == name) {
+        return oracle;
+    }
     if RELATION_SCENARIOS.iter().any(|(n, _)| *n == name) { "push_bulk_no_block" } else { name }
 }
 
@@ -123,6 +139,9 @@ const SCENARIOS: &[(&str, &str)] = &[
     ("in_epoch", "OkWorker.perform_in(2000000000, 2)"),
     ("at_epoch", "OkWorker.perform_at(2000000000, 3)"),
     ("at_time", "OkWorker.perform_at(Time.at(2000000000), 3)"),
+    ("set_wait_in_zero", "OkWorker.set(wait: 60).perform_in(0, 4)"),
+    ("set_wait_in_later", "OkWorker.set(wait: 60).perform_in(120, 4)"),
+    ("set_wait_then_zero", "OkWorker.set(wait: 60).set(wait: 0).perform_async(4)"),
     ("in_zero", "OkWorker.perform_in(0, 4)"),
     ("at_past", "OkWorker.perform_at(Time.now - 60, 4)"),
     ("in_all_options", "OptionsWorker.perform_in(60, 5)"),
@@ -407,6 +426,18 @@ fn bulk_pushes_over_relations_match_sidekiq() {
     check_against_oracle(&run, RELATION_SCENARIOS);
 }
 
+/// A bulk push whose rows are computed from each item, from a literal list and from a model's records.
+#[test]
+fn bulk_rows_computed_from_items_match_sidekiq() {
+    let scenarios: Vec<(&str, &str)> = COMPUTED_SCENARIOS.iter().map(|&(n, _, code)| (n, code)).collect();
+    let run = on_sidekiq(&scenarios)
+        .write("app/workers/ok_worker.rb", BULK_OK_WORKER)
+        .run_ruby(&script_after(&scenarios, RELATION_SETUP));
+    run.assert_passes();
+    assert!(run.stdout.contains("native pushes recorded"), "{}", run.stdout);
+    check_against_oracle(&run, &scenarios);
+}
+
 const MIXED_WORKER: &str = "class MixedWorker\n  include Sidekiq::Job\n\n  def perform(label, opts = {})\n    nil\n  end\nend\n";
 
 const MIXED_SCENARIOS: &[(&str, &str)] = &[
@@ -471,9 +502,16 @@ fn unreadable_options_and_an_own_perform_async_are_errors_under_sidekiq() {
     let queue_worker = format!("class QueueWorker\n  include Sidekiq::Job\n  sidekiq_options queue: ENV.fetch(\"Q\", \"low\")\n{perform}");
     let base_worker = "class BaseWorker\n  include Sidekiq::Job\n  sidekiq_options retry: ENV.fetch(\"R\", \"3\").to_i\nend\n";
     let sub_worker = format!("class SubWorker < BaseWorker\n{perform}");
+    let label_worker = "class LabelWorker\n  include Sidekiq::Job\n\n  def perform(id, label = default_label)\n    nil\n  end\n\n  def default_label\n    \"x\"\n  end\nend\n";
+    let shift_worker = "class ShiftWorker\n  include Sidekiq::Job\n\n  def perform(label = \"x\", id)\n    nil\n  end\nend\n";
+    let key_worker = format!(
+        "class KeyWorker\n  include Sidekiq::Job\n  sidekiq_options({{ ENV.fetch(\"K\", \"queue\").to_sym => \"critical\" }})\n{perform}"
+    );
     let hash_worker = format!("class HashWorker\n  include Sidekiq::Job\n  sidekiq_options(Hash.new)\n{perform}");
     let custom_worker =
         format!("class CustomWorker\n  include Sidekiq::Job\n\n  def self.perform_async(n)\n    new.perform(n)\n  end\n{perform}");
+    let reserved_worker =
+        format!("class ReservedWorker\n  include Sidekiq::Job\n\n  def self.perform_async_with\n    nil\n  end\n{perform}");
     let fast_enqueue = "module FastEnqueue\n  def perform_async(n)\n    nil\n  end\nend\n";
     let extended_worker = format!("class ExtendedWorker\n  include Sidekiq::Job\n  extend FastEnqueue\n{perform}");
     // `extend Enqueue` in `Feeds::NestedWorker` names `Feeds::Enqueue`.
@@ -488,8 +526,18 @@ fn unreadable_options_and_an_own_perform_async_are_errors_under_sidekiq() {
             "sidekiq_options `retry:` (inherited from `BaseWorker`) is not a literal",
         ),
         (vec![("app/workers/hash_worker.rb", hash_worker.as_str())], "HashWorker.perform_async(1)", "is not one literal Hash"),
+        (vec![("app/workers/key_worker.rb", key_worker.as_str())], "KeyWorker.perform_async(1)", "has a key that is not a literal Symbol or String"),
+        (vec![("app/workers/label_worker.rb", label_worker)], "LabelWorker.perform_async(1)", "`label`'s default reads the worker instance"),
+        (vec![("app/workers/shift_worker.rb", shift_worker)], "ShiftWorker.perform_async(1)", "a required parameter after an optional one"),
         (vec![("app/workers/custom_worker.rb", custom_worker.as_str())], "CustomWorker.perform_in(60, 1)", "`CustomWorker` defines its own `perform_async`"),
         (vec![("app/workers/custom_worker.rb", custom_worker.as_str())], "CustomWorker.perform_async(1)", "`CustomWorker` defines its own `perform_async`"),
+        // A splat isn't folded, and still reaches the worker's own method.
+        (vec![("app/workers/custom_worker.rb", custom_worker.as_str())], "CustomWorker.perform_async(*[1])", "`CustomWorker` defines its own `perform_async`"),
+        (
+            vec![("app/workers/reserved_worker.rb", reserved_worker.as_str())],
+            "ReservedWorker.perform_async(1)",
+            "`ReservedWorker` defines its own `perform_async_with`",
+        ),
         (
             vec![("app/workers/fast_enqueue.rb", fast_enqueue), ("app/workers/extended_worker.rb", extended_worker.as_str())],
             "ExtendedWorker.perform_async(1)",
@@ -505,6 +553,39 @@ fn unreadable_options_and_an_own_perform_async_are_errors_under_sidekiq() {
         let errors = errors_for(&files, call);
         assert!(errors.iter().any(|e| e.contains(want)), "{call}: {errors:#?}");
     }
+}
+
+/// Not refused: a worker nothing enqueues keeps its no-call-site fallback, whatever its parameters' order.
+#[test]
+fn an_unenqueued_worker_with_shifted_parameters_stays_clean() {
+    let shift_worker = "class ShiftWorker\n  include Sidekiq::Job\n\n  def perform(label = \"x\", id)\n    nil\n  end\nend\n";
+    let (_, errors) = on_sidekiq(&[]).write("app/workers/shift_worker.rb", shift_worker).emit(BuildTarget::Ruby);
+    assert!(!errors.iter().any(|e| e.contains("ShiftWorker")), "{errors:#?}");
+}
+
+/// Not refused: a default no call leaves out is never evaluated, and a loop's own `next` stays in the loop.
+#[test]
+fn a_supplied_default_and_a_loop_next_stay_lowered() {
+    let label_worker = "class LabelWorker\n  include Sidekiq::Job\n\n  def perform(id, label = default_label)\n    nil\n  end\n\n  def default_label\n    \"x\"\n  end\nend\n";
+    let run = on_sidekiq(&[
+        ("supplied_default", "LabelWorker.perform_async(1, \"y\")"),
+        ("loop_next", "OkWorker.push_bulk([1, 2]) do |x|\n      i = 0\n      while i < 3\n        i += 1\n        next if i == 1\n      end\n      [x]\n    end"),
+    ])
+    .write("app/workers/label_worker.rb", label_worker)
+    .run_ruby(
+        r##"ActiveJob.register_drain
+SidekiqPush.start_recording
+Article.native_supplied_default
+Article.native_loop_next
+lines = SidekiqPush.recorded.select { |l| l.start_with?("lpush ") }
+raise "the default: #{lines.inspect}" unless lines.length == 2 && lines[0].include?('"args":[1,"y"],"class":"LabelWorker"')
+raise "the loop: #{lines.inspect}" unless lines[1].include?('"class":"OkWorker","args":[1],') && lines[1].include?('"class":"OkWorker","args":[2],')
+SidekiqPush.stop_recording
+puts "lowered passed"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("lowered passed"), "{}", run.stdout);
 }
 
 /// An app not on `:sidekiq` keeps #746's inline workers: no
@@ -524,6 +605,20 @@ fn off_sidekiq_workers_stay_inline() {
     assert!(!registry.contains("push_native_"), "{registry}");
     let model = std::fs::read_to_string(emitted.join("app/models/article.rb")).unwrap();
     assert!(!model.contains("perform_async_with") && model.contains("OkWorker.perform_async(2)"), "{model}");
+}
+
+/// A zero-argument worker no call site enqueues stays inline with a warning, as one with parameters does: it gets no
+/// native writer, so it doesn't turn Redis on.
+#[test]
+fn an_unenqueued_zero_argument_worker_stays_inline() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .write("app/workers/idle_worker.rb", "class IdleWorker\n  include Sidekiq::Job\n\n  def perform\n    nil\n  end\nend\n")
+        .edit("config/environments/production.rb", "  config.active_job.queue_adapter = :solid_queue\n", SIDEKIQ)
+        .write("config/initializers/sidekiq.rb", REDIS_CLIENT)
+        .emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let registry = std::fs::read_to_string(emitted.join("runtime/job_registry.rb")).unwrap();
+    assert!(!registry.contains("push_native_idle_worker"), "{registry}");
 }
 
 /// Arguments Sidekiq's strict mode refuses at push time are compile
@@ -550,6 +645,13 @@ fn non_json_arguments_are_errors_under_sidekiq() {
         // A non-JSON value among a Hash's mixed scalars.
         ("NoRetryWorker.perform_async({ \"a\" => 1, \"b\" => :x })", "`n` is a Symbol"),
         ("NoRetryWorker.set(priority: 3).perform_async(1)", "must be literal `queue:`"),
+        // The gem pushes a row a `next` gives; a row that computes could raise after earlier rows went out.
+        ("OkWorker.push_bulk([1, 2]) { |x| next [x] if x == 1; [x + 10] }", "no `next` or `break` in the block"),
+        ("OkWorker.perform_bulk([[1], [Article.count]], batch_size: 1)", "no `next` or `break` in the block"),
+        // Items of no inferred type: each row holds an untyped value.
+        ("PlainWorker.push_bulk(JSON.parse(\"[1, 2]\")) { |x| [x] }", "`a` is of a type not inferred"),
+        // A Hash's one block parameter is its whole pair, which no binding here types.
+        ("PlainWorker.push_bulk({ \"k\" => 2 }) { |pair| [pair[1]] }", "a bulk push must be"),
     ] {
         let errors = rejected(call);
         assert!(errors.iter().any(|e| e.contains(want)), "{call}: {errors:#?}");

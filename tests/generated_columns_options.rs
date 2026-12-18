@@ -98,7 +98,7 @@ end
 #[test]
 fn references_type_options_remain_ordinary_schema_and_migration_columns() {
     for association in ["references", "belongs_to"] {
-        for options in ["type: :uuid", "{ type: :uuid }"] {
+        for options in ["type: :bigint", "{ type: :bigint }"] {
             let schema_source = format!(
                 r#"ActiveRecord::Schema[8.1].define(version: 1) do
   create_table "events", force: :cascade do |t|

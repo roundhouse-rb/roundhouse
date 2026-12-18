@@ -2,6 +2,8 @@ module ActiveSupport
   module IsolatedExecutionState
     def self.[]: (String | Symbol key) -> untyped
     def self.[]=: (String | Symbol key, untyped value) -> untyped
-    def self.state: () -> Hash[Symbol, untyped]
+    def self.bucket_for: (String | Symbol key) -> Hash[String, untyped]
+    def self.bucket: (String kind) -> Hash[String, untyped]
+    def self.state: () -> Hash[String, Hash[String, untyped]]
   end
 end

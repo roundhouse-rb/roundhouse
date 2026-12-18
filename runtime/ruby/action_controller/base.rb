@@ -1066,14 +1066,14 @@ module ActionController
     # (`raise_on_open_redirects`): `redirect_to params[:back]` and a
     # stored `request.url` from a spoofed `HTTP_HOST` must not become
     # Location on another origin.
-    def redirect_to(path, notice: nil, alert: nil, status: :found)
+    def redirect_to(path, notice: nil, alert: nil, status: :found, allow_other_host: false)
       loc = ActionController.sanitize_location(path)
       # Rails' `_compute_redirect_to_location`: a path becomes the
       # request's absolute URL. `head location:` does not come through
       # here, so a 201 Location stays as the action wrote it. With no
       # host in scope `url_from_path` returns the path unchanged.
       loc = absolute_redirect_location(loc)
-      loc = same_host_location(loc)
+      loc = same_host_location(loc) unless allow_other_host
       @location = loc
       @status   = resolve_status(status)
       @performed = true
@@ -1130,6 +1130,15 @@ module ActionController
       @body
     end
 
+    # Rails' `response.stream`: exposes the body chunks as an Array (responding
+    # to `to_ary`) so callers like `response.stream.to_ary.sum(&:bytesize)`
+    # measure the rendered response without raising NoMethodError.
+    # Uses `response_body` (rather than `@body` directly) so Rust emission gets
+    # an owned String clone instead of moving `self.body` out of `&self`.
+    def stream
+      [response_body]
+    end
+
     # ---- conditional GET -------------------------------------------
     #
     # Rails' `fresh_when` / `stale?` compare the client's
@@ -1156,7 +1165,7 @@ module ActionController
     def fresh_when(subject)
     end
 
-    def stale?(etag: nil)
+    def stale?(etag: nil, last_modified: nil, public: false)
       true
     end
 

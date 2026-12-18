@@ -94,14 +94,14 @@ module ActionView
       return "" if Thread.current[:view_broadcast_rendering] == true
       return "" if ActionController.forgery_switched_off
       return "" if token_fields_omitted?
-      %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token}"#{hidden_autocomplete_attr}>)
+      %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token}"#{hidden_autocomplete_attr} />)
     end
 
     def self.csrf_token_hidden_input_for(action, method)
       return "" if Thread.current[:view_broadcast_rendering] == true
       return "" if ActionController.forgery_switched_off
       return "" if token_fields_omitted?
-      %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token_for(action, method)}"#{hidden_autocomplete_attr}>)
+      %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token_for(action, method)}"#{hidden_autocomplete_attr} />)
     end
 
     def self.token_fields_omitted?
@@ -251,6 +251,19 @@ module ActiveJob
         end
         i += 1
       end
+      # A job scheduled for later on the queue is cleared too: Rails'
+      # `SolidQueue::Queue#clear` discards its scheduled executions.
+      i = 0
+      while i < SCHEDULED.length
+        if SCHEDULED_QUEUES[i] == queue
+          SCHEDULED.delete_at(i)
+          SCHEDULED_AT.delete_at(i)
+          SCHEDULED_QUEUES.delete_at(i)
+          removed += 1
+        else
+          i += 1
+        end
+      end
     end
     removed
   end
@@ -261,6 +274,69 @@ module ActiveJob
       n = PENDING.length
     end
     n
+  end
+
+  # `ActiveSupport.now`: the clock the harness's `travel_to` moves.
+  def self.clock
+    ActiveSupport.now.to_f
+  end
+
+  # The scheduled list under the same lock: a request schedules while the
+  # drain releases. A due entry is taken out under the lock and released
+  # outside it, since the release enqueues and takes the lock itself.
+  def self.schedule(at, queue, release)
+    QUEUE_LOCK.synchronize do
+      SCHEDULED_AT << at
+      SCHEDULED_QUEUES << queue
+      SCHEDULED << release
+    end
+    nil
+  end
+
+  def self.promote_due
+    moved = 0
+    while true
+      release = nil
+      now = clock
+      QUEUE_LOCK.synchronize do
+        i = 0
+        while release.nil? && i < SCHEDULED.length
+          if SCHEDULED_AT[i] <= now
+            release = SCHEDULED[i]
+            SCHEDULED.delete_at(i)
+            SCHEDULED_AT.delete_at(i)
+            SCHEDULED_QUEUES.delete_at(i)
+          else
+            i += 1
+          end
+        end
+      end
+      break if release.nil?
+      # Reported and dropped, as `drain` reports a job that raises, so
+      # the server's job loop goes on promoting.
+      begin
+        release.call
+        moved += 1
+      rescue StandardError => e
+        warn "[job] a scheduled job could not be enqueued: " + e.message
+      end
+    end
+    moved
+  end
+
+  def self.next_due_in
+    soonest = -1.0
+    QUEUE_LOCK.synchronize do
+      i = 0
+      while i < SCHEDULED_AT.length
+        at = SCHEDULED_AT[i]
+        soonest = at if soonest < 0.0 || at < soonest
+        i += 1
+      end
+    end
+    return -1.0 if soonest < 0.0
+    wait = soonest - clock
+    wait > 0.0 ? wait : 0.0
   end
 
   def self.drain

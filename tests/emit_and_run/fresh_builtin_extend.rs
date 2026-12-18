@@ -83,3 +83,57 @@ fn a_fresh_builtin_extend_is_unsupported_on_strict_targets() {
         assert!(errors.iter().any(|e| e.contains("subclasses Array")), "{target:?}: {errors:#?}");
     }
 }
+
+#[test]
+fn arbitrary_instance_extend_runs_natively_on_ruby_target() {
+    let overlay = || {
+        emit_and_run::real_blog().write(
+            "app/services/socket_probe.rb",
+            r##"class SocketProbe
+  module FirstByte
+    attr_accessor :mark
+
+    def read_chunk
+      @mark << :first_byte
+      super
+    end
+  end
+
+  class Pipe
+    def read_chunk
+      :payload
+    end
+  end
+
+  def self.observe(pipe)
+    events = []
+    pipe.extend(FirstByte)
+    pipe.mark = events
+    [pipe.read_chunk, events]
+  end
+end
+"##,
+        )
+    };
+    let run = overlay().run_ruby(
+        r##"pipe = SocketProbe::Pipe.new
+sibling = SocketProbe::Pipe.new
+got = SocketProbe.observe(pipe)
+raise "unexpected extended result: #{got.inspect}" unless got == [:payload, [:first_byte]]
+raise "sibling should not respond to mark" if sibling.respond_to?(:mark)
+puts "native object extend passed"
+"##,
+    );
+    run.assert_passes();
+    assert!(
+        run.stdout.contains("native object extend passed"),
+        "{}",
+        run.stdout
+    );
+
+    let (_emitted, spinel_errors) = overlay().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(
+        spinel_errors.iter().any(|e| e.contains("Object#extend")),
+        "Spinel should still flag dynamic Object#extend: {spinel_errors:#?}"
+    );
+}

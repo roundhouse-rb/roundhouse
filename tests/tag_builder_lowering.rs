@@ -218,7 +218,7 @@ fn button_to_with_a_block_expands_to_the_form_wrapper() {
       "content"
     end"#,
     );
-    assert!(out.contains("<form action="), "expected the form wrapper:\n{out}");
+    assert!(out.contains("<form class="), "expected the form wrapper:\n{out}");
     // `method:` decides the FORM's override input, not a button attr.
     assert!(out.contains("method_override_input"), "expected the _method input:\n{out}");
     assert!(out.contains(r#"<button type=\"submit\""#), "expected the submit button:\n{out}");
@@ -239,7 +239,7 @@ fn button_to_without_a_block_is_left_to_the_runtime() {
     // only the block spelling.
     let (out, _) = helper(r#"button_to "Delete", "/rooms/1", method: :delete"#);
     assert!(out.contains("button_to \""), "positional form should survive:\n{out}");
-    assert!(!out.contains("<form action="), "positional form is not expanded here:\n{out}");
+    assert!(!out.contains("<form "), "positional form is not expanded here:\n{out}");
 }
 
 #[test]

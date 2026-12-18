@@ -89,6 +89,20 @@ module ActionDispatch
       ActionDispatch::Http::Headers.new(env)
     end
 
+    # Rack::Request::Env header accessors — see the twin in
+    # runtime/ruby/action_dispatch/request.rb.
+    def get_header(name)
+      @env[name]
+    end
+
+    def set_header(name, value)
+      @env[name] = value
+    end
+
+    def delete_header(name)
+      @env.delete(name)
+    end
+
     def request_id
       value = @env["action_dispatch.request_id"]
       return nil if value.nil?
@@ -114,7 +128,9 @@ module ActionDispatch
       all = {}
       @params.each { |k, v| all[k] = v }
       @path_parameters.to_h.each { |k, v| all[k] = v }
-      ActiveSupport::ParameterFilter.new(Rails.application.config_filter_parameters).filter(all)
+      override = @env["action_dispatch.parameter_filter"]
+      filters = override.is_a?(Array) ? override : Rails.application.config_filter_parameters
+      ActiveSupport::ParameterFilter.new(filters).filter(all)
     end
 
     def authorization

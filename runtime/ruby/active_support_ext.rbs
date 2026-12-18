@@ -117,6 +117,7 @@ module ActiveSupport
   def self.to_sentence: (Array[untyped] list, String words_connector, String two_words_connector, String last_word_connector) -> String
   def self.symbolize_keys: (Hash[String, untyped] hash) -> Hash[Symbol, untyped]
   def self.stringify_keys: (Hash[Symbol, untyped] hash) -> Hash[String, untyped]
+  def self.hash_extract!: (untyped hash, Array[untyped] keys) -> untyped
   def self.deep_stringify_keys: (Hash[untyped, untyped] hash) -> Hash[String, untyped]
   def self.deep_stringify_keys_value: (untyped value) -> untyped
   # Untyped, as `index_by`'s list: a typed Hash argument does not link against `Hash[untyped, untyped]` on Spinel,
@@ -185,6 +186,7 @@ module ActiveSupport
   def self.years_since: (Time t, ?Integer n) -> Time
   def self.years_ago: (Time t, ?Integer n) -> Time
   def self.change_time_usec: (Time time, Integer usec) -> Time
+  def self.change_time: (Time time, Integer? year, Integer? month, Integer? day, Integer? hour, Integer? min, Integer? sec, Integer? usec, Integer? nsec) -> Time
   def self.beginning_of_minute: (Time t) -> Time
   def self.end_of_minute: (Time t) -> Time
   def self.beginning_of_hour: (Time t) -> Time
@@ -239,6 +241,7 @@ module ActiveSupport
     def formatted_offset: () -> String
     def to_s: () -> String
     def now: () -> Time
+    def iso8601: (String str) -> Time
     def tzinfo: () -> TimeZoneInfo
   end
   class TimeZoneInfo

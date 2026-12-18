@@ -31,6 +31,14 @@ module ActiveSupport
       value.is_a?(Duration) ? value.seconds : value
     end
 
+    def self.add(receiver, duration)
+      receiver.is_a?(Time) ? receiver + duration.value : receiver + duration
+    end
+
+    def self.sub(receiver, duration)
+      receiver.is_a?(Time) ? receiver - duration.value : receiver - duration
+    end
+
     def self.seconds(n) = new(n)
     def self.second(n) = new(n)
     def self.minutes(n) = new(n * SECONDS_PER_MINUTE)
@@ -76,6 +84,15 @@ module ActiveSupport
     def to_s = @seconds.to_s
     def seconds = @seconds
     def value = @seconds
+
+    def in_milliseconds = @seconds * 1000
+    def in_seconds = @seconds
+    def in_minutes = @seconds / SECONDS_PER_MINUTE.to_f
+    def in_hours = @seconds / SECONDS_PER_HOUR.to_f
+    def in_days = @seconds / SECONDS_PER_DAY.to_f
+    def in_weeks = @seconds / SECONDS_PER_WEEK.to_f
+    def in_months = @seconds / SECONDS_PER_MONTH.to_f
+    def in_years = @seconds / SECONDS_PER_YEAR.to_f
 
     # Rails parity: a Duration IS its seconds count for equality, so
     # `1.year == 31556952` is true and `assert_equal 1.year, n` passes

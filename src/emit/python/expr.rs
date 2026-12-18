@@ -1056,6 +1056,12 @@ pub(super) fn emit_expr(e: &Expr) -> String {
                                 '{' => out.push_str("{{"),
                                 '}' => out.push_str("}}"),
                                 '\n' => out.push_str("\\n"),
+                                '\r' => out.push_str("\\r"),
+                                '\t' => out.push_str("\\t"),
+                                // Python source may not hold a raw NUL or
+                                // other control byte; escape it as
+                                // `py_string_literal` does.
+                                c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
                                 other => out.push(other),
                             }
                         }

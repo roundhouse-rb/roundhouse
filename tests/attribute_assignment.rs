@@ -56,7 +56,7 @@ fn belongs_to_assignment_runs_with_native_rbs() {
 #[test]
 fn a_source_assignment_method_keeps_its_implementation() {
     let model = MODEL.replace("class AttributeRecord < ApplicationRecord", "class AttributeRecord < ApplicationRecord\n  def assign_attributes(attributes)\n    self.state = \"owned\"\n    :owned\n  end");
-    app(&model).run_ruby("record = AttributeRecord.new\nraise \"override return\" unless record.assign_attributes(state: \"caller\") == :owned\nraise \"override body\" unless record.state == \"owned\"\n").assert_passes();
+    app(&model).run_ruby("record = AttributeRecord.new\nraise \"override return\" unless record.assign_attributes(state: \"caller\") == :owned\nraise \"override body\" unless record.state == \"owned\"\nrecord.attributes = { state: \"caller\" }\nraise \"the alias runs the override\" unless record.state == \"caller\"\n").assert_passes();
 }
 
 #[test]

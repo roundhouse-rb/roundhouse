@@ -1085,18 +1085,23 @@ fn subclass_template_hooks(
     view_ivars: &ViewIvarMap,
     partials: &PartialMap,
 ) {
-    // (defining controller, stem, call-site span) for every hook any
-    // body called. The call site keeps the original `render` span from
-    // rewrite (`rewrites.rs`); the definer's raise reuses it so the
-    // availability gate can ledger MissingTemplate instead of skipping
-    // a synthetic Const while emit still writes the throw.
-    let mut hooks: Vec<(ClassId, String, Span)> = Vec::new();
-    fn collect(e: &Expr, definer: &ClassId, hooks: &mut Vec<(ClassId, String, Span)>) {
+    // (defining controller, stem, call-site span, any call passes a locals hash)
+    // for every hook any body called. The call site keeps the original `render`
+    // span from rewrite (`rewrites.rs`); the definer's raise reuses it so the
+    // availability gate can ledger MissingTemplate instead of skipping a
+    // synthetic Const while emit still writes the throw.
+    let mut hooks: Vec<(ClassId, String, Span, bool)> = Vec::new();
+    fn collect(e: &Expr, definer: &ClassId, hooks: &mut Vec<(ClassId, String, Span, bool)>) {
         if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
-            if args.is_empty() {
+            if args.len() <= 1 {
                 if let Some(stem) = method.as_str().strip_prefix("__template_") {
-                    if !hooks.iter().any(|(d, s, _)| d == definer && s == stem) {
-                        hooks.push((definer.clone(), stem.to_string(), e.span));
+                    let passes_locals = args.len() == 1;
+                    if let Some(entry) =
+                        hooks.iter_mut().find(|(d, s, _, _)| d == definer && s == stem)
+                    {
+                        entry.3 |= passes_locals;
+                    } else {
+                        hooks.push((definer.clone(), stem.to_string(), e.span, passes_locals));
                     }
                 }
             }
@@ -1108,26 +1113,54 @@ fn subclass_template_hooks(
             collect(&m.body, &controller.name, &mut hooks);
         }
     }
-    for (definer, stem, call_span) in hooks {
-        let hook = rewrites::subclass_template_hook_name(&stem);
-        // `show_json` → (`show`, `format: :json`); `show` → (`show`, none).
-        let (template, format) = match stem.rsplit_once('_') {
-            Some((t, f)) if matches!(f, "json" | "turbo_stream" | "svg" | "md") => (t.to_string(), Some(f.to_string())),
-            _ => (stem.clone(), None),
-        };
-        for (methods, controller) in all_methods.iter_mut() {
-            let is_definer = controller.name == definer;
-            let inherits = ancestor_chain(controller, controllers).iter().any(|p| p.name == definer);
+    // Aggregate reachable hooks per concrete controller and emitted hook stem
+    // before generating methods so multi-level inheritance chains (e.g.
+    // Base#a passing locals + Middle#b passing none + Leaf owning the view)
+    // emit a single arity-compatible `__template_<stem>` per controller.
+    for (methods, controller) in all_methods.iter_mut() {
+        let Some(module) = views_module_name(controller) else { continue };
+        let ancestors = ancestor_chain(controller, controllers);
+        // (stem, is_definer, definer_call_span, any_passes_locals)
+        let mut merged: Vec<(String, bool, Option<Span>, bool)> = Vec::new();
+        for (definer, stem, call_span, passes_locals) in &hooks {
+            let is_definer = controller.name == *definer;
+            let inherits = ancestors.iter().any(|p| p.name == *definer);
             if !is_definer && !inherits {
                 continue;
             }
-            let Some(module) = views_module_name(controller) else { continue };
+            if let Some(entry) = merged.iter_mut().find(|(s, _, _, _)| s == stem) {
+                entry.1 |= is_definer;
+                if is_definer && entry.2.is_none() {
+                    entry.2 = Some(*call_span);
+                }
+                entry.3 |= *passes_locals;
+            } else {
+                merged.push((
+                    stem.clone(),
+                    is_definer,
+                    is_definer.then_some(*call_span),
+                    *passes_locals,
+                ));
+            }
+        }
+        for (stem, is_definer, definer_span, passes_locals) in merged {
+            let hook = rewrites::subclass_template_hook_name(&stem);
+            // `show_json` → (`show`, `format: :json`); `show` → (`show`, none).
+            let (template, format) = if let Some(t) = stem.strip_suffix("_turbo_stream") {
+                (t.to_string(), Some("turbo_stream".to_string()))
+            } else if let Some((t, f)) = stem.rsplit_once('_')
+                && matches!(f, "json" | "svg" | "md" | "css" | "js" | "rss" | "atom" | "xml")
+            {
+                (t.to_string(), Some(f.to_string()))
+            } else {
+                (stem.clone(), None)
+            };
             let has_template = view_ivars.contains_key(&(module.clone(), stem.clone()));
             let body = if is_definer || !has_template {
                 if !is_definer {
                     continue;
                 }
-                let span = call_span;
+                let span = definer_span.unwrap_or_else(Span::synthetic);
                 Expr::new(
                     span,
                     ExprNode::Raise {
@@ -1180,7 +1213,133 @@ fn subclass_template_hooks(
                         parenthesized: true,
                     },
                 );
-                rewrites::rewrite_render_to_views(&render, Some(&module), &[], view_ivars, partials, &template, true, false, &[], overlaid(controller, controllers), &[])
+                let mut lowered = rewrites::rewrite_render_to_views(
+                    &render,
+                    Some(&module),
+                    &[],
+                    view_ivars,
+                    partials,
+                    &template,
+                    true,
+                    false,
+                    &[],
+                    overlaid(controller, controllers),
+                    &[],
+                );
+                if passes_locals
+                    && let Some(contract) = view_ivars.get(&(module.clone(), stem.clone()))
+                    && !contract.is_jbuilder
+                    && !contract.locals.is_empty()
+                {
+                    let tail_slots: usize = contract
+                        .locals
+                        .iter()
+                        .map(|(_, needs_presence)| if *needs_presence { 2 } else { 1 })
+                        .sum();
+                    if let ExprNode::Send { args: call_args, .. } = &mut *lowered.node
+                        && call_args.len() >= tail_slots
+                    {
+                        call_args.truncate(call_args.len() - tail_slots);
+                        let locals_var = || {
+                            Expr::new(
+                                span,
+                                ExprNode::Var {
+                                    id: crate::ident::VarId(0),
+                                    name: Symbol::from("__rh_locals"),
+                                },
+                            )
+                        };
+                        let locals_is_nil = || {
+                            Expr::new(
+                                span,
+                                ExprNode::Send {
+                                    recv: Some(locals_var()),
+                                    method: Symbol::from("nil?"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                },
+                            )
+                        };
+                        for (local_name, needs_presence) in &contract.locals {
+                            let key_expr = Expr::new(
+                                span,
+                                ExprNode::Lit {
+                                    value: Literal::Str { value: local_name.as_str().to_string() },
+                                },
+                            );
+                            call_args.push(Expr::new(
+                                span,
+                                ExprNode::If {
+                                    cond: locals_is_nil(),
+                                    then_branch: Expr::new(
+                                        span,
+                                        ExprNode::Lit { value: Literal::Nil },
+                                    ),
+                                    else_branch: Expr::new(
+                                        span,
+                                        ExprNode::Send {
+                                            recv: Some(locals_var()),
+                                            method: Symbol::from("[]"),
+                                            args: vec![key_expr.clone()],
+                                            block: None,
+                                            parenthesized: false,
+                                        },
+                                    ),
+                                },
+                            ));
+                            if *needs_presence {
+                                call_args.push(Expr::new(
+                                    span,
+                                    ExprNode::If {
+                                        cond: locals_is_nil(),
+                                        then_branch: Expr::new(
+                                            span,
+                                            ExprNode::Lit { value: Literal::Bool { value: false } },
+                                        ),
+                                        else_branch: Expr::new(
+                                            span,
+                                            ExprNode::Send {
+                                                recv: Some(locals_var()),
+                                                method: Symbol::from("key?"),
+                                                args: vec![key_expr],
+                                                block: None,
+                                                parenthesized: true,
+                                            },
+                                        ),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                lowered
+            };
+            let (params, signature) = if passes_locals {
+                let params = vec![Param::with_default(
+                    Symbol::from("__rh_locals"),
+                    Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+                )];
+                let locals_ty = Ty::Union {
+                    variants: vec![
+                        Ty::Hash {
+                            key: std::sync::Arc::new(Ty::Str),
+                            value: std::sync::Arc::new(Ty::Untyped),
+                        },
+                        Ty::Nil,
+                    ]
+                    .into(),
+                };
+                let sig = mark_param_kinds(
+                    crate::lower::typing::fn_sig(
+                        vec![(Symbol::from("__rh_locals"), locals_ty)],
+                        Ty::Str,
+                    ),
+                    &params,
+                );
+                (params, Some(sig))
+            } else {
+                (vec![], Some(crate::lower::typing::fn_sig(vec![], Ty::Str)))
             };
             methods.push(MethodDef {
                 visibility: crate::dialect::MethodVisibility::Public,
@@ -1189,9 +1348,9 @@ fn subclass_template_hooks(
                 name_span: crate::span::Span::synthetic(),
                 name: hook.clone(),
                 receiver: MethodReceiver::Instance,
-                params: vec![],
+                params,
                 body,
-                signature: Some(crate::lower::typing::fn_sig(vec![], Ty::Str)),
+                signature,
                 effects: EffectSet::default(),
                 enclosing_class: Some(controller.name.0.clone()),
                 kind: AccessorKind::Method,

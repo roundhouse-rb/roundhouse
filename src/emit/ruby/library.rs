@@ -6759,22 +6759,136 @@ fn rewrite_layout_wrap(
     // content_type:, location:)` doesn't accept it, so it must never
     // survive to the call.
     let mut layout_kwarg: Option<Expr> = None;
-    for a in args.iter_mut().skip(1) {
-        if let ExprNode::Hash { entries, .. } = &mut *a.node {
-            entries.retain(|(k, v)| {
-                let is_layout = matches!(
-                    &*k.node,
-                    ExprNode::Lit { value: crate::expr::Literal::Sym { value } }
-                        if value.as_str() == "layout"
+    fn strip_layout_from_hash(entries: &mut Vec<(Expr, Expr)>, layout_kwarg: &mut Option<Expr>) -> bool {
+        let mut found = false;
+        entries.retain(|(k, v)| {
+            let is_layout = matches!(
+                &*k.node,
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value } }
+                    if value.as_str() == "layout"
+            );
+            if is_layout {
+                *layout_kwarg = Some(v.clone());
+                found = true;
+            }
+            !is_layout
+        });
+        found
+    }
+    fn wrap_except_layout(expr: &mut Expr) {
+        match &mut *expr.node {
+            ExprNode::Hash { .. } => {}
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if method.as_str() == "merge" && args.len() == 1 =>
+            {
+                wrap_except_layout(recv);
+                wrap_except_layout(&mut args[0]);
+            }
+            _ => {
+                let span = expr.span;
+                let decisions = expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+                let mut inner = expr.clone();
+                inner.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+                let mut wrapped = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(inner),
+                        method: Symbol::from("except"),
+                        args: vec![Expr::new(
+                            span,
+                            ExprNode::Lit {
+                                value: crate::expr::Literal::Sym {
+                                    value: Symbol::from("layout"),
+                                },
+                            },
+                        )],
+                        block: None,
+                        parenthesized: true,
+                    },
                 );
-                if is_layout {
-                    layout_kwarg = Some(v.clone());
-                }
-                !is_layout
-            });
+                wrapped.decisions |= decisions;
+                *expr = wrapped;
+            }
         }
     }
-    args.retain(|a| !matches!(&*a.node, ExprNode::Hash { entries, .. } if entries.is_empty()));
+    fn strip_layout_from_merge(expr: &mut Expr, layout_kwarg: &mut Option<Expr>) -> bool {
+        let mut found = false;
+        let mut replace_with: Option<Expr> = None;
+        match &mut *expr.node {
+            ExprNode::Hash { entries, .. } => {
+                found = strip_layout_from_hash(entries, layout_kwarg);
+            }
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if method.as_str() == "merge" && args.len() == 1 =>
+            {
+                let lhs_found = strip_layout_from_merge(recv, layout_kwarg);
+                let rhs_found = strip_layout_from_merge(&mut args[0], layout_kwarg);
+                if rhs_found {
+                    wrap_except_layout(recv);
+                }
+                found = lhs_found || rhs_found;
+                if matches!(&*recv.node, ExprNode::Hash { entries, .. } if entries.is_empty()) {
+                    replace_with = Some(args[0].clone());
+                } else if matches!(&*args[0].node, ExprNode::Hash { entries, .. } if entries.is_empty()) {
+                    replace_with = Some(recv.clone());
+                }
+            }
+            _ => {}
+        }
+        if let Some(mut next) = replace_with {
+            next.decisions |= expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+            *expr = next;
+        }
+        found
+    }
+    for i in 1..args.len() {
+        let found_here = {
+            let a = &mut args[i];
+            let is_erased = a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0;
+            let mut handled = false;
+            let mut found = false;
+            let mut replace_forward = false;
+            match &mut *a.node {
+                ExprNode::Hash { entries, .. } => {
+                    handled = true;
+                    found = strip_layout_from_hash(entries, &mut layout_kwarg);
+                }
+                ExprNode::KeywordSplat { value } => {
+                    handled = true;
+                    found = strip_layout_from_merge(value, &mut layout_kwarg);
+                }
+                ExprNode::ForwardKeywordsWithPairs { entries } => {
+                    handled = true;
+                    found = strip_layout_from_hash(entries, &mut layout_kwarg);
+                    replace_forward = entries.is_empty();
+                }
+                _ => {}
+            }
+            if replace_forward {
+                *a = Expr::new(a.span, ExprNode::ForwardKeywords);
+            } else if !handled && is_erased {
+                found = strip_layout_from_merge(a, &mut layout_kwarg);
+            }
+            found
+        };
+        if found_here {
+            for prev in &mut args[1..i] {
+                let is_erased = prev.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0;
+                match &mut *prev.node {
+                    ExprNode::KeywordSplat { value } => wrap_except_layout(value),
+                    _ if is_erased => wrap_except_layout(prev),
+                    _ => {}
+                }
+            }
+        }
+    }
+    args.retain(|a| match &*a.node {
+        ExprNode::Hash { entries, .. } => !entries.is_empty(),
+        ExprNode::KeywordSplat { value } => {
+            !matches!(&*value.node, ExprNode::Hash { entries, .. } if entries.is_empty())
+        }
+        _ => true,
+    });
     if args.is_empty() {
         return;
     }

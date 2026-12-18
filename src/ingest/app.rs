@@ -3838,8 +3838,12 @@ end
     // `def self.included(base); base.class_eval { include X }; end` mixes X
     // into every includer: written into each of them first, so the splices
     // below carry X's own block and class methods there.
-    super::included_hook_includes::carry(&mut app);
-    super::library_concern_items::splice(&mut app);
+    let hook_include_origins = super::included_hook_includes::carry(&mut app);
+    let concerns: crate::det::HashSet<crate::ident::ClassId> = concern_modules(&concern_class_method_spans)
+        .into_iter()
+        .map(|name| crate::ident::ClassId(crate::ident::Symbol::from(name)))
+        .collect();
+    super::library_concern_items::splice(&mut app, &hook_include_origins, &concerns);
     super::thread_mattr::lower_thread_mattr(&mut app);
     // Alba declarations become ordinary property-reading methods before
     // inference; validate complete original resource bodies, not just IR.
@@ -5178,26 +5182,6 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
                 i += 1;
                 continue;
             }
-            // A Concern's own Concern dependencies run on the includer
-            // first (concern.rb `append_features`). `prepend_features`
-            // prepends them instead; such a prepend was refused above, so
-            // nothing reaching here has one left to expand.
-            //
-            // Ruby runs a multi-argument `prepend A, B` from the last
-            // argument back (B's `prepend_features`, then A's), so their
-            // `prepended do` items run in that order; separate statements
-            // run in source order.
-            let ordered: Vec<crate::ident::ClassId> = if prepended {
-                named.iter().rev().cloned().collect()
-            } else {
-                named.clone()
-            };
-            // One expansion per argument, each concern after its own
-            // dependencies: what the splice inserts, and, reversed, the
-            // order its seeds merge in (see `seed_order`).
-            let groups: Vec<Vec<crate::ident::ClassId>> =
-                ordered.iter().map(|id| with_dependencies(id, &dependencies, &mut Vec::new())).collect();
-            let concern_ids: Vec<crate::ident::ClassId> = groups.iter().flatten().cloned().collect();
             if claimed
                 && let ModelBodyItem::Unknown { expr, .. } = &mut model.body[i]
             {
@@ -5207,187 +5191,24 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
                 expr.decisions |= crate::expr::CONCERN_PREPEND;
             }
             let model_name = model.name.clone();
-            let fresh: Vec<crate::ident::ClassId> = concern_ids
-                .iter()
-                .filter(|id| spliced.insert((*id).clone()))
-                .cloned()
-                .collect();
-            // The block's `cattr_*` / `mattr_*` seeds are the includer's
-            // class variables, as they are on the concern's own module:
-            // carried beside the accessors the items above declare. A
-            // prepended block's seeds are refused where they are
-            // collected, so none of these belong to a prepender.
-            //
-            // Rails runs the class body top to bottom, and decides each
-            // declaration by the VALUE of its default: a non-nil default
-            // always sets the class variable, while no default — and an
-            // explicit `default: nil` — sets it only when nothing has
-            // (`class_variable_set(...) unless sym_default_value.nil? &&
-            // class_variable_defined?`). So a concern's seed at this
-            // `include` replaces a non-nil declaration the model ran
-            // ABOVE it and loses to one below it, while a `nil`
-            // declaration never blocks it. Where the order cannot be
-            // established, or the default's value cannot be evaluated,
-            // the overlap is refused rather than guessed.
-            //
-            // One statement's arguments run LAST first: `include First,
-            // Second` runs Second's `included do` block before First's
-            // (`Module#include` appends from the end, so First ends up
-            // ahead), and First's seed is the one left standing. Each
-            // concern's own dependencies run before it. Separate
-            // statements are their own pass through this loop, so they
-            // keep source order.
-            let seed_order: Vec<crate::ident::ClassId> = if prepended {
-                Vec::new()
-            } else {
-                // A dependency two arguments share runs once, before the
-                // first of them to run: the second finds it an ancestor.
-                let mut order: Vec<crate::ident::ClassId> = Vec::new();
-                for id in groups.iter().rev().flatten().filter(|id| fresh.contains(id)) {
-                    if !order.contains(id) {
-                        order.push(id.clone());
-                    }
-                }
-                order
-            };
             let seed_at = match &model.body[i] {
                 ModelBodyItem::Unknown { expr, .. } => Some(expr.span),
                 _ => None,
             };
-            for id in &seed_order {
-                let Some(defaults) = app.concern_class_attr_defaults.get(id) else { continue };
-                for (name, value) in defaults {
-                    let seed = super::model::Seed::of(value);
-                    let existing = model.class_attr_defaults.get(name);
-                    let stored = match existing {
-                        None => true,
-                        // No default, or a literal `nil`: the variable is
-                        // only set where nothing defined it, so an earlier
-                        // seed stands.
-                        Some(_) if matches!(seed, super::model::Seed::Absent | super::model::Seed::Nil) => false,
-                        // A literal `nil` declaration set nothing, so it
-                        // is not a seed this one has to displace.
-                        Some(existing) if matches!(super::model::Seed::of(existing), super::model::Seed::Nil) => true,
-                        // An earlier concern's seed, at an earlier include.
-                        Some(_) if concern_seeded.contains(name) => true,
-                        // The model's own no-default declaration: it wrote
-                        // nil when it ran first, and nothing at all when
-                        // the concern ran first, so the concern's explicit
-                        // value stands either way.
-                        Some(existing) if existing.span.is_synthetic() => true,
-                        Some(existing) => {
-                            // The model's own explicit seed: the include's
-                            // position decides which declaration runs last.
-                            match seed_at.filter(|at| at.file == existing.span.file) {
-                                Some(at) if existing.span.start < at.start => true,
-                                // The model's later declaration runs last, but
-                                // a default this cannot evaluate may be nil and
-                                // leave this seed standing: refused, not guessed.
-                                Some(at) if existing.span.start > at.start => {
-                                    if super::model::Seed::of(existing) == super::model::Seed::Computed {
-                                        super::prism::push(crate::diagnostic::Diagnostic::unsupported(
-                                            existing.span,
-                                            None,
-                                            "cattr_accessor",
-                                            format!(
-                                                "`{}` is seeded by `{}`'s `included do` block and again later in the class body with a default this cannot evaluate, so whether it replaces the seed cannot be established here",
-                                                name.as_str(),
-                                                id.0.as_str(),
-                                            ),
-                                        ));
-                                    }
-                                    false
-                                }
-                                _ => {
-                                    super::prism::push(crate::diagnostic::Diagnostic::unsupported(
-                                        seed_at.unwrap_or_else(crate::span::Span::synthetic),
-                                        None,
-                                        "cattr_accessor",
-                                        format!(
-                                            "`{}` is seeded both by the class body and by `{}`'s `included do` block, and which declaration runs last cannot be established here",
-                                            name.as_str(),
-                                            id.0.as_str(),
-                                        ),
-                                    ));
-                                    false
-                                }
-                            }
-                        }
-                    };
-                    // A default this cannot evaluate might be nil, leaving
-                    // the earlier seed in place — so where it would replace
-                    // a non-nil one, the overlap is refused rather than
-                    // guessed. Over no seed, or a `nil` one, it stands
-                    // whatever it evaluates to.
-                    if stored
-                        && existing.is_some_and(|e| !matches!(super::model::Seed::of(e), super::model::Seed::Absent | super::model::Seed::Nil))
-                        && matches!(seed, super::model::Seed::Computed)
-                    {
-                        super::prism::push(crate::diagnostic::Diagnostic::unsupported(
-                            seed_at.unwrap_or_else(crate::span::Span::synthetic),
-                            None,
-                            "cattr_accessor",
-                            format!(
-                                "`{}` is seeded both by the class body and by `{}`'s `included do` block with a default this cannot evaluate, so whether it replaces the seed cannot be established here",
-                                name.as_str(),
-                                id.0.as_str(),
-                            ),
-                        ));
+            let mut items: Vec<ModelBodyItem> = Vec::new();
+            if prepended {
+                // Ruby runs a multi-argument `prepend A, B` from the last
+                // argument back (B's `prepend_features`, then A's), so their
+                // `prepended do` items run in that order; separate statements
+                // run in source order. Prepends with Concern dependencies were
+                // refused above.
+                for id in named.iter().rev() {
+                    if !spliced.insert(id.clone()) {
                         continue;
                     }
-                    // Only a seed that holds: one the model's own later
-                    // declaration overrode must not let the next concern's
-                    // seed replace that declaration.
-                    if stored {
-                        let mut value = value.clone();
-                        qualify_seed_constants(&mut value, id.0.as_str(), &defined);
-                        model.class_attr_defaults.insert(name.clone(), value);
-                        if !matches!(seed, super::model::Seed::Absent) {
-                            concern_seeded.insert(name.clone());
-                        }
-                    }
-                }
-            }
-            let items: Vec<ModelBodyItem> = fresh
-                .iter()
-                .flat_map(|id| {
-                    // The module's unconditional items with the guarded
-                    // ones that admit this model, in source order (a
-                    // callback's place in the chain is its order). A
-                    // prepended block's items carry no guard: the
-                    // collector refuses those instead.
-                    let plain: &[ModelBodyItem] = if prepended {
-                        app.concern_prepended_items.get(id).map_or(&[], Vec::as_slice)
-                    } else {
-                        app.concern_model_items.get(id).map_or(&[], Vec::as_slice)
-                    };
-                    // A module's guards were asked in its `included do`,
-                    // which a prepender never runs: it is the includers'
-                    // question, so a prepended block's items carry none.
-                    let guarded: &[crate::app::ConcernGuardedItem] = if prepended {
-                        &[]
-                    } else {
-                        app.concern_guarded_items.get(id).map_or(&[], Vec::as_slice)
-                    };
-                    let includer = model_name.0.as_str();
-                    let mut ordered: Vec<&ModelBodyItem> = Vec::new();
-                    for i in 0..=plain.len() {
-                        for g in guarded {
-                            let here = if i == plain.len() { g.at >= i } else { g.at == i };
-                            // Not admitted where the module's question goes unanswered: neither branch is known to run.
-                            let admitted = match &g.guard.asked {
-                                Some((module, method)) => super::gem_hooks::includer_answer(&facts, module, method, includer).is_some_and(|answer| answer != g.guard.negate),
-                                None => g.guard.admits(includer),
-                            };
-                            if here && admitted {
-                                ordered.push(&g.item);
-                            }
-                        }
-                        if let Some(item) = plain.get(i) {
-                            ordered.push(item);
-                        }
-                    }
-                    ordered.into_iter().map(|item| {
+                    let plain: &[ModelBodyItem] =
+                        app.concern_prepended_items.get(id).map_or(&[], Vec::as_slice);
+                    for item in plain {
                         let mut item = rehome_default_fk(item, id, &model_name);
                         if let ModelBodyItem::Unknown { expr, .. } = &mut item {
                             qualify_carried_constants(expr, id.0.as_str(), &defined);
@@ -5395,10 +5216,248 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
                                 inline_concern_literals(expr, consts);
                             }
                         }
-                        item
-                    }).collect::<Vec<_>>()
-                })
-                .collect();
+                        items.push(item);
+                    }
+                }
+            } else {
+                // One statement's arguments run LAST first: `include First,
+                // Second` runs Second's `included do` block before First's
+                // (`Module#include` appends from the end, so First ends up
+                // ahead). Each concern's own Concern dependencies run before
+                // it, and any nested `include` inside its `included do` block
+                // expands immediately at that execution point before resuming
+                // the calling hook — without reserving a later argument's
+                // dependencies ahead of time.
+                #[allow(clippy::too_many_arguments)]
+                fn expand_included_concern(
+                    id: &crate::ident::ClassId,
+                    seed_at: Option<crate::span::Span>,
+                    model_name: &crate::ident::ClassId,
+                    dependencies: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
+                    concern_class_attr_defaults: &crate::det::HashMap<crate::ident::ClassId, indexmap::IndexMap<crate::ident::Symbol, crate::expr::Expr>>,
+                    concern_model_items: &crate::det::HashMap<crate::ident::ClassId, Vec<ModelBodyItem>>,
+                    concern_guarded_items: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::app::ConcernGuardedItem>>,
+                    facts: &super::gem_hooks::Facts,
+                    defined: &crate::det::HashSet<String>,
+                    literals: &crate::det::HashMap<crate::ident::ClassId, Vec<(crate::ident::Symbol, crate::expr::Expr)>>,
+                    spliced: &mut crate::det::HashSet<crate::ident::ClassId>,
+                    concern_seeded: &mut crate::det::HashSet<crate::ident::Symbol>,
+                    model_class_attr_defaults: &mut indexmap::IndexMap<crate::ident::Symbol, crate::expr::Expr>,
+                    out: &mut Vec<ModelBodyItem>,
+                ) {
+                    if !spliced.insert(id.clone()) {
+                        return;
+                    }
+                    if let Some(deps) = dependencies.get(id) {
+                        for dep in deps {
+                            expand_included_concern(
+                                dep,
+                                seed_at,
+                                model_name,
+                                dependencies,
+                                concern_class_attr_defaults,
+                                concern_model_items,
+                                concern_guarded_items,
+                                facts,
+                                defined,
+                                literals,
+                                spliced,
+                                concern_seeded,
+                                model_class_attr_defaults,
+                                out,
+                            );
+                        }
+                    }
+                    // The block's `cattr_*` / `mattr_*` seeds are the includer's
+                    // class variables, as they are on the concern's own module:
+                    // carried beside the accessors the items below declare.
+                    if let Some(defaults) = concern_class_attr_defaults.get(id) {
+                        for (name, value) in defaults {
+                            let seed = super::model::Seed::of(value);
+                            let existing = model_class_attr_defaults.get(name);
+                            let stored = match existing {
+                                None => true,
+                                // No default, or a literal `nil`: the variable is
+                                // only set where nothing defined it, so an earlier
+                                // seed stands.
+                                Some(_) if matches!(seed, super::model::Seed::Absent | super::model::Seed::Nil) => false,
+                                // A literal `nil` declaration set nothing, so it
+                                // is not a seed this one has to displace.
+                                Some(existing) if matches!(super::model::Seed::of(existing), super::model::Seed::Nil) => true,
+                                // An earlier concern's seed, at an earlier include.
+                                Some(_) if concern_seeded.contains(name) => true,
+                                // The model's own no-default declaration: it wrote
+                                // nil when it ran first, and nothing at all when
+                                // the concern ran first, so the concern's explicit
+                                // value stands either way.
+                                Some(existing) if existing.span.is_synthetic() => true,
+                                Some(existing) => {
+                                    // The model's own explicit seed: the include's
+                                    // position decides which declaration runs last.
+                                    match seed_at.filter(|at| at.file == existing.span.file) {
+                                        Some(at) if existing.span.start < at.start => true,
+                                        // The model's later declaration runs last, but
+                                        // a default this cannot evaluate may be nil and
+                                        // leave this seed standing: refused, not guessed.
+                                        Some(at) if existing.span.start > at.start => {
+                                            if super::model::Seed::of(existing) == super::model::Seed::Computed {
+                                                super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                                                    existing.span,
+                                                    None,
+                                                    "cattr_accessor",
+                                                    format!(
+                                                        "`{}` is seeded by `{}`'s `included do` block and again later in the class body with a default this cannot evaluate, so whether it replaces the seed cannot be established here",
+                                                        name.as_str(),
+                                                        id.0.as_str(),
+                                                    ),
+                                                ));
+                                            }
+                                            false
+                                        }
+                                        _ => {
+                                            super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                                                seed_at.unwrap_or_else(crate::span::Span::synthetic),
+                                                None,
+                                                "cattr_accessor",
+                                                format!(
+                                                    "`{}` is seeded both by the class body and by `{}`'s `included do` block, and which declaration runs last cannot be established here",
+                                                    name.as_str(),
+                                                    id.0.as_str(),
+                                                ),
+                                            ));
+                                            false
+                                        }
+                                    }
+                                }
+                            };
+                            // A default this cannot evaluate might be nil, leaving
+                            // the earlier seed in place — so where it would replace
+                            // a non-nil one, the overlap is refused rather than
+                            // guessed. Over no seed, or a `nil` one, it stands
+                            // whatever it evaluates to.
+                            if stored
+                                && existing.is_some_and(|e| !matches!(super::model::Seed::of(e), super::model::Seed::Absent | super::model::Seed::Nil))
+                                && matches!(seed, super::model::Seed::Computed)
+                            {
+                                super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                                    seed_at.unwrap_or_else(crate::span::Span::synthetic),
+                                    None,
+                                    "cattr_accessor",
+                                    format!(
+                                        "`{}` is seeded both by the class body and by `{}`'s `included do` block with a default this cannot evaluate, so whether it replaces the seed cannot be established here",
+                                        name.as_str(),
+                                        id.0.as_str(),
+                                    ),
+                                ));
+                                continue;
+                            }
+                            // Only a seed that holds: one the model's own later
+                            // declaration overrode must not let the next concern's
+                            // seed replace that declaration.
+                            if stored {
+                                let mut value = value.clone();
+                                qualify_seed_constants(&mut value, id.0.as_str(), defined);
+                                model_class_attr_defaults.insert(name.clone(), value);
+                                if !matches!(seed, super::model::Seed::Absent) {
+                                    concern_seeded.insert(name.clone());
+                                }
+                            }
+                        }
+                    }
+                    // The module's unconditional items with the guarded ones that
+                    // admit this model, in source order (a callback's place in the
+                    // chain is its order).
+                    let plain: &[ModelBodyItem] =
+                        concern_model_items.get(id).map_or(&[], Vec::as_slice);
+                    let guarded: &[crate::app::ConcernGuardedItem] =
+                        concern_guarded_items.get(id).map_or(&[], Vec::as_slice);
+                    let includer = model_name.0.as_str();
+                    let mut ordered: Vec<&ModelBodyItem> = Vec::new();
+                    for idx in 0..=plain.len() {
+                        for g in guarded {
+                            let here = if idx == plain.len() { g.at >= idx } else { g.at == idx };
+                            // Not admitted where the module's question goes unanswered: neither branch is known to run.
+                            let admitted = match &g.guard.asked {
+                                Some((module, method)) => super::gem_hooks::includer_answer(facts, module, method, includer).is_some_and(|answer| answer != g.guard.negate),
+                                None => g.guard.admits(includer),
+                            };
+                            if here && admitted {
+                                ordered.push(&g.item);
+                            }
+                        }
+                        if let Some(item) = plain.get(idx) {
+                            ordered.push(item);
+                        }
+                    }
+                    for item in ordered {
+                        let mut item = rehome_default_fk(item, id, model_name);
+                        if let ModelBodyItem::Unknown { expr, .. } = &mut item {
+                            qualify_carried_constants(expr, id.0.as_str(), defined);
+                            if let Some(consts) = literals.get(id) {
+                                inline_concern_literals(expr, consts);
+                            }
+                        }
+                        let nested_includes: Vec<crate::ident::ClassId> = match &item {
+                            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                                ExprNode::Send { recv: None, method, args, block: None, .. }
+                                    if method.as_str() == "include" =>
+                                {
+                                    args.iter()
+                                        .rev()
+                                        .filter_map(|arg| match &*arg.node {
+                                            ExprNode::Const { path } => Some(concern_named(
+                                                model_name.0.as_str(),
+                                                path,
+                                                concern_model_items,
+                                            )),
+                                            _ => None,
+                                        })
+                                        .collect()
+                                }
+                                _ => Vec::new(),
+                            },
+                            _ => Vec::new(),
+                        };
+                        out.push(item);
+                        for nested_id in nested_includes {
+                            expand_included_concern(
+                                &nested_id,
+                                seed_at,
+                                model_name,
+                                dependencies,
+                                concern_class_attr_defaults,
+                                concern_model_items,
+                                concern_guarded_items,
+                                facts,
+                                defined,
+                                literals,
+                                spliced,
+                                concern_seeded,
+                                model_class_attr_defaults,
+                                out,
+                            );
+                        }
+                    }
+                }
+                for id in named.iter().rev() {
+                    expand_included_concern(
+                        id,
+                        seed_at,
+                        &model_name,
+                        &dependencies,
+                        &app.concern_class_attr_defaults,
+                        &app.concern_model_items,
+                        &app.concern_guarded_items,
+                        &facts,
+                        &defined,
+                        &literals,
+                        &mut spliced,
+                        &mut concern_seeded,
+                        &mut model.class_attr_defaults,
+                        &mut items,
+                    );
+                }
+            }
             if items.is_empty() {
                 i += 1;
                 continue;
@@ -5425,7 +5484,8 @@ fn concern_dependencies(
     let concerns = concern_modules(carriers);
     let mut out: crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = Default::default();
     for lc in app.library_classes.iter().filter(|lc| lc.is_module && concerns.contains(lc.name.0.as_str())) {
-        for include in &lc.includes {
+        for idx in super::included_hook_includes::include_exec_order(lc) {
+            let include = &lc.includes[idx];
             let written = include.0.as_str();
             let found = match written.strip_prefix("::") {
                 Some(top) => concerns.contains(top).then(|| top.to_string()),

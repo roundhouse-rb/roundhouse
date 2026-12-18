@@ -466,9 +466,10 @@ fn emit_model_classes(
     lcs.iter()
         .flat_map(|lc| {
             let out_path = class_paths::class_rb(lc.name.0.as_str());
-            library::emit_library_class_pair_with_synthesized(
+            library::emit_library_class_pair_with_models(
                 lc,
                 app,
+                lcs,
                 out_path,
                 &synthesized,
             )

@@ -400,6 +400,31 @@ pub(super) fn accessor_names(model: &Model, args: &[Expr]) -> Vec<Symbol> {
     names
 }
 
+/// Instance method names (readers and/or `=` writers) declared by a single
+/// `attr_accessor` / `attr_reader` / `attr_writer` model body item.
+pub(crate) fn body_item_accessor_methods(model: &Model, item: &ModelBodyItem) -> Vec<String> {
+    let ModelBodyItem::Unknown { expr, .. } = item else { return Vec::new() };
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+        return Vec::new();
+    };
+    let (want_reader, want_writer) = match method.as_str() {
+        "attr_accessor" => (true, true),
+        "attr_reader" => (true, false),
+        "attr_writer" => (false, true),
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for name in accessor_names(model, args) {
+        if want_reader {
+            out.push(name.as_str().to_string());
+        }
+        if want_writer {
+            out.push(format!("{}=", name.as_str()));
+        }
+    }
+    out
+}
+
 /// Every attribute this model declares through the `attr_*` family, in
 /// declaration order. The constructor `ActiveModel::Model` supplies
 /// assigns exactly these.

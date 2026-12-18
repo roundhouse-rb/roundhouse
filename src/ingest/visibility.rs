@@ -32,6 +32,11 @@ pub(super) struct Visibility {
     accessors: HashSet<(bool, String)>,
     defaults: HashMap<usize, MethodVisibility>,
     inherited: Vec<(bool, String, usize)>,
+    /// Inherited/generated named visibility markers inside `included do`, kept
+    /// separate from the concern module's own `inherited` so `resolve_library`
+    /// accepts them while `ingest_concern_model_items_with_constants` carries
+    /// them to every includer with `INHERITED_VISIBILITY`.
+    included_inherited: Vec<(bool, String, usize)>,
     /// Walking a concern's `ClassMethods` carrier, whose body is the
     /// includers' class side rather than a singleton of its own.
     carrier: bool,
@@ -370,24 +375,134 @@ const THOR_DSL_ANNOTATIONS: &[&str] = &["desc", "long_desc", "option", "method_o
 /// this exemption, so it stays refused too — conditionally annotating a
 /// Thor command isn't a shape its DSL produces either.
 ///
-/// When every marker is bare, a call BEFORE the first one is exempt too:
-/// a bare `private` sets the default for the definitions after it, so
-/// what an earlier `validates` or `has_many` generates keeps its own
-/// visibility. A named marker (`has_many :items; private :items`) can
-/// reach back, so with one the whole body still counts.
+/// When a bare marker (`private` / `protected` / `public` with no arguments)
+/// is present, it changes the default visibility for every statement after it,
+/// so an unmodeled call at or after the first bare marker stays refused.
+/// A named marker (`private :items=, :item_ids=`) only targets its named
+/// methods (carried to includers via `INHERITED_VISIBILITY` in `walk_included`)
+/// and does not alter the default visibility of surrounding DSL calls such as
+/// `has_many`, `before_validation`, or `before_save`.
+const MODELED_INCLUDED_MODEL_DSL: &[&str] = &[
+    "has_many",
+    "has_one",
+    "belongs_to",
+    "has_and_belongs_to_many",
+    "validates",
+    "validate",
+    "validates_presence_of",
+    "validates_uniqueness_of",
+    "validates_format_of",
+    "validates_length_of",
+    "validates_size_of",
+    "validates_inclusion_of",
+    "validates_exclusion_of",
+    "validates_numericality_of",
+    "validates_acceptance_of",
+    "validates_confirmation_of",
+    "validates_associated",
+    "validates_with",
+    "validates_each",
+    "before_validation",
+    "after_validation",
+    "before_save",
+    "after_save",
+    "around_save",
+    "before_create",
+    "after_create",
+    "around_create",
+    "before_update",
+    "after_update",
+    "around_update",
+    "before_destroy",
+    "after_destroy",
+    "around_destroy",
+    "after_commit",
+    "after_create_commit",
+    "after_update_commit",
+    "after_destroy_commit",
+    "after_save_commit",
+    "after_rollback",
+    "after_initialize",
+    "after_find",
+    "after_touch",
+    "scope",
+    "default_scope",
+    "enum",
+    "delegate",
+    "include",
+    "extend",
+    "prepend",
+    "serialize",
+    "store",
+    "store_accessor",
+    "normalizes",
+    "attribute",
+    "encrypts",
+    "has_one_attached",
+    "has_many_attached",
+    "has_rich_text",
+    "has_secure_password",
+    "has_secure_token",
+    "accepts_nested_attributes_for",
+    "attr_readonly",
+    "alias_attribute",
+    "broadcasts",
+    "broadcasts_to",
+    "broadcasts_refreshes",
+    "broadcasts_refreshes_to",
+    "composed_of",
+    "ignored_columns",
+    "table_name=",
+    "inheritance_column=",
+    "primary_key=",
+];
+
+fn is_modeled_included_dsl_call(stmt: &Node<'_>) -> bool {
+    stmt.as_call_node().is_some_and(|c| {
+        c.receiver().is_none_or(|r| r.as_self_node().is_some())
+            && MODELED_INCLUDED_MODEL_DSL.contains(&constant_id_str(&c.name()))
+    })
+}
+
 fn marker_mixed_with_unmodeled_call(body: &Node<'_>) -> bool {
     let Some(statements) = body.as_statements_node() else { return false };
     let stmts = flatten_statements(statements.as_node());
     let is_marker = |stmt: &Node<'_>| stmt.as_call_node().is_some_and(|c| c.receiver().is_none() && marker(&c));
-    let Some(first_marker) = stmts.iter().position(is_marker) else {
+    if !stmts.iter().any(is_marker) {
         return false;
+    }
+    let is_bare_marker = |stmt: &Node<'_>| {
+        stmt.as_call_node().is_some_and(|c| c.receiver().is_none() && marker(&c) && c.arguments().is_none())
     };
-    let all_bare = stmts
-        .iter()
-        .filter(|stmt| is_marker(stmt))
-        .all(|stmt| stmt.as_call_node().is_some_and(|c| c.arguments().is_none()));
-    let from = if all_bare { first_marker } else { 0 };
-    stmts[from..].iter().any(|stmt| !is_bare_thor_annotation(stmt) && statement_has_unmodeled_call(stmt))
+    if let Some(first_bare_marker) = stmts.iter().position(is_bare_marker)
+        && stmts[first_bare_marker..]
+            .iter()
+            .any(|stmt| !is_bare_thor_annotation(stmt) && statement_has_unmodeled_call(stmt))
+    {
+        return true;
+    }
+    let has_named_marker = stmts.iter().any(|stmt| is_marker(stmt) && !is_bare_marker(stmt));
+    has_named_marker
+        && stmts.iter().any(|stmt| {
+            !is_bare_thor_annotation(stmt)
+                && !is_modeled_included_dsl_call(stmt)
+                && statement_has_unmodeled_call(stmt)
+        })
+}
+
+/// A direct top-level named visibility marker (`private :a, :b`, `protected :a`,
+/// `public :a`, `private_class_method :a`, `public_class_method :a`) whose every
+/// argument is a literal Symbol or String.
+pub(super) fn is_direct_named_visibility_marker(stmt: &Node<'_>) -> bool {
+    stmt.as_call_node().is_some_and(|c| {
+        c.receiver().is_none()
+            && c.block().is_none()
+            && marker(&c)
+            && c.arguments().is_some_and(|args| {
+                !args.arguments().is_empty()
+                    && args.arguments().iter().all(|arg| symbol_or_string_value(&arg).is_some())
+            })
+    })
 }
 
 /// A direct, receiverless call naming one of [`THOR_DSL_ANNOTATIONS`] —
@@ -682,6 +797,15 @@ impl Visibility {
         self.inherited.iter().any(|(_, _, at)| *at == offset)
     }
 
+    pub(super) fn included_inherited_names(&self, statement: &Node<'_>) -> Vec<&str> {
+        let offset = statement.location().start_offset();
+        self.included_inherited
+            .iter()
+            .filter(|(_, _, at)| *at == offset)
+            .map(|(_, name, _)| name.as_str())
+            .collect()
+    }
+
     fn undefined(file: &str, name: &str) -> IngestError {
         Self::unsupported(
             file,
@@ -945,19 +1069,49 @@ impl Visibility {
     /// to that one message rather than surfacing a new, more specific
     /// one that would read as a second construct now being claimed
     /// supported.
-    fn walk_included(&mut self, body: Option<Node<'_>>, file: &str) -> IngestResult<()> {
+    fn walk_included(&mut self, body: Option<Node<'_>>, file: &str, allow_carried_named: bool) -> IngestResult<()> {
         if body.as_ref().is_some_and(marker_mixed_with_unmodeled_call) {
             return Err(Self::unsupported(
                 file,
                 "conditional or dynamic visibility declarations are not modeled",
             ));
         }
+        // Only direct top-level named markers (`private :foo, :bar`) inside a
+        // module's own top-level `included` block are carried to includers by
+        // `ingest_concern_model_items_with_constants`.
+        let direct_named_offsets: HashSet<usize> = if allow_carried_named {
+            body.as_ref()
+                .and_then(|b| b.as_statements_node())
+                .map(|s| {
+                    flatten_statements(s.as_node())
+                        .into_iter()
+                        .filter(is_direct_named_visibility_marker)
+                        .map(|stmt| stmt.location().start_offset())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            HashSet::default()
+        };
         let mut included = Self::default();
         included
             .walk(body, false, file, None)
             .map_err(|_| Self::unsupported(file, "conditional or dynamic visibility declarations are not modeled"))?;
         if !included.inherited.is_empty() {
-            return Err(Self::unsupported(file, "conditional or dynamic visibility declarations are not modeled"));
+            // Ruby raises NameError at the marker for a later `def` or one on
+            // the opposite side; refuse those just like `resolve_carrying_inherited_with`.
+            let invalid_target = included.inherited.iter().any(|(class_side, name, _)| {
+                included.known.contains_key(&(*class_side, name.clone()))
+                    || included.known.contains_key(&(!*class_side, name.clone()))
+            });
+            let uncarried = included
+                .inherited
+                .iter()
+                .any(|(_, _, at)| !direct_named_offsets.contains(at));
+            if invalid_target || uncarried {
+                return Err(Self::unsupported(file, "conditional or dynamic visibility declarations are not modeled"));
+            }
+            self.included_inherited.extend(included.inherited);
         }
         self.values.extend(included.values);
         Ok(())
@@ -1374,7 +1528,7 @@ impl Visibility {
                 // nothing to walk and falls back to the dynamic-marker
                 // check, same as any other unrecognized call.
                 if let Some(block) = call.block().and_then(|b| b.as_block_node()) {
-                    self.walk_included(block.body(), file)?;
+                    self.walk_included(block.body(), file, module_owner.is_some() && !class_side && !self.carrier)?;
                 } else {
                     Self::reject_dynamic_declarations(node, file)?;
                 }

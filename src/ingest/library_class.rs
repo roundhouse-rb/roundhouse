@@ -3470,6 +3470,9 @@ impl DeclBody {
                     || (method.as_str() == "autoload" && matches!(args.as_slice(), [name] if matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { .. } })))
                     || (matches!(method.as_str(), "private_constant" | "public_constant" | "private_class_method" | "public_class_method")
                         && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })))
+                    || (matches!(method.as_str(), "private" | "protected" | "public")
+                        && !args.is_empty()
+                        && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })))
                     // `class_attribute :filename, instance_reader: false` (active_hash's `ActiveFile::Base`): names and
                     // literal options declare accessors and read no class variable; a `default:` is read where it stands.
                     || (method.as_str() == "class_attribute"
@@ -4428,7 +4431,10 @@ fn walk_decl_body_hosted<'pr>(
                 module_function_active = false;
                 bare_visibility_marker = true;
             }
-            if visibility.names_inherited(&statement) {
+            if visibility.names_inherited(&statement)
+                || (!mode.is_class_side()
+                    && visibility::is_direct_named_visibility_marker(&statement))
+            {
                 out.unknown_calls.push(ingest_expr(&statement, file)?);
             }
             continue;
@@ -9129,7 +9135,8 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         // concern wins over an includer's own, and an includer-only one
         // is a NameError there): the module body's constants, under the
         // class-body folding rules.
-        let concern_consts = super::model::ClassConsts::collect(&flatten_statements(module.body().unwrap()), file);
+        let concern_consts = super::model::ClassConsts::collect(&flatten_statements(module.body().unwrap()), file)
+            .for_deferred_hook();
         let block_visibility = super::visibility::Visibility::resolve(Some(&body), file, Some(&id)).ok();
         let _constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(&id, &flatten_statements(module.body().unwrap())));
         let mut items: Vec<ModelBodyItem> = Vec::new();
@@ -9344,6 +9351,44 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     && is_direct
                     && inner.as_singleton_class_node().is_some_and(|sc| sc.expression().as_self_node().is_some() && only_defs(sc.body()))
                 {
+                    continue;
+                }
+                // Direct named visibility marker (`private :assoc=, :assoc_ids=`)
+                // naming a generated or inherited method: carry it to every
+                // includer with `INHERITED_VISIBILITY` so model lowering and
+                // private-call analysis enforce it on the includer.
+                if is_concern
+                    && is_direct
+                    && !prepended
+                    && super::visibility::is_direct_named_visibility_marker(&inner)
+                {
+                    let unresolved: Vec<&str> = block_visibility
+                        .as_ref()
+                        .map(|v| v.included_inherited_names(&inner))
+                        .unwrap_or_default();
+                    if !unresolved.is_empty()
+                        && let Ok(mut expr) = super::expr::ingest_expr(&inner, file)
+                    {
+                        if let crate::expr::ExprNode::Send { args, .. } = &mut *expr.node {
+                            args.retain(|arg| match &*arg.node {
+                                crate::expr::ExprNode::Lit {
+                                    value: crate::expr::Literal::Sym { value },
+                                } => unresolved.contains(&value.as_str()),
+                                crate::expr::ExprNode::Lit {
+                                    value: crate::expr::Literal::Str { value },
+                                } => unresolved.contains(&value.as_str()),
+                                _ => false,
+                            });
+                        }
+                        expr.decisions |= crate::expr::INHERITED_VISIBILITY;
+                        items.push(ModelBodyItem::Unknown {
+                            expr,
+                            leading_comments: Vec::new(),
+                            leading_blank_line: false,
+                        });
+                    } else {
+                        unclaimed = true;
+                    }
                     continue;
                 }
                 match super::model::ingest_model_body_items(&inner, &id, file, Vec::new(), None, &concern_consts) {

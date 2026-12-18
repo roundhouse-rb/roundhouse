@@ -362,15 +362,21 @@ fn a_marker_on_a_concern_accessor_applies_to_it() {
     }
 }
 
-/// A broad included-block exception would erase these errors and leave the
-/// emitted helper public. Only actual collector-owned candidates can defer.
+/// Direct top-level named markers in a module's `included` block are now
+/// carried and enforced on the includer (not left public); non-retained shapes
+/// and unmodeled DSLs beside a marker still stay refused.
 #[test]
 fn only_retained_module_candidates_defer_included_visibility() {
+    let concern = "module DraftState\n  extend ActiveSupport::Concern\n  def helper; 'helper'; end\n  included { private :helper }\nend\n";
+    let app = ingest_app_from_tree(tree(&[
+        ("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table :messages do |t|\n    t.string :body\n  end\nend\n"),
+        ("app/models/concerns/draft_state.rb", concern),
+        ("app/models/message.rb", "class Message < ApplicationRecord\n  include DraftState\nend\n"),
+    ])).unwrap_or_else(|e| panic!("included {{ private :helper }}: {e}"));
+    let src = ruby::emit_lowered_models(&app).into_iter().find(|file| file.path.to_string_lossy().ends_with("message.rb")).unwrap().content;
+    assert!(src.contains("private :helper"), "included {{ private :helper }} must enforce private :helper on Message:\n{src}");
     for (opening, body) in [
-        ("module DraftState", "included { private :helper }"),
-        ("module DraftState", "included { Other.attr_accessor :scratch; private :helper }"),
         ("module DraftState", "included { arbitrary_dsl { attr_accessor :scratch }; private :helper }"),
-        ("module DraftState", "included { attr_accessor :scratch }\n  included { private :helper }"),
         ("module DraftState", "class_methods { included { attr_accessor :scratch; private :helper } }"),
         ("module DraftState", "class << self; included { attr_accessor :scratch; private :helper }; end"),
         ("module DraftState", "if true; included { attr_accessor :scratch; private :helper }; end"),

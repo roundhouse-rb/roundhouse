@@ -1041,52 +1041,63 @@ fn emit_string_interp(parts: &[crate::expr::InterpPart]) -> String {
 
 fn emit_array(elements: &[Expr], style: &crate::expr::ArrayStyle) -> String {
     use crate::expr::ArrayStyle;
-    match style {
-        ArrayStyle::Brackets => {
-            let parts: Vec<String> = elements.iter().map(emit_arg).collect();
-            format!("[{}]", parts.join(", "))
-        }
-        ArrayStyle::BracketsSpaced => {
-            let parts: Vec<String> = elements.iter().map(emit_arg).collect();
-            if parts.is_empty() {
-                "[]".to_string()
-            } else {
-                format!("[ {} ]", parts.join(", "))
+    if matches!(style, ArrayStyle::PercentI | ArrayStyle::PercentW)
+        && let Some(array) = emit_percent_array(elements, *style == ArrayStyle::PercentI)
+    {
+        return array;
+    }
+    let parts: Vec<String> = elements.iter().map(emit_arg).collect();
+    if *style == ArrayStyle::BracketsSpaced && !parts.is_empty() {
+        format!("[ {} ]", parts.join(", "))
+    } else {
+        format!("[{}]", parts.join(", "))
+    }
+}
+
+/// Use element literals for interpolation and empty words. A newline in
+/// a percent word would need a physical line break that later passes
+/// could indent or discard as a require.
+fn emit_percent_array(elements: &[Expr], symbols: bool) -> Option<String> {
+    let mut words = Vec::with_capacity(elements.len());
+    for e in elements {
+        let word = match &*e.node {
+            ExprNode::Lit { value: Literal::Sym { value } } if symbols => value.as_str(),
+            ExprNode::Lit { value: Literal::Str { value } } if !symbols => value.as_str(),
+            _ => return None,
+        };
+        if word.is_empty() || word.contains('\n') { return None; }
+        words.push(word);
+    }
+    let special = |c| matches!(c, '\\' | '[' | ']' | ' ' | '\t' | '\r' | '\x0b' | '\x0c');
+    // Keep %w's bare spelling where it reads back unchanged. Brackets
+    // can balance across words and a backslash before ordinary text stays.
+    let mut depth = 0;
+    let bare = !symbols && words.iter().all(|word| {
+        let mut chars = word.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '[' => depth += 1,
+                ']' if depth > 0 => depth -= 1,
+                '\\' if chars.next().is_some_and(|next| !special(next)) => {}
+                c if special(c) => return false,
+                _ => {}
             }
         }
-        ArrayStyle::PercentI => {
-            // Symbol values are decoded. Protect word separators and the
-            // canonical bracket delimiter when rebuilding their source.
-            let parts: Vec<String> = elements
-                .iter()
-                .map(|e| match &*e.node {
-                    ExprNode::Lit { value: Literal::Sym { value } } => {
-                        let mut escaped = String::new();
-                        for c in value.as_str().chars() {
-                            if matches!(c, '\\' | '[' | ']' | ' ' | '\t' | '\n' | '\r' | '\u{000b}' | '\u{000c}') {
-                                escaped.push('\\');
-                            }
-                            escaped.push(c);
-                        }
-                        escaped
-                    }
-                    _ => emit_expr(e),
-                })
-                .collect();
-            format!("%i[{}]", parts.join(" "))
-        }
-        ArrayStyle::PercentW => {
-            // Word list: elements must be string literals. Emit without quotes.
-            let parts: Vec<String> = elements
-                .iter()
-                .map(|e| match &*e.node {
-                    ExprNode::Lit { value: Literal::Str { value } } => value.to_string(),
-                    _ => emit_expr(e),
-                })
-                .collect();
-            format!("%w[{}]", parts.join(" "))
+        true
+    });
+    if bare && depth == 0 {
+        return Some(format!("%w[{}]", words.join(" ")));
+    }
+    let mut out = String::from(if symbols { "%i[" } else { "%w[" });
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 { out.push(' '); }
+        for c in word.chars() {
+            if special(c) { out.push('\\'); }
+            out.push(c);
         }
     }
+    out.push(']');
+    Some(out)
 }
 
 fn emit_hash(entries: &[(Expr, Expr)], kwargs: bool) -> String {
@@ -2261,14 +2272,16 @@ mod tests {
         )
     }
 
+    fn parse_expr(source: &str) -> Expr {
+        let parsed = ruby_prism::parse(source.as_bytes());
+        assert!(parsed.errors().next().is_none(), "invalid Ruby: {source}");
+        let statements = parsed.node().as_program_node().unwrap().statements().as_node();
+        crate::ingest::ingest_expr(&statements, "<array>").unwrap()
+    }
+
     #[test]
     fn percent_symbol_arrays_preserve_decoded_values() {
-        let ingest = |source: &str| {
-            let parsed = ruby_prism::parse(source.as_bytes());
-            assert!(parsed.errors().next().is_none(), "invalid Ruby: {source}");
-            let statements = parsed.node().as_program_node().unwrap().statements().as_node();
-            crate::ingest::ingest_expr(&statements, "<symbols>").unwrap()
-        };
+        use crate::expr::ArrayStyle;
         for (source, expected) in [
             (r"%i[foo\ bar]", vec!["foo bar"]),
             (r"%i[foo\]bar]", vec!["foo]bar"]),
@@ -2278,12 +2291,16 @@ mod tests {
             ("%i[a\\\rb b\\\u{000b}c c\\\u{000c}d]", vec!["a\rb", "b\u{000b}c", "c\u{000c}d"]),
             (r"%i[plain other]", vec!["plain", "other"]),
         ] {
-            let emitted = emit_expr(&ingest(source));
-            for expression in [ingest(source), ingest(&emitted)] {
+            let emitted = emit_expr(&parse_expr(source));
+            let emitted_style = if source.contains('\n') { ArrayStyle::Brackets } else { ArrayStyle::PercentI };
+            for (expression, expected_style) in [
+                (parse_expr(source), ArrayStyle::PercentI),
+                (parse_expr(&emitted), emitted_style),
+            ] {
                 let ExprNode::Array { elements, style } = &*expression.node else {
                     panic!("not an array: {source}");
                 };
-                assert_eq!(*style, crate::expr::ArrayStyle::PercentI);
+                assert_eq!(*style, expected_style);
                 let values: Vec<_> = elements.iter().map(|element| {
                     let ExprNode::Lit { value: Literal::Sym { value } } = &*element.node else {
                         panic!("not a symbol: {source}");
@@ -2299,6 +2316,80 @@ mod tests {
             let values: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(values, expected, "native Ruby: {emitted}");
         }
+    }
+
+    #[test]
+    fn percent_word_arrays_preserve_decoded_values() {
+        assert_literals_read_back(
+            &[
+                (r"%w[two\ words other]", r"%w[two\ words other]"),
+                (r"%w(a[b)", r"%w[a\[b]"),
+                (r"%w(a]b)", r"%w[a\]b]"),
+                (r"%w[a\\\\b tail\\]", r"%w[a\\\\b tail\\]"),
+                (r"%W[a\tb]", "%w[a\\\tb]"),
+                (r"%W[a\rb b\vc c\fd]", "%w[a\\\rb b\\\x0bc c\\\x0cd]"),
+                // Balanced brackets and a backslash before an ordinary
+                // character already read back as written, even across words.
+                (r"%w(a[b] x[ y] c\d)", r"%w[a[b] x[ y] c\d]"),
+                (r"%W[one \x42]", "%w[one B]"),
+                (r"%I[one two\ words]", r"%i[one two\ words]"),
+                (r"%W[A\0001 B]", "%w[A\x001 B]"),
+                (r"%I[A\0001 B]", "%i[A\x001 B]"),
+                ("%w[]", "%w[]"),
+                ("%i[]", "%i[]"),
+            ],
+            "v",
+        );
+    }
+
+    #[test]
+    fn percent_arrays_that_need_element_literals_use_brackets() {
+        for source in [
+            r"%W[A\0001 B\0007#{value}Z]",
+            r"%I[A\0001 B\x007#{value}]",
+            r"%W[one two\ words #{value}]",
+            r"%I[one two\ words foo-bar #{value}]",
+            r"%W[\u{} end]",
+            r"%I[\u{} end]",
+            r"%W[a\tb c\nd]",
+            r"%I[one\n two\n]",
+            "%w[one\\\ntwo three]",
+            "%i[one\\\ttwo three\\\nfour]",
+        ] {
+            let mut expr = parse_expr(source);
+            let emitted = emit_expr(&expr);
+            let ExprNode::Array { style, .. } = &mut *expr.node else { panic!("not an array: {source}") };
+            *style = crate::expr::ArrayStyle::Brackets;
+            assert_eq!(emitted, emit_expr(&expr), "{source}");
+            assert!(parse_expr(&emitted) == expr, "{source} emitted as {emitted}");
+        }
+    }
+
+    #[test]
+    fn indented_percent_arrays_quote_newlines() {
+        let source = "if true\n  %i[one\\\ntwo three]\nelse\n  %w[one\\\ntwo three]\nend";
+        let expected = r#"if true
+  [:"one\ntwo", :three]
+else
+  ["one\ntwo", "three"]
+end"#;
+        assert_eq!(emit_expr(&parse_expr(source)), expected);
+    }
+
+    #[test]
+    fn nested_class_keeps_a_percent_word_containing_required() {
+        let source = br#"class Export
+  class Sheet
+    def self.headers
+      %W[Name Email\nrequired City]
+    end
+  end
+end"#;
+        let mut app = crate::App::new();
+        app.library_classes = crate::ingest::ingest_library_classes(source, "app/models/export.rb").unwrap();
+        let files = crate::emit::ruby::emit_library(&app);
+        let export = files.iter().find(|f| f.path.ends_with("export.rb")).unwrap();
+        assert!(export.content.contains(r#"["Name", "Email\nrequired", "City"]"#), "{}", export.content);
     }
 
     #[test]

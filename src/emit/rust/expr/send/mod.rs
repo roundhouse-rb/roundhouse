@@ -319,11 +319,10 @@ pub(super) fn emit_send(
         // is `Hash<K, V>` and the arg expression is a Var whose
         // `local_var_ty` is a different `Hash<K', V'>` (or
         // body-typer-derived but with mismatched K/V), insert a
-        // `into_iter().map().collect()` transform. The button_to →
-        // render_attrs(form_attrs) pattern is the canonical case:
-        // form_attrs is locally `HashMap<&str, String>` (from
-        // `{action: …, method: "post"}.to_h`), render_attrs takes
-        // `HashMap<String, serde_json::Value>`.
+        // `into_iter().map().collect()` transform. A local Hash of
+        // Strings handed to `render_attrs` is the canonical case: the
+        // local is `HashMap<&str, String>` (from a `{k: "v"}.to_h`
+        // literal), render_attrs takes `HashMap<String, serde_json::Value>`.
         let mut coerced: Vec<String> = args
             .iter()
             .enumerate()

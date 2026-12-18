@@ -167,6 +167,8 @@ mod rescue_surface;
 mod dispatcher_json_contract;
 #[path = "emit_and_run/dispatcher_json.rs"]
 mod dispatcher_json;
+#[path = "emit_and_run/phlex_component.rs"]
+mod phlex_component;
 #[path = "emit_and_run/preloader_runtime.rs"]
 mod preloader_runtime;
 #[path = "support/previewer_open_tempfile_app.rs"]
@@ -10643,7 +10645,7 @@ seen.clear
 titles = rel.last_n(2).map(&:title)
 raise "tail in relation order: #{titles.inspect}" unless titles == ["tail-d", "tail-e"]
 raise "last_n poisoned the chain: #{rel.to_sql}" unless rel.to_sql == prior
-sql = seen.find { |s| s.include?("FROM articles") && s.include?("LIMIT") }
+sql = seen.find { |s| s.include?(%(FROM "articles")) && s.include?("LIMIT") }
 raise "last_n did not LIMIT in SQL: #{seen.inspect}" if sql.nil?
 raise "reversed order missing: #{sql}" unless sql.upcase.include?("TITLE DESC")
 raise "LIMIT 2 missing: #{sql}" unless sql.include?("LIMIT 2")
@@ -10656,7 +10658,7 @@ rel.to_a
 seen.clear
 loaded = rel.last_n(2).map(&:title)
 raise "loaded tail: #{loaded.inspect}" unless loaded == ["tail-d", "tail-e"]
-raise "loaded last_n re-queried: #{seen.inspect}" if seen.any? { |s| s.include?("FROM articles") && s.include?("LIMIT") }
+raise "loaded last_n re-queried: #{seen.inspect}" if seen.any? { |s| s.include?(%(FROM "articles")) && s.include?("LIMIT") }
 
 off = ActiveRecord::Relation.new(Article).where("title LIKE 'tail-%'").order(:title).offset(1)
 raise "offset tail" unless off.last_n(2).map(&:title) == ["tail-d", "tail-e"]
@@ -16945,6 +16947,8 @@ mod relation_finders;
 mod attach_hash;
 #[path = "emit_and_run/attached_record.rs"]
 mod attached_record;
+#[path = "emit_and_run/attachment_read_binds.rs"]
+mod attachment_read_binds;
 #[path = "emit_and_run/many_attached.rs"]
 mod many_attached;
 
@@ -23881,6 +23885,8 @@ mod auction_runtime_app;
 mod auction_runtime;
 #[path = "emit_and_run/auction_forms.rs"]
 mod auction_forms;
+#[path = "emit_and_run/auction_concurrency.rs"]
+mod auction_concurrency;
 #[path = "support/column_attribute_default_app.rs"]
 mod column_attribute_default_app;
 #[path = "emit_and_run/column_attribute_default.rs"]
@@ -24040,6 +24046,8 @@ mod route_param_suffix;
 mod button_to_get_app;
 #[path = "emit_and_run/button_to_get.rs"]
 mod button_to_get;
+#[path = "emit_and_run/button_to_form_order.rs"]
+mod button_to_form_order;
 #[path = "support/ivar_yield_helper_app.rs"]
 mod ivar_yield_helper_app;
 #[path = "emit_and_run/ivar_yield_helper.rs"]

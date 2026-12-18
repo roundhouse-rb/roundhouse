@@ -2119,6 +2119,13 @@ module Db
     "sqlite3"
   end
 
+  # Whether this thread is being killed: its `ensure` clauses run with
+  # status "aborting". Rails' `within_new_transaction` rolls back then,
+  # rather than committing a block that never finished.
+  def self.thread_aborting?
+    Thread.current.status == "aborting"
+  end
+
   def self.transaction_open?
     conn = current_conn
     conn.in_txn? && conn.snap != 2
@@ -2925,7 +2932,15 @@ module Db
 
   # Funnel hook: record one SQL string into the active capture, if any.
   # No-op (single nil check) when no capture is installed.
+  # Transaction control as Rails' SQLite adapter logs it (activerecord 8,
+  # `SQLite3::DatabaseStatements`: `"BEGIN #{mode} TRANSACTION"`, and every
+  # transaction here begins IMMEDIATE, as Rails 8's do), for what a
+  # `sql.active_record` subscriber or a query capture sees. The statement
+  # run is the bare word.
+  LOGGED_TRANSACTION_SQL = { "BEGIN" => "BEGIN immediate TRANSACTION", "COMMIT" => "COMMIT TRANSACTION", "ROLLBACK" => "ROLLBACK TRANSACTION" }.freeze
+
   def self.record_query(sql)
+    sql = LOGGED_TRANSACTION_SQL.fetch(sql, sql)
     @query_log.push(sql) unless @query_log.nil?
     ActiveSupport::Notifications.sql_open(sql) if sql_events?
     if @sql_trace

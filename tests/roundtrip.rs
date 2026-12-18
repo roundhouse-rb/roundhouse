@@ -95,6 +95,7 @@ fn tiny_blog_round_trips() {
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
         refused_class_macros: Vec::new(),
+        declined_encrypts: Vec::new(),
         i18n: Default::default(),
         span: Span::synthetic(),
     };
@@ -141,6 +142,8 @@ fn tiny_blog_round_trips() {
         layout: Default::default(),
         sibling_classes: Vec::new(),
         csp_header: false,
+        enclosing_nesting: Vec::new(),
+        scope_const_barriers: Vec::new(),
     };
 
     let routes = RouteTable {
@@ -197,6 +200,7 @@ fn tiny_blog_round_trips() {
         app_requires: Vec::new(),
         sql_functions: Vec::new(),
         database_pragmas: Vec::new(),
+        database_pool_sizes: Vec::new(),
         databases: Vec::new(),
         model_databases: Default::default(),
         database_refusals: Vec::new(),

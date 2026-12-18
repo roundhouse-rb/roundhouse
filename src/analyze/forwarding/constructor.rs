@@ -132,29 +132,22 @@ pub(super) fn index_unmodeled_lookup_mutations(app: &App, index: &mut SourceCont
             modules_with_custom_initialize,
             &modules_with_mutating_hooks,
         );
-        let lookup_changers = lookup_changing_methods(
-            app,
-            &app_methods,
-            &modules_with_custom_new,
-            modules_with_custom_initialize,
-            &known_module_names,
-            &modules_with_mutating_hooks,
-            &hook_targets,
-            question,
-        );
         let context = ConstructorMutationContext {
             owner_aliases: &constructor_owner_aliases,
             modules_with_custom_new: &modules_with_custom_new,
             modules_with_custom_initialize,
             known_modules: &known_module_names,
-            app_methods: &lookup_changers,
+            app_methods: &app_methods,
             defined_methods: &defined_methods,
             modules_with_mutating_hooks: &modules_with_mutating_hooks,
             hook_targets: Some(&hook_targets),
             class_side_methods: Some(&class_side_methods),
+            harmless_on_receiver: None,
             question,
         };
-        let findings = collect_app_lookup_mutations(app, &context);
+        let lookup_changers = lookup_changing_methods(app, &context);
+        let context = ConstructorMutationContext { app_methods: &lookup_changers, ..context };
+        let findings = collect_app_lookup_mutations(app, index, &context);
         let set = match question {
             Question::NewOrInitialize => &mut index.unmodeled_constructor_lookup,
             Question::New => &mut index.unmodeled_new_lookup,
@@ -442,6 +435,13 @@ fn core_receiver(recv: &Expr, rest_params: &[&Symbol]) -> bool {
 
 const EXTENDS_WITHOUT_CONSTRUCTOR_HOOK: &[&str] = &["Forwardable"];
 
+/// A framework, core or standard-library module verified to leave constructors alone when extended. `ActiveSupport::Concern`
+/// brings `included`, `prepended`, `class_methods` and the two `*_features` hooks, for a module's own includers.
+pub(super) fn leaves_constructors(spelling: &str) -> bool {
+    let name = spelling.trim_start_matches("::");
+    name == "ActiveSupport::Concern" || catalog_leaves(name, Question::NewOrInitialize) || EXTENDS_WITHOUT_CONSTRUCTOR_HOOK.contains(&name)
+}
+
 /// `extend Forwardable` (a catalog module) written in a class body, not
 /// in its `class << self`, and not a module of the app's own by that name.
 fn forwardable_extend(expr: &Expr, known_modules: &KnownModules) -> bool {
@@ -604,6 +604,7 @@ fn resolve_mutating_hook_modules(
                     modules_with_mutating_hooks,
                     hook_targets: None,
                     class_side_methods: None,
+                    harmless_on_receiver: None,
                     question,
                 };
                 let scan = scan_constructor_mutations(
@@ -633,14 +634,16 @@ struct AppLookupMutationFindings {
 
 fn collect_app_lookup_mutations(
     app: &App,
+    index: &SourceContractIndex<'_>,
     context: &ConstructorMutationContext<'_>,
 ) -> AppLookupMutationFindings {
     let mut findings = AppLookupMutationFindings::default();
-    let mut scan_mutations = |expr: &Expr,
-                              owner: Option<&ClassId>,
-                              class_receiver: bool,
-                              callback_receiver: Option<&Symbol>,
-                              class_method: Option<&MethodDef>| {
+    let mut scan_in = |context: &ConstructorMutationContext<'_>,
+                       expr: &Expr,
+                       owner: Option<&ClassId>,
+                       class_receiver: bool,
+                       callback_receiver: Option<&Symbol>,
+                       class_method: Option<&MethodDef>| {
         let scan = scan_constructor_mutations(expr, context, class_receiver, callback_receiver, class_method);
         findings
             .explicit_mutation_targets
@@ -662,7 +665,7 @@ fn collect_app_lookup_mutations(
             if forwardable_extend(expr, context.known_modules) {
                 continue;
             }
-            scan_mutations(expr, Some(&class.name), true, None, None);
+            scan_in(context, expr, Some(&class.name), true, None, None);
         }
         for method in &class.methods {
             let callback_receiver = matches!(
@@ -673,7 +676,11 @@ fn collect_app_lookup_mutations(
             .flatten();
             // Not a module's: its instance methods become a class's singleton ones when it is extended.
             let self_is_class = method.receiver == MethodReceiver::Class && !class.is_module;
-            scan_mutations(
+            let harmless = (method.name.as_str() == "inherited" && method.receiver == MethodReceiver::Class && !class.is_module)
+                .then(|| super::inherited_receiver::harmless_methods(app, index, context, &class.name, method));
+            let context = &ConstructorMutationContext { harmless_on_receiver: harmless.as_ref(), ..*context };
+            scan_in(
+                context,
                 &method.body,
                 Some(&class.name),
                 method.receiver == MethodReceiver::Class,
@@ -685,7 +692,8 @@ fn collect_app_lookup_mutations(
                 .iter()
                 .filter_map(|param| param.default.as_ref())
             {
-                scan_mutations(
+                scan_in(
+                    context,
                     default,
                     Some(&class.name),
                     method.receiver == MethodReceiver::Class,
@@ -695,6 +703,13 @@ fn collect_app_lookup_mutations(
             }
         }
     }
+    let mut scan_mutations = |expr: &Expr,
+                              owner: Option<&ClassId>,
+                              class_receiver: bool,
+                              callback_receiver: Option<&Symbol>,
+                              class_method: Option<&MethodDef>| {
+        scan_in(context, expr, owner, class_receiver, callback_receiver, class_method)
+    };
     for model in &app.models {
         for item in &model.body {
             if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item {
@@ -891,7 +906,17 @@ pub(super) fn scan_constructor_mutations(
     ) -> bool {
         recv.is_some_and(|recv| matches!(&*recv.node, ExprNode::Var { name, .. } if name == callback_receiver))
             && context.class_side_methods.is_some_and(|names| names.contains(method))
-            && !context.app_methods.contains(method)
+            && (!context.app_methods.contains(method) || harmless_on_receiver(recv, method, callback_receiver, context))
+    }
+    /// A method that what `inherited`'s receiver answers with leaves lookup alone, whatever the app defines by its name.
+    fn harmless_on_receiver(
+        recv: Option<&Expr>,
+        method: &Symbol,
+        callback_receiver: &Symbol,
+        context: &ConstructorMutationContext<'_>,
+    ) -> bool {
+        recv.is_some_and(|recv| matches!(&*recv.node, ExprNode::Var { name, .. } if name == callback_receiver))
+            && context.harmless_on_receiver.is_some_and(|names| names.contains(method))
     }
     fn contains_callback(expr: &Expr, callback_receiver: &Symbol) -> bool {
         if matches!(&*expr.node, ExprNode::Var { name, .. } if name == callback_receiver) {
@@ -953,7 +978,9 @@ pub(super) fn scan_constructor_mutations(
             // receiver. A send that passes the receiver on as an argument
             // keeps today's handling.
             let mutates_callback_receiver = callback_receiver.is_some_and(|callback_receiver| {
-                ((mutates_lookup || sends_app_method(method, args, context.app_methods))
+                ((mutates_lookup
+                    || (sends_app_method(method, args, context.app_methods)
+                        && !harmless_on_receiver(recv.as_ref(), method, callback_receiver, context)))
                     && recv
                         .as_ref()
                         .is_some_and(|recv| receiver_uses_callback(recv, callback_receiver)))
@@ -1054,6 +1081,7 @@ pub(super) fn scan_constructor_mutations(
     result
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ConstructorMutationContext<'a> {
     pub(super) owner_aliases: &'a ConstructorOwnerAliases,
     pub(super) modules_with_custom_new: &'a HashSet<ClassId>,
@@ -1068,6 +1096,8 @@ pub(super) struct ConstructorMutationContext<'a> {
     pub(super) hook_targets: Option<&'a HookTargets>,
     /// Every class-side method name the app defines, once `app_methods` is final.
     pub(super) class_side_methods: Option<&'a HashSet<Symbol>>,
+    /// The app's methods that leave lookup alone when sent to the callback receiver (`inherited_receiver`).
+    pub(super) harmless_on_receiver: Option<&'a HashSet<Symbol>>,
     pub(super) question: Question,
 }
 
@@ -1138,7 +1168,7 @@ pub(super) struct ConstructorOwnerAliases {
 }
 
 impl ConstructorOwnerAliases {
-    fn resolve(&self, spelling: &str, rooted: bool) -> impl Iterator<Item = &ClassId> {
+    pub(super) fn resolve(&self, spelling: &str, rooted: bool) -> impl Iterator<Item = &ClassId> {
         let exact = self
             .exact
             .get(spelling)
@@ -1178,7 +1208,7 @@ pub(super) fn constructor_owner_aliases(
     ConstructorOwnerAliases { exact, suffixes }
 }
 
-fn literal_method_name(expr: &Expr) -> Option<&str> {
+pub(super) fn literal_method_name(expr: &Expr) -> Option<&str> {
     match &*expr.node {
         ExprNode::Lit {
             value: crate::expr::Literal::Sym { value },
@@ -1356,18 +1386,8 @@ fn lookup_primitive(name: &str) -> bool {
     )
 }
 
-// Not every app method's name: one no definition of which changes lookup, sends by a built name, or calls such a method runs code that cannot reach it.
-#[allow(clippy::too_many_arguments)]
-fn lookup_changing_methods(
-    app: &App,
-    app_methods: &HashSet<Symbol>,
-    modules_with_custom_new: &HashSet<ClassId>,
-    modules_with_custom_initialize: &HashSet<ClassId>,
-    known_modules: &KnownModules,
-    modules_with_mutating_hooks: &HashSet<ClassId>,
-    hook_targets: &HookTargets,
-    question: Question,
-) -> HashSet<Symbol> {
+/// Whether running `method` may change constructor lookup, given the app's methods that may (`context.app_methods`).
+pub(super) fn changes_lookup(method: &MethodDef, context: &ConstructorMutationContext<'_>) -> bool {
     fn visit(expr: &Expr, name: &Symbol, changes: &mut dyn FnMut(&Symbol, &[Expr]) -> bool, found: &mut bool) {
         if *found {
             return;
@@ -1419,39 +1439,43 @@ fn lookup_changing_methods(
         }
         expr.node.for_each_child(&mut |child| visit(child, name, changes, found));
     }
+    let mut changes = |called: &Symbol, args: &[Expr]| {
+        mutates_constructor_lookup_method(
+            called.as_str(),
+            args,
+            context.modules_with_custom_new,
+            context.modules_with_custom_initialize,
+            context.known_modules,
+            context.modules_with_mutating_hooks,
+            context.hook_targets,
+            context.question,
+        ) || sends_app_method(called, args, context.app_methods)
+            || (matches!(called.as_str(), "send" | "public_send" | "__send__")
+                && args.first().and_then(literal_method_name).is_none())
+    };
+    let mut found = false;
+    visit(&method.body, &method.name, &mut changes, &mut found);
+    for default in method.params.iter().filter_map(|param| param.default.as_ref()) {
+        visit(default, &method.name, &mut changes, &mut found);
+    }
+    found
+}
+
+// Not every app method's name: one no definition of which changes lookup, sends by a built name, or calls such a method runs code that cannot reach it.
+fn lookup_changing_methods(app: &App, context: &ConstructorMutationContext<'_>) -> HashSet<Symbol> {
     let methods: Vec<&MethodDef> = super::classes(app)
         .flat_map(|class| class.methods.iter())
         .chain(app.models.iter().flat_map(|model| model.methods()))
         .chain(app.test_modules.iter().flat_map(|module| module.helpers.iter()))
-        .filter(|method| app_methods.contains(&method.name))
+        .filter(|method| context.app_methods.contains(&method.name))
         .collect();
     let mut changers: HashSet<Symbol> = HashSet::default();
     loop {
         let before = changers.len();
         for method in &methods {
-            if changers.contains(&method.name) {
-                continue;
-            }
-            let mut changes = |called: &Symbol, args: &[Expr]| {
-                mutates_constructor_lookup_method(
-                    called.as_str(),
-                    args,
-                    modules_with_custom_new,
-                    modules_with_custom_initialize,
-                    known_modules,
-                    modules_with_mutating_hooks,
-                    Some(hook_targets),
-                    question,
-                ) || sends_app_method(called, args, &changers)
-                    || (matches!(called.as_str(), "send" | "public_send" | "__send__")
-                        && args.first().and_then(literal_method_name).is_none())
-            };
-            let mut found = false;
-            visit(&method.body, &method.name, &mut changes, &mut found);
-            for default in method.params.iter().filter_map(|param| param.default.as_ref()) {
-                visit(default, &method.name, &mut changes, &mut found);
-            }
-            if found {
+            if !changers.contains(&method.name)
+                && changes_lookup(method, &ConstructorMutationContext { app_methods: &changers, ..*context })
+            {
                 changers.insert(method.name.clone());
             }
         }

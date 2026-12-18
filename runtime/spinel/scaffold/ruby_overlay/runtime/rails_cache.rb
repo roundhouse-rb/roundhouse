@@ -159,7 +159,7 @@ module Rails
     def write(key, value, opts = {})
       expires_at = nil
       ttl = opts[:expires_in]
-      expires_at = monotonic_now + ttl.to_i if ttl
+      expires_at = monotonic_now + ttl.to_f if ttl
       # Freeze the stored String so `read_str` can hand it back without
       # a copy. `read` still dups (decode), so an untyped caller that
       # mutates what it fetched cannot corrupt the store — the same
@@ -167,6 +167,17 @@ module Rails
       encoded = value.is_a?(String) ? value.dup.freeze : [Marshal.dump(value)]
       k = key.to_s
       s = shard_of(k)
+      if opts[:unless_exist]
+        stored = false
+        @mutexes[s].synchronize do
+          entry = @shards[s][k]
+          if entry.nil? || expired?(entry)
+            @shards[s][k] = [encoded, expires_at]
+            stored = true
+          end
+        end
+        return stored
+      end
       @mutexes[s].synchronize { @shards[s][k] = [encoded, expires_at] }
       value
     end
@@ -225,7 +236,7 @@ module Rails
 
     def expired?(entry)
       at = entry[1]
-      !at.nil? && monotonic_now > at
+      !at.nil? && monotonic_now >= at
     end
 
     def monotonic_now

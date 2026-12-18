@@ -962,6 +962,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         ivar_locals: std::rc::Rc::new(ivar_locals),
         own_flash,
         held_ivars,
+        temp_seq: std::rc::Rc::new(std::cell::Cell::new(0)),
     };
 
     // A partial that receives a form builder as a local re-derives the
@@ -1468,6 +1469,9 @@ pub fn insert_db_stub(
     // opened or one opened beneath it (connection.rb's
     // `self.transaction` joins the latter instead of nesting a BEGIN).
     db_info.class_methods.insert(Symbol::from("transaction_open?"), fn_sig(vec![], Ty::Bool));
+    // Whether this thread is being killed (connection.rb's `transaction`
+    // rolls back rather than committing a block that never finished).
+    db_info.class_methods.insert(Symbol::from("thread_aborting?"), fn_sig(vec![], Ty::Bool));
     // The open transaction's enlisted writes (connection.rb's
     // `_commit_enlisted`), boxed per thread the same way.
     db_info.class_methods.insert(
@@ -1687,6 +1691,7 @@ pub(crate) fn insert_framework_stubs(
         "pagy_url_for",
         "link_to",
         "button_to",
+        "button_to_raw",
         "html_escape",
         "builder_text",
         "builder_attr",
@@ -1748,6 +1753,7 @@ pub(crate) fn insert_framework_stubs(
     let opts_hash_helpers: &[(&str, &[(&str, &Ty)])] = &[
         ("link_to", &[("text", &untyped), ("href", &Ty::Str), ("opts", &any_hash)]),
         ("button_to", &[("text", &untyped), ("href", &Ty::Str), ("opts", &any_hash)]),
+        ("button_to_raw", &[("text", &Ty::Str), ("href", &Ty::Str), ("opts", &any_hash)]),
         ("stylesheet_link_tag", &[("name", &Ty::Str), ("opts", &any_hash)]),
         ("content_tag_html", &[("name", &Ty::Sym), ("html", &Ty::Str), ("opts", &any_hash)]),
         ("simple_format", &[("text", &Ty::Str), ("wrapper_tag", &Ty::Sym), ("opts", &any_hash)]),
@@ -1808,6 +1814,22 @@ pub(crate) fn insert_framework_stubs(
         Symbol::from("optional_value_attr"),
         fn_sig(
             vec![(Symbol::from("value"), Ty::Untyped)],
+            Ty::Str,
+        ),
+    );
+    vh.class_methods.insert(
+        Symbol::from("sanitize_to_id"),
+        fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
+    );
+    vh.class_methods.insert(
+        Symbol::from("radio_button_tag"),
+        fn_sig(
+            vec![
+                (Symbol::from("name"), Ty::Untyped),
+                (Symbol::from("value"), Ty::Untyped),
+                (Symbol::from("checked"), Ty::Untyped),
+                (Symbol::from("options"), Ty::Untyped),
+            ],
             Ty::Str,
         ),
     );
@@ -5943,6 +5965,11 @@ pub(super) struct ViewCtx {
     /// these may stand for the ivar a partial it renders reads
     /// (`caller_record_ivar`).
     pub(super) held_ivars: Vec<String>,
+    /// Per-render-method counter for synthetic helper temps (e.g.
+    /// `radio_button_tag` single-eval bindings). Shared via `Rc<Cell>` across
+    /// cloned sub-contexts of the same render method so sequential or nested
+    /// expansions never reuse the same local binding with a different Rust type.
+    pub(super) temp_seq: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 /// The app's html-safe-marked definitions (`App::html_safe_method_defs`)

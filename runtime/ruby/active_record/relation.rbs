@@ -408,7 +408,10 @@ module ActiveRecord
     def windowed_count: () -> Integer
     def windowed_count_of: (String term, String dist) -> Integer
     def qualified_order: (String term) -> String
+    def quoted_table: () -> String
     def sum: (String | Symbol expr) -> Float
+    def sum_integer: (String | Symbol expr) -> Integer
+    private def sum_sql: (String | Symbol expr) -> String
     def minimum: (String | Symbol expr) -> untyped
     def maximum: (String | Symbol expr) -> untyped
     private def extreme: (String | Symbol expr, String function) -> untyped

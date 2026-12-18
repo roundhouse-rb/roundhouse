@@ -235,6 +235,13 @@ module Tep
         send_simple(client, refusal, refusal == 413 ? "request body too large" : "bad request")
         return false
       end
+      status = Tep.admission_status(req)
+      if status != 0
+        denied = Response.new
+        denied.set_status(status)
+        write_response(client, req, denied, false)
+        return false
+      end
       unless req.consume_body(client, input)
         failure = req.body_failure_status
         send_simple(client, failure, failure == 413 ? "request body too large" : "bad request") if failure != 0

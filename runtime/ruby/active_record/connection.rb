@@ -1392,6 +1392,19 @@ module ActiveRecord
         ensure
           if rolled_back
             nil
+          elsif Db.thread_aborting?
+            # A thread killed inside the block (Thread#kill runs its
+            # ensure clauses, and no rescue): Rails' `within_new_transaction`
+            # rolls back, so writes the block never finished do not land.
+            Db._txn_depth = 0
+            begin
+              Db.exec("ROLLBACK")
+            rescue StandardError
+              # Already ended by SQLite; nothing left to undo.
+            end
+            ActiveRecord::Base._drop_after_commits_from(0)
+            ActiveRecord::TransactionHooks.rolled_back
+            ActiveRecord::Base._rollback_enlisted(0)
           else
             Db._txn_depth = 0
             begin
@@ -2267,6 +2280,11 @@ module ActiveRecord
       all.sum(expr)
     end
 
+    # `Model.sum(:col)` on an integer column (the lowering picks it).
+    def self.sum_integer(expr)
+      all.sum_integer(expr)
+    end
+
     def self.touch_all(name = nil)
       all.touch_all(name)
     end
@@ -2588,8 +2606,16 @@ module ActiveRecord
         _adapter_delete
         @persisted = false
         @destroyed = true
+        # Enlisted before after_destroy, as Rails adds the record to the
+        # transaction before its callbacks: a raise (or a killed thread)
+        # in the callback rolls back, and the rollback restores this
+        # record's persisted state with the row. In a transaction opened
+        # beneath ActiveRecord (depth 0) nothing is enlisted and the commit
+        # callbacks run at once, so there they still wait for after_destroy.
+        owned = Db._txn_depth > 0
+        _destroy_committed if owned
         after_destroy
-        _destroy_committed
+        _destroy_committed unless owned
       end
       halted ? false : self
     end
@@ -2619,8 +2645,11 @@ module ActiveRecord
         fill_timestamps(false)
         _adapter_touch
         _note_touched
+        # Enlisted ahead of after_touch, as destroy is ahead of after_destroy.
+        owned = Db._txn_depth > 0
+        _save_committed(false) if owned
         after_touch
-        _save_committed(false)
+        _save_committed(false) unless owned
       end
       true
     end

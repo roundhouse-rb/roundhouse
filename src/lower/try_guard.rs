@@ -137,6 +137,27 @@ pub(crate) fn rewrite_node(
         }
         other => other,
     };
+    // Not the app's definers alone on a union some of whose core values answer: `Array | Integer` with `push` would
+    // answer nil for the Array, where Rails pushes.
+    // Not capped at MAX_ARMS: the core arms are a handful at most, and the nil guard a cap fell back to would call
+    // the name on the variant that does not answer.
+    let arms = match arms {
+        Some(mut arms) if !arms.is_empty() => {
+            let core: Vec<&'static str> = match recv.ty.as_ref() {
+                Some(Ty::Union { variants }) => variants.iter().flat_map(core_classes_of).collect(),
+                Some(ty) => core_classes_of(ty),
+                None => Vec::new(),
+            };
+            for class in core.into_iter().filter(|class| answerers.contains(class)) {
+                let class = Symbol::from(class);
+                if !arms.contains(&class) {
+                    arms.push(class);
+                }
+            }
+            Some(arms)
+        }
+        other => other,
+    };
     let mut replaced = match arms {
         // Nothing in the tree defines it and it is not `try!`: the only
         // answer `try` can give is nil. Folding rather than emitting a
@@ -247,6 +268,19 @@ fn core_value_answerers(name: &str) -> Vec<&'static str> {
 /// one of Ruby's own classes defines the name. ActiveSupport's additions do not count there: the nil guard calls the
 /// name on whatever arrives, and the emitted runtime does not hold every one of them (`String#squish` is a lowering
 /// that needs the String's type), so `other.try(:squish)` would raise where it answers nil today.
+fn core_classes_of(ty: &Ty) -> Vec<&'static str> {
+    match ty {
+        Ty::Str => vec!["String"],
+        Ty::Sym => vec!["Symbol"],
+        Ty::Int => vec!["Integer"],
+        Ty::Float => vec!["Float"],
+        Ty::Array { .. } | Ty::Tuple { .. } => vec!["Array"],
+        Ty::Hash { .. } | Ty::Record { .. } => vec!["Hash"],
+        Ty::Class { id, .. } if id.0.as_str() == "Numeric" => vec!["Integer", "Float"],
+        _ => Vec::new(),
+    }
+}
+
 fn may_hold_one_of(ty: &Ty, answerers: &[&'static str], unknown: bool) -> bool {
     let is = |class: &str| answerers.contains(&class);
     match ty {
@@ -259,10 +293,15 @@ fn may_hold_one_of(ty: &Ty, answerers: &[&'static str], unknown: bool) -> bool {
         Ty::Hash { .. } | Ty::Record { .. } => is("Hash"),
         Ty::Class { id, .. } => match id.0.as_str() {
             "Object" | "BasicObject" => unknown,
-            "Numeric" => is("Integer") || is("Float"),
+            // Not either one: a Numeric may be the one that does not answer.
+            "Numeric" => is("Integer") && is("Float"),
             class => is(class),
         },
-        Ty::Union { variants } => variants.iter().any(|variant| may_hold_one_of(variant, answerers, unknown)),
+        // Not any variant: the call is made on whichever arrives, so `String | Integer` with `squish` would call it on 7.
+        Ty::Union { variants } => {
+            let mut held = variants.iter().filter(|variant| !matches!(variant, Ty::Nil)).peekable();
+            held.peek().is_some() && held.all(|variant| may_hold_one_of(variant, answerers, unknown))
+        }
         _ => unknown,
     }
 }

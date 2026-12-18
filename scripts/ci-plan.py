@@ -159,6 +159,7 @@ SPINEL_TESTS = [
     "jbuilder_dynamic_partial_spinel",
     "hash_to_query_symbol_keys_spinel",
     "storage_proxy_path_spinel",
+    "attached_url_nil_spinel",
     "app_reopens_runtime_class",
     "filter_block_params_spinel",
     "sidekiq_push",

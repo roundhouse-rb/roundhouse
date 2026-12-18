@@ -8,9 +8,11 @@
 //! route. Here `ActionView::ViewHelpers.image_tag` / `image_path` /
 //! `url_for` take a String — the one shape every target compiles — so
 //! the resolution moves to the call site: the attachment-shaped
-//! argument asks itself (`Attached#url`, `VariantWithRecord#url`, both
-//! in `runtime/ruby/active_storage.rb`) and the helper gets the String
-//! it is typed for. A branch of an `if` in that position is rewritten
+//! argument asks itself (`Attached#route_url`, `VariantWithRecord#url`,
+//! both in `runtime/ruby/active_storage.rb`) and the helper gets the
+//! String it is typed for. The proxy's reader is `route_url`, not
+//! `url`: Rails' `Attached::One#url` is the attachment's, nil when
+//! nothing is attached, and a URL position needs a String. A branch of an `if` in that position is rewritten
 //! on its own, so campfire's `image_tag @user.avatar.attached? ?
 //! @user.avatar : "default-avatar.svg"` hands `image_tag` a String
 //! either way.
@@ -66,7 +68,8 @@ fn rewrite(e: &mut Expr, attrs: &HashSet<Symbol>) {
     urlize(&mut args[0], attrs);
 }
 
-/// Replace an attachment-shaped expression with `<expr>.url`, looking
+/// Replace an attachment-shaped expression with `<expr>.route_url`
+/// (the `Attached` proxy) or `<expr>.url` (a variant or preview), looking
 /// through the branches of an `if` (the ternary a view writes to pick
 /// between an attachment and a stock asset).
 fn urlize(e: &mut Expr, attrs: &HashSet<Symbol>) {
@@ -81,7 +84,7 @@ fn urlize(e: &mut Expr, attrs: &HashSet<Symbol>) {
             }
         }
         _ => {
-            if is_attachment_shaped(e, attrs) {
+            if let Some(reader) = attachment_url_reader(e, attrs) {
                 let span = e.span;
                 let inner = std::mem::replace(
                     e,
@@ -91,7 +94,7 @@ fn urlize(e: &mut Expr, attrs: &HashSet<Symbol>) {
                     span,
                     ExprNode::Send {
                         recv: Some(inner),
-                        method: Symbol::from("url"),
+                        method: Symbol::from(reader),
                         args: Vec::new(),
                         block: None,
                         parenthesized: false,
@@ -110,22 +113,24 @@ fn urlize(e: &mut Expr, attrs: &HashSet<Symbol>) {
 /// `poster = message.attachment.preview(:poster); url_for(poster)` in
 /// a presentation class is known to hand `url_for` a Preview, which
 /// the name rule (a send, by reader name) cannot see through a local.
-fn is_attachment_shaped(e: &Expr, attrs: &HashSet<Symbol>) -> bool {
+///
+/// Answers the String reader to call: `route_url` on the proxy (its
+/// `url` is nilable, as Rails'), `url` on a variant or preview.
+fn attachment_url_reader(e: &Expr, attrs: &HashSet<Symbol>) -> Option<&'static str> {
     if let Some(crate::ty::Ty::Class { id, .. }) = &e.ty {
-        if matches!(
-            id.0.as_str(),
-            "ActiveStorage::Attached" | "ActiveStorage::VariantWithRecord" | "ActiveStorage::Preview"
-        ) {
-            return true;
+        match id.0.as_str() {
+            "ActiveStorage::Attached" => return Some("route_url"),
+            "ActiveStorage::VariantWithRecord" | "ActiveStorage::Preview" => return Some("url"),
+            _ => {}
         }
     }
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node else {
-        return false;
+        return None;
     };
     if attrs.contains(method) && args.is_empty() {
-        return true;
+        return Some("route_url");
     }
-    VARIANT_METHODS.contains(&method.as_str()) && is_attachment_shaped(recv, attrs)
+    (VARIANT_METHODS.contains(&method.as_str()) && attachment_url_reader(recv, attrs).is_some()).then_some("url")
 }
 
 #[cfg(test)]
@@ -169,10 +174,10 @@ mod tests {
     }
 
     #[test]
-    fn reader_in_image_tag_asks_for_its_url() {
+    fn reader_in_image_tag_asks_for_its_route_url() {
         let mut e = send(None, "image_tag", vec![send(Some(var("user")), "avatar", vec![])]);
         rewrite(&mut e, &attrs());
-        assert_eq!(first_arg_method(&e), "url");
+        assert_eq!(first_arg_method(&e), "route_url");
     }
 
     #[test]
@@ -202,7 +207,7 @@ mod tests {
         rewrite(&mut e, &attrs());
         let ExprNode::Send { args, .. } = &*e.node else { panic!() };
         let ExprNode::If { then_branch, else_branch, .. } = &*args[0].node else { panic!() };
-        assert!(matches!(&*then_branch.node, ExprNode::Send { method, .. } if method.as_str() == "url"));
+        assert!(matches!(&*then_branch.node, ExprNode::Send { method, .. } if method.as_str() == "route_url"));
         assert!(matches!(&*else_branch.node, ExprNode::Lit { .. }));
     }
 

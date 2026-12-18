@@ -452,3 +452,32 @@ fn an_every_object_method_the_emitted_ruby_lacks_stays_narrowed() {
     assert!(src.contains("other.duplicable? if other.is_a?(Stack)"), "{src}");
     assert!(src.contains("n.duplicable? if n.is_a?(Stack)"), "{src}");
 }
+
+/// A receiver that may be one of two core values keeps the nil guard only if both answer: `String | Integer` with
+/// `squish` would otherwise call it on the Integer, where Rails answers nil.
+#[test]
+fn a_union_of_core_values_keeps_the_nil_guard_only_if_every_variant_answers() {
+    let src = probe("    x = other ? \"a b\" : 7\n    x.try(:squish)\n");
+    assert!(!src.contains("x && x.squish"), "an Integer answers no `squish`:\n{src}");
+    assert!(src.contains("x.squish if x.is_a?(Stack)"), "{src}");
+}
+
+/// ...and the core variants that do answer are tested beside the app's definers: an Array in `Array | Integer` still
+/// pushes, where the app-only narrowing answered nil for it.
+#[test]
+fn a_union_tests_its_answering_core_variant_beside_the_app_definers() {
+    let src = probe("    x = other ? [1] : 7\n    x.try(:push, 2)\n");
+    assert!(src.contains("x.is_a?(Array)") && src.contains("x.is_a?(Stack)"), "{src}");
+}
+
+/// Past the arm bound the core arms still go in: with three app definers of `push` and an Array variant, the nil
+/// guard the bound fell back to would call `push` on the Integer.
+#[test]
+fn a_union_core_arm_is_kept_past_the_arm_bound() {
+    let extra = "class Pile\n  def push(x)\n    x\n  end\nend\n\nclass Heap\n  def push(x)\n    x\n  end\nend\n";
+    let stack = "class Stack\n  def push(x)\n    x\n  end\nend\n";
+    let user = "class User < ApplicationRecord\n  def probe(other)\n    x = other ? [1] : 7\n    x.try(:push, 2)\n  end\nend\n";
+    let src = emit(&[("app/models/stack.rb", stack), ("app/models/extra.rb", extra), ("app/models/user.rb", user)]);
+    assert!(!src.contains("x && x.push(2)"), "{src}");
+    assert!(src.contains("x.is_a?(Array)"), "{src}");
+}

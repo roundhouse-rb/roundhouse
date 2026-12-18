@@ -43,4 +43,31 @@ class ActiveStorageAttachedTest < Minitest::Test
     attached._preload_row(0, nil)
     assert_nil attached.download
   end
+
+  # `url` is delegated with `allow_nil: true` too: nil, not "", when
+  # nothing is attached. `route_url` is the String a URL position
+  # (`image_tag`, `url_for`) is lowered to.
+  def test_url_is_nil_when_nothing_is_attached
+    attached = proxy
+    attached._preload_row(0, nil)
+    assert_nil attached.url
+    assert_equal "", attached.route_url
+  end
+
+  def test_url_and_route_url_are_the_blobs_route_when_attached
+    blob = ActiveStorage::Blob.new(7, "abc123", "a.txt", "text/plain", 5,
+                                   ActiveStorage::BlobMetadata.parse(""))
+    attached = proxy
+    attached._preload_row(3, blob)
+    assert_equal blob.redirect_url(""), attached.url
+    assert_equal blob.redirect_url(""), attached.route_url
+  end
+
+  # A Blob reached by a reader's name answers `route_url` too: Rails'
+  # `image_tag(blob)` is the blob's redirect route.
+  def test_blob_route_url_is_its_redirect_route
+    blob = ActiveStorage::Blob.new(7, "abc123", "a.txt", "text/plain", 5,
+                                   ActiveStorage::BlobMetadata.parse(""))
+    assert_equal blob.redirect_url(""), blob.route_url
+  end
 end

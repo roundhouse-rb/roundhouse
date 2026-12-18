@@ -398,10 +398,34 @@ end
 }
 
 #[test]
-fn an_only_option_that_is_a_string_is_refused() {
-    assert_refused(
+fn an_only_option_that_is_a_string_is_lowered_and_a_dynamic_only_is_refused() {
+    let (app, gaps) = build(
         r#"class WidgetsController < ApplicationController
   around_action(only: 'index') do |_controller, block|
+    block.call
+  end
+
+  def index
+  end
+end
+"#,
+    );
+    assert!(!has_gap(&gaps, "around_action"), "{gaps:?}");
+    let around_only: Vec<Vec<&str>> = widgets_controller(&app)
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ControllerBodyItem::Filter { filter, .. } if filter.kind == FilterKind::Around => {
+                Some(filter.only.iter().map(|s| s.as_str()).collect())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(around_only, vec![vec!["index"]]);
+
+    assert_refused(
+        r#"class WidgetsController < ApplicationController
+  around_action(only: dynamic_actions) do |_controller, block|
     block.call
   end
 

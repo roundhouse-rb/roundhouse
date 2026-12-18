@@ -383,22 +383,47 @@ class ViewHelpersTest < Minitest::Test
     assert_includes out, %(href="mailto:me@example.com?subject=My%20Subject")
   end
 
+  # ActionView 8.1.4's markup for the same call: the form's `class`, `method`, `action` in that order, the default
+  # form class `button_to`, and both hidden inputs closed with ` />`, the token after the button.
   def test_button_to_emits_form_with_method_input
     out = ViewHelpers.button_to("Delete", "/articles/42", method: :delete)
-    assert_includes out, %(action="/articles/42")
-    assert_includes out, %(<input type="hidden" name="_method" value="delete">)
-    assert_includes out, %(<button type="submit")
-    assert_includes out, ">Delete</button>"
-    # Default form class is `button_to` (Rails' convention) when the
-    # caller doesn't pass `form_class:`. CSRF authenticity_token input
-    # also lands inside the form (after the button).
-    assert_includes out, %(class="button_to")
-    assert_includes out, %(<input type="hidden" name="authenticity_token" value="">)
+    assert_equal %(<form class="button_to" method="post" action="/articles/42">) +
+                 %(<input type="hidden" name="_method" value="delete" />) +
+                 %(<button type="submit">Delete</button>) +
+                 %(<input type="hidden" name="authenticity_token" value="" /></form>), out
+  end
+
+  # The form's class and action are attribute values, escaped as Rails escapes them.
+  def test_button_to_escapes_its_form_class_and_action
+    assert_includes ViewHelpers.button_to("x", "/a?b=1&c=2", form_class: %(x"y)),
+                    %(<form class="x&quot;y" method="post" action="/a?b=1&amp;c=2">)
+  end
+
+  # Its label is text, escaped once; `button_to_raw` takes one already escaped.
+  def test_button_to_escapes_its_label_and_button_to_raw_does_not
+    assert_includes ViewHelpers.button_to("<Go>", "/x"), %(<button type="submit">&lt;Go&gt;</button>)
+    assert_includes ViewHelpers.button_to_raw("&lt;Go&gt;", "/x"), %(<button type="submit">&lt;Go&gt;</button>)
+  end
+
+  # The block spelling with computed options (`lower::tag_builder`): the same form around the captured markup.
+  def test_button_to_html_writes_the_form_as_button_to
+    out = ViewHelpers.button_to_html("/x", "<b>x</b>", method: :delete, form_class: "inline-form")
+    assert_equal %(<form class="inline-form" method="post" action="/x">) +
+                 %(<input type="hidden" name="_method" value="delete" />) +
+                 %(<button type="submit"><b>x</b></button>) +
+                 %(<input type="hidden" name="authenticity_token" value="" /></form>), out
   end
 
   def test_button_to_post_method_omits_hidden_input
     out = ViewHelpers.button_to("Submit", "/articles", method: :post)
     refute_includes out, "_method"
+  end
+
+  # Rails' GET form: `method="get"`, neither a method override nor the token, as `button_to_html` and the lowering
+  # write it.
+  def test_button_to_get_is_a_get_form_without_the_token
+    assert_equal %(<form class="button_to" method="get" action="/"><button type="submit">Skip</button></form>),
+                 ViewHelpers.button_to("Skip", "/", method: :get)
   end
 
   def test_button_to_custom_form_class
@@ -468,16 +493,21 @@ class ViewHelpersTest < Minitest::Test
 
   def test_csrf_token_hidden_input
     out = ViewHelpers.csrf_token_hidden_input
-    assert_equal %(<input type="hidden" name="authenticity_token" value="">), out
+    assert_equal %(<input type="hidden" name="authenticity_token" value="" />), out
+  end
+
+  def test_csrf_token_hidden_input_for_a_form
+    out = ViewHelpers.csrf_token_hidden_input_for("/x", "post")
+    assert_equal %(<input type="hidden" name="authenticity_token" value="" />), out
   end
 
   def test_method_override_input_emits_for_patch
     out = ViewHelpers.method_override_input(:patch)
-    assert_equal %(<input type="hidden" name="_method" value="patch">), out
+    assert_equal %(<input type="hidden" name="_method" value="patch" />), out
   end
 
   def test_method_override_input_emits_for_delete
-    assert_equal %(<input type="hidden" name="_method" value="delete">),
+    assert_equal %(<input type="hidden" name="_method" value="delete" />),
                  ViewHelpers.method_override_input(:delete)
   end
 

@@ -1230,6 +1230,17 @@ ActionController::Base.perform_caching = false
 # log directly and skip schema statements.
 
 module ActiveRecord
+  # Rails caches the fixture rows it inserted so a test that wrote
+  # without a transaction around it (`use_transactional_tests = false`)
+  # calls `reset_cache` to have the next test insert them again. This
+  # harness empties every table and inserts the fixtures before each
+  # test, cached or not, so there is nothing to drop.
+  class FixtureSet
+    def self.reset_cache
+      nil
+    end
+  end
+
   module Assertions
     module QueryAssertions
       # Statements the block issued. Schema introspection is left out,

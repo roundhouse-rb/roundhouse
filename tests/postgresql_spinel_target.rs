@@ -118,7 +118,7 @@ fn an_insert_into_a_keyless_table_reads_no_key_on_postgresql() {
         let (emitted, errors) = keyless(POSTGRESQL_DATABASE_YML).emit(target);
         assert!(errors.is_empty(), "{target:?}: {errors:#?}");
         let body = insert(&read(&emitted, "app/models/star.rb"));
-        assert!(body.contains("INSERT INTO stars") && !body.contains("last_insert_rowid"), "{target:?}:\n{body}");
+        assert!(body.contains(r#"INSERT INTO \"stars\""#) && !body.contains("last_insert_rowid"), "{target:?}:\n{body}");
         // A keyed table still reads its key back.
         assert!(insert(&read(&emitted, "app/models/article.rb")).contains("last_insert_rowid"), "{target:?}");
     }

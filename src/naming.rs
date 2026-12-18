@@ -624,6 +624,13 @@ pub fn habtm_join_table(owner_class: &str, target_plural_sym: &str) -> String {
 /// quoted, with embedded quotes doubled. Qualification is composed by the
 /// caller from separate identifiers: `legacy.entries` here is one name,
 /// not a schema/table pair. Values and SQL expressions must not use this.
+/// `name` as a double-quoted SQL identifier, quoted whatever it is, as
+/// Rails quotes the table and columns of the statements it writes
+/// (`INSERT INTO "bids" ("auction_id")`).
+pub fn quoted_sql_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 pub fn sql_ident(name: &str) -> String {
     let mut chars = name.chars();
     let bare = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')

@@ -20,6 +20,12 @@ module FixtureLoader
   def self.load_all!: () -> void
 end
 
+module ActiveRecord
+  class FixtureSet
+    def self.reset_cache: () -> nil
+  end
+end
+
 # Dom primitive surface — the cross-target contract `assert_select`
 # lowers to (mirrored by the per-target test runtimes: TS `Dom`,
 # Python `Dom`, Rust `dom_*`, Elixir `Dom`, …). `parse` yields an

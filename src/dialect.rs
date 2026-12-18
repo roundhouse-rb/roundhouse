@@ -168,6 +168,12 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_class_macros: Vec<crate::span::Span>,
 
+    /// Spans of `encrypts` calls in `body` that `lower::encrypts::stamp_declined_encrypts`
+    /// declined because the model inherits/extends an app-defined `encrypts` or because a
+    /// named column is missing from the table or has an unsupported column type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declined_encrypts: Vec<crate::span::Span>,
+
     /// The catalog entries this model's messages can reach, its i18n
     /// scope and lookup keys; stamped by `i18n::stamp_models`. Default
     /// (no app locale) answers Rails' own English.
@@ -1665,6 +1671,33 @@ pub struct Controller {
     /// controller sets one (`ingest::controller_csp`). `process_action` then writes the header after the chain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub csp_header: bool,
+    /// Enclosing lexical module/class nesting from source (`Module.nesting`,
+    /// innermost enclosing namespace first, excluding the controller itself).
+    /// Preserved separately from `name` because `class Admin::WidgetsController`
+    /// and `module Admin; class WidgetsController` have different constant
+    /// lookup rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enclosing_nesting: Vec<String>,
+    /// Source-ordered constant invalidation barriers captured during Prism
+    /// ingest for statements not kept as `ControllerBodyItem::Unknown` (such as
+    /// nested `module`/`class` bodies), replayed by IR passes walking `body`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_const_barriers: Vec<ScopeConstBarrier>,
+}
+
+/// Side-channel constant invalidations from a controller statement that does
+/// not appear as `ControllerBodyItem::Unknown` in `Controller.body`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScopeConstBarrier {
+    pub span: Span,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_names: Vec<Symbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<Symbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mutated: Vec<Symbol>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_all: bool,
 }
 
 /// An empty-bodied class beside a controller (`class X < Parent; end`).
@@ -2603,6 +2636,15 @@ pub struct TestModule {
     /// import-stripper, so the field is informational only there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub includes: Vec<ClassId>,
+    /// `Model.prepend(Hooks)` in the test class body, Hooks a module of
+    /// `inner_classes` (one the body declared, or the one a block
+    /// callback such as `Model.after_create { … }` became), as (model,
+    /// module, statement) in source order. Ruby runs the statement as the
+    /// class body loads, so the model keeps the module for the rest of
+    /// the run. The ruby-family emit writes it after the hoisted modules;
+    /// a target that cannot reopen a model from a test reports it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prepends: Vec<(ClassId, ClassId, Span)>,
     /// Set when the class derives from a base the emitted tests have no
     /// harness for: that base, resolved (or the class itself, for a
     /// reopen of a class already left out). Its body is not read, and

@@ -121,7 +121,7 @@ pub const RENDERS: &[&str] = &[
     "f1:<b>a</b>&lt;c&gt;", "f2:&lt;b...!", "f3:<s>&lt;t&gt;", "f4:<b>a</b>", "f5:&lt;c&gt;",
     "v1:<a href=\"/m\">&lt;m&gt;</a>", "v2:<a href=\"/m\">&lt;m&gt;</a>", "v3:&lt;s&gt;", "v4:&lt;o&gt;",
     "v5:&lt;w&gt;", "v6:&lt;k&gt;", "v7:&lt;x&gt;", "q1:<p>&lt;x&gt;</p>", "q2:<img src=\"/assets/&lt;i&gt;", "q3:<a href=\"mailto:%3Cm%3E\">&lt;m&gt;</a>",
-    "q4:&lt;form action=&quot;/b&quot;", "v16:<a href=\"/d\">&lt;d2&gt;</a>",
+    "q4:&lt;form class=&quot;button_to&quot; method=&quot;post&quot; action=&quot;/b&quot;", "v16:<a href=\"/d\">&lt;d2&gt;</a>",
     "q7:<a href=\"/a\">&lt;a&gt;</a>", "q9:<script src=\"/assets/&lt;js&gt;.js\"></script>",
     "q10:<link rel=\"stylesheet\" href=\"/assets/&lt;css&gt;.css\" />", "q11:&lt;n&gt;",
     "t1:<a a___b_=\"1\" href=\"/u\">t</a>", "t2:<a data-a___b_=\"1\" href=\"/u\">t</a>", "t4:<p a___b_=\"1\">t</p>",

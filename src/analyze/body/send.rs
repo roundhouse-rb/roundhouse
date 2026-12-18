@@ -1802,7 +1802,7 @@ impl<'a> BodyTyper<'a> {
         // arm of an element read's union answers the same surface.
         if let Some(Ty::Class { id, .. }) = recv_ty {
             if id.0.as_str() == "ActionController::Parameters"
-                && method.as_str() != "new"
+                && !matches!(method.as_str(), "new" | "tap")
                 && !self.classes().get(id).is_some_and(|c| {
                     c.instance_methods.contains_key(method) || c.class_methods.contains_key(method)
                 })

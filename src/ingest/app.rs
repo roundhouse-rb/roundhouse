@@ -2603,6 +2603,8 @@ end
     // `config/database.yml`'s `pragmas:`, run on each connection after
     // the Db shim's own (see `database_yml`).
     app.database_pragmas = super::database_yml::database_pragmas(vfs, dir);
+    // Its pool size, the connections a test's threads can hold at once.
+    app.database_pool_sizes = super::database_yml::database_pool_sizes(vfs, dir);
     // Its configurations, resolved at build time; registered as a source
     // so a refusal points into it. Before the source snapshot below.
     let database_yml = dir.join("config/database.yml");
@@ -3892,8 +3894,9 @@ end
     // Representable decorators: expanded into plain methods the same way;
     // survey mode ledgers an unsupported one and keeps going.
     super::representable::lower_representable_decorators(&mut app, &sources)?;
-    // Phlex components: none is lowered yet, so each is refused (survey mode ledgers it).
-    super::phlex::refuse_components(&mut app, &sources)?;
+    // Phlex components: element calls rewritten into buffer appends the
+    // same way; survey mode ledgers an unsupported one and keeps going.
+    super::phlex::lower_components(&mut app, &sources)?;
     // ActiveModel::Serializer classes, the same way; their controllers'
     // `render json: x, serializer: S` sites call the expansion.
     // Before the serializers, so a copy's `each_serializer:` is a constant the array rewrite reads.
@@ -4232,6 +4235,7 @@ end
     app.rake_tasks_source = rake_tasks_source;
     app.rake_task_gaps = rake_task_gaps;
     crate::lower::serialize::stamp_singleton_coders(&mut app);
+    crate::lower::encrypts::stamp_declined_encrypts(&mut app);
     crate::timings::phase("ingest: compact", || app.compact_units());
     Ok(app)
 }
@@ -8663,8 +8667,10 @@ fn report_unrecognized_controller_macros(app: &App) {
                 .map(|s| s.path.clone())
                 .unwrap_or_else(|| controller.name.0.as_str().to_string())
         };
+        let mut scope_consts = super::controller::ScopeConsts::for_controller(controller);
         for item in &controller.body {
             let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+            super::controller::record_expr_scope_const(expr, Some(&controller.name), &mut scope_consts);
             let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
                 continue;
             };
@@ -8709,7 +8715,8 @@ fn report_unrecognized_controller_macros(app: &App) {
                     || (matches!(
                         method.as_str(),
                         "before_action" | "after_action" | "prepend_before_action"
-                    ) && (super::controller::lambda_filter_target(expr).is_some()
+                    ) && (super::controller::lambda_filter_target_with_consts(expr, Some(&controller.name), &scope_consts)
+                        .is_some()
                         || super::controller::next_restructure_refusal(expr)));
                 if claimed {
                     continue;
@@ -8788,7 +8795,7 @@ fn report_unrecognized_controller_macros(app: &App) {
             // recognizer `build_filter_preamble` lowers it with and
             // `build_sourced_filter_chain` seeds its ivars with, so this
             // exclusion is exactly as wide as the support actually is.
-            if super::controller::lambda_filter_target(expr).is_some() {
+            if super::controller::lambda_filter_target_with_consts(expr, Some(&controller.name), &scope_consts).is_some() {
                 continue;
             }
             if is_recognized_wrap_parameters(method.as_str(), args) {
@@ -15135,6 +15142,8 @@ fn synthesize_redirect_controller(
         layout: crate::dialect::LayoutDecl::default(),
         sibling_classes: Vec::new(),
         csp_header: false,
+        enclosing_nesting: Vec::new(),
+        scope_const_barriers: Vec::new(),
     }
 }
 

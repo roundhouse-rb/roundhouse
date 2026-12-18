@@ -3326,11 +3326,13 @@ impl<'a> BodyTyper<'a> {
                 };
                 // `Parameters` is a Hash-shaped bag: what its own class does
                 // not answer (`fetch`, `each`, `map`, `count`, ...) is the
-                // Hash reading, over Symbol -> param value.
+                // Hash reading, over Symbol -> param value. `tap` hands the
+                // receiver back, so it stays the Parameters (a helper ending
+                // in `.tap { }` keeps the class its `as_json` is read on).
                 let mut recv_ty = match recv_ty {
                     Some(Ty::Class { id, .. })
                         if id.0.as_str() == "ActionController::Parameters"
-                            && method.as_str() != "new"
+                            && !matches!(method.as_str(), "new" | "tap")
                             && !self.classes().get(&id).is_some_and(|c|
                                 c.instance_methods.contains_key(method)
                                     || c.class_methods.contains_key(method)) =>
@@ -3906,6 +3908,25 @@ impl<'a> BodyTyper<'a> {
                     && let Some(ty) = hash.ty.as_ref().and_then(|h| crate::analyze::indifferent::reverse_merged(defaults, h))
                 {
                     return ty;
+                }
+                // `<x>.reverse_merge(defaults)`, which ingest swapped to
+                // `defaults.merge(<x>)`, answers `<x>`'s class: a strong-params
+                // chain (`params.require(:r).permit(...)`, gradual here) or a
+                // Parameters stays one, not the Hash a core `Hash#merge` on
+                // the defaults literal makes. Typed as that Hash, `as_json` on
+                // the helper became `ActiveSupport::JSON.jsonable(helper)`
+                // before the params lowering could read it.
+                if expr.decisions & crate::expr::REVERSE_MERGE != 0
+                    && let [hash] = args.as_slice()
+                    && let Some(ty) = hash.ty.as_ref()
+                    && match ty {
+                        Ty::Untyped => matches!(&*hash.node, crate::expr::ExprNode::Send { method, .. }
+                            if matches!(method.as_str(), "permit" | "permit!" | "expect")),
+                        Ty::Class { id, .. } => id.0.as_str() == "ActionController::Parameters",
+                        _ => false,
+                    }
+                {
+                    return ty.clone();
                 }
                 if let (Some(receiver), Some(materialized)) = (recv.as_ref(), self.materialized_associations)
                     && let Some(columns) = super::assoc_pluck::reader_columns(receiver, method, args, block.as_ref(), materialized)

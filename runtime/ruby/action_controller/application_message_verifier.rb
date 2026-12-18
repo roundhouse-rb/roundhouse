@@ -15,11 +15,27 @@ module ActiveSupport
       @secret = secret
     end
 
-    def generate(value, purpose: nil)
+    def generate(value, purpose: nil, expires_in: nil, expires_at: nil)
       json = ActiveSupport::JSON.encode(value)
-      json = "{\"_rails\":{\"data\":" + json + ",\"pur\":" + ActiveSupport::JSON.encode(purpose.to_s) + "}}" unless purpose.nil?
+      exp = if !expires_at.nil?
+              ActionController::MessageVerifier.iso8601_ms(expires_at)
+            elsif !expires_in.nil?
+              ActionController::MessageVerifier.iso8601_ms(::Time.now + expiry_seconds(expires_in))
+            else
+              nil
+            end
+      if !purpose.nil? || !exp.nil?
+        inner = +"\"data\":" + json
+        inner << ",\"exp\":" + ActiveSupport::JSON.encode(exp) unless exp.nil?
+        inner << ",\"pur\":" + ActiveSupport::JSON.encode(purpose.to_s) unless purpose.nil?
+        json = "{\"_rails\":{" + inner + "}}"
+      end
       encoded = Base64.strict_encode64(json)
       encoded + "--" + MessageDigest.hmac_sha1_hex(@secret, encoded)
+    end
+
+    def expiry_seconds(expires_in)
+      expires_in.to_f
     end
 
     def verified(message, purpose: nil)
@@ -41,6 +57,7 @@ module ActiveSupport
         return value
       end
       metadata = value["_rails"]
+      raise InvalidSignature, "invalid metadata" unless metadata.is_a?(Hash)
       expiry = metadata["exp"]
       # The envelope's `exp` is `iso8601(3)` in UTC, whose text order is time order.
       raise InvalidSignature, "expired" if !expiry.nil? && expiry.to_s <= ActionController::MessageVerifier.iso8601_ms(Time.now)

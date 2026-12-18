@@ -1,5 +1,23 @@
 require_relative "tep_server_harness"
+require "securerandom"
 require_relative "../runtime/ruby/action_dispatch/request"
+require_relative "../runtime/ruby/action_dispatch/request_id"
+require_relative "../runtime/spinel/request_hooks"
+
+class ListenerHook < RequestHooks::Hook
+  attr_reader :seen
+  def initialize
+    @seen = []
+  end
+
+  def admit(view)
+    @seen << [view.request_method, view.path, view.listener_transport, view.header("Roundhouse.Listener")]
+    0
+  end
+end
+
+hook = ListenerHook.new
+RequestHooks.register(hook, admission: true)
 
 scaffold = File.readlines(File.expand_path("../runtime/spinel/scaffold/main.rb", __dir__))
 first = scaffold.index { |line| line.strip == "req.req_headers.each do |name, value|" }
@@ -26,6 +44,7 @@ end
 %w[threaded scheduled blocking].each do |server|
   %w[tcp unix tcp unix].each do |transport|
     APP.reset
+    hook.seen.clear
     input = Tep::InputBuffer.new
     body = "roundhouse.listener=unix&puma.socket=unix"
     wire = "POST /?roundhouse.listener=unix HTTP/1.1\r\nHost: localhost\r\n" \
@@ -41,6 +60,8 @@ end
       end
     end
     check("#{server} #{transport} keep-alive marker", APP.transports == [transport, transport], APP.transports.inspect)
+    check("#{server} #{transport} admission sees the socket, independently of the header",
+          hook.seen == [["POST", "/", transport, "unix"], ["GET", "/", transport, ""]], hook.seen.inspect)
   end
 end
 check("parser does not assign transport", Tep::Parser.parse("GET / HTTP/1.0\r\n\r\n").listener_transport == "")

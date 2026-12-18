@@ -145,6 +145,7 @@ pub fn ingest_roda_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestR
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
         refused_class_macros: Vec::new(),
+        declined_encrypts: Vec::new(),
         i18n: Default::default(),
     });
     let models_dir = dir.join("models");
@@ -421,6 +422,8 @@ fn ingest_roda_class(source: &[u8], file: &str, app: &mut App) -> IngestResult<S
         layout: LayoutDecl::Inherit,
         sibling_classes: Vec::new(),
         csp_header: false,
+        enclosing_nesting: Vec::new(),
+        scope_const_barriers: Vec::new(),
     });
 
     let Some(route_call) = route_call else {
@@ -989,6 +992,8 @@ impl<'f> RouteWalker<'f> {
                 layout: LayoutDecl::Inherit,
                 sibling_classes: Vec::new(),
                 csp_header: false,
+                enclosing_nesting: Vec::new(),
+                scope_const_barriers: Vec::new(),
             });
         }
     }

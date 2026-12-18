@@ -301,19 +301,12 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
         }
     }
 
-    for model in &mut app.models {
-        for item in &mut model.body {
-            match item {
-                crate::dialect::ModelBodyItem::Method { method, .. } => {
-                    walk_postorder(&mut method.body, &mut super::sum_symbol::rewrite_node);
-                }
-                crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
-                    walk_postorder(expr, &mut super::sum_symbol::rewrite_node);
-                }
-                _ => {}
-            }
-        }
-    }
+    let sums = super::sum_symbol::SumContext::of(app);
+    super::for_each_sided_hook_body(app, &mut |owner, side, body| {
+        // `self` is a record in a model's instance method.
+        let record = owner.filter(|_| side == Some(crate::dialect::MethodReceiver::Instance));
+        walk_postorder(body, &mut |e| super::sum_symbol::rewrite_node(e, &sums, record));
+    });
 }
 
 /// Controller/library/model-only independent rewrites. Surfaces match

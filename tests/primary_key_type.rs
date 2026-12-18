@@ -174,7 +174,7 @@ fn a_uuid_key_is_minted_when_blank_written_and_answered_by_insert() {
     let Ty::Fn(fn_ty) = &sig else { panic!("not a signature") };
     let FnTy { ret, .. } = &**fn_ty;
     assert_eq!(**ret, Ty::Str, "insert answers the key, not a rowid");
-    assert!(body.contains("INSERT INTO widgets (id, name)"), "the key is a column of the INSERT: {body}");
+    assert!(body.contains("INSERT INTO \\\"widgets\\\" (\\\"id\\\", \\\"name\\\")"), "the key is a column of the INSERT: {body}");
     assert!(body.contains("SecureRandom.uuid"), "a blank uuid is minted: {body}");
     assert!(body.contains("@id == \"\""), "…only when blank: {body}");
     assert!(!body.contains("last_insert_rowid"), "{body}");
@@ -192,7 +192,7 @@ end
     let model = "class Widget < ApplicationRecord\n  self.primary_key = \"identifier\"\nend\n";
     let (app, _) = app(schema, model, SHOW);
     let (_, body) = adapter_method(&app, "_adapter_insert");
-    assert!(body.contains("INSERT INTO widgets (identifier, name)"), "{body}");
+    assert!(body.contains("INSERT INTO \\\"widgets\\\" (\\\"identifier\\\", \\\"name\\\")"), "{body}");
     assert!(!body.contains("SecureRandom"), "a string key is not minted: {body}");
     assert!(body.trim_end().ends_with("@identifier"), "{body}");
     // …and `id` reads the key column, so `record.id` is the key.
@@ -241,7 +241,7 @@ fn an_integer_key_still_comes_back_as_the_rowid() {
     let Ty::Fn(fn_ty) = &sig else { panic!("not a signature") };
     let FnTy { ret, .. } = &**fn_ty;
     assert_eq!(**ret, Ty::Int);
-    assert!(body.contains("INSERT INTO widgets (name)"), "{body}");
+    assert!(body.contains("INSERT INTO \\\"widgets\\\" (\\\"name\\\")"), "{body}");
     assert!(body.contains("last_insert_rowid"), "{body}");
 }
 

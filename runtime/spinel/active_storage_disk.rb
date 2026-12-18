@@ -598,7 +598,7 @@ module ActionView
   module ViewHelpers
     def self.polymorphic_url(record, only_path: false)
       if record.is_a?(ActiveStorage::Attached)
-        record.url
+        record.route_url
       elsif record.is_a?(ActiveStorage::VariantWithRecord)
         record.url
       else

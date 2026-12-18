@@ -221,20 +221,33 @@ pub fn uniqueness_gaps_for_target(app: &App, target: crate::build_target::BuildT
             let crate::dialect::ModelBodyItem::Validation { validation, .. } = item else { continue };
             // The strict lowering queries a plain-scalar comparison itself
             // (`model_to_library::validations`, `Exists` over the columns).
-            let unsupported = validation.rules.iter().any(|r| match r {
-                crate::dialect::ValidationRule::Uniqueness { scope, .. } => table.is_none_or(|table| {
-                    crate::lower::validations::strict_uniqueness_columns(model, table, &validation.attribute, scope).is_none()
-                }),
-                _ => false,
-            });
-            if !unsupported {
+            let mut has_conditions = false;
+            let mut unsupported_schema = false;
+            for r in &validation.rules {
+                if let crate::dialect::ValidationRule::Uniqueness { scope, conditions, .. } = r {
+                    if conditions.is_some() {
+                        has_conditions = true;
+                    }
+                    if table.is_none_or(|table| {
+                        crate::lower::validations::strict_uniqueness_columns(model, table, &validation.attribute, scope).is_none()
+                    }) {
+                        unsupported_schema = true;
+                    }
+                }
+            }
+            if !has_conditions && !unsupported_schema {
                 continue;
             }
+            let detail = if has_conditions && !unsupported_schema {
+                "this target does not lower uniqueness `conditions:` lambdas; Rails scopes the uniqueness check to records matching the condition, whereas this build omits the check"
+            } else {
+                "this target compares a uniqueness query over plain scalar columns of a keyed table only, and one of these is temporal, JSON, a float or decimal, an enum, an array, a polymorphic association or a column the model reads itself, or the table has no key; Rails rejects records this build saves"
+            };
             let mut d = Diagnostic::unsupported(
                 item.span(),
                 Some(crate::ident::Symbol::from(target.as_str())),
                 format!("validates :{}, uniqueness:", validation.attribute.as_str()),
-                "this target compares a uniqueness query over plain scalar columns of a keyed table only, and one of these is temporal, JSON, a float or decimal, an enum, an array, a polymorphic association or a column the model reads itself, or the table has no key; Rails rejects records this build saves",
+                detail,
             );
             d.severity = crate::diagnostic::Severity::Warning;
             out.push(d);

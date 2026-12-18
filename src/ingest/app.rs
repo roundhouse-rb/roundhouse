@@ -4014,7 +4014,7 @@ end
     // the controller that called it directly.
     super::allow_browser::lower_allow_browser(&mut app);
     super::controller_csp::expand(&mut app);
-    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores, &const_resolver.for_sources(&sources), &sources);
+    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores.clone(), &const_resolver.for_sources(&sources), &sources);
     // The concern that wraps the pagy gem's `pagy` in a bounds check.
     super::pagy::lower_pagy(&mut app)?;
     super::invisible_captcha::lower_invisible_captcha(&mut app);
@@ -4056,6 +4056,10 @@ end
     super::class_attribute::expand(&mut app, &concern_class_method_spans, &framework_shadow_scopes);
     super::controller_class_methods::splice(&mut app, &concern_class_method_spans);
     expand_class_body_macros(&mut app)?;
+    // Re-run rate_limit lowering for any `rate_limit(...)` calls produced by expanded controller concern macros.
+    let macro_sources = std::mem::take(&mut app.sources);
+    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores, &splice_resolver, &macro_sources);
+    app.sources = macro_sources;
     // After the splice: a guard constant may live on an ancestor or arrive with a concern.
     super::caches_page::expand(&mut app);
     // After the splice and the macros: a concern's action, or one a macro synthesizes, gates its permit too.
@@ -8958,6 +8962,16 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
         }
     }
 
+    let mut module_constants: HashMap<ClassId, crate::det::HashSet<crate::Symbol>> = HashMap::default();
+    for lc in &app.library_classes {
+        if !lc.constants.is_empty() {
+            let entry = module_constants.entry(lc.name.clone()).or_default();
+            for (cname, _) in &lc.constants {
+                entry.insert(cname.clone());
+            }
+        }
+    }
+
     for controller in &mut app.controllers {
         let includes = &surfaces.controllers[&controller.name].direct_includes;
         if includes.is_empty() {
@@ -9109,6 +9123,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
                 &body,
                 &module,
                 &param_names,
+                &module_constants,
                 &around_block_owner_ident,
                 &mut around_block_seq,
             ) {
@@ -10528,6 +10543,7 @@ fn expand_macro_filters(
     body: &crate::expr::Expr,
     module: &crate::ident::ClassId,
     param_names: &[crate::Symbol],
+    module_constants: &HashMap<ClassId, crate::det::HashSet<crate::Symbol>>,
     owner_ident: &str,
     around_seq: &mut u32,
 ) -> Result<Vec<MacroFilterItem>, MacroExpansionRefusal> {
@@ -10606,6 +10622,11 @@ fn expand_macro_filters(
             };
             &substituted
         };
+        // A conditional filter whose predicate folded to false (`after_action :x if false`)
+        // reduces to `nil` — a no-op statement inside the macro body.
+        if matches!(&*candidate.node, ExprNode::Lit { value: crate::expr::Literal::Nil }) {
+            continue;
+        }
         if let Some(filters) = filter_from_send(candidate, module) {
             out.extend(filters.into_iter().map(MacroFilterItem::Filter));
             seen_filter = true;
@@ -10662,9 +10683,63 @@ fn expand_macro_filters(
             seen_filter = true;
             continue;
         }
+        // `rate_limit(...)` expanded from a concern macro (e.g. `ConnectorBinaryDownload#limit_binary_downloads`):
+        // fold literal string interpolations (`"#{name}_ip"` -> `"sap_ip"`) and qualify bare constants owned by
+        // `module` (`RATE_LIMITED` -> `ConnectorBinaryDownload::RATE_LIMITED`) before handing it to `lower_rate_limit`.
+        if matches!(
+            &*candidate.node,
+            ExprNode::Send { recv: None, method, block: None, .. } if method.as_str() == "rate_limit"
+        ) {
+            let mut expanded_rate_limit = candidate.clone();
+            fold_macro_string_interps(&mut expanded_rate_limit);
+            if let Some(owned) = module_constants.get(module) {
+                qualify_macro_module_consts(&mut expanded_rate_limit, module, owned);
+            }
+            out.push(MacroFilterItem::Block(expanded_rate_limit));
+            seen_filter = true;
+            continue;
+        }
         return Err(MacroExpansionRefusal::NotFilterDsl);
     }
     if out.is_empty() { Err(MacroExpansionRefusal::NotFilterDsl) } else { Ok(out) }
+}
+
+fn fold_macro_string_interps(expr: &mut crate::expr::Expr) {
+    use crate::expr::{ExprNode, InterpPart, Literal};
+    expr.node.for_each_child_mut(&mut fold_macro_string_interps);
+    if let ExprNode::StringInterp { parts } = &*expr.node {
+        let mut out = String::new();
+        for part in parts {
+            match part {
+                InterpPart::Text { value } => out.push_str(value),
+                InterpPart::Expr { expr: inner } => match &*inner.node {
+                    ExprNode::Lit { value: Literal::Str { value } } => out.push_str(value),
+                    ExprNode::Lit { value: Literal::Sym { value } } => out.push_str(value.as_str()),
+                    ExprNode::Lit { value: Literal::Int { value } } => out.push_str(&value.to_string()),
+                    _ => return,
+                },
+            }
+        }
+        *expr.node = ExprNode::Lit { value: Literal::Str { value: out } };
+    }
+}
+
+fn qualify_macro_module_consts(
+    expr: &mut crate::expr::Expr,
+    module: &ClassId,
+    owned: &crate::det::HashSet<crate::Symbol>,
+) {
+    use crate::expr::ExprNode;
+    expr.node.for_each_child_mut(&mut |c| qualify_macro_module_consts(c, module, owned));
+    if let ExprNode::Const { path } = &mut *expr.node
+        && path.len() == 1
+        && owned.contains(&path[0])
+    {
+        let mut qualified: Vec<crate::Symbol> =
+            module.0.as_str().split("::").map(crate::Symbol::from).collect();
+        qualified.push(path[0].clone());
+        *path = qualified;
+    }
 }
 
 /// Replace every `Var` read in `expr` naming one of `by_name`'s locals,

@@ -11194,6 +11194,9 @@ fn emit_library_class_decl_inner(
                     nested.borrow_mut().write_include(s, depth, lc, include);
                 }
                 writeln!(s, "{body_pad}{} = {rendered} do", cname.as_str()).unwrap();
+                for (fc_name, fc_val) in &factory.constants {
+                    writeln!(s, "{body_pad}  const_set(:{}, {})", fc_name.as_str(), super::emit_expr(fc_val)).unwrap();
+                }
                 // Each `include A, B` as one call, among the methods where the block wrote it: Ruby includes a call's
                 // arguments last first, and an `included` hook may read a method defined above it.
                 let mut groups: Vec<(u32, Vec<&str>)> = Vec::new();

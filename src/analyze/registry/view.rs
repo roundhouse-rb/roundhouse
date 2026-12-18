@@ -225,6 +225,10 @@ pub(in crate::analyze) fn register(
     for m in ["notice", "alert"] {
         action_view.instance_methods.insert(Symbol::from(m), Ty::Str);
     }
+    action_view.instance_methods.entry(Symbol::from("turbo_frame_request?")).or_insert(Ty::Bool);
+    action_view.instance_methods.entry(Symbol::from("turbo_frame_request_id")).or_insert(
+        Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
+    );
     // `flash` — the FlashHash. Bare `flash` was unmodeled, so
     // `flash[:error]` / `flash.now[:error]` / `flash.each` / `flash.keep`
     // (pervasive in controllers and views) all bottomed out at Var. Type

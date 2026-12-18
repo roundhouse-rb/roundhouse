@@ -14995,7 +14995,11 @@ fn synthesize_rails_health_controller(app: &mut crate::App) {
     let routed = crate::lower::routes::flatten_routes_reachable(app)
         .iter()
         .any(|r| r.controller.0.as_str() == RAILS_HEALTH_CONTROLLER);
-    if !routed || app.controllers.iter().any(|c| c.name.0.as_str() == RAILS_HEALTH_CONTROLLER) {
+    let inherited = app
+        .controllers
+        .iter()
+        .any(|c| c.parent.as_ref().is_some_and(|p| p.0.as_str() == RAILS_HEALTH_CONTROLLER));
+    if (!routed && !inherited) || app.controllers.iter().any(|c| c.name.0.as_str() == RAILS_HEALTH_CONTROLLER) {
         return;
     }
     // The JSON arm is Rails' `render json: { status: "up", timestamp:

@@ -474,6 +474,9 @@ module ActiveJob
   # Rails' adapter classes, for the extensions an engine mixes into them at boot (`engine_config::carry_boot_mixin`).
   module QueueAdapters
     class AsyncAdapter
+      def initialize(options = nil)
+        nil
+      end
     end
   end
 
@@ -483,6 +486,18 @@ module ActiveJob
     # literal at compile time (`lower::job_payload`); the drain still
     # runs one FIFO.
     def self.queue_as(name = nil)
+      nil
+    end
+
+    def self.queue_adapter_name
+      Rails.application.active_job_queue_adapter
+    end
+
+    def self.queue_adapter=(value)
+      nil
+    end
+
+    def self.log_arguments=(value)
       nil
     end
 

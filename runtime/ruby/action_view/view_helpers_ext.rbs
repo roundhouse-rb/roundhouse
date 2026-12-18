@@ -14,6 +14,9 @@ module ActionView
     def self.image_url: (String source, ?skip_pipeline: bool) -> String
     def self.request_asset_url: (String path) -> String
     def self.class_names: (*(String | Symbol | Integer | bool | Hash[String | Symbol, untyped] | Array[untyped] | nil) args) -> String
+    def self.token_list: (*(String | Symbol | Integer | bool | Hash[String | Symbol, untyped] | Array[untyped] | nil) args) -> String
+    def self.turbo_frame_request_id: () -> String?
+    def self.turbo_frame_request?: () -> bool
     def self.number_helper_for_template: (Symbol method, Object value, ?Hash[Symbol | String, number_option_value] options) -> String?
     def self.number_with_delimiter: (Object value, ?Hash[Symbol | String, number_option_value] options) -> String?
     def self.sanitize_to_id: (String name) -> String

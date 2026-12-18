@@ -1349,14 +1349,57 @@ fn build_methods(
     // filter falls through to the preamble, which emits them in
     // declaration order.
     //
+    // Actions this controller reaches only through its parent. Rails
+    // dispatches them; the `case` in `synthesize_process_action` has to
+    // carry an arm or they fall off the end and answer 200. Nearest
+    // ancestor wins, and anything this controller defines itself (public
+    // OR private — a private override is still the method Ruby finds)
+    // is not inherited.
+    let own_names: crate::det::HashSet<Symbol> =
+        controller.actions().map(|a| a.name.clone()).collect();
+    // The ROUTES decide, not visibility. "Public" in this IR means
+    // "declared above the `private` marker", and lobsters'
+    // ApplicationController declares `authenticate_user`,
+    // `require_logged_in_user` and a dozen other FILTER TARGETS that
+    // way — gating on visibility put a dispatch arm for every one of
+    // them into 25 controllers. An action is what the router can send
+    // here; anything else is a method that happens to be public.
+    //
+    // `routed` is this controller's routed action names, already
+    // plumbed here for the format dispatch. `None` means the caller had
+    // no route table, and then nothing is inherited — declining is the
+    // previous behavior, and guessing without the router is what put
+    // `when :authenticate_user` in 25 files.
+    let mut inherited: Vec<Symbol> = Vec::new();
+    if let Some(routed) = routed {
+        let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        for ancestor in ancestor_chain(controller, all_controllers).iter().rev() {
+            let (ancestor_pubs, _) = split_public_private_actions(ancestor);
+            for a in ancestor_pubs {
+                if !routed.contains(&a.name)
+                    || own_names.contains(&a.name)
+                    || !seen.insert(a.name.clone())
+                {
+                    continue;
+                }
+                inherited.push(a.name.clone());
+            }
+        }
+    }
+    inherited.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
     // Nor in a controller another controller inherits from: the subclass
     // inherits the action with the filter already spliced in, runs the
     // same filter again from its own chain, and the splice is the parent's
     // target even where the subclass overrides it (#2688).
+    // Nor in a controller that dispatches inherited actions: inlining only
+    // reaches own `publics`, so an inherited action (such as `HealthController
+    // < Rails::HealthController` inheriting `#show`) would miss own filters.
     let has_descendants = all_controllers
         .iter()
         .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
-    let inlining_ordered = own_filter_inlining_is_ordered(controller, &privs) && !has_descendants;
+    let inlining_ordered =
+        own_filter_inlining_is_ordered(controller, &privs) && !has_descendants && inherited.is_empty();
     let own_skipped = own_skipped_before_targets(controller);
     let resolve_own = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
         if let Some(a) = privs
@@ -1431,45 +1474,6 @@ fn build_methods(
         })
         .cloned()
         .collect();
-
-    // Actions this controller reaches only through its parent. Rails
-    // dispatches them; the `case` in `synthesize_process_action` has to
-    // carry an arm or they fall off the end and answer 200. Nearest
-    // ancestor wins, and anything this controller defines itself (public
-    // OR private — a private override is still the method Ruby finds)
-    // is not inherited.
-    let own_names: crate::det::HashSet<Symbol> =
-        controller.actions().map(|a| a.name.clone()).collect();
-    // The ROUTES decide, not visibility. "Public" in this IR means
-    // "declared above the `private` marker", and lobsters'
-    // ApplicationController declares `authenticate_user`,
-    // `require_logged_in_user` and a dozen other FILTER TARGETS that
-    // way — gating on visibility put a dispatch arm for every one of
-    // them into 25 controllers. An action is what the router can send
-    // here; anything else is a method that happens to be public.
-    //
-    // `routed` is this controller's routed action names, already
-    // plumbed here for the format dispatch. `None` means the caller had
-    // no route table, and then nothing is inherited — declining is the
-    // previous behavior, and guessing without the router is what put
-    // `when :authenticate_user` in 25 files.
-    let mut inherited: Vec<Symbol> = Vec::new();
-    if let Some(routed) = routed {
-        let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
-        for ancestor in ancestor_chain(controller, all_controllers).iter().rev() {
-            let (ancestor_pubs, _) = split_public_private_actions(ancestor);
-            for a in ancestor_pubs {
-                if !routed.contains(&a.name)
-                    || own_names.contains(&a.name)
-                    || !seen.insert(a.name.clone())
-                {
-                    continue;
-                }
-                inherited.push(a.name.clone());
-            }
-        }
-    }
-    inherited.sort_by(|a, b| a.as_str().cmp(b.as_str()));
 
     // Routed actions nothing defines: no public method on this
     // controller or an ancestor (a template-only action already has a

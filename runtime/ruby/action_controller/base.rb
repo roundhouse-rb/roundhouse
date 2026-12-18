@@ -1378,6 +1378,18 @@ module ActionController
       "http://"
     end
 
+    # turbo-rails `Turbo::Frames::FrameRequest`: the `Turbo-Frame` header
+    # when a request targets a Turbo Frame, nil outside one. `current.rb`
+    # overrides `turbo_frame_request_id` to read `@request.headers`.
+    def turbo_frame_request_id
+      nil
+    end
+
+    def turbo_frame_request?
+      id = turbo_frame_request_id
+      !id.nil? && !id.strip.empty?
+    end
+
     # A `<x>_url` route helper, which the controller lowerer rewrites to
     # `url_from_path(RouteHelpers.<x>_path(…))`. Rails'
     # `url_options` is the request's host, `optional_port` and protocol

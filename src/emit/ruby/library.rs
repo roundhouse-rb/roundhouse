@@ -4823,6 +4823,10 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             };
             if m.receiver == MethodReceiver::Instance {
                 own_methods.extend(controller_shadows.iter().cloned());
+                if controller_names.contains(&lc.name) {
+                    own_methods.insert(Symbol::from("turbo_frame_request?"));
+                    own_methods.insert(Symbol::from("turbo_frame_request_id"));
+                }
             }
             own_methods.extend(match m.receiver {
                 MethodReceiver::Instance => inherited_instance.iter().cloned(),
@@ -5353,6 +5357,9 @@ fn is_framework_view_helper(name: &str) -> bool {
             | "fragment_name_with_digest"
             | "content_security_policy_nonce"
             | "class_names"
+            | "token_list"
+            | "turbo_frame_request?"
+            | "turbo_frame_request_id"
             | "label_tag"
             | "url_for"
             // `polymorphic_url(record, only_path: true)` — beside

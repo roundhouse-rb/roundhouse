@@ -37,6 +37,24 @@ require_relative "base64"
 
 module GlobalID
   module Locator
+    # Rails' `GlobalID::Locator::UnscopedLocator` base class for custom
+    # locators registered with `GlobalID::Locator.use`.
+    class UnscopedLocator
+      def locate(gid, options = nil)
+        nil
+      end
+
+      def locate_many(gids, options = nil)
+        []
+      end
+    end
+
+    # `GlobalID::Locator.use(app, locator = nil, &block)` — inert registration
+    # hook so initializers installing custom locators boot cleanly.
+    def self.use(app, locator = nil)
+      nil
+    end
+
     # `gid_param` is the urlsafe-base64 form (what a stream name carries);
     # `only` is the model class the caller will accept.
     #

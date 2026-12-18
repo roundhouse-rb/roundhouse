@@ -51,6 +51,12 @@ module ActionController
       r.protocol
     end
 
+    def turbo_frame_request_id
+      r = @request
+      return nil if r.nil?
+      r.headers["Turbo-Frame"]
+    end
+
     def request_for_csrf
       @request
     end

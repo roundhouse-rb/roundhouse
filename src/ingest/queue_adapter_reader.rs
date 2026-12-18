@@ -35,5 +35,17 @@ pub(super) fn synthesize(app: &mut App) {
         crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, lc.includes.len(), crate::span::Span::synthetic());
         lc.includes.push(enqueuing);
         lc.include_spans.push(crate::span::Span::synthetic());
+        if !lc.methods.iter().any(|m| {
+            m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "queue_adapter_name"
+        }) {
+            if let Ok(mut wrapper) = super::library_class::ingest_library_classes(
+                b"class ActiveJob::Base\n  def self.queue_adapter_name\n    super\n  end\nend\n",
+                "<queue_adapter>",
+            ) {
+                if let Some(mut base_wrap) = wrapper.pop() {
+                    lc.methods.append(&mut base_wrap.methods);
+                }
+            }
+        }
     }
 }

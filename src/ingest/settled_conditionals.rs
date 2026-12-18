@@ -24,6 +24,7 @@ pub(super) struct Settler<'r> {
     known: crate::det::HashSet<String>,
     resolver: &'r crate::analyze::ConstResolver,
     class_side: ClassSide,
+    queue_adapter: Option<String>,
 }
 
 impl<'r> Settler<'r> {
@@ -34,7 +35,13 @@ impl<'r> Settler<'r> {
             .map(|c| c.name.0.as_str().to_string())
             .chain(app.models.iter().map(|m| m.name.0.as_str().to_string()))
             .collect();
-        let mut settler = Settler { known, resolver, class_side: ClassSide::of(app) };
+        let reopens_active_job_base = app
+            .library_classes
+            .iter()
+            .any(|c| c.name.0.as_str() == "ActiveJob::Base");
+        let queue_adapter = (!reopens_active_job_base)
+            .then(|| app.queue_adapter.as_deref().unwrap_or("async").to_string());
+        let mut settler = Settler { known, resolver, class_side: ClassSide::of(app), queue_adapter };
         // A class-side method in a conditional's arm answers a later
         // `respond_to?` only once that arm is known to run, and settling
         // one conditional can settle another: until no arm adds a method.
@@ -65,7 +72,14 @@ impl<'r> Settler<'r> {
 
     /// The arm of `record`, in the body of `owner`, that Ruby runs.
     fn arm(&self, owner: &str, record: &ConditionalDefinitions) -> Option<usize> {
-        let here = Here { known: &self.known, resolver: self.resolver, class_side: &self.class_side, owner, span: record.span };
+        let here = Here {
+            known: &self.known,
+            resolver: self.resolver,
+            class_side: &self.class_side,
+            queue_adapter: self.queue_adapter.as_deref(),
+            owner,
+            span: record.span,
+        };
         settled_arm(record, &here)
     }
 
@@ -158,6 +172,7 @@ struct Here<'a> {
     known: &'a crate::det::HashSet<String>,
     resolver: &'a crate::analyze::ConstResolver,
     class_side: &'a ClassSide,
+    queue_adapter: Option<&'a str>,
     owner: &'a str,
     span: crate::span::Span,
 }
@@ -225,8 +240,32 @@ fn settled(cond: &crate::expr::Expr, here: &Here<'_>) -> Option<bool> {
             };
             BUILTIN_ANSWERS.iter().find(|(c, m, _)| *c == class && *m == value.as_str()).map(|(_, _, has)| *has)
         }
+        // `ActiveJob::Base.queue_adapter_name == "async"` (or `!=`): settled against the app's configured adapter.
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if matches!(method.as_str(), "==" | "!=") && args.len() == 1 && is_active_job_queue_adapter_name(r) =>
+        {
+            let adapter = here.queue_adapter?;
+            let ExprNode::Lit { value: crate::expr::Literal::Str { value } } = &*args[0].node else {
+                return None;
+            };
+            let eq = adapter == value.as_str();
+            Some(if method.as_str() == "==" { eq } else { !eq })
+        }
         _ => None,
     }
+}
+
+fn is_active_job_queue_adapter_name(expr: &crate::expr::Expr) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else {
+        return false;
+    };
+    if method.as_str() != "queue_adapter_name" || !args.is_empty() {
+        return false;
+    }
+    matches!(
+        &*recv.node,
+        ExprNode::Const { path } if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["ActiveJob", "Base"])
+    )
 }
 
 /// What Ruby 3.4+ (and Spinel) answers to `respond_to?` for a builtin's method a gem probes for.

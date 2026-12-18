@@ -108,7 +108,7 @@ pub(crate) use session_keys::app_session_key_types;
 pub(crate) use diagnostic::some_operands_take_it;
 mod const_resolution;
 mod lambda_local;
-pub(crate) use const_resolution::{ConstResolver, ConstResolverTask, definition_index, has_ambiguous_namespace, is_core_value_constant, platform_constant_type};
+pub(crate) use const_resolution::{ConstResolver, ConstResolverTask, definition_index, has_ambiguous_namespace, is_core_runtime_namespace, is_core_value_constant, platform_constant_type};
 pub use const_resolution::DefinitionIndex;
 pub use const_resolution::PreparedConstResolver;
 use const_resolution::ResolvedConstant;
@@ -2490,7 +2490,23 @@ impl<'a> BodyTyper<'a> {
                     None if indexed_source
                         && (generated || expr.decisions & crate::expr::UNINDEXED_SCOPE_CONST_REF != 0) =>
                     {
-                        exact_modeled_class(path)
+                        let ty = exact_modeled_class(path);
+                        if !matches!(ty, Ty::Var { .. }) {
+                            ty
+                        } else {
+                            let name = written_class_id(path);
+                            self.typed_constants
+                                .and_then(|values| {
+                                    values.get(&declaration_id_from_lookup_name(name.0.as_str()))
+                                })
+                                .cloned()
+                                .or_else(|| const_resolution::core_value_constant_type(name.0.as_str()))
+                                .or_else(|| {
+                                    const_resolution::is_core_runtime_namespace(name.0.as_str())
+                                        .then(|| Ty::Class { id: name, args: vec![].into() })
+                                })
+                                .unwrap_or(ty)
+                        }
                     }
                     None if indexed_source => self.mixed_in_constant(path, ctx, expr.decisions).unwrap_or_else(unknown),
                     // Views and generated IR have no Rubydex answer. A

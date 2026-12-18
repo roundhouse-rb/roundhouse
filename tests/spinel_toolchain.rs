@@ -198,6 +198,10 @@ mod service_params_class;
 mod class_configuration;
 #[path = "support/class_body_calls.rs"]
 mod class_body_calls_contract;
+#[path = "support/class_new_self_subclass_factory_app.rs"]
+mod class_new_self_subclass_factory_app;
+#[path = "spinel_toolchain/class_new_self_subclass_factory.rs"]
+mod class_new_self_subclass_factory;
 
 #[test]
 #[ignore = "requires the Spinel toolchain"]

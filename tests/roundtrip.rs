@@ -178,6 +178,8 @@ fn tiny_blog_round_trips() {
         relation_params: Default::default(),
         models: vec![post_model],
         library_classes: vec![],
+        class_method_factory_fallbacks: Vec::new(),
+        class_method_factory_aot_attrs: Vec::new(),
         cable_solid: None,
         native_library_keywords: false,
         partial_rows: false,

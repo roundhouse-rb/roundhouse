@@ -290,6 +290,7 @@ impl EnumConstants {
                     && let Some(call) = node.as_call_node()
                     && call.receiver().is_none_or(|r| r.as_self_node().is_some())
                     && super::super::REFLECTION_METHODS.contains(&constant_id_str(&call.name()).as_ref())
+                    && !super::super::eval_block_is_def_only(&call)
                 {
                     // Outside any body the receiver is `main`, whose
                     // `const_get` reaches every owner, as `Object`'s does;

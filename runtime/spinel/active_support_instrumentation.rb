@@ -45,6 +45,26 @@ module ActiveSupport
       sql_publish(statement, spent, false)
     end
 
+    # `subscribed` as Rails runs it, for every event name: the callback is
+    # a subscriber for the block's duration, on every thread, and hears
+    # each statement as it runs, on the thread that ran it. The shared
+    # definition (runtime/ruby/active_support_notifications.rb) replays
+    # `Db.capture_sql` after the block for `sql.active_record`, because a
+    # strict target's Db publishes nothing; here every Db shim publishes
+    # each statement (`Db.record_query`). The replay ran the callback on
+    # the subscribing thread with every thread's SQL, so a callback that
+    # keeps its own thread's statements (`Thread.current == thread`, as
+    # Rails' own `capture_sql` helpers do) kept another thread's writes.
+    # Last definition wins, here as under CRuby.
+    def self.subscribed(callback, name, monotonic: false)
+      subscriber = subscribe(name, callback, monotonic: monotonic)
+      begin
+        yield
+      ensure
+        unsubscribe(subscriber)
+      end
+    end
+
     # A query-cache hit: Rails publishes it too, `cached: true`, for the lookup's time.
     def self.sql_cached(statement)
       return nil unless @sql_listening

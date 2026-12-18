@@ -41,3 +41,28 @@ puts "params as_json passed (spinel)"
     run.assert_passes();
     assert!(run.stdout.contains("params as_json passed (spinel)"), "{}", run.stdout);
 }
+
+#[path = "support/value_map_inflection_app.rs"]
+mod value_map_inflection_app;
+
+/// `as_json` on the value keeps the params class's value map, so
+/// `probe_params[:kind]` stays a `[]` read. An inflection on it is
+/// grounded as on the record form's reader: before, the raw `.humanize`
+/// raised "undefined method 'humanize' for an instance of String" in the
+/// binary. nil and an Integer raise NoMethodError, as in Rails.
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn an_inflection_on_a_value_map_read_runs_on_spinel() {
+    let run = value_map_inflection_app::app().run_spinel(value_map_inflection_app::SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("value map inflection passed"), "{}", run.stdout);
+}
+
+/// The Spinel run of `params_as_json::an_inflection_argument_runs_before_a_nil_read_fails_on_ruby`.
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn an_inflection_argument_runs_before_a_nil_read_fails_on_spinel() {
+    let run = value_map_inflection_app::app().run_spinel(value_map_inflection_app::ORDER_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("value map argument order passed"), "{}", run.stdout);
+}

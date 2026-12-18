@@ -94,14 +94,14 @@ module ActionView
       return "" if Thread.current[:view_broadcast_rendering] == true
       return "" if ActionController.forgery_switched_off
       return "" if token_fields_omitted?
-      %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token}"#{hidden_autocomplete_attr}>)
+      %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token}"#{hidden_autocomplete_attr} />)
     end
 
     def self.csrf_token_hidden_input_for(action, method)
       return "" if Thread.current[:view_broadcast_rendering] == true
       return "" if ActionController.forgery_switched_off
       return "" if token_fields_omitted?
-      %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token_for(action, method)}"#{hidden_autocomplete_attr}>)
+      %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token_for(action, method)}"#{hidden_autocomplete_attr} />)
     end
 
     def self.token_fields_omitted?

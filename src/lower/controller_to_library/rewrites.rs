@@ -496,6 +496,7 @@ pub(super) fn rewrite_render_to_views(
                     // (expr, content_type-to-tag) — html carries None
                     // (text/html is the runtime default).
                     let mut body: Option<(Expr, Option<&str>)> = None;
+                    let mut body_from_html = false;
                     let mut body_option: Option<Expr> = None;
                     let mut rest: Vec<(Expr, Expr)> = Vec::new();
                     for (k, v) in entries {
@@ -535,11 +536,38 @@ pub(super) fn rewrite_render_to_views(
                             // (every /u visit) and, had it not raised, a
                             // body escaped that Rails leaves alone.
                             "html" => {
+                                body_from_html = true;
                                 let safe = unwrap_html_safe(v);
                                 let expr = safe.unwrap_or_else(|| html_escape_call(v));
                                 body = Some((expr, None))
                             }
-                            "plain" => body = Some((v.clone(), Some("text/plain"))),
+                            "plain" => {
+                                body_from_html = false;
+                                body = Some((v.clone(), Some("text/plain")))
+                            }
+                            "xml" => {
+                                let is_str = matches!(v.ty.as_ref(), Some(Ty::Str))
+                                    || matches!(
+                                        &*v.node,
+                                        ExprNode::Lit { value: Literal::Str { .. } }
+                                            | ExprNode::StringInterp { .. }
+                                    );
+                                if is_str {
+                                    body_from_html = false;
+                                    body = Some((v.clone(), Some("application/xml")));
+                                } else {
+                                    let mut d = crate::lower::residue_diagnostic(
+                                        "controller_render",
+                                        "render_xml_non_string",
+                                        k.span,
+                                        "xml_serializer_not_modelled",
+                                        "`render xml:` with a non-String value is not lowered: XML serialization (`#to_xml`) is not modelled yet".into(),
+                                    );
+                                    d.severity = crate::diagnostic::Severity::Error;
+                                    crate::emit::diagnostics::push(d);
+                                    return None;
+                                }
+                            }
                             // `render body:` sends its value as it is: no
                             // escape and no layout, as `plain:`, under the
                             // response's default type unless the call names
@@ -598,6 +626,20 @@ pub(super) fn rewrite_render_to_views(
                     }
                     let body_option = body_option.filter(|_| !json_given);
                     let body_wins = body_option.is_some();
+                    // Not answered as a string: Rails hands back an html-safe buffer, and no runtime marker carries
+                    // that past a local, so a later `render html:` would escape it again. A winning `body:` is sent instead.
+                    if to_string && body_from_html && !body_wins {
+                        let mut d = crate::lower::residue_diagnostic(
+                            "controller_render",
+                            "render_to_string_html",
+                            e.span,
+                            "html_safe_string_not_modelled",
+                            "`render_to_string html:` is not lowered: its html-safe result has no runtime marker to carry".into(),
+                        );
+                        d.severity = crate::diagnostic::Severity::Error;
+                        crate::emit::diagnostics::push(d);
+                        return None;
+                    }
                     if let Some(v) = body_option {
                         // The modes it wins over are not sent either, but
                         // their values are evaluated: one that is not a
@@ -697,7 +739,9 @@ pub(super) fn rewrite_render_to_views(
                         let Some((body_expr, tagged_content_type)) = body else { return None };
                         // `render_to_string(body: x)` is `x`: Rails sends
                         // a body as it is and leaves the response alone.
-                        if to_string && body_wins {
+                        // Not only `body:`: `plain:` and a String `xml:` answer their string the same way, where
+                        // `render(…)` would set the response and hand back nil.
+                        if to_string {
                             // Rails applies `status:` and the other options
                             // to the response even here, which the bare
                             // body does not say: only a body with no other
@@ -1658,8 +1702,15 @@ pub(super) fn rewrite_assoc_through_parent_typed(
         if !inner_args.is_empty() {
             return None;
         }
-        let ExprNode::Ivar { name: parent_name } = &*inner_recv.node else {
-            return None;
+        // The owner is an ivar (`@article.comments`) or, for `build`, a
+        // helper the action calls bare (`current_user.auctions.build`):
+        // the expansion captures the owner once, before the attributes,
+        // so the call runs once as Rails' does. Create/Find/FindBy name
+        // the owner again in their expansion, so they keep to ivars.
+        let parent_name = match &*inner_recv.node {
+            ExprNode::Ivar { name } => name,
+            ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() && matches!(kind, AssocKind::Build) => method,
+            _ => return None,
         };
         // The class and foreign key come from the declaration
         // (`class_name:`, `foreign_key:`) the parent's analyzed class

@@ -96,7 +96,8 @@ pub fn apply_fused_late_rewrites(app: &mut App) {
 /// new children the sequential order never walked. `attribute_aliases`
 /// still runs after this walk for that reason.
 pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool) {
-    let formats = std::mem::take(&mut app.time_formats);
+    let taken = super::time_current::TakenFormats::take(app);
+    let formats = taken.formats();
     let mut gid_models: BTreeSet<Symbol> = BTreeSet::new();
     let mut gid_signed: BTreeSet<Symbol> = BTreeSet::new();
     let materialized = super::assoc_pluck::materialized_assoc_names(app);
@@ -184,7 +185,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool) {
         });
     }
 
-    app.time_formats = formats;
+    taken.restore(app);
     app.global_id_locate_models.extend(gid_models);
     app.global_id_locate_signed_models.extend(gid_signed);
 }
@@ -300,19 +301,12 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
         }
     }
 
-    for model in &mut app.models {
-        for item in &mut model.body {
-            match item {
-                crate::dialect::ModelBodyItem::Method { method, .. } => {
-                    walk_postorder(&mut method.body, &mut super::sum_symbol::rewrite_node);
-                }
-                crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
-                    walk_postorder(expr, &mut super::sum_symbol::rewrite_node);
-                }
-                _ => {}
-            }
-        }
-    }
+    let sums = super::sum_symbol::SumContext::of(app);
+    super::for_each_sided_hook_body(app, &mut |owner, side, body| {
+        // `self` is a record in a model's instance method.
+        let record = owner.filter(|_| side == Some(crate::dialect::MethodReceiver::Instance));
+        walk_postorder(body, &mut |e| super::sum_symbol::rewrite_node(e, &sums, record));
+    });
 }
 
 /// Controller/library/model-only independent rewrites. Surfaces match

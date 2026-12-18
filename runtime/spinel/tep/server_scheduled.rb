@@ -230,6 +230,14 @@ module Tep
           return false
         end
 
+        status = Tep.admission_status(req)
+        if status != 0
+          denied = Response.new
+          denied.set_status(status)
+          Tep::Server::Scheduled.write_response(client, req, denied, false)
+          return false
+        end
+
         unless req.consume_body_via_scheduler(client, input)
           failure = req.body_failure_status
           Tep::Server::Scheduled.send_simple(client, failure, failure == 413 ? "request body too large" : "bad request") if failure != 0

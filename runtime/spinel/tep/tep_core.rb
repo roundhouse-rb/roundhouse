@@ -368,6 +368,11 @@ module Tep
     false
   end
 
+  # Standalone Tep has no hooks. Roundhouse supplies this in request_hooks.rb.
+  def self.admission_status(req)
+    0
+  end
+
   def self.on_booted
     nil
   end

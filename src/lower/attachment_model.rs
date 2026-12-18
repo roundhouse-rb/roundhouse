@@ -117,6 +117,7 @@ pub fn synthesize_attachment_model(app: &mut App) {
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
         refused_class_macros: Vec::new(),
+        declined_encrypts: Vec::new(),
         i18n: Default::default(),
         name: class,
         parent: Some(ClassId(Symbol::from("ApplicationRecord"))),
@@ -217,6 +218,21 @@ pub(crate) fn push_attachment_record_methods(methods: &mut Vec<MethodDef>, model
                 },
             ),
         ]),
+        Some(fn_sig(vec![], Ty::Str)),
+    );
+
+    // def route_url; url; end — the String reader `lower::attached_url`
+    // puts in a URL position. It picks the reader by name, so an
+    // Attachment row whose name matches a `has_one_attached` reader gets
+    // it as well as the `Attached` proxy, whose `url` is nilable.
+    push(
+        methods,
+        model,
+        Symbol::from("route_url"),
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: None, method: Symbol::from("url"), args: vec![], block: None, parenthesized: false },
+        ),
         Some(fn_sig(vec![], Ty::Str)),
     );
 

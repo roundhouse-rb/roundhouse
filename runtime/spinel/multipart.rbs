@@ -1,13 +1,31 @@
 # Typing for runtime/spinel/multipart.rb.
 module ActionDispatch
   module Http
+    class UploadedTempfile
+      @data: String
+      @pos: Integer
+      @closed: bool
+      @path: String
+      attr_reader path: String
+      def initialize: (String data, String original_filename) -> void
+      def read: (?Integer? length) -> String?
+      def size: () -> Integer
+      def rewind: () -> Integer
+      def close: () -> nil
+      def closed?: () -> bool
+      def unlink: () -> nil
+    end
+
     class UploadedFile
       @data: String
       @original_filename: String
       @content_type: String
+      @tempfile: ActionDispatch::Http::UploadedTempfile?
       attr_reader original_filename: String
       attr_reader content_type: String
       def initialize: (String data, String original_filename, String content_type) -> void
+      def tempfile: () -> ActionDispatch::Http::UploadedTempfile
+      def path: () -> String
       def read: () -> String
       def size: () -> Integer
       def to_s: () -> String

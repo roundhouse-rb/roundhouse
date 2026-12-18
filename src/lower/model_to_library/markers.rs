@@ -2612,7 +2612,9 @@ fn push_block_callback(
                 receiver: MethodReceiver::Instance,
                 params: Vec::new(),
                 body: lambda_body,
-                signature: None,
+                // Not left to inference: its value is never read, and a strict target typed it from a tail that
+                // answers nothing (Go returned `Broadcasts_replace(…)`, a func with no value).
+                signature: Some(fn_sig(vec![], Ty::Nil)),
                 effects: EffectSet::default(),
                 enclosing_class: Some(model.name.0.clone()),
                 kind: AccessorKind::Method,

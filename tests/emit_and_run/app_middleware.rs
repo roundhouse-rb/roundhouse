@@ -227,7 +227,8 @@ module Main
 end
 def run(path, listener = "tcp")
   res = Res.new(0, {{}}, +"", +"", false, [], [])
-  OutermostMiddleware.dispatch(Req.new("GET", path, "", "127.0.0.1", "HTTP/1.1", {{}}, "", listener), res)
+  fields = {{ "roundhouse.listener" => "unix" }}
+  OutermostMiddleware.dispatch(Req.new("GET", path, "", "127.0.0.1", "HTTP/1.1", fields, "", listener), res)
   res
 end
 # The gate's own answer replaces the file the static server would send, and carries only its own headers.

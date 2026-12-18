@@ -346,7 +346,7 @@ fn emit_form_inline(
     out.push(emit_open_form_tag_led(&comps, ctx, block_has_file_field(body, form_param_str, ctx), &lead));
 
     // 2. Method override: `<input type="hidden" name="_method"
-    //    value="patch">` for non-get/post methods, empty string
+    //    value="patch" />` for non-get/post methods, empty string
     //    otherwise. Calls the runtime helper with the bound method
     //    local so the conditional evaluates once.
     // 3. CSRF token hidden input, in Rails' position (after _method,
@@ -2026,6 +2026,7 @@ mod tests {
             ivar_locals: Default::default(),
             own_flash: Default::default(),
             held_ivars: Vec::new(),
+            temp_seq: Default::default(),
             ivar_models: Rc::new(
                 ivar_models
                     .iter()

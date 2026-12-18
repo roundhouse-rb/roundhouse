@@ -39,4 +39,31 @@ class CacheStrTest < Minitest::Test
     assert_nil @cache.read_str("views/short")
     assert_nil @cache.read_str("views/short")
   end
+
+  def test_write_if_absent_str_acquires_blocks_releases_and_expires
+    key = "sheets/lock/doc1/0"
+    with_clock(Time.utc(2030, 1, 1, 0, 0, 0)) do |set_time|
+      assert_equal true, @cache.write_if_absent_str(key, "true", 10)
+      assert_equal false, @cache.write_if_absent_str(key, "true", 10)
+      @cache.delete(key)
+      assert_equal true, @cache.write_if_absent_str(key, "true", 1)
+      assert_equal false, @cache.write_if_absent_str(key, "true", 1)
+      set_time.call(Time.utc(2030, 1, 1, 0, 0, 2))
+      assert_equal true, @cache.write_if_absent_str(key, "true", 10)
+    end
+  end
+
+  private
+
+  def with_clock(initial)
+    current = initial
+    Time.singleton_class.alias_method :__cache_test_orig_now, :now
+    Time.define_singleton_method(:now) { current }
+    yield(->(t) { current = t })
+  ensure
+    if Time.singleton_class.method_defined?(:__cache_test_orig_now)
+      Time.singleton_class.alias_method :now, :__cache_test_orig_now
+      Time.singleton_class.remove_method :__cache_test_orig_now
+    end
+  end
 end

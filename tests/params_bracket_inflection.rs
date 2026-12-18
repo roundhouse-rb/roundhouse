@@ -21,15 +21,20 @@ const SCHEMA: &str = "ActiveRecord::Schema.define(version: 1) do\n  \
 /// The emitted `widgets_controller` (Ruby and RBS) for a `label` action
 /// that writes `label_params[:note].<call>` to the record.
 fn controller_for(target: BuildTarget, call: &str) -> String {
+    controller_with(target, call, "")
+}
+
+/// [`controller_for`] with `extra` (more actions) after `label`.
+fn controller_with(target: BuildTarget, call: &str, extra: &str) -> String {
     let controller = format!(
-        "class WidgetsController < ApplicationController\n  def label\n    @widget = Widget.find(params[:id])\n    @widget.update!(note: label_params[:note].{call})\n    render json: {{ note: @widget.note }}\n  end\n\n  private\n\n  def label_params\n    params.require(:label).permit(:note)\n  end\nend\n"
+        "class WidgetsController < ApplicationController\n  def label\n    @widget = Widget.find(params[:id])\n    @widget.update!(note: label_params[:note].{call})\n    render json: {{ note: @widget.note }}\n  end\n{extra}\n  private\n\n  def label_params\n    params.require(:label).permit(:note)\n  end\nend\n"
     );
     let mut tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
     tree.insert(PathBuf::from("db/schema.rb"), SCHEMA.as_bytes().to_vec());
     tree.insert(PathBuf::from("app/models/widget.rb"), b"class Widget < ApplicationRecord\nend\n".to_vec());
     tree.insert(
         PathBuf::from("config/routes.rb"),
-        b"Rails.application.routes.draw do\n  put \"widgets/:id/label\", to: \"widgets#label\"\nend\n".to_vec(),
+        b"Rails.application.routes.draw do\n  put \"widgets/:id/label\", to: \"widgets#label\"\n  post \"widgets/echo\", to: \"widgets#echo\"\n  post \"widgets/has\", to: \"widgets#has\"\nend\n".to_vec(),
     );
     tree.insert(PathBuf::from("app/controllers/widgets_controller.rb"), controller.into_bytes());
     let mut app = ingest_app_from_tree(tree).expect("ingest");
@@ -65,4 +70,32 @@ fn arguments_are_kept_and_other_calls_are_left_alone() {
     assert!(src.contains("ActiveSupport.remove(self.label_params.note, \"_\")"), "{src}");
     let src = controller_for(BuildTarget::Spinel, "upcase");
     assert!(src.contains("self.label_params.note.upcase"), "{src}");
+}
+
+/// A params class that keeps its value map (`as_json`, or a `key?`
+/// lookup, on it) keeps `label_params[:note]` a `[]` read, so an absent
+/// key is nil as in Rails. The inflection is grounded on the read through
+/// the class's String check, which raises on nil or another scalar as
+/// the method does in Rails: the raw `.humanize` raised
+/// `undefined method 'humanize' for an instance of String` on Spinel.
+#[test]
+fn an_inflection_on_a_value_map_read_is_grounded() {
+    let extras = [
+        "\n  def echo\n    render json: label_params.as_json\n  end\n",
+        "\n  def has\n    render json: { has: label_params.key?(:note) }\n  end\n",
+    ];
+    for target in [BuildTarget::Ruby, BuildTarget::Spinel] {
+        for extra in extras {
+            for name in ["humanize", "titleize"] {
+                let src = controller_with(target, name, extra);
+                assert!(
+                    src.contains(&format!(
+                        "ActiveSupport.{name}(LabelParams.__rh_string_receiver(self.label_params[\"note\"], \"{name}\"))"
+                    )),
+                    "{target:?} {name} {extra}:\n{src}"
+                );
+                assert!(!src.contains(&format!("].{name}")), "{target:?} {name} {extra}:\n{src}");
+            }
+        }
+    }
 }

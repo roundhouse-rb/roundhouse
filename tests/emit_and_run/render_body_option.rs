@@ -142,6 +142,38 @@ puts "render_to_string body passed"
     assert!(run.stdout.contains("render_to_string body passed"));
 }
 
+/// `render_to_string` with `plain:` or a String `xml:` answers its string and leaves the response alone, as `body:`
+/// does.
+#[test]
+fn render_to_string_plain_and_xml_answer_their_string() {
+    let run = emit_and_run::real_blog()
+        .edit(
+            "config/routes.rb",
+            "  root \"articles#index\"\n",
+            "  root \"articles#index\"\n  get \"/gadgets/strings\" => \"gadgets#strings\"\n",
+        )
+        .write(
+            "app/controllers/gadgets_controller.rb",
+            r##"class GadgetsController < ApplicationController
+  def strings
+    plain = render_to_string(plain: "p")
+    xml = render_to_string(xml: "<root/>")
+    render plain: "#{plain}|#{xml}", status: 201
+  end
+end
+"##,
+        )
+        .run_ruby(
+            r##"
+status, headers, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/gadgets/strings", "QUERY_STRING" => "", "HTTP_HOST" => "localhost", "rack.input" => StringIO.new(""))
+raise "#{status} #{headers.inspect} #{body.inspect}" unless status == 201 && body.join == "p|<root/>"
+puts "render_to_string strings passed"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("render_to_string strings passed"));
+}
+
 /// A renderer (`json:`) runs before Rails looks at `body:`, so beside it
 /// the JSON is sent, JSONP and its content type included, and `body:` is
 /// ignored (Rails 8.1.4).

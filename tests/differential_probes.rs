@@ -27,18 +27,12 @@ use differential_probes::{Go, Known, Owner, Ruby, Ty, TypeScript, check, known};
 const KNOWN_RUBY: &[Known] = &[
     // Time#to_fs (#2709).
     known(
-        "s:Time.to_fs(i)#*",
-        "a bare Time#to_fs is emitted as is (lower/time_current.rs: every target is said to answer to_s), \
-         and the Ruby runtime has no Time#to_fs: NoMethodError",
-    ),
-    known(
         "s:Time.to_fs(:epoch)(i)#*",
         "to_fs with a format the app does not register is left in source shape (lower/time_current.rs, \
          decline), and the Ruby runtime has no Time#to_fs: NoMethodError, where Rails falls back to to_s",
     ),
     // View helpers called as a model can, through ActionController::Base.helpers, which the
     // emitted Ruby answers with runtime/ruby/action_view (#2712).
-    known("s:h.image_tag(s)#*", "the runtime's image_tag closes the void <img> with `>`, Rails 8.1 with ` />`"),
     known("s:h.tag.span(s)#*", "the runtime's `tag` needs the tag name (`ActionView::ViewHelpers.tag`): no tag builder, ArgumentError"),
     known("s:h.concat(s)#*", "the runtime's concat raises outside a view's buffer, by design (`ActionView::ViewHelpers.concat`)"),
     known(
@@ -215,25 +209,8 @@ fn probes_answer_as_cruby_on_go() {
 /// `load_defaults 8.1` (`differential_probes::VIEW_PRODUCTIONS`).
 const KNOWN_RUBY_VIEW: &[Known] = &[
     known(
-        "html:button_to(s)#*",
-        "the lowered button_to writes <form action method class> (button_to_wrapper_markup) where Rails 8.1 writes \
-         <form class method action>, and the token's hidden <input> (the runtime's csrf_token_hidden_input_for) closes \
-         with `>`, Rails with ` />`",
-    ),
-    known("html:button_to-do(s)#*", "the lowered button_to writes the same form with a block (see html:button_to)"),
-    known(
-        "html:button_to(url)(s)#*",
-        "button_to with a computed label and a URL computed as a String stays a call (a literal URL, or an inert label, \
-         is lowered), and the emitted view module has no button_to: NoMethodError",
-    ),
-    known(
         "html:concat(s)#*",
         "concat inside a capture block raises in the emitted view (\"concat outside capture\"): its views write through io<<",
-    ),
-    known(
-        "html:form_with(s)#*",
-        "the lowered form_with writes the token's hidden <input> through the runtime's csrf_token_hidden_input_for, \
-         closed with `>`, Rails 8.1 with ` />`",
     ),
     known(
         "html:form_with{}(s)#*",
@@ -241,7 +218,6 @@ const KNOWN_RUBY_VIEW: &[Known] = &[
          (\"undefined local variable or method 'f'\")",
     ),
     known("html:tag(s)#*", "tag(name, options) in a view is left as a call, and the emitted view module has no tag: NoMethodError"),
-    known("html:image_tag(s)#*", "the runtime's image_tag closes the void <img> with `>`, Rails 8.1 with ` />` (as s:h.image_tag above)"),
 ];
 
 #[test]

@@ -127,6 +127,14 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         expr.ty = Some(Ty::Time);
         return;
     }
+    if method.as_str() == "change"
+        && matches!(r.ty, Some(Ty::Time))
+        && let Some(parts) = change_time_args(args)
+    {
+        *expr.node = active_support_call("change_time", std::iter::once(r.clone()).chain(parts).collect());
+        expr.ty = Some(Ty::Time);
+        return;
+    }
     if method.as_str() == "to_date" && args.is_empty() {
         *expr.node = active_support_call("date_current", vec![r.clone()]);
         expr.ty = Some(Ty::Date);
@@ -481,6 +489,50 @@ fn change_usec_arg(args: &[Expr]) -> Option<Expr> {
     } else {
         None
     }
+}
+
+/// `change(...)`'s options as `ActiveSupport.change_time`'s positional
+/// arguments (year, month, day, hour, min, sec, usec, nsec), nil for an
+/// option not given. Only a literal options Hash of those keys with
+/// Integer values: `:offset` / `:zone` and a computed Hash keep the call.
+fn change_time_args(args: &[Expr]) -> Option<Vec<Expr>> {
+    const KEYS: [&str; 8] = ["year", "month", "day", "hour", "min", "sec", "usec", "nsec"];
+    let [options] = args else { return None };
+    let ExprNode::Hash { entries, .. } = &*options.node else { return None };
+    if entries.is_empty() {
+        return None;
+    }
+    let mut out: Vec<Option<Expr>> = vec![None; KEYS.len()];
+    // The positional call evaluates the values in slot order. When that is
+    // not the order written, only values whose reading has no effect may
+    // move (`change(sec: shift, min: shift)` must shift for `sec` first).
+    let mut in_order = true;
+    let mut last_slot = 0;
+    for (key, value) in entries {
+        let ExprNode::Lit { value: Literal::Sym { value: name } } = &*key.node else { return None };
+        let slot = KEYS.iter().position(|k| *k == name.as_str())?;
+        if !matches!(value.ty, Some(Ty::Int)) || out[slot].is_some() {
+            return None;
+        }
+        in_order &= slot >= last_slot;
+        last_slot = slot;
+        out[slot] = Some(value.clone());
+    }
+    let effect_free = |e: &Expr| matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. });
+    if !in_order && !entries.iter().all(|(_, value)| effect_free(value)) {
+        return None;
+    }
+    Some(
+        out.into_iter()
+            .map(|v| {
+                v.unwrap_or_else(|| {
+                    let mut nil = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
+                    nil.ty = Some(Ty::Nil);
+                    nil
+                })
+            })
+            .collect(),
+    )
 }
 
 fn active_support_call(method: &str, args: Vec<Expr>) -> ExprNode {

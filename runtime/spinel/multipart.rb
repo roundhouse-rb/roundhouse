@@ -29,8 +29,78 @@
 # Not modeled: nested multipart (`multipart/mixed` inside a part),
 # `Content-Transfer-Encoding`, and RFC 2231 encoded filenames. Rack
 # reads none of the first two for a browser form either.
+require "securerandom"
+
 module ActionDispatch
   module Http
+    # Materialized on-disk backing file returned by `UploadedFile#tempfile`.
+    # Only written when a caller asks for `#tempfile` or `#path` (for example
+    # passing `upload.tempfile.path` into a ZIP reader or external tool).
+    class UploadedTempfile
+      attr_reader :path
+
+      def initialize(data, original_filename)
+        @data = data.dup
+        @pos = 0
+        @closed = false
+        raw_ext = File.extname(original_filename.to_s)
+        prefix = "rh_upload_#{Process.pid}_#{SecureRandom.hex(12)}"
+        max_ext = 255 - prefix.bytesize
+        ext = +""
+        if max_ext > 0
+          raw_ext.each_char do |ch|
+            break if ext.bytesize + ch.bytesize > max_ext
+            ext << ch
+          end
+        end
+        tmp_env = ENV["TMPDIR"]
+        dir = (tmp_env.nil? || tmp_env.empty?) ? "/tmp" : tmp_env
+        @path = File.join(dir, "#{prefix}#{ext}")
+        File.open(@path, "wb", 0o600) { |f| f.write(@data) }
+      end
+
+      def read(length = nil)
+        raise IOError, "closed stream" if @closed
+        if length.nil?
+          out = @data.byteslice(@pos, @data.bytesize - @pos).to_s
+          @pos = @data.bytesize
+          out
+        else
+          return +"" if length == 0
+          return nil if @pos >= @data.bytesize
+          out = @data.byteslice(@pos, length).to_s
+          @pos += out.bytesize
+          out
+        end
+      end
+
+      def size
+        @data.bytesize
+      end
+
+      def rewind
+        raise IOError, "closed stream" if @closed
+        @pos = 0
+        0
+      end
+
+      def close
+        @closed = true
+        nil
+      end
+
+      def closed?
+        @closed
+      end
+
+      def unlink
+        File.delete(@path) if File.exist?(@path)
+        nil
+      rescue StandardError
+        nil
+      end
+    end
+
     # What `fixture_file_upload` hands a test and what a multipart part
     # becomes in production: the name it was uploaded under, its
     # declared type, and its bytes. Data-backed rather than file-backed
@@ -43,10 +113,19 @@ module ActionDispatch
         @data = data
         @original_filename = original_filename
         @content_type = content_type
+        @tempfile = nil
+      end
+
+      def tempfile
+        @tempfile ||= UploadedTempfile.new(@data, @original_filename)
+      end
+
+      def path
+        tempfile.path
       end
 
       def read
-        @data
+        @data.dup
       end
 
       def size

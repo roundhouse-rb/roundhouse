@@ -23,6 +23,7 @@ module Tep
     attr_accessor :json_body_malformed
     attr_accessor :remote_host
     attr_accessor :listener_transport
+    attr_accessor :admission_view
     attr_accessor :body_failure_status
     attr_accessor :ivars
 
@@ -52,6 +53,7 @@ module Tep
       @raw_body     = +""             # same reasoning as req_headers
       @remote_host  = +""
       @listener_transport = ""
+      @admission_view = nil
       @body_failure_status = 0
       @passed       = false          # `pass` flag: skip to the next matching route
       @ivars        = Tep.str_hash   # per-request bag for `@name = ...`

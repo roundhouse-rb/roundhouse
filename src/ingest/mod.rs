@@ -20,6 +20,7 @@ mod alba;
 mod built_send;
 mod conditional_permit;
 mod controller_name_constants;
+mod params_filter_constants;
 pub(crate) mod unreachable_views;
 mod locale_templates;
 mod view_paths;

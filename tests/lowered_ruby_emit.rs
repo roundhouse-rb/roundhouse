@@ -1595,8 +1595,8 @@ fn lowered_article_partial_button_to_record_with_options() {
         "ViewHelpers.button_to runtime call should be retired; got:\n{src}",
     );
     assert!(
-        src.contains("<form action=\\\""),
-        "expected inline <form action=...> wrapper; got:\n{src}",
+        src.contains("<form class=\\\""),
+        "expected inline <form class=... method=... action=...> wrapper; got:\n{src}",
     );
     assert!(
         src.contains("ActionView::ViewHelpers.html_escape(RouteHelpers.article_path(article.id))"),

@@ -27,8 +27,8 @@ class ImageTagSplitControllerTest < ActionDispatch::IntegrationTest
     article = articles(:one)
     get article_url(article)
     assert_response :success
-    assert_includes response.body, %(<div id="avatar"><img aria-hidden="true" alt="Tom &amp; &quot;Jerry&quot; &lt;x&gt;" src="/avatars/#{article.id}.png" width="16" height="24"></div>)
-    assert_includes response.body, %(<div id="marked"><img aria-hidden="true" alt="Tom &amp; &quot;Jerry&quot; &lt;x&gt;" src="/roundhouse-image-tag-src/#{article.id}" width="16" height="24"></div>)
+    assert_includes response.body, %(<div id="avatar"><img aria-hidden="true" alt="Tom &amp; &quot;Jerry&quot; &lt;x&gt;" src="/avatars/#{article.id}.png" width="16" height="24" /></div>)
+    assert_includes response.body, %(<div id="marked"><img aria-hidden="true" alt="Tom &amp; &quot;Jerry&quot; &lt;x&gt;" src="/roundhouse-image-tag-src/#{article.id}" width="16" height="24" /></div>)
     view = File.read(File.expand_path("app/views/articles/show.rb", Dir.pwd))
     assert_equal 2, view.scan("ActionView::ViewHelpers.image_tag_around(").size, view
   end

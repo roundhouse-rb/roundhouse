@@ -571,6 +571,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
         .collect();
 
     let permitted_fields = self::params::permitted_field_tys(&params_specs);
+    let value_map_scalar_fields = self::params::value_map_scalar_fields(&params_specs);
 
     let string_enums = match schema {
         Some(schema) if ruby_read_values => crate::lower::arel::StringEnums::of_models(models, schema),
@@ -638,11 +639,17 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             // `helper[:field].humanize` was an untyped read when the
             // String inflections were grounded; the bracket rewrite just
             // made it `helper.field`, a String. Ground them now, then type
-            // the grounded calls.
-            if bracket_rewritten
-                && crate::lower::string_core_ext::ground_in_place(&mut method.body)
-            {
-                crate::lower::typing::type_method_body(method, &classes, &method_ivars);
+            // the grounded calls. A class that keeps its value map keeps
+            // the `[]` read (nil when the key is absent): an inflection on
+            // it reads it through the class's String check first.
+            let value_map_typed = self::params::guard_value_map_string_receivers_in_place(
+                &mut method.body, &value_map_scalar_fields,
+            );
+            if bracket_rewritten || value_map_typed {
+                let grounded = crate::lower::string_core_ext::ground_in_place(&mut method.body);
+                if grounded || value_map_typed {
+                    crate::lower::typing::type_method_body(method, &classes, &method_ivars);
+                }
             }
         }
         // After every body is typed: a helper's answer is its body's
@@ -2424,7 +2431,11 @@ fn build_filter_preamble(
     let mut prepends: Vec<PreambleStmt> = Vec::new();
     let bodies = chain.iter().map(|c| (*c, false)).chain(std::iter::once((controller, true)));
     for (c, is_own) in bodies {
+        let mut scope_consts = crate::ingest::controller::ScopeConsts::for_controller(c);
         for item in &c.body {
+            if let ControllerBodyItem::Unknown { expr, .. } = item {
+                crate::ingest::controller::record_expr_scope_const(expr, Some(&c.name), &mut scope_consts);
+            }
             match item {
                 ControllerBodyItem::Filter { filter, .. }
                     if matches!(filter.kind, FilterKind::Before) =>
@@ -2486,10 +2497,14 @@ fn build_filter_preamble(
                 // recognizes both the block-attached and the
                 // argument-lambda surface).
                 ControllerBodyItem::Unknown { expr, .. } => {
-                    let Some(target) = crate::ingest::controller::lambda_filter_target(expr)
+                    let Some(target) =
+                        crate::ingest::controller::lambda_filter_target_with_consts(expr, Some(&c.name), &scope_consts)
                     else {
                         continue;
                     };
+                    if target.only_present && target.only.is_empty() {
+                        continue;
+                    }
                     let is_after = target.is_after();
                     let is_prepend = target.is_prepend();
                     let halt_check = can_respond(&target.body);

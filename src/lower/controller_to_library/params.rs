@@ -677,7 +677,7 @@ fn collect_specs_impl(controllers: &[Controller], report: bool) -> ParamsSpecs {
             collect_from_expr(&action.body, &c.name, &mut index, &mut specs, report);
         }
     }
-    assign_class_ids(&mut specs);
+    assign_class_ids(&mut specs, &mixed_in_names(controllers));
     let mut specs = ParamsSpecs { specs, ..Default::default() };
     scan_create_demand(controllers, &mut specs);
     scan_lookup_demand(controllers, &mut specs);
@@ -1338,7 +1338,33 @@ fn warn_nested_keys(resource: &Symbol, nested: &[Symbol], controller: &ClassId, 
 /// controller's name as a prefix: `Accounts::BotsController` →
 /// `AccountsBotsUserParams`. If no controller is named for the resource,
 /// every list is qualified and the model keeps its untyped `update`.
-fn assign_class_ids(specs: &mut [ParamsSpec]) {
+/// The modules the controllers `include` / `extend` / `prepend`, by
+/// their written name: constants the app defines, which a synthesized
+/// params class must not take (auction-rails' `AuctionParams` concern
+/// holds the `auction` form's field list, the name `<Resource>Params`
+/// gives that resource's class). Only mixins: lowering names its own
+/// params classes in action bodies, never in a mixin.
+fn mixed_in_names(controllers: &[Controller]) -> crate::det::HashSet<ClassId> {
+    let mut out = crate::det::HashSet::default();
+    for c in controllers {
+        for item in &c.body {
+            let crate::dialect::ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            if !matches!(method.as_str(), "include" | "extend" | "prepend") {
+                continue;
+            }
+            for arg in args {
+                if let ExprNode::Const { path } = &*arg.node {
+                    let name = path.iter().map(Symbol::as_str).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+                    out.insert(ClassId(Symbol::from(name)));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn assign_class_ids(specs: &mut [ParamsSpec], reserved: &crate::det::HashSet<ClassId>) {
     let mut by_resource: BTreeMap<Symbol, Vec<usize>> = BTreeMap::new();
     for (i, spec) in specs.iter().enumerate() {
         by_resource.entry(spec.resource.clone()).or_default().push(i);
@@ -1367,7 +1393,9 @@ fn assign_class_ids(specs: &mut [ParamsSpec]) {
     // Backstop: one controller declaring two different lists for the
     // same resource would qualify to the same name. Rare enough that a
     // positional suffix is a better answer than another naming rule.
-    let mut taken: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+    // An app's own mixin holds its name, as a second list of one
+    // controller does: the class takes the next suffix.
+    let mut taken: crate::det::HashSet<ClassId> = reserved.clone();
     for spec in specs.iter_mut() {
         if taken.insert(spec.class_id.clone()) {
             continue;
@@ -3773,6 +3801,104 @@ pub(crate) fn permitted_field_tys(
         permitted_fields.insert(spec.class_id.clone(), set);
     }
     permitted_fields
+}
+
+/// The scalar fields of every params class that keeps its value map (a
+/// value lookup, or `as_json` / `to_json`, on it), whose `[]` read
+/// answers the request's value as given, or nil when the request left
+/// it out. [`permitted_field_tys`] leaves these classes out, since a
+/// reader answers `""` for an absent key where Rails answers nil.
+pub(crate) fn value_map_scalar_fields(
+    specs: &ParamsSpecs,
+) -> crate::det::HashMap<ClassId, crate::det::HashSet<String>> {
+    specs.iter()
+        .filter(|spec| spec.value_map())
+        .map(|spec| {
+            let fields = spec.scalar_fields().into_iter()
+                .filter(|f| !spec.file_fields.contains(f))
+                .map(|f| f.as_str().to_string())
+                .collect();
+            (spec.class_id.clone(), fields)
+        })
+        .collect()
+}
+
+/// A String inflection with no argument on a value map's `[]` read of a
+/// scalar field (`widget_params[:status].humanize`) reads it through the class's
+/// `__rh_string_receiver`, a `String`, so the inflection grounds on it
+/// (`ActiveSupport.humanize(WidgetParams.__rh_string_receiver(...))`) as
+/// it does on the record form's typed reader. The value is the request's
+/// as given: a String passes, and nil (the key left out) or another
+/// scalar (an Integer from a JSON body) raises NoMethodError, as the
+/// method called on it does in Rails.
+pub(crate) fn guard_value_map_string_receivers_in_place(
+    expr: &mut Expr,
+    fields: &crate::det::HashMap<ClassId, crate::det::HashSet<String>>,
+) -> bool {
+    if fields.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    guard_value_map_string_receivers(expr, fields, &mut changed);
+    changed
+}
+
+fn guard_value_map_string_receivers(
+    expr: &mut Expr,
+    fields: &crate::det::HashMap<ClassId, crate::det::HashSet<String>>,
+    changed: &mut bool,
+) {
+    expr.node.for_each_child_mut(&mut |child| guard_value_map_string_receivers(child, fields, changed));
+    if !crate::lower::string_core_ext::grounds_on_a_string(expr) {
+        return;
+    }
+    // Only an inflection with no argument: Ruby evaluates the arguments
+    // before calling the method on the receiver, and the check, as the
+    // grounded call's first argument, would run before them. A call
+    // with an argument (`remove(pattern)`) keeps its raw form.
+    let ExprNode::Send { recv: Some(read), method, args, .. } = &mut *expr.node else { return };
+    if !args.is_empty() {
+        return;
+    }
+    let Some(class) = value_map_scalar_read(read, fields) else { return };
+    let span = read.span;
+    let name = with_ty(
+        Expr::new(span, ExprNode::Lit { value: Literal::Str { value: method.as_str().to_string() } }),
+        Ty::Str,
+    );
+    let guarded = with_ty(Expr::new(span, ExprNode::Send {
+        recv: Some(with_ty(
+            Expr::new(span, ExprNode::Const { path: vec![class.0.clone()] }),
+            Ty::Class { id: class.clone(), args: vec![].into() },
+        )),
+        method: Symbol::from("__rh_string_receiver"),
+        args: vec![read.clone(), name],
+        block: None,
+        parenthesized: true,
+    }), Ty::Str);
+    *read = guarded;
+    *changed = true;
+}
+
+/// The value-map class `read` (`widget_params[:status]`) reads a scalar
+/// field of, by a literal key.
+fn value_map_scalar_read(
+    read: &Expr,
+    fields: &crate::det::HashMap<ClassId, crate::det::HashSet<String>>,
+) -> Option<ClassId> {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*read.node else {
+        return None;
+    };
+    if method.as_str() != "[]" || args.len() != 1 {
+        return None;
+    }
+    let Some(Ty::Class { id, .. }) = recv.ty.as_ref() else { return None };
+    let key = match &*args[0].node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_string(),
+        ExprNode::Lit { value: Literal::Str { value } } => value.clone(),
+        _ => return None,
+    };
+    fields.get(id)?.contains(&key).then(|| id.clone())
 }
 
 pub(crate) fn rewrite_typed_bracket_to_field_in_place(

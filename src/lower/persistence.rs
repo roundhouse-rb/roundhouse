@@ -100,7 +100,7 @@ pub fn lower_persistence(model: &Model, app: &App) -> LoweredPersistence {
 
     let insert_cols_list = non_id_columns
         .iter()
-        .map(|c| crate::naming::sql_ident(c.as_str()))
+        .map(|c| crate::naming::quoted_sql_ident(c.as_str()))
         .collect::<Vec<_>>()
         .join(", ");
     let insert_placeholders = (1..=non_id_columns.len())
@@ -110,10 +110,11 @@ pub fn lower_persistence(model: &Model, app: &App) -> LoweredPersistence {
     let insert_sql = if non_id_columns.is_empty() {
         // SQLite's explicit empty-write form lets the database supply its
         // primary key and any generated/default values itself.
-        format!("INSERT INTO {table_name} DEFAULT VALUES")
+        format!("INSERT INTO {} DEFAULT VALUES", crate::naming::quoted_sql_ident(table_name))
     } else {
         format!(
-            "INSERT INTO {table_name} ({insert_cols_list}) VALUES ({insert_placeholders})"
+            "INSERT INTO {} ({insert_cols_list}) VALUES ({insert_placeholders})",
+            crate::naming::quoted_sql_ident(table_name)
         )
     };
 

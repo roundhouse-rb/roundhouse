@@ -5730,7 +5730,7 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
 fn is_view_helper_element(method: &str) -> bool {
     matches!(
         method,
-            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "mail_to" | "image_tag" | "content_tag"
+            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "button_to_raw" | "mail_to" | "image_tag" | "content_tag"
                 | "javascript_include_tag" | "label_tag" | "submit_tag" | "form_tag" | "form_with"
                 // The rest of FormTagHelper — the BUILDER-LESS field
                 // tags, which return an element exactly the way
@@ -6403,14 +6403,15 @@ fn rewrite_helper_calls(
                 None
             } else if let Some(module) = index.get(method) {
                 Some(module.0.as_str().split("::").map(Symbol::from).collect())
-            } else if method.as_str() == "pluralize" && args.len() == 2 {
-                // Count-labeling `pluralize(count, word)` in a helper
-                // body — the same home the view pipeline's classifier
-                // already grounds to (`Inflector.pluralize`, the
-                // spinel-blog convention), NOT a second ViewHelpers
-                // impl. Two-arg form only: the optional plural-word /
-                // locale variants aren't in the runtime's surface, so
-                // they stay verbatim rather than mis-bind arity.
+            } else if method.as_str() == "pluralize"
+                && crate::lower::view::pluralize_call_args_valid(args)
+            {
+                // Count-labeling `pluralize(count, word [, plural])` and
+                // `pluralize(count, word, plural: expr)` in a helper body —
+                // the same home the view pipeline's classifier already grounds
+                // to (`Inflector.pluralize_formatted[_with]`), NOT a second
+                // ViewHelpers impl. Other keyword options like `locale:` stay
+                // verbatim rather than mis-bind arity.
                 Some(vec![Symbol::from("Inflector")])
             } else if is_framework_view_helper(method.as_str()) {
                 Some(view_helpers_path())
@@ -6427,10 +6428,22 @@ fn rewrite_helper_calls(
         let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
         let ExprNode::Send { method, mut args, block, .. } = node else { unreachable!() };
         if path.len() == 1 && path[0].as_str() == "Inflector"
-            && method.as_str() == "pluralize" && args.len() == 2 && !index.contains_key(&method)
+            && method.as_str() == "pluralize"
+            && crate::lower::view::pluralize_call_args_valid(&args)
+            && !index.contains_key(&method)
         {
+            let plural = if args.len() == 3 {
+                let raw = args.pop().unwrap();
+                Some(
+                    crate::lower::view::extract_pluralize_plural_arg(&raw)
+                        .expect("validated above")
+                        .clone(),
+                )
+            } else {
+                None
+            };
             let word = args.pop().unwrap();
-            *expr = crate::lower::view::pluralize_helper_call(args.pop().unwrap(), word);
+            *expr = crate::lower::view::pluralize_helper_call(args.pop().unwrap(), word, plural);
             return;
         }
         // `link_to(37, url)` — Rails stringifies the text arg; the runtime
@@ -7244,7 +7257,7 @@ fn is_url_helpers_chain(e: &Expr) -> bool {
 pub(crate) fn apply_time_current_lowering(lcs: &mut [LibraryClass], app: &App) {
     for lc in lcs.iter_mut() {
         for m in &mut lc.methods {
-            crate::lower::time_current::rewrite_time_current(&mut m.body, &app.time_formats, true);
+            crate::lower::time_current::rewrite_time_current(&mut m.body, &crate::lower::time_current::TimeFormats::of(app), true);
         }
     }
 }
@@ -9441,8 +9454,33 @@ pub(crate) fn apply_constant_rooting(
         .map(|m| m.name.0.as_str().to_string())
         .chain(app.library_classes.iter().map(|c| c.name.0.as_str().to_string()))
         .chain(lcs.iter().map(|c| c.name.0.as_str().to_string()))
+        // …and every namespace the view emit opens on the way to a view
+        // module. `app/views/api/v1/audit/events/` makes the module
+        // `Views::Api::V1::Audit` though no template is named after it,
+        // and inside `Views::Api::V1::Widgets` Ruby's lexical lookup of
+        // `Audit` stops there all the same (#2494).
+        .chain(lcs.iter().flat_map(|c| {
+            let segs: Vec<&str> = c.name.0.as_str().split("::").collect();
+            let view = segs.first() == Some(&"Views");
+            (2..segs.len()).filter(move |_| view).map(move |i| segs[..i].join("::"))
+        }))
         .collect();
     let known = |n: &str| class_names.contains(n);
+    // A top-level path the app defines, counting a namespace it only
+    // opens on the way to a class: `module Audit; module Events; class
+    // Item` gives `Audit::Events` no record of its own, yet a template's
+    // `Audit::Events` means it. Only the view rule below reads this.
+    let app_namespaces: crate::det::HashSet<String> = app
+        .models
+        .iter()
+        .map(|m| m.name.0.as_str())
+        .chain(app.library_classes.iter().map(|c| c.name.0.as_str()))
+        .flat_map(|n| {
+            let segs: Vec<&str> = n.split("::").collect();
+            (1..segs.len()).map(move |i| segs[..i].join("::"))
+        })
+        .collect();
+    let top_level = |n: &str| known(n) || app_namespaces.contains(n);
     for lc in lcs.iter_mut() {
         let name = if matches!(lc.origin, Some(LibraryClassOrigin::DataFactory { .. })) {
             lc.name.0.as_str().rsplit_once("::").unwrap().0
@@ -9479,9 +9517,9 @@ pub(crate) fn apply_constant_rooting(
         // scope, as its body is: `def tag(value = Util.tag)` in a
         // compact `class Gadget::Thing` reads `::Util`.
         for m in &mut lc.methods {
-            root_shadowed_constants(&mut m.body, name, &shadowing, &prefixes, &known);
+            root_shadowed_constants(&mut m.body, name, &shadowing, &prefixes, &known, &top_level);
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
-                root_shadowed_constants(default, name, &shadowing, &prefixes, &known);
+                root_shadowed_constants(default, name, &shadowing, &prefixes, &known, &top_level);
             }
         }
     }
@@ -9493,9 +9531,11 @@ fn root_shadowed_constants(
     shadowing: &[String],
     prefixes: &[String],
     known: &dyn Fn(&str) -> bool,
+    top_level: &dyn Fn(&str) -> bool,
 ) {
-    expr.node
-        .for_each_child_mut(&mut |c| root_shadowed_constants(c, own, shadowing, prefixes, known));
+    expr.node.for_each_child_mut(&mut |c| {
+        root_shadowed_constants(c, own, shadowing, prefixes, known, top_level)
+    });
     let ExprNode::Const { path } = &mut *expr.node else {
         return;
     };
@@ -9549,8 +9589,15 @@ fn root_shadowed_constants(
     // … or an ENCLOSING namespace defines it and the full path under
     // that namespace does not exist, which is the nesting the emit
     // introduced. See the prefix note at the call site.
+    //
+    // A view roots it even when the inner path DOES exist, if the
+    // top-level reading has a target too: `Audit::Events` in a template
+    // means the top-level class, never the `Views::…::Audit::Events`
+    // view module a sibling directory happens to create. A template has
+    // no lexical scope of its own, so the top level always wins there.
     let by_enclosing = prefixes.iter().map(String::as_str).chain(view.then_some(own)).any(|p| {
-        known(&format!("{p}::{}", head.as_str())) && !known(&format!("{p}::{joined}"))
+        known(&format!("{p}::{}", head.as_str()))
+            && (!known(&format!("{p}::{joined}")) || (view && top_level(&joined)))
     });
     if !by_own_segment && !by_enclosing {
         return;

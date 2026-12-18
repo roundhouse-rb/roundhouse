@@ -678,6 +678,7 @@ pub(super) fn ingest_model_with_enum_constants(
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
         refused_class_macros: Vec::new(),
+        declined_encrypts: Vec::new(),
         i18n: Default::default(),
         table: TableRef(Symbol::from(table_name)),
         primary_key,
@@ -2175,43 +2176,56 @@ pub(super) fn expand_enum_decl(
     // `validate: true` (Rails 7.1): `validates_inclusion_of column, in:
     // labels`, and the writer keeps an unknown value for it to reject
     // (`Model::enum_validated`). A stored value that is an Integer can't
-    // hold the unknown String, so that form stays unsupported, as does
-    // `validate:` with options (`allow_nil:`).
+    // hold the unknown String, so that form stays unmodeled, as does
+    // `validate:` with options (`allow_nil:`). Unmodeled, the enum is
+    // still emitted (its readers, predicates, scopes and the plural class
+    // method don't depend on the option) and `validate:` is reported as a
+    // warning, as it was ignored before it was modeled.
+    let unmodeled = |reason: String| {
+        let mut diagnostic = crate::diagnostic::Diagnostic::unsupported(
+            super::util::node_span(&call.as_node(), file),
+            None,
+            "enum `validate:`",
+            reason.clone(),
+        );
+        diagnostic.severity = crate::diagnostic::Severity::Warning;
+        super::prism::push(diagnostic);
+        super::survey::record(&IngestError::Unsupported { file: file.into(), message: reason });
+    };
     let validated = match validate {
         EnumValidate::No => false,
         EnumValidate::Unsupported => {
-            return Err(IngestError::Unsupported {
-                file: file.into(),
-                message: format!("enum :{column}'s `validate:` with options (allow_nil:) is not modeled; only `validate: true` is"),
-            })
+            unmodeled(format!(
+                "enum :{column}'s `validate:` with options (allow_nil:) is not modeled; only `validate: true` is"
+            ));
+            false
         }
         EnumValidate::Yes => {
             let strings = mapping.as_ref().is_some_and(|m| m.iter().all(|(_, v)| matches!(v, Literal::Str { .. })));
             if !strings {
-                return Err(IngestError::Unsupported {
-                    file: file.into(),
-                    message: format!("enum :{column}'s `validate: true` is modeled only for String-valued mappings"),
+                unmodeled(format!("enum :{column}'s `validate: true` is modeled only for String-valued mappings"));
+                false
+            } else {
+                items.push(ModelBodyItem::Validation {
+                    validation: crate::dialect::Validation {
+                        prepend: false,
+                        attribute: Symbol::from(column.as_str()),
+                        // The STORED values: the record holds `"O"` for `open:` in
+                        // `{ open: "O" }`, and a kept unknown is its raw text.
+                        rules: vec![crate::dialect::ValidationRule::Inclusion {
+                            values: mapping.iter().flatten().map(|(_, v)| v.clone()).collect(),
+                            range: None,
+                        }],
+                        if_cond: None,
+                        unless_cond: None,
+                        message: None,
+                    },
+                    leading_comments: Vec::new(),
+                    leading_blank_line: false,
+                    span: Span::synthetic(),
                 });
+                true
             }
-            items.push(ModelBodyItem::Validation {
-                validation: crate::dialect::Validation {
-                    prepend: false,
-                    attribute: Symbol::from(column.as_str()),
-                    // The STORED values: the record holds `"O"` for `open:` in
-                    // `{ open: "O" }`, and a kept unknown is its raw text.
-                    rules: vec![crate::dialect::ValidationRule::Inclusion {
-                        values: mapping.iter().flatten().map(|(_, v)| v.clone()).collect(),
-                        range: None,
-                    }],
-                    if_cond: None,
-                    unless_cond: None,
-                    message: None,
-                },
-                leading_comments: Vec::new(),
-                leading_blank_line: false,
-                span: Span::synthetic(),
-            });
-            true
         }
     };
     Ok(Some(EnumExpansion { column: Symbol::from(column.as_str()), mapping, default, items, validated }))

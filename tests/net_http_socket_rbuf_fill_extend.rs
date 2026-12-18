@@ -715,6 +715,11 @@ end
 
 #[test]
 fn hook_not_returning_the_transport_read_is_rejected() {
+    assert_hook_rejected("super\n    NilMark.mark\n    nil");
+    assert_hook_rejected("got = super\n    got &&= NilMark.mark\n    got");
+}
+
+fn assert_hook_rejected(hook: &str) {
     let (diags, emitted) = lower_and_emit_spinel(vec![
         (
             "config/routes.rb",
@@ -722,7 +727,8 @@ fn hook_not_returning_the_transport_read_is_rejected() {
         ),
         (
             "app/services/nil_hook.rb",
-            r#"
+            &format!(
+                r#"
 require "net/http"
 
 module NilMark
@@ -732,9 +738,7 @@ end
 module NilHook
   private
   def rbuf_fill(...)
-    super
-    NilMark.mark
-    nil
+    {hook}
   end
 end
 
@@ -745,7 +749,8 @@ class NilConn < Net::HTTP
     @socket.extend(NilHook) if @socket
   end
 end
-"#,
+"#
+            ),
         ),
         (
             "app/controllers/pings_controller.rb",

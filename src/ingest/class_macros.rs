@@ -170,7 +170,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             if !macros.contains(method) || recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
                 continue;
             }
-            let mut run = Run { table: &table, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), aliases: Vec::new(), strings: HashMap::default(), owner: model.name.0.clone(), sources, instance_methods: None, cvars: HashMap::default(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: HashSet::default(), class_side_known: false, block_given: false, pending_classes: HashMap::default(), made_classes: Vec::new() };
+            let mut run = Run { table: &table, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), aliases: Vec::new(), strings: HashMap::default(), owner: model.name.0.clone(), sources, instance_methods: None, cvars: HashMap::default(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: HashSet::default(), class_side_known: false, framework_side: None, block_given: false, on_singleton: false, pending_classes: HashMap::default(), made_classes: Vec::new() };
             let result = if block.as_ref().is_some_and(|b| !matches!(&*b.node, ExprNode::Lambda { .. })) {
                 Err("it is passed a block other than a literal one".to_string())
             } else if redefined {
@@ -350,6 +350,15 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 c.parent.as_ref().is_none_or(|p| app.library_classes.iter().any(|o| &o.name == p) || app.models.iter().any(|m| &m.name == p))
             })
         });
+        // Every opening of it, not any: a namespace-only `module Hooky; end` says nothing of the opening with the hook.
+        let plain_program_module = |full: &str| {
+            let mut openings = app.library_classes.iter().filter(|m| m.is_module && m.name.0.as_str() == full).peekable();
+            openings.peek().is_some() && openings.all(|m| {
+                !m.methods.iter().any(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "included")
+                    && !m.unknown_calls.iter().any(|call| matches!(&*call.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "class_methods" | "included" | "extend")))
+                    && !app.library_classes.iter().any(|o| o.name.0.as_str() == format!("{full}::ClassMethods"))
+            })
+        };
         // The class side is known only where every `extend` names a module of the program's, and no included module may
         // add class methods (a hook, a `ClassMethods`, a Concern's `class_methods`): `respond_to?` of another name is false.
         // Nor past a model, whose class side is Rails' as well as the program's.
@@ -357,15 +366,32 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             && !lineage.iter().any(|id| app.models.iter().any(|m| &m.name == id))
             && lineage.iter().flat_map(|id| app.library_classes.iter().filter(move |c| &c.name == id)).all(|c| {
                 extended_modules(c, &module_methods).len() == extend_candidates(c).len()
-                    && c.includes.iter().all(|inc| {
-                        let full = inc.0.as_str().trim_start_matches("::");
-                        app.library_classes.iter().filter(|m| m.is_module && m.name.0.as_str() == full).any(|m| {
-                            !m.methods.iter().any(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "included")
-                                && !m.unknown_calls.iter().any(|call| matches!(&*call.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "class_methods" | "included" | "extend")))
-                                && !app.library_classes.iter().any(|o| o.name.0.as_str() == format!("{full}::ClassMethods"))
-                        })
-                    })
+                    && c.includes.iter().all(|inc| plain_program_module(inc.0.as_str().trim_start_matches("::")))
             });
+        // The class side known as well where an `extend` or `include` names a Rails module of `FRAMEWORK_CLASS_SIDE`
+        // instead of one of the program's: what such a module adds is listed there.
+        let framework_side: Option<HashSet<Symbol>> = (known_root && !lineage.iter().any(|id| app.models.iter().any(|m| &m.name == id)))
+            .then(|| {
+                let mut names: HashSet<Symbol> = HashSet::default();
+                for c in lineage.iter().flat_map(|id| app.library_classes.iter().filter(move |c| &c.name == id)) {
+                    for (candidates, top) in extend_candidates(c) {
+                        if candidates.iter().any(|candidate| module_methods.contains_key(candidate)) {
+                            continue;
+                        }
+                        names.extend(framework_class_side(&candidates[top], false)?.iter().map(|n| Symbol::from(*n)));
+                    }
+                    for inc in &c.includes {
+                        let full = inc.0.as_str().trim_start_matches("::");
+                        if let Some(methods) = framework_class_side(full, true) {
+                            names.extend(methods.iter().map(|n| Symbol::from(*n)));
+                        } else if !plain_program_module(full) {
+                            names.extend(hook_extensions(app, &module_methods, full)?);
+                        }
+                    }
+                }
+                Some(names)
+            })
+            .flatten();
         // Not a private one: `method_defined?` answers public and protected methods only.
         let instance_methods: Option<HashSet<Symbol>> = known_root.then(|| {
             lineage
@@ -385,13 +411,14 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let mut expanded: HashMap<Symbol, usize> = HashMap::default();
         let mut failed: HashSet<Symbol> = HashSet::default();
         let mut replayed_at: HashMap<usize, Vec<Expr>> = HashMap::default();
+        let mut ivar_initializers: Vec<Expr> = Vec::new();
         for (index, expr) in lc.unknown_calls.iter().enumerate() {
             let mut made: Vec<LibraryClass> = Vec::new();
             let ExprNode::Send { recv, method, args, block, .. } = &*expr.node else { continue };
             if !macros.contains(method) || recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
                 continue;
             }
-            let mut run = Run { table: &table, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), aliases: Vec::new(), strings: HashMap::default(), owner: lc.name.0.clone(), sources, instance_methods: instance_methods.as_ref(), cvars: cvars.clone(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: defined.iter().filter(|(_, r)| *r == MethodReceiver::Class).map(|(n, _)| n.clone()).collect(), class_side_known, block_given: false, pending_classes: HashMap::default(), made_classes: Vec::new() };
+            let mut run = Run { table: &table, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), aliases: Vec::new(), strings: HashMap::default(), owner: lc.name.0.clone(), sources, instance_methods: instance_methods.as_ref(), cvars: cvars.clone(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: defined.iter().filter(|(_, r)| *r == MethodReceiver::Class).map(|(n, _)| n.clone()).collect(), class_side_known, framework_side: framework_side.as_ref(), block_given: false, on_singleton: false, pending_classes: HashMap::default(), made_classes: Vec::new() };
             let result = if block.as_ref().is_some_and(|b| !matches!(&*b.node, ExprNode::Lambda { .. })) {
                 Err("it is passed a block other than a literal one".to_string())
             } else if redefined {
@@ -444,13 +471,45 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                     .collect();
                 // A write to the class's own state runs in its body where the call stood; anything else a model's expansion
                 // places in its body is not a plain class's to carry.
-                let replays: Vec<Expr> = run
-                    .out
-                    .iter()
-                    .filter(|st| st.decisions & crate::expr::REPLAYED_CLASS_BODY != 0)
-                    .map(|st| Expr { span: expr.span, ..st.clone() })
-                    .collect();
-                if slots.len() + replays.len() != run.out.len() || !run.aliases.is_empty() || !run.extended.is_empty() || !run.class_attrs.is_empty() {
+                // So is a write through the class's own attribute writer (`self.dirty = true` of active_hash's
+                // `mark_dirty`) or to its own instance variable (`@records = nil`): the macro runs it on the class,
+                // where the call stood.
+                let own_attribute_write = |st: &Expr| {
+                    matches!(&*st.node, ExprNode::Assign { target: LValue::Attr { recv, .. }, .. } if matches!(&*recv.node, ExprNode::SelfRef))
+                        || matches!(&*st.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. })
+                        || matches!(&*st.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                            if matches!(&*r.node, ExprNode::SelfRef) && method.as_str().ends_with('=') && args.len() == 1)
+                };
+                // An `@x = v` write is the class's initializer, which the body writes ahead of the calls at the same
+                // place: only where nothing but attribute writes ran before it, so it keeps the order the macro ran it in
+                // (`@records = nil` ahead of the `insert`s that fill it).
+                let is_ivar_write = |st: &Expr| matches!(&*st.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. });
+                let mut ivar_writes: Vec<Expr> = Vec::new();
+                let mut replays: Vec<Expr> = Vec::new();
+                for st in run.out.iter().filter(|st| st.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 || own_attribute_write(st)) {
+                    if is_ivar_write(st) {
+                        // Nor after a setter the program writes itself: its body may read the variable.
+                        let user_setter = |st: &Expr| match &*st.node {
+                            ExprNode::Assign { target: LValue::Attr { name, .. }, .. } => run.method_def(&Symbol::from(format!("{}=", name.as_str()))).is_some(),
+                            ExprNode::Send { method, .. } => run.method_def(method).is_some(),
+                            _ => false,
+                        };
+                        if replays.iter().any(|before| !own_attribute_write(before) || is_ivar_write(before) || user_setter(before)) {
+                            return Err("it writes the class's instance variable after a call that may read it".to_string());
+                        }
+                    }
+                    // At the call's end, not its start: the body places a captured value's constant at the value,
+                    // inside the call, and a replayed statement (`self.default_attributes[:tier] = ROUNDHOUSE_…_1`)
+                    // reads it.
+                    let at_end = Expr { span: Span { start: expr.span.end, ..expr.span }, ..st.clone() };
+                    if is_ivar_write(st) { ivar_writes.push(at_end) } else { replays.push(at_end) }
+                }
+                let attribute_writes = run.out.iter().filter(|st| own_attribute_write(st)).count();
+                if slots.len() + replays.len() + ivar_writes.len() != run.out.len()
+                    || !run.aliases.is_empty()
+                    || !run.extended.is_empty()
+                    || (!run.class_attrs.is_empty() && attribute_writes == 0)
+                {
                     return Err("it does more than define methods".to_string());
                 }
                 if !run.pending_classes.is_empty() {
@@ -462,9 +521,6 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                         return Err("it makes a class from a block other than the call's".to_string());
                     }
                     made.push(made_class(&lc.name, &name, &base, body.is_some(), expr.span, sources)?);
-                }
-                if !replays.is_empty() {
-                    replayed_at.insert(index, replays);
                 }
                 // A String it `class_eval`s that only defines methods: those `def`s are the class's.
                 for code in std::mem::take(&mut run.evaluated) {
@@ -507,6 +563,10 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                     }
                 }
                 slot_constants.extend(slots);
+                if !replays.is_empty() {
+                    replayed_at.insert(index, replays);
+                }
+                ivar_initializers.extend(ivar_writes);
                 Ok(())
             });
             consumed.insert(index);
@@ -559,6 +619,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)) && !added.iter().any(|a| a.name == m.name && a.receiver == m.receiver));
         lc.methods.extend(added);
         lc.constants.extend(slot_constants);
+        lc.class_ivar_initializers.extend(ivar_initializers);
         let calls = std::mem::take(&mut lc.unknown_calls);
         lc.unknown_calls = calls
             .into_iter()
@@ -1198,6 +1259,59 @@ fn extended_modules(lc: &LibraryClass, module_methods: &HashMap<String, Vec<Meth
 }
 
 /// The modules an `extend` the walk leaves unexpanded may name: their macros stay for it.
+/// The class-side methods a Rails framework module adds when a class extends it (`false`) or includes it (`true`), as
+/// activemodel 8.1 makes them: for `singleton_methods.include?` past such a module, which this program does not define.
+const FRAMEWORK_CLASS_SIDE: &[(&str, bool, &[&str])] = &[
+    ("ActiveModel::Naming", false, &["model_name"]),
+    ("ActiveModel::Naming", true, &[]),
+    ("ActiveModel::Translation", false, &["human_attribute_name", "i18n_scope", "lookup_ancestors", "model_name"]),
+    ("ActiveModel::Translation", true, &[]),
+    ("ActiveModel::Conversion", true, &["_to_partial_path", "param_delimiter", "param_delimiter=", "param_delimiter?"]),
+];
+
+/// The class methods a program module's `included(base)` hook adds when it does nothing but `base.extend(Mod)` of
+/// modules this program defines (active_hash's `Associations`, `Enum`); none known for any other hook.
+fn hook_extensions(app: &App, module_methods: &HashMap<String, Vec<MethodDef>>, full: &str) -> Option<Vec<Symbol>> {
+    let openings: Vec<&LibraryClass> = app.library_classes.iter().filter(|m| m.is_module && m.name.0.as_str() == full).collect();
+    if openings.iter().flat_map(|m| m.unknown_calls.iter()).any(|call| matches!(&*call.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "class_methods" | "included" | "extend"))) {
+        return None;
+    }
+    let mut hooks = openings.iter().flat_map(|m| m.methods.iter()).filter(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "included");
+    let hook = hooks.next_back()?;
+    let [base] = hook.params.as_slice() else { return None };
+    let statements = match &*hook.body.node {
+        ExprNode::Seq { exprs } => exprs.clone(),
+        _ => vec![hook.body.clone()],
+    };
+    let mut names = Vec::new();
+    let mut extended = HashSet::default();
+    for st in &statements {
+        let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*st.node else { return None };
+        let (ExprNode::Var { name, .. }, "extend", [arg]) = (&*r.node, method.as_str(), args.as_slice()) else { return None };
+        let ExprNode::Const { path } = &*arg.node else { return None };
+        if name != &base.name {
+            return None;
+        }
+        let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+        let target = [format!("{full}::{written}"), written].into_iter().find(|c| module_methods.contains_key(c))?;
+        // Not past a module of its own hook: what `extended` adds is not read here.
+        if app.library_classes.iter().any(|m| m.name.0.as_str() == target && m.methods.iter().any(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "extended")) {
+            return None;
+        }
+        names.extend(module_methods[&target].iter().filter(|m| m.visibility != MethodVisibility::Private).map(|m| m.name.clone()));
+        extended.insert(target);
+    }
+    // Not a `ClassMethods` the hook leaves alone: Rails' Concern would extend it.
+    if app.library_classes.iter().any(|o| o.name.0.as_str() == format!("{full}::ClassMethods")) && !extended.contains(&format!("{full}::ClassMethods")) {
+        return None;
+    }
+    Some(names)
+}
+
+fn framework_class_side(name: &str, included: bool) -> Option<&'static [&'static str]> {
+    FRAMEWORK_CLASS_SIDE.iter().find(|(module, via, _)| *module == name.trim_start_matches("::") && *via == included).map(|(_, _, methods)| *methods)
+}
+
 fn unresolved_extends(lc: &LibraryClass, module_methods: &HashMap<String, Vec<MethodDef>>) -> Vec<String> {
     extend_candidates(lc)
         .into_iter()
@@ -1431,8 +1545,12 @@ struct Run<'a> {
     class_defined: HashSet<Symbol>,
     /// Every ancestor of the class is one this program defines, so `respond_to?` of another name is false.
     class_side_known: bool,
+    /// The class side known up to Rails modules of `FRAMEWORK_CLASS_SIDE`: the class methods those add.
+    framework_side: Option<&'a HashSet<Symbol>>,
     /// Whether the call running now was given a block, for `block_given?`.
     block_given: bool,
+    /// Inside `singleton_class.instance_eval`: a `define_method` there defines a class method.
+    on_singleton: bool,
     /// `k = Class.new(Base).tap { it.class_eval(&block) }` not yet named: the base and the block it runs.
     pending_classes: HashMap<Symbol, (Vec<Symbol>, Option<Expr>)>,
     /// What `const_set(name, k)` named: the constant, the base and the call's block, the class's body.
@@ -1708,7 +1826,10 @@ impl Run<'_> {
             ExprNode::Send { recv, method, args, block, .. } if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
                 match method.as_str() {
                     "define_method" | "define_singleton_method" => {
-                        let receiver = if method.as_str() == "define_method" { MethodReceiver::Instance } else { MethodReceiver::Class };
+                        if self.on_singleton && method.as_str() == "define_singleton_method" {
+                            return Err("it defines a method on the singleton class's own singleton".into());
+                        }
+                        let receiver = if method.as_str() == "define_method" && !self.on_singleton { MethodReceiver::Instance } else { MethodReceiver::Class };
                         // `define_method(:label, Mod.instance_method(:label))`: a copy of the app module's method.
                         if let [name, value] = args.as_slice()
                             && block.is_none()
@@ -1897,6 +2018,19 @@ impl Run<'_> {
                         self.declare(declared);
                         Ok(false)
                     }
+                    // `insert new(hash)` (active_hash's `data=`): a call that defines nothing, on what is known only when it
+                    // runs, is that call in the calling class's body, as the macro makes it there.
+                    _ if self.method_def(method).is_some()
+                        && self.target.is_none()
+                        && block.is_none()
+                        && !reaches_definition(method, self.table, 0)
+                        && args.iter().any(|a| self.fold(a, env).is_none()) =>
+                    {
+                        let mut replayed = self.substitute(st, env, &HashSet::default())?;
+                        replayed.decisions |= crate::expr::REPLAYED_CLASS_BODY;
+                        self.out.push(replayed);
+                        Ok(false)
+                    }
                     _ if self.method_def(method).is_some() => {
                         let args: Vec<Expr> = args.clone();
                         // A block forwarded on (`&definition`) is the one this run holds; a literal one is passed as written.
@@ -1924,6 +2058,43 @@ impl Run<'_> {
                     *value = read;
                 }
                 self.declare(assigned);
+                Ok(false)
+            }
+            // `array << key` on a local the run holds as a literal Array: the element joins it.
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if matches!(method.as_str(), "<<" | "push")
+                    && let ExprNode::Var { name, .. } = &*r.node
+                    && let Some(Val::Lit(held)) = env.get(name).cloned()
+                    && let ExprNode::Array { elements, style } = &*held.node =>
+            {
+                if self.shared(name, held.span, env) {
+                    return Err(format!("a `{}` changes an Array another name holds", method.as_str()));
+                }
+                let mut elements = elements.clone();
+                for a in args {
+                    let Some(Val::Lit(v)) = self.fold(a, env) else { return Err(format!("a `{}` adds a value known only when it runs", method.as_str())) };
+                    elements.push(v);
+                }
+                env.insert(name.clone(), Val::Lit(Expr::new(held.span, ExprNode::Array { elements, style: style.clone() })));
+                Ok(false)
+            }
+            // `row.symbolize_keys!` / `stringify_keys!` on a local literal Hash: its keys as Ruby rewrites them.
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if matches!(method.as_str(), "symbolize_keys!" | "stringify_keys!" | "deep_symbolize_keys!")
+                    && args.is_empty()
+                    && let ExprNode::Var { name, .. } = &*r.node
+                    && let Some(Val::Lit(held)) = env.get(name).cloned()
+                    && let ExprNode::Hash { entries, kwargs } = &*held.node =>
+            {
+                let mut changed = false;
+                let rewritten = rewrite_keys(entries, method.as_str() != "stringify_keys!", method.as_str() == "deep_symbolize_keys!", &mut changed)?;
+                if !changed {
+                    return Ok(false);
+                }
+                if self.shared(name, held.span, env) {
+                    return Err(format!("a `{}` changes a Hash another name holds", method.as_str()));
+                }
+                env.insert(name.clone(), Val::Lit(Expr::new(held.span, ExprNode::Hash { entries: rewritten, kwargs: *kwargs })));
                 Ok(false)
             }
             ExprNode::Send { recv: Some(r), method, args, block: None, .. }
@@ -2012,6 +2183,30 @@ impl Run<'_> {
                 self.out.push(statement);
                 Ok(false)
             }
+            // `singleton_class.instance_eval do define_method … end` (active_hash's `the_meta_class`): the methods are the
+            // calling class's own class methods.
+            ExprNode::Send { recv: Some(r), method, args, block: Some(b), .. }
+                if matches!(method.as_str(), "instance_eval" | "class_eval" | "class_exec")
+                    && args.is_empty()
+                    && self.target.is_none()
+                    && self.singleton_of_self(r) =>
+            {
+                let ExprNode::Lambda { params, rest_param: None, body, .. } = &*b.node else {
+                    return Err(format!("a `{}` block takes parameters", method.as_str()));
+                };
+                if !params.is_empty() {
+                    return Err(format!("a `{}` block takes parameters", method.as_str()));
+                }
+                let outer = std::mem::replace(&mut self.on_singleton, true);
+                let (emitted, attrs) = (self.out.len(), self.class_attrs.len());
+                let ran = self.exec(body, env, depth);
+                self.on_singleton = outer;
+                // Not the class's state: Ruby writes it on the singleton class, which the expansion does not model.
+                if self.out.len() != emitted || self.class_attrs.len() != attrs {
+                    return Err("it writes state on the singleton class".into());
+                }
+                ran
+            }
             // `builder_class.instance_eval do define_method … end`: the methods are that class's.
             ExprNode::Send { recv: Some(r), method, args, block: Some(b), .. }
                 if matches!(method.as_str(), "instance_eval" | "class_eval" | "class_exec" | "module_eval")
@@ -2055,7 +2250,14 @@ impl Run<'_> {
                     for (param, value) in params.iter().zip(row.iter()) {
                         inner.insert(param.clone(), Val::Lit(value.clone()));
                     }
-                    if self.exec(body, &mut inner, depth)? {
+                    let returned = self.exec(body, &mut inner, depth)?;
+                    // The block closes over the outer locals: what it wrote to one (`array << key`) the loop keeps.
+                    for (name, value) in inner {
+                        if !params.contains(&name) && env.contains_key(&name) {
+                            env.insert(name, value);
+                        }
+                    }
+                    if returned {
                         return Ok(true);
                     }
                 }
@@ -2066,10 +2268,12 @@ impl Run<'_> {
                 let mut substituted = self.substitute(st, env, &HashSet::default())?;
                 substituted.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                 self.out.push(substituted);
+                self.forget_changed(r, env);
                 Ok(false)
             }
-            // `self.x |= names`: run in the calling class's body, where the reader answers what the class inherits.
-            ExprNode::OpAssign { target: LValue::Attr { recv, name }, op: crate::expr::OpAssignOp::BitOr | crate::expr::OpAssignOp::Add, .. }
+            // `self.x |= names` (or `self.default_attributes ||= {}` of active_hash's `field`): run in the calling class's
+            // body, where the reader answers what the class inherits.
+            ExprNode::OpAssign { target: LValue::Attr { recv, name }, op: crate::expr::OpAssignOp::BitOr | crate::expr::OpAssignOp::Add | crate::expr::OpAssignOp::OrOr, .. }
                 if matches!(&*recv.node, ExprNode::SelfRef) =>
             {
                 // Not inside another class's `instance_eval`: replayed here it would change the caller's attribute.
@@ -2082,6 +2286,20 @@ impl Run<'_> {
                 self.unset_cattrs.remove(name);
                 substituted.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                 self.out.push(substituted);
+                Ok(false)
+            }
+            // `self.default_attributes[name] = value`: a change to what the class's own attribute holds, run in the
+            // calling class's body.
+            ExprNode::Send { recv: Some(r), method, block: None, .. }
+                if matches!(method.as_str(), "[]=" | "<<" | "push" | "merge!" | "store")
+                    && self.target.is_none()
+                    && matches!(&*r.node, ExprNode::Send { recv: Some(owner), args, block: None, .. }
+                        if matches!(&*owner.node, ExprNode::SelfRef) && args.is_empty()) =>
+            {
+                let mut substituted = self.substitute(st, env, &HashSet::default())?;
+                substituted.decisions |= crate::expr::REPLAYED_CLASS_BODY;
+                self.out.push(substituted);
+                self.forget_changed(r, env);
                 Ok(false)
             }
             // The class's own state: run where the macro runs, in the calling class's body.
@@ -2264,6 +2482,10 @@ impl Run<'_> {
             if kept.len() == entries.len() {
                 return Ok(Val::Lit(Expr::new(e.span, ExprNode::Hash { entries: kept, kwargs: *kwargs })));
             }
+        }
+        // Not run apart from the locals it captures: the slot reads a copy of them, and the run would not see the write.
+        if block_writes_local(e, env, false) {
+            return Err("a block whose value is known only when it runs changes a local it captures".into());
         }
         let value = self.substitute(e, env, &HashSet::default())?;
         let truthy = matches!(&*value.node, ExprNode::Hash { .. } | ExprNode::Array { .. } | ExprNode::StringInterp { .. }).then_some(true);
@@ -2454,6 +2676,51 @@ impl Run<'_> {
                 }
                 Some(Val::Lit(Expr::new(e.span, ExprNode::Array { elements: out, style: style.clone() })))
             }
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if args.is_empty() && matches!(method.as_str(), "keys" | "values") =>
+            {
+                let Val::Lit(recv) = self.fold(r, env)? else { return None };
+                let ExprNode::Hash { entries, .. } = &*recv.node else { return None };
+                let elements = dedup_entries(entries)?.into_iter().map(|(k, v)| if method.as_str() == "keys" { k } else { v }).collect();
+                Some(Val::Lit(Expr::new(e.span, ExprNode::Array { elements, style: Default::default() })))
+            }
+            // `rows.inject([]) do |acc, row| … acc end`: the block's statements run with the two bound, its last value
+            // the next `acc`, as Ruby folds.
+            ExprNode::Send { recv: Some(r), method, args, block: Some(b), .. }
+                if matches!(method.as_str(), "inject" | "reduce") && args.len() == 1 =>
+            {
+                let Val::Lit(recv) = self.fold(r, env)? else { return None };
+                let ExprNode::Array { elements, .. } = &*recv.node else { return None };
+                let ExprNode::Lambda { params, rest_param: None, body, .. } = &*b.node else { return None };
+                let [acc_param, el_param] = params.as_slice() else { return None };
+                let mut acc = self.fold(&args[0], env)?;
+                let statements: Vec<Expr> = match &*body.node {
+                    ExprNode::Seq { exprs } => exprs.clone(),
+                    _ => vec![body.clone()],
+                };
+                let (last, prefix) = statements.split_last()?;
+                for el in elements {
+                    let mut inner = env.clone();
+                    inner.insert(acc_param.clone(), acc);
+                    inner.insert(el_param.clone(), Val::Lit(el.clone()));
+                    let emitted = self.out.len();
+                    for st in prefix {
+                        if self.exec(st, &mut inner, 0).ok()? {
+                            return None;
+                        }
+                    }
+                    // Not carried back to the caller: a fold's environment is the caller's to read only.
+                    if env.iter().any(|(n, v)| n != acc_param && n != el_param && format!("{:?}", inner.get(n)) != format!("{:?}", Some(v))) {
+                        return None;
+                    }
+                    // Not a fold that wrote a class-body statement: its value is the run's alone.
+                    if self.out.len() != emitted {
+                        return None;
+                    }
+                    acc = self.fold(last, &inner)?;
+                }
+                Some(acc)
+            }
             ExprNode::Send { recv: Some(r), method, args, block: Some(b), .. }
                 if args.is_empty() && matches!(method.as_str(), "map" | "collect") =>
             {
@@ -2498,7 +2765,8 @@ impl Run<'_> {
                     (ExprNode::Hash { entries, .. }, "[]", [key]) => {
                         let Val::Lit(key) = self.fold(key, env)? else { return None };
                         let ExprNode::Lit { value: key } = &*key.node else { return None };
-                        for (k, v) in entries {
+                        // The last of a repeated key, as a Ruby literal keeps it.
+                        for (k, v) in entries.iter().rev() {
                             let ExprNode::Lit { value: k } = &*k.node else { return None };
                             if literal_eq(k, key)? {
                                 return Some(Val::Lit(v.clone()));
@@ -2580,8 +2848,40 @@ impl Run<'_> {
     /// A question with a literal answer about a literal: `is_a?`,
     /// `present?`, `blank?`, `include?`, `!`.
     fn fold_query(&mut self, r: &Expr, method: &Symbol, args: &[Expr], env: &Env) -> Option<Literal> {
-        if !matches!(method.as_str(), "is_a?" | "kind_of?" | "present?" | "blank?" | "empty?" | "include?" | "!") {
+        if !matches!(method.as_str(), "is_a?" | "kind_of?" | "present?" | "blank?" | "empty?" | "include?" | "!" | "key?" | "has_key?") {
             return None;
+        }
+        // `instance_methods.include?(:name)` / `singleton_methods.include?(:name)` (active_hash's `field`): asked as
+        // `method_defined?` and `respond_to?` are, of what the class has at this call.
+        if method.as_str() == "include?"
+            && let ExprNode::Send { recv: listed_on, method: listing, args: listing_args, block: None, .. } = &*r.node
+            && listed_on.as_ref().is_none_or(|o| matches!(&*o.node, ExprNode::SelfRef))
+            && listing_args.is_empty()
+            && matches!(listing.as_str(), "instance_methods" | "singleton_methods")
+            && self.method_def(listing).is_none()
+            && let [name] = args
+        {
+            if listing.as_str() == "instance_methods" {
+                let query = Expr::new(r.span, ExprNode::Send { recv: None, method: Symbol::from("method_defined?"), args: vec![name.clone()], block: None, parenthesized: true });
+                let Val::Lit(answer) = self.fold(&query, env)? else { return None };
+                let ExprNode::Lit { value } = &*answer.node else { return None };
+                return Some(value.clone());
+            }
+            // Not `respond_to?`: the class's own singleton methods and its ancestors', public ones, not Class's.
+            if self.target.is_some() {
+                return None;
+            }
+            let Val::Lit(name) = self.fold(name, env)? else { return None };
+            let ExprNode::Lit { value: Literal::Sym { value: name } } = &*name.node else { return None };
+            let defined = self.class_defined.contains(name)
+                || self.methods.iter().any(|m| m.receiver == MethodReceiver::Class && &m.name == name)
+                || self.table.get(name).is_some_and(|m| m.visibility != MethodVisibility::Private)
+                || self.extended.contains_key(name)
+                || self.framework_side.is_some_and(|names| names.contains(name));
+            if defined {
+                return Some(Literal::Bool { value: true });
+            }
+            return (self.class_side_known || self.framework_side.is_some()).then_some(Literal::Bool { value: false });
         }
         let Val::Lit(recv) = self.fold(r, env)? else { return None };
         let answer = match (method.as_str(), args) {
@@ -2630,9 +2930,61 @@ impl Run<'_> {
                 found
             }
             ("!", []) => !self.truthy(&Val::Lit(recv))?,
+            ("key?" | "has_key?", [key]) => {
+                let ExprNode::Hash { entries, .. } = &*recv.node else { return None };
+                let Val::Lit(key) = self.fold(key, env)? else { return None };
+                let ExprNode::Lit { value: key } = &*key.node else { return None };
+                let mut found = false;
+                for (k, _) in entries {
+                    let ExprNode::Lit { value } = &*k.node else { return None };
+                    found |= literal_eq(value, key)?;
+                }
+                found
+            }
             _ => return None,
         };
         Some(Literal::Bool { value: answer })
+    }
+
+    /// Whether `r` is the calling class's singleton class: `singleton_class` on `self`, or a class method of no
+    /// parameters that answers just that (active_hash's `the_meta_class`, `class << self; self; end`).
+    /// Not kept as the value the run last wrote: a replayed change to the attribute makes it another, known only when
+    /// it runs, and so for a local holding the same collection.
+    fn forget_changed(&mut self, r: &Expr, env: &mut Env) {
+        if let ExprNode::Send { recv, method: attr, args, .. } = &*r.node
+            && args.is_empty()
+            && recv.as_ref().is_none_or(|o| matches!(&*o.node, ExprNode::SelfRef))
+            && let Some(held) = self.class_attrs.remove(attr)
+            && let Val::Lit(held) = held
+        {
+            env.retain(|_, v| !matches!(v, Val::Lit(x) if holds_span(x, held.span)));
+        }
+    }
+
+    /// Whether a collection a local holds is also another local's or an attribute's, which a change to it changes too.
+    fn shared(&self, name: &Symbol, span: Span, env: &Env) -> bool {
+        env.iter().any(|(n, v)| n != name && matches!(v, Val::Lit(x) if holds_span(x, span)))
+            || self.class_attrs.values().any(|v| matches!(v, Val::Lit(x) if holds_span(x, span)))
+    }
+
+    fn singleton_of_self(&self, r: &Expr) -> bool {
+        let is_singleton = |e: &Expr| {
+            matches!(&*e.node, ExprNode::Send { recv, method, args, block: None, .. }
+                if method.as_str() == "singleton_class" && args.is_empty() && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)))
+        };
+        if is_singleton(r) && self.method_def(&Symbol::from("singleton_class")).is_none() {
+            return true;
+        }
+        let ExprNode::Send { recv, method, args, block: None, .. } = &*r.node else { return false };
+        if !args.is_empty() || recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
+            return false;
+        }
+        let Some(def) = self.method_def(method) else { return false };
+        let body = match &*def.body.node {
+            ExprNode::Seq { exprs } if exprs.len() == 1 => &exprs[0],
+            _ => &def.body,
+        };
+        def.params.is_empty() && is_singleton(body)
     }
 
     fn truthy(&self, v: &Val) -> Option<bool> {
@@ -2966,6 +3318,107 @@ fn literal_eq(a: &Literal, b: &Literal) -> Option<bool> {
     })
 }
 
+/// A literal Hash's entries as Ruby keeps them: a repeated key once, where it first stood, with its last value.
+fn dedup_entries(entries: &[(Expr, Expr)]) -> Option<Vec<(Expr, Expr)>> {
+    let mut kept: Vec<(Expr, Expr)> = Vec::new();
+    for (k, v) in entries {
+        let ExprNode::Lit { value: key } = &*k.node else { return None };
+        let mut at = None;
+        for (i, (kk, _)) in kept.iter().enumerate() {
+            let ExprNode::Lit { value: kept_key } = &*kk.node else { return None };
+            if literal_eq(kept_key, key)? {
+                at = Some(i);
+            }
+        }
+        match at {
+            Some(i) => kept[i].1 = v.clone(),
+            None => kept.push((k.clone(), v.clone())),
+        }
+    }
+    Some(kept)
+}
+
+/// `symbolize_keys!` / `stringify_keys!` of a literal Hash's entries, into nested Hashes and Arrays for `deep`, as
+/// ActiveSupport rewrites them; a key the rewrite makes twice keeps the later value.
+fn rewrite_keys(entries: &[(Expr, Expr)], to_sym: bool, deep: bool, changed: &mut bool) -> Result<Vec<(Expr, Expr)>, String> {
+    fn deep_value(v: &Expr, to_sym: bool, changed: &mut bool) -> Result<Expr, String> {
+        Ok(match &*v.node {
+            ExprNode::Hash { entries, kwargs } => Expr::new(v.span, ExprNode::Hash { entries: rewrite_keys(entries, to_sym, true, changed)?, kwargs: *kwargs }),
+            ExprNode::Array { elements, style } => Expr::new(
+                v.span,
+                ExprNode::Array { elements: elements.iter().map(|e| deep_value(e, to_sym, changed)).collect::<Result<_, _>>()?, style: style.clone() },
+            ),
+            _ => v.clone(),
+        })
+    }
+    let mut rewritten = Vec::new();
+    for (k, v) in entries {
+        let key = match &*k.node {
+            ExprNode::Lit { value: Literal::Sym { value } } if !to_sym => lit(k.span, Literal::Str { value: value.as_str().to_string() }),
+            ExprNode::Lit { value: Literal::Int { value } } if !to_sym => lit(k.span, Literal::Str { value: value.to_string() }),
+            ExprNode::Lit { value: Literal::Bool { value } } if !to_sym => lit(k.span, Literal::Str { value: value.to_string() }),
+            ExprNode::Lit { value: Literal::Nil } if !to_sym => lit(k.span, Literal::Str { value: String::new() }),
+            ExprNode::Lit { value: Literal::Str { .. } } if !to_sym => k.clone(),
+            ExprNode::Lit { .. } if !to_sym => return Err("it stringifies a key whose `to_s` is not read here".into()),
+            ExprNode::Lit { value: Literal::Str { value } } if to_sym => lit(k.span, Literal::Sym { value: Symbol::from(value.as_str()) }),
+            ExprNode::Lit { .. } => k.clone(),
+            _ => return Err("its keys are not literals".into()),
+        };
+        *changed |= !matches!((&*k.node, &*key.node), (ExprNode::Lit { value: a }, ExprNode::Lit { value: b }) if literal_eq(a, b) == Some(true));
+        rewritten.push((key, if deep { deep_value(v, to_sym, changed)? } else { v.clone() }));
+    }
+    let kept = dedup_entries(&rewritten).ok_or("its keys are not comparable")?;
+    *changed |= kept.len() != rewritten.len();
+    Ok(kept)
+}
+
+/// Whether a block inside `e` assigns or changes in place a local of `env`.
+fn block_writes_local(e: &Expr, env: &Env, inside: bool) -> bool {
+    // One copy for the walk, not one per level: the visitor is the mutable one.
+    fn walk(e: &mut Expr, env: &Env, shadowed: &mut Vec<Symbol>, inside: bool) -> bool {
+        let captured = |name: &Symbol, shadowed: &[Symbol]| env.contains_key(name) && !shadowed.contains(name);
+        if inside {
+            let target = match &*e.node {
+                ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => Some(name),
+                ExprNode::Send { recv: Some(r), method, .. }
+                    if matches!(method.as_str(), "<<" | "push" | "concat" | "[]=" | "store" | "merge!" | "update" | "delete" | "clear" | "replace" | "insert" | "unshift" | "pop" | "shift")
+                        || method.as_str().ends_with('!') =>
+                {
+                    match &*r.node {
+                        ExprNode::Var { name, .. } => Some(name),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if target.is_some_and(|name| captured(name, shadowed)) {
+                return true;
+            }
+        }
+        // Not a block's own parameter or block-local, which shadows the captured name.
+        let depth = shadowed.len();
+        if let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*e.node {
+            shadowed.extend(params.iter().chain(rest_param.iter()).chain(extra_params.iter().map(|p| &p.name)).chain(block_param.iter()).chain(block_locals.iter()).cloned());
+        }
+        let inside = inside || matches!(&*e.node, ExprNode::Lambda { .. });
+        let mut found = false;
+        e.node.for_each_child_mut(&mut |child| found = found || walk(child, env, shadowed, inside));
+        shadowed.truncate(depth);
+        found
+    }
+    walk(&mut e.clone(), env, &mut Vec::new(), inside)
+}
+
+/// Whether a literal is `span`'s value or holds it: the one collection two names share after `b = a`.
+fn holds_span(e: &Expr, span: Span) -> bool {
+    e.span == span
+        || match &*e.node {
+            ExprNode::Array { elements, .. } => elements.iter().any(|x| holds_span(x, span)),
+            ExprNode::Hash { entries, .. } => entries.iter().any(|(k, v)| holds_span(k, span) || holds_span(v, span)),
+            _ => false,
+        }
+}
+
 fn plain_param(name: Symbol) -> Param {
     Param { name, default: None, keyword: false, rest: false, forwarding: false, from_keyword: false, from_kwrest: false }
 }
@@ -3089,6 +3542,14 @@ fn valid_def_name(name: &Symbol) -> bool {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_naming_module_adds_class_methods_only_when_extended() {
+        assert_eq!(framework_class_side("ActiveModel::Naming", false), Some(&["model_name"][..]));
+        assert_eq!(framework_class_side("::ActiveModel::Naming", true), Some(&[][..]));
+        assert_eq!(framework_class_side("ActiveModel::Translation", true), Some(&[][..]));
+        assert_eq!(framework_class_side("ActiveModel::Conversion", false), None);
+    }
 
     #[test]
     fn the_word_index_counts_what_the_scan_counts() {

@@ -1516,7 +1516,7 @@ def req(verb, path, body = "")
 end
 
 _, _, page = req("GET", "/users/sign_in")
-raise "no provider button in #{page}" unless page.include?(%(<form action="/users/auth/developer" method="post" class="button_to">))
+raise "no provider button in #{page}" unless page.include?(%(<form class="button_to" method="post" action="/users/auth/developer">))
 status, _, form = req("POST", "/users/auth/developer")
 raise "request phase #{status} #{form[0, 200]}" unless status == 200 && form.include?(%(action='/users/auth/developer/callback'))
 status, = req("GET", "/secret")
@@ -1550,7 +1550,7 @@ fn a_devise_user_signs_in_through_omniauth_over_http_natively() {
     let mut jar = Vec::new();
     let (page, cookies) = server.request_with_set_cookies("GET", "/users/sign_in", &[], "");
     assert_eq!(page.status, 200, "{}", server.log());
-    assert!(page.body.contains(r#"<form action="/users/auth/developer" method="post" class="button_to">"#), "{}", page.body);
+    assert!(page.body.contains(r#"<form class="button_to" method="post" action="/users/auth/developer">"#), "{}", page.body);
     kept(&mut jar, &cookies);
     let cookie = header(&jar);
     let (form, cookies) = server.request_with_set_cookies("POST", "/users/auth/developer", &[("Cookie", cookie.as_str())], "");

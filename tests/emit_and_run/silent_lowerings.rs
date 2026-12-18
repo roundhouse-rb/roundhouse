@@ -27,34 +27,42 @@ fn schema(tables: &str) -> String {
     format!("ActiveRecord::Schema.define do\n{tables}end\n")
 }
 
+/// `sum(:col)` on a collection association read sums each record's
+/// column in Ruby: a writer stages an unsaved owner's records as a plain
+/// Array, where `Array#sum(:score)` would add to the Symbol. (On a plain
+/// Array Rails raises that NoMethodError too, so only an association
+/// read is rewritten.)
 #[test]
 fn symbol_sum_totals_each_record_once_in_order() {
     let run = app()
         .write(
             "db/schema.rb",
             &schema(
-                "  create_table \"articles\", force: :cascade do |t|\n    t.integer \"score\", default: 0, null: false\n  end\n",
+                "  create_table \"articles\", force: :cascade do |t|\n    t.integer \"score\", default: 0, null: false\n  end\n  create_table \"comments\", force: :cascade do |t|\n    t.integer \"article_id\"\n    t.integer \"score\", default: 0, null: false\n  end\n",
             ),
         )
         .write(
             "app/models/article.rb",
             r#"class Article < ApplicationRecord
-  def scored_total
-    counted_pair.sum(:score)
+  has_many :comments
+
+  def stage_pair
+    self.comments = [Comment.new(score: 2), Comment.new(score: 3)]
   end
 
-  def counted_pair
-    self.score = score + 1
-    [Article.new(score: 2), Article.new(score: 3)]
+  def scored_total
+    comments.sum(:score)
   end
 end
 "#,
         )
+        .write("app/models/comment.rb", "class Comment < ApplicationRecord\n  belongs_to :article\nend\n")
         .run_ruby(
             r#"
 article = Article.new(score: 0)
+article.stage_pair
 total = article.scored_total
-raise "sum #{total.inspect} receiver reads #{article.score}" unless total == 5 && article.score == 1
+raise "staged sum #{total.inspect}" unless total == 5
 puts "symbol sum passed"
 "#,
         );

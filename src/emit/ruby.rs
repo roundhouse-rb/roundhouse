@@ -1309,6 +1309,8 @@ fn finish_lowered_view_lcs(lcs: &mut Vec<LibraryClass>, app: &App) {
 pub fn emit_lowered_jbuilder_views(app: &App) -> Vec<EmittedFile> {
     let (jbuilder_views, mut lcs) = jbuilder_view_lcs_pre_helper(app);
     library::apply_helper_lowering(&mut lcs, app);
+    // Nested in `Views::…` like an ERB view, so rooted like one (#2494).
+    library::apply_constant_rooting(&mut lcs, app, library::RootingScope::AppAndRuntime);
     emit_jbuilder_view_files(&jbuilder_views, &lcs, app)
 }
 
@@ -1398,6 +1400,19 @@ pub(crate) fn emit_lowered_views_and_jbuilder(app: &App) -> Vec<EmittedFile> {
     let jbuilder_lcs = combined.split_off(html_len);
     let mut html_lcs = combined;
     finish_lowered_view_lcs(&mut html_lcs, app);
+    // Constant rooting over BOTH formats (#2494). A jbuilder view nests
+    // in `Views::…` exactly as an ERB one does, so its template constants
+    // need the same rooting, and each format's directories open
+    // namespaces that shadow the other's references: a jbuilder-only
+    // `app/views/api/v1/audit/` makes the `Views::Api::V1::Audit` that
+    // captures a sibling's `Audit::Score`. The html slice was rooted
+    // above against its own names; the pass is idempotent (a rooted
+    // head is skipped), so this second run only adds what the combined
+    // view of the namespaces reveals.
+    let html_len = html_lcs.len();
+    html_lcs.extend(jbuilder_lcs);
+    library::apply_constant_rooting(&mut html_lcs, app, library::RootingScope::AppAndRuntime);
+    let jbuilder_lcs = html_lcs.split_off(html_len);
 
     let mut files: Vec<EmittedFile> = html_views
         .iter()
@@ -1918,6 +1933,17 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                     // heterogeneous `Integer | String` return as one C
                     // type (matz/spinel#1255).
                     files.push(library::emit_rbs_sidecar(inner, &inner_rb_path));
+                }
+                // `Bid.prepend(BidHooks)` from the test class body, after
+                // the modules it names: the model keeps them for the run,
+                // as it does when Rails loads the class body.
+                if let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name) {
+                    for (model, module, _) in &tm.prepends {
+                        writeln!(companion_block, "{}.prepend({})", model.0.as_str(), module.0.as_str()).unwrap();
+                    }
+                    if !tm.prepends.is_empty() {
+                        companion_block.push('\n');
+                    }
                 }
                 // Splice companions ahead of the main class body but
                 // after the file-level `require_relative` headers

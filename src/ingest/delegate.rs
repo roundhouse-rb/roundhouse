@@ -302,7 +302,7 @@ fn lower_library_class_delegates(
 }
 
 /// A `delegate` whose `to:` is `"self.<reads>"` or a constant: what it reads does not depend on the includer's associations.
-fn includer_free_target(expr: &Expr) -> bool {
+pub(super) fn includer_free_target(expr: &Expr) -> bool {
     let ExprNode::Send { args, .. } = &*expr.node else { return false };
     args.iter().any(|arg| {
         let ExprNode::Hash { entries, .. } = &*arg.node else { return false };

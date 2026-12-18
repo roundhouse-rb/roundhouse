@@ -44,7 +44,7 @@ fn a_time_usec_change_is_explicitly_unsupported_on_strict_targets() {
 }
 
 #[test]
-fn other_time_change_options_keep_their_original_call() {
+fn a_fractional_time_change_option_keeps_its_original_call() {
     let (emitted, errors) = super::emit_and_run::real_blog()
         .write(
             "app/models/unsupported_clock.rb",
@@ -67,5 +67,8 @@ end
     assert!(errors.is_empty(), "{errors:#?}");
     let model = std::fs::read_to_string(emitted.join("app/models/unsupported_clock.rb")).unwrap();
     assert!(!model.contains("change_time_usec"), "{model}");
-    assert_eq!(model.matches(".change(").count(), 3, "{model}");
+    // Integer options of any set read Rails' cascade (`change_time`); a
+    // Float `usec:` keeps the call.
+    assert_eq!(model.matches("ActiveSupport.change_time(").count(), 2, "{model}");
+    assert_eq!(model.matches(".change(").count(), 1, "{model}");
 }

@@ -2024,6 +2024,15 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                 methods.append(&mut synth);
             }
         }
+        // `config.action_dispatch.show_exceptions` in the test environment:
+        // whether a test request answers a mapped exception with its status
+        // (the harness's `run_controller`) or raises it into the test.
+        if let Ok(test_env) = vfs.read(&dir.join("config/environments/test.rb"))
+            && let Some(method) = show_exceptions_method(&test_env, &dir.join("config/environments/test.rb").display().to_string())
+            && let Ok(mut synth) = crate::runtime_src::parse_methods(&method)
+        {
+            methods.append(&mut synth);
+        }
         // `config.content_security_policy do |policy| … end`. The
         // request copies this per call; nil (the runtime default) when
         // the initializer is absent or DISABLE_CONTENT_SECURITY_POLICY
@@ -2546,6 +2555,9 @@ end
                     app.time_formats
                         .insert(crate::ident::Symbol::from(name.as_str()), format);
                 }
+                for name in extract_date_format_names(&bytes, &path_str) {
+                    app.date_format_names.insert(crate::ident::Symbol::from(name.as_str()));
+                }
                 // Same directory, same read: `X.prepend Y` / `X.include
                 // Y`. Recorded whether or not either constant is in the
                 // tree — `lower::module_mixins` decides that, because it
@@ -2591,6 +2603,8 @@ end
     // `config/database.yml`'s `pragmas:`, run on each connection after
     // the Db shim's own (see `database_yml`).
     app.database_pragmas = super::database_yml::database_pragmas(vfs, dir);
+    // Its pool size, the connections a test's threads can hold at once.
+    app.database_pool_sizes = super::database_yml::database_pool_sizes(vfs, dir);
     // Its configurations, resolved at build time; registered as a source
     // so a refusal points into it. Before the source snapshot below.
     let database_yml = dir.join("config/database.yml");
@@ -3880,8 +3894,9 @@ end
     // Representable decorators: expanded into plain methods the same way;
     // survey mode ledgers an unsupported one and keeps going.
     super::representable::lower_representable_decorators(&mut app, &sources)?;
-    // Phlex components: none is lowered yet, so each is refused (survey mode ledgers it).
-    super::phlex::refuse_components(&mut app, &sources)?;
+    // Phlex components: element calls rewritten into buffer appends the
+    // same way; survey mode ledgers an unsupported one and keeps going.
+    super::phlex::lower_components(&mut app, &sources)?;
     // ActiveModel::Serializer classes, the same way; their controllers'
     // `render json: x, serializer: S` sites call the expansion.
     // Before the serializers, so a copy's `each_serializer:` is a constant the array rewrite reads.
@@ -4018,6 +4033,8 @@ end
     splice_concerns_into_controllers(&mut app, &splice_resolver);
     // After the splice: each controller's copy of a concern's body names that controller's model.
     super::controller_name_constants::fold(&mut app);
+    // After the splice: a concern's filter list, named by its constant, reads as the list.
+    super::params_filter_constants::fold(&mut app);
     // After the splice: a concern's filter reads the key as the controller's own body does.
     crate::lower::primary_key_send::rewrite_guarded(&mut app);
     // After the splice: an action a concern provides is not implicit.
@@ -4218,6 +4235,7 @@ end
     app.rake_tasks_source = rake_tasks_source;
     app.rake_task_gaps = rake_task_gaps;
     crate::lower::serialize::stamp_singleton_coders(&mut app);
+    crate::lower::encrypts::stamp_declined_encrypts(&mut app);
     crate::timings::phase("ingest: compact", || app.compact_units());
     Ok(app)
 }
@@ -6271,7 +6289,7 @@ fn splice_concern_to_param_into_includers(app: &mut App) {
 /// order written: `include A, B` is one statement of two. The includes of
 /// one statement share its span. An opening without a span per include
 /// (one a lowering built) has each as a statement of its own.
-fn include_statements(lc: &LibraryClass) -> Vec<Vec<crate::ident::ClassId>> {
+pub(crate) fn include_statements(lc: &LibraryClass) -> Vec<Vec<crate::ident::ClassId>> {
     spanned_include_statements(lc).into_iter().map(|(_, group)| group).collect()
 }
 
@@ -8649,8 +8667,10 @@ fn report_unrecognized_controller_macros(app: &App) {
                 .map(|s| s.path.clone())
                 .unwrap_or_else(|| controller.name.0.as_str().to_string())
         };
+        let mut scope_consts = super::controller::ScopeConsts::for_controller(controller);
         for item in &controller.body {
             let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+            super::controller::record_expr_scope_const(expr, Some(&controller.name), &mut scope_consts);
             let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
                 continue;
             };
@@ -8695,7 +8715,8 @@ fn report_unrecognized_controller_macros(app: &App) {
                     || (matches!(
                         method.as_str(),
                         "before_action" | "after_action" | "prepend_before_action"
-                    ) && (super::controller::lambda_filter_target(expr).is_some()
+                    ) && (super::controller::lambda_filter_target_with_consts(expr, Some(&controller.name), &scope_consts)
+                        .is_some()
                         || super::controller::next_restructure_refusal(expr)));
                 if claimed {
                     continue;
@@ -8774,7 +8795,7 @@ fn report_unrecognized_controller_macros(app: &App) {
             // recognizer `build_filter_preamble` lowers it with and
             // `build_sourced_filter_chain` seeds its ivars with, so this
             // exclusion is exactly as wide as the support actually is.
-            if super::controller::lambda_filter_target(expr).is_some() {
+            if super::controller::lambda_filter_target_with_consts(expr, Some(&controller.name), &scope_consts).is_some() {
                 continue;
             }
             if is_recognized_wrap_parameters(method.as_str(), args) {
@@ -9557,9 +9578,18 @@ fn substitute_params(
         .filter(|(n, _)| !bindings.iter().any(|(b, _)| b == n))
         .collect();
     bindings.extend(extra);
+    // Collect conditionals whose condition reads a parameter that the macro
+    // body reassigns, BEFORE `replace` turns those parameter reads into their
+    // initial/default literals. Folding them here would freeze the pre-reassignment
+    // value before `expand_macro_filters` evaluates the reassignment.
+    let reassigned_locals = collect_assigned_local_names(&body);
+    let blocked_if_spans = collect_ifs_reading_any(&body, &reassigned_locals);
+    let initial_locals: crate::det::HashSet<crate::ident::Symbol> =
+        bindings.iter().map(|(n, _)| n.clone()).collect();
     replace(&mut body, &bindings);
     flatten_literal_keyword_splats(&mut body);
     fold_literal_hash_reads(&mut body);
+    fold_literal_conditionals(&mut body, &blocked_if_spans, &initial_locals);
     Some(body)
 }
 
@@ -9830,6 +9860,402 @@ fn fold_literal_hash_reads(expr: &mut crate::expr::Expr) {
     *expr = found.unwrap_or_else(|| {
         crate::expr::Expr::new(expr.span, ExprNode::Lit { value: Literal::Nil })
     });
+}
+
+/// Collect all plain local variable names assigned anywhere in `expr`.
+fn collect_assigned_local_names(expr: &crate::expr::Expr) -> crate::det::HashSet<crate::ident::Symbol> {
+    use crate::expr::{ExprNode, LValue};
+    fn is_plain_local(name: &crate::ident::Symbol) -> bool {
+        let s = name.as_str();
+        !s.starts_with("@@") && !s.starts_with('$')
+    }
+    fn walk(expr: &crate::expr::Expr, out: &mut crate::det::HashSet<crate::ident::Symbol>) {
+        match &*expr.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+                if is_plain_local(name) {
+                    out.insert(name.clone());
+                }
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for target in targets {
+                    if let LValue::Var { name, .. } = target
+                        && is_plain_local(name)
+                    {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+            ExprNode::Let { name, .. } => {
+                if is_plain_local(name) {
+                    out.insert(name.clone());
+                }
+            }
+            _ => {}
+        }
+        expr.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = crate::det::HashSet::default();
+    walk(expr, &mut out);
+    out
+}
+
+/// Collect the spans of `ExprNode::If` nodes whose condition references any
+/// variable in `names`.
+fn collect_ifs_reading_any(
+    expr: &crate::expr::Expr,
+    names: &crate::det::HashSet<crate::ident::Symbol>,
+) -> crate::det::HashSet<crate::span::Span> {
+    use crate::expr::ExprNode;
+    if names.is_empty() {
+        return crate::det::HashSet::default();
+    }
+    fn reads_any(expr: &crate::expr::Expr, names: &crate::det::HashSet<crate::ident::Symbol>) -> bool {
+        if let ExprNode::Var { name, .. } = &*expr.node
+            && names.contains(name)
+        {
+            return true;
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |c| found |= reads_any(c, names));
+        found
+    }
+    fn walk(
+        expr: &crate::expr::Expr,
+        names: &crate::det::HashSet<crate::ident::Symbol>,
+        out: &mut crate::det::HashSet<crate::span::Span>,
+    ) {
+        if let ExprNode::If { cond, .. } = &*expr.node
+            && reads_any(cond, names)
+        {
+            out.insert(expr.span);
+        }
+        expr.node.for_each_child(&mut |c| walk(c, names, out));
+    }
+    let mut out = crate::det::HashSet::default();
+    walk(expr, names, &mut out);
+    out
+}
+
+/// `true ? :a : :b` / `if false; ...; else ...; end` once macro parameters
+/// have been substituted with literals: replace with the statically chosen
+/// branch so filter macros like
+/// `around_action(render_steps ? :a : :b, only: only)` expand cleanly.
+///
+/// Any local assigned only in the discarded branch (not yet bound in scope
+/// and not already defined by the kept branch) is declared as `nil` ahead of
+/// the kept expression, matching Ruby's parse-time local scoping without
+/// overwriting existing bindings.
+fn fold_literal_conditionals(
+    expr: &mut crate::expr::Expr,
+    blocked_if_spans: &crate::det::HashSet<crate::span::Span>,
+    initial_locals: &crate::det::HashSet<crate::ident::Symbol>,
+) {
+    use crate::expr::{Expr, ExprNode, LValue, Literal};
+    use crate::ident::{Symbol, VarId};
+
+    fn is_plain_local(name: &Symbol) -> bool {
+        let s = name.as_str();
+        !s.starts_with("@@") && !s.starts_with('$')
+    }
+
+    fn literal_truthiness(cond: &Expr) -> Option<bool> {
+        match &*cond.node {
+            ExprNode::Lit { value: Literal::Bool { value } } => Some(*value),
+            ExprNode::Lit { value: Literal::Nil } => Some(false),
+            ExprNode::Lit {
+                value:
+                    Literal::Int { .. }
+                    | Literal::Float { .. }
+                    | Literal::Str { .. }
+                    | Literal::Sym { .. }
+                    | Literal::Regex { .. },
+            } => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Locals declared in the same Ruby scope as `expr` (not descending into
+    /// nested `Lambda` bodies, whose fresh locals do not escape outward).
+    fn same_scope_assigned_locals(expr: &Expr, out: &mut Vec<(VarId, Symbol)>) {
+        let mut push = |id: VarId, name: &Symbol| {
+            if is_plain_local(name) && !out.iter().any(|(_, n)| n == name) {
+                out.push((id, name.clone()));
+            }
+        };
+        match &*expr.node {
+            ExprNode::Lambda { extra_params, .. } => {
+                for p in extra_params {
+                    if let Some(default) = &p.default {
+                        same_scope_assigned_locals(default, out);
+                    }
+                }
+                return;
+            }
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+                if let LValue::Var { id, name } = target {
+                    push(*id, name);
+                }
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for target in targets {
+                    if let LValue::Var { id, name } = target {
+                        push(*id, name);
+                    }
+                }
+            }
+            ExprNode::Let { id, name, .. } => push(*id, name),
+            ExprNode::BeginRescue { rescues, .. } => {
+                for r in rescues {
+                    if let Some(binding) = &r.binding {
+                        push(VarId(0), binding);
+                    }
+                }
+            }
+            ExprNode::CaseMatch { arms, .. } => {
+                let mut bound = Vec::new();
+                for arm in arms {
+                    arm.pattern.bound_names(&mut bound);
+                }
+                for name in bound {
+                    push(VarId(0), &name);
+                }
+            }
+            ExprNode::MatchPredicate { pattern, .. } | ExprNode::MatchRequired { pattern, .. } => {
+                let mut bound = Vec::new();
+                pattern.bound_names(&mut bound);
+                for name in bound {
+                    push(VarId(0), &name);
+                }
+            }
+            _ => {}
+        }
+        expr.node.for_each_child(&mut |c| same_scope_assigned_locals(c, out));
+    }
+
+    fn collect_var_reads(expr: &Expr, out: &mut crate::det::HashSet<Symbol>) {
+        if let ExprNode::Var { name, .. } = &*expr.node
+            && is_plain_local(name)
+        {
+            out.insert(name.clone());
+        }
+        expr.node.for_each_child(&mut |c| collect_var_reads(c, out));
+    }
+
+    fn record_lvalue_locals(target: &LValue, known: &mut crate::det::HashSet<Symbol>) {
+        if let LValue::Var { name, .. } = target
+            && is_plain_local(name)
+        {
+            known.insert(name.clone());
+        }
+    }
+
+    fn fold_inner(
+        expr: &mut Expr,
+        known: &mut crate::det::HashSet<Symbol>,
+        blocked: &crate::det::HashSet<crate::span::Span>,
+        in_loop: bool,
+    ) {
+        let span = expr.span;
+        match &mut *expr.node {
+            ExprNode::Lambda {
+                params,
+                rest_param,
+                extra_params,
+                block_param,
+                block_locals,
+                body,
+                ..
+            } => {
+                for p in extra_params.iter_mut() {
+                    if let Some(default) = &mut p.default {
+                        fold_inner(default, known, blocked, in_loop);
+                    }
+                }
+                let mut inner_known = known.clone();
+                inner_known.extend(params.iter().cloned());
+                inner_known.extend(rest_param.iter().cloned());
+                inner_known.extend(extra_params.iter().map(|p| p.name.clone()));
+                inner_known.extend(block_param.iter().cloned());
+                inner_known.extend(block_locals.iter().cloned());
+                fold_inner(body, &mut inner_known, blocked, false);
+                return;
+            }
+            ExprNode::While { cond, body, .. } => {
+                fold_inner(cond, known, blocked, true);
+                fold_inner(body, known, blocked, true);
+                return;
+            }
+            ExprNode::Assign { target, value } | ExprNode::OpAssign { target, value, .. } => {
+                record_lvalue_locals(target, known);
+                match target {
+                    LValue::Attr { recv, .. } => fold_inner(recv, known, blocked, in_loop),
+                    LValue::Index { recv, index } => {
+                        fold_inner(recv, known, blocked, in_loop);
+                        fold_inner(index, known, blocked, in_loop);
+                    }
+                    _ => {}
+                }
+                fold_inner(value, known, blocked, in_loop);
+                return;
+            }
+            ExprNode::MultiAssign { targets, value } => {
+                for target in targets.iter() {
+                    record_lvalue_locals(target, known);
+                }
+                for target in targets.iter_mut() {
+                    match target {
+                        LValue::Attr { recv, .. } => fold_inner(recv, known, blocked, in_loop),
+                        LValue::Index { recv, index } => {
+                            fold_inner(recv, known, blocked, in_loop);
+                            fold_inner(index, known, blocked, in_loop);
+                        }
+                        _ => {}
+                    }
+                }
+                fold_inner(value, known, blocked, in_loop);
+                return;
+            }
+            ExprNode::Let { name, value, body, .. } => {
+                fold_inner(value, known, blocked, in_loop);
+                if is_plain_local(name) {
+                    known.insert(name.clone());
+                }
+                fold_inner(body, known, blocked, in_loop);
+                return;
+            }
+            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+                fold_inner(body, known, blocked, in_loop);
+                for r in rescues.iter_mut() {
+                    for c in &mut r.classes {
+                        fold_inner(c, known, blocked, in_loop);
+                    }
+                    if let Some(binding) = &r.binding
+                        && is_plain_local(binding)
+                    {
+                        known.insert(binding.clone());
+                    }
+                    fold_inner(&mut r.body, known, blocked, in_loop);
+                }
+                if let Some(eb) = else_branch.as_mut() {
+                    fold_inner(eb, known, blocked, in_loop);
+                }
+                if let Some(en) = ensure.as_mut() {
+                    fold_inner(en, known, blocked, in_loop);
+                }
+                return;
+            }
+            ExprNode::CaseMatch { scrutinee, arms, else_body } => {
+                fold_inner(scrutinee, known, blocked, in_loop);
+                for arm in arms.iter_mut() {
+                    arm.pattern.for_each_expr_mut(&mut |c| fold_inner(c, known, blocked, in_loop));
+                    let mut bound = Vec::new();
+                    arm.pattern.bound_names(&mut bound);
+                    known.extend(bound.into_iter().filter(is_plain_local));
+                    if let Some((_, g)) = arm.guard.as_mut() {
+                        fold_inner(g, known, blocked, in_loop);
+                    }
+                    fold_inner(&mut arm.body, known, blocked, in_loop);
+                }
+                if let Some(eb) = else_body.as_mut() {
+                    fold_inner(eb, known, blocked, in_loop);
+                }
+                return;
+            }
+            ExprNode::MatchPredicate { value, pattern }
+            | ExprNode::MatchRequired { value, pattern } => {
+                fold_inner(value, known, blocked, in_loop);
+                pattern.for_each_expr_mut(&mut |c| fold_inner(c, known, blocked, in_loop));
+                let mut bound = Vec::new();
+                pattern.bound_names(&mut bound);
+                known.extend(bound.into_iter().filter(is_plain_local));
+                return;
+            }
+            ExprNode::If { cond, then_branch, else_branch } => {
+                fold_inner(cond, known, blocked, in_loop);
+                let truthy = (!blocked.contains(&span)).then(|| literal_truthiness(cond)).flatten();
+                let Some(truthy) = truthy else {
+                    fold_inner(then_branch, known, blocked, in_loop);
+                    fold_inner(else_branch, known, blocked, in_loop);
+                    return;
+                };
+                let before_kept = known.clone();
+                let (mut kept, discarded) = if truthy {
+                    (then_branch.clone(), else_branch.clone())
+                } else {
+                    (else_branch.clone(), then_branch.clone())
+                };
+                let mut discarded_locals = Vec::new();
+                same_scope_assigned_locals(&discarded, &mut discarded_locals);
+
+                let mut kept_known = before_kept.clone();
+                fold_inner(&mut kept, &mut kept_known, blocked, in_loop);
+
+                let mut kept_assigned_vec = Vec::new();
+                same_scope_assigned_locals(&kept, &mut kept_assigned_vec);
+                let kept_assigned: crate::det::HashSet<Symbol> =
+                    kept_assigned_vec.into_iter().map(|(_, n)| n).collect();
+                let kept_reads = if truthy {
+                    crate::det::HashSet::default()
+                } else {
+                    let mut reads = crate::det::HashSet::default();
+                    collect_var_reads(&kept, &mut reads);
+                    reads
+                };
+
+                let fresh: Vec<(VarId, Symbol)> = discarded_locals
+                    .iter()
+                    .filter(|(_, name)| {
+                        !before_kept.contains(name)
+                            && if truthy {
+                                !kept_assigned.contains(name)
+                            } else {
+                                !kept_assigned.contains(name) || kept_reads.contains(name)
+                            }
+                    })
+                    .cloned()
+                    .collect();
+
+                if !fresh.is_empty() && in_loop {
+                    // Inside a loop, emitting `x = nil` ahead of `kept` could
+                    // overwrite a value assigned later in an earlier iteration.
+                    // Leave the `if` intact so Ruby's parse-time scoping applies.
+                    fold_inner(then_branch, known, blocked, in_loop);
+                    fold_inner(else_branch, known, blocked, in_loop);
+                    return;
+                }
+
+                known.extend(kept_known);
+                for (_, name) in discarded_locals {
+                    known.insert(name);
+                }
+
+                *expr = if fresh.is_empty() {
+                    kept
+                } else {
+                    let kept_span = kept.span;
+                    let mut exprs: Vec<Expr> = fresh
+                        .into_iter()
+                        .map(|(id, name)| {
+                            let nil = Expr::new(kept_span, ExprNode::Lit { value: Literal::Nil });
+                            Expr::new(
+                                kept_span,
+                                ExprNode::Assign { target: LValue::Var { id, name }, value: nil },
+                            )
+                        })
+                        .collect();
+                    exprs.push(kept);
+                    Expr::new(kept_span, ExprNode::Seq { exprs })
+                };
+                return;
+            }
+            _ => {}
+        }
+        expr.node.for_each_child_mut(&mut |c| fold_inner(c, known, blocked, in_loop));
+    }
+
+    let mut known = initial_locals.clone();
+    fold_inner(expr, &mut known, blocked_if_spans, false);
 }
 
 /// Every filter the macro body declares, or None if any statement in it
@@ -10160,6 +10586,11 @@ fn expand_macro_filters(
             substituted = {
                 let mut s = stmt.clone();
                 substitute_locals(&mut s, &by_name, &by_span);
+                let empty_blocked = crate::det::HashSet::default();
+                let mut initial_locals: crate::det::HashSet<crate::Symbol> =
+                    param_names.iter().cloned().collect();
+                initial_locals.extend(by_name.iter().map(|(n, _)| n.clone()));
+                fold_literal_conditionals(&mut s, &empty_blocked, &initial_locals);
                 s
             };
             &substituted
@@ -14711,6 +15142,8 @@ fn synthesize_redirect_controller(
         layout: crate::dialect::LayoutDecl::default(),
         sibling_classes: Vec::new(),
         csp_header: false,
+        enclosing_nesting: Vec::new(),
+        scope_const_barriers: Vec::new(),
     }
 }
 
@@ -14904,6 +15337,36 @@ pub(super) const FRAMEWORK_CONFIG_KEYS: &[&str] = &[
     "consider_all_requests_local",
 ];
 
+/// The keys an initializer assigns in `Date::DATE_FORMATS`, the Date's
+/// own `to_fs` table (`Date::DATE_FORMATS[:default] = "%Y"`), whatever
+/// the value. A Date reads it where a Time reads `Time::DATE_FORMATS`.
+pub(super) fn extract_date_format_names(source: &[u8], file: &str) -> Vec<String> {
+    let result = super::prism::parse(source, file);
+    let root = result.node();
+    let src = String::from_utf8_lossy(source).into_owned();
+    let stmts = root
+        .as_program_node()
+        .map(|p| p.statements().body().iter().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for stmt in stmts {
+        let Some(call) = stmt.as_call_node() else { continue };
+        if super::util::constant_id_str(&call.name()) != "[]=" {
+            continue;
+        }
+        let Some(path) = call.receiver().and_then(|r| r.as_constant_path_node()) else { continue };
+        let loc = path.location();
+        let text = &src[loc.start_offset()..loc.end_offset()];
+        if text.strip_prefix("::").unwrap_or(text) != "Date::DATE_FORMATS" {
+            continue;
+        }
+        let Some(key) = call.arguments().and_then(|a| a.arguments().iter().next()) else { continue };
+        let Some(key) = key.as_symbol_node() else { continue };
+        out.push(String::from_utf8_lossy(key.unescaped()).into_owned());
+    }
+    out
+}
+
 /// An app-registered `to_fs` format, in either spelling Rails accepts:
 ///
 /// ```ruby
@@ -14929,8 +15392,9 @@ pub(super) const FRAMEWORK_CONFIG_KEYS: &[&str] = &[
 /// `ActiveSupport::DateFormats` is a SEPARATE registry whose strings
 /// differ for the same names (`:number` is `"%Y%m%d"` there against
 /// `"%Y%m%d%H%M%S"` here), so it is deliberately not folded in:
-/// Date's format registry is not modeled, and sharing Time's table would
-/// render a full timestamp where Rails renders eight digits.
+/// Date's format registry keeps only its names (`extract_date_format_names`),
+/// and sharing Time's table would render a full timestamp where Rails
+/// renders eight digits.
 pub(super) fn extract_time_formats(source: &[u8], file: &str) -> Vec<(String, TimeFormatSource)> {
     let result = super::prism::parse(source, file);
     let root = result.node();
@@ -15823,6 +16287,26 @@ fn setting_program(source: &[u8], file: &str, wanted: &[String]) -> Option<Strin
                 *assigns |= here;
                 if here || touches_local(&stmt) {
                     out.push_str(&format!("if {}\n{inner}else\n{other}end\n", text(src, &branch.predicate(), wanted)));
+                }
+            } else if let Some(branch) = stmt.as_case_node() {
+                // `case`/`when`, kept whole as `if` is: each arm's assignments under its own conditions.
+                let mut here = false;
+                let mut arms = String::new();
+                for when in branch.conditions().iter() {
+                    let Some(when) = when.as_when_node() else { continue };
+                    let mut inner = String::new();
+                    emit(body_of(when.statements()), src, wanted, &mut inner, &mut here);
+                    let conditions: Vec<String> = when.conditions().iter().map(|c| text(src, &c, wanted)).collect();
+                    arms.push_str(&format!("when {}\n{inner}", conditions.join(", ")));
+                }
+                let mut other = String::new();
+                if let Some(e) = branch.else_clause() {
+                    emit(body_of(e.statements()), src, wanted, &mut other, &mut here);
+                }
+                *assigns |= here;
+                if here || touches_local(&stmt) {
+                    let subject = branch.predicate().map(|p| text(src, &p, wanted)).unwrap_or_default();
+                    out.push_str(&format!("case {subject}\n{arms}else\n{other}end\n"));
                 }
             } else if let Some(branch) = stmt.as_unless_node() {
                 let mut inner = String::new();
@@ -17934,6 +18418,20 @@ fn wrap_parameters_format_includes_json(rest: &str) -> bool {
         .any(|tok| tok == ":json" || tok == "json")
 }
 
+/// `config.action_dispatch.show_exceptions` as the test environment's file
+/// sets it: the reader runs that file's assignments of the setting, under the
+/// conditions written and with the locals they read, from Rails' default
+/// (`:all`), then names the mode: a Symbol names it, `true` is `:all` and
+/// `false` is `:none` (the pre-7.1 booleans). None when the file assigns it
+/// nowhere, which leaves the runtime's default.
+pub(super) fn show_exceptions_method(source: &[u8], file: &str) -> Option<String> {
+    let wanted = ["action_dispatch".to_string(), "show_exceptions".to_string()];
+    let program = setting_program(source, file, &wanted)?;
+    Some(format!(
+        "def config_test_show_exceptions\n__value = :all\n{program}case __value\nwhen :none, false then \"none\"\nwhen :rescuable then \"rescuable\"\nelse \"all\"\nend\nend\n"
+    ))
+}
+
 pub(super) fn extract_config_time_zone(source: &[u8]) -> Option<String> {
     let source = String::from_utf8_lossy(source);
     for line in source.lines() {
@@ -19548,5 +20046,38 @@ mod route_glob_tests {
         assert_eq!(rel("config/extra/linked/*.rb"), ["config/extra/linked/c.rb"]);
         assert_eq!(rel(&format!("{}/config/extra/*.rb", app.display())), ["config/extra/a.rb"]);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod show_exceptions_tests {
+    use super::show_exceptions_method;
+
+    fn read(body: &str) -> Option<String> {
+        show_exceptions_method(format!("Rails.application.configure do\n{body}end\n").as_bytes(), "config/environments/test.rb")
+    }
+
+    #[test]
+    fn the_reader_runs_the_assignments_in_order_from_rails_default() {
+        let method = read("  config.action_dispatch.show_exceptions = :none\n  config.action_dispatch.show_exceptions = :rescuable\n").unwrap();
+        let start = method.find("__value = :all").unwrap();
+        let none = method.find("__value = (:none)").unwrap();
+        let rescuable = method.find("__value = (:rescuable)").unwrap();
+        assert!(start < none && none < rescuable, "{method}");
+        assert_eq!(read("  config.cache_classes = false\n"), None);
+    }
+
+    #[test]
+    fn a_case_arm_keeps_its_condition() {
+        let method = read("  config.action_dispatch.show_exceptions = :none\n  case ENV[\"RESCUE\"]\n  when \"1\"\n    config.action_dispatch.show_exceptions = :rescuable\n  end\n").unwrap();
+        assert!(method.contains("case ENV[\"RESCUE\"]\nwhen \"1\"\n__value = (:rescuable)"), "{method}");
+    }
+
+    #[test]
+    fn a_conditional_assignment_keeps_its_condition() {
+        let method = read("  config.action_dispatch.show_exceptions = :none\n  if ENV[\"RESCUE\"]\n    config.action_dispatch.show_exceptions = :rescuable\n  end\n").unwrap();
+        assert!(method.contains("ENV[\"RESCUE\"]"), "{method}");
+        let method = read("  mode = :rescuable\n  config.action_dispatch.show_exceptions = mode\n").unwrap();
+        assert!(method.contains("mode = :rescuable"), "{method}");
     }
 }

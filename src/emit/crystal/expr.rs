@@ -652,10 +652,23 @@ fn emit_node(n: &ExprNode) -> String {
                     }
                 }
             }
-            let base = emit_send_base(recv.as_ref(), method, args, *parenthesized);
+            let mut base = emit_send_base(recv.as_ref(), method, args, *parenthesized);
+            // Not Crystal's own `split(sep)`: it keeps the trailing empty strings Ruby drops (`"/v720/"` is two segments).
+            if method.as_str() == "split"
+                && args.len() == 1
+                && block.is_none()
+                && recv.as_ref().is_some_and(|r| matches!(r.ty.as_ref(), Some(crate::ty::Ty::Str)))
+            {
+                // Not chained onto `base` bare: an unparenthesized `x.split ","` would hand the chain to the separator.
+                base = format!("({base}).reverse.skip_while(&.empty?).reverse");
+            }
+            // Not bare `|a, b|` over an Array of Arrays: Crystal splats only a Tuple element, so `a` took the whole row.
+            let unpack_rows = crate::emit::shared::row_block::yields_one_row(method.as_str()) && recv.as_ref().is_some_and(|r| {
+                matches!(r.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if matches!(&**elem, crate::ty::Ty::Array { .. }))
+            });
             match block {
                 None => base,
-                Some(b) => emit_do_block(&base, b),
+                Some(b) => emit_do_block_unpacking(&base, b, unpack_rows),
             }
         }
         ExprNode::If { cond, then_branch, else_branch } => {
@@ -1930,6 +1943,11 @@ fn is_setter_method(m: &str) -> bool {
 }
 
 pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
+    emit_do_block_unpacking(base, block, false)
+}
+
+/// [`emit_do_block`], with several params unpacking one Array element (`|(url, slug)|`) when `unpack_rows`.
+fn emit_do_block_unpacking(base: &str, block: &Expr, unpack_rows: bool) -> String {
     use crate::expr::BlockStyle;
     let ExprNode::Lambda { params, body, block_style, .. } = &*block.node else {
         return format!("{base} {{ {} }}", emit_expr(block));
@@ -1939,7 +1957,11 @@ pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
         String::new()
     } else {
         let ps: Vec<String> = params.iter().map(|p| p.to_string()).collect();
-        format!(" |{}|", ps.join(", "))
+        if unpack_rows && ps.len() > 1 {
+            format!(" |({})|", ps.join(", "))
+        } else {
+            format!(" |{}|", ps.join(", "))
+        }
     };
     match block_style {
         BlockStyle::Brace => {

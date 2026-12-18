@@ -1,7 +1,8 @@
 //! `sum(:col)` of an integer column is an Integer, on a relation and on
 //! an association alike, as Rails' Calculations cast it through the
-//! column type. Ignored as a fork spec until the compiler does; the
-//! expected values are ActiveRecord 8.1.4's answers.
+//! column type: the lowering calls `sum_integer` there. The expected
+//! values are ActiveRecord 8.1.4's answers. The Spinel twin stays
+//! ignored until it has been run against a working Spinel toolchain.
 
 use super::emit_and_run;
 
@@ -56,7 +57,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: record queries"]
 fn the_sum_of_an_integer_column_is_an_integer() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

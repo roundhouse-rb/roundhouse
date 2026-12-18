@@ -367,6 +367,11 @@ pub(super) fn push_association_methods(
                                 Some(ThroughWriterJoin::ResolvedPolymorphic(.., type_col, pk)) => Some((type_col, target, pk)),
                                 _ => None,
                             };
+                            if let Some(ids_writer) = through_ids_writer(model, name, target, through_joins, runtime_relation) {
+                                if !methods.iter().any(|m| m.name == ids_writer.name && m.receiver == MethodReceiver::Instance) {
+                                    methods.push(ids_writer);
+                                }
+                            }
                             if !model_defines_instance_method(model, &writer_name)
                                 && !methods.iter().any(|m| {
                                     m.name == writer_name && m.receiver == MethodReceiver::Instance
@@ -1062,6 +1067,73 @@ fn synth_has_many_reader(
     }
 }
 
+/// The `<singular>_ids` names [`through_ids_writer`] synthesizes for
+/// `model`, for the permit filter's writable surface.
+pub(super) fn through_ids_writer_fields(
+    model: &Model,
+    through_joins: &ThroughJoins,
+    runtime_relation: super::RuntimeRelation,
+) -> Vec<Symbol> {
+    model
+        .associations()
+        .filter_map(|a| match a {
+            Association::HasMany { name, target, through: Some(_), .. } => {
+                through_ids_writer(model, name, target, through_joins, runtime_relation).map(|_| ids_field(name))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn ids_field(name: &Symbol) -> Symbol {
+    Symbol::from(format!("{}_ids", crate::naming::singularize(name.as_str())))
+}
+
+/// `<singular>_ids=(ids)` for a `has_many :through` whose collection
+/// writer is synthesized: Rails' `collection_singular_ids=`, which drops
+/// blank ids (a form's hidden `""`), finds the records in the order the
+/// ids name them, raises RecordNotFound when one is missing, and assigns
+/// the collection through its writer. The Ruby family only: the body
+/// reads the runtime Relation, and elsewhere the field stays without a
+/// writer, which the permit filter reports.
+fn through_ids_writer(
+    model: &Model,
+    name: &Symbol,
+    target: &ClassId,
+    through_joins: &ThroughJoins,
+    runtime_relation: super::RuntimeRelation,
+) -> Option<MethodDef> {
+    if runtime_relation != super::RuntimeRelation::Present || !through_joins.writer(name) {
+        return None;
+    }
+    let field = ids_field(name);
+    let writer = Symbol::from(format!("{}=", field.as_str()));
+    let collection_writer = Symbol::from(format!("{}=", name.as_str()));
+    if model_defines_instance_method(model, &writer) || model_defines_instance_method(model, &collection_writer) {
+        return None;
+    }
+    let target_name = target.0.as_str();
+    let plural = crate::naming::pluralize(target_name.rsplit("::").next().unwrap_or(target_name));
+    let source = format!(
+        "def {field}=(ids)\n  \
+           wanted = ids.to_a.map {{ |id| id.to_s }}.reject {{ |id| id.strip.empty? }}\n  \
+           found = ::{target_name}.where(id: wanted).to_a\n  \
+           records = wanted.map {{ |id| found.find {{ |record| record.id.to_s == id }} }}\n  \
+           if records.include?(nil)\n    \
+             raise ActiveRecord::RecordNotFound, \"Couldn't find all {plural} with 'id': (#{{wanted.join(', ')}}) (found #{{records.compact.uniq.size}} results, but was looking for #{{wanted.uniq.size}}).\"\n  \
+           end\n  \
+           self.{name} = records\n  \
+           nil\n\
+         end\n",
+        field = field.as_str(),
+        name = name.as_str(),
+    );
+    let mut method = crate::runtime_src::parse_methods(&source).ok()?.into_iter().next()?;
+    method.enclosing_class = Some(model.name.0.clone());
+    method.receiver = MethodReceiver::Instance;
+    Some(method)
+}
+
 /// `<singular>_ids` — the id list Rails generates for every has_many
 /// (`room.user_ids` for `has_many :users, through: :memberships`).
 ///
@@ -1082,9 +1154,10 @@ fn synth_has_many_reader(
 /// projected; the alternative is a body that only some targets compile.
 ///
 /// Reader-only. Rails also generates `<singular>_ids=`, which assigns
-/// the collection by id; that is the collection writer's job (see the
-/// `:through` writer above) and it is not synthesized here, so it
-/// stays a NoMethodError rather than a half-writer.
+/// the collection by id: [`through_ids_writer`] writes it for a
+/// `:through` collection whose writer is synthesized, on the Ruby
+/// family; anywhere else it stays a NoMethodError rather than a
+/// half-writer.
 fn synth_has_many_id_reader(owner: &ClassId, name: &Symbol) -> MethodDef {
     let method_name =
         Symbol::from(format!("{}_ids", crate::naming::singularize(name.as_str())));

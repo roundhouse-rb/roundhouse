@@ -644,6 +644,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("readonly?", Ty::Bool),
         ("busy_timeout=", Ty::Int),
         ("busy_handler_timeout=", Ty::Int),
+        ("authorizer=", Ty::Untyped),
         // A schema-owning app (a search index kept in SQLite): the
         // batch answers its last statement's first row; `transaction`
         // answers its block's value (true without one).
@@ -1154,10 +1155,46 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("Encoding::UndefinedConversionError", "EncodingError"),
         ("Encoding::InvalidByteSequenceError", "EncodingError"),
         ("Encoding::ConverterNotFoundError", "EncodingError"),
+        // `SQLite3::Database#authorizer=` raises this on `SQLITE_AUTH` (23).
+        ("SQLite3::AuthorizationException", "SQLite3::Exception"),
+        // rack 3.2's `Rack::Multipart` error classes (each includes `Rack::BadRequest`).
+        // `Rack::Multipart::Error` is an alias of `BoundaryTooLongError`.
+        ("Rack::Multipart::BoundaryTooLongError", "StandardError"),
+        ("Rack::Multipart::Error", "StandardError"),
+        ("Rack::Multipart::MultipartPartLimitError", "Errno::EMFILE"),
+        ("Rack::Multipart::MultipartTotalPartLimitError", "StandardError"),
     ] {
         register_stdlib_class(classes, exc, &[], &exception_surface);
         classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
             Some(ClassId(Symbol::from(parent)));
+    }
+    // `Rack::BadRequest` — marker module included by Rack 3's multipart and
+    // query-parser errors (`rescue Rack::BadRequest => error`).
+    register_stdlib_class(classes, "Rack::BadRequest", &[], &exception_surface);
+    classes.entry(ClassId(Symbol::from("Rack::BadRequest"))).or_default().is_module = true;
+    {
+        let multipart = classes.entry(ClassId(Symbol::from("Rack::Multipart"))).or_default();
+        multipart.is_module = true;
+        multipart.gem_boundary = true;
+        multipart.constants.insert(
+            Symbol::from("Error"),
+            Ty::Class {
+                id: ClassId(Symbol::from("Rack::Multipart::BoundaryTooLongError")),
+                args: vec![].into(),
+            },
+        );
+    }
+    for exc in [
+        "Rack::Multipart::Error",
+        "Rack::Multipart::BoundaryTooLongError",
+        "Rack::Multipart::MultipartPartLimitError",
+        "Rack::Multipart::MultipartTotalPartLimitError",
+    ] {
+        classes
+            .entry(ClassId(Symbol::from(exc)))
+            .or_default()
+            .includes
+            .push(ClassId(Symbol::from("Rack::BadRequest")));
     }
     register_stdlib_class(classes, "SystemExit", &[], &[("status", Ty::Int), ("success?", Ty::Bool)]);
     register_stdlib_class(classes, "SignalException", &[], &[("signo", Ty::Int), ("signm", Ty::Str)]);
@@ -1248,8 +1285,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActiveRecord::ConnectionFailed", None),
         ("ActiveRecord::ConnectionTimeoutError", None),
         ("ActiveRecord::NoDatabaseError", None),
+        ("ActiveRecord::Encryption::Errors::Base", None),
         ("ActiveRecord::Encryption::Errors::Decryption", None),
         ("ActiveRecord::Encryption::Errors::Configuration", None),
+        ("ActiveRecord::Encryption::Errors::EncryptedContentIntegrity", None),
+        ("ActiveRecord::Encryption::Errors::KeyProvider", None),
         ("ActiveJob::EnqueueError", None),
         // Names overlap `project::RUBY_FAMILY_RUNTIME_CONSTANTS` (emit
         // ledger). Keep extras here — inference needs the readers.
@@ -1276,6 +1316,43 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "ActiveRecord::StaleObjectError", &[], &[("attempted_action", Ty::Untyped)]);
     classes.entry(ClassId(Symbol::from("ActiveRecord::StaleObjectError"))).or_default().parent =
         Some(ClassId(Symbol::from("ActiveRecord::ActiveRecordError")));
+    for sub in [
+        "ActiveRecord::Encryption::Errors::Decryption",
+        "ActiveRecord::Encryption::Errors::Configuration",
+        "ActiveRecord::Encryption::Errors::EncryptedContentIntegrity",
+        "ActiveRecord::Encryption::Errors::KeyProvider",
+    ] {
+        classes.entry(ClassId(Symbol::from(sub))).or_default().parent =
+            Some(ClassId(Symbol::from("ActiveRecord::Encryption::Errors::Base")));
+    }
+    let ar_enc_config = Ty::Class {
+        id: ClassId(Symbol::from("ActiveRecord::Encryption::Config")),
+        args: vec![].into(),
+    };
+    let enc_str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+    register_stdlib_class(classes, "ActiveRecord::Encryption::Config", &[], &[
+        ("primary_key", Ty::Untyped),
+        ("primary_key=", Ty::Untyped),
+        ("deterministic_key", Ty::Untyped),
+        ("deterministic_key=", Ty::Untyped),
+        ("key_derivation_salt", enc_str_or_nil.clone()),
+        ("key_derivation_salt=", enc_str_or_nil.clone()),
+        ("support_unencrypted_data", Ty::Bool),
+        ("support_unencrypted_data=", Ty::Bool),
+        ("extend_queries", Ty::Bool),
+        ("extend_queries=", Ty::Bool),
+        ("compress", Ty::Bool),
+        ("compress=", Ty::Bool),
+        ("compression_threshold", Ty::Int),
+        ("compression_threshold=", Ty::Int),
+    ]);
+    register_stdlib_class(classes, "ActiveRecord::Encryption", &[
+        ("config", ar_enc_config),
+        ("configure", Ty::Nil),
+        ("reset_config!", Ty::Nil),
+        ("encrypt_column", enc_str_or_nil.clone()),
+        ("decrypt_column", enc_str_or_nil),
+    ], &[]);
     // `Associations::Preloader#call` — the ruby-family class in
     // preloading.rb. A two-keyword call is rewritten before it runs.
     register_stdlib_class(classes, "ActiveRecord::Associations::Preloader", &[], &[

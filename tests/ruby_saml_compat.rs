@@ -183,6 +183,11 @@ fn ruby_saml_sqlite_stmt_and_rsa_pem_emit_and_run() {
 require "openssl"
 require "base64"
 require "time"
+class Module
+  def ffi_source(_); end
+  def ffi_callback(*); end
+  def ffi_func(*); end
+end
 require_relative "runtime/ruby_saml"
 require_relative "app/models/saml_helper"
 

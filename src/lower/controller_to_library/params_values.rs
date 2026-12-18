@@ -137,13 +137,31 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
 "#);
         signatures.push_str("  def as_json: () -> Hash[String, Roundhouse::ParamValue]\n");
     }
+    // The receiver of a String inflection grounded on a `[]` read: the
+    // String itself, or the NoMethodError the inflection raises in Rails
+    // on nil (a key the request left out) or another value, named as
+    // Ruby names it (the ParamValue variants; no `value.class`, which a
+    // generated body cannot type).
     source.push_str(r#"
   def self.__rh_param_value(values, key)
     values.fetch(key, nil)
   end
+
+  def self.__rh_string_receiver(value, method)
+    return value if value.is_a?(String)
+    receiver = "nil"
+    receiver = "an instance of Integer" if value.is_a?(Integer)
+    receiver = "an instance of Float" if value.is_a?(Float)
+    receiver = "true" if value == true
+    receiver = "false" if value == false
+    receiver = "an instance of Hash" if value.is_a?(Hash)
+    receiver = "an instance of Array" if value.is_a?(Array)
+    raise NoMethodError, "undefined method '" + method + "' for " + receiver
+  end
 end
 "#);
     signatures.push_str("  def self.__rh_param_value: (Hash[String, Roundhouse::ParamValue], String) -> Roundhouse::ParamValue\n");
+    signatures.push_str("  def self.__rh_string_receiver: (Roundhouse::ParamValue, String) -> String\n");
     signatures.push_str("end\n");
     crate::runtime_src::parse_library_with_rbs(source.as_bytes(), &signatures, "<params_values>")
         .expect("typed permitted values template")

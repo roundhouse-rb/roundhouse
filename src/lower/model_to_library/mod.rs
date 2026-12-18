@@ -487,7 +487,10 @@ pub(crate) fn lower_models_inner_with_ruby_values(
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
     // Every target's lowering holds a NOT NULL integer that `presence:`
     // checks unset until assigned, as Rails reads it nil until then.
-    let unset_schema = crate::lower::validations::hold_unset_presence_columns(models, schema);
+    // Encrypted NOT NULL columns also stay nil until assigned so reading
+    // an unassigned record does not try to decrypt `""`.
+    let mut unset_schema = crate::lower::validations::hold_unset_presence_columns(models, schema);
+    crate::lower::encrypts::allow_unset_encrypted_columns(models, &mut unset_schema);
     let schema = &unset_schema;
     let mut all_methods: Vec<(Vec<MethodDef>, ClassId, Option<&Table>, &Model)> = Vec::new();
     let string_enums = if ruby_read_values { crate::lower::arel::StringEnums::of_models(models, schema) } else { Default::default() };
@@ -1173,12 +1176,47 @@ pub(crate) fn encrypts_diagnostics(app: &crate::App) -> Vec<crate::diagnostic::D
             }
             let ExprNode::Send { recv: None, method, .. } = &*expr.node else { continue };
             if method.as_str() != "encrypts"
+                || crate::lower::encrypts::claims(model, expr.span)
                 || expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
                 || expr.diagnostic().is_some() || !seen.insert(expr.span)
             {
                 continue;
             }
             out.push(refuse(expr.span));
+        }
+        // Case-insensitive uniqueness on an encrypted column compares ciphertext
+        // in SQL, so it works only when the column is deterministically encrypted
+        // with `downcase: true`. Refuse unsupported schemes rather than silently
+        // comparing `LOWER(ciphertext) = LOWER(plaintext)`.
+        let decls = crate::lower::encrypts::encrypts_decls(model);
+        if !decls.is_empty() {
+            for item in &model.body {
+                let crate::dialect::ModelBodyItem::Validation { validation: v, .. } = item else { continue };
+                let column = model
+                    .associations()
+                    .find_map(|a| match a {
+                        crate::dialect::Association::BelongsTo { name, foreign_key, polymorphic: false, .. }
+                            if name == &v.attribute => Some(foreign_key.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| v.attribute.clone());
+                let Some(decl) = decls.iter().find(|d| d.column == column) else { continue };
+                if decl.opts.deterministic && decl.opts.downcase {
+                    continue;
+                }
+                if v.rules.iter().any(|r| matches!(r, crate::dialect::ValidationRule::Uniqueness { case_sensitive: false, .. })) {
+                    out.push(crate::diagnostic::Diagnostic::unsupported(
+                        item.span(),
+                        None,
+                        "uniqueness",
+                        format!(
+                            "case-insensitive uniqueness validation on encrypted column `{}` in `{}` requires `deterministic: true, downcase: true`",
+                            column.as_str(),
+                            model.name.0.as_str()
+                        ),
+                    ));
+                }
+            }
         }
     }
     out
@@ -1274,11 +1312,14 @@ fn writable_permit_fields(
     model: &Model,
     table: Option<&crate::schema::Table>,
     fields: &[crate::ident::Symbol],
+    ids_writers: &[crate::ident::Symbol],
 ) -> Vec<crate::ident::Symbol> {
     use crate::diagnostic::{Diagnostic, DiagnosticKind};
     use crate::ident::Symbol;
 
-    let writable = writable_field_set_for_table(model, table);
+    let mut writable = writable_field_set_for_table(model, table);
+    // A `has_many :through`'s `<singular>_ids=` (`associations::through_ids_writer`).
+    writable.extend(ids_writers.iter().cloned());
 
     fields
         .iter()
@@ -1535,6 +1576,7 @@ fn build_methods_with_finder_inputs(
 
     let through_joins = ThroughJoins::decide(model, models);
     let mut methods: Vec<MethodDef> = Vec::new();
+    let ids_writers = associations::through_ids_writer_fields(model, &through_joins, runtime_relation);
 
     if let Some(table) = schema.tables.get(&model.table.0) {
         let resource = crate::ident::Symbol::from(crate::naming::snake_case(model.name.0.as_str()));
@@ -1552,7 +1594,7 @@ fn build_methods_with_finder_inputs(
         // every permitted field (registration above uses the unfiltered
         // spec); only the assignment synthesis narrows.
         let writable_fields =
-            permitted_fields.map(|fields| writable_permit_fields(model, Some(table), fields));
+            permitted_fields.map(|fields| writable_permit_fields(model, Some(table), fields, &ids_writers));
         let permitted_fields = writable_fields.as_deref();
         push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name));
         // Per-model Level-3 adapter primitives (`_adapter_find_by_id`, etc.)
@@ -1599,18 +1641,18 @@ fn build_methods_with_finder_inputs(
                 .cloned()
                 .collect();
             if spec.is_canonical {
-                let writable = writable_permit_fields(model, Some(table), &scalar);
+                let writable = writable_permit_fields(model, Some(table), &scalar, &ids_writers);
                 self::schema::push_update_typed_variants(
                     &mut methods, model, &writable, &assocs, table, spec,
                 );
                 continue;
             }
-            let writable = writable_permit_fields(model, Some(table), &spec.fields);
+            let writable = writable_permit_fields(model, Some(table), &spec.fields, &ids_writers);
             self::schema::push_from_params_method(
                 &mut methods, model, &writable, Some(table), spec,
                 crate::lower::controller_to_library::params::model_from_params_name(spec),
             );
-            let writable = writable_permit_fields(model, Some(table), &scalar);
+            let writable = writable_permit_fields(model, Some(table), &scalar, &ids_writers);
             self::schema::push_update_typed_variants(
                 &mut methods, model, &writable, &assocs, table, spec,
             );
@@ -1650,7 +1692,7 @@ fn build_methods_with_finder_inputs(
             }) {
                 continue;
             }
-            let writable = writable_permit_fields(model, None, &spec.fields);
+            let writable = writable_permit_fields(model, None, &spec.fields, &[]);
             self::schema::push_from_params_method(
                 &mut methods, model, &writable, None, spec,
                 factory,

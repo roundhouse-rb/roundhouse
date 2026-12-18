@@ -95,6 +95,7 @@ fn tiny_blog_round_trips() {
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
         refused_class_macros: Vec::new(),
+        declined_encrypts: Vec::new(),
         i18n: Default::default(),
         span: Span::synthetic(),
     };
@@ -141,6 +142,8 @@ fn tiny_blog_round_trips() {
         layout: Default::default(),
         sibling_classes: Vec::new(),
         csp_header: false,
+        enclosing_nesting: Vec::new(),
+        scope_const_barriers: Vec::new(),
     };
 
     let routes = RouteTable {
@@ -197,6 +200,7 @@ fn tiny_blog_round_trips() {
         app_requires: Vec::new(),
         sql_functions: Vec::new(),
         database_pragmas: Vec::new(),
+        database_pool_sizes: Vec::new(),
         databases: Vec::new(),
         model_databases: Default::default(),
         database_refusals: Vec::new(),
@@ -272,6 +276,8 @@ fn tiny_blog_round_trips() {
         html_safe_method_defs: Default::default(),
         html_safe_whole_defs: Default::default(),
         time_formats: std::collections::BTreeMap::new(),
+        date_format_names: std::collections::BTreeSet::new(),
+        typed_store_date_attrs: std::collections::BTreeSet::new(),
         generated_helper_methods: std::collections::BTreeMap::new(),
         module_mixins: Vec::new(),
         rake_tasks_source: None,

@@ -1747,6 +1747,37 @@ module ActiveSupport
     changed.getlocal
   end
 
+  # `time.change(year:, month:, day:, hour:, min:, sec:, usec:, nsec:)`,
+  # each nil when not given (`lower::time_calendar`). Rails' cascade: a
+  # given hour resets min, sec and the fraction; a given min resets sec
+  # and the fraction; a given sec resets the fraction. A UTC time stays
+  # UTC; one presented in the app's zone is resolved in that zone again,
+  # as a TimeWithZone's `change` is; any other offset is kept fixed, as
+  # Time's is.
+  def self.change_time(time, year, month, day, hour, min, sec, usec, nsec)
+    new_year = year.nil? ? time.year : year
+    new_month = month.nil? ? time.month : month
+    new_day = day.nil? ? time.day : day
+    new_hour = hour.nil? ? time.hour : hour
+    new_min = min.nil? ? (hour.nil? ? time.min : 0) : min
+    new_sec = sec.nil? ? (hour.nil? && min.nil? ? time.sec : 0) : sec
+    raise ArgumentError, "Can't change both :nsec and :usec at the same time" unless nsec.nil? || usec.nil?
+    new_nsec = time.nsec
+    new_nsec = 0 unless hour.nil? && min.nil? && sec.nil?
+    new_nsec = usec * 1000 unless usec.nil?
+    new_nsec = nsec unless nsec.nil?
+    raise ArgumentError, "argument out of range" if new_nsec < 0 || new_nsec >= 1_000_000_000
+    if time.utc?
+      return Time.at(Time.utc(new_year, new_month, new_day, new_hour, new_min, new_sec).to_i, new_nsec, :nsec).getutc
+    end
+    zone = current_zone
+    if !zone.nil? && zone.offset_at(time.to_i) == time.utc_offset
+      return local_time(new_year, new_month, new_day, new_hour, new_min, new_sec, new_nsec)
+    end
+    wall = Time.utc(new_year, new_month, new_day, new_hour, new_min, new_sec).to_i
+    Time.at(wall - time.utc_offset, new_nsec, :nsec).getlocal(time.utc_offset)
+  end
+
   def self.beginning_of_minute(t)
     local_time(t.year, t.month, t.day, t.hour, t.min, 0, 0)
   end

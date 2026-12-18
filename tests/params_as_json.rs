@@ -21,6 +21,8 @@
 mod emit_and_run;
 #[path = "support/params_as_json_app.rs"]
 mod params_as_json_app;
+#[path = "support/value_map_inflection_app.rs"]
+mod value_map_inflection_app;
 
 use roundhouse::project::BuildTarget;
 
@@ -376,4 +378,28 @@ end
         .write("test/controllers/probe_children_controller_test.rb", test)
         .run_test("test/controllers/probe_children_controller_test.rb")
         .assert_passes();
+}
+
+/// A String inflection on the value map's `[]` read: the String's
+/// inflection, and NoMethodError for nil (a key the request left out) or
+/// an Integer, as Rails answers. The grounded runtime helpers answer
+/// `""` or `"123"` for those, so the read goes through the class's
+/// String check first.
+#[test]
+fn an_inflection_on_a_value_map_read_answers_as_rails_on_ruby() {
+    let script = format!("require_relative \"app/controllers/probes_controller\"\n{}", value_map_inflection_app::SCRIPT);
+    let run = value_map_inflection_app::app().run_ruby(&script);
+    run.assert_passes();
+    assert!(run.stdout.contains("value map inflection passed"), "{}\n{}", run.stdout, run.stderr);
+}
+
+/// An inflection with an argument (`remove(pattern)`) on the value map's
+/// read: the argument runs, and raises its own exception, before the
+/// method fails on a key the request left out, as in Ruby.
+#[test]
+fn an_inflection_argument_runs_before_a_nil_read_fails_on_ruby() {
+    let script = format!("require_relative \"app/controllers/probes_controller\"\n{}", value_map_inflection_app::ORDER_SCRIPT);
+    let run = value_map_inflection_app::app().run_ruby(&script);
+    run.assert_passes();
+    assert!(run.stdout.contains("value map argument order passed"), "{}\n{}", run.stdout, run.stderr);
 }

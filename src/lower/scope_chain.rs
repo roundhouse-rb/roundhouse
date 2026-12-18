@@ -2939,6 +2939,7 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                         method.as_str(),
                         "find"
                             | "sum"
+                            | "sum_integer"
                             | "find_by"
                             | "find_by!"
                             | "find_sole_by"
@@ -3555,7 +3556,8 @@ fn is_relation_terminal(name: &str, args: &[Expr], block: Option<&Expr>) -> bool
         "find_each" | "find_in_batches" => true,
         // A column sum (`post.comments.sum(:votes)`); Array's `sum` takes
         // an initial value or a block, never a column.
-        "sum" => args.len() == 1 && block.is_none() && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }),
+        // `sum_integer` is the lowering's spelling of `sum(:col)` on an integer column.
+        "sum" | "sum_integer" => args.len() == 1 && block.is_none() && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }),
         _ => matches!(
             name,
             "ids" | "pluck" | "count" | "first" | "last" | "exists?" | "any?" | "empty?" | "size"
@@ -3736,6 +3738,27 @@ pub(crate) fn owner_reads_once(owner: &Expr) -> bool {
 /// `Room.find(id)`) would be evaluated once per mention.
 fn owner_repeats_safely(owner: &Expr) -> bool {
     matches!(&*owner.node, ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef)
+}
+
+/// The relation-chain form of `owner_repeats_safely`: a constant, local,
+/// ivar or `self`, then calls whose arguments are literals, locals, ivars,
+/// constants or `self` (in a hash or array too). `Score.where(points: 3)`
+/// repeats safely; `Score.where(points: next_points)` runs `next_points`
+/// once per mention.
+fn relation_repeats_safely(rel: &Expr) -> bool {
+    fn plain(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef | ExprNode::Const { .. } => true,
+            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| plain(k) && plain(v)),
+            ExprNode::Array { elements, .. } => elements.iter().all(plain),
+            _ => false,
+        }
+    }
+    match &*rel.node {
+        ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef | ExprNode::Const { .. } => true,
+        ExprNode::Send { recv: Some(recv), args, block: None, .. } => relation_repeats_safely(recv) && args.iter().all(plain),
+        _ => false,
+    }
 }
 
 /// Does evaluating `value` run no code: a local or block parameter, an
@@ -4298,6 +4321,135 @@ fn join_spec_sql(model: &ClassId, spec: &Expr, kind: &str, ctx: &Ctx) -> Option<
 /// The `<name>_type` value a polymorphic condition uses for a record that is
 /// none of the association's implementors: matches no stored row.
 const POLYMORPHIC_NO_TYPE: &str = "<not a polymorphic type>";
+
+/// A one-hash finder on a relation of `model`, its condition keys read
+/// as `where` reads them (an association name is its foreign key).
+/// `None` leaves the call as written.
+///
+/// The `find_by` family keeps its terminal, or becomes `where(…)` and
+/// the bare terminal when the lowered condition needs `where`'s binds.
+///
+/// `find_or_initialize_by` / `find_or_create_by(!)` are Rails'
+/// `find_by(attributes) || new / create / create!(attributes)`, and the
+/// two halves read the hash differently: the query wants `act_id`, the
+/// build wants the association, whose writer sets both `act` and
+/// `act_id`. So when lowering changes a key, the call becomes
+/// `rel.find_by(<lowered>) || rel.build / create / create!(<as written>)`
+/// (#2733). Each value is read twice, so they must be pure reads; a
+/// block, or a condition that needs a join, keeps the runtime method.
+#[allow(clippy::too_many_arguments)]
+/// `act: a, act_id: b` lowers to two `act_id` keys, and a Hash keeps only
+/// the last: the lookup would drop a condition Rails ANDs. True when the
+/// lowered condition hash names one key twice.
+fn lowered_keys_collide(args: &[Expr]) -> bool {
+    let [arg] = args else { return false };
+    let ExprNode::Hash { entries, .. } = &*arg.node else { return false };
+    let mut seen = std::collections::BTreeSet::new();
+    !entries.iter().all(|(k, _)| match &*k.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => seen.insert(value.clone()),
+        _ => true,
+    })
+}
+
+/// `repeats_safely`: evaluating the receiver a second time runs nothing
+/// (see `owner_repeats_safely` and `relation_repeats_safely`). The
+/// find-or rewrite names it twice, in the lookup and in the record built
+/// on a miss, so without it the call stays as written.
+#[allow(clippy::too_many_arguments)]
+fn lower_condition_finder(
+    span: crate::span::Span,
+    rel: &Expr,
+    repeats_safely: bool,
+    model: &ClassId,
+    method: &Symbol,
+    args: &[Expr],
+    block: Option<&Expr>,
+    parenthesized: bool,
+    ctx: &Ctx,
+) -> Option<Expr> {
+    if block.is_some() || !matches!(args, [a] if matches!(&*a.node, ExprNode::Hash { .. })) {
+        return None;
+    }
+    let send = |recv: Expr, method: Symbol, args: Vec<Expr>, parenthesized: bool| {
+        syn(span, ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized })
+    };
+    let where_name = Symbol::from("where");
+    let after_where = match method.as_str() {
+        "find_by" => Some("first"),
+        "find_by!" => Some("first!"),
+        "find_sole_by" => Some("sole"),
+        "destroy_by" => Some("destroy_all"),
+        "delete_by" => Some("delete_all"),
+        "exists?" => Some("exists?"),
+        _ => None,
+    };
+    if let Some(terminal) = after_where {
+        let mut args = args.to_vec();
+        let aliases = lower_relation_args(model, &where_name, &mut args, ctx);
+        let mut r = rel.clone();
+        let unapplied = apply_join_aliases(&mut r, model, &aliases, ctx);
+        key_unapplied_aliases_by_table(&mut args, model, &unapplied, ctx);
+        if lowered_keys_collide(&args) {
+            return None;
+        }
+        if matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. })) {
+            return Some(send(r, method.clone(), args, parenthesized));
+        }
+        let filtered = send(r, where_name, args, true);
+        return Some(send(filtered, Symbol::from(terminal), vec![], false));
+    }
+    let build = match method.as_str() {
+        "find_or_initialize_by" => "build",
+        "find_or_create_by" => "create",
+        "find_or_create_by!" => "create!",
+        _ => return None,
+    };
+    if !repeats_safely {
+        return None;
+    }
+    let ExprNode::Hash { entries, .. } = &*args[0].node else { return None };
+    let keys = |entries: &[(Expr, Expr)]| -> Option<Vec<Symbol>> {
+        entries
+            .iter()
+            .map(|(k, _)| match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let written = keys(entries)?;
+    // Each value is written twice, in the lookup and in the record built
+    // on a miss, so only a literal or a variable read is reused, as in
+    // `first_or_create`'s `creation_pairs`: a call could answer differently
+    // the second time.
+    if !entries.iter().all(|(_, v)| matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. })) {
+        return None;
+    }
+    let mut lowered = args.to_vec();
+    if !lower_relation_args(model, &where_name, &mut lowered, ctx).is_empty() {
+        return None;
+    }
+    let [condition] = lowered.as_slice() else { return None };
+    let ExprNode::Hash { entries: lowered_entries, .. } = &*condition.node else { return None };
+    let lowered_keys = keys(lowered_entries)?;
+    if lowered_keys == written {
+        return None;
+    }
+    if lowered_keys_collide(&lowered) {
+        return None;
+    }
+    let mut found = send(rel.clone(), Symbol::from("find_by"), lowered, true);
+    let mut built = send(rel.clone(), Symbol::from(build), args.to_vec(), true);
+    let record = crate::ty::Ty::Class { id: model.clone(), args: vec![].into() };
+    found.ty = Some(crate::ty::Ty::Union { variants: vec![record.clone(), crate::ty::Ty::Nil].into() });
+    built.ty = Some(record.clone());
+    let mut out = syn(
+        span,
+        ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: crate::expr::BoolOpSurface::Symbol, left: found, right: built },
+    );
+    out.ty = Some(record);
+    Some(out)
+}
 
 fn lower_relation_args(
     model: &ClassId,
@@ -5106,6 +5258,11 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                 // the arel pass folds it to a whole-table query, which is
                 // what an unscoped `Model.count` means.
                 if is_relation_terminal(method.as_str(), &args, block.as_ref()) {
+                    // The condition hash keys off the model's associations here too: `find_by(act: act)` in a scope is `act_id` (#2733).
+                    if let Some(lowered) = lower_condition_finder(span, &var_expr(span, rel), true, self_model, &method, &args, block.as_ref(), parenthesized, ctx) {
+                        *expr = lowered;
+                        return None;
+                    }
                     let method = counted_terminal(&method, &args, block.as_ref()).unwrap_or(method);
                     *expr = put(span, Some(var_expr(span, rel)), method, args, block, parenthesized);
                     return None;
@@ -6053,6 +6210,15 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             // `memberships.destroy_by user: users`, a column
                             // that does not exist; the Const arm has always
                             // called this and the seed arm never did.
+                            // `scores.find_or_initialize_by(act: act)`: the query reads
+                            // `act_id`, the build the association (#2733).
+                            if matches!(method.as_str(), "find_or_initialize_by" | "find_or_create_by" | "find_or_create_by!")
+                                && let Some(lowered) =
+                                    lower_condition_finder(span, &seed, owner_repeats_safely(ir), &target, &method, &args, block.as_ref(), parenthesized, ctx)
+                            {
+                                *expr = lowered;
+                                return None;
+                            }
                             let mut args = args;
                             let filter_terminal = if block.is_none()
                                 && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. }))
@@ -6214,30 +6380,8 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     return Some(mr);
                 }
                 // Not passed through as written, nor lowered in place: the condition keys off the target's associations (`comments.user` was read), and a lowered range or record list needs `where`'s binds, which a one-argument terminal does not take.
-                let after_where = match method.as_str() {
-                    "find_by" => Some("first"),
-                    "find_by!" => Some("first!"),
-                    "find_sole_by" => Some("sole"),
-                    "destroy_by" => Some("destroy_all"),
-                    "delete_by" => Some("delete_all"),
-                    "exists?" => Some("exists?"),
-                    _ => None,
-                };
-                if let Some(terminal) = after_where
-                    && block.is_none()
-                    && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. }))
-                {
-                    let where_name = Symbol::from("where");
-                    let aliases = lower_relation_args(&mr, &where_name, &mut args, ctx);
-                    let mut r = r;
-                    let unapplied = apply_join_aliases(&mut r, &mr, &aliases, ctx);
-                    key_unapplied_aliases_by_table(&mut args, &mr, &unapplied, ctx);
-                    if matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. })) {
-                        *expr = put(span, Some(r), method, args, block, parenthesized);
-                        return None;
-                    }
-                    let filtered = put(span, Some(r), where_name, args, None, true);
-                    *expr = put(span, Some(filtered), Symbol::from(terminal), vec![], None, false);
+                if let Some(lowered) = lower_condition_finder(span, &r, relation_repeats_safely(&r), &mr, &method, &args, block.as_ref(), parenthesized, ctx) {
+                    *expr = lowered;
                     return None;
                 }
                 *expr = put(span, Some(r), method, args, block, parenthesized);

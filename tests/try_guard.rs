@@ -292,6 +292,23 @@ fn a_definer_covers_its_definer_descendants_with_one_test() {
 /// `--target futamura`'s whole-route replacement.
 #[test]
 fn a_try_on_a_nullable_receiver_resolves_through_the_narrowing() {
+    let errors = nullable_receiver_errors("@label = @user.try(:name)\n    @shout = @user.try(\"name\")");
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+/// The same receiver under the nil guard, which a name every object answers keeps: `@user && @user.to_param` has
+/// to resolve on `User?` as the narrowed call did.
+#[test]
+fn a_try_on_a_nullable_receiver_resolves_through_the_nil_guard() {
+    let errors = nullable_receiver_errors("@label = @user.try(:to_param)\n    @shout = @user.try(:presence)");
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+/// The errors `diagnose` reports for an action that looks a `User?` up and runs `tries` on it.
+fn nullable_receiver_errors(tries: &str) -> Vec<String> {
+    let controller = format!(
+        "class RoomsController < ApplicationController\n  def index\n    @user = User.find_by(name: params[:name])\n    {tries}\n  end\nend\n"
+    );
     let mut all: Vec<(&str, &str)> = vec![
         ("db/schema.rb", SCHEMA),
         ("app/models/room.rb", "class Room < ApplicationRecord\nend\n"),
@@ -301,10 +318,7 @@ fn a_try_on_a_nullable_receiver_resolves_through_the_narrowing() {
             "app/controllers/application_controller.rb",
             "class ApplicationController < ActionController::Base\nend\n",
         ),
-        (
-            "app/controllers/rooms_controller.rb",
-            "class RoomsController < ApplicationController\n  def index\n    @user = User.find_by(name: params[:name])\n    @label = @user.try(:name)\n    @shout = @user.try(\"name\")\n  end\nend\n",
-        ),
+        ("app/controllers/rooms_controller.rb", &controller),
         ("app/views/rooms/index.html.erb", "<p><%= @label %> <%= @shout %></p>\n"),
         ("config/routes.rb", "Rails.application.routes.draw do\n  resources :rooms\nend\n"),
     ];
@@ -315,12 +329,11 @@ fn a_try_on_a_nullable_receiver_resolves_through_the_narrowing() {
         .collect();
     let mut app = ingest_app_from_tree(tree).expect("ingest");
     let _ = roundhouse::session::analyze_and_lower(&mut app);
-    let errors: Vec<String> = roundhouse::analyze::diagnose(&app)
+    roundhouse::analyze::diagnose(&app)
         .into_iter()
         .filter(|d| d.severity == roundhouse::analyze::Severity::Error)
         .map(|d| d.message)
-        .collect();
-    assert!(errors.is_empty(), "{errors:#?}");
+        .collect()
 }
 
 /// A name Ruby's own Hash / String / … define too is not narrowed to the
@@ -368,4 +381,103 @@ fn an_untyped_receiver_counts_the_runtime_classes_that_answer_the_name() {
     )]);
     assert!(!src.contains("config.is_a?(User)"), "Rails' config answers `relative_url_root` too:\n{src}");
     assert!(src.contains("config && config.relative_url_root"), "{src}");
+}
+
+/// What `User#probe(other)` lowers to with `body` as its statements. `Stack` is an app class that defines every name
+/// these tests ask for, so each `try` has a definer the guard could narrow to.
+fn probe(body: &str) -> String {
+    let stack = "class Stack\n  def push(x)\n    x\n  end\n\n  def truncate(n)\n    n\n  end\n\n  \
+                 def squish\n    1\n  end\n\n  def to_param\n    \"s\"\n  end\n\n  def duplicable?\n    false\n  end\nend\n";
+    let user = format!("class User < ApplicationRecord\n  def probe(other)\n{body}  end\nend\n");
+    emit(&[("app/models/stack.rb", stack), ("app/models/user.rb", &user)])
+}
+
+/// A receiver known to be one core value is asked about its own class. A Hash has no `push`, though an Array does:
+/// Rails answers nil, where the nil guard called `push` on the Hash (and the call diagnosed as `no known method`).
+#[test]
+fn a_core_value_is_asked_about_its_own_class() {
+    let src = probe("    h = { a: 1 }\n    h.try(:push, 2)\n");
+    assert!(!src.contains("h && h.push(2)"), "a Hash answers no `push`:\n{src}");
+    assert!(src.contains("h.push(2) if h.is_a?(Stack)"), "{src}");
+}
+
+/// ...and its own class is Rails', not Ruby's alone. `truncate` is Integer's and Float's in Ruby, and ActiveSupport
+/// gives a String one too, so a String's `try(:truncate)` is still the call.
+#[test]
+fn a_core_value_answers_what_active_support_adds_to_its_class() {
+    let src = probe("    s = \"abc\"\n    s.try(:truncate, 2)\n");
+    assert!(!src.contains("is_a?(Stack)"), "{src}");
+    assert!(src.contains("s && s.truncate(2)"), "{src}");
+}
+
+/// A name only ActiveSupport gives a core value (`String#squish`) is not narrowed to the app's definers either:
+/// `is_a?(Stack)` answered nil for every String.
+#[test]
+fn an_active_support_method_of_a_core_value_keeps_the_nil_guard() {
+    let src = probe("    s = \"abc\"\n    s.try(:squish)\n");
+    assert!(!src.contains("is_a?(Stack)"), "a String answers `squish` too:\n{src}");
+}
+
+/// ...where the receiver is known to be that core value. One whose type does not say is still narrowed: the nil
+/// guard would call `squish` on whatever arrives, and the emitted runtime has no `String#squish` to answer it (the
+/// call on a typed String is a lowering), so it would raise where it answers nil.
+#[test]
+fn an_active_support_method_of_a_core_value_stays_narrowed_on_an_untyped_receiver() {
+    let src = probe("    other.try(:squish)\n");
+    assert!(!src.contains("other && other.squish"), "{src}");
+    assert!(src.contains("other.squish if other.is_a?(Stack)"), "{src}");
+}
+
+/// ActiveSupport gives every object `to_param`, `presence` and the like, as Ruby gives every object `to_s`.
+/// `3.try(:to_param)` is `"3"`, which `is_a?(Stack)` answered nil for.
+#[test]
+fn an_active_support_method_of_every_object_keeps_the_nil_guard() {
+    let src = probe("    n = 3\n    n.try(:to_param)\n");
+    assert!(!src.contains("is_a?(Stack)"), "{src}");
+    assert!(src.contains("n && n.to_param"), "{src}");
+
+    let src = probe("    other.try(:to_param)\n");
+    assert!(!src.contains("other.is_a?("), "{src}");
+    assert!(src.contains("other && other.to_param"), "{src}");
+}
+
+/// ...of the names the emitted Ruby gives every object. ActiveSupport gives every object `duplicable?` as well, but no
+/// emitted file defines it on an Integer, so the nil guard would raise for the `7` Rails answers true for. Such a
+/// name stays narrowed to the app's definers, on a receiver of any type.
+#[test]
+fn an_every_object_method_the_emitted_ruby_lacks_stays_narrowed() {
+    let src = probe("    other.try(:duplicable?)\n    n = 3\n    n.try(:duplicable?)\n");
+    assert!(!src.contains("&& other.duplicable?"), "{src}");
+    assert!(!src.contains("&& n.duplicable?"), "{src}");
+    assert!(src.contains("other.duplicable? if other.is_a?(Stack)"), "{src}");
+    assert!(src.contains("n.duplicable? if n.is_a?(Stack)"), "{src}");
+}
+
+/// A receiver that may be one of two core values keeps the nil guard only if both answer: `String | Integer` with
+/// `squish` would otherwise call it on the Integer, where Rails answers nil.
+#[test]
+fn a_union_of_core_values_keeps_the_nil_guard_only_if_every_variant_answers() {
+    let src = probe("    x = other ? \"a b\" : 7\n    x.try(:squish)\n");
+    assert!(!src.contains("x && x.squish"), "an Integer answers no `squish`:\n{src}");
+    assert!(src.contains("x.squish if x.is_a?(Stack)"), "{src}");
+}
+
+/// ...and the core variants that do answer are tested beside the app's definers: an Array in `Array | Integer` still
+/// pushes, where the app-only narrowing answered nil for it.
+#[test]
+fn a_union_tests_its_answering_core_variant_beside_the_app_definers() {
+    let src = probe("    x = other ? [1] : 7\n    x.try(:push, 2)\n");
+    assert!(src.contains("x.is_a?(Array)") && src.contains("x.is_a?(Stack)"), "{src}");
+}
+
+/// Past the arm bound the core arms still go in: with three app definers of `push` and an Array variant, the nil
+/// guard the bound fell back to would call `push` on the Integer.
+#[test]
+fn a_union_core_arm_is_kept_past_the_arm_bound() {
+    let extra = "class Pile\n  def push(x)\n    x\n  end\nend\n\nclass Heap\n  def push(x)\n    x\n  end\nend\n";
+    let stack = "class Stack\n  def push(x)\n    x\n  end\nend\n";
+    let user = "class User < ApplicationRecord\n  def probe(other)\n    x = other ? [1] : 7\n    x.try(:push, 2)\n  end\nend\n";
+    let src = emit(&[("app/models/stack.rb", stack), ("app/models/extra.rb", extra), ("app/models/user.rb", user)]);
+    assert!(!src.contains("x && x.push(2)"), "{src}");
+    assert!(src.contains("x.is_a?(Array)"), "{src}");
 }

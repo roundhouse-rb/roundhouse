@@ -237,6 +237,10 @@ impl<'a> DelegateEligibility<'a> {
                 .then(|| self.class_shapes.and_then(|shapes| shapes.get(method.as_str())))
                 .flatten();
             let Some((block, arity)) = (match class_shape {
+                // Not the class method's own arity for an operator or a setter: their forwarder's signature is fixed.
+                Some(shape) if super::operator_forwarder("", method.as_str()).is_some() || method.as_str().ends_with('=') => {
+                    (*shape == Some(synthesized_arity(method.as_str()))).then_some((false, 0))
+                }
                 Some(shape) => shape.map(|arity| (false, arity)),
                 None => self.call_shape(&name, method.as_str()),
             }) else { return None };

@@ -20,6 +20,7 @@ pub mod modulo;
 pub mod mul;
 pub mod operand;
 pub mod regex_literal;
+pub mod row_block;
 pub mod ops;
 pub mod schema_sql;
 pub mod seed_sql;

@@ -84,6 +84,11 @@ class Time
     ActiveSupport.noon(self)
   end
 
+  # Rails' `Time#change` / `TimeWithZone#change` (see `ActiveSupport.change_time`).
+  def change(year: nil, month: nil, day: nil, hour: nil, min: nil, sec: nil, usec: nil, nsec: nil)
+    ActiveSupport.change_time(self, year, month, day, hour, min, sec, usec, nsec)
+  end
+
   def at_noon
     ActiveSupport.noon(self)
   end

@@ -273,9 +273,10 @@ end
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn concern_class_delegate_stays_unexpanded_when_its_includers_disagree_on_arity() {
-    let root = scratch::dir("model-delegate-class-arity");
+/// The arity `Tagged`'s `delegate :tag_for, to: :class` is expanded with, beside a model answering `tag_for(x)`, given
+/// the other app files; `None` when it stays unexpanded.
+fn tagged_class_delegate_arity(tag: &str, others: &[(&str, impl AsRef<str>)]) -> Option<usize> {
+    let root = scratch::dir(&format!("model-delegate-class-arity-{tag}"));
     write_file(
         &root,
         "db/schema.rb",
@@ -296,11 +297,9 @@ fn concern_class_delegate_stays_unexpanded_when_its_includers_disagree_on_arity(
         "app/models/base_tag.rb",
         "class BaseTag < ApplicationRecord\n  include Tagged\n\n  def self.tag_for(x)\n    x\n  end\nend\n",
     );
-    write_file(
-        &root,
-        "app/services/plain_tag.rb",
-        "class PlainTag\n  include Tagged\n\n  def self.tag_for(x, y)\n    [x, y]\n  end\nend\n",
-    );
+    for (path, source) in others {
+        write_file(&root, path, source.as_ref());
+    }
 
     let app = ingest_app(&root).expect("ingest");
     let tagged = app
@@ -308,10 +307,290 @@ fn concern_class_delegate_stays_unexpanded_when_its_includers_disagree_on_arity(
         .iter()
         .find(|c| c.name.0.as_str() == "Tagged")
         .expect("Tagged");
-    assert!(
-        !tagged.methods.iter().any(|m| m.name.as_str() == "tag_for"),
+    let arity = tagged
+        .methods
+        .iter()
+        .find(|m| m.name.as_str() == "tag_for")
+        .map(|m| m.params.len());
+    let _ = std::fs::remove_dir_all(&root);
+    arity
+}
+
+#[test]
+fn concern_class_delegate_stays_unexpanded_when_its_includers_disagree_on_arity() {
+    let disagree = [(
+        "app/services/plain_tag.rb",
+        "class PlainTag\n  include Tagged\n\n  def self.tag_for(x, y)\n    [x, y]\n  end\nend\n",
+    )];
+    assert_eq!(
+        tagged_class_delegate_arity("disagree", &disagree),
+        None,
         "a model and a plain class answering `tag_for` with different arities must leave the concern's delegate unexpanded"
     );
+    let absent = [(
+        "app/services/plain_tag.rb",
+        "class PlainTag\n  include Tagged\n\n  def self.other\n    1\n  end\nend\n",
+    )];
+    assert_eq!(
+        tagged_class_delegate_arity("absent", &absent),
+        None,
+        "an includer that answers `tag_for` from elsewhere is no agreement with the one that defines it"
+    );
+    let redefined = [(
+        "app/services/plain_tag.rb",
+        "class PlainTag\n  include Tagged\n\n  def self.tag_for\n    0\n  end\n\n  def self.tag_for(x)\n    x\n  end\nend\n",
+    )];
+    assert_eq!(
+        tagged_class_delegate_arity("redefined", &redefined),
+        Some(1),
+        "the later of two definitions in one class is the one its delegate reaches"
+    );
+    let child_concern = [
+        (
+            "app/services/plain_base.rb",
+            "class PlainBase\n  def self.tag_for(x)\n    x\n  end\nend\n",
+        ),
+        (
+            "app/services/two_arg_tags.rb",
+            "module TwoArgTags\n  extend ActiveSupport::Concern\n\n  class_methods do\n    def tag_for(x, y)\n      [x, y]\n    end\n  end\nend\n",
+        ),
+        (
+            "app/services/plain_child.rb",
+            "class PlainChild < PlainBase\n  include Tagged\n  include TwoArgTags\nend\n",
+        ),
+    ];
+    assert_eq!(
+        tagged_class_delegate_arity("child-concern", &child_concern),
+        None,
+        "a child's concern answers `tag_for` ahead of its parent's own"
+    );
+    let concern = |name: &str, includes: &str, arity_params: &str| {
+        format!(
+            "module {name}\n  extend ActiveSupport::Concern\n{includes}\n  class_methods do\n    def tag_for({arity_params})\n      nil\n    end\n  end\nend\n"
+        )
+    };
+    let repeated = [
+        ("app/services/two_arg_tags.rb", concern("TwoArgTags", "", "x, y")),
+        (
+            "app/services/plain_base.rb",
+            "class PlainBase\n  include TwoArgTags\n\n  def self.tag_for(x)\n    x\n  end\nend\n".to_string(),
+        ),
+        ("app/services/plain_child.rb", "class PlainChild < PlainBase\n  include Tagged\n  include TwoArgTags\nend\n".to_string()),
+    ];
+    assert_eq!(
+        tagged_class_delegate_arity("repeated", &repeated),
+        Some(1),
+        "a concern the superclass already includes keeps the superclass's place"
+    );
+    for (tag, includes, expected) in [
+        ("one-call", "  include Tagged\n  include OneArgTags, TwoArgTags\n", Some(1)),
+        ("two-calls", "  include Tagged\n  include OneArgTags\n  include TwoArgTags\n", None),
+    ] {
+        let ordered = [
+            ("app/services/one_arg_tags.rb", concern("OneArgTags", "", "x")),
+            ("app/services/two_arg_tags.rb", concern("TwoArgTags", "", "x, y")),
+            ("app/services/plain_child.rb", format!("class PlainChild\n{includes}end\n")),
+        ];
+        assert_eq!(
+            tagged_class_delegate_arity(tag, &ordered),
+            expected,
+            "`include A, B` looks in A first, `include A; include B` in B first ({tag})"
+        );
+    }
+    for (tag, reopening) in [("wrapper-one-call", None), ("wrapper-reopened", Some("module Wrapper\n  include OneArgTags\nend\n"))] {
+        let mut wrapped = vec![
+            ("app/services/one_arg_tags.rb", concern("OneArgTags", "", "x")),
+            ("app/services/two_arg_tags.rb", concern("TwoArgTags", "", "x, y")),
+            (
+                "app/services/wrapper.rb",
+                "module Wrapper\n  extend ActiveSupport::Concern\n  include OneArgTags, TwoArgTags\n\n  def wrapped?\n    true\n  end\nend\n".to_string(),
+            ),
+            ("app/services/plain_child.rb", "class PlainChild\n  include Tagged\n  include Wrapper\nend\n".to_string()),
+        ];
+        if let Some(source) = reopening {
+            wrapped.push(("app/services/wrapper_more.rb", source.to_string()));
+        }
+        assert_eq!(
+            tagged_class_delegate_arity(tag, &wrapped),
+            Some(1),
+            "a module's `include A, B` looks in A first ({tag})"
+        );
+    }
+    let shared = [
+        ("app/services/shared_tags.rb", concern("SharedTags", "", "x, y")),
+        ("app/services/one_arg_tags.rb", concern("OneArgTags", "  include SharedTags\n", "x")),
+        (
+            "app/services/also_shared.rb",
+            "module AlsoShared\n  extend ActiveSupport::Concern\n  include SharedTags\n\n  def also?\n    true\n  end\nend\n".to_string(),
+        ),
+        (
+            "app/services/plain_child.rb",
+            "class PlainChild\n  include Tagged\n  include OneArgTags\n  include AlsoShared\nend\n".to_string(),
+        ),
+    ];
+    assert_eq!(
+        tagged_class_delegate_arity("shared", &shared),
+        Some(1),
+        "a dependency two concerns share sits below both"
+    );
+    let split = [
+        ("app/services/plain_tag.rb", "class PlainTag\n  include Tagged\nend\n"),
+        ("app/services/plain_tag_class_side.rb", "class PlainTag\n  def self.tag_for(x)\n    x\n  end\nend\n"),
+    ];
+    assert_eq!(
+        tagged_class_delegate_arity("split", &split),
+        Some(1),
+        "a class opened in two files is one includer"
+    );
+    for (tag, singleton) in [
+        ("module-def-self", "  def self.tag_for(x, y)\n    [x, y]\n  end\n"),
+        ("module-class-self", "  class << self\n    def tag_for(x, y)\n      [x, y]\n    end\n  end\n"),
+    ] {
+        let module_singleton = [
+            (
+                "app/services/plain_base.rb",
+                "class PlainBase\n  def self.tag_for(x)\n    x\n  end\nend\n".to_string(),
+            ),
+            (
+                "app/services/module_tags.rb",
+                format!("module ModuleTags\n  extend ActiveSupport::Concern\n\n{singleton}\n  def module_tagged?\n    true\n  end\nend\n"),
+            ),
+            (
+                "app/services/plain_child.rb",
+                "class PlainChild < PlainBase\n  include Tagged\n  include ModuleTags\nend\n".to_string(),
+            ),
+        ];
+        let module_singleton: Vec<(&str, &str)> = module_singleton.iter().map(|(p, s)| (*p, s.as_str())).collect();
+        assert_eq!(
+            tagged_class_delegate_arity(tag, &module_singleton),
+            Some(1),
+            "a module's own singleton `tag_for` ({tag}) stays on the module; the includer answers its parent's"
+        );
+    }
+}
 
+#[test]
+fn concern_class_delegate_of_an_operator_keeps_the_operator_signature() {
+    let plus_params = |tag: &str, definition: &str| {
+        let root = scratch::dir(&format!("model-delegate-class-operator-{tag}"));
+        write_file(
+            &root,
+            "db/schema.rb",
+            "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"amounts\", force: :cascade do |t|\n    t.integer \"cents\"\n  end\nend\n",
+        );
+        write_file(
+            &root,
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+        );
+        write_file(
+            &root,
+            "app/models/concerns/summed.rb",
+            "module Summed\n  extend ActiveSupport::Concern\n\n  delegate :+, to: :class\n\n  def summed?\n    true\n  end\nend\n",
+        );
+        write_file(&root, "app/models/amount.rb", &format!("class Amount < ApplicationRecord\n  include Summed\n\n{definition}end\n"));
+        let app = ingest_app(&root).expect("ingest");
+        let summed = app.library_classes.iter().find(|c| c.name.0.as_str() == "Summed").expect("Summed");
+        let params = summed.methods.iter().find(|m| m.name.as_str() == "+").map(|m| m.params.len());
+        let _ = std::fs::remove_dir_all(&root);
+        params
+    };
+    assert_eq!(plus_params("binary", "  def self.+(other)\n    other\n  end\n"), Some(1));
+    assert_eq!(
+        plus_params("two-arg", "  def self.+(x, y)\n    x\n  end\n"),
+        None,
+        "`def +(other)` cannot take the two arguments the class method wants"
+    );
+}
+
+#[test]
+fn model_class_delegate_reads_a_repeated_concern_from_the_parents_place() {
+    let root = scratch::dir("model-delegate-class-repeated-concern");
+    write_file(
+        &root,
+        "db/schema.rb",
+        "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"child_tags\", force: :cascade do |t|\n    t.string \"name\"\n  end\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/application_record.rb",
+        "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/concerns/two_arg_tags.rb",
+        "module TwoArgTags\n  extend ActiveSupport::Concern\n\n  class_methods do\n    def tag_for(x, y)\n      [x, y]\n    end\n  end\n\n  def two_arg?\n    true\n  end\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/base_tag.rb",
+        "class BaseTag < ApplicationRecord\n  self.abstract_class = true\n  include TwoArgTags\n\n  def self.tag_for(x)\n    x\n  end\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/child_tag.rb",
+        "class ChildTag < BaseTag\n  include TwoArgTags\n  delegate :tag_for, to: :class\n\n  def label\n    tag_for(1)\n  end\nend\n",
+    );
+    let app = ingest_app(&root).expect("ingest");
+    let methods: Vec<(String, usize)> = app
+        .models
+        .iter()
+        .find(|m| m.name.0.as_str() == "ChildTag")
+        .map(|m| instance_arities(m.methods()))
+        .or_else(|| {
+            app.library_classes
+                .iter()
+                .find(|c| c.name.0.as_str() == "ChildTag")
+                .map(|c| instance_arities(c.methods.iter()))
+        })
+        .expect("ChildTag");
     let _ = std::fs::remove_dir_all(&root);
+    let forwarders: Vec<usize> = methods.iter().filter(|(name, _)| name == "tag_for").map(|(_, params)| *params).collect();
+    assert_eq!(forwarders, vec![1], "the parent's `tag_for(x)` answers ahead of the concern it already includes");
+}
+
+fn instance_arities<'m>(methods: impl Iterator<Item = &'m roundhouse::dialect::MethodDef>) -> Vec<(String, usize)> {
+    methods
+        .filter(|d| d.receiver == roundhouse::dialect::MethodReceiver::Instance)
+        .map(|d| (d.name.as_str().to_string(), d.params.len()))
+        .collect()
+}
+
+#[test]
+fn model_class_delegate_reads_a_reopened_concerns_carrier() {
+    let root = scratch::dir("model-delegate-class-reopened-concern");
+    write_file(
+        &root,
+        "db/schema.rb",
+        "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"notes\", force: :cascade do |t|\n    t.string \"name\"\n  end\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/application_record.rb",
+        "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/concerns/reopened_tags.rb",
+        "module ReopenedTags\n  extend ActiveSupport::Concern\n\n  class_methods do\n    def tag_for(x)\n      x\n    end\n  end\n\n  def reopened?\n    true\n  end\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/concerns/reopened_tags_extra.rb",
+        "module ReopenedTags\n  def extra?\n    true\n  end\nend\n",
+    );
+    write_file(
+        &root,
+        "app/models/note.rb",
+        "class Note < ApplicationRecord\n  include ReopenedTags\n  delegate :tag_for, to: :class\nend\n",
+    );
+    let app = ingest_app(&root).expect("ingest");
+    let note = app.models.iter().find(|m| m.name.0.as_str() == "Note").expect("Note");
+    let forwarders: Vec<usize> = instance_arities(note.methods())
+        .into_iter()
+        .filter(|(name, _)| name == "tag_for")
+        .map(|(_, params)| params)
+        .collect();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(forwarders, vec![1], "the carrier in the module's first opening answers `tag_for(x)`");
 }

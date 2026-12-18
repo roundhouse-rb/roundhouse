@@ -651,6 +651,19 @@ impl Overlay {
         diags.into_iter().filter(|d| d.severity == Severity::Warning).collect()
     }
 
+    /// The analyze warnings the CLI lists for `target` (`--allow-unsupported`):
+    /// what `diagnose` reports on the app the target-aware lowering left,
+    /// the lowering's own warnings included.
+    pub fn analyze_warnings(self, target: BuildTarget) -> Vec<Diagnostic> {
+        let (scratch, source) = self.materialize();
+        let (app, _) = roundhouse::ingest::prism::scope(|| ingest_app(&source));
+        let mut app = app.expect("ingest the overlaid fixture");
+        let lower_diags = roundhouse::session::analyze_and_lower_for(&mut app, target);
+        let found: Vec<_> = diagnose(&app).into_iter().chain(lower_diags).collect();
+        let _ = std::fs::remove_dir_all(&scratch);
+        found.into_iter().filter(|d| d.severity == Severity::Warning).collect()
+    }
+
     fn emit_app_tree(self, target: BuildTarget) -> (PathBuf, roundhouse::App, Vec<Diagnostic>) {
         self.emit_app_tree_with_lowering(target, true)
     }

@@ -5,13 +5,13 @@ use super::{EnumConstant, EnumConstants, SourceFact, SurfaceUse, ValueContext};
 
 impl EnumConstants {
     pub(in crate::ingest) fn finish(&mut self) {
-        super::super::ConstTaint::close_aliases(&mut self.foreign_taint, &self.boot_aliases);
         let facts = std::mem::take(&mut self.facts);
         for fact in &facts {
             let SourceFact::Write(subject) = fact else {
                 continue;
             };
             if let Some(name) = self.resolve_name(&subject.path, &subject.owners) {
+                self.written_constants.insert(name.clone());
                 // A later qualified member write invalidates its canonical
                 // owner; there is no separate assignment-count ledger.
                 if let Some((owner, member)) = name.rsplit_once("::") {
@@ -23,6 +23,8 @@ impl EnumConstants {
                     }
                 }
                 self.values.insert(name, EnumConstant::Unsupported);
+            } else if let Some(last) = subject.path.rsplit("::").next() {
+                self.uncertain_written_constants.insert(last.to_string());
             }
         }
         // Relative qualified reopens search lexically: `module Wrapper;
@@ -39,7 +41,11 @@ impl EnumConstants {
             let SourceFact::Reopen { subject, collected } = fact else {
                 continue;
             };
-            if let Some(resolved) = self.resolve_name(&subject.path, &subject.owners) {
+            let resolved = self.resolve_name(&subject.path, &subject.owners);
+            if resolved.as_deref() != Some(collected.as_str()) {
+                self.non_isolated_owners.insert(collected.clone());
+            }
+            if let Some(resolved) = resolved {
                 if resolved == "T::Enum" {
                     self.values.insert(resolved, EnumConstant::Unsupported);
                     continue;
@@ -56,6 +62,31 @@ impl EnumConstants {
                 }
             }
         }
+        // An owner that aliases or reopens another namespace (e.g.
+        // `ConfigText = Operation; class ConfigText; KINDS = …; end`) writes
+        // and mutates the target's constants, so neither its direct writes nor
+        // its owner-scoped taints stay isolated to the alias spelling.
+        let promoted_foreign: Vec<String> = self
+            .owned_taint
+            .iter()
+            .chain(self.write_counts.keys())
+            .filter_map(|qualified| {
+                let (owner, member) = qualified.rsplit_once("::")?;
+                (!self.owner_is_isolated(owner)).then(|| member.to_string())
+            })
+            .collect();
+        self.foreign_taint.extend(promoted_foreign.iter().cloned());
+        self.snapshot_taint.extend(promoted_foreign);
+        let promoted_snapshot: Vec<String> = self
+            .snapshot_owned_taint
+            .iter()
+            .filter_map(|qualified| {
+                let (owner, member) = qualified.rsplit_once("::")?;
+                (!self.owner_is_isolated(owner)).then(|| member.to_string())
+            })
+            .collect();
+        self.snapshot_taint.extend(promoted_snapshot);
+        super::super::ConstTaint::close_aliases(&mut self.foreign_taint, &self.taint_aliases);
         // An argument's consumer may itself be invalidated by a later fact.
         // Revisit all facts until no canonical enum is lost, including base
         // invalidation, rather than granting traversal-order exemptions.

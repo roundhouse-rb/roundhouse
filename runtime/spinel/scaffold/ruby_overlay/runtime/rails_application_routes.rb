@@ -15,6 +15,7 @@
 # `RouteTable`: a nested `RouteTable` hides the emitted top-level
 # `RouteTable` that `recognize_path` reads.
 require "uri"
+require "openssl"
 
 module ActionController
   # Raised by `recognize_path` for a verb that Rails does not accept.
@@ -29,6 +30,36 @@ module Rails
   class Application
     def routes
       RouteSet
+    end
+
+    # Rails' `ActiveSupport::CachingKeyGenerator` backed by PBKDF2-HMAC-SHA256
+    # over `secret_key_base` (Rails 8.1 default digest and 1000 iterations).
+    def key_generator
+      secret = secret_key_base.to_s
+      if @key_generator.nil? || @key_generator_secret != secret
+        @key_generator_secret = secret
+        @key_generator = KeyGenerator.new(secret)
+      end
+      @key_generator
+    end
+
+    class KeyGenerator
+      def initialize(secret, iterations: 1000)
+        @secret = secret
+        @iterations = iterations
+        @cache = {}
+      end
+
+      def generate_key(salt, key_size = 64)
+        key = [salt.to_s, key_size]
+        @cache[key] ||= OpenSSL::KDF.pbkdf2_hmac(
+          @secret,
+          salt: salt.to_s,
+          iterations: @iterations,
+          length: key_size,
+          hash: "SHA256"
+        )
+      end
     end
 
     module RouteSet

@@ -145,6 +145,8 @@ module ActionText
     def self.void_element: (String name) -> bool
     def self.close_tag_start: (String html, Integer tag_end, Integer stop, String name) -> Integer
     def self.set_attribute: (String raw, String key, String value) -> String
+    def self.parse_selectors: (String selector) -> Array[Selector]
+    def self.matches_any?: (String name, Hash[String, String] attrs, Array[Selector] matchers) -> bool
     def self.parse_selector: (String selector) -> Selector
     def self.element_name?: (String text) -> bool
     def self.not_names: (String text) -> Array[String]

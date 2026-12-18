@@ -131,6 +131,7 @@ module ActiveRecord
     @null: bool
     @none: bool
     def unload_records: () -> void
+    def reset: () -> Relation
     def null_relation?: () -> bool
     def explicit_none?: () -> bool
     def mark_null!: () -> void

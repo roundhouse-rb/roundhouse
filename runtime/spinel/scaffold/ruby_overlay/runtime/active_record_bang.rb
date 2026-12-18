@@ -157,5 +157,63 @@ module ActiveRecord
       snap = attributes.transform_values { |value| value.is_a?(Array) ? value.dup : value }
       snap.instance_of?(Hash) && !snap.compare_by_identity? ? snap : {}.merge!(snap)
     end
+
+    # Rails' `ActiveRecord::Base#association(name)` for preloaded-state inspection
+    # (`record.association(:items).loaded?`, `.target`, `.reader`, `.reset`), backed
+    # by the `@<name>_loaded` and `@<name>_cache` slots emitted by model lowering.
+    def association(name)
+      ActiveRecord::Associations::AssociationProxy.new(self, name)
+    end
+
+    # Turbo::Broadcastable instance helpers delegating to `Turbo::StreamsChannel`.
+    def broadcast_refresh(**attributes)
+      broadcast_refresh_to(self, **attributes)
+    end
+
+    def broadcast_refresh_later(**attributes)
+      broadcast_refresh_later_to(self, **attributes)
+    end
+
+    def broadcast_refresh_to(*streamables, **attributes)
+      return nil unless defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_refresh_to(*streamables, **attributes)
+    end
+
+    def broadcast_refresh_later_to(*streamables, **attributes)
+      return nil unless defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_refresh_later_to(*streamables, **attributes)
+    end
+  end
+
+  module Associations
+    class AssociationProxy
+      def initialize(owner, name)
+        @owner = owner
+        @name = name.to_s
+      end
+
+      def loaded?
+        !!@owner.instance_variable_get(:"@#{@name}_loaded")
+      end
+
+      def target
+        loaded? ? @owner.instance_variable_get(:"@#{@name}_cache") : nil
+      end
+
+      def target=(value)
+        @owner.instance_variable_set(:"@#{@name}_cache", value)
+        @owner.instance_variable_set(:"@#{@name}_loaded", true)
+      end
+
+      def reader
+        @owner.public_send(@name)
+      end
+
+      def reset
+        @owner.instance_variable_set(:"@#{@name}_loaded", false)
+        @owner.instance_variable_set(:"@#{@name}_cache", nil)
+        nil
+      end
+    end
   end
 end

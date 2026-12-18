@@ -241,6 +241,7 @@ module ActiveSupport
     def formatted_offset: () -> String
     def to_s: () -> String
     def now: () -> Time
+    def at: (Integer | Float secs) -> Time
     def iso8601: (String str) -> Time
     def tzinfo: () -> TimeZoneInfo
   end

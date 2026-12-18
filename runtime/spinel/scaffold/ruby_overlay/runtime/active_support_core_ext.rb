@@ -240,6 +240,78 @@ class String
       .gsub(/#{Regexp.escape(separator)}{2,}/, separator)
       .gsub(/\A#{Regexp.escape(separator)}|#{Regexp.escape(separator)}\z/, "")
   end
+
+  # ActiveSupport's `String#first`, `last`, `from`, `to` (core_ext/string/access.rb).
+  unless method_defined?(:first)
+    def first(limit = 1)
+      if limit == 0
+        ""
+      elsif limit >= size
+        dup
+      elsif limit < 0
+        raise ArgumentError, "negative limit"
+      else
+        slice(0, limit)
+      end
+    end
+  end
+
+  unless method_defined?(:last)
+    def last(limit = 1)
+      if limit == 0
+        ""
+      elsif limit >= size
+        dup
+      elsif limit < 0
+        raise ArgumentError, "negative limit"
+      else
+        slice(-limit, limit)
+      end
+    end
+  end
+
+  unless method_defined?(:from)
+    def from(position)
+      self[position..-1]
+    end
+  end
+
+  unless method_defined?(:to)
+    def to(position)
+      self[0..position]
+    end
+  end
+end
+
+# ActiveSupport's `Enumerable#index_by` and `Enumerable#index_with`
+# (core_ext/enumerable.rb).
+module Enumerable
+  unless method_defined?(:index_by)
+    def index_by
+      return to_enum(:index_by) { size if respond_to?(:size) } unless block_given?
+      result = {}
+      each { |elem| result[yield(elem)] = elem }
+      result
+    end
+  end
+
+  unless method_defined?(:index_with)
+    INDEX_WITH_DEFAULT = Object.new.freeze
+
+    def index_with(default = INDEX_WITH_DEFAULT)
+      if block_given?
+        result = {}
+        each { |elem| result[elem] = yield(elem) }
+        result
+      elsif !INDEX_WITH_DEFAULT.equal?(default)
+        result = {}
+        each { |elem| result[elem] = default }
+        result
+      else
+        to_enum(:index_with) { size if respond_to?(:size) }
+      end
+    end
+  end
 end
 
 class Array
@@ -756,6 +828,16 @@ unless ERB::Util.respond_to?(:json_escape)
   module ERB::Util
     def self.json_escape(s)
       ActiveSupport.json_escape(s.to_s)
+    end
+  end
+end
+
+# I18n.transliterate backed by ActiveSupport::Inflector.transliterate
+# (accepting the I18n gem's keyword arguments such as `replacement:` and `locale:`).
+module I18n
+  unless respond_to?(:transliterate)
+    def self.transliterate(string, locale: nil, replacement: nil, **_options)
+      ActiveSupport::Inflector.transliterate(string.to_s, replacement.nil? ? "?" : replacement.to_s)
     end
   end
 end

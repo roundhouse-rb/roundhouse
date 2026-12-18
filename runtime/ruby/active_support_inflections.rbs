@@ -34,5 +34,7 @@ module ActiveSupport
     def self.downcase_first: (String text) -> String
     # Rails default integer ordinal suffix; no locale/configuration table.
     def self.ordinalize: (Integer number) -> String
+    TRANSLITERATE_MAP: Hash[String, String]
+    def self.transliterate: (String string, ?String replacement) -> String
   end
 end

@@ -267,4 +267,52 @@ module ActiveSupport
       Time.local(year, mon, mday, hour, min, sec, usec) rescue nil
     end
   end
+
+  class TimeZone
+    unless respond_to?(:[])
+      def self.[](name)
+        lookup(name)
+      end
+    end
+
+    def parse(str, now = self.now)
+      parts = Date._parse(str.to_s, false)
+      return nil if parts.empty?
+      return ActiveSupport.present_in_zone(Time.at(parts[:seconds] + parts.fetch(:sec_fraction, 0)), @data) if parts[:seconds]
+      year = parts.fetch(:year, now.year)
+      mon = parts.fetch(:mon, now.month)
+      mday = parts.fetch(:mday, parts[:year] || parts[:mon] ? 1 : now.day)
+      sec = parts.fetch(:sec, 0) + parts.fetch(:sec_fraction, 0)
+      unless parts[:offset]
+        guess = Time.utc(year, mon, mday, parts.fetch(:hour, 0), parts.fetch(:min, 0), sec.to_i).to_i
+        epoch = guess - @data.offset_at(guess - @data.offset_at(guess))
+        nsec = ((sec - sec.to_i) * 1_000_000_000).to_i
+        return ActiveSupport.present_in_zone(Time.at(epoch, nsec, :nsec), @data)
+      end
+      ActiveSupport.present_in_zone(Time.new(year, mon, mday, parts.fetch(:hour, 0), parts.fetch(:min, 0), sec, parts[:offset]), @data)
+    end
+  end
+end
+
+class Time
+  unless respond_to?(:zone)
+    def self.zone
+      data = ActiveSupport.current_zone
+      if data
+        ActiveSupport::TimeZone.new(data.name, data)
+      else
+        ActiveSupport::TimeZone.new("UTC", ActiveSupport::TimeZoneData.new("UTC", [], [], 0, [], []))
+      end
+    end
+
+    def self.zone=(value)
+      if value.nil?
+        Thread.current[:rh_time_zone] = nil
+      elsif value.is_a?(ActiveSupport::TimeZone)
+        Thread.current[:rh_time_zone] = ActiveSupport.find_zone!(value.name)
+      else
+        Thread.current[:rh_time_zone] = ActiveSupport.find_zone!(value.to_s)
+      end
+    end
+  end
 end

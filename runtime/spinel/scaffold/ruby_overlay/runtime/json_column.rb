@@ -14,7 +14,7 @@ require "yaml"
 
 module RoundhouseJsonColumn
   def self.load(serialized)
-    return nil if serialized.nil?
+    return nil if serialized.nil? || (serialized.is_a?(String) && serialized.empty?)
     JSON.parse(serialized)
   end
 

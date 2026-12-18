@@ -380,6 +380,12 @@ module ActiveRecord
       @cache_versions = nil
     end
 
+    # Rails' `Relation#reset`: drops any cached records and returns self.
+    def reset
+      unload_records
+      self
+    end
+
     # Rails NullRelation — set only from `none` / a lasting non-negated
     # empty-IN `where`, never from the pure predicate builder.
     def null_relation?

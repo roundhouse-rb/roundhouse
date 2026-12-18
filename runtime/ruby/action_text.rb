@@ -915,12 +915,14 @@ module ActionText
     def scan_elements(selector, bound)
       flush_pending_removals
       out = []
-      matcher = Fragment.parse_selector(selector)
+      matchers = Fragment.parse_selectors(selector)
       # A named element whose tag never opens in the markup matches
       # nothing; answer that without walking every element (campfire
       # asks each message for its `action-text-attachment`s to learn it
       # has none). Tag names compare downcased, as `tag_name_of` reads them.
-      return out if matcher.kind == "name" && !@html.downcase.include?("<" + matcher.name)
+      if matchers.length == 1 && matchers[0].kind == "name" && !@html.downcase.include?("<" + matchers[0].name)
+        return out
+      end
       i = 0
       n = @html.length
       while i < n
@@ -933,7 +935,7 @@ module ActionText
           name = Content.tag_name_of(raw)
           attrs = Content.parse_attributes(raw)
           stop = Fragment.element_end(@html, open_at, tag_end, name, raw)
-          if Fragment.matches?(name, attrs, matcher)
+          if Fragment.matches_any?(name, attrs, matchers)
             node = node_at(name, attrs, open_at, tag_end, stop)
             if bound
               node.bind(self, open_at, stop - open_at, @changes.length)
@@ -973,7 +975,7 @@ module ActionText
     # without a second parser.
     def replace(selector)
       flush_pending_removals
-      matcher = Fragment.parse_selector(selector)
+      matchers = Fragment.parse_selectors(selector)
       out = +""
       i = 0
       n = @html.length
@@ -989,7 +991,7 @@ module ActionText
           name = Content.tag_name_of(raw)
           attrs = Content.parse_attributes(raw)
           stop = Fragment.element_end(@html, open_at, tag_end, name, raw)
-          if Fragment.matches?(name, attrs, matcher)
+          if Fragment.matches_any?(name, attrs, matchers)
             node = node_at(name, attrs, open_at, tag_end, stop)
             out = out + (yield node).to_s
             i = stop
@@ -1180,6 +1182,49 @@ module ActionText
     # shape the strict targets are built to avoid — one element type
     # per container ([[reference_spinel_slow_shapes]]). `excluded`,
     # `keys`, `values` and `ops` are each `Array[String]`.
+    # Split a top-level comma-separated CSS selector list (e.g.
+    # `"h2, h3, h4, h5, h6"`), keeping commas inside `(...)` or `[...]`
+    # (such as `:not(a, b)`) intact.
+    def self.parse_selectors(selector)
+      text = selector.to_s.strip
+      parts = []
+      start = 0
+      depth_paren = 0
+      depth_bracket = 0
+      i = 0
+      n = text.length
+      while i < n
+        ch = text[i, 1].to_s
+        if ch == "("
+          depth_paren = depth_paren + 1
+        elsif ch == ")" && depth_paren > 0
+          depth_paren = depth_paren - 1
+        elsif ch == "["
+          depth_bracket = depth_bracket + 1
+        elsif ch == "]" && depth_bracket > 0
+          depth_bracket = depth_bracket - 1
+        elsif ch == "," && depth_paren == 0 && depth_bracket == 0
+          part = text[start, i - start].to_s.strip
+          parts << parse_selector(part) unless part.empty?
+          start = i + 1
+        end
+        i = i + 1
+      end
+      tail = text[start, n - start].to_s.strip
+      parts << parse_selector(tail) unless tail.empty?
+      parts << parse_selector(text) if parts.empty?
+      parts
+    end
+
+    def self.matches_any?(name, attrs, matchers)
+      i = 0
+      while i < matchers.length
+        return true if matches?(name, attrs, matchers[i])
+        i = i + 1
+      end
+      false
+    end
+
     def self.parse_selector(selector)
       text = selector.to_s.strip
       return Selector.new("all", "", [], [], [], []) if text == "*"

@@ -322,6 +322,10 @@ module Turbo
       Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "")
     end
 
+    def self.broadcast_refresh_later_to(*streamables, **attributes)
+      broadcast_refresh_to(*streamables, **attributes)
+    end
+
     def self.broadcast_append_to(stream, target:, html:, attributes: "")
       Broadcasts.record(action: :append, stream: stream, target: target, html: html, attributes: attributes)
     end

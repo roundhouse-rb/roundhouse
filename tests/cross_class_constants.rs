@@ -449,3 +449,142 @@ end
     }
     assert_eq!(rules(&app, "Widget", "text").len(), 1, "{gaps:?}");
 }
+
+/// Whether `attr`'s inclusion folded to exactly `values` (an
+/// `InclusionCall` reads the constant when the rule runs instead).
+fn folded(app: &roundhouse::App, model: &str, attr: &str, values: &[&str]) -> bool {
+    matches!(rules(app, model, attr).as_slice(), [ValidationRule::Inclusion { values: folded, .. }]
+        if folded.iter().map(|v| match v { Literal::Str { value } => value.as_str(), _ => "" }).eq(values.iter().copied()))
+}
+
+/// A variable that holds one element of a Hash constant (`label =
+/// CHANNELS.fetch(channel)`), or a mutation through one (`CHANNELS[:a] <<
+/// "!"`), may change that element, never which keys the Hash has: Ruby
+/// freezes a String key, and a Symbol never changes. The keys still fold
+/// into an inclusion's values, in the owner's own body and in another
+/// model. A list read the same way, a key written, and the whole Hash
+/// escaping or mutated leave the rule reading the constant when it runs.
+#[test]
+fn an_element_read_out_of_a_hash_keeps_its_keys_folding() {
+    let persona = "class Persona < ApplicationRecord
+  self.table_name = \"widgets\"
+  CHANNELS = { \"slack\" => \"Slack\", \"email\" => \"E-mail\" }.freeze
+  NAMES = %w[ana bia].freeze
+
+  validates :label, inclusion: { in: CHANNELS.keys }
+
+  def channel_label(channel)
+    label = CHANNELS.fetch(channel)
+    label
+  end
+end
+";
+    let model = "class Widget < ApplicationRecord
+  validates :label, inclusion: { in: Persona::CHANNELS.keys }
+  validates :name, inclusion: { in: Persona::NAMES }
+end
+";
+    let run = |other: &str| {
+        ingest(&[
+            ("app/models/persona.rb", persona),
+            ("app/models/widget.rb", model),
+            ("app/models/channels.rb", other),
+        ])
+    };
+    for other in [
+        "class Channels\n  def self.label(c)\n    label = Persona::CHANNELS.fetch(c)\n    label\n  end\nend\n",
+        "class Channels\n  def self.shout = Persona::CHANNELS[:slack] << \"!\"\nend\n",
+        "class Channels\n  def self.deep\n    x = Persona::CHANNELS.dig(:slack)\n    x\n  end\nend\n",
+    ] {
+        let (app, gaps) = run(other);
+        assert!(folded(&app, "Persona", "label", &["slack", "email"]), "{other} {gaps:?}");
+        assert!(folded(&app, "Widget", "label", &["slack", "email"]), "{other} {gaps:?}");
+        assert!(folded(&app, "Widget", "name", &["ana", "bia"]), "{other} {gaps:?}");
+    }
+    for other in [
+        // A key written: the keys change.
+        "class Channels\n  def self.add\n    Persona::CHANNELS[\"sms\"] = \"SMS\"\n  end\nend\n",
+        // The whole Hash escapes, or is mutated.
+        "class Channels\n  def self.all\n    all = Persona::CHANNELS\n    all\n  end\nend\n",
+        "class Channels\n  def self.add = Persona::CHANNELS.merge!(sms: \"SMS\")\nend\n",
+    ] {
+        let (app, gaps) = run(other);
+        assert!(!folded(&app, "Widget", "label", &["slack", "email"]), "{other} {gaps:?}");
+    }
+    // A list's element is part of the list's value: `NAMES[0] << "!"` changes it.
+    let (app, gaps) = run("class Channels\n  def self.shout = Persona::NAMES[0] << \"!\"\nend\n");
+    assert!(!folded(&app, "Widget", "name", &["ana", "bia"]), "{gaps:?}");
+    assert!(folded(&app, "Widget", "label", &["slack", "email"]), "{gaps:?}");
+}
+
+#[test]
+fn hash_element_read_review_regressions_preserve_soundness() {
+    // 1. `fetch` fallbacks that may return the Hash itself (second arg or block)
+    // must taint the whole Hash rather than only its elements, while a literal
+    // fallback like `fetch(c, "Unknown")` still keeps keys folding.
+    let persona_base = "class Persona < ApplicationRecord
+  self.table_name = \"widgets\"
+  H = { \"a\" => \"A\" }
+  validates :label, inclusion: { in: H.keys }
+  def self.read(k)
+    x = H.fetch(k, \"Unknown\")
+    x
+  end
+end
+";
+    let widget = "class Widget < ApplicationRecord
+  validates :label, inclusion: { in: Persona::H.keys }
+end
+";
+    let (app, gaps) = ingest(&[
+        ("app/models/persona.rb", persona_base),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert!(folded(&app, "Persona", "label", &["a"]), "literal fetch default must fold: {gaps:?}");
+    assert!(folded(&app, "Widget", "label", &["a"]), "literal fetch default must fold cross-class: {gaps:?}");
+
+    for unsafe_fetch in [
+        "class Mut\n  def self.go = Persona::H.fetch(:missing, Persona::H).clear\nend\n",
+        "class Mut\n  def self.go = Persona::H.fetch(:missing) { Persona::H }.clear\nend\n",
+        "class Mut\n  def self.go = Persona::H[:a].fetch(:missing, Persona::H).clear\nend\n",
+    ] {
+        let (app, gaps) = ingest(&[
+            ("app/models/persona.rb", persona_base),
+            ("app/models/widget.rb", widget),
+            ("app/models/mut.rb", unsafe_fetch),
+        ]);
+        assert!(!folded(&app, "Persona", "label", &["a"]), "unsafe fetch must block local fold: {unsafe_fetch} {gaps:?}");
+        assert!(!folded(&app, "Widget", "label", &["a"]), "unsafe fetch must block cross-class fold: {unsafe_fetch} {gaps:?}");
+    }
+
+    // 2. App-wide key taint must invalidate locally retained keys on the owning model.
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/persona.rb",
+            "class Persona < ApplicationRecord\n  self.table_name = \"widgets\"\n  H = { \"a\" => \"A\" }\n  Mutator.add\n  validates :label, inclusion: { in: H.keys }\n  def read(k)\n    x = H.fetch(k)\n    x\n  end\nend\n",
+        ),
+        (
+            "app/models/mutator.rb",
+            "module Mutator\n  def self.add\n    Persona::H[\"b\"] = \"B\"\n  end\nend\n",
+        ),
+    ]);
+    assert!(!folded(&app, "Persona", "label", &["a"]), "foreign key mutation must invalidate owner's local keys: {gaps:?}");
+
+    // 3. Key taint must close across input aliases (`ALIAS = H` in one input,
+    // `Catalog::ALIAS["b"] = "B"` in another).
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/catalog.rb",
+            "module Catalog\n  H = { \"a\" => \"A\" }\n  ALIAS = H\n  def self.read(k)\n    x = H.fetch(k)\n    x\n  end\nend\n",
+        ),
+        (
+            "app/models/mutator.rb",
+            "module Mutator\n  def self.add\n    Catalog::ALIAS[\"b\"] = \"B\"\n  end\nend\n",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  validates :label, inclusion: { in: Catalog::H.keys }\nend\n",
+        ),
+    ]);
+    assert!(!folded(&app, "Widget", "label", &["a"]), "cross-file input alias key taint must block fold: {gaps:?}");
+}

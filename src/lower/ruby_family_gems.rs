@@ -22,6 +22,7 @@ const GEMS: &[(&str, &str, &str)] = &[
     ("JWT", "jwt", "a missing token codec"),
     ("RestClient", "rest-client", "a missing HTTP client"),
     ("ElasticAPM", "elastic-apm", "a missing APM agent"),
+    ("Puma", "puma", "a missing Puma server"),
 ];
 
 /// As [`GEMS`], for the gems spinel also ships, as a spin package.

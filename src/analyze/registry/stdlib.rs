@@ -946,6 +946,23 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("keys", Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
         ("each_pair", concurrent_map),
     ]);
+    register_stdlib_class(classes, "Concurrent::Semaphore", &[], &[
+        ("available_permits", Ty::Int),
+        ("acquire", Ty::Nil),
+        ("try_acquire", Ty::Bool),
+        ("release", Ty::Nil),
+    ]);
+    let concurrent_ivar = Ty::Class { id: ClassId(Symbol::from("Concurrent::IVar")), args: vec![].into() };
+    register_stdlib_class(classes, "Concurrent::IVar", &[], &[
+        ("complete?", Ty::Bool),
+        ("fulfilled?", Ty::Bool),
+        ("rejected?", Ty::Bool),
+        ("set", Ty::Untyped),
+        ("fail", Ty::Untyped),
+        ("wait", concurrent_ivar),
+        ("value", Ty::Untyped),
+        ("value!", Ty::Untyped),
+    ]);
     // `Net::HTTP` — a real client on BOTH lanes: CRuby's own stdlib, and
     // spinel's `packages/net` (HTTPS included, since the openssl package
     // landed). So there is nothing to port here, unlike IPAddr — only the

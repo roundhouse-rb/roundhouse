@@ -91,26 +91,72 @@ fn rails_pulse_configure_block_is_carried_into_boot_initializers() {
 }
 
 #[test]
-fn ruby_target_loads_rails_pulse_when_referenced_and_skips_it_otherwise() {
+fn ruby_target_ships_rails_pulse_package_when_locked_and_skips_it_otherwise() {
     let (with_ref, errors) = app(true)
         .write(
+            "config/initializers/rails_pulse.rb",
+            "RailsPulse.configure do |config|\n  config.enabled = config.remote.enabled?\n  config.mount_dashboard = false\nend\n",
+        )
+        .write(
             "app/controllers/health_controller.rb",
-            "class HealthController < ApplicationController\n  def show\n    render plain: RailsPulse.configuration.enabled.to_s\n  end\nend\n",
+            "class HealthController < ApplicationController\n  def show\n    RailsPulse::Remote.track(:deployment, action: \"record\") if RailsPulse::Remote.enabled?\n    render plain: RailsPulse.configuration.enabled.to_s\n  end\nend\n",
         )
         .write("config/routes.rb", "Rails.application.routes.draw { get '/health', to: 'health#show' }\n")
         .emit(BuildTarget::Ruby);
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let boot = std::fs::read_to_string(with_ref.join("boot.rb")).unwrap();
     let facades = std::fs::read_to_string(with_ref.join("runtime/gem_facades.rb")).unwrap();
     let gemfile = std::fs::read_to_string(with_ref.join("Gemfile")).unwrap();
-    assert!(facades.contains("\"rails_pulse\""), "expected ruby gem_facades.rb to require rails_pulse:\n{facades}");
-    assert!(gemfile.contains("rails_pulse"), "expected ruby Gemfile to declare rails_pulse:\n{gemfile}");
+    assert!(
+        boot.contains("require_relative \"runtime/gems/rails_pulse/rails_pulse\"\n"),
+        "expected ruby boot.rb to load the pure-Ruby rails_pulse package:\n{boot}"
+    );
+    assert!(with_ref.join("runtime/gems/rails_pulse/rails_pulse.rb").is_file());
+    assert!(
+        !facades.contains("\"rails_pulse\""),
+        "expected ruby gem_facades.rb not to require the Rails Engine gem:\n{facades}"
+    );
+    assert!(
+        !gemfile.contains("rails_pulse"),
+        "expected ruby Gemfile not to declare the Rails Engine gem:\n{gemfile}"
+    );
+    // Actually boot the emitted Ruby tree and verify RailsPulse.configure + RailsPulse::Remote run cleanly,
+    // and verify Nokogiri::VERSION, Puma.stats_hash, Concurrent::Semaphore, and Concurrent::IVar emit cleanly.
+    let (emit_catalog, cat_errors) = app(true)
+        .write(
+            "app/models/catalog_probe.rb",
+            "class CatalogProbe\n  def self.ver = Nokogiri::VERSION\n  def self.puma = Puma.stats_hash\n  def self.sem = Concurrent::Semaphore.new(2)\n  def self.ivar = Concurrent::IVar.new\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(cat_errors.is_empty(), "{}", cat_errors.join("\n"));
+    let cat_rb = std::fs::read_to_string(emit_catalog.join("app/models/catalog_probe.rb")).unwrap();
+    assert!(!cat_rb.contains("roundhouse:"), "unexpected unsupported stub:\n{cat_rb}");
+    assert!(cat_rb.contains("Nokogiri::VERSION"), "{cat_rb}");
+    assert!(cat_rb.contains("Puma.stats_hash"), "{cat_rb}");
+    assert!(cat_rb.contains("Concurrent::Semaphore.new(2)"), "{cat_rb}");
+    assert!(cat_rb.contains("Concurrent::IVar.new"), "{cat_rb}");
+
+    let run = app(true)
+        .write(
+            "config/initializers/rails_pulse.rb",
+            "RailsPulse.configure do |config|\n  config.enabled = config.remote.enabled?\n  config.mount_dashboard = false\nend\n",
+        )
+        .write(
+            "app/models/pulse_probe.rb",
+            "class PulseProbe\n  def self.check\n    [RailsPulse.configuration.enabled, RailsPulse::Remote.enabled?, RailsPulse::Remote.track(:deployment, action: \"record\")]\n  end\nend\n",
+        )
+        .run_ruby(
+            "res = PulseProbe.check\nraise \"bad: #{res.inspect}\" unless res == [false, false, nil]\nputs \"ruby_rails_pulse passed\"\n",
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("ruby_rails_pulse passed"), "{}", run.stdout);
 
     let (without_ref, errors) = app(false).emit(BuildTarget::Ruby);
     assert!(errors.is_empty(), "{}", errors.join("\n"));
-    let facades_unused = std::fs::read_to_string(without_ref.join("runtime/gem_facades.rb")).unwrap();
+    let boot_unused = std::fs::read_to_string(without_ref.join("boot.rb")).unwrap();
     assert!(
-        !facades_unused.contains("\"rails_pulse\""),
-        "expected unused app not to require rails_pulse:\n{facades_unused}"
+        !boot_unused.contains("runtime/gems/rails_pulse"),
+        "expected unused app not to require rails_pulse:\n{boot_unused}"
     );
 }
 

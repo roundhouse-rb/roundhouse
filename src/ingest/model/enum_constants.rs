@@ -124,7 +124,17 @@ pub(in crate::ingest) struct EnumConstants {
     /// `NAME = …`, mutates, or lets a variable hold ([`super::ConstTaint`]
     /// over the whole file). By name, whatever owner the write names.
     foreign_taint: crate::det::HashSet<String>,
+    /// `(owner, LIST, dispatch_method)` for each receiverless `send(kind, …)`
+    /// (`send`, `__send__`, or `public_send`) in `owner`'s body that a keyword
+    /// `return unless LIST.include?(kind)` guards
+    /// ([`super::send_guarded_by_constant_list`]): no reflection when
+    /// `dispatch_method` resolves to Ruby's built-in dispatcher and
+    /// `owner::LIST` folds, once every source is recorded, to immutable
+    /// Symbols naming safe methods; otherwise `owner` is reflected, as an
+    /// unguarded one is. Settled in `finish`.
+    guarded_sends: Vec<(String, String, String)>,
     snapshot_taint: crate::det::HashSet<String>,
+    snapshot_binding_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
     snapshot_reflected: crate::det::HashSet<String>,
     /// `ALIAS = KINDS` edges the boot sources write, across all of them:
@@ -144,10 +154,53 @@ pub(in crate::ingest) struct EnumConstants {
     /// `(owner's last segment, method)` for `def self.m` and `class <<
     /// self; def m` in an owner's body.
     singleton_methods: crate::det::HashSet<(String, String)>,
+    /// `(full owner path, method)` for plain `def self.m` / `class << self;
+    /// def m` in input sources with safe non-reflective bodies, used to confirm
+    /// guarded `send` targets.
+    full_singleton_methods: crate::det::HashSet<(String, String)>,
+    /// `(full owner path, method)` for any direct singleton `def` whose body
+    /// contains untracked reflection (`eval`, `binding`, `method`, etc.).
+    unsafe_singleton_methods: crate::det::HashSet<(String, String)>,
+    /// Whether any source overrides or mixes into the membership predicates
+    /// (`include?`, `member?`, `exclude?`, `==`, `eql?`) on `Array`,
+    /// `Enumerable`, `Symbol`, or a core base class (`Object`, `Kernel`,
+    /// `BasicObject`).
+    guard_predicate_overridden: bool,
+    /// Method names aliased or dynamically defined on core classes
+    /// (`Object`, `Module`, `Class`, `Kernel`, `BasicObject`), inside `*_eval`,
+    /// at top level, or on an unidentifiable receiver.
+    global_aliased_methods: crate::det::HashSet<String>,
+    /// `(owner's last segment, method)` for `alias`, `alias_method`,
+    /// `define_method`, or `define_singleton_method` targeting an identifiable
+    /// owner's singleton method table.
+    singleton_aliased_methods: crate::det::HashSet<(String, String)>,
+    /// Owners (last segment) whose singleton method table may be altered
+    /// outside plain input `def self.…` declarations (`extend`, `remove_method`,
+    /// `undef_method`, dynamic `alias_method`/`define_method`, or non-input
+    /// singleton `def`s).
+    guarded_send_uncertain_owners: crate::det::HashSet<String>,
+    /// A dynamic `alias_method` / `define_method` / `extend` / `remove_method`
+    /// / `undef_method` (or core-class mixin/alias) whose target owner cannot
+    /// be isolated.
+    unknown_guarded_send_methods: bool,
     /// Singleton method names whose owner is not certain: `def Const.m`,
     /// and an enum's class method declared in a body whose owner is not
     /// certain.
     uncertain_singleton_methods: crate::det::HashSet<String>,
+    /// `(owner's last segment, method)` made non-public on an owner's
+    /// singleton class (`private_class_method :m`, `class << self; private :m`),
+    /// disqualifying `public_send` dispatch to `m`.
+    non_public_singleton_methods: crate::det::HashSet<(String, String)>,
+    /// Method names made non-public on a core class, inside `*_eval`, or on an
+    /// unidentifiable receiver (`Owner.singleton_class.private(:m)`).
+    global_non_public_methods: crate::det::HashSet<String>,
+    /// Owners (last segment) whose singleton method visibility was altered
+    /// dynamically or section-wide (`private_class_method(dyn)`,
+    /// `class << self; private`), disqualifying `public_send`.
+    non_public_owners: crate::det::HashSet<String>,
+    /// A dynamic or section-wide visibility change whose target owner cannot
+    /// be isolated, disqualifying `public_send`.
+    unknown_non_public_methods: bool,
     /// Owners (last segment) whose singleton class something opens:
     /// `singleton_class`, `define_singleton_method`, a non-`def` statement
     /// inside `class << self`.
@@ -468,6 +521,22 @@ impl EnumConstants {
             && self.write_counts.get(&name) == Some(&1)
             && self.owner_consts.get(owner).is_some_and(Option::is_some)
             && !tainted.contains(member)
+            && !self.reflected.contains("Object")
+            && !owner.split("::").any(|segment| self.reflected.contains(segment))
+            && !self.snapshot_reflected.contains("Object")
+            && !owner.split("::").any(|segment| self.snapshot_reflected.contains(segment))
+    }
+
+    /// Whether the constant's binding itself (as opposed to mutable element
+    /// contents) has not been replaced or removed: content-only mutations like
+    /// `MODES << "c"` do not alter a truthiness check on an Array constant.
+    pub(in crate::ingest) fn snapshot_binding_is_stable(&self, key: &str, owners: &[String]) -> bool {
+        let Some(name) = self.resolve_name(key, owners) else { return false };
+        let Some((owner, member)) = name.rsplit_once("::") else { return false };
+        self.namespace_chain_valid(&name)
+            && self.write_counts.get(&name) == Some(&1)
+            && self.owner_consts.get(owner).is_some_and(Option::is_some)
+            && !self.snapshot_binding_taint.contains(member)
             && !self.reflected.contains("Object")
             && !owner.split("::").any(|segment| self.reflected.contains(segment))
             && !self.snapshot_reflected.contains("Object")

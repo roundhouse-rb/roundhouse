@@ -147,6 +147,42 @@ impl EnumConstants {
         // A later original-source snapshot adds mutation facts. Retain these
         // argument/consumer relationships so invalidation can propagate again.
         self.facts = facts;
+
+        // Retain `guarded_sends` across `finish` calls so a later consumed
+        // source that mutates, reflects on, or aliases a guard target
+        // invalidates the owner during `validate_consumed_sources`. Settle
+        // after `facts` so `namespace_chain_valid` sees every invalidation.
+        let mut snapshot_tainted = self.snapshot_taint.clone();
+        super::super::ConstTaint::close_aliases(&mut snapshot_tainted, &self.snapshot_aliases);
+        let mut uncertain_owners = self.open_singletons.clone();
+        uncertain_owners.extend(self.guarded_send_uncertain_owners.iter().cloned());
+        super::super::ConstTaint::close_aliases(&mut uncertain_owners, &self.snapshot_aliases);
+        let mut non_public_owners = self.non_public_owners.clone();
+        super::super::ConstTaint::close_aliases(&mut non_public_owners, &self.snapshot_aliases);
+        loop {
+            let mut reflected_closed = self.reflected.clone();
+            reflected_closed.extend(self.snapshot_reflected.iter().cloned());
+            super::super::ConstTaint::close_aliases(&mut reflected_closed, &self.snapshot_aliases);
+            let mut changed = false;
+            for (owner, list, dispatch_method) in &self.guarded_sends {
+                if !self.guard_list_is_safe(
+                    owner,
+                    list,
+                    dispatch_method,
+                    &snapshot_tainted,
+                    &uncertain_owners,
+                    &non_public_owners,
+                    &reflected_closed,
+                ) {
+                    let last = owner.rsplit("::").next().unwrap_or(owner).to_string();
+                    changed |= self.reflected.insert(last.clone());
+                    changed |= self.snapshot_reflected.insert(last);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     fn harmless_use(&self, name: &str, owners: &[String], usage: &SurfaceUse) -> bool {
@@ -217,5 +253,128 @@ impl EnumConstants {
                 method,
                 "serialize" | "to_s" | "inspect" | "hash" | "==" | "eql?" | "equal?"
             )
+    }
+}
+
+impl EnumConstants {
+    /// Whether `owner::list`, the constant a `send(kind, …)` guard checks
+    /// `kind` against, is the one list its single plain write folds to,
+    /// unchanged anywhere, of immutable Symbols naming safe singleton methods
+    /// defined directly on `owner` without aliases or open singleton mutations.
+    /// String lists are rejected because `String#==` delegates to non-String
+    /// objects (`==` / `to_str`) and mutable Strings can be mutated through
+    /// aliases.
+    fn guard_list_is_safe(
+        &self,
+        owner: &str,
+        list: &str,
+        dispatch_method: &str,
+        snapshot_tainted: &crate::det::HashSet<String>,
+        uncertain_owners: &crate::det::HashSet<String>,
+        non_public_owners: &crate::det::HashSet<String>,
+        reflected_closed: &crate::det::HashSet<String>,
+    ) -> bool {
+        use crate::expr::Literal;
+        let name = format!("{owner}::{list}");
+        const CORE_ANCESTORS: &[&str] = &["Object", "Module", "Class", "Kernel", "BasicObject"];
+        const GUARD_PREDICATE_OWNERS: &[&str] = &["Array", "Enumerable", "Symbol"];
+        if self.singletons_unknown
+            || self.unknown_guarded_send_methods
+            || self.guard_predicate_overridden
+            || !self.namespace_chain_valid(&name)
+            || self.write_counts.get(&name) != Some(&1)
+            || self.foreign_taint.contains(list)
+            || self.foreign_taint.contains(&name)
+            || snapshot_tainted.contains(list)
+            || snapshot_tainted.contains(&name)
+            || CORE_ANCESTORS.iter().any(|c| reflected_closed.contains(*c) || uncertain_owners.contains(*c))
+            || GUARD_PREDICATE_OWNERS.iter().any(|p| reflected_closed.contains(*p) || uncertain_owners.contains(*p))
+            || owner.split("::").any(|segment| reflected_closed.contains(segment))
+            || owner.split("::").any(|segment| uncertain_owners.contains(segment))
+        {
+            return false;
+        }
+        // If `owner` inherits from a superclass whose singleton methods are
+        // reflected or uncertain, a target method invoking `super` could reach
+        // reflection on `self`.
+        let mut seen = crate::det::HashSet::default();
+        let mut stack = vec![owner.to_string()];
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            let Some(supers) = self.parents.get(&current) else { continue };
+            for base in supers {
+                let resolved = self
+                    .resolve_name(&base.path, &base.owners)
+                    .unwrap_or_else(|| base.path.trim_start_matches("::").to_string());
+                if resolved.split("::").any(|s| reflected_closed.contains(s) || uncertain_owners.contains(s)) {
+                    return false;
+                }
+                stack.push(resolved);
+            }
+        }
+        let Some(Some(table)) = self.owner_consts.get(owner) else { return false };
+        if !table.frozen_lists.contains(list) {
+            return false;
+        }
+        let Some(values) = table.lists.get(list) else { return false };
+        // Close `owner`'s last segment across `snapshot_aliases` (plus
+        // superclasses already verified above) when checking owner-scoped
+        // singleton aliases.
+        let mut owner_names = crate::det::HashSet::default();
+        for seg in owner.split("::") {
+            owner_names.insert(seg.to_string());
+        }
+        super::super::ConstTaint::close_aliases(&mut owner_names, &self.snapshot_aliases);
+        // The selected dispatch method (`send`, `__send__`, or `public_send`)
+        // must resolve to Ruby's built-in implementation rather than an override
+        // or alias on `owner` (or any alias of `owner`).
+        if self.uncertain_singleton_methods.contains(dispatch_method)
+            || self.global_aliased_methods.contains(dispatch_method)
+            || owner_names.iter().any(|o| {
+                self.singleton_methods.contains(&(o.clone(), dispatch_method.to_string()))
+                    || self.singleton_aliased_methods.contains(&(o.clone(), dispatch_method.to_string()))
+            })
+        {
+            return false;
+        }
+        let is_public_send = dispatch_method == "public_send";
+        if is_public_send
+            && (self.unknown_non_public_methods
+                || owner_names.iter().any(|o| non_public_owners.contains(o))
+                || self.global_non_public_methods.contains(dispatch_method)
+                || owner_names
+                    .iter()
+                    .any(|o| self.non_public_singleton_methods.contains(&(o.clone(), dispatch_method.to_string()))))
+        {
+            return false;
+        }
+        values.iter().all(|value| match value {
+            // Only immutable Symbols guarantee dispatch identity: `Symbol#==`
+            // matches only the identical Symbol (immune to `DispatchName#==`/
+            // `#to_str` spoofing and aliased String mutation). Each target must
+            // also be an unaliased plain singleton method of `owner`, and
+            // proven public when invoked via `public_send`.
+            Literal::Sym { value } => {
+                let name = value.as_str();
+                let key = (owner.to_string(), value.to_string());
+                let public_ok = !is_public_send
+                    || (!self.global_non_public_methods.contains(name)
+                        && !owner_names
+                            .iter()
+                            .any(|o| self.non_public_singleton_methods.contains(&(o.clone(), value.to_string()))));
+                super::super::guarded_send_name_is_safe(name)
+                    && public_ok
+                    && self.full_singleton_methods.contains(&key)
+                    && !self.unsafe_singleton_methods.contains(&key)
+                    && !self.uncertain_singleton_methods.contains(name)
+                    && !self.global_aliased_methods.contains(name)
+                    && !owner_names
+                        .iter()
+                        .any(|o| self.singleton_aliased_methods.contains(&(o.clone(), value.to_string())))
+            }
+            _ => false,
+        })
     }
 }

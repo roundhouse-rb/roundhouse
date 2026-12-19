@@ -144,8 +144,14 @@ require_relative "../runtime/active_storage_processor"
 # created below on the empty file.
 def _test_db_path
   base = File.basename($0, ".rb")
-  Dir.mkdir("tmp") if !Dir.exist?("tmp")
-  Dir.mkdir("tmp/test") if !Dir.exist?("tmp/test")
+  begin
+    Dir.mkdir("tmp") unless Dir.exist?("tmp")
+  rescue Errno::EEXIST
+  end
+  begin
+    Dir.mkdir("tmp/test") unless Dir.exist?("tmp/test")
+  rescue Errno::EEXIST
+  end
   path = "tmp/test/" + base + ".sqlite3"
   [path, path + "-wal", path + "-shm"].each do |f|
     File.delete(f) if File.exist?(f)
@@ -1506,6 +1512,54 @@ class TestBase
     matcher = pattern.is_a?(String) ? Regexp.new(Regexp.escape(pattern)) : pattern
     return unless value =~ matcher
     raise(msg || "assert_no_match failed: expected #{value.inspect} not to match #{pattern.inspect}")
+  end
+
+  def assert_in_delta(exp, act, delta = 0.001, msg = nil)
+    n = (exp - act).abs
+    return if delta >= n
+    raise(msg || "Expected |#{exp} - #{act}| (#{n}) to be <= #{delta}")
+  end
+
+  def refute_in_delta(exp, act, delta = 0.001, msg = nil)
+    n = (exp - act).abs
+    return if delta < n
+    raise(msg || "Expected |#{exp} - #{act}| (#{n}) to not be <= #{delta}")
+  end
+  alias assert_not_in_delta refute_in_delta
+
+  def assert_in_epsilon(a, b, epsilon = 0.001, msg = nil)
+    assert_in_delta(a, b, [a.abs, b.abs].min * epsilon, msg)
+  end
+
+  def refute_in_epsilon(a, b, epsilon = 0.001, msg = nil)
+    refute_in_delta(a, b, [a.abs, b.abs].min * epsilon, msg)
+  end
+  alias assert_not_in_epsilon refute_in_epsilon
+
+  def assert_predicate(obj, pred, msg = nil)
+    return if obj.public_send(pred)
+    raise(msg || "Expected #{obj.inspect} to be #{pred}")
+  end
+
+  def refute_predicate(obj, pred, msg = nil)
+    return unless obj.public_send(pred)
+    raise(msg || "Expected #{obj.inspect} to not be #{pred}")
+  end
+  alias assert_not_predicate refute_predicate
+
+  def assert_not_empty(obj, msg = nil)
+    return unless obj.empty?
+    raise(msg || "Expected #{obj.inspect} to not be empty")
+  end
+
+  def assert_not_includes(collection, obj, msg = nil)
+    return unless collection.include?(obj)
+    raise(msg || "Expected #{collection.inspect} to not include #{obj.inspect}")
+  end
+
+  def assert_not_same(exp, act, msg = nil)
+    return unless exp.equal?(act)
+    raise(msg || "Expected #{act.inspect} to not be the same object as #{exp.inspect}")
   end
 
   # ---- ActiveSupport::Testing::Assertions ------------------------

@@ -269,5 +269,19 @@ module ActiveRecord
       return instance_variable_get(ivar) if instance_variable_defined?(ivar)
       self[key]
     end
+
+    # Rails' `ActiveRecord::AttributeMethods#values_at(*methods)`: returns an
+    # Array of values read via each attribute/method name in order.
+    def values_at(*methods)
+      methods.flatten.map { |method| public_send(method) }
+    end
+  end
+
+  class Connection
+    # Rails' `ActiveRecord::ConnectionAdapters::DatabaseStatements#select_one`:
+    # returns the first row as a column-name Hash, or `nil` when no row matches.
+    def select_one(sql, _name = nil)
+      select_all(sql).to_a.first
+    end
   end
 end

@@ -325,6 +325,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "ActiveSupport::SecurityUtils", &[
         ("secure_compare", Ty::Bool), ("fixed_length_secure_compare", Ty::Bool),
     ], &[]);
+    register_stdlib_class(classes, "ActiveSupport::Digest", &[
+        ("hexdigest", Ty::Str),
+        ("hexdigest_from_digest", Ty::Str),
+        ("hash_digest_class", Ty::Untyped),
+    ], &[]);
     register_stdlib_class(classes, "File", &[
         ("read", Ty::Str), ("binread", Ty::Str), ("write", Ty::Int), ("binwrite", Ty::Int),
         ("exist?", Ty::Bool), ("exists?", Ty::Bool), ("file?", Ty::Bool),

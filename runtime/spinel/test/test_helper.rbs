@@ -218,6 +218,18 @@ class TestBase
   # to direct `assert <Class> < <Class>` form.)
   def assert_match: (Regexp pattern, String? value, ?String? msg) -> void
   def assert_no_match: (Regexp pattern, String? value, ?String? msg) -> void
+  def assert_in_delta: (untyped exp, untyped act, ?untyped delta, ?String? msg) -> void
+  def refute_in_delta: (untyped exp, untyped act, ?untyped delta, ?String? msg) -> void
+  def assert_not_in_delta: (untyped exp, untyped act, ?untyped delta, ?String? msg) -> void
+  def assert_in_epsilon: (untyped a, untyped b, ?untyped epsilon, ?String? msg) -> void
+  def refute_in_epsilon: (untyped a, untyped b, ?untyped epsilon, ?String? msg) -> void
+  def assert_not_in_epsilon: (untyped a, untyped b, ?untyped epsilon, ?String? msg) -> void
+  def assert_predicate: (untyped obj, Symbol | String pred, ?String? msg) -> void
+  def refute_predicate: (untyped obj, Symbol | String pred, ?String? msg) -> void
+  def assert_not_predicate: (untyped obj, Symbol | String pred, ?String? msg) -> void
+  def assert_not_empty: (untyped obj, ?String? msg) -> void
+  def assert_not_includes: (untyped collection, untyped obj, ?String? msg) -> void
+  def assert_not_same: (untyped exp, untyped act, ?String? msg) -> void
 
   # ---- Declared because an UNDECLARED body is not a free pass -----
   #

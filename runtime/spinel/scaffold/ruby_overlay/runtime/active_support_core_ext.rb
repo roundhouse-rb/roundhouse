@@ -759,3 +759,28 @@ unless ERB::Util.respond_to?(:json_escape)
     end
   end
 end
+
+require "digest"
+module ActiveSupport
+  unless defined?(ActiveSupport::Digest)
+    # Rails' `ActiveSupport::Digest` (activesupport/lib/active_support/digest.rb):
+    # short 32-hex-char SHA-256 digest used for cache keys and view digests.
+    module Digest
+      class << self
+        attr_writer :hash_digest_class
+
+        def hash_digest_class
+          @hash_digest_class ||= ::Digest::SHA256
+        end
+
+        def hexdigest(arg)
+          hash_digest_class.hexdigest(arg.to_s)[0, 32]
+        end
+
+        def hexdigest_from_digest(digest)
+          digest.hexdigest[0, 32]
+        end
+      end
+    end
+  end
+end

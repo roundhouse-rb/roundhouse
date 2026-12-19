@@ -10119,7 +10119,9 @@ fn emit_library_class_decl_in(
         }
     });
     let guarded = read_statement_cleanup(lc);
-    let lc = guarded.as_ref();
+    // Literals no code can observe go out frozen (`frozen_literals`): Ruby-family only, like the pass above.
+    let frozen = super::frozen_literals::freeze_unobservable(guarded.as_ref());
+    let lc = frozen.as_ref();
     let path = out_path.clone();
     super::expr::with_emitted_file(&path, || {
         super::expr::with_core_class_reopen(is_core_class_name(lc.name.0.as_str()), || {

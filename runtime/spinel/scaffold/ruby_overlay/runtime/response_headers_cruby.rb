@@ -42,7 +42,25 @@ end
 
 module ActionDispatch
   module ContentSecurityPolicyBuffer
-    # Not `build` too: the shared `build_in` resolves a request's dynamic sources and nonce around this join.
+    # The header in one buffer: the shared body's `out = out + …` builds a new String for every piece, four per
+    # directive (Campfire's policy: 12 per response, on every page and /up). The same pieces in the same order,
+    # each dynamic source and the nonce resolved as there.
+    def build_in(controller, nonce, nonce_directives)
+      n = @names.length
+      return "" if n == 0
+      out = +""
+      i = 0
+      while i < n
+        out << "; " if i > 0
+        name = @names[i].to_s
+        out << name << " " << join_sources(resolve_sources(@values[i], controller))
+        # `+` takes a nonce through `to_str` and refuses anything else; `<<` would write an Integer as a character.
+        out << " 'nonce-" << (nonce.is_a?(String) ? nonce : +"" + nonce) << "'" if !nonce.nil? && nonce_directives.include?(name)
+        i += 1
+      end
+      out
+    end
+
     def join_sources(list)
       return super unless list.is_a?(Array)
       n = list.length

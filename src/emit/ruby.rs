@@ -24,6 +24,7 @@ const SPINEL_TEST_HELPER: &str =
 
 pub(crate) mod class_paths;
 pub(crate) mod expr;
+mod frozen_literals;
 mod inverse_seating;
 mod library;
 mod par_render;

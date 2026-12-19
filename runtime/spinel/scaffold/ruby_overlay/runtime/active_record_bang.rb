@@ -157,5 +157,23 @@ module ActiveRecord
       snap = attributes.transform_values { |value| value.is_a?(Array) ? value.dup : value }
       snap.instance_of?(Hash) && !snap.compare_by_identity? ? snap : {}.merge!(snap)
     end
+
+    # The columns a row's `select` left out, noted as the shared body (connection.rb) notes them, without a String
+    # per column: a Symbol's `name` is its frozen String, where `to_s` builds a new one on every call, and the list
+    # is made only for a row that misses a column. Every record `instantiate` builds from a row comes through here:
+    # Campfire's session and user on each signed-in request, 25 Strings and 2 Arrays per page. A column name that
+    # is not a Symbol keeps `to_s`. The shared body stays reachable as `_shared_note_unloaded`.
+    alias_method :_shared_note_unloaded, :_note_unloaded
+
+    def _note_unloaded(row)
+      missing = nil
+      primary_key = self.class.primary_key
+      self.class.schema_columns.each do |c|
+        name = c.instance_of?(Symbol) ? c.name : c.to_s
+        (missing ||= []) << c unless row.key?(name) || name == primary_key
+      end
+      @__unloaded_columns = missing unless missing.nil?
+      nil
+    end
   end
 end

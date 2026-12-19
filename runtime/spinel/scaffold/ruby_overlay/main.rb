@@ -624,13 +624,15 @@ module Main
       else
         ss = (samesite_cookies && samesite_cookies[name]).to_s
         ss = "Lax" if ss.empty?
+        # One String per cookie, each attribute appended to it: a new line per
+        # attribute cost five or six (two cookies on each signed-in Campfire page).
         line = "#{name}=#{CgiIo.url_encode(val.to_s)}; Path=/"
         # Default HttpOnly. The session cookie is not in the map.
         # An explicit httponly: false records false and is omitted.
-        line = line + "; HttpOnly" unless httponly_cookies && httponly_cookies.key?(name) && !httponly_cookies[name]
-        line = line + "; SameSite=#{ss}"
-        line = line + "; Expires=#{expires_cookies[name]}" if expires_cookies && expires_cookies.key?(name)
-        line = line + "; Secure" if https || (secure_cookies && secure_cookies[name]) || ss == "None"
+        line << "; HttpOnly" unless httponly_cookies && httponly_cookies.key?(name) && !httponly_cookies[name]
+        line << "; SameSite=" << ss
+        line << "; Expires=#{expires_cookies[name]}" if expires_cookies && expires_cookies.key?(name)
+        line << "; Secure" if https || (secure_cookies && secure_cookies[name]) || ss == "None"
         line
       end
     end

@@ -96,3 +96,64 @@ puts "ok"
         )
         .assert_passes();
 }
+
+/// A record built from a row notes the columns the row's `select` left
+/// out (`_note_unloaded`), and every `instantiate` does it: Campfire's
+/// session and user on each signed-in request. On CRuby and JRuby that
+/// costs no String per column (a Symbol's `to_s` builds one each call;
+/// its `name` is its frozen String) and no list for a whole row; what it
+/// notes is the shared body's answer for every row shape.
+#[test]
+fn noting_a_rows_missing_columns_allocates_no_string_per_column() {
+    emit_and_run::real_blog()
+        .run_ruby(
+            r##"
+a = Article.create!(title: "first", body: "body number one is long enough")
+r = Article.find(a.id)
+# A row as the database answers it: every column, by name, its stored text (the timestamps' raw text).
+whole = r.attributes
+raise "the whole row is #{whole.inspect}" unless whole.is_a?(Hash) && whole.keys.sort == Article.schema_columns.map(&:to_s).sort
+
+empty = GC.stat(:total_allocated_objects)
+1000.times { nil }
+empty = GC.stat(:total_allocated_objects) - empty
+before = GC.stat(:total_allocated_objects)
+1000.times { r._note_unloaded(whole) }
+# Rounded: one object of the GC's own in a thousand calls is not the method's.
+per = ((GC.stat(:total_allocated_objects) - before - empty) / 1000.0).round(1)
+# One: the Array of column names `schema_columns` answers.
+raise "noting a whole Article row allocates #{per} objects, want at most 1" if per > 1
+
+rows = {
+  "whole" => whole,
+  "no body" => whole.reject { |k, _| k == "body" },
+  "no title or body" => whole.reject { |k, _| k == "title" || k == "body" },
+  "no id" => whole.reject { |k, _| k == "id" },
+  "id alone" => { "id" => whole["id"] },
+  "empty" => {},
+}
+rows.each do |name, row|
+  own = Article.allocate
+  own._note_unloaded(row)
+  shared = Article.allocate
+  shared._shared_note_unloaded(row)
+  got = own.instance_variable_get(:@__unloaded_columns)
+  want = shared.instance_variable_get(:@__unloaded_columns)
+  raise "#{name}: noted #{got.inspect}, the shared body notes #{want.inspect}" unless got == want
+end
+# A record that already noted a narrowed row keeps the note across a whole one, as the shared body does.
+own = Article.allocate
+own._note_unloaded(rows["no body"])
+own._note_unloaded(whole)
+shared = Article.allocate
+shared._shared_note_unloaded(rows["no body"])
+shared._shared_note_unloaded(whole)
+raise "a reused record noted #{own.instance_variable_get(:@__unloaded_columns).inspect}, the shared body #{shared.instance_variable_get(:@__unloaded_columns).inspect}" unless own.instance_variable_get(:@__unloaded_columns) == shared.instance_variable_get(:@__unloaded_columns)
+partial = Article.instantiate(rows["no body"])
+raise "a row without body answers has_attribute?(:body) true" if partial.has_attribute?(:body)
+raise "a row without body answers has_attribute?(:title) false" unless partial.has_attribute?(:title)
+puts "ok"
+"##,
+        )
+        .assert_passes();
+}

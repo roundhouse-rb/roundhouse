@@ -186,7 +186,7 @@ pub(crate) fn with_spinel_app_emit<R>(yes: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn spinel_app_emit_enabled() -> bool {
+pub(super) fn spinel_app_emit_enabled() -> bool {
     SPINEL_APP_EMIT.with(Cell::get) && !BODY_STATEMENTS.with(Cell::get)
 }
 

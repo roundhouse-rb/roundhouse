@@ -244,3 +244,31 @@ module Rails
     end
   end
 end
+
+# `Rails.env` once per environment on CRuby. The shared body (runtime/rails.rb)
+# builds a new `Rails::Env` on every call, and a rendered Campfire page asks it
+# ~40 times (its `perform_caching`, read per message, compares it); Rails keeps
+# one object. The three environments a Rails app ships with are kept here,
+# frozen, and answered while `env_name` names one of them (unset is
+# development, as there); any other name is answered by the shared body, so a
+# test that sets `Rails.env_name` reads the new one at once. Constants, not
+# module state: a boot-time freeze leaves them readable from a worker Ractor.
+# Their `to_s` is the frozen name, read and compared, never written. Defined
+# on `Rails` itself, the shared body kept as `_shared_env`: an `env` defined
+# later (a test's stub) replaces it, as it would replace the shared one.
+module RailsEnvKept
+  KEPT = {
+    "development" => Rails::Env.new("development").freeze,
+    "test" => Rails::Env.new("test").freeze,
+    "production" => Rails::Env.new("production").freeze,
+  }.freeze
+end
+
+class << Rails
+  alias_method :_shared_env, :env
+
+  def env
+    name = env_name.to_s
+    RailsEnvKept::KEPT[name.empty? ? "development" : name] || _shared_env
+  end
+end

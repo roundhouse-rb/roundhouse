@@ -60,6 +60,53 @@ fn the_jruby_shim_writes_bytes_as_a_blob_literal() {
     check("runtime/spinel/db_jruby.rb");
 }
 
+/// A quoted text value is one new String on CRuby: `gsub` used to copy
+/// every value whether or not it held a quote, and each `+` built another,
+/// three per value. The answer is what that body gave, encoding included,
+/// for a value with and without quotes in every encoding the shim meets.
+#[test]
+fn the_cruby_shim_quotes_a_value_in_one_string() {
+    let script = r##"
+src = File.read("runtime/spinel/db_cruby.rb")
+defn = src[/^  def self\.escape_string\(s\)\n.*?^  end\n/m] or abort "no escape_string"
+module Db; end
+Db.module_eval(defn)
+def old_escape(s)
+  str = s.to_s
+  return "X'" + str.unpack1("H*") + "'" if str.include?("\0") || (str.encoding == Encoding::BINARY && !str.ascii_only?)
+  "'" + str.gsub("'", "''") + "'"
+end
+values = ["plain", "it's", "''", "", "héllo", "o'héllo", "abc".b, "caf\xE9".dup.force_encoding("ISO-8859-1"),
+          "it's".encode("US-ASCII"), "frozen".freeze, :sym, 42, nil]
+bad = values.filter_map do |v|
+  got = Db.escape_string(v)
+  want = old_escape(v)
+  "#{v.inspect} -> #{got.inspect} #{got.encoding} (want #{want.inspect} #{want.encoding})" unless got == want && got.encoding == want.encoding && !got.frozen?
+end
+abort bad.join("; ") unless bad.empty?
+value = "a plain value"
+Db.escape_string(value)
+empty = GC.stat(:total_allocated_objects)
+1000.times { nil }
+empty = GC.stat(:total_allocated_objects) - empty
+before = GC.stat(:total_allocated_objects)
+1000.times { Db.escape_string(value) }
+per = ((GC.stat(:total_allocated_objects) - before - empty) / 1000.0).round(2)
+abort "quoting a value without a quote allocates #{per} objects, want 1" unless per == 1
+print "OK"
+"##;
+    // The method's literals frozen, as its file's magic comment has them: the count is the method's own Strings.
+    let out = Command::new("ruby")
+        .arg("--enable-frozen-string-literal")
+        .arg("-e")
+        .arg(script)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("ruby");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.trim(), "OK", "stdout={stdout}\nstderr={}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 fn the_jruby_text_binder_selects_the_writers_storage_class() {
     // Exercise the JDBC call boundary without requiring a JDK in the unit

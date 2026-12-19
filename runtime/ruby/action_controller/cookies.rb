@@ -155,10 +155,13 @@ module ActionController
     # v` to `v` by language rule whatever the method returns, so nothing
     # observes the difference — and it keeps this pair off the untyped
     # ledger, which a `-> untyped` return would have joined for no gain.
+    # The key spelled once: a Symbol key (`cookies.permanent[:last_room]`)
+    # built a new String for each of the three reads.
     def raw_set(key, value)
-      @deleted.delete(key.to_s)
-      @out[key.to_s] = value.to_s
-      @out[key.to_s]
+      k = key.to_s
+      @deleted.delete(k)
+      @out[k] = value.to_s
+      @out[k]
     end
 
     def record_flags(key, httponly, same_site, secure)

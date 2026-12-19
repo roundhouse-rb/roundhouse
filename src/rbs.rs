@@ -123,6 +123,39 @@ pub fn parse_instance_method_names(source: &str) -> Result<crate::det::HashMap<C
     Ok(out)
 }
 
+/// The instance methods an RBS source declares that it does not also declare on the class side. The signature table keys
+/// a class's methods by name alone and keeps one type for a name declared on both sides, so for such a name nothing
+/// says which side that type was written for: it is left out.
+pub fn parse_unambiguous_instance_method_names(source: &str) -> Result<crate::det::HashMap<ClassId, crate::det::HashSet<Symbol>>, String> {
+    fn walk(decl: &Node<'_>, parent: Option<&str>, singleton: &mut crate::det::HashMap<ClassId, crate::det::HashSet<Symbol>>) {
+        let (name, members): (String, Vec<Node<'_>>) = match decl {
+            Node::Class(class) => (namespace_join(parent, &declared_name(&class.name())), class.members().iter().collect()),
+            Node::Module(module) => (namespace_join(parent, &declared_name(&module.name())), module.members().iter().collect()),
+            _ => return,
+        };
+        for member in members {
+            match &member {
+                Node::MethodDefinition(method) if matches!(method.kind(), ruby_rbs::node::MethodDefinitionKind::Singleton) => {
+                    singleton.entry(ClassId(Symbol::new(&name))).or_default().insert(Symbol::new(method.name().as_str()));
+                }
+                Node::Class(_) | Node::Module(_) => walk(&member, Some(&name), singleton),
+                _ => {}
+            }
+        }
+    }
+    let mut instance = parse_instance_method_names(source)?;
+    let mut singleton = crate::det::HashMap::default();
+    for decl in parse(source)?.declarations().iter() {
+        walk(&decl, None, &mut singleton);
+    }
+    for (class, names) in &singleton {
+        if let Some(declared) = instance.get_mut(class) {
+            declared.retain(|name| !names.contains(name));
+        }
+    }
+    Ok(instance)
+}
+
 /// Parse RBS `@ivar: T` declarations grouped by enclosing class/module.
 /// Names are stored without the leading `@` so they match
 /// `ExprNode::Ivar` / `Ctx::ivar_bindings` keys.

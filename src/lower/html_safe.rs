@@ -243,13 +243,17 @@ const SAFE_BUFFER_HELPERS: &[&str] = &[
 /// Every definition, across the app's classes, of each method by name, so a presenter's `h` can be read through.
 /// Instance and class methods are kept apart: a bare `h` in a `def self.x` is the class-level `h`. Every definition is
 /// kept, not the enclosing class's: a subclass that overrides `h` answers the inherited method's `h.link_to` with its
-/// own, so a name counts only if each definition of it does. A definition that takes parameters is kept too, flagged:
-/// `def h(_x = nil)` is answered by a call with none, and what it returns isn't read, so it fails the name.
+/// own, so a name counts only if each definition of it does. A definition counts if a `sig/` declares it to return
+/// `ActionView::Base` (the app's, or one a gem compiled from source ships: what a memoized reader, which can hold
+/// anything, needs, as the memo is not read) and no return of its body is known to be anything else, or if its body
+/// proves it. A definition that takes parameters is kept too,
+/// flagged: `def h(_x = nil)` is answered by a call with none, and what it returns isn't read, so unless it is declared
+/// it fails the name.
 /// The proof of a name is cached by `(name, depth)`: a chain of readers each with many definitions would otherwise be
 /// re-scanned once per caller and per level.
 #[derive(Default)]
 struct OwnMethods<'a> {
-    defs: crate::det::HashMap<&'a str, Vec<(&'a Expr, bool)>>,
+    defs: crate::det::HashMap<&'a str, Vec<Def<'a>>>,
     proved: std::cell::RefCell<crate::det::HashMap<(String, usize), bool>>,
     /// The app defines `ActionController::Base.helpers` or `ActiveDecorator::ViewContext.current` itself: the path
     /// then names the app's method, not the framework's, and the matching form is not a view context.
@@ -257,20 +261,33 @@ struct OwnMethods<'a> {
     current_shadowed: bool,
 }
 
+/// One definition of a method name: its body, whether it takes no parameters, and whether a `sig/` declares it
+/// `-> ActionView::Base`.
+struct Def<'a> {
+    body: &'a Expr,
+    bare: bool,
+    declared: bool,
+}
+
 fn readers(app: &App) -> (OwnMethods<'_>, OwnMethods<'_>) {
     let methods = app
         .models
         .iter()
-        .flat_map(|m| m.body.iter())
-        .filter_map(|i| match i {
-            ModelBodyItem::Method { method, .. } => Some(method),
-            _ => None,
+        .flat_map(|model| {
+            model.body.iter().filter_map(move |i| match i {
+                ModelBodyItem::Method { method, .. } => Some((&model.name, method)),
+                _ => None,
+            })
         })
-        .chain(app.library_classes.iter().flat_map(|lc| lc.methods.iter()));
+        .chain(app.library_classes.iter().flat_map(|lc| lc.methods.iter().map(move |m| (&lc.name, m))));
     let (mut instance, mut class) = (OwnMethods::default(), OwnMethods::default());
-    for m in methods {
-        let into = if m.receiver == crate::dialect::MethodReceiver::Class { &mut class } else { &mut instance };
-        into.defs.entry(m.name.as_str()).or_default().push((&m.body, m.params.is_empty()));
+    for (owner, m) in methods {
+        let singleton = m.receiver == crate::dialect::MethodReceiver::Class;
+        let into = if singleton { &mut class } else { &mut instance };
+        // The sidecar keys a class's methods by name alone: an instance method trusts a declaration only if it was
+        // declared as an instance method (`declares_view_context`), and a class-side one trusts none.
+        let declared = !singleton && declares_view_context(app, owner, &m.name);
+        into.defs.entry(m.name.as_str()).or_default().push(Def { body: &m.body, bare: m.params.is_empty(), declared });
     }
     // `extend M` (on the class or on a subclass) answers a class-level `h` from `M`'s INSTANCE methods, ahead of an
     // inherited `def self.h`. The IR doesn't say which module is extended where, so every module's instance method is
@@ -278,7 +295,7 @@ fn readers(app: &App) -> (OwnMethods<'_>, OwnMethods<'_>) {
     // their two maps apart.
     for lc in app.library_classes.iter().filter(|lc| lc.is_module) {
         for m in lc.methods.iter().filter(|m| m.receiver != crate::dialect::MethodReceiver::Class) {
-            class.defs.entry(m.name.as_str()).or_default().push((&m.body, m.params.is_empty()));
+            class.defs.entry(m.name.as_str()).or_default().push(Def { body: &m.body, bare: m.params.is_empty(), declared: false });
         }
     }
     let defines = |owner: &str, name: &str| {
@@ -327,7 +344,9 @@ fn const_is(e: &Expr, want: &[&str]) -> bool {
 /// Is this expression positively the view context? Only the framework's own forms count, by their full constant
 /// path: `ActionController::Base.helpers` and `ActiveDecorator::ViewContext.current`; either side of an `||` of
 /// those; or a bare call to a zero-argument method of the same class (a presenter's `h`) every return of which is
-/// one. A method named `helpers` or `view_context` is not special: if the class defines it, it is read like any
+/// one, or that a `sig/` declares `-> ActionView::Base` (`declares_view_context`): a memoized reader (`@v ||= …`) can
+/// hold whatever anything in the program sets, so its body proves nothing and the declaration is the author's word for
+/// it, unless a return of the body is known to be something else (`known_other`). A reader reached through `alias_method` is declared under its own name. A method named `helpers` or `view_context` is not special: if the class defines it, it is read like any
 /// other, and if it doesn't, nothing here says what it answers. Anything else, an untyped receiver included, is
 /// not: a mark taken on a guess is a mark on text a user wrote.
 fn is_view_context(e: &Expr, own: &OwnMethods, depth: usize) -> bool {
@@ -346,6 +365,38 @@ fn is_view_context(e: &Expr, own: &OwnMethods, depth: usize) -> bool {
     }
 }
 
+/// Does a `sig/` declare this instance method `-> ActionView::Base`, the view context? Only an instance declaration
+/// counts: the signature table keys a class's methods by name alone, so `def self.h` would otherwise vouch for `def h`
+/// (`App::rbs_instance_methods` says which side it was).
+/// A sidecar is the one place an
+/// author can say what a reader answers that its body cannot show, such as a memo (`@v ||= …`), which anything in the
+/// program may set. The app's own and a source gem's are merged into one table (`ingest::app::read_source_gem_sigs`),
+/// the app's winning. It is the author's claim, as an explicit `.html_safe` is.
+fn declares_view_context(app: &App, owner: &crate::ident::ClassId, name: &Symbol) -> bool {
+    use crate::ty::Ty;
+    if !app.rbs_instance_methods.get(owner).is_some_and(|names| names.contains(name)) {
+        return false;
+    }
+    let Some(Ty::Fn(f)) = app.rbs_signatures.get(owner).and_then(|methods| methods.get(name)) else {
+        return false;
+    };
+    matches!(&*f.ret, Ty::Class { id, .. } if id.0.as_str() == "ActionView::Base")
+}
+
+/// Is this a type the analyzer knows, and not the view context? A memo's body answers `untyped`, which is no word
+/// either way; a body that answers an app object says what it is, and a declaration doesn't outrank it (a typable
+/// body wins at dispatch, whichever source declared the method). `nil` is no view context but is no value to call
+/// a helper on either.
+fn known_other(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    match ty {
+        Ty::Untyped | Ty::Var { .. } | Ty::Nil => false,
+        Ty::Class { id, .. } => id.0.as_str() != "ActionView::Base",
+        Ty::Union { variants } => variants.iter().any(known_other),
+        _ => true,
+    }
+}
+
 fn reads_view_context(name: &str, own: &OwnMethods, depth: usize) -> bool {
     if depth >= 3 {
         return false;
@@ -357,7 +408,12 @@ fn reads_view_context(name: &str, own: &OwnMethods, depth: usize) -> bool {
     let proved = own
         .defs
         .get(name)
-        .is_some_and(|defs| defs.iter().all(|(b, bare)| *bare && every_return(b, &|l| is_view_context(l, own, depth + 1))));
+        .is_some_and(|defs| {
+            defs.iter().all(|d| {
+                (d.declared && every_return(d.body, &|l| !l.ty.as_ref().is_some_and(known_other)))
+                    || (d.bare && every_return(d.body, &|l| is_view_context(l, own, depth + 1)))
+            })
+        });
     own.proved.borrow_mut().insert(key, proved);
     proved
 }

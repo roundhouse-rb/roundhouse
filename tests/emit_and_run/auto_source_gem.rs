@@ -250,3 +250,39 @@ fn a_gem_namespace_with_no_body_under_a_runtime_class_namespace_loads() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && stdout.trim() == "16", "widget.rb does not load on Ruby: {stdout}{}\n{text}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// The `sig/` of an installed gem, whose `lib/greetings/formatter.rb` is readable or is not text (so the gem cannot be compiled).
+fn gem_with_sig(readable: bool) -> roundhouse::App {
+    const GEMS: &str = "vendor/bundle/ruby/3.4.0/gems";
+    let overlay = auto_source_gem::overlay()
+        .write(&format!("{GEMS}/greetings-1.0/sig/greetings.rbs"), "module Greetings\n  class Formatter\n    def self.shout: (String text) -> Symbol\n  end\nend\n");
+    let overlay = if readable {
+        overlay
+    } else {
+        overlay.write_bytes(&format!("{GEMS}/greetings-1.0/lib/greetings/formatter.rb"), b"module Greetings\n  class Formatter\n    def self.shout(text)\n      \xff\n    end\n  end\nend\n")
+    };
+    let (_emitted, app, _errors) = overlay.emit_with_app(BuildTarget::Spinel);
+    app
+}
+
+fn declares_shout(app: &roundhouse::App) -> bool {
+    app.rbs_signatures
+        .get(&roundhouse::ident::ClassId(roundhouse::ident::Symbol::from("Greetings::Formatter")))
+        .is_some_and(|methods| methods.contains_key(&roundhouse::ident::Symbol::from("shout")))
+}
+
+/// The `sig/` of a gem the compiler takes automatically is read, as a listed source gem's is.
+#[test]
+fn an_automatic_source_gems_shipped_sig_is_read() {
+    let app = gem_with_sig(true);
+    assert!(app.auto_source_gems.iter().any(|g| g == "greetings"), "greetings was not compiled: {:?}", app.auto_source_gems);
+    assert!(declares_shout(&app), "the gem's sig was not read");
+}
+
+/// A candidate that fails to resolve (a file it requires is not text) is not compiled, so its sig is not read.
+#[test]
+fn a_candidate_that_fails_to_resolve_ships_no_sig() {
+    let app = gem_with_sig(false);
+    assert!(!app.auto_source_gems.iter().any(|g| g == "greetings"), "greetings was compiled: {:?}", app.auto_source_gems);
+    assert!(!declares_shout(&app), "the sig of a gem that was not compiled was read");
+}

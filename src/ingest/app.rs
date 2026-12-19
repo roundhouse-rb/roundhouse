@@ -3584,7 +3584,17 @@ end
                     }
                 });
                 if let Some(sigs) = unwrap_or_record(parsed)? {
+                    let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
                     for (class_id, methods) in sigs {
+                        // This file's word on each method wins, so it also says which side it was declared on.
+                        let sides = app.rbs_instance_methods.entry(class_id.clone()).or_default();
+                        for name in methods.keys() {
+                            if instance.get(&class_id).is_some_and(|names| names.contains(name)) {
+                                sides.insert(name.clone());
+                            } else {
+                                sides.remove(name);
+                            }
+                        }
                         app.rbs_signatures
                             .entry(class_id)
                             .or_default()
@@ -3670,6 +3680,10 @@ end
             }
         }
     }
+
+    // The `sig/**/*.rbs` a gem compiled from source ships: a default, under everything the app declares itself (its
+    // `sig/`, the façade contracts, its own `sig` blocks), so it is read last and only fills what is still vacant.
+    read_source_gem_sigs(vfs, dir, &mut app);
 
     // The boot sources were observed before the folds; observing them
     // again would count each of their writes twice.
@@ -4453,6 +4467,79 @@ fn collect_binary_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
     // Deterministic order: the emit is byte-compared across runs, and
     // `read_dir` order is explicitly unspecified by the trait.
     app.binary_assets.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+/// The `sig/**/*.rbs` of each gem compiled from source, merged into `app.rbs_signatures` as the app's own `sig/` is.
+///
+/// A source gem's classes are compiled with the app and typed as its own are, so its RBS says what its methods answer
+/// where its bodies cannot (a memoized reader, `@v ||= …`, which anything in the program may set). What the app
+/// declares itself wins: a method the app's `sig/`, a façade contract or an app `sig` block already declares keeps that
+/// (this is read after all three), and the gem's earlier name wins over a later one. A gem's RBS the parser cannot read is skipped whole, which only leaves its methods undeclared. Only a
+/// gem compiled from source is read: for one that is not, its RBS would describe a class the app does not compile.
+fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
+    /// Not an unbounded walk: a gem's `sig/` is small, and a link loop would not end.
+    const LIMIT: usize = 512;
+    let Some(lock) = app.gem_lock.clone() else { return };
+    let roots = crate::i18n::gems::gem_roots(vfs, dir);
+    // `lock.source` holds the gems that resolved: an automatic candidate that failed to resolve is not compiled.
+    let mut names: Vec<&String> = lock.source.iter().collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        let Some(version) = lock.version_of(name) else { continue };
+        let Some(installed) = crate::i18n::gems::installed_gem_locked(vfs, &roots, &lock, name, version) else { continue };
+        let sig = installed.join("sig");
+        if vfs.is_symlink(&sig) || !vfs.is_dir(&sig) {
+            continue;
+        }
+        let mut files = Vec::new();
+        let mut stack = vec![sig];
+        let mut walked = 0;
+        while let Some(current) = stack.pop() {
+            walked += 1;
+            if walked > LIMIT {
+                break;
+            }
+            let Ok(mut entries) = vfs.read_dir(&current) else { continue };
+            entries.sort();
+            for entry in entries {
+                if vfs.is_symlink(&entry) {
+                    continue;
+                }
+                if vfs.is_dir(&entry) {
+                    stack.push(entry);
+                } else if entry.extension().is_some_and(|e| e == "rbs") {
+                    files.push(entry);
+                }
+            }
+        }
+        files.sort();
+        for file in files {
+            let Ok(source) = vfs.read_to_string(&file) else { continue };
+            let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_app_signatures(&source));
+            let Ok(signatures) = parsed else { continue };
+            let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
+            for (class_id, methods) in signatures {
+                let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
+                for (method, ty) in methods {
+                    // Only a declaration this gem's file got to keep says which side the method is on.
+                    if declared.contains_key(&method) {
+                        continue;
+                    }
+                    if instance.get(&class_id).is_some_and(|names| names.contains(&method)) {
+                        app.rbs_instance_methods.entry(class_id.clone()).or_default().insert(method.clone());
+                    }
+                    declared.insert(method, ty);
+                }
+            }
+            for (class_id, methods) in spellings {
+                let spelled = app.rbs_spellings.entry(class_id).or_default();
+                for (method, how) in methods {
+                    spelled.entry(method).or_insert(how);
+                }
+            }
+        }
+    }
 }
 
 /// A gem compiled from source reads its own files by a path from its code (lucide-rails' `GEM_ROOT.join("icons/

@@ -275,6 +275,11 @@ pub struct App {
     /// and every other reader use the ids.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub rbs_spellings: crate::rbs::MethodSpellings,
+    /// Which of the methods `rbs_signatures` holds were declared as INSTANCE methods. That table keys a class's
+    /// methods by name only, so a `def self.h` fills the same slot as a `def h`; this says which one the declaration
+    /// was. A reader trusted for what a `sig/` says about it reads this first.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub rbs_instance_methods: HashMap<ClassId, BTreeSet<Symbol>>,
     /// What a `sig/**/*.rbs` sidecar says a class INCLUDES, keyed by
     /// the declaring class and holding the module names as written.
     ///
@@ -1624,6 +1629,7 @@ impl App {
             stylesheets: Vec::new(),
             rbs_signatures: HashMap::default(),
             rbs_spellings: HashMap::default(),
+            rbs_instance_methods: HashMap::default(),
             rbs_includes: HashMap::default(),
             gem_lock: None,
             loaded_frameworks: None,

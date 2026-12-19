@@ -1630,18 +1630,30 @@ module ActiveRecord
     # the query. Raise instead.
     def select(*specs)
       raise ArgumentError, "select: no columns (a block form reached the projection)" if specs.empty?
-      spawn.select_specs!(specs)
+      spawn.append_select_specs!(specs)
+    end
+
+    def append_select_specs!(specs)
+      unload_records
+      joined = format_select_specs(specs)
+      @select_sql = @select_sql.nil? ? joined : "#{@select_sql}, #{joined}"
+      self
     end
 
     def select_specs!(specs)
       unload_records
+      @select_sql = format_select_specs(specs)
+      self
+    end
+
+    def format_select_specs(specs)
       cols = []
       specs.each do |spec|
         cols << (spec.is_a?(Symbol) ? "#{@table}.#{spec}" : spec.to_s)
       end
-      @select_sql = cols.join(", ")
-      self
+      cols.join(", ")
     end
+    private :format_select_specs
 
     # Rails' `reselect(*args)`: the projection replaced by these columns
     # (query_methods.rb `reselect!` assigns `select_values`).
@@ -1810,6 +1822,10 @@ module ActiveRecord
       end
       merge_reference_names!(other)
       merge_orders!(other)
+      other_select = other.select_sql_value
+      unless other_select.nil?
+        @select_sql = @select_sql.nil? ? other_select : "#{@select_sql}, #{other_select}"
+      end
       mark_null! if other.null_relation?
       @none = true if other.explicit_none?
       self
@@ -1923,6 +1939,10 @@ module ActiveRecord
 
     def having_clauses
       @havings
+    end
+
+    def select_sql_value
+      @select_sql
     end
 
     # `rel.arel` — the relation reified as its SELECT text, for the
@@ -2188,7 +2208,7 @@ module ActiveRecord
       return "0" if @null
       unless has_column
         cols = @distinct ? "#{@table}.#{@model.primary_key}" : "1 AS __rh_cache_one"
-        scoped = select(cols)
+        scoped = reselect(cols)
         sql = "SELECT COUNT(*) AS n FROM (#{scoped.bound_sql}) AS __rh_cache_window"
         rows = ActiveRecord.adapter.select_rows(sql)
         return "0" if rows.length == 0
@@ -2197,7 +2217,7 @@ module ActiveRecord
       quoted = ActiveRecord.adapter.quote_column_name(timestamp_column)
       ts_select = "#{@table}.#{quoted} AS __rh_cache_ts"
       ts_select = "#{@table}.#{@model.primary_key}, #{ts_select}" if @distinct
-      scoped = select(ts_select)
+      scoped = reselect(ts_select)
       sql = "SELECT COUNT(*) AS n, MAX(__rh_cache_ts) AS maxts FROM (#{scoped.bound_sql}) AS __rh_cache_window"
       rows = ActiveRecord.adapter.select_rows(sql)
       return "0" if rows.length == 0
@@ -3086,7 +3106,7 @@ module ActiveRecord
       return grouped_extreme(column.to_s, function) if @groups.length > 0
       projection = "#{function}(#{aggregate_column(column.to_s)}) AS value"
       projection = "#{@select_sql}, #{projection}" if @havings.length > 0 && !@select_sql.nil?
-      scoped = select(projection)
+      scoped = reselect(projection)
       scoped.clear_ordering
       rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
       return nil if rows.length == 0
@@ -3108,7 +3128,7 @@ module ActiveRecord
       end
       selects << "#{function}(#{aggregate_column(column)}) AS value"
       selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
-      scoped = select(selects.join(", "))
+      scoped = reselect(selects.join(", "))
       scoped.clear_ordering
       rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
       grouped = {}
@@ -3245,6 +3265,39 @@ module ActiveRecord
           append_join_where("#{cte_prefix}SELECT #{proj} FROM #{from_source}")
         )
       end
+      hydrate_group_counts(sql, names)
+    end
+
+    # `group(:col).count(:other_col)` / `group(:col).distinct.count(:other_col)`:
+    # Rails' grouped COUNT over a column (or `:all`), answering a Hash of
+    # group-key => COUNT([DISTINCT] column).
+    def group_count_of(column)
+      return {} if @null
+      name = column.to_s
+      return group_count if (column.is_a?(Symbol) && name == "all") || name == "*"
+      raw = name.match?(/[^A-Za-z0-9_]/)
+      term = raw ? name : aggregate_column(name)
+      dist = @distinct && !(column.is_a?(String) && name.match?(/\bdistinct[\s(]/i)) ? "DISTINCT " : ""
+      names = []
+      selects = []
+      @groups.each_with_index do |group, index|
+        alias_name = "__rh_group_#{index}"
+        names << alias_name
+        selects << "#{group} AS #{alias_name}"
+      end
+      projection = selects.join(", ")
+      proj = if @select_sql.nil?
+        "#{projection}, COUNT(#{dist}#{term}) AS n"
+      else
+        "#{@select_sql}, #{projection}, COUNT(#{dist}#{term}) AS n"
+      end
+      sql = append_group_having(
+        append_join_where("#{cte_prefix}SELECT #{proj} FROM #{from_source}")
+      )
+      hydrate_group_counts(sql, names)
+    end
+
+    def hydrate_group_counts(sql, names)
       h = {}
       rows = ActiveRecord.adapter.select_rows(sql)
       rows.each do |row|
@@ -3259,6 +3312,7 @@ module ActiveRecord
       end
       h
     end
+    private :hydrate_group_counts
 
     # Loaded: cache length. Unloaded: exists? (SELECT 1 LIMIT 1).
     def empty?

@@ -62,10 +62,17 @@ module ActiveSupport
     # `ActiveSupport.now`, not `Time.now` — the runtime's one clock, so
     # `travel_to` in a test moves what `70.days.ago` means. See the
     # TEST CLOCK block in active_support_time_parsing.rb.
-    def ago = ActiveSupport.now - @seconds
-    def until = ActiveSupport.now - @seconds
-    def from_now = ActiveSupport.now + @seconds
-    def since = ActiveSupport.now + @seconds
+    def ago(time = ActiveSupport.now)
+      (time || ActiveSupport.now) - @seconds
+    end
+    alias_method :until, :ago
+    alias_method :before, :ago
+
+    def from_now(time = ActiveSupport.now)
+      (time || ActiveSupport.now) + @seconds
+    end
+    alias_method :since, :from_now
+    alias_method :after, :from_now
 
     def to_i = @seconds.to_i
     def to_f = @seconds.to_f

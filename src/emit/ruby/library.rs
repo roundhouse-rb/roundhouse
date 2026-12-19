@@ -14415,6 +14415,16 @@ fn expr_mentions_includes(expr: &Expr) -> bool {
                 *found = true;
                 return;
             }
+            // `Preloader.new(..., scope: ...)` stays a `Preloader.new` call rather
+            // than lowering to `Preloading.records`, and still needs the batch
+            // loaders on the target models.
+            if method.as_str() == "new"
+                && matches!(&*recv.node, ExprNode::Const { path }
+                    if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["ActiveRecord", "Associations", "Preloader"]))
+            {
+                *found = true;
+                return;
+            }
         }
         e.node.for_each_child(&mut |c| walk(c, found));
     }

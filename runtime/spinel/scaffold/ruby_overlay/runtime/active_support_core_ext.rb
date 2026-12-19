@@ -73,6 +73,13 @@ class Hash
   def compact_blank
     reject { |_k, v| v.blank? }
   end
+
+  # ActiveSupport `Hash#except!` (core_ext/hash/except.rb): deletes the given
+  # keys in place and returns self.
+  def except!(*keys)
+    keys.each { |k| delete(k) }
+    self
+  end unless method_defined?(:except!)
 end
 
 # A string an app has explicitly marked html-safe (`raw(...)`,

@@ -481,6 +481,20 @@ module ActionText
       @name
     end
 
+    # Nokogiri's `node.name = "p"`: renames the open tag (preserving
+    # attributes) and any matching close tag, writing through to an
+    # owning fragment so sibling and descendant offsets stay aligned.
+    def name=(new_name)
+      target = new_name.to_s
+      old_close_length = @close_tag.length
+      @name = target
+      raw = @open_tag[1, @open_tag.length - 2].to_s
+      @open_tag = "<" + Fragment.replace_tag_name(raw, target) + ">"
+      @close_tag = "</" + target + ">" if old_close_length > 0
+      owner = @owner
+      owner.write_tag_name(self, @at, @source_length, @revision, old_close_length, target) unless owner.nil?
+    end
+
     def [](key)
       refresh_from_owner
       @attributes.fetch(key, nil)
@@ -776,6 +790,35 @@ module ActionText
       inner_length = current_length - old_open_length - close_length
       inner = @html[current_at + open_tag.length, inner_length].to_s
       node.refresh(self, current_at, current_length + delta, @changes.length, open_tag, inner)
+    end
+
+    # Rename only the live open and close tags so descendants stay intact
+    # and sibling / descendant offsets shift cleanly.
+    def write_tag_name(node, at, length, revision, old_close_length, new_name)
+      flush_pending_removals
+      range = current_range(at, length, revision)
+      if range.nil?
+        node.detach
+        return
+      end
+      current_at = range[0]
+      current_length = range[1]
+      tag_finish = Fragment.tag_end(@html, current_at)
+      old_open_length = tag_finish - current_at + 1
+      raw = @html[current_at + 1, old_open_length - 2].to_s
+      open_tag = "<" + Fragment.replace_tag_name(raw, new_name) + ">"
+      open_delta = apply_edit(current_at, old_open_length, open_tag, true)
+      current_length = current_length + open_delta
+      close_tag = ""
+      if old_close_length > 0
+        close_at = current_at + current_length - old_close_length
+        close_tag = "</" + new_name + ">"
+        close_delta = apply_edit(close_at, old_close_length, close_tag, true)
+        current_length = current_length + close_delta
+      end
+      inner_length = current_length - open_tag.length - close_tag.length
+      inner = @html[current_at + open_tag.length, inner_length].to_s
+      node.refresh(self, current_at, current_length, @changes.length, open_tag, inner)
     end
 
     # Keep source replacement and revision bookkeeping in one operation; all
@@ -1109,6 +1152,19 @@ module ActionText
       return stop if html[k + 1, 1].to_s != "/"
       return stop if Content.tag_name_of(html[k + 1, stop - k - 2].to_s) != name
       k
+    end
+
+    # Replace the leading element name inside a tag's raw text (without `<` / `>`),
+    # preserving any attributes or trailing `/` intact.
+    def self.replace_tag_name(raw, new_name)
+      i = 0
+      n = raw.length
+      while i < n
+        c = raw[i, 1].to_s
+        break if c == " " || c == "\t" || c == "\n" || c == "\r" || c == "/"
+        i = i + 1
+      end
+      new_name + raw[i, n - i].to_s
     end
 
     # The interior of an open tag (`raw`, no angle brackets) with `key`

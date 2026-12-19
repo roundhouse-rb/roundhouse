@@ -129,5 +129,180 @@ module ActiveRecord
       end
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end
+
+    # Rails' `FinderMethods#find`: with a block, delegates to Enumerable#find
+    # over the loaded records (`columns.find { |c| c.role == "todo" }`);
+    # without a block, delegates to the primary-key finder (supporting
+    # multi-arg `find(1, 2)` and zero-arg `RecordNotFound`).
+    alias_method :rh_shared_find, :find
+
+    def find(*args, &block)
+      return to_a.find(*args, &block) if block
+      return rh_shared_find(args[0]) if args.length == 1
+      return rh_shared_find(args) if args.length > 1
+      rh_shared_find(nil)
+    end
+
+    # Multi-statement grouped relations (`rel = Model.group(:a); rel.count(:b)`)
+    # still lower to `count_of(:b)`; on CRuby, dispatch to `group_count_of`
+    # instead of raising `NotImplementedError`.
+    alias_method :rh_shared_count_of, :count_of
+
+    def count_of(column)
+      return group_count_of(column) unless @groups.empty?
+      rh_shared_count_of(column)
+    end
+  end
+
+  module Associations
+    # CRuby reopen of `ActiveRecord::Associations::Preloader` adding support for
+    # Rails' optional `scope:` Relation keyword (omitted from the shared
+    # `preloading.rb` because Spinel cannot type a `scope: nil` default).
+    class Preloader
+      def initialize(records:, associations:, scope: nil)
+        if !scope.nil? && !scope.is_a?(ActiveRecord::Relation)
+          raise ArgumentError, "Preloader scope must be an ActiveRecord::Relation (got #{scope.class})"
+        end
+        @records = records
+        @associations = associations
+        @scope = scope
+      end
+
+      def call
+        specs = @associations.is_a?(Array) ? @associations : [@associations]
+        if @scope.nil?
+          Preloading.records(@records, specs)
+        else
+          preload_scoped_records(@records, specs, @scope)
+        end
+        nil
+      end
+
+      private
+
+      def preload_scoped_records(records, specs, scope)
+        return nil if records.nil? || records.empty?
+        records.group_by(&:class).each do |model, group|
+          preload_scoped_group(model, group, specs, scope)
+        end
+        nil
+      end
+
+      def preload_scoped_group(model, group, specs, scope)
+        specs.each do |spec|
+          if spec.is_a?(Hash)
+            spec.each { |name, nested| preload_scoped_assoc(model, group, name, nested, scope) }
+          elsif spec.is_a?(Array)
+            preload_scoped_group(model, group, spec, scope)
+          elsif !spec.nil?
+            preload_scoped_assoc(model, group, spec, nil, scope)
+          end
+        end
+      end
+
+      def preload_scoped_assoc(model, group, name, nested, scope)
+        refl = model.respond_to?(:reflect_on_association) ? model.reflect_on_association(name) : nil
+        return nil if refl.nil?
+        loaded_m = :"#{name}_loaded?"
+        setter_m = :"_preload_#{name}"
+        target_m = :"#{name}_target"
+        return nil unless group[0].respond_to?(loaded_m) && group[0].respond_to?(setter_m)
+
+        out = []
+        case refl.macro
+        when :belongs_to
+          fk = refl.foreign_key.to_sym
+          ids = []
+          group.each do |r|
+            next if r.public_send(loaded_m)
+            v = r[fk]
+            ids << v unless v.nil? || v == 0
+          end
+          ids.uniq!
+          by_id = {}
+          if ids.any?
+            pk = scope.model.primary_key.to_sym
+            scope.where(pk => ids).to_a.each do |rec|
+              by_id[rec._primary_key_value] = rec
+            end
+          end
+          out = by_id.values
+          group.each do |r|
+            if r.public_send(loaded_m)
+              held = r.public_send(name)
+              out << held unless held.nil?
+            else
+              r.public_send(setter_m, by_id[r[fk]])
+            end
+          end
+        when :has_many, :has_one
+          if model.respond_to?(:"_preload_batch_#{name}")
+            out = preload_scoped_direct_children(group, refl, name, loaded_m, setter_m, target_m, scope)
+          else
+            # Scoped association without a raw batch loader (e.g. `has_many :active_cards, -> { ... }`):
+            # merge the preloader scope onto the association's relation when it returns a Relation;
+            # otherwise fall back to the batched FK query.
+            unloaded_persisted = group.reject { |r| r.public_send(loaded_m) || r._primary_key_value.nil? }
+            sample_rel = unloaded_persisted.empty? ? nil : unloaded_persisted[0].public_send(name)
+            if sample_rel.is_a?(ActiveRecord::Relation)
+              group.each do |r|
+                if r.public_send(loaded_m)
+                  if refl.macro == :has_many && r.respond_to?(target_m)
+                    out.concat(r.public_send(target_m))
+                  elsif refl.macro == :has_one
+                    held = r.public_send(name)
+                    out << held unless held.nil?
+                  end
+                elsif r._primary_key_value.nil?
+                  r.public_send(setter_m, refl.macro == :has_many ? [] : nil)
+                else
+                  rel = r.equal?(unloaded_persisted[0]) ? sample_rel : r.public_send(name)
+                  rows = rel.is_a?(ActiveRecord::Relation) ? rel.merge(scope).to_a : []
+                  r.public_send(setter_m, refl.macro == :has_many ? rows : rows.first)
+                  out.concat(rows)
+                end
+              end
+            else
+              out = preload_scoped_direct_children(group, refl, name, loaded_m, setter_m, target_m, scope)
+            end
+          end
+        end
+
+        preload_scoped_records(out, [nested], scope) if !nested.nil? && !out.empty?
+        nil
+      end
+
+      def preload_scoped_direct_children(group, refl, name, loaded_m, setter_m, target_m, scope)
+        fk = refl.foreign_key.to_sym
+        ids = []
+        group.each do |r|
+          next if r.public_send(loaded_m)
+          k = r._primary_key_value
+          ids << k unless k.nil?
+        end
+        ids.uniq!
+        fetched = ids.any? ? scope.where(fk => ids).to_a : []
+        grouped = {}
+        fetched.each do |rec|
+          k = rec.respond_to?(fk) ? rec.public_send(fk) : rec[fk]
+          (grouped[k] ||= []) << rec
+        end
+        out = fetched.dup
+        group.each do |r|
+          if r.public_send(loaded_m)
+            if refl.macro == :has_many && r.respond_to?(target_m)
+              out.concat(r.public_send(target_m))
+            elsif refl.macro == :has_one
+              held = r.public_send(name)
+              out << held unless held.nil?
+            end
+          else
+            list = grouped[r._primary_key_value] || []
+            r.public_send(setter_m, refl.macro == :has_many ? list : list.first)
+          end
+        end
+        out
+      end
+    end
   end
 end

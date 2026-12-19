@@ -202,7 +202,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let class_side: Vec<(&str, Ty)> = units.iter().map(|u| (*u, duration_ty())).collect();
     let int_or_float = || Ty::Union { variants: vec![Ty::Int, Ty::Float].into() };
     register_stdlib_class(classes, "ActiveSupport::Duration", &class_side, &[
-        ("ago", time_ty()), ("until", time_ty()), ("from_now", time_ty()), ("since", time_ty()),
+        ("ago", time_ty()), ("until", time_ty()), ("before", time_ty()),
+        ("from_now", time_ty()), ("since", time_ty()), ("after", time_ty()),
         ("to_i", Ty::Int), ("seconds", int_or_float()), ("value", int_or_float()), ("to_f", Ty::Float), ("to_s", Ty::Str),
         ("zero?", Ty::Bool), ("positive?", Ty::Bool), ("negative?", Ty::Bool),
         ("in_milliseconds", int_or_float()), ("in_seconds", int_or_float()),

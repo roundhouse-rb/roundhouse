@@ -244,7 +244,9 @@ module ActiveRecord
     # same method under Ruby's other name and DOES declare the block
     # shape, so a strict target that needs it has a spelling.
     def select: (*(String | Symbol) specs) -> Relation
+    def append_select_specs!: (Array[String | Symbol] specs) -> Relation
     def select_specs!: (Array[String | Symbol] specs) -> Relation
+    private def format_select_specs: (Array[String | Symbol] specs) -> String
     def reselect: (*(String | Symbol) specs) -> Relation
     def distinct: (?(bool | Symbol | String) value) -> Relation
     def distinct!: (?(bool | Symbol | String) value) -> Relation
@@ -275,6 +277,7 @@ module ActiveRecord
     def reordering?: () -> bool
     def table_sql: () -> String
     def having_clauses: () -> Array[String]
+    def select_sql_value: () -> String?
     def unscope: (?where: Symbol | String | Array[Symbol | String]?) -> Relation
     def unscope!: (?where: Symbol | String | Array[Symbol | String]?) -> Relation
     def unscope_where: () -> Relation
@@ -420,6 +423,8 @@ module ActiveRecord
     private def cast_schema_value: (untyped value, Symbol column) -> untyped
     private def cast_schema_date: (untyped value) -> untyped
     def group_count: () -> Hash[untyped, Integer]
+    def group_count_of: (String | Symbol column) -> Hash[untyped, Integer]
+    private def hydrate_group_counts: (String sql, Array[String] names) -> Hash[untyped, Integer]
     def async_count: (?(Symbol | String)? column) -> Promise
     def empty?: () -> bool
     def any?: () ?{ (Base) -> bool } -> bool

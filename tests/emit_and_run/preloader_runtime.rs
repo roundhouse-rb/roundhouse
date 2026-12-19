@@ -1,11 +1,11 @@
 //! `Associations::Preloader` resolves at check and preloads on the
-//! ruby target. A `scope:` keyword is not rewritten away; MRI raises
-//! unknown-keyword `ArgumentError`.
+//! ruby target, including `scope:` filtering when given an
+//! `ActiveRecord::Relation` (and refusing non-Relation scopes).
 
 use super::emit_and_run;
 
 #[test]
-fn associations_preloader_loads_and_refuses_a_scope() {
+fn associations_preloader_loads_and_applies_scope() {
     emit_and_run::empty_app()
         .write(
             "app/models/application_record.rb",
@@ -40,8 +40,13 @@ end
     records.map { |widget| widget.parts.size }.join(",")
   end
 
-  def self.scoped(records)
-    ActiveRecord::Associations::Preloader.new(records: records, associations: :parts, scope: Part.where(label: "a")).call
+  def self.scoped(records, label)
+    ActiveRecord::Associations::Preloader.new(records: records, associations: :parts, scope: Part.where(label: label)).call
+    records.map { |widget| widget.parts.map(&:label) }
+  end
+
+  def self.invalid_scope(records)
+    ActiveRecord::Associations::Preloader.new(records: records, associations: :parts, scope: "bad").call
   end
 end
 "#,
@@ -49,13 +54,16 @@ end
         .run_ruby(
             r#"
 alpha = Widget.create!(name: "alpha")
-part = Part.create!(widget: alpha, label: "a1")
-raise "fk #{part.widget_id.inspect}" unless part.widget_id == alpha.id
+part_a = Part.create!(widget: alpha, label: "a1")
+Part.create!(widget: alpha, label: "b1")
+raise "fk #{part_a.widget_id.inspect}" unless part_a.widget_id == alpha.id
+scoped = WidgetDigest.scoped(Widget.order(:id).to_a, "a1")
+raise "scoped #{scoped.inspect}" unless scoped == [["a1"]]
 got = WidgetDigest.labels(Widget.order(:id).to_a)
-raise "labels #{got.inspect}" unless got == "1"
+raise "labels #{got.inspect}" unless got == "2"
 begin
-  WidgetDigest.scoped([])
-  raise "scope was accepted"
+  WidgetDigest.invalid_scope([])
+  raise "invalid scope was accepted"
 rescue ArgumentError => error
   raise error.message unless error.message.include?("scope")
 end

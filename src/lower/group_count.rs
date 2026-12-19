@@ -58,6 +58,19 @@ pub fn grouped_count_parts(expr: &Expr) -> Option<GroupedCount<'_>> {
     group_in_relation_chain(recv)
 }
 
+/// Recognize a grouped column count (`rel.group(:col).count(:other_col)` or
+/// `rel.group(:col).distinct.count(:other_col)`). Separate from
+/// [`grouped_count_parts`] so Arel's zero-arg `group.count` fold stays untouched.
+pub fn grouped_count_of_parts(expr: &Expr) -> Option<GroupedCount<'_>> {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else {
+        return None;
+    };
+    if !matches!(method.as_str(), "count" | "count_of" | "group_count_of") || args.len() != 1 {
+        return None;
+    }
+    group_in_relation_chain(recv)
+}
+
 /// Query methods that refine a grouped relation without changing that
 /// it is grouped. `analyze::body::send::grouped_count_ty` walks this
 /// same list via [`group_in_relation_chain`]. `group` itself is the
@@ -134,24 +147,19 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     if is_source_count && grouped_count_parts(expr).is_some() {
         let ExprNode::Send { method, .. } = &mut *expr.node else { unreachable!() };
         *method = Symbol::from("group_count");
-        // The rename is the only thing that knows this call is no longer
-        // the `count` the source wrote, so it owns the renamed call's
-        // type. Clearing it (what this line used to do) left a Send with
-        // a known receiver and no type, which `analyze::diagnostics`
-        // reads — it does not re-dispatch — as `send_dispatch_failed`:
-        // "no known method `group_count` on Relation[Comment]", against
-        // a name the app never wrote, a runtime method that exists
-        // (`ActiveRecord::Relation#group_count`) and an RBS signature
-        // that declares it. Every target failed the type gate on a
-        // feature the pipeline ships (issue #77).
-        //
-        // A Hash already on the expression is the body-typer's answer
-        // (`analyze::body::send::grouped_count_ty`, whose shape test
-        // mirrors the match above), and it is the more precise one — it
-        // carries the grouped COLUMN's key type. Keep it; fall back to
-        // `relation.rbs`'s declared `Hash[untyped, Integer]` when the
-        // typer had nothing to say (an untyped receiver, a shape its
-        // schema read declined).
+        if !matches!(expr.ty, Some(Ty::Hash { .. })) {
+            expr.ty = Some(Ty::Hash {
+                key: std::sync::Arc::new(Ty::Untyped),
+                value: std::sync::Arc::new(Ty::Int),
+            });
+        }
+    } else if matches!(
+        &*expr.node,
+        ExprNode::Send { method, .. } if matches!(method.as_str(), "count" | "count_of")
+    ) && grouped_count_of_parts(expr).is_some()
+    {
+        let ExprNode::Send { method, .. } = &mut *expr.node else { unreachable!() };
+        *method = Symbol::from("group_count_of");
         if !matches!(expr.ty, Some(Ty::Hash { .. })) {
             expr.ty = Some(Ty::Hash {
                 key: std::sync::Arc::new(Ty::Untyped),

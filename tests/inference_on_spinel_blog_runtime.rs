@@ -813,7 +813,12 @@ fn untyped_subexpressions_baseline() {
     // `values`, `texts` and `attr` as `enum_int` does (+9, in active_record/base.rb); base.rbs types them for the RBS-paired
     // gate.
     // MEASURED 1657 merging origin/main's sum_sql and sum_integer (+3) with the above.
-    const CEILING: usize = 1657;
+    // MEASURED 1666 on `group_count_of(column)` and appending `select(*specs)` (1657):
+    // nothing in the spinel-blog fixture calls `group_count_of` (its unseeded `column`
+    // parameter reads as untyped on this RBS-less probe) and switching internal projection
+    // helpers to `reselect` leaves `select` / `append_select_specs!` unseeded (+9, all in
+    // active_record/relation.rb); relation.rbs types them for the RBS-paired gate.
+    const CEILING: usize = 1666;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

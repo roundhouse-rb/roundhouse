@@ -243,5 +243,32 @@ module ActiveRecord
       return instance_variable_get(ivar) if instance_variable_defined?(ivar)
       self[key]
     end
+
+    # Rails' `ActiveRecord::Transactions#transaction` instance delegate
+    # (`board.transaction { ... }` -> `Board.transaction { ... }`).
+    def transaction(isolation: nil, requires_new: nil, joinable: true, &block)
+      self.class.transaction(isolation: isolation, requires_new: requires_new, joinable: joinable, &block)
+    end
+
+    # Rails' `ActiveRecord::Inheritance::ClassMethods#polymorphic_name`: the
+    # base class name stored in polymorphic `*_type` columns.
+    def self.polymorphic_name
+      respond_to?(:base_class) ? base_class.name : name
+    end
+
+    # Rails / turbo-rails `Turbo::Broadcastable::ClassMethods#suppressing_turbo_broadcasts`:
+    # yields while suppressing model turbo broadcasts on the current thread.
+    def self.suppressing_turbo_broadcasts(&block)
+      return unless block_given?
+      prev = Thread.current[:__rh_suppressing_turbo_broadcasts]
+      Thread.current[:__rh_suppressing_turbo_broadcasts] = true
+      yield
+    ensure
+      Thread.current[:__rh_suppressing_turbo_broadcasts] = prev
+    end
+
+    def self.suppressing_turbo_broadcasts?
+      Thread.current[:__rh_suppressing_turbo_broadcasts] == true
+    end
   end
 end

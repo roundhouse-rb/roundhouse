@@ -139,5 +139,86 @@ module ActiveRecord
       return to_a.select(&block) if block && specs.empty?
       rh_shared_select(*specs)
     end
+
+    # Rails resolves `belongs_to` association names passed to `where` / `find_by` /
+    # `where.not` (`where(user: u)`, `where(column: [c1, c2])`, `where(owner: poly)`)
+    # into their foreign-key (and polymorphic `*_type`) columns. Lowering rewrites
+    # statically-typed call sites; dynamic hashes and test-side calls arrive here.
+    alias_method :rh_shared_where_args!, :where_args!
+
+    def where_args!(condition, args)
+      rh_shared_where_args!(resolve_belongs_to_conditions(condition), args)
+    end
+
+    alias_method :rh_shared_not, :not
+
+    def not(condition = nil, *args)
+      rh_shared_not(resolve_belongs_to_conditions(condition), *args)
+    end
+
+    # `find_by`, `find_by!`, `find_or_initialize_by`, `find_or_create_by`, and
+    # `exists?` borrow a predicate through `add_condition` directly, bypassing
+    # `where_args!`. Resolving here too covers every finder entry point.
+    alias_method :rh_shared_add_condition, :add_condition
+
+    def add_condition(condition, args, negate)
+      rh_shared_add_condition(resolve_belongs_to_conditions(condition), args, negate)
+    end
+
+    alias_method :rh_shared_hash_conditions, :hash_conditions
+
+    def hash_conditions(hash)
+      rh_shared_hash_conditions(resolve_belongs_to_conditions(hash))
+    end
+
+    private
+
+    def resolve_belongs_to_conditions(condition)
+      return condition unless condition.is_a?(Hash) && @model.respond_to?(:reflect_on_association)
+      cols = @model.respond_to?(:column_names) ? @model.column_names : nil
+      rewritten = nil
+      condition.each do |k, v|
+        ks = k.to_s
+        if !ks.include?(".") && !(cols && cols.include?(ks))
+          refl = @model.reflect_on_association(k)
+          if refl && refl.macro == :belongs_to
+            unless rewritten
+              rewritten = {}
+              condition.each do |pk, pv|
+                break if pk.equal?(k)
+                rewritten[pk] = pv
+              end
+            end
+            rewritten[refl.foreign_key.to_sym] = coerce_belongs_to_value(v)
+            if refl.polymorphic?
+              type_key = :"#{ks}_type"
+              unless condition.key?(type_key) || condition.key?(type_key.to_s)
+                if v.is_a?(ActiveRecord::Base)
+                  rewritten[type_key] = v.class.respond_to?(:polymorphic_name) ? v.class.polymorphic_name : v.class.name
+                elsif v.nil?
+                  rewritten[type_key] = nil
+                elsif v.is_a?(Array) && !v.empty? && v.all? { |x| x.is_a?(ActiveRecord::Base) }
+                  types = v.map { |x| x.class.respond_to?(:polymorphic_name) ? x.class.polymorphic_name : x.class.name }.uniq
+                  rewritten[type_key] = types.length == 1 ? types[0] : types
+                end
+              end
+            end
+            next
+          end
+        end
+        rewritten[k] = v if rewritten
+      end
+      rewritten || condition
+    end
+
+    def coerce_belongs_to_value(val)
+      if val.is_a?(ActiveRecord::Base)
+        val._primary_key_value
+      elsif val.is_a?(Array)
+        val.map { |x| x.is_a?(ActiveRecord::Base) ? x._primary_key_value : x }
+      else
+        val
+      end
+    end
   end
 end

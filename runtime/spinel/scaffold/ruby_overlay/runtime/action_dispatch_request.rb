@@ -419,6 +419,16 @@ module ActionDispatch
       @body ||= StringIO.new(@env["RAW_POST_DATA"].to_s)
     end
 
+    # Rails' `ActionDispatch::Request#content_length`: integer byte length from
+    # the `CONTENT_LENGTH` header when present, falling back to raw body bytes.
+    def content_length
+      val = @env["CONTENT_LENGTH"] || @env["HTTP_CONTENT_LENGTH"]
+      return val.to_i if val && !val.to_s.empty?
+      raw = @env["RAW_POST_DATA"]
+      return raw.bytesize if raw
+      @body && @body.respond_to?(:size) ? @body.size.to_i : 0
+    end
+
     # Rails' `/XMLHttpRequest/i.match?`: anywhere in the header, any case.
     def xhr?
       @env["HTTP_X_REQUESTED_WITH"].to_s.downcase.include?("xmlhttprequest")

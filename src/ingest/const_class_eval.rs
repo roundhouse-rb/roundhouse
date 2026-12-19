@@ -80,6 +80,7 @@ pub(super) fn lift(app: &mut App, sources: &[SourceFile], resolver: &ConstResolv
     for Lifted { target, methods, statement } in lifted {
         let is_module = app.library_classes.iter().find(|c| c.name == target).is_some_and(|c| c.is_module);
         let opening = LibraryClass {
+            is_sorbet_generic: false,
             name: target.clone(),
             is_module,
             parent: None,

@@ -76,6 +76,7 @@ fn synthesize_module_lc(funcs: &[LibraryFunction]) -> LibraryClass {
         })
         .collect();
     LibraryClass {
+        is_sorbet_generic: false,
         name: module_id,
         is_module: true,
         parent: None,

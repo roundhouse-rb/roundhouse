@@ -916,6 +916,7 @@ fn build_library_class(
         methods.push(m);
     }
     LibraryClass {
+        is_sorbet_generic: false,
         name: tm.name.clone(),
         is_module: false,
         parent: tm.parent.clone(),

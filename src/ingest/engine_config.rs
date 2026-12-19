@@ -1412,6 +1412,7 @@ fn carry_boot_mixin(app: &mut App, statement: &Expr) -> bool {
             }
             let count = mixins.len();
             app.library_classes.push(crate::dialect::LibraryClass {
+                is_sorbet_generic: false,
                 name,
                 is_module: false,
                 parent: None,

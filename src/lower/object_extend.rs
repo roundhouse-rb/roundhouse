@@ -182,6 +182,7 @@ fn lift_fresh_builtin_extends(app: &mut App) {
             continue;
         }
         app.library_classes.push(LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(Symbol::from(name.as_str())),
             is_module: false,
             parent: Some(ClassId(Symbol::from(base.as_str()))),
@@ -1706,6 +1707,7 @@ fn hoist_anonymous_modules(
             continue;
         }
         inner.push(LibraryClass {
+            is_sorbet_generic: false,
             name: id,
             is_module: true,
             parent: None,

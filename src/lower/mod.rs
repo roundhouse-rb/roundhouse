@@ -2063,6 +2063,7 @@ pub fn module_funcs_to_library_class(
         })
         .collect();
     LibraryClass {
+        is_sorbet_generic: false,
         name: ClassId(crate::ident::Symbol::from(name)),
         is_module: true,
         parent: None,

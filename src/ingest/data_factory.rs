@@ -213,6 +213,7 @@ pub(super) fn collect(
             return Err(IngestError::Unsupported { file: file.into(), message: if missing_delegate { "Data.define blocks combining delegate and delegate_missing_to are not modeled" } else { "app-defined delegate on a Data class is not modeled" }.into() });
         }
         factories.push(LibraryClass {
+            is_sorbet_generic: false,
             name: id,
             is_module: false,
             parent: Some(ClassId(Symbol::from("Data"))),

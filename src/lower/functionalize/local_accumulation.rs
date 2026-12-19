@@ -289,6 +289,7 @@ mod tests {
         };
         let out = transform_method(m);
         let class = LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(s("Acc")),
             is_module: true,
             parent: None,
@@ -345,6 +346,7 @@ mod tests {
             mutates_self: false,
         };
         let class = LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(s("Acc")),
             is_module: true,
             parent: None,
@@ -405,6 +407,7 @@ mod tests {
             mutates_self: false,
         };
         let class = LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(s("Views::Articles")),
             is_module: true,
             parent: None,
@@ -462,6 +465,7 @@ mod tests {
             mutates_self: false,
         };
         let class = LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(s("A")),
             is_module: true,
             parent: None,
@@ -524,6 +528,7 @@ mod tests {
             mutates_self: false,
         };
         let class = LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(s("B")),
             is_module: true,
             parent: None,
@@ -577,6 +582,7 @@ mod tests {
             mutates_self: false,
         };
         let class = LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(s("F")),
             is_module: true,
             parent: None,

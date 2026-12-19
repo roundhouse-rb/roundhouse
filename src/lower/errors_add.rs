@@ -61,6 +61,7 @@ pub fn apply_errors_add_lowering(app: &mut App) -> Vec<Diagnostic> {
 /// `Hash[String, String]` (empty for a model with none).
 fn error_tables_class(data: &LabelData) -> crate::dialect::LibraryClass {
     crate::dialect::LibraryClass {
+        is_sorbet_generic: false,
         name: crate::ident::ClassId(Symbol::from("ErrorTables")),
         is_module: false,
         parent: None,

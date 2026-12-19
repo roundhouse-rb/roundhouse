@@ -29,6 +29,7 @@ mod written_names;
 mod pagy;
 pub(crate) mod gem_package_settings;
 mod graphql_ruby;
+mod lexical_const;
 mod guarded_include;
 mod lock_versions;
 mod ruby_conditions;
@@ -65,6 +66,7 @@ pub(crate) mod source_gem_autoload;
 mod metal_actions;
 mod uncalled_definers;
 mod job_class_lookup;
+mod sorbet_generic_application;
 mod settled_conditionals;
 mod dry_monads;
 mod dry_validation;
@@ -293,6 +295,7 @@ type IngestResult<T> = Result<T, IngestError>;
 /// methods it lifts from the app's config.
 pub(crate) fn rails_application_class() -> crate::dialect::LibraryClass {
     crate::dialect::LibraryClass {
+        is_sorbet_generic: false,
         name: crate::ident::ClassId(crate::ident::Symbol::from("Rails::Application")),
         is_module: false,
         parent: None,

@@ -1571,6 +1571,29 @@ fn report_datetime_local_reads(app: &App, target: BuildTarget) {
 /// ActiveSupportTimeZone_all`, so off the ruby family a `tzinfo` read is
 /// refused rather than emitted. Roda too: it keeps the view's line as
 /// written, and its app loads no ActiveSupport.
+/// `db/seeds.rb`'s own helpers (`def auction(…)` at the top of the
+/// script), lifted into the `Seeds` module beside `Seeds.run`
+/// (`ingest::seed_helpers`). Measured on the ruby family and Spinel;
+/// TypeScript emits the helpers as a separate `Seeds` class that
+/// `db/seeds.ts`'s own `Seeds` shadows, and the SQL seed interpreter
+/// the other targets use declines a call of one. Refused there.
+fn report_seed_helpers(app: &App, target: BuildTarget) {
+    if matches!(
+        target,
+        BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Futamura
+    ) {
+        return;
+    }
+    for span in &app.seed_helper_spans {
+        emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+            *span,
+            Some(crate::ident::Symbol::from(target.as_str())),
+            "seed helper",
+            "a method `db/seeds.rb` defines for itself is a `Seeds` module function on the ruby family; this target's seeds have no home for it",
+        ));
+    }
+}
+
 fn report_tzinfo_reads(app: &App, target: BuildTarget) {
     if matches!(
         target,
@@ -4471,6 +4494,7 @@ fn target_files_inner(
     report_datetime_local_reads(app, target);
     report_roda_form_fields(app, target);
     report_tzinfo_reads(app, target);
+    report_seed_helpers(app, target);
     report_block_render_partials(app, target);
     report_current_page_calls(app, target);
     report_time_tag_calls(app, target);

@@ -3326,6 +3326,11 @@ end
             if let Some(expr) =
                 unwrap_or_record(ingest_ruby_program(&source, &seeds_path.display().to_string()))?
             {
+                let mut expr = expr;
+                if let Some(helpers) = super::seed_helpers::hoist(&mut expr) {
+                    app.seed_helper_spans = helpers.methods.iter().map(|m| if m.name_span.is_synthetic() { m.body.span } else { m.name_span }).collect();
+                    app.library_classes.push(helpers);
+                }
                 app.seeds = Some(expr);
             }
         }

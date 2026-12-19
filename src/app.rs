@@ -174,6 +174,11 @@ pub struct App {
     /// fresh. None when the app has no seeds file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeds: Option<Expr>,
+    /// Where `db/seeds.rb` defines each helper `ingest::seed_helpers`
+    /// lifted into the `Seeds` module: off the ruby family that module
+    /// is refused here (`project::report_seed_helpers`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seed_helper_spans: Vec<crate::span::Span>,
     /// The app's own top-level initializer statements, in load order
     /// (`ingest::boot_program`): run at boot on the ruby family and spinel.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1601,6 +1606,7 @@ impl App {
             test_modules: Vec::new(),
             fixtures: Vec::new(),
             seeds: None,
+            seed_helper_spans: Vec::new(),
             boot_program: Vec::new(),
             gem_load_statements: Vec::new(),
             gem_loaded_files: Default::default(),

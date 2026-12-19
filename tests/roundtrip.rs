@@ -220,6 +220,7 @@ fn tiny_blog_round_trips() {
         test_modules: vec![],
         fixtures: vec![],
         seeds: None,
+        seed_helper_spans: vec![],
         boot_program: Vec::new(),
         boot_gem_constants: Vec::new(),
         gem_middlewares: Vec::new(),

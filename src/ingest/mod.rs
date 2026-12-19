@@ -90,6 +90,7 @@ mod json_response_config;
 mod active_job_config;
 mod caches_page;
 mod boot_program;
+mod seed_helpers;
 mod engine_config;
 mod engine_helpers;
 mod interpolated_renders;

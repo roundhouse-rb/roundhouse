@@ -233,6 +233,7 @@ pub(super) fn push_association_methods(
     through_joins: &ThroughJoins,
     runtime_relation: super::RuntimeRelation,
     table: Option<&crate::schema::Table>,
+    has_many_relation: bool,
 ) {
     // The ruby family's belongs_to writer stores nil for a nil value, as
     // Rails does. A strict target's key field is its column's non-nil
@@ -273,6 +274,7 @@ pub(super) fn push_association_methods(
                     through_relation,
                     keeps_nil,
                     model.methods().any(|m| m.name.as_str() == format!("__hold_{name}")),
+                    has_many_relation,
                 );
                 if crate::lower::default_scope::reader_replaces_scope(models, assoc) {
                     reroot_unscoping(&mut reader.body, target, foreign_key);
@@ -865,6 +867,7 @@ fn synth_has_many_reader(
     through: bool,
     unsaved_guard: bool,
     held: bool,
+    has_many_relation: bool,
 ) -> MethodDef {
     // def comments; Comment.where(article_id: @id); end
     //
@@ -960,10 +963,23 @@ fn synth_has_many_reader(
             else_branch: nil_lit(),
         },
     );
-    let empty = Expr::new(
-        Span::synthetic(),
-        ExprNode::Array { elements: vec![], style: crate::expr::ArrayStyle::Brackets },
-    );
+    let empty = if has_many_relation {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(class_const(target)),
+                method: Symbol::from("none"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        )
+    } else {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Array { elements: vec![], style: crate::expr::ArrayStyle::Brackets },
+        )
+    };
     // A model that holds what is built on or pushed onto the association
     // (`ingest::has_many_hold`) answers those records before its first
     // save, as Rails' association target does.

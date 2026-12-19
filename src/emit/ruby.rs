@@ -230,6 +230,7 @@ pub(crate) fn materialize_models(
         app,
         materialization,
         crate::build_target::BuildTarget::Ruby.param_binds_enabled(None),
+        false,
     )
 }
 
@@ -237,6 +238,7 @@ fn materialize_models_with_param_binds(
     app: &App,
     materialization: crate::lower::model_to_library::Materialization<'_>,
     param_binds: bool,
+    has_many_relation: bool,
 ) -> (Vec<LibraryClass>, crate::lower::controller_to_library::params::ParamsSpecs) {
     // Collect controller `permit(...)` declarations so the model lowerer
     // can synthesize `from_params(p: <Resource>Params)` factories sized
@@ -285,6 +287,7 @@ fn materialize_models_with_param_binds(
         crate::lower::model_to_library::RuntimeRelation::Present,
         &crate::lower::view_to_library::PartialStems::of(&app.views),
         &crate::lower::model_to_library::hydration_keeps_defaults(app),
+        has_many_relation,
     ).0;
     (lcs, params_specs)
 }
@@ -294,8 +297,8 @@ pub fn emit_lowered_models(app: &App) -> Vec<EmittedFile> {
     emit_model_classes(&lcs, app, &params_specs)
 }
 
-fn emit_lowered_models_with_param_binds(app: &App, param_binds: bool) -> Vec<EmittedFile> {
-    let (lcs, params_specs) = lowered_model_lcs_with_param_binds(app, param_binds);
+fn emit_lowered_models_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
+    let (lcs, params_specs) = lowered_model_lcs_with_param_binds(app, param_binds, cruby);
     emit_model_classes(&lcs, app, &params_specs)
 }
 
@@ -307,17 +310,20 @@ pub(crate) fn lowered_model_lcs(
     lowered_model_lcs_with_param_binds(
         app,
         crate::build_target::BuildTarget::Ruby.param_binds_enabled(None),
+        false,
     )
 }
 
 fn lowered_model_lcs_with_param_binds(
     app: &App,
     param_binds: bool,
+    cruby: bool,
 ) -> (Vec<LibraryClass>, crate::lower::controller_to_library::params::ParamsSpecs) {
     let (mut lcs, params_specs) = materialize_models_with_param_binds(
         app,
         crate::lower::model_to_library::Materialization::Emit,
         param_binds,
+        cruby,
     );
     library::preserve_record_receiver_returns(&mut lcs, app);
     // The sqlite statement handle `Db.prepare` returns is a per-target
@@ -1540,7 +1546,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 .to_string(),
         }),
     }
-    files.extend(emit_lowered_models_with_param_binds(app, param_binds));
+    files.extend(emit_lowered_models_with_param_binds(app, param_binds, cruby));
     if let Some(f) = library::emit_relation_scope_delegates(app) {
         files.push(f);
     }

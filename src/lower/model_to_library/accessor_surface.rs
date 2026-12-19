@@ -328,6 +328,7 @@ mod tests {
             super::super::RuntimeRelation::Present,
             &crate::lower::view_to_library::PartialStems::of(&app.views),
             &super::super::hydration_keeps_defaults(app),
+            false,
         )
         .0
     }

@@ -136,8 +136,200 @@ module ActiveRecord
     alias_method :rh_shared_select, :select
 
     def select(*specs, &block)
-      return to_a.select(&block) if block && specs.empty?
+      return to_a.select(&block) if specs.empty?
       rh_shared_select(*specs)
+    end
+
+    # Enumerator parity when Enumerable/Relation iterators are called without a block
+    # (e.g. `board.columns.each.with_index(1)`, `cards.map.with_index`).
+    alias_method :rh_shared_each, :each
+    def each(&block)
+      return to_a.each unless block_given?
+      rh_shared_each(&block)
+    end
+
+    alias_method :rh_shared_map, :map
+    def map(&block)
+      return to_a.map unless block_given?
+      rh_shared_map(&block)
+    end
+    alias_method :collect, :map
+
+    alias_method :rh_shared_reject, :reject
+    def reject(&block)
+      return to_a.reject unless block_given?
+      rh_shared_reject(&block)
+    end
+
+    alias_method :rh_shared_find_each, :find_each
+    def find_each(order: :asc, &block)
+      return enum_for(:find_each, order: order) unless block_given?
+      rh_shared_find_each(order: order, &block)
+    end
+
+    alias_method :rh_shared_detect, :detect
+    def detect(&block)
+      return to_a.detect unless block_given?
+      rh_shared_detect(&block)
+    end
+
+    alias_method :rh_shared_filter_map, :filter_map
+    def filter_map(&block)
+      return to_a.filter_map unless block_given?
+      rh_shared_filter_map(&block)
+    end
+
+    alias_method :rh_shared_flat_map, :flat_map
+    def flat_map(&block)
+      return to_a.flat_map unless block_given?
+      rh_shared_flat_map(&block)
+    end
+
+    alias_method :rh_shared_sort_by, :sort_by
+    def sort_by(&block)
+      return to_a.sort_by unless block_given?
+      rh_shared_sort_by(&block)
+    end
+
+    alias_method :rh_shared_index_by, :index_by
+    def index_by(&block)
+      return to_a.index_by unless block_given?
+      rh_shared_index_by(&block)
+    end
+
+    alias_method :rh_shared_partition, :partition
+    def partition(&block)
+      return to_a.partition unless block_given?
+      rh_shared_partition(&block)
+    end
+
+    alias_method :rh_shared_each_with_index, :each_with_index
+    def each_with_index(&block)
+      return to_a.each_with_index unless block_given?
+      rh_shared_each_with_index(&block)
+    end
+
+    alias_method :rh_shared_each_with_object, :each_with_object
+    def each_with_object(memo, &block)
+      return to_a.each_with_object(memo) unless block_given?
+      rh_shared_each_with_object(memo, &block)
+    end
+
+    alias_method :rh_shared_all?, :all?
+    def all?(&block)
+      return to_a.all? unless block_given?
+      rh_shared_all?(&block)
+    end
+
+    # Array-style indexing, Enumerable `find` with block / multi-id `find`,
+    # `count(col_or_item)`, `sum { ... }`, and JSON serialization.
+    def [](*args)
+      to_a[*args]
+    end
+
+    alias_method :rh_shared_find, :find
+    def find(*args, &block)
+      if args.empty?
+        to_a.find(&block)
+      elsif block && args.length == 1
+        to_a.find(args[0], &block)
+      elsif args.length == 1
+        rh_shared_find(args[0])
+      else
+        rh_shared_find(args)
+      end
+    end
+
+    alias_method :rh_shared_count, :count
+    def count(*args, &block)
+      if args.empty?
+        rh_shared_count(&block)
+      elsif args.length == 1 && !block && (args[0].is_a?(Symbol) || args[0].is_a?(String))
+        count_of(args[0])
+      else
+        to_a.count(*args, &block)
+      end
+    end
+
+    alias_method :rh_shared_sum, :sum
+    def sum(*args, &block)
+      return to_a.sum(*args, &block) if block
+      return to_a.sum if args.empty?
+      rh_shared_sum(*args)
+    end
+
+    def as_json(options = nil)
+      to_a.as_json(options)
+    end
+
+    def to_json(*args)
+      to_a.to_json(*args)
+    end
+
+    # Collection-proxy builders/creators with optional args, block, and `<<`.
+    def build(conditions = {}, &block)
+      rec = @model.new(scope_attributes.merge(conditions || {}))
+      yield rec if block
+      rec
+    end
+    alias_method :new, :build
+
+    def create(conditions = {}, &block)
+      rec = build(conditions, &block)
+      rec.save
+      unload_records
+      rec
+    end
+
+    def create!(conditions = {}, &block)
+      rec = build(conditions, &block)
+      rec.save!
+      unload_records
+      rec
+    end
+
+    def <<(*records)
+      attrs = scope_attributes
+      records.flatten.each do |rec|
+        attrs.each do |k, v|
+          setter = :"#{k}="
+          if rec.respond_to?(setter)
+            rec.public_send(setter, v)
+          else
+            rec[k] = v
+          end
+        end
+        rec.save!
+      end
+      unload_records
+      self
+    end
+
+    # Delegate model class methods/scopes under `scoping`, and remaining
+    # Array/Enumerable methods (`uniq`, `compact`, `min_by`, `reverse`, etc.)
+    # to the loaded records, matching Rails' `Relation::Delegation`.
+    def method_missing(method, *args, **kwargs, &block)
+      if @model.respond_to?(method)
+        scoping do
+          if kwargs.empty?
+            @model.public_send(method, *args, &block)
+          else
+            @model.public_send(method, *args, **kwargs, &block)
+          end
+        end
+      elsif [].respond_to?(method)
+        if kwargs.empty?
+          to_a.public_send(method, *args, &block)
+        else
+          to_a.public_send(method, *args, **kwargs, &block)
+        end
+      else
+        super
+      end
+    end
+
+    def respond_to_missing?(method, include_private = false)
+      @model.respond_to?(method) || [].respond_to?(method) || super
     end
   end
 end

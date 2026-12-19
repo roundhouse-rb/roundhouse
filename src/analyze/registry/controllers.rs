@@ -187,6 +187,7 @@ pub(in crate::analyze) fn register(
     // a template (campfire's `@message_html`).
     app_ctrl.class_methods.insert(Symbol::from("render_to_string"), Ty::Str);
     app_ctrl.class_methods.insert(Symbol::from("redirect_to"), Ty::Nil);
+    app_ctrl.class_methods.insert(Symbol::from("redirect_back"), Ty::Nil);
     app_ctrl.class_methods.insert(Symbol::from("redirect_back_or_to"), Ty::Nil);
     app_ctrl.class_methods.insert(Symbol::from("head"), Ty::Nil);
     // Rails' implicit forgery check — also a known filter target so

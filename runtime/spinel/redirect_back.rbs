@@ -1,7 +1,8 @@
 # Typing for runtime/spinel/redirect_back.rb.
 module ActionController
   class Base
-    def redirect_back_or_to: (String fallback, ?notice: String?, ?alert: String?, ?status: Symbol) -> void
+    def redirect_back_or_to: (String fallback, ?notice: String?, ?alert: String?, ?status: Symbol, ?allow_other_host: bool) -> void
+    def redirect_back: (fallback_location: String, ?notice: String?, ?alert: String?, ?status: Symbol, ?allow_other_host: bool) -> void
     def referer_host_allowed?: (String ref, String host) -> bool
     def uri_scheme?: (String text) -> bool
     def host_without_port: (String authority) -> String

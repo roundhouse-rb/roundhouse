@@ -207,6 +207,7 @@ module ActionController
     # is divergent and doesn't contradict the declared return.
     %a{abstract}
     def process_action: (Symbol _action_name) -> void
+    def append_info_to_payload: (Hash[Symbol, untyped] _payload) -> nil
     def recycle!: () -> void
 
     # `render(body, status:, content_type:, location:)` — sets @body,

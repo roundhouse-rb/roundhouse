@@ -54,6 +54,10 @@ module ActionText
     def resolved_id: () -> Integer
     def sgid: () -> String
     def content_type: () -> String
+    def image?: () -> bool
+    def audio?: () -> bool
+    def video?: () -> bool
+    def text?: () -> bool
     def caption: () -> String?
     def filename: () -> ActiveStorage::Filename
     def byte_size: () -> Integer

@@ -362,7 +362,26 @@ module ActionText
     end
 
     def content_type
-      self["content-type"]
+      v = self["content-type"]
+      return v unless v == ""
+      b = blob
+      b.nil? ? "" : b.content_type
+    end
+
+    def image?
+      content_type.start_with?("image/")
+    end
+
+    def audio?
+      content_type.start_with?("audio/")
+    end
+
+    def video?
+      content_type.start_with?("video/")
+    end
+
+    def text?
+      content_type.start_with?("text/")
     end
 
     # Rails: `node_attributes["caption"].presence` — nil when the node

@@ -1025,6 +1025,12 @@ module ActionController
       raise NotImplementedError, "process_action must be overridden by subclass"
     end
 
+    # Hook overridden by controllers/concerns calling `super` to attach
+    # custom metadata to `process_action.action_controller` payloads.
+    def append_info_to_payload(_payload)
+      nil
+    end
+
     # Render a response. The `content_type` kwarg defaults to the
     # current `@content_type` (`text/html; charset=utf-8` on init).
     # Jbuilder-lowered actions pass `content_type: "application/json"`

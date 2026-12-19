@@ -2104,6 +2104,7 @@ fn render_before_returns(body: &Expr, guarded: &Expr) -> Expr {
 const RESPONSE_TERMINALS: &[&str] = &[
     "render",
     "redirect_to",
+    "redirect_back",
     "redirect_back_or_to",
     "head",
     "send_data",

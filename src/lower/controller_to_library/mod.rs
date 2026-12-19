@@ -3477,12 +3477,14 @@ fn insert_baseline_controller_methods(info: &mut crate::analyze::ClassInfo) {
         .entry(Symbol::from("redirect_to"))
         .or_insert_with(|| positional_with_kwargs("location", Ty::Untyped));
     info.instance_methods
+        .entry(Symbol::from("redirect_back"))
+        .or_insert_with(kw_rest_opts);
+    info.instance_methods
         .entry(Symbol::from("redirect_back_or_to"))
         .or_insert_with(|| positional_with_kwargs("fallback_location", Ty::Untyped));
     info.instance_methods
         .entry(Symbol::from("head"))
         .or_insert_with(|| fn_sig(vec![(Symbol::from("status"), Ty::Sym)], Ty::Nil));
-    let _ = kw_rest_opts; // helper retained for future zero-positional kwargs callees
 
     // `performed?` — the before_action preamble's halting check
     // (`return if performed?` after a filter that can render/redirect).

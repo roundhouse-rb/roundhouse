@@ -759,3 +759,145 @@ unless ERB::Util.respond_to?(:json_escape)
     end
   end
 end
+
+# CRuby controller instrumentation for `process_action.action_controller`:
+# populates Rails 8.1's `db_runtime`, `queries_count`, `view_runtime` (only
+# when a view rendered), `status` / `exception`, `Event#cpu_time` and
+# `Event#gc_time`, and calls `controller.send(:append_info_to_payload, payload)`.
+if defined?(ActiveSupport::Notifications)
+  module ActiveSupport
+    module Notifications
+      class Subscriber
+        def notify(name, start, finish, wall, payload)
+          if @monotonic
+            @listener.call(name, start, finish, nil, payload)
+          elsif @listener.arity == 1
+            cpu_ms = Thread.current[:active_support_event_cpu_ms] || 0.0
+            gc_ms = Thread.current[:active_support_event_gc_ms] || 0.0
+            @listener.call(Event.new(name, Time.at(wall + start), Time.at(wall + finish), nil, payload, finish - start, cpu_ms, gc_ms))
+          else
+            @listener.call(name, Time.at(wall + start), Time.at(wall + finish), nil, payload)
+          end
+          nil
+        end
+      end
+
+      def self.sql(statement)
+        return nil unless @process_listening || @sql_listening || listening?("sql.active_record")
+        return nil if Thread.current[:active_support_publishing_sql] == true
+        stack = Thread.current[:active_support_process_stack]
+        frame = stack && !stack.empty? ? stack.last : nil
+        frame[:queries] += 1 if frame
+        if @sql_listening || listening?("sql.active_record")
+          Thread.current[:active_support_publishing_sql] = true
+          begin
+            start = monotonic_now
+            finish = monotonic_now
+            frame[:db_ms] += (finish - start) * 1000.0 if frame
+            publish("sql.active_record", start, finish, { sql: statement, name: "SQL" })
+          ensure
+            Thread.current[:active_support_publishing_sql] = false
+          end
+        end
+        nil
+      end
+
+      def self.render_start
+        return 0.0 unless @render_listening || @process_listening
+        depth = Thread.current[:active_support_render_depth]
+        Thread.current[:active_support_render_depth] = (depth.nil? ? 0 : depth) + 1
+        monotonic_now
+      end
+
+      def self.render_finish(name, identifier, started)
+        return nil if started == 0.0
+        depth = Thread.current[:active_support_render_depth]
+        depth = depth.nil? ? 1 : depth
+        Thread.current[:active_support_render_depth] = depth - 1
+        finish = monotonic_now
+        if depth == 1 && @process_listening
+          stack = Thread.current[:active_support_process_stack]
+          if stack && !stack.empty?
+            frame = stack.last
+            frame[:view_ms] += (finish - started) * 1000.0
+            frame[:rendered_view] = true
+          end
+        end
+        return nil unless @render_listening
+        items = Thread.current[:active_support_render_collection_depths]
+        if !items.nil? && !items.empty? && items[items.length - 1] == depth
+          counts = Thread.current[:active_support_render_collection_counts]
+          counts[counts.length - 1] = counts[counts.length - 1] + 1
+          return nil
+        end
+        publish(name, started, finish, { identifier: identifier })
+      end
+
+      def self.start_processing(controller, action, route_pattern = "")
+        return 0.0 unless @process_listening
+        cpu_start = begin
+          Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID, :float_millisecond)
+        rescue StandardError
+          0.0
+        end
+        gc_start = GC.respond_to?(:total_time) ? (GC.total_time / 1_000_000.0) : 0.0
+        stack = (Thread.current[:active_support_process_stack] ||= [])
+        stack.push({ db_ms: 0.0, queries: 0, view_ms: 0.0, rendered_view: false, cpu_start: cpu_start, gc_start: gc_start })
+        now = monotonic_now
+        payload = route_pattern.empty? ? { controller: controller, action: action } : { controller: controller, action: action, route_pattern: route_pattern }
+        publish("start_processing.action_controller", now, now, payload)
+        now
+      end
+
+      def self.process_action(controller, action, started, controller_obj = nil, exception = nil)
+        return nil if started == 0.0
+        stack = Thread.current[:active_support_process_stack]
+        frame = stack && !stack.empty? ? stack.pop : nil
+        finish = monotonic_now
+        cpu_ms = if frame
+          now_cpu = begin
+            Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID, :float_millisecond)
+          rescue StandardError
+            frame[:cpu_start]
+          end
+          d = now_cpu - frame[:cpu_start]
+          d > 0.0 ? d : 0.0
+        else
+          0.0
+        end
+        gc_ms = if frame && GC.respond_to?(:total_time)
+          d = (GC.total_time / 1_000_000.0) - frame[:gc_start]
+          d > 0.0 ? d : 0.0
+        else
+          0.0
+        end
+        payload = {
+          controller: controller,
+          action: action,
+          db_runtime: frame ? frame[:db_ms] : 0.0,
+          queries_count: frame ? frame[:queries] : 0
+        }
+        payload[:view_runtime] = frame[:view_ms] if frame && frame[:rendered_view]
+        if exception
+          payload[:exception] = [exception.class.name, exception.message]
+          payload[:exception_object] = exception
+        elsif !controller_obj.nil?
+          payload[:status] = controller_obj.status
+        end
+        if !controller_obj.nil? && controller_obj.respond_to?(:append_info_to_payload, true)
+          controller_obj.send(:append_info_to_payload, payload)
+        end
+        prev_cpu = Thread.current[:active_support_event_cpu_ms]
+        prev_gc = Thread.current[:active_support_event_gc_ms]
+        Thread.current[:active_support_event_cpu_ms] = cpu_ms
+        Thread.current[:active_support_event_gc_ms] = gc_ms
+        begin
+          publish("process_action.action_controller", started, finish, payload)
+        ensure
+          Thread.current[:active_support_event_cpu_ms] = prev_cpu
+          Thread.current[:active_support_event_gc_ms] = prev_gc
+        end
+      end
+    end
+  end
+end

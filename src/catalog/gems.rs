@@ -429,6 +429,129 @@ pub const GEM_CATALOG: &[GemClass] = &[
             ("enabled?", GemTy::Bool),
         ],
     },
+    // paper_trail — pure-Ruby runtime/gems/paper_trail package on Ruby, JRuby and Spinel.
+    GemClass {
+        name: "PaperTrail",
+        class_methods: &[
+            ("config", GemTy::Instance("PaperTrail::Config")),
+            ("configuration", GemTy::Instance("PaperTrail::Config")),
+            ("configure", GemTy::Untyped),
+            ("enabled?", GemTy::Bool),
+            ("enabled=", GemTy::Untyped),
+            ("request", GemTy::Instance("PaperTrail::Request")),
+        ],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "PaperTrail::Error",
+        class_methods: &[],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "PaperTrail::Config",
+        class_methods: &[],
+        instance_methods: &[
+            ("enabled", GemTy::Bool),
+            ("enabled=", GemTy::Untyped),
+            ("version_error_behavior", GemTy::Sym),
+            ("version_error_behavior=", GemTy::Untyped),
+            ("has_paper_trail_defaults", GemTy::Untyped),
+            ("has_paper_trail_defaults=", GemTy::Untyped),
+            ("serializer", GemTy::Untyped),
+            ("serializer=", GemTy::Untyped),
+            ("object_changes_adapter", GemTy::Untyped),
+            ("object_changes_adapter=", GemTy::Untyped),
+        ],
+    },
+    GemClass {
+        name: "PaperTrail::Request",
+        class_methods: &[
+            ("whodunnit", GemTy::Untyped),
+            ("whodunnit=", GemTy::Untyped),
+            ("controller_info", GemTy::Untyped),
+            ("controller_info=", GemTy::Untyped),
+            ("enabled?", GemTy::Bool),
+            ("enabled=", GemTy::Untyped),
+            ("disable_model", GemTy::Untyped),
+            ("enable_model", GemTy::Untyped),
+            ("enabled_for_model?", GemTy::Bool),
+            ("with", GemTy::Untyped),
+        ],
+        instance_methods: &[
+            ("whodunnit", GemTy::Untyped),
+            ("whodunnit=", GemTy::Untyped),
+            ("controller_info", GemTy::Untyped),
+            ("controller_info=", GemTy::Untyped),
+            ("enabled?", GemTy::Bool),
+            ("enabled=", GemTy::Untyped),
+            ("disable_model", GemTy::Untyped),
+            ("enable_model", GemTy::Untyped),
+            ("enabled_for_model?", GemTy::Bool),
+            ("with", GemTy::Untyped),
+        ],
+    },
+    GemClass {
+        name: "PaperTrail::ModelConfig",
+        class_methods: &[],
+        instance_methods: &[
+            ("setup", GemTy::Untyped),
+            ("enabled?", GemTy::Bool),
+            ("disable", GemTy::Untyped),
+            ("enable", GemTy::Untyped),
+            ("version_class", GemTy::Untyped),
+        ],
+    },
+    GemClass {
+        name: "PaperTrail::RecordTrail",
+        class_methods: &[],
+        instance_methods: &[
+            ("enabled?", GemTy::Bool),
+            ("save_version?", GemTy::Bool),
+            ("live?", GemTy::Bool),
+            ("originator", GemTy::Untyped),
+            ("previous_version", GemTy::Untyped),
+            ("next_version", GemTy::Untyped),
+        ],
+    },
+    GemClass {
+        name: "PaperTrail::VersionConcern",
+        class_methods: &[],
+        instance_methods: &[
+            ("changeset", GemTy::Untyped),
+            ("item", GemTy::Untyped),
+        ],
+    },
+    // Bundler — Ruby default gem (`Bundler.unbundled_env`).
+    GemClass {
+        name: "Bundler",
+        class_methods: &[
+            ("unbundled_env", GemTy::Untyped),
+            ("with_unbundled_env", GemTy::Untyped),
+            ("original_env", GemTy::Untyped),
+        ],
+        instance_methods: &[],
+    },
+    // Net::BufferedIO — Ruby stdlib `net/protocol`.
+    GemClass {
+        name: "Net::BufferedIO",
+        class_methods: &[],
+        instance_methods: &[
+            ("read", GemTy::Str),
+            ("readline", GemTy::Str),
+            ("write", GemTy::Int),
+            ("close", GemTy::Nil),
+        ],
+    },
+    // Gem::Package::TarReader — Ruby stdlib `rubygems/package`.
+    GemClass {
+        name: "Gem::Package::TarReader",
+        class_methods: &[],
+        instance_methods: &[
+            ("each", GemTy::Untyped),
+            ("close", GemTy::Nil),
+            ("rewind", GemTy::Nil),
+        ],
+    },
     // sitemap_generator — what the compiled `config/sitemap.rb` (`ingest::sitemap_config`) calls: the
     // `SitemapGenerator::Sitemap` LinkSet's settings and `create`, the yielded LinkSet's `add`, and the Interpreter
     // whose `run` the app reopens. The real gem on ruby/jruby, `runtime/gems/sitemap_generator` on spinel.

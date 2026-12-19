@@ -189,6 +189,30 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         for m in ["sanitize_sql", "sanitize_sql_array", "sanitize_sql_for_order", "sanitize_sql_like"] {
             base.class_methods.entry(Symbol::from(m)).or_insert(Ty::Str);
         }
+        // PaperTrail runtime package (`runtime/gems/paper_trail`): model-side
+        // macro and config/record handles. Leave `versions` unregistered on
+        // Base so attribution for unmodeled/non-paper-trail models stays intact.
+        base.class_methods
+            .entry(Symbol::from("has_paper_trail"))
+            .or_insert(Ty::Untyped);
+        base.class_methods
+            .entry(Symbol::from("paper_trail_options"))
+            .or_insert(Ty::Hash {
+                key: std::sync::Arc::new(Ty::Sym),
+                value: std::sync::Arc::new(Ty::Untyped),
+            });
+        base.class_methods
+            .entry(Symbol::from("paper_trail"))
+            .or_insert(Ty::Class {
+                id: ClassId(Symbol::from("PaperTrail::ModelConfig")),
+                args: vec![].into(),
+            });
+        base.instance_methods
+            .entry(Symbol::from("paper_trail"))
+            .or_insert(Ty::Class {
+                id: ClassId(Symbol::from("PaperTrail::RecordTrail")),
+                args: vec![].into(),
+            });
         // Association / ActionText macro helpers call these on the
         // literal Base (and on every model via the AR catalog). Seed
         // Base itself so concern bodies typed with `self =
@@ -753,6 +777,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         );
     }
     register_node(classes, "Arel::Nodes::Predicate", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
+    register_node(classes, "Arel::Nodes::Grouping", &[], &[("expr", Ty::Untyped), ("to_s", Ty::Str), ("to_sql", Ty::Str)]);
     register_node(
         classes,
         "Arel::Nodes::Case",

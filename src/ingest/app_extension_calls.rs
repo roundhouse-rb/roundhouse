@@ -164,6 +164,7 @@ pub(super) fn mark(app: &mut App) {
     let modules: Vec<(String, HashSet<String>)> = openings.into_iter().map(|(name, (_, methods))| (name, methods)).collect();
     let setters = sole_setters(app, &modules);
     let sources = &app.sources;
+    let has_paper_trail_gem = app.gem_lock.as_ref().is_some_and(|lock| lock.has("paper_trail"));
     let mut setter_calls = Vec::new();
     for model in &mut app.models {
         let owner = model.name.0.as_str().to_string();
@@ -194,6 +195,15 @@ pub(super) fn mark(app: &mut App) {
         }
         for item in &mut model.body {
             let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            // `has_paper_trail(...)` backed by `runtime/gems/paper_trail`.
+            if has_paper_trail_gem
+                && let ExprNode::Send { recv, method, block: None, .. } = &*expr.node
+                && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                && method.as_str() == "has_paper_trail"
+            {
+                expr.decisions |= crate::expr::REPLAYED_CLASS_BODY;
+                continue;
+            }
             // A call of its own class method (`custom_strategy :title, with: …`)
             // runs as the class loads, as a library class's does.
             // A block only to a class method the model itself has (aasm's `aasm do … end`, its ClassMethods spliced in), as a library class's.

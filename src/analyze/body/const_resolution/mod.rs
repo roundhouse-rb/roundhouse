@@ -142,6 +142,9 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     ("Zlib", "BEST_COMPRESSION", || Ty::Int),
     ("Zlib", "MAX_WBITS", || Ty::Int),
     ("Zlib", "FINISH", || Ty::Int),
+    ("Nokogiri", "VERSION", || Ty::Str),
+    ("Loofah", "VERSION", || Ty::Str),
+    ("Rails::HTML::Sanitizer", "VERSION", || Ty::Str),
     // `URI::RFC2396_PARSER.escape(url)` — lobsters' webmention job. The
     // uri library's on the ruby family, spinel's `packages/uri` on spinel;
     // DEFAULT_PARSER is RFC 3986's, as on Ruby 3.4.
@@ -169,7 +172,7 @@ fn uri_rfc3986_parser() -> Ty {
 }
 
 /// Owners of value Consts that Ruby defines as modules, not classes.
-const CORE_VALUE_MODULES: &[&str] = &["URI", "Math", "Zlib", "RbConfig"];
+const CORE_VALUE_MODULES: &[&str] = &["URI", "Math", "Zlib", "RbConfig", "Nokogiri", "Loofah", "Rails::HTML::Sanitizer"];
 
 /// Ruby's top-level value Consts: `STDERR.puts "…"` (discourse's
 /// warnings) reads the process's own stream, which `$stderr` is only
@@ -220,11 +223,14 @@ fn core_rbs() -> &'static str {
         // (the namespace too: a `class OpenSSL::SSL` alone leaves `OpenSSL` undeclared, and a read of
         // `OpenSSL::SSL::VERIFY_NONE` from inside a nested module found no `OpenSSL` to start the path from)
         let mut declared: Vec<&str> = Vec::new();
-        for (class, _) in CORE_VALUE_CLASSES {
+        for class in CORE_VALUE_CLASSES.iter().map(|(c, _)| *c).chain(CORE_VALUE_MODULES.iter().copied()) {
             let mut at = 0;
             while let Some(i) = class[at..].find("::") {
                 let outer = &class[..at + i];
-                if !declared.contains(&outer) && !CORE_VALUE_CLASSES.iter().any(|(c, _)| *c == outer) {
+                if !declared.contains(&outer)
+                    && !CORE_VALUE_CLASSES.iter().any(|(c, _)| *c == outer)
+                    && !CORE_VALUE_MODULES.iter().any(|m| *m == outer)
+                {
                     declared.push(outer);
                     out.push_str("module ");
                     out.push_str(outer);

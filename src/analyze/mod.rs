@@ -226,6 +226,9 @@ pub struct Analyzer {
     session_key_types: HashMap<String, Ty>,
     /// [`App::ractor_lowered`].
     ractor_lowered: bool,
+    /// Whether any source class/module/model defines an explicit `def as_json`
+    /// instance method (distinct from ActiveRecord's synthesized `as_json`).
+    app_defines_as_json: bool,
     /// Registered Data factories that use the generated initializer, so
     /// `.new` call-site types do not manufacture a source `initialize`.
     data_factories_without_custom_initialize: HashSet<ClassId>,
@@ -1616,6 +1619,19 @@ impl Analyzer {
             relation_params: relation_params::relation_params(app),
             session_key_types: HashMap::default(),
             ractor_lowered: app.ractor_lowered,
+            app_defines_as_json: app.library_classes.iter().any(|lc| {
+                lc.methods.iter().any(|m| {
+                    m.receiver == MethodReceiver::Instance
+                        && m.name.as_str() == "as_json"
+                        && !m.name_span.is_synthetic()
+                })
+            }) || app.models.iter().any(|model| {
+                model.methods().any(|m| {
+                    m.receiver == MethodReceiver::Instance
+                        && m.name.as_str() == "as_json"
+                        && !m.name_span.is_synthetic()
+                })
+            }),
             data_factories_without_custom_initialize,
             view_seeds: None,
             callers_by_target: HashMap::default(),
@@ -1657,7 +1673,7 @@ impl Analyzer {
             .with_open_classes(&self.open_classes)
             .with_typed_constants(&self.typed_constants)
             .with_data_factories(&self.data_factories);
-        let typer = typer.with_class_factories(&self.class_factories).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_ractor_lowered(self.ractor_lowered);
+        let typer = typer.with_class_factories(&self.class_factories).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_ractor_lowered(self.ractor_lowered).with_app_defines_as_json(self.app_defines_as_json);
         if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer }
     }
 
@@ -2633,7 +2649,17 @@ impl Analyzer {
             let owner = if lc.is_file_constants() { ClassId(Symbol::from("Object")) } else { lc.name.clone() };
             for (name, value) in &lc.constants {
                 let self_ty = Ty::Class { id: owner.clone(), args: vec![].into() };
-                entries.push((self_ty, name.clone(), declaration_id(name, value), value.clone(), true));
+                let id = declaration_id(name, value).or_else(|| {
+                    matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. }))
+                        .then(|| {
+                            rubydex::model::ids::declaration_id_from_lookup_name(&format!(
+                                "{}::{}",
+                                owner.0.as_str(),
+                                name.as_str()
+                            ))
+                        })
+                });
+                entries.push((self_ty, name.clone(), id, value.clone(), true));
             }
         }
         // `setup do |t| LABEL = t.option(…) end` in a class body
@@ -2764,7 +2790,7 @@ impl Analyzer {
                 .with_i18n(&self.i18n, &self.helper_modules)
                 .with_typed_constants(&resolved)
                 .with_data_factories(&self.data_factories);
-            let typer = typer.with_class_factories(&self.class_factories).with_ractor_lowered(self.ractor_lowered);
+            let typer = typer.with_class_factories(&self.class_factories).with_ractor_lowered(self.ractor_lowered).with_app_defines_as_json(self.app_defines_as_json);
             let typer = if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer };
             for (self_ty, name, id, value, production) in entries.iter_mut() {
                 let ctx = Ctx {
@@ -14655,7 +14681,7 @@ impl Analyzer {
     /// is measured on a copy. Destructured without `..`, so a new field has
     /// to be listed here; `Copy` fields own no heap.
     pub fn census_drop(self) -> HashMap<ClassId, ClassInfo> {
-        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _ } = self;
+        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, app_defines_as_json: _ } = self;
         let mut freed: Vec<(&str, i64)> = vec![
             ("classes (kept)", crate::memory_census::live_delta(|| classes.clone())),
             ("module_self_types", crate::memory_census::freed_by(|| drop(module_self_types))),

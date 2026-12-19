@@ -28,6 +28,7 @@ const GEMS: &[(&str, &str, &str)] = &[
 const SPIN_PACKAGED: &[(&str, &str, &str)] = &[
     ("WebAuthn", "webauthn", "a missing passkey verifier"),
     ("RailsPulse", "rails_pulse", "a missing RailsPulse telemetry package"),
+    ("PaperTrail", "paper_trail", "a missing PaperTrail auditing package"),
 ];
 
 /// Targets that run the real gem: Ruby and JRuby load it via

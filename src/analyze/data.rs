@@ -218,6 +218,9 @@ fn add_data_methods(app: &App, info: &mut ClassInfo, id: &ClassId, members: impl
     };
     info.class_methods
         .insert(Symbol::from("new"), generated("new", MethodReceiver::Class));
+    info.class_methods
+        .entry(Symbol::from("members"))
+        .or_insert_with(|| Ty::Array { elem: std::sync::Arc::new(Ty::Sym) });
     info.declares_constructor = true;
     // A member declaration establishes a reader, not its value type.
     // Data has no generated writers. A block method of the same name
@@ -225,6 +228,15 @@ fn add_data_methods(app: &App, info: &mut ClassInfo, id: &ClassId, members: impl
     for member in members {
         info.instance_methods.entry(member).or_insert(Ty::Untyped);
     }
+    info.instance_methods
+        .entry(Symbol::from("members"))
+        .or_insert_with(|| Ty::Array { elem: std::sync::Arc::new(Ty::Sym) });
+    info.instance_methods
+        .entry(Symbol::from("to_h"))
+        .or_insert_with(|| Ty::Hash {
+            key: std::sync::Arc::new(Ty::Sym),
+            value: std::sync::Arc::new(Ty::Untyped),
+        });
     info.instance_methods.entry(Symbol::from("with")).or_insert_with(|| generated("with", MethodReceiver::Instance));
     instance
 }

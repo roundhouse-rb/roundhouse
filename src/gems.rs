@@ -42,6 +42,7 @@ pub(crate) fn preloaded_constant(name: &str) -> bool {
 }
 
 mod rack_mini_profiler;
+mod paper_trail;
 mod rails_pulse;
 mod sitemap_generator;
 
@@ -55,6 +56,7 @@ pub(crate) struct GemPackage {
 }
 
 pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
+    paper_trail::PACKAGE,
     rack_mini_profiler::PACKAGE,
     rails_pulse::PACKAGE,
     sitemap_generator::PACKAGE,
@@ -226,6 +228,8 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
                 "ActionView::ViewHelpers.sanitize(",
                 "ActionView::ViewHelpers.strip_tags(",
                 "ActionView::ViewHelpers.auto_link(",
+                "Rails::HTML::Sanitizer::VERSION",
+                "Loofah::VERSION",
             ]),
             "rails-html-sanitizer",
         ),
@@ -869,6 +873,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
     ("pagy", GemFate::Modeled),        // registry/controllers + analyze/body/pagy + runtime action_controller/pagy.rb: pagy(scope[, limit: n]) offset paginator, Pagy#series_nav/info_tag/readers (English); before 43, pagy9.rb: pagy/pagy_array(limit:, page:, items:), readers, series, vars[k], pagy_url_for, the overflow/array extras; other paginators/options/helpers refused
+    ("paper_trail", GemFate::Modeled), // runtime/gems/paper_trail: pure-Ruby config/request/has_paper_trail/VersionConcern package on Ruby, JRuby and Spinel
     ("pdf-reader", GemFate::Modeled),  // catalog/gems: PDF::Reader
     ("phlex", GemFate::Modeled), // ingest/phlex: never compiled from source; a component is refused until it is lowered
     ("phlex-rails", GemFate::Modeled), // as phlex

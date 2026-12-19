@@ -759,3 +759,183 @@ unless ERB::Util.respond_to?(:json_escape)
     end
   end
 end
+
+# CRuby `Pathname` parity for `Rails::AppPath` (`Rails.root` / `Rails.root.join(...)`):
+# shared `runtime/ruby/rails.rb` keeps the minimal strict-target subset; on CRuby,
+# delegate standard Pathname metadata/IO/path methods to stdlib `Pathname`.
+require "pathname"
+if defined?(Rails::AppPath)
+  module Rails
+    class AppPath
+      def to_pathname
+        Pathname.new(@base)
+      end
+
+      def mtime
+        File.mtime(@base)
+      end
+
+      def atime
+        File.atime(@base)
+      end
+
+      def ctime
+        File.ctime(@base)
+      end
+
+      def birthtime
+        File.birthtime(@base)
+      end
+
+      def size
+        File.size(@base)
+      end
+
+      def size?
+        File.size?(@base)
+      end
+
+      def stat
+        File.stat(@base)
+      end
+
+      def lstat
+        File.lstat(@base)
+      end
+
+      def empty?
+        to_pathname.empty?
+      end
+
+      def zero?
+        File.zero?(@base)
+      end
+
+      def readable?
+        File.readable?(@base)
+      end
+
+      def writable?
+        File.writable?(@base)
+      end
+
+      def executable?
+        File.executable?(@base)
+      end
+
+      def symlink?
+        File.symlink?(@base)
+      end
+
+      def extname
+        File.extname(@base)
+      end
+
+      def read(*args, **kwargs)
+        args.empty? && kwargs.empty? ? File.read(@base) : File.read(@base, *args, **kwargs)
+      end
+
+      def binread(*args)
+        File.binread(@base, *args)
+      end
+
+      def write(*args, **kwargs)
+        File.write(@base, *args, **kwargs)
+      end
+
+      def binwrite(*args)
+        File.binwrite(@base, *args)
+      end
+
+      def delete
+        to_pathname.delete
+      end
+      alias unlink delete
+
+      def mkpath
+        to_pathname.mkpath
+        self
+      end
+
+      def mkdir(*args)
+        Dir.mkdir(@base, *args)
+      end
+
+      def rmdir
+        Dir.rmdir(@base)
+      end
+
+      def rmtree
+        to_pathname.rmtree
+      end
+
+      def open(*args, **kwargs, &block)
+        File.open(@base, *args, **kwargs, &block)
+      end
+
+      def each_line(*args, **kwargs, &block)
+        File.foreach(@base, *args, **kwargs, &block)
+      end
+
+      def basename(*args)
+        AppPath.new(to_pathname.basename(*args).to_s)
+      end
+
+      def dirname
+        AppPath.new(File.dirname(@base))
+      end
+
+      def parent
+        AppPath.new(to_pathname.parent.to_s)
+      end
+
+      def realpath(basedir = nil)
+        AppPath.new(to_pathname.realpath(basedir).to_s)
+      end
+
+      def realdirpath(basedir = nil)
+        AppPath.new(to_pathname.realdirpath(basedir).to_s)
+      end
+
+      def relative_path_from(other)
+        base = other.is_a?(AppPath) ? other.to_pathname : Pathname.new(other.to_s)
+        AppPath.new(to_pathname.relative_path_from(base).to_s)
+      end
+
+      def sub_ext(ext)
+        AppPath.new(to_pathname.sub_ext(ext).to_s)
+      end
+
+      def sub(*args, &block)
+        AppPath.new(to_pathname.sub(*args, &block).to_s)
+      end
+
+      def cleanpath
+        AppPath.new(to_pathname.cleanpath.to_s)
+      end
+
+      def children(with_directory = true)
+        to_pathname.children(with_directory).map { |p| AppPath.new(p.to_s) }
+      end
+
+      def glob(pattern, *args)
+        to_pathname.glob(pattern, *args).map { |p| AppPath.new(p.to_s) }
+      end
+
+      def ==(other)
+        return @base == other.to_s if other.is_a?(AppPath) || other.is_a?(Pathname)
+        false
+      end
+      alias eql? ==
+
+      def hash
+        @base.hash
+      end
+
+      def <=>(other)
+        return @base <=> other.to_s if other.is_a?(AppPath) || other.is_a?(Pathname)
+        nil
+      end
+    end
+  end
+end

@@ -2275,12 +2275,13 @@ module ActiveRecord
     # Recorded `includes` run here unless `skip_preloading!` is set.
     def load_records
       return [] if @null
-      records = if @select_sql.nil?
+      records = if @select_sql.nil? && @from.nil?
         @model._hydrate_all(select_sql_with(@model._columns_sql))
       else
+        sql = @select_sql.nil? && !from_names_table? ? select_sql_with("*") : bound_sql
         hydrated = []
         adapter = ActiveRecord.adapter
-        adapter.each_row(bound_sql) { |row| hydrated << @model.instantiate(row) }
+        adapter.each_row(sql) { |row| hydrated << @model.instantiate(row) }
         hydrated
       end
       if @includes.length > 0 && !@skip_preloading && records.length > 0

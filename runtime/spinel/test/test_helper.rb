@@ -871,6 +871,21 @@ module ActiveJob
       nil
     end
 
+    # Rails' `enqueued_jobs` / `performed_jobs` / `clear_performed_jobs`:
+    # the CRuby overlay (`test_support_cruby.rb`) widens entries with class
+    # objects, string keys, and captured arguments.
+    def enqueued_jobs
+      ActiveJob::HELD_NAMES.map { |name| { job: name } }
+    end
+
+    def performed_jobs
+      []
+    end
+
+    def clear_performed_jobs
+      nil
+    end
+
     # The suite runs under the `:test` adapter (see the block comment
     # above), so a job enqueued outside one of these blocks has NOT
     # run. Rails drains its queue here; we hold no arguments to replay,

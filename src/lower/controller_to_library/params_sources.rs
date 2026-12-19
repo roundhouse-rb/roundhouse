@@ -176,8 +176,43 @@ impl ParamsSources {
                 });
                 None
             }
-            ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. }
-            | ExprNode::MatchPredicate { .. } | ExprNode::MatchRequired { .. } => {
+            ExprNode::OpAssign { target, value, .. } => {
+                match target {
+                    LValue::Attr { recv, .. } => { self.visit(recv, locals, specs); }
+                    LValue::Index { recv, index } => {
+                        self.visit(recv, locals, specs);
+                        self.visit(index, locals, specs);
+                    }
+                    _ => {}
+                }
+                let skipped = locals.clone();
+                self.visit(value, locals, specs);
+                intersect(locals, &skipped);
+                if let LValue::Var { name, .. } = target {
+                    locals.remove(name);
+                }
+                None
+            }
+            ExprNode::MultiAssign { targets, value } => {
+                for target in targets {
+                    match target {
+                        LValue::Attr { recv, .. } => { self.visit(recv, locals, specs); }
+                        LValue::Index { recv, index } => {
+                            self.visit(recv, locals, specs);
+                            self.visit(index, locals, specs);
+                        }
+                        _ => {}
+                    }
+                }
+                self.visit(value, locals, specs);
+                for target in targets {
+                    if let LValue::Var { name, .. } = target {
+                        locals.remove(name);
+                    }
+                }
+                None
+            }
+            ExprNode::MatchPredicate { .. } | ExprNode::MatchRequired { .. } => {
                 expr.node.for_each_child(&mut |child| { self.visit(child, locals, specs); });
                 locals.clear();
                 None

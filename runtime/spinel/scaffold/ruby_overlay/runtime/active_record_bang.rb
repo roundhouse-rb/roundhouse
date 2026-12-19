@@ -103,8 +103,45 @@ module ActiveRecord
   
     # Rails' `errors[attribute]` asked with a name the lowering does not see (`object.errors[attribute_name]` in a
     # gem's builder): the accumulator answers it from the details, an Integer index as the Array it is. So does
-    # `messages`, read from code the compiler does not lower (a spec's `errors.messages.dig(:title)`).
+    # `messages`, read from code the compiler does not lower (a spec's `errors.messages.dig(:title)`), and
+    # `Enumerable` iteration (`each`, `map`, `select`, `first`, etc.), which in Rails 8 yields `ActiveModel::Error`
+    # objects (`attribute` Symbol, `type`, `message`, `full_message`) while `to_a`/`full_messages` stay Strings.
     class ErrorMessages < Array
+      class ErrorEntry
+        def initialize(detail)
+          @detail = detail
+        end
+
+        def attribute
+          @detail.attribute.to_sym
+        end
+
+        def type
+          @detail.symbolic ? @detail.kind.to_sym : @detail.kind
+        end
+        alias raw_type type
+
+        def message
+          @detail.message
+        end
+
+        def full_message
+          @detail.full_message
+        end
+
+        def options
+          {}
+        end
+
+        def details
+          { error: type }
+        end
+
+        def to_s
+          @detail.full_message
+        end
+      end
+
       def initialize(record, messages)
         super(messages)
         @record = record
@@ -116,8 +153,8 @@ module ActiveRecord
       end
 
       def clear
-        super
         @record.error_details.clear
+        super
         self
       end
 
@@ -149,9 +186,103 @@ module ActiveRecord
         to_a
       end
 
-      def clear
-        @record.error_details.clear
-        super
+      def to_a
+        Array.new(self)
+      end
+
+      def include?(value)
+        return @record.error_details.any? { |d| d.attribute == value.to_s } if value.is_a?(Symbol)
+        super || @record.error_details.any? { |d| d.attribute == value.to_s }
+      end
+
+      def key?(attribute)
+        attr = attribute.to_s
+        @record.error_details.any? { |d| d.attribute == attr }
+      end
+      alias has_key? key?
+
+      def each(&block)
+        entries = _error_entries
+        return entries.each unless block_given?
+        entries.each(&block)
+        self
+      end
+
+      def map(&block)
+        entries = _error_entries
+        return entries.map unless block_given?
+        entries.map(&block)
+      end
+      alias collect map
+
+      def flat_map(&block)
+        entries = _error_entries
+        return entries.flat_map unless block_given?
+        entries.flat_map(&block)
+      end
+
+      def select(&block)
+        entries = _error_entries
+        return entries.select unless block_given?
+        entries.select(&block)
+      end
+      alias filter select
+
+      def reject(&block)
+        entries = _error_entries
+        return entries.reject unless block_given?
+        entries.reject(&block)
+      end
+
+      def filter_map(&block)
+        entries = _error_entries
+        return entries.filter_map unless block_given?
+        entries.filter_map(&block)
+      end
+
+      def find(*args, &block)
+        entries = _error_entries
+        return entries.find(*args) unless block_given?
+        entries.find(*args, &block)
+      end
+      alias detect find
+
+      def first(*args)
+        _error_entries.first(*args)
+      end
+
+      def group_by(&block)
+        entries = _error_entries
+        return entries.group_by unless block_given?
+        entries.group_by(&block)
+      end
+
+      def each_with_object(memo, &block)
+        entries = _error_entries
+        return entries.each_with_object(memo) unless block_given?
+        entries.each_with_object(memo, &block)
+      end
+
+      def sort_by(&block)
+        entries = _error_entries
+        return entries.sort_by unless block_given?
+        entries.sort_by(&block)
+      end
+
+      def count(*args, &block)
+        block_given? ? _error_entries.count(&block) : super
+      end
+
+      def any?(*args, &block)
+        block_given? ? _error_entries.any?(&block) : super
+      end
+
+      def none?(*args, &block)
+        block_given? ? _error_entries.none?(&block) : super
+      end
+
+      def all?(*args, &block)
+        block_given? ? _error_entries.all?(&block) : super
       end
 
       # Runtime fallback for `errors.add(attribute, type = :invalid, **options)`
@@ -198,6 +329,15 @@ module ActiveRecord
       end
 
       private
+
+      def _error_entries
+        details = @record.error_details
+        if details.empty? && !empty?
+          to_a.map { |msg| ErrorEntry.new(ActiveRecord::ErrorDetail.new("base", msg.to_s, msg.to_s, msg.to_s, false, true)) }
+        else
+          details.map { |d| ErrorEntry.new(d) }
+        end
+      end
 
       def _resolve_error_symbol(sym, options)
         if defined?(::I18n) && ::I18n.respond_to?(:t)
@@ -268,6 +408,18 @@ module ActiveRecord
       ivar = :"@#{key}"
       return instance_variable_get(ivar) if instance_variable_defined?(ivar)
       self[key]
+    end
+  end
+
+  # CRuby query-cache no-op helpers: Roundhouse does not enable an AR query
+  # cache, so `clear_query_cache` is a no-op and `uncached` simply yields.
+  class Connection
+    def clear_query_cache
+      nil
+    end
+
+    def uncached
+      yield if block_given?
     end
   end
 end

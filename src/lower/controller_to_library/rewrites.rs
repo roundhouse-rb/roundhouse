@@ -2696,6 +2696,17 @@ pub(super) fn rewrite_params(expr: &Expr) -> Expr {
             let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
             params_expect_array(entries, e.span)
         }
+        // Chained `params[:a][:b]...` — Rails' `ActionController::Parameters`
+        // accesses nested hashes indifferently, while `@params` holds plain
+        // String-keyed hashes. Matched top-down before single-level `params[:k]`
+        // so nested Symbol keys stringify at every depth (`@params["comment"]["images"]`).
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "[]"
+                && args.len() == 1
+                && is_params_index_chain(recv) =>
+        {
+            rewrite_params_index_chain(e)
+        }
         // Not left to the emitter's typed key coercion: a guard or filter body spliced in after analysis reaches it with `@params` typed as the controller's ivar, not the String-keyed store.
         ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized }
             if method.as_str() == "[]" && args.len() == 1 && is_bare_params(recv) && sym_arg(&args[0]).is_some() =>
@@ -4064,6 +4075,62 @@ fn is_bare_params(e: &Expr) -> bool {
         ExprNode::Send { recv: None, method, args, block: None, .. }
             if method.as_str() == "params" && args.is_empty()
     )
+}
+
+/// True when `e` is a `params[k1][k2]...` chain of depth >= 1 (so indexing it
+/// again produces depth >= 2) whose keys are simple literals/vars/ivars/consts.
+fn is_params_index_chain(e: &Expr) -> bool {
+    let mut cur = e;
+    let mut depth = 0usize;
+    while let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*cur.node {
+        if method.as_str() != "[]" || args.len() != 1 {
+            return false;
+        }
+        if !matches!(&*args[0].node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. }) {
+            return false;
+        }
+        depth += 1;
+        cur = r;
+    }
+    depth >= 1 && is_bare_params(cur)
+}
+
+/// Rewrite `params[:a][:b]...` → `@params["a"]["b"]...`, stringifying every
+/// Symbol key along the chain when at least one key at any depth is a Symbol.
+fn rewrite_params_index_chain(e: &Expr) -> Option<Expr> {
+    let mut steps: Vec<(crate::span::Span, Expr, bool)> = Vec::new();
+    let mut cur = e;
+    let mut any_sym = false;
+    while let ExprNode::Send { recv: Some(r), method, args, block: None, parenthesized } = &*cur.node {
+        if method.as_str() != "[]" || args.len() != 1 {
+            return None;
+        }
+        let arg = if let Some(sym) = sym_arg(&args[0]) {
+            any_sym = true;
+            Expr::new(args[0].span, ExprNode::Lit { value: Literal::Str { value: sym } })
+        } else {
+            args[0].clone()
+        };
+        steps.push((cur.span, arg, *parenthesized));
+        cur = r;
+    }
+    if steps.len() < 2 || !any_sym || !is_bare_params(cur) {
+        return None;
+    }
+    let mut acc = Expr::new(cur.span, ExprNode::Ivar { name: Symbol::from("params") });
+    for (span, arg, parenthesized) in steps.into_iter().rev() {
+        acc = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(acc),
+                method: Symbol::from("[]"),
+                args: vec![arg],
+                block: None,
+                parenthesized,
+            },
+        );
+    }
+    Some(acc)
 }
 
 /// Lower `params.expect(...)` based on its argument shape:

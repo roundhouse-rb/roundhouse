@@ -20,6 +20,7 @@ use crate::ty::Ty;
 
 pub fn apply_group_count_lowering(app: &mut App) {
     super::for_each_hook_body(app, &mut rewrite);
+    super::for_each_test_body(app, &mut rewrite);
 }
 
 /// The two parts of a grouped-count chain, for the callers that need

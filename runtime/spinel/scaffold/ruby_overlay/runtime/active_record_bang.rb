@@ -269,5 +269,61 @@ module ActiveRecord
       return instance_variable_get(ivar) if instance_variable_defined?(ivar)
       self[key]
     end
+
+    # Dynamic ActiveModel::Dirty column methods on CRuby for call sites (e.g.
+    # views or helpers) that reach `<col>_in_database`, `<col>_was`, etc. on a
+    # column whose dirty helper was not synthesized statically on the model.
+    DIRTY_SUFFIX_DISPATCH = [
+      ["_in_database", :attribute_in_database],
+      ["_before_last_save", :attribute_before_last_save],
+      ["_previously_changed?", :attribute_previously_changed?],
+      ["_previously_was", :attribute_previously_was],
+      ["_will_change!", :attribute_will_change!],
+      ["_changed?", :attribute_changed?],
+      ["_change", :attribute_change],
+      ["_was", :attribute_was],
+    ].freeze
+
+    def _dirty_column_dispatch(method_name)
+      s = method_name.to_s
+      cols = self.class.schema_columns
+      return nil if cols.empty?
+      if s.start_with?("saved_change_to_")
+        if s.end_with?("?")
+          col = s[16...-1]
+          return [:saved_change_to_attribute?, col] if cols.include?(col.to_sym)
+        else
+          col = s[16..]
+          return [:saved_change_to_attribute, col] if cols.include?(col.to_sym)
+        end
+      elsif s.start_with?("will_save_change_to_") && s.end_with?("?")
+        col = s[20...-1]
+        return [:will_save_change_to_attribute?, col] if cols.include?(col.to_sym)
+      elsif s.start_with?("clear_") && s.end_with?("_change")
+        col = s[6...-7]
+        return [:clear_attribute_change, col] if cols.include?(col.to_sym)
+      elsif s.start_with?("restore_") && s.end_with?("!")
+        col = s[8...-1]
+        return [:restore_attribute!, col] if cols.include?(col.to_sym)
+      else
+        DIRTY_SUFFIX_DISPATCH.each do |suffix, target|
+          next unless s.end_with?(suffix)
+          col = s[0...(s.length - suffix.length)]
+          return [target, col] if !col.empty? && cols.include?(col.to_sym)
+        end
+      end
+      nil
+    end
+
+    def method_missing(name, *args, **kwargs, &block)
+      if args.empty? && block.nil? && (hit = _dirty_column_dispatch(name))
+        return kwargs.empty? ? public_send(hit[0], hit[1]) : public_send(hit[0], hit[1], **kwargs)
+      end
+      super
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      !_dirty_column_dispatch(name).nil? || super
+    end
   end
 end

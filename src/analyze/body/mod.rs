@@ -660,6 +660,10 @@ pub struct BodyTyper<'a> {
     session_key_types: Option<&'a HashMap<String, Ty>>,
     /// [`crate::app::App::ractor_lowered`]: no `Ractor` call is read as written.
     ractor_lowered: bool,
+    /// True when any app model or library class defines an instance `as_json`
+    /// method, so dynamic `x.as_json` on an untyped receiver is not flagged as
+    /// an unsupported ActiveSupport `Object#as_json` extension.
+    app_defines_as_json: bool,
     /// Methods whose value is an ActiveSupport inquirer (see
     /// [`crate::analyze::inquiry`]); empty for the bare constructor,
     /// which the runtime-source typer and tests use.
@@ -958,6 +962,7 @@ impl<'a> BodyTyper<'a> {
             relation_params: None,
             session_key_types: None,
             ractor_lowered: false,
+            app_defines_as_json: false,
             inquirers: None,
             i18n: None,
             helper_modules: None,
@@ -1152,6 +1157,11 @@ impl<'a> BodyTyper<'a> {
 
     pub(super) fn with_ractor_lowered(mut self, lowered: bool) -> Self {
         self.ractor_lowered = lowered;
+        self
+    }
+
+    pub(super) fn with_app_defines_as_json(mut self, defines: bool) -> Self {
+        self.app_defines_as_json = defines;
         self
     }
 
@@ -4589,6 +4599,9 @@ impl<'a> BodyTyper<'a> {
                             && crate::lower::presence_in::grounded_list(&args[0]) => None,
                         _ if method.as_str() == "to_query" && args.is_empty() && block.is_none()
                             && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped | Ty::Hash { .. })) => None,
+                        _ if method.as_str() == "as_json"
+                            && self.app_defines_as_json
+                            && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped)) => None,
                         _ if matches!(method.as_str(), "to_query" | "instance_values" | "acts_like?" | "presence_in" | "as_json" | "with_options" | "pretty_inspect") => Some("Object extension"),
                         _ => None,
                     };

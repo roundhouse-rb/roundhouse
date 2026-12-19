@@ -1878,6 +1878,27 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 ));
             }
             let test_rb_path = out_path.clone();
+            // When the test class declares both `def self.foo` helpers and
+            // class-body constants (e.g. `VSP = elf.freeze`), emit the class
+            // helpers BEFORE the constants so constant initializers can call
+            // them at load time.
+            let class_helpers: Vec<crate::dialect::MethodDef> = if !lowered.constants.is_empty()
+                && lc_for_emit.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class)
+            {
+                let mut cls = Vec::new();
+                let mut rest = Vec::new();
+                for m in std::mem::take(&mut lc_for_emit.methods) {
+                    if m.receiver == crate::dialect::MethodReceiver::Class {
+                        cls.push(m);
+                    } else {
+                        rest.push(m);
+                    }
+                }
+                lc_for_emit.methods = rest;
+                cls
+            } else {
+                Vec::new()
+            };
             let mut emitted = library::emit_library_class_decl_with_synthesized(
                 &lc_for_emit,
                 app,
@@ -1898,15 +1919,38 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // first, on both runtimes, and a name the file shares with
             // the runtime is no longer a collision.
             if !lowered.constants.is_empty() {
-                let mut consts_block = String::new();
+                let mut header_block = String::new();
+                if !class_helpers.is_empty() {
+                    let mut helper_lc = lc_for_emit.clone();
+                    helper_lc.methods = class_helpers;
+                    helper_lc.includes.clear();
+                    helper_lc.include_statements.clear();
+                    helper_lc.constants.clear();
+                    let helper_emitted = library::emit_library_class_decl_with_synthesized(
+                        &helper_lc,
+                        app,
+                        test_rb_path.clone(),
+                        &fixture_siblings,
+                    );
+                    let stripped = strip_require_headers(&helper_emitted.content);
+                    let lines: Vec<&str> = stripped.lines().collect();
+                    if lines.len() >= 2 {
+                        for line in &lines[1..lines.len() - 1] {
+                            header_block.push_str(line);
+                            header_block.push('\n');
+                        }
+                        header_block.push('\n');
+                    }
+                }
                 for (name, value) in &lowered.constants {
                     let value_s = expr::with_emitted_file(&test_rb_path, || {
                         super::ruby::expr::emit_expr(value)
                     });
-                    writeln!(consts_block, "  {} = {}", name.as_str(), value_s).unwrap();
+                    writeln!(header_block, "  {} = {}", name.as_str(), value_s).unwrap();
                 }
-                consts_block.push('\n');
-                emitted.content = splice_after_class_header(&emitted.content, &consts_block);
+                header_block.push('\n');
+                let leaf = class_name.rsplit("::").next().unwrap_or(class_name);
+                emitted.content = splice_after_class_header(&emitted.content, &header_block, leaf);
             }
             // Inner classes (declared inside the test class body in
             // Ruby — `class Validatable; include …; end` inside
@@ -2338,12 +2382,23 @@ fn strip_require_headers(content: &str) -> String {
 /// has its header indented under the module, so the match is on the
 /// trimmed line and the block takes the header's indentation. `block`'s
 /// lines arrive at two spaces — the body indent of a top-level class.
-fn splice_after_class_header(content: &str, block: &str) -> String {
+fn splice_after_class_header(content: &str, block: &str, leaf_name: &str) -> String {
     let mut out = String::with_capacity(content.len() + block.len());
     let mut done = false;
+    let target = format!("class {leaf_name}");
+    let has_leaf = content.lines().any(|l| {
+        let t = l.trim_start();
+        t == target || t.starts_with(&format!("{target} ")) || t.starts_with(&format!("{target}<"))
+    });
     for line in content.split_inclusive('\n') {
         out.push_str(line);
-        if !done && line.trim_start().starts_with("class ") {
+        let t = line.trim_start();
+        let matches_header = if has_leaf {
+            t.trim_end() == target || t.starts_with(&format!("{target} ")) || t.starts_with(&format!("{target}<"))
+        } else {
+            t.starts_with("class ")
+        };
+        if !done && matches_header {
             let indent = &line[..line.len() - line.trim_start().len()];
             for b in block.split_inclusive('\n') {
                 if b.trim().is_empty() {

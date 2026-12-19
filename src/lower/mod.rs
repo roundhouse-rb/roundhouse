@@ -1325,6 +1325,9 @@ pub(crate) fn for_each_test_body(
         if let Some(setup) = &mut tm.setup {
             f(setup);
         }
+        for (_, value) in &mut tm.constants {
+            f(value);
+        }
         for t in &mut tm.tests {
             f(&mut t.body);
         }

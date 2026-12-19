@@ -3982,8 +3982,9 @@ fn ingest_call_block(
                 {
                     if let Some(blk) = call.block() {
                         if let Some(b) = blk.as_block_node() {
-                            let mut lambda = ingest_block_node_as_lambda(&b, file, false)?;
-                            if constant_id_str(&call.name()) == "lambda" {
+                            let is_lambda = constant_id_str(&call.name()) == "lambda";
+                            let mut lambda = ingest_block_node_as_lambda(&b, file, false, is_lambda)?;
+                            if is_lambda {
                                 lambda.set_hint(Some(crate::expr::IrHint::StrictLambdaBlock));
                             }
                             return Ok(Some(lambda));
@@ -4056,7 +4057,8 @@ fn ingest_call_block(
     }
     // `define_method(name) { |*args, &block| … }`: the block becomes a method's own block parameter, which a `def` carries.
     let keeps_block = matches!(enclosing_method, "define_method" | "define_singleton_method");
-    Ok(Some(ingest_block_node_as_lambda(&b, file, keeps_block)?))
+    let keeps_anonymous_rest = enclosing_method == "lambda";
+    Ok(Some(ingest_block_node_as_lambda(&b, file, keeps_block, keeps_anonymous_rest)?))
 }
 
 /// Ingest a literal block's params/body into a `Lambda` `Expr`. Shared
@@ -4064,14 +4066,23 @@ fn ingest_call_block(
 /// `&proc { ... }`/`&lambda { ... }` block-argument desugar, which
 /// hands this the same `BlockNode` shape one level deeper (inside the
 /// `proc`/`lambda` call's own block).
-fn ingest_block_node_as_lambda(b: &ruby_prism::BlockNode<'_>, file: &str, keeps_block: bool) -> IngestResult<Expr> {
+fn ingest_block_node_as_lambda(
+    b: &ruby_prism::BlockNode<'_>,
+    file: &str,
+    keeps_block: bool,
+    keeps_anonymous_rest: bool,
+) -> IngestResult<Expr> {
     let block_param = if keeps_block { named_block_param(b.parameters()) } else { None };
     if block_param.is_none() {
         refuse_block_capture(b.parameters(), file)?;
     }
     let extra_params = block_extra_params(b.parameters(), file)?;
     let params = block_param_names(b.parameters());
-    let mut rest_param = block_rest_param(b.parameters());
+    let mut rest_param = if keeps_anonymous_rest {
+        lambda_rest_param(b.parameters())
+    } else {
+        block_rest_param(b.parameters())
+    };
     let body = unless_shadowed(b.parameters(), || ingest_block_body(|| b.parameters(), b.body(), &mut rest_param, file))?;
     let block_style = block_style_from_opening(b.opening_loc().as_slice());
     Ok(Expr::new(

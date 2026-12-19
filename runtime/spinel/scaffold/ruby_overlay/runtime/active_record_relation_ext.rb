@@ -139,5 +139,15 @@ module ActiveRecord
       return to_a.select(&block) if block && specs.empty?
       rh_shared_select(*specs)
     end
+
+    # Rails' `Calculations#count`: on a grouped relation without a block,
+    # returns the `Hash[group_key => count]` via `group_count` (even when the
+    # relation was stored in a variable or constructed in a test).
+    alias_method :rh_shared_count, :count
+
+    def count(&block)
+      return group_count if !block && !@groups.empty?
+      rh_shared_count(&block)
+    end
   end
 end

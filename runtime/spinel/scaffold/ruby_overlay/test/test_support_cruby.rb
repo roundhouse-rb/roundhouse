@@ -261,6 +261,41 @@ class TestBase
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
 
+  # Rails' `assert_difference` / `assert_no_difference` supporting Hash
+  # (`{ -> { A.count } => 1, -> { B.count } => -1 }`), Array (`[-> { ... }]`),
+  # and single-callable forms.
+  def assert_difference(expression, *rest, &block)
+    if expression.is_a?(Hash)
+      message = rest.first
+      pairs = expression.map { |expr, diff| [expr, diff] }
+    elsif expression.is_a?(Array)
+      diff = rest.empty? ? 1 : rest[0]
+      message = rest[1]
+      pairs = expression.map { |expr| [expr, diff] }
+    else
+      diff = rest.empty? ? 1 : rest[0]
+      message = rest[1]
+      pairs = [[expression, diff]]
+    end
+    befores = pairs.map { |expr, _| expr.call }
+    result = block.call
+    pairs.each_with_index do |(expr, expected), idx|
+      actual = expr.call - befores[idx]
+      next if actual == expected
+      raise(message || "assert_difference failed: expected #{expected}, got #{actual}")
+    end
+    result
+  end
+
+  def assert_no_difference(expression, message = nil, &block)
+    if expression.is_a?(Hash)
+      pairs = expression.transform_values { 0 }
+      assert_difference(pairs, message, &block)
+    else
+      assert_difference(expression, 0, message, &block)
+    end
+  end
+
   def self.inherited(subclass)
     super
     subclass.prepend(RoundhouseAfterTeardown)

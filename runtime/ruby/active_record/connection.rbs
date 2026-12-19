@@ -117,8 +117,8 @@ module ActiveRecord
 
   class Relation
     def lock: (?(bool | String)? locking) -> Relation
-    def create_or_find_by: (Hash[Symbol, untyped] conditions) -> Base
-    def create_or_find_by!: (Hash[Symbol, untyped] conditions) -> Base
+    def create_or_find_by: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
+    def create_or_find_by!: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
   end
 
   class Base
@@ -222,8 +222,8 @@ module ActiveRecord
     def self.find_or_initialize_by: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
     def self.find_or_create_by: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
     def self.find_or_create_by!: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
-    def self.create_or_find_by: (Hash[Symbol, untyped] conditions) -> Base
-    def self.create_or_find_by!: (Hash[Symbol, untyped] conditions) -> Base
+    def self.create_or_find_by: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
+    def self.create_or_find_by!: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
     def self.sole: () -> Base
     def self.delete_by: (Hash[Symbol, untyped] | String conditions) -> Integer
     def self.destroy_by: (Hash[Symbol, untyped] | String conditions) -> Array[Base]

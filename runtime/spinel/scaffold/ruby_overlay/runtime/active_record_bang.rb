@@ -157,5 +157,52 @@ module ActiveRecord
       snap = attributes.transform_values { |value| value.is_a?(Array) ? value.dup : value }
       snap.instance_of?(Hash) && !snap.compare_by_identity? ? snap : {}.merge!(snap)
     end
+
+    # Rails' `Model.from(source, subquery_name = nil)` forwarding to Relation#from.
+    def self.from(source, subquery_name = nil)
+      ActiveRecord::Relation.new(self).from(source, subquery_name)
+    end
+
+    # Dynamic selected aliases: `relation.select("cards.*", "#{EXPR} AS alias")`
+    # on a dynamic relation receiver cannot always be harvested statically at
+    # ingest time. Retain the raw row whenever it carries any key beyond the
+    # model's schema columns and expose those aliases through `has_attribute?`,
+    # `[]` (synthesized fallback), `method_missing`, and `respond_to_missing?`.
+    alias_method :_shared_note_unloaded, :_note_unloaded
+
+    def _note_unloaded(row)
+      _shared_note_unloaded(row)
+      if @__selected_aliases.nil?
+        schema = self.class.schema_columns
+        row.each_key do |k|
+          unless schema.include?(k.to_sym)
+            @__selected_aliases = row
+            break
+          end
+        end
+      end
+      nil
+    end
+
+    alias_method :_shared_has_attribute?, :has_attribute?
+
+    def has_attribute?(name)
+      return true if _shared_has_attribute?(name)
+      selected = @__selected_aliases
+      !selected.nil? && selected.key?(name.to_s)
+    end
+
+    def method_missing(name, *args, &block)
+      if args.empty? && block.nil?
+        selected = @__selected_aliases
+        return selected[name.to_s] if !selected.nil? && selected.key?(name.to_s)
+      end
+      super
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      selected = @__selected_aliases
+      (!selected.nil? && selected.key?(name.to_s)) || super
+    end
   end
 end

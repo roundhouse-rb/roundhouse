@@ -813,7 +813,9 @@ fn untyped_subexpressions_baseline() {
     // `values`, `texts` and `attr` as `enum_int` does (+9, in active_record/base.rb); base.rbs types them for the RBS-paired
     // gate.
     // MEASURED 1657 merging origin/main's sum_sql and sum_integer (+3) with the above.
-    const CEILING: usize = 1657;
+    // MEASURED 1659 on `create_or_find_by` / `create_or_find_by!` yielding to an optional block (+2,
+    // `yield created` in `active_record/connection.rb`); connection.rbs types the block for the RBS-paired gate.
+    const CEILING: usize = 1659;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

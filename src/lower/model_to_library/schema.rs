@@ -4665,10 +4665,11 @@ fn synth_index_read(owner: &ClassId, table: &Table, model: &Model, runtime_relat
     // `synth_index_read`'s bug when its permit list has no scalar keys
     // (`tests/params_all_non_scalar_keys.rs`). Same `Ty::Untyped`
     // signature either way.
-    // #1556 retains selected aliases during instantiate. Read that same
-    // row for a non-column key; calling the named reader here would let
+    // #1556 retains selected aliases during instantiate (and the CRuby overlay
+    // retains any dynamically selected alias beyond schema columns). Read that
+    // same row for a non-column key; calling the named reader here would let
     // an application method shadow the selected attribute, unlike Rails.
-    if ruby_family && !model.select_aliases.is_empty() && !arms.is_empty() {
+    if ruby_family && !arms.is_empty() {
         let selected = || Expr::new(Span::synthetic(), ExprNode::Ivar { name: Symbol::from("__selected_aliases") });
         arms.push(crate::expr::Arm {
             pattern: crate::expr::Pattern::Wildcard,

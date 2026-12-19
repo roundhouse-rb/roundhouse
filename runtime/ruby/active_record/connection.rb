@@ -721,8 +721,9 @@ module ActiveRecord
       rel.lock_clause!(clause)
     end
 
-    def create_or_find_by(conditions)
+    def create_or_find_by(conditions, &block)
       created = build(conditions)
+      yield created if block_given?
       begin
         model.transaction(requires_new: true) { created.save }
       rescue ActiveRecord::RecordNotUnique
@@ -731,8 +732,9 @@ module ActiveRecord
       created
     end
 
-    def create_or_find_by!(conditions)
+    def create_or_find_by!(conditions, &block)
       created = build(conditions)
+      yield created if block_given?
       begin
         model.transaction(requires_new: true) { created.save! }
       rescue ActiveRecord::RecordNotUnique
@@ -1971,11 +1973,11 @@ module ActiveRecord
     end
 
     def self.create_or_find_by(conditions)
-      ActiveRecord::Relation.new(self).create_or_find_by(conditions.to_h)
+      ActiveRecord::Relation.new(self).create_or_find_by(conditions.to_h) { |record| yield record if block_given? }
     end
 
     def self.create_or_find_by!(conditions)
-      ActiveRecord::Relation.new(self).create_or_find_by!(conditions.to_h)
+      ActiveRecord::Relation.new(self).create_or_find_by!(conditions.to_h) { |record| yield record if block_given? }
     end
 
     # `Model.find_sole_by(attrs)` — Rails' `where(attrs).sole`; see

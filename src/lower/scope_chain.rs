@@ -1408,6 +1408,16 @@ pub struct AssocRegistry {
     /// single-hop shapes; a `:through` chain keeps its unaliased tail
     /// and falls back to table-name qualification.
     aliased_join_tails: HashMap<(ClassId, Symbol), String>,
+    /// (model, association name) -> `(left_outer_join_sql, qualified_pk)`
+    /// for runtime `where.missing(:assoc)` / `where.associated(:assoc)`.
+    /// Always quotes the association alias (`"<name>"`) so self-joins and
+    /// SQL-keyword association names (`:loop`, `:order`) never collide with
+    /// another join on the same target table.
+    missing_joins: HashMap<(ClassId, Symbol), (String, String)>,
+    /// (model, zero-arg instance method or singular association name) ->
+    /// single model class it returns. Resolves chained owners whose method
+    /// name does not itself name a model (`board.wip_board.members.find_by`).
+    method_return_models: HashMap<(ClassId, Symbol), ClassId>,
     /// (model, has_many name) -> (target model, foreign-key column), for
     /// scope-on-self-association chains (`self.comments.accessible_to_user`
     /// seeds `Relation.new(Comment).where(user_id: @id)`). Direct
@@ -1662,6 +1672,17 @@ impl AssocRegistry {
     fn aliased_join_tail(&self, model: &ClassId, assoc: &Symbol) -> Option<&String> {
         self.aliased_join_tails.get(&(model.clone(), assoc.clone()))
     }
+    pub(crate) fn missing_joins(&self) -> &HashMap<(ClassId, Symbol), (String, String)> {
+        &self.missing_joins
+    }
+    pub(crate) fn model_parents(&self) -> &HashMap<ClassId, ClassId> {
+        &self.model_parents
+    }
+    fn method_return_model(&self, model: &ClassId, method: &Symbol) -> Option<&ClassId> {
+        std::iter::successors(Some(model), |class| self.model_parents.get(*class))
+            .take(self.model_parents.len() + 1)
+            .find_map(|class| self.method_return_models.get(&(class.clone(), method.clone())))
+    }
     fn has_many_fk(&self, model: &ClassId, assoc: &Symbol) -> Option<&(ClassId, Symbol)> {
         self.has_many_fk.get(&(model.clone(), assoc.clone()))
     }
@@ -1863,6 +1884,8 @@ impl AssocRegistry {
             assoc_target,
             assoc_table,
             aliased_join_tails,
+            missing_joins,
+            method_return_models,
             has_many_fk,
             has_many_by_name: _,
             unseedable_names: _,
@@ -1886,6 +1909,8 @@ impl AssocRegistry {
         assoc_target.remove(&key);
         assoc_table.remove(&key);
         aliased_join_tails.remove(&key);
+        missing_joins.remove(&key);
+        method_return_models.remove(&key);
         has_many_fk.remove(&key);
         has_many_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
@@ -2205,6 +2230,19 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                             format!("{t} {name} ON {name}.{pk} = {own}.{foreign_key}"),
                         );
                     }
+                    if !*polymorphic {
+                        let qa = format!("\"{}\"", name.as_str());
+                        reg.missing_joins.insert(
+                            (m.name.clone(), name.clone()),
+                            (
+                                format!("LEFT OUTER JOIN {t} {qa} ON {qa}.{pk} = {own}.{foreign_key}"),
+                                format!("{qa}.{pk}"),
+                            ),
+                        );
+                        if reg.tables.contains_key(target) {
+                            reg.method_return_models.insert((m.name.clone(), name.clone()), target.clone());
+                        }
+                    }
                 }
                 Association::HasMany {
                     name,
@@ -2271,8 +2309,22 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                             format!("{t} {name} ON {name}.{foreign_key} = {own}.{owner_key}"),
                         );
                     }
+                    let pk = association_primary_key(models, target, None);
+                    let qa = format!("\"{}\"", name.as_str());
+                    let poly_sql = reg
+                        .has_many_poly
+                        .get(&(m.name.clone(), name.clone()))
+                        .map(|(type_col, base_name)| format!(" AND {qa}.{type_col} = '{base_name}'"))
+                        .unwrap_or_default();
+                    reg.missing_joins.insert(
+                        (m.name.clone(), name.clone()),
+                        (
+                            format!("LEFT OUTER JOIN {t} {qa} ON {qa}.{foreign_key} = {own}.{owner_key}{poly_sql}"),
+                            format!("{qa}.{pk}"),
+                        ),
+                    );
                 }
-                Association::HasOne { name, target, foreign_key, .. } => {
+                Association::HasOne { name, target, foreign_key, as_interface, .. } => {
                     let owner_key = a.owner_key();
                     let t = reg.table_for(target);
                     reg.join_tails.insert(
@@ -2288,6 +2340,33 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                             (m.name.clone(), name.clone()),
                             format!("{t} {name} ON {name}.{foreign_key} = {own}.{owner_key}"),
                         );
+                    }
+                    let pk = association_primary_key(models, target, None);
+                    let qa = format!("\"{}\"", name.as_str());
+                    let poly_sql = as_interface
+                        .as_ref()
+                        .map(|interface| {
+                            let mut base = m;
+                            while let Some(parent) = base
+                                .parent
+                                .as_ref()
+                                .and_then(|p| models.iter().find(|x| &x.name == p))
+                                .filter(|p| p.table == base.table)
+                            {
+                                base = parent;
+                            }
+                            format!(" AND {qa}.{}_type = '{}'", interface.as_str(), base.name.0.as_str())
+                        })
+                        .unwrap_or_default();
+                    reg.missing_joins.insert(
+                        (m.name.clone(), name.clone()),
+                        (
+                            format!("LEFT OUTER JOIN {t} {qa} ON {qa}.{foreign_key} = {own}.{owner_key}{poly_sql}"),
+                            format!("{qa}.{pk}"),
+                        ),
+                    );
+                    if reg.tables.contains_key(target) {
+                        reg.method_return_models.insert((m.name.clone(), name.clone()), target.clone());
                     }
                 }
                 // `has_many :through`: two hops, owner-side direction
@@ -2339,8 +2418,41 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         .insert((m.name.clone(), name.clone()), Symbol::from(target_table.as_str()));
                     reg.assoc_target
                         .insert((m.name.clone(), name.clone()), target.clone());
+                    let qa = format!("\"{}\"", name.as_str());
+                    reg.missing_joins.insert(
+                        (m.name.clone(), name.clone()),
+                        (
+                            format!(
+                                "LEFT OUTER JOIN {thr_table} ON {thr_table}.{thr_fk} = {own}.id \
+                                 LEFT OUTER JOIN {target_table} {qa} ON {qa}.{src_pk} = {thr_table}.{src_fk}"
+                            ),
+                            format!("{qa}.{src_pk}"),
+                        ),
+                    );
                 }
                 _ => {}
+            }
+        }
+        // Record zero-arg instance methods whose return type (or recursive
+        // `self` branches, e.g. `wip_board` / `access_root`) is a single model.
+        for method in m.methods() {
+            if method.receiver != crate::dialect::MethodReceiver::Instance || !method.params.is_empty() {
+                continue;
+            }
+            if reg.method_return_models.contains_key(&(m.name.clone(), method.name.clone())) {
+                continue;
+            }
+            let ret = method
+                .signature
+                .as_ref()
+                .and_then(|s| match s {
+                    crate::ty::Ty::Fn(fn_ty) => single_model_in_ty(&fn_ty.ret, &reg.tables),
+                    _ => None,
+                })
+                .or_else(|| method.body.ty.as_ref().and_then(|t| single_model_in_ty(t, &reg.tables)))
+                .or_else(|| returns_self_model(&method.body, &method.name).then(|| m.name.clone()));
+            if let Some(target) = ret {
+                reg.method_return_models.insert((m.name.clone(), method.name.clone()), target);
             }
         }
     }
@@ -2456,12 +2568,14 @@ fn scope_join_tails(reg: &mut AssocRegistry, models: &[Model]) {
             if through_scoped {
                 reg.join_tails.remove(&key);
                 reg.aliased_join_tails.remove(&key);
+                reg.missing_joins.remove(&key);
             }
             continue;
         }
         if through.is_some() {
             reg.join_tails.remove(&key);
             reg.aliased_join_tails.remove(&key);
+            reg.missing_joins.remove(&key);
             continue;
         }
         // An empty default is one no SQL here can read (`Dynamic`).
@@ -2481,18 +2595,23 @@ fn scope_join_tails(reg: &mut AssocRegistry, models: &[Model]) {
                 .map(|(col, lit)| sql_predicate(alias, col, lit).map(|p| format!(" AND {p}")))
                 .collect()
         };
-        match (render(&table), render(name.as_str())) {
-            (Some(plain), Some(aliased)) => {
+        let quoted_alias = format!("\"{}\"", name.as_str());
+        match (render(&table), render(name.as_str()), render(&quoted_alias)) {
+            (Some(plain), Some(aliased), Some(missing_cond)) => {
                 if let Some(tail) = reg.join_tails.get_mut(&key) {
                     tail.push_str(&plain);
                 }
                 if let Some(tail) = reg.aliased_join_tails.get_mut(&key) {
                     tail.push_str(&aliased);
                 }
+                if let Some((join_sql, _)) = reg.missing_joins.get_mut(&key) {
+                    join_sql.push_str(&missing_cond);
+                }
             }
             _ => {
                 reg.join_tails.remove(&key);
                 reg.aliased_join_tails.remove(&key);
+                reg.missing_joins.remove(&key);
                 if own_scope.is_some() {
                     reg.unrenderable_join_scopes.insert(key);
                 }
@@ -3658,8 +3777,90 @@ pub(crate) fn counted_terminal(method: &Symbol, args: &[Expr], block: Option<&Ex
 /// model that doesn't declare the collection, answers None and the
 /// chain keeps its source shape.
 fn owner_model_from_name<'a>(owner: &Expr, assocs: &'a AssocRegistry) -> Option<&'a ClassId> {
-    let id = owner_name_class(owner)?;
-    assocs.tables.get_key_value(&id).map(|(model, _)| model)
+    owner_model_from_name_depth(owner, assocs, 0)
+}
+
+fn owner_model_from_name_depth<'a>(
+    owner: &Expr,
+    assocs: &'a AssocRegistry,
+    depth: u8,
+) -> Option<&'a ClassId> {
+    if let Some(id) = owner_name_class(owner)
+        && let Some((model, _)) = assocs.tables.get_key_value(&id)
+    {
+        return Some(model);
+    }
+    if depth >= 4 {
+        return None;
+    }
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*owner.node else {
+        return None;
+    };
+    if !args.is_empty() {
+        return None;
+    }
+    let recv_model = recv
+        .ty
+        .as_ref()
+        .and_then(|t| single_model_in_ty(t, &assocs.tables))
+        .and_then(|id| assocs.tables.get_key_value(&id).map(|(m, _)| m))
+        .or_else(|| owner_model_from_name_depth(recv, assocs, depth + 1))?;
+    assocs.method_return_model(recv_model, method)
+}
+
+/// Extract a single model `ClassId` from a `Ty` (ignoring `Nil` in a union).
+fn single_model_in_ty(ty: &crate::ty::Ty, tables: &HashMap<ClassId, String>) -> Option<ClassId> {
+    use crate::ty::Ty;
+    match ty {
+        Ty::Class { id, .. } if tables.contains_key(id) => Some(id.clone()),
+        Ty::Union { variants } => {
+            let mut found: Option<&ClassId> = None;
+            for v in variants {
+                match v {
+                    Ty::Nil => continue,
+                    Ty::Class { id, .. } if tables.contains_key(id) => {
+                        if found.is_some_and(|prev| prev != id) {
+                            return None;
+                        }
+                        found = Some(id);
+                    }
+                    _ => return None,
+                }
+            }
+            found.cloned()
+        }
+        _ => None,
+    }
+}
+
+/// True when every terminal return branch of `body` is either `self`, `nil`,
+/// or a zero-arg recursive call to `method_name` (and at least one branch is
+/// `self`) — the shape of parent-chain walkers like `wip_board` and
+/// `access_root`.
+fn returns_self_model(body: &Expr, method_name: &Symbol) -> bool {
+    fn walk(e: &Expr, method_name: &Symbol, saw_self: &mut bool) -> bool {
+        match &*e.node {
+            ExprNode::SelfRef => {
+                *saw_self = true;
+                true
+            }
+            ExprNode::Lit { value: Literal::Nil } => true,
+            ExprNode::Send { method, args, block: None, .. }
+                if method == method_name && args.is_empty() =>
+            {
+                true
+            }
+            ExprNode::If { then_branch, else_branch, .. } => {
+                walk(then_branch, method_name, saw_self) && walk(else_branch, method_name, saw_self)
+            }
+            ExprNode::Seq { exprs } => {
+                exprs.last().is_some_and(|last| walk(last, method_name, saw_self))
+            }
+            _ => false,
+        }
+    }
+    let mut saw_self = false;
+    walk(body, method_name, &mut saw_self) && saw_self
 }
 
 /// The class an owner expression's name camelizes to: `@room`, `room`

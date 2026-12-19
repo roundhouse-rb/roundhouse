@@ -129,5 +129,62 @@ module ActiveRecord
       end
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end
+
+    # Rails' 2-argument `from(subquery, alias_name)` where `subquery` may be a
+    # Relation or SQL string. The shared `from` takes a single String for strict
+    # targets; CRuby widens it here without adding union dispatch to Spinel.
+    alias_method :rh_shared_from, :from
+    alias_method :rh_shared_from!, :from!
+
+    def from(source, subquery_name = nil)
+      spawn.from!(source, subquery_name)
+    end
+
+    def from!(source, subquery_name = nil)
+      if source.is_a?(ActiveRecord::Relation)
+        alias_name = subquery_name.nil? ? @table : subquery_name.to_s
+        quoted = ActiveRecord.adapter.quote_column_name(alias_name)
+        return rh_shared_from!("(#{source.to_sql}) #{quoted}")
+      end
+      if !subquery_name.nil? && !source.nil?
+        quoted = ActiveRecord.adapter.quote_column_name(subquery_name.to_s)
+        return rh_shared_from!("(#{source}) #{quoted}")
+      end
+      rh_shared_from!(source)
+    end
+
+    # Rails' `where.missing(:assoc)` / `where.associated(:assoc)`. Zero-arg
+    # `where` returns a spawned Relation, so `.missing(...)` / `.associated(...)`
+    # land directly on the Relation and consult the per-model `_missing_join`
+    # table synthesized at Ruby emit time.
+    def missing(*assocs)
+      spawn.missing!(*assocs)
+    end
+
+    def missing!(*assocs)
+      unload_records
+      assocs.flatten.each do |assoc|
+        spec = @model.respond_to?(:_missing_join) ? @model._missing_join(assoc.to_sym) : nil
+        raise ArgumentError, "Association named '#{assoc}' was not found on #{@model.name}" if spec.nil?
+        joins!(spec[0])
+        where_args!("#{spec[1]} IS NULL", [])
+      end
+      self
+    end
+
+    def associated(*assocs)
+      spawn.associated!(*assocs)
+    end
+
+    def associated!(*assocs)
+      unload_records
+      assocs.flatten.each do |assoc|
+        spec = @model.respond_to?(:_missing_join) ? @model._missing_join(assoc.to_sym) : nil
+        raise ArgumentError, "Association named '#{assoc}' was not found on #{@model.name}" if spec.nil?
+        joins!(spec[0])
+        where_args!("#{spec[1]} IS NOT NULL", [])
+      end
+      self
+    end
   end
 end

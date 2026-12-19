@@ -80,6 +80,7 @@ pub(crate) fn rewrite_node(
     expr: &mut Expr,
     definers: &HashMap<Symbol, HashSet<Symbol>>,
     parents: &HashMap<Symbol, Symbol>,
+    dynamic_respond_to: bool,
 ) {
     let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node else {
         return;
@@ -193,6 +194,90 @@ pub(crate) fn rewrite_node(
                     else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
                 },
             )
+        }
+        // On CRuby/JRuby, when no class in the app or runtime statically
+        // defines `name` (e.g. a dynamically selected SQL alias such as
+        // `card.try(:inbox_team_id)` exposed via `method_missing`), guard
+        // with `respond_to?` instead of blindly calling `recv.name` so a
+        // receiver lacking the dynamic attribute returns nil as Rails does.
+        None if !bang
+            && dynamic_respond_to
+            && !definers.contains_key(&name)
+            && !core_receiver
+            && runtime_definers(name.as_str()).is_empty() =>
+        {
+            let sym = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: name.clone() } });
+            let is_cheap = matches!(&*recv.node, ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef);
+            if is_cheap {
+                let responds = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(recv.clone()),
+                        method: Symbol::from("respond_to?"),
+                        args: vec![sym],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                let cond = Expr::new(
+                    span,
+                    ExprNode::BoolOp {
+                        op: BoolOpKind::And,
+                        surface: BoolOpSurface::Symbol,
+                        left: recv,
+                        right: responds,
+                    },
+                );
+                Expr::new(
+                    span,
+                    ExprNode::If {
+                        cond,
+                        then_branch: call,
+                        else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                    },
+                )
+            } else {
+                let held = Symbol::from(format!("__rh_try_{}", span.start));
+                let read = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: held.clone() });
+                let bind = Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: held.clone() },
+                        value: recv,
+                    },
+                );
+                if let ExprNode::Send { recv: Some(r), .. } = &mut *call.node {
+                    *r = read();
+                }
+                let responds = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(read()),
+                        method: Symbol::from("respond_to?"),
+                        args: vec![sym],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                let cond = Expr::new(
+                    span,
+                    ExprNode::BoolOp {
+                        op: BoolOpKind::And,
+                        surface: BoolOpSurface::Symbol,
+                        left: read(),
+                        right: responds,
+                    },
+                );
+                let guard = Expr::new(
+                    span,
+                    ExprNode::If {
+                        cond,
+                        then_branch: call,
+                        else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                    },
+                );
+                Expr::new(span, ExprNode::Seq { exprs: vec![bind, guard] })
+            }
         }
         // Unknown, or `try!`. The nil guard is what this has always
         // emitted and it is right whenever the receiver is nil or does

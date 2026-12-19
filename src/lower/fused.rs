@@ -95,7 +95,7 @@ pub fn apply_fused_late_rewrites(app: &mut App) {
 /// symbol, so a later fused rewrite that keyed on those names would see
 /// new children the sequential order never walked. `attribute_aliases`
 /// still runs after this walk for that reason.
-pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool) {
+pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_respond_to: bool) {
     let taken = super::time_current::TakenFormats::take(app);
     let formats = taken.formats();
     let mut gid_models: BTreeSet<Symbol> = BTreeSet::new();
@@ -109,7 +109,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool) {
             super::time_current::rewrite_node(e, &formats, zoned_time);
             super::global_id_locate::rewrite_node(e, &mut gid_models, &mut gid_signed);
             super::assoc_pluck::rewrite_node(e, &materialized);
-            super::try_guard::rewrite_node(e, &try_definers, &try_parents);
+            super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
         });
     });
     super::for_each_test_body(app, &mut |body| {
@@ -119,7 +119,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool) {
             // Same Array wall as hook bodies: campfire's destroy test
             // plucks `room.memberships` for the enqueued job's args.
             super::assoc_pluck::rewrite_node(e, &materialized);
-            super::try_guard::rewrite_node(e, &try_definers, &try_parents);
+            super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
         });
     });
     // Fixture ERB too: `closes_at: <%= 1.day.from_now.to_fs(:db) %>` is
@@ -162,7 +162,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool) {
     for tm in &mut app.test_modules {
         for (_, value) in &mut tm.constants {
             walk_postorder(value, &mut |e| {
-                super::try_guard::rewrite_node(e, &try_definers, &try_parents);
+                super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
                 // Crystal no longer rewrites this spelling at print time,
                 // and `for_each_test_body` does not reach constants.
                 super::time_calendar::ground_crystal_time_bridge(e);
@@ -172,7 +172,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool) {
             for m in &mut ic.methods {
                 walk_postorder(&mut m.body, &mut |e| {
                     super::webmock::rewrite_node(e);
-                    super::try_guard::rewrite_node(e, &try_definers, &try_parents);
+                    super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
                     super::time_calendar::ground_crystal_time_bridge(e);
                 });
             }
@@ -181,7 +181,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool) {
     for view in &mut app.views {
         walk_postorder(&mut view.body, &mut |e| {
             super::global_id_locate::rewrite_node(e, &mut gid_models, &mut gid_signed);
-            super::try_guard::rewrite_node(e, &try_definers, &try_parents);
+            super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
         });
     }
 

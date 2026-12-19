@@ -1877,9 +1877,11 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     Ok(mut classes) => {
                         append_marker_concerns(&mut classes, &source, &path_str);
                         if is_helper_module {
-                            app.helper_modules.extend(classes.iter().map(|lc| lc.name.clone()));
+                            app.helper_modules.extend(
+                                classes.iter().filter(|lc| lc.is_module).map(|lc| lc.name.clone()),
+                            );
                         }
-                        for lc in classes.iter().filter(|_| is_helper_module) {
+                        for lc in classes.iter().filter(|lc| is_helper_module && lc.is_module) {
                             // Rails resolves a helper's `include`d
                             // modules into the same view surface —
                             // lobsters' ApplicationHelper includes

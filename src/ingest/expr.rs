@@ -760,6 +760,28 @@ fn ingest_multi_write(
     Ok(ExprNode::Seq { exprs })
 }
 
+thread_local! {
+    /// Whether a leading bare-return guard (`return if COND; rest...`) in a
+    /// `StatementsNode` may be rewritten to `if COND then nil else rest end`.
+    /// Only valid in tail position of a method/script body (where skipping the
+    /// rest of the statement list returns `nil` from the enclosing method).
+    /// Nested non-tail blocks (e.g. an `if`/`else` followed by more statements,
+    /// loops, or blocks) must preserve the `return` node.
+    static ALLOW_LEADING_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn with_guard_tail<T>(allow: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ALLOW_LEADING_GUARD.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ALLOW_LEADING_GUARD.with(|c| c.replace(allow));
+    let _reset = Reset(prev);
+    f()
+}
+
 /// The statements `nodes` of one statement list, ingested in order.
 /// `block_start`/`block_bytes` are the list's own source, where a blank
 /// line between two statements marks the second's `leading_blank_line`.
@@ -772,17 +794,19 @@ fn ingest_statement_list(
     block_start: usize,
     block_bytes: &[u8],
     reads_bindings: bool,
+    tail: bool,
 ) -> IngestResult<Vec<Expr>> {
     let mut exprs: Vec<Expr> = Vec::with_capacity(nodes.len());
     let mut prev_end: Option<usize> = None;
-    for child in nodes {
+    let last_idx = nodes.len().saturating_sub(1);
+    for (idx, child) in nodes.iter().enumerate() {
         let child_start = child.location().start_offset();
         if reads_bindings {
             if let Some(binding) = super::type_ascription::leading_self_binding(file, child_start) {
                 exprs.push(binding);
             }
         }
-        let mut expr = ingest_expr(child, file)?;
+        let mut expr = with_guard_tail(tail && idx == last_idx, || ingest_expr(child, file))?;
         if let Some(pe) = prev_end {
             let from = pe - block_start;
             let to = child_start - block_start;
@@ -1148,6 +1172,18 @@ fn source_file_path_lit(span: Span, path: String) -> Expr {
 }
 
 fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
+    struct GuardTailReset(bool);
+    impl Drop for GuardTailReset {
+        fn drop(&mut self) {
+            ALLOW_LEADING_GUARD.with(|c| c.set(self.0));
+        }
+    }
+    // Reset to `false` by default so every non-tail sub-expression (blocks,
+    // loops, call args, assignments, etc.) preserves bare `return if` guards;
+    // only tail-propagating control-flow arms restore `tail` for their branches.
+    let tail = ALLOW_LEADING_GUARD.with(|c| c.replace(false));
+    let _guard_tail_reset = GuardTailReset(tail);
+
     // Byte offsets into the text registered for `file` (the exact text
     // prism is parsing). FileId(0) when the entry point didn't
     // register — spans then render message-only downstream.
@@ -1819,14 +1855,14 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             // Triggered by the `return if Article.count > 0`
             // idiom in `db/seeds.rb` (Rails convention for
             // idempotent seed scripts).
-            if body_nodes.len() >= 2 {
+            if tail && body_nodes.len() >= 2 {
                 if let Some(guard_cond_node) = detect_leading_guard(&body_nodes[0]) {
                     let binding = reads_bindings
                         .then(|| super::type_ascription::leading_self_binding(file, body_nodes[0].location().start_offset()))
                         .flatten();
                     let cond = ingest_expr(&guard_cond_node, file)?;
                     let rest_nodes = &body_nodes[1..];
-                    let rest_exprs = ingest_statement_list(rest_nodes, file, block_start, block_bytes, reads_bindings)?;
+                    let rest_exprs = ingest_statement_list(rest_nodes, file, block_start, block_bytes, reads_bindings, tail)?;
                     let else_branch = if rest_exprs.len() == 1 {
                         rest_exprs.into_iter().next().unwrap()
                     } else {
@@ -1851,7 +1887,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                 }
             }
 
-            let exprs = ingest_statement_list(&body_nodes, file, block_start, block_bytes, reads_bindings)?;
+            let exprs = ingest_statement_list(&body_nodes, file, block_start, block_bytes, reads_bindings, tail)?;
             if exprs.len() == 1 {
                 return Ok(exprs.into_iter().next().unwrap());
             }
@@ -1880,14 +1916,14 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             let if_node = n.as_if_node().unwrap();
             let cond = ingest_expr(&if_node.predicate(), file)?;
             let then_branch = match if_node.statements() {
-                Some(s) => ingest_expr(&s.as_node(), file)?,
+                Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
                 None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
             };
             let else_branch = match if_node.subsequent() {
                 Some(sub) => {
                     if let Some(else_node) = sub.as_else_node() {
                         match else_node.statements() {
-                            Some(s) => ingest_expr(&s.as_node(), file)?,
+                            Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
                             None => Expr::new(
                                 Span::synthetic(),
                                 ExprNode::Seq { exprs: vec![] },
@@ -1895,7 +1931,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                         }
                     } else {
                         // elsif — recurse as nested if.
-                        ingest_expr(&sub, file)?
+                        with_guard_tail(tail, || ingest_expr(&sub, file))?
                     }
                 }
                 None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
@@ -2437,12 +2473,12 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             // In Prism, `unless`'s `statements()` is the "when false" body
             // and `consequent()` (if present) is the `else` body.
             let when_false = match u.statements() {
-                Some(s) => ingest_expr(&s.as_node(), file)?,
+                Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
                 None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
             };
             let when_true = match u.else_clause() {
                 Some(else_node) => match else_node.statements() {
-                    Some(s) => ingest_expr(&s.as_node(), file)?,
+                    Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
                     None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
                 },
                 None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
@@ -2498,8 +2534,9 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
         }
         n if n.as_begin_node().is_some() => {
             let b = n.as_begin_node().unwrap();
+            let body_tail = tail && b.else_clause().is_none();
             let body = match b.statements() {
-                Some(s) => ingest_expr(&s.as_node(), file)?,
+                Some(s) => with_guard_tail(body_tail, || ingest_expr(&s.as_node(), file))?,
                 None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
             };
             let mut rescues: Vec<crate::expr::RescueClause> = Vec::new();
@@ -2519,7 +2556,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                             .map(|lvt| Symbol::from(constant_id_str(&lvt.name())))
                     });
                     let rc_body = match current_rc.statements() {
-                        Some(s) => ingest_expr(&s.as_node(), file)?,
+                        Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
                         None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
                     };
                     rescues.push(crate::expr::RescueClause {
@@ -2535,7 +2572,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             }
             let else_branch = match b.else_clause() {
                 Some(e) => match e.statements() {
-                    Some(s) => Some(Box::new(ingest_expr(&s.as_node(), file)?)),
+                    Some(s) => Some(Box::new(with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?)),
                     None => None,
                 },
                 None => None,
@@ -3007,7 +3044,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                 // to the equivalent `if / elsif / else` chain instead.
                 // Every target already emits `If`, so this costs no
                 // emitter work.
-                None => return ingest_condition_ladder(&case, span, file),
+                None => return ingest_condition_ladder(&case, span, file, tail),
             };
             let mut arms: Vec<Arm> = Vec::new();
             for cond in case.conditions().iter() {
@@ -3016,7 +3053,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                     message: format!("unsupported case condition (expected when): {cond:?}"),
                 })?;
                 let body = match when.statements() {
-                    Some(s) => ingest_expr(&s.as_node(), file)?,
+                    Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
                     None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
                 };
                 let patterns = when.conditions();
@@ -3038,7 +3075,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             }
             if let Some(else_clause) = case.else_clause() {
                 let body = match else_clause.statements() {
-                    Some(s) => ingest_expr(&s.as_node(), file)?,
+                    Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
                     None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
                 };
                 arms.push(Arm { pattern: Pattern::Wildcard, guard: None, body });
@@ -3070,7 +3107,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                     message: format!("unsupported case/in condition (expected in): {cond:?}"),
                 })?;
                 let body = match in_node.statements() {
-                    Some(s) => ingest_expr(&s.as_node(), file)?,
+                    Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
                     None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
                 };
                 let (pattern, guard) = ingest_pattern_with_guard(&in_node.pattern(), file)?;
@@ -3078,7 +3115,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             }
             let else_body = match case.else_clause() {
                 Some(else_clause) => Some(match else_clause.statements() {
-                    Some(s) => ingest_expr(&s.as_node(), file)?,
+                    Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
                     None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
                 }),
                 None => None,
@@ -5023,11 +5060,12 @@ fn ingest_condition_ladder(
     case: &ruby_prism::CaseNode<'_>,
     span: Span,
     file: &str,
+    tail: bool,
 ) -> IngestResult<Expr> {
     // Innermost fallback: the `else` body, or `nil` — a scrutinee-less
     // `case` with no matching `when` and no `else` evaluates to nil.
     let mut chain = match case.else_clause().and_then(|e| e.statements()) {
-        Some(s) => ingest_expr(&s.as_node(), file)?,
+        Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
         None => nil_expr(),
     };
     let clauses: Vec<_> = case.conditions().iter().collect();
@@ -5037,7 +5075,7 @@ fn ingest_condition_ladder(
             message: format!("unsupported case condition (expected when): {clause:?}"),
         })?;
         let body = match when.statements() {
-            Some(s) => ingest_expr(&s.as_node(), file)?,
+            Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
             None => nil_expr(),
         };
         let mut test: Option<Expr> = None;

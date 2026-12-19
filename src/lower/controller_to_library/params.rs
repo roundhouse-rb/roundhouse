@@ -2318,10 +2318,8 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
             methods.push(synth_attr_reader(&spec.class_id, &values, params_hash_ty()));
             methods.push(synth_attr_writer(&spec.class_id, &values, params_hash_ty()));
             methods.push(synth_scalar_lookup(spec, "[]"));
-            for method in ["key?", "include?"] {
-                if spec.lookup_methods.contains(&Symbol::from(method)) {
-                    methods.push(synth_scalar_lookup(spec, method));
-                }
+            for method in ["key?", "has_key?", "include?"] {
+                methods.push(synth_scalar_lookup(spec, method));
             }
         } else {
             methods.push(synth_index_read(spec));

@@ -407,11 +407,52 @@ fn unwrap_respond_to_inner(
                 .collect(),
             kwargs: *kwargs,
         },
-        // Literal, Const, Var, Ivar, Apply, Case, Yield, Raise,
-        // RescueModifier, StringInterp, Let — no respond_to inside
-        // today's fixtures; clone-verbatim. If future fixtures nest
-        // respond_to inside these variants the recursion extends
-        // here.
+        ExprNode::BeginRescue { body, rescues, else_branch, ensure, implicit } => ExprNode::BeginRescue {
+            body: recurse(body),
+            rescues: rescues
+                .iter()
+                .map(|r| crate::expr::RescueClause {
+                    classes: r.classes.iter().map(&recurse).collect(),
+                    binding: r.binding.clone(),
+                    body: recurse(&r.body),
+                })
+                .collect(),
+            else_branch: else_branch.as_ref().map(|e| Box::new(recurse(e))),
+            ensure: ensure.as_ref().map(|e| Box::new(recurse(e))),
+            implicit: *implicit,
+        },
+        ExprNode::Return { value } => ExprNode::Return {
+            value: recurse(value),
+        },
+        ExprNode::Case { scrutinee, arms } => ExprNode::Case {
+            scrutinee: recurse(scrutinee),
+            arms: arms
+                .iter()
+                .map(|a| crate::expr::Arm {
+                    pattern: a.pattern.clone(),
+                    guard: a.guard.as_ref().map(&recurse),
+                    body: recurse(&a.body),
+                })
+                .collect(),
+        },
+        ExprNode::CaseMatch { scrutinee, arms, else_body } => ExprNode::CaseMatch {
+            scrutinee: recurse(scrutinee),
+            arms: arms
+                .iter()
+                .map(|a| crate::expr::MatchArm {
+                    pattern: a.pattern.clone(),
+                    guard: a.guard.as_ref().map(|(kind, g)| (*kind, recurse(g))),
+                    body: recurse(&a.body),
+                })
+                .collect(),
+            else_body: else_body.as_ref().map(&recurse),
+        },
+        ExprNode::Let { id, name, value, body } => ExprNode::Let {
+            id: *id,
+            name: name.clone(),
+            value: recurse(value),
+            body: recurse(body),
+        },
         other => other.clone(),
     };
     Expr {

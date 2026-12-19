@@ -1115,7 +1115,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("dead_default");
     diags.extend(errors_add::apply_errors_add_lowering(app));
     ran!("errors_add");
-    diags.extend(errors_index::apply_errors_index_lowering(app));
+    diags.extend(errors_index::apply_errors_index_lowering_for(app, target));
     ran!("errors_index");
     human_attribute_name::apply_human_attribute_name_lowering(app);
     ran!("human_attribute_name");

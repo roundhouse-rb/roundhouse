@@ -16,6 +16,10 @@ module ActionController
     def initialize: (?String msg) -> void
   end
 
+  class InvalidCrossOriginRequest < StandardError
+    def initialize: (?String msg) -> void
+  end
+
   class UnknownFormat < StandardError
   end
 

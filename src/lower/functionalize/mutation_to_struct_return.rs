@@ -350,6 +350,8 @@ fn rewrite(mut m: MethodDef, reg: &Registry) -> MethodDef {
     // statement becomes `record = validate(record)` so the mutation is
     // carried forward (a self-call's return is otherwise discarded).
     let body = rebind_record_calls(&body, reg);
+    // Only the controller's dispatcher: its arms are actions, each answering the record, and any other method keeps its own result.
+    let body = if m.name.as_str() == "process_action" { lift_record_cases(&body) } else { body };
     // A mutator returns the updated record; a read-only method keeps its
     // own value. A while→recursion helper (`*__loop`) already returns
     // `record` through its `if` branches (recurse / post-value), so it
@@ -631,7 +633,65 @@ fn rebind_into_children(s: &Expr, reg: &Registry) -> Expr {
             body: rebind_record_calls(body, reg),
             until_form: *until_form,
         }),
+        ExprNode::Case { scrutinee, arms } => syn(ExprNode::Case {
+            scrutinee: scrutinee.clone(),
+            arms: arms
+                .iter()
+                .map(|a| crate::expr::Arm { pattern: a.pattern.clone(), guard: a.guard.clone(), body: rebind_record_calls(&a.body, reg) })
+                .collect(),
+        }),
         _ => s.clone(),
+    }
+}
+
+/// A non-tail `case` whose arms rebind `record` (a controller's action
+/// dispatch, followed by its after callbacks) binds back to `record`, and
+/// the sequence it sits in then answers `record`: a rebind inside a `case`
+/// arm does not leak out in Elixir, as for the `if` lift.
+fn lift_record_cases(e: &Expr) -> Expr {
+    match &*e.node {
+        ExprNode::Seq { exprs } => {
+            let n = exprs.len();
+            let mut lifted = false;
+            let mut out: Vec<Expr> = Vec::with_capacity(n + 1);
+            for (i, x) in exprs.iter().enumerate() {
+                let x = lift_record_cases(x);
+                if i + 1 < n {
+                    if let ExprNode::Case { scrutinee, arms } = &*x.node {
+                        if arms.iter().any(|a| branch_mutates_record(&a.body)) && !arms.iter().any(|a| ends_in_return(&a.body)) {
+                            lifted = true;
+                            out.push(syn(ExprNode::Assign {
+                                target: lvar(RECORD),
+                                value: syn(ExprNode::Case {
+                                    scrutinee: scrutinee.clone(),
+                                    arms: arms
+                                        .iter()
+                                        // Not every arm: one that rebinds nothing answers its own value, the action's record, as before the lift.
+                                        .map(|a| crate::expr::Arm {
+                                            pattern: a.pattern.clone(),
+                                            guard: a.guard.clone(),
+                                            body: if branch_mutates_record(&a.body) { append_record_yield(&a.body) } else { a.body.clone() },
+                                        })
+                                        .collect(),
+                                }),
+                            }));
+                            continue;
+                        }
+                    }
+                }
+                out.push(x);
+            }
+            if lifted && !out.last().is_some_and(is_record_var) {
+                out.push(var(RECORD));
+            }
+            syn(ExprNode::Seq { exprs: out })
+        }
+        ExprNode::If { cond, then_branch, else_branch } => syn(ExprNode::If {
+            cond: cond.clone(),
+            then_branch: lift_record_cases(then_branch),
+            else_branch: lift_record_cases(else_branch),
+        }),
+        _ => e.clone(),
     }
 }
 

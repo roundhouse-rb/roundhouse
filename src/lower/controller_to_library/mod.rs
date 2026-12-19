@@ -2850,6 +2850,18 @@ fn build_filter_preamble(
         prepends.append(&mut preamble);
         preamble = prepends;
     }
+    // Rails' `protect_from_forgery` (ActionController::Base's own, under `default_protect_from_forgery`) appends
+    // `verify_same_origin_request` too. Registered on Base before anything the app declares, it is the last after
+    // callback to run; it acts only on a GET the forgery check marked that answered JavaScript.
+    if IMPLICIT_DEFAULT && root_parent.is_some_and(|p| p.0.as_str() == "ActionController::Base") {
+        let mut check = default_forgery_protection();
+        check.kind = FilterKind::After;
+        check.target = Symbol::from("verify_same_origin_request");
+        // A `skip_after_action :verify_same_origin_request` the app writes narrows it as it does any after callback.
+        if let Some(check) = narrow(&check) {
+            wraps.after.insert(0, PreambleStmt::Call { filter: check, halt_check: false });
+        }
+    }
     (preamble, wraps)
 }
 
@@ -3519,6 +3531,10 @@ fn insert_baseline_controller_methods(info: &mut crate::analyze::ClassInfo) {
     // trips on TyVar). Lives on the shared Base; return is Nil.
     info.instance_methods
         .entry(Symbol::from("verify_authenticity_token"))
+        .or_insert_with(|| fn_sig(vec![], Ty::Nil));
+    // The after callback the same macro appends (`verify_same_origin_request`), a bare send on Self too.
+    info.instance_methods
+        .entry(Symbol::from("verify_same_origin_request"))
         .or_insert_with(|| fn_sig(vec![], Ty::Nil));
     for handler in ["verify_authenticity_token_or_null_session", "verify_authenticity_token_or_reset_session"] {
         info.instance_methods.entry(Symbol::from(handler)).or_insert_with(|| fn_sig(vec![], Ty::Nil));

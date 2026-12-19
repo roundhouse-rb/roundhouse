@@ -1066,7 +1066,9 @@ class ActionResponse
     @location = location
     @flash    = flash
     @cookies  = cookies
-    @content_type = content_type
+    # Not the rendered type alone: a `headers["Content-Type"]` the action set is what the dispatcher sends, as in Rails.
+    set = headers.find { |k, _| k.to_s.downcase == "content-type" }
+    @content_type = set.nil? || set[1].nil? ? content_type : set[1].to_s
     @cache_control_max_age = cache_control_max_age
     @cache_control_public = cache_control_public
     # The full typed store, when the caller has one — `cache_control`
@@ -1099,8 +1101,8 @@ class ActionResponse
 
   def headers
     out = {}
-    @extra_headers.each { |k, v| out[k.to_s.downcase] = v }
     out["content-type"] = @content_type
+    @extra_headers.each { |k, v| out[k.to_s.downcase] = v unless k.to_s.downcase == "content-type" }
     out["location"] = @location unless @location.nil?
     out
   end
@@ -3143,6 +3145,7 @@ module RequestDispatch
     # raises into the test, as does every exception under `:none`
     # (campfire's setting). `:all`'s 500 page is not modeled.
     rescues = Rails.application.config_test_show_exceptions != "none"
+    handled_error = false
     begin
       if Db.in_lease?
         cached = Db.query_cache_enabled?
@@ -3169,6 +3172,7 @@ module RequestDispatch
       end
     rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound => e
       raise e unless rescues
+      handled_error = true
       if controller.request_format == :json
         controller.render(%({"status":404,"error":"Not Found"}), status: 404, content_type: "application/json; charset=UTF-8")
       else
@@ -3176,12 +3180,15 @@ module RequestDispatch
       end
     rescue ActionController::ParameterMissing, ActionController::BadRequest => e
       raise e unless rescues
+      handled_error = true
       controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
     rescue ActionController::UnknownFormat => e
       raise e unless rescues
+      handled_error = true
       controller.render(controller.unacceptable_body, status: 406, content_type: controller.unacceptable_content_type)
-    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved => e
+    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidCrossOriginRequest => e
       raise e unless rescues
+      handled_error = true
       controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
     end
     @__flash = controller.flash
@@ -3197,7 +3204,9 @@ module RequestDispatch
     hi = 0
     hn = controller.headers.size
     while hi < hn
-      copied_headers[controller.headers.key_at(hi)] = controller.headers.val_at(hi)
+      key = controller.headers.key_at(hi)
+      # Not kept for a rescued error: its page answers its own type, as the dispatcher sends it with no extra headers.
+      copied_headers[key] = controller.headers.val_at(hi) unless handled_error && key.to_s.downcase == "content-type"
       hi += 1
     end
     @__response = ActionResponse.new(

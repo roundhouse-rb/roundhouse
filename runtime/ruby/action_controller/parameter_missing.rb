@@ -46,6 +46,13 @@ module ActionController
     end
   end
 
+  # Rails' `verify_same_origin_request` raises it for a GET's cross-origin JavaScript response; rescue_responses answer 422.
+  class InvalidCrossOriginRequest < StandardError
+    def initialize(msg = "Security warning: an embedded <script> tag on another site requested protected JavaScript. If you know what you're doing, go ahead and disable forgery protection on this action to permit cross-origin JavaScript embedding.")
+      super(msg)
+    end
+  end
+
   class UnknownFormat < StandardError
   end
 

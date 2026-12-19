@@ -164,6 +164,9 @@ pub enum ViewHelperKind<'a> {
     Pluralize { count: &'a Expr, word: &'a Expr, plural: Option<&'a Expr> },
     /// `<%= truncate(text [, opts]) %>`.
     Truncate { text: &'a Expr, opts: Option<&'a Expr> },
+    /// `<%= escape_javascript(text) %>` / `j(text)` — Rails' `JS_ESCAPE_MAP`; the result is html-safe only when the
+    /// text was, so ordinary text is HTML-escaped after.
+    EscapeJavascript { text: &'a Expr },
     /// `<%= word_wrap(text [, opts]) %>` — returns ordinary text, so
     /// the lowering must escape the result before appending it.
     WordWrap { text: &'a Expr, opts: Option<&'a Expr> },
@@ -962,6 +965,7 @@ pub fn classify_view_helper<'a>(
                 plural: extract_pluralize_plural_arg(&args[2]),
             })
         }
+        ("escape_javascript" | "j", 1) => Some(ViewHelperKind::EscapeJavascript { text: &args[0] }),
         ("truncate", 1) => Some(ViewHelperKind::Truncate {
             text: &args[0],
             opts: None,

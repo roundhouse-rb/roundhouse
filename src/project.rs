@@ -10514,6 +10514,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::UnknownFormat",
     "ActionController::BadRequest",
     "ActionController::InvalidAuthenticityToken",
+    "ActionController::InvalidCrossOriginRequest",
     "ActionController::RoutingError",
     "ActionDispatch::Http::Parameters::ParseError",
     "AbstractController::ActionNotFound",
@@ -11463,6 +11464,20 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             emit::diagnostics::report_unsupported(
                 expr.span, target, "locking relation",
                 format!("the SQLite locking relation is supplied by the Ruby-family runtime; the {target} runtime ships none"),
+            );
+        }
+        // `format.js` answers JavaScript, which Rails refuses to a GET no XMLHttpRequest asked for
+        // (`verify_same_origin_request`); only the Ruby family's runtime has the request to tell.
+        if !matches!(target, "ruby" | "jruby" | "spinel" | "futamura")
+            && let crate::expr::ExprNode::Send { recv: Some(r), method, .. } = &*expr.node
+            && method.as_str() == "js"
+            && matches!(&r.ty, Some(crate::ty::Ty::Class { id, .. }) if id.0.as_str() == "ActionController::MimeResponds::Collector")
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "format.js",
+                format!("a `format.js` arm needs Rails' same-origin check of the request, which only the Ruby-family runtime makes; the {target} runtime ships none"),
             );
         }
         // `runtime/ruby/active_record/connection.rb` carries `upsert_all` and the

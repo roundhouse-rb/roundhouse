@@ -3806,6 +3806,8 @@ fn is_known_class_method(name: &str) -> bool {
         // `self_methods` set — without parens, `go vet` flags
         // `self.VerifyAuthenticityToken` as an unused method value.
         | "verify_authenticity_token"
+        // The after callback the same macro appends, inherited the same way.
+        | "verify_same_origin_request"
         // NOTE: do NOT force-parens `performed?` — Base emits it as the
         // `Performed` struct field (trivial ivar reader), so the call
         // site must stay a bare field read (`self.Performed`), not

@@ -156,3 +156,22 @@ fn simple_format_loops_lower_to_recursion() {
     assert!(helpers.contains("simple_format_paragraphs") && helpers.contains("simple_format_blank"), "simple_format isn't emitted:\n{helpers}");
     assert!(!helpers.contains("While not supported"), "{}", helpers.lines().filter(|l| l.contains("not supported")).collect::<Vec<_>>().join("\n"));
 }
+
+/// An after callback (Rails' `verify_same_origin_request`, which every
+/// `ActionController::Base` controller now ends with) follows the action
+/// dispatch: the `case` binds back to `record`, and `process_action` answers
+/// `record` rather than the callback's nil.
+#[test]
+fn an_after_callback_keeps_the_actions_record() {
+    let mut app = ingest_app(Path::new("fixtures/real-blog")).expect("ingest");
+    Analyzer::new(&app).analyze(&mut app);
+    let files = elixir::emit(&app);
+    let ctrl = files
+        .iter()
+        .find(|f| f.content.contains("def process_action(record, action_name)"))
+        .map(|f| f.content.as_str())
+        .expect("a controller with process_action");
+    assert!(ctrl.contains("record = case action_name do"), "{ctrl}");
+    let after = ctrl.split("verify_same_origin_request(record)").nth(1).expect("the after callback");
+    assert!(after.trim_start().starts_with("record\n"), "{ctrl}");
+}

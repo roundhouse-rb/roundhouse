@@ -237,6 +237,33 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
             );
             Some(view_helpers_call("html_escape", vec![pluralized]))
         }
+        // Rails' `escape_javascript` answers an html-safe String only for an html-safe text; `<%= %>` escapes the rest.
+        EscapeJavascript { text } => {
+            // A receiverless helper (`content_tag`, `link_to`, `raw`) answers markup Rails marks html-safe.
+            // Not every helper: one answering plain text (`dom_id`, `pluralize`) is unsafe in Rails and escaped by `<%= %>`.
+            let markup = is_markup_helper_call(text, ctx)
+                || matches!(&*text.node, ExprNode::Send { recv: None, method, args, .. }
+                    if matches!(method.as_str(), "raw" | "h" | "html_escape") && args.len() == 1 && !ctx.is_local(method.as_str()));
+            // Not the text as written: a helper inside it (`j truncate(…)`) lowers first, as at the top of `<%= %>`.
+            let text = rewrite_helpers_in_expr(text, ctx);
+            let raw_arg = |e: &Expr| match &*e.node {
+                ExprNode::Send { recv, method, args, .. }
+                    if method.as_str() == "raw" && args.len() == 1
+                        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|p| p.as_str() == "ViewHelpers"))) =>
+                {
+                    Some(args[0].clone())
+                }
+                _ => None,
+            };
+            let js = |e: Expr| view_helpers_call("escape_javascript", vec![lit_str_coerce(e)]);
+            if let Some(safe) = raw_arg(&text).or_else(|| super::walker::safe_buffer_value(&text, ctx)) {
+                Some(js(safe))
+            } else if markup {
+                Some(js(text))
+            } else {
+                Some(view_helpers_call("html_escape", vec![js(text)]))
+            }
+        }
         Truncate { text, opts } => {
             // Spinel-blog convention: `truncate` returns a plain
             // (non-html-safe) string, so its output gets wrapped in

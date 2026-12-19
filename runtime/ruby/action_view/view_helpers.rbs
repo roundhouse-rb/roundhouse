@@ -287,6 +287,7 @@ module ActionView
     def self.color_value_attr: (String | Integer | Float | bool | nil value) -> String
     def self.color_field_value_attr: (String | Integer | Float | bool | nil option, String | Integer | Float | bool | nil value) -> String
     def self.validated_color: (String s) -> String
+    def self.escape_javascript: (String? text) -> String
     def self.datetime_local_value_attr: (String | Integer | Float | bool | nil value) -> String
     def self.hex_digits?: (String s) -> bool
     def self.current_page_match?: (String request_method, String request_path, String request_fullpath, String request_origin, String path) -> bool

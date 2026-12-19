@@ -1574,7 +1574,9 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1245 after #2857: AttachedMany's select/reject/find/filter_map test or keep what their block answers,
     // which Ruby reads by truthiness (+7 in active_storage.rb), and `stream_part_text` takes a stream part untyped
     // because a strict target cannot stringify a part narrowed to String (+2 in action_view/view_helpers.rb).
-    const CEILING: usize = 1245;
+    // MEASURED 1246 with `ActionController::InvalidCrossOriginRequest` (1245): its `initialize(msg = …)` hands the
+    // message to `super` as `InvalidAuthenticityToken`'s does (+1 in action_controller/parameter_missing.rb).
+    const CEILING: usize = 1246;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

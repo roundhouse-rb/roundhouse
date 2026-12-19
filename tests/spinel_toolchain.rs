@@ -530,6 +530,10 @@ mod sti_has_many;
 mod sti_has_many_app;
 #[path = "spinel_toolchain/stdlib_singleton.rs"]
 mod stdlib_singleton;
+#[path = "support/format_js_app.rs"]
+mod format_js_app;
+#[path = "spinel_toolchain/format_js.rs"]
+mod format_js;
 #[path = "support/job_literal_defaults_app.rs"]
 mod job_literal_defaults_app;
 #[path = "spinel_toolchain/job_literal_defaults.rs"]

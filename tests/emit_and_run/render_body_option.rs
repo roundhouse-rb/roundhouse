@@ -200,8 +200,9 @@ end
         )
         .run_ruby(
             r##"
+# An XMLHttpRequest: Rails' same-origin check answers another GET of JavaScript 422.
 def get(path)
-  Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => "", "HTTP_HOST" => "localhost", "rack.input" => StringIO.new(""))
+  Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => "", "HTTP_HOST" => "localhost", "HTTP_X_REQUESTED_WITH" => "XMLHttpRequest", "rack.input" => StringIO.new(""))
 end
 [["/gadgets/json_beside", "application/json", "{\"a\":1}"], ["/gadgets/jsonp_beside", "text/javascript", "/**/cb({\"a\":1})"]].each do |path, type, text|
   status, headers, body = get(path)

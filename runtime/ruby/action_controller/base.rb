@@ -920,6 +920,7 @@ module ActionController
       # max-age stated, which is also what a response without the
       # header means.
       @cache_control = ActionController::CacheControlStore.new
+      @marked_for_same_origin_verification = false
     end
 
     # True once render/redirect_to/head has produced a response.
@@ -1016,6 +1017,7 @@ module ActionController
       @performed = false
       @head_response = false
       @cache_control = ActionController::CacheControlStore.new
+      @marked_for_same_origin_verification = false
     end
 
     # Subclasses override. Error message omits `self.class.name` —
@@ -1254,6 +1256,7 @@ module ActionController
     # the `unless`/`render` result to `record` and then discard it,
     # tripping `--warnings-as-errors` on an unused variable.
     def verify_authenticity_token
+      mark_for_same_origin_verification!
       unless verified_request?
         render "<h1>422 Unprocessable Content</h1>", status: :unprocessable_content
       end
@@ -1266,9 +1269,27 @@ module ActionController
 
     # Rails' `:reset_session`: the action runs on, with the session emptied.
     def verify_authenticity_token_or_reset_session
+      mark_for_same_origin_verification!
       unless verified_request?
         reset_session
       end
+    end
+
+    # Rails' `mark_for_same_origin_verification!`, which the forgery check runs
+    # whether or not forgery protection is on: a GET is checked for a
+    # cross-origin JavaScript response after it renders.
+    # Not marked here: strict targets make no same-origin check, and a write here makes Elixir rebind the controller to this nil.
+    def mark_for_same_origin_verification!
+      nil
+    end
+
+    # Rails' `verify_same_origin_request`, the after callback
+    # `protect_from_forgery` appends. Nothing here: a strict target has no
+    # request to tell an XMLHttpRequest from another site's `<script>`, and
+    # reports the `format.js` arms that would answer JavaScript; the Ruby
+    # family's `request_forgery_protection.rb` makes the check.
+    def verify_same_origin_request
+      nil
     end
 
     def verified_request?

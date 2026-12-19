@@ -13070,6 +13070,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // anything the emit produces at the same path wins.
     let mut data = Vec::new();
     walk_data_files_into(fixture, &mut data)?;
+    carry_source_file_path_targets(app, fixture, &files, &mut data);
     files.splice(0..0, data);
 
     let mut files = dedupe_last_wins(files);
@@ -17122,9 +17123,15 @@ fn walk_dir_into_skipping(
 /// or keys. Encrypted material (`*.ejson`, `credentials.yml.enc`,
 /// `master.key`) has no data extension and is never copied.
 fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
-    fn data_file(name: &str) -> bool {
-        let name = name.strip_suffix(".erb").unwrap_or(name);
-        [".yml", ".yaml", ".json"].iter().any(|ext| name.ends_with(ext))
+    fn data_file(rel: &str, name: &str) -> bool {
+        let stripped = name.strip_suffix(".erb").unwrap_or(name);
+        if [".yml", ".yaml", ".json"].iter().any(|ext| stripped.ends_with(ext)) {
+            return true;
+        }
+        // Non-Ruby data, template, and helper script files under `config/` and
+        // `script/` (e.g. `config/board_usage.md`, `script/docker-address-pools`)
+        // read via `Rails.root.join(...)`.
+        (rel.starts_with("config/") || rel.starts_with("script/")) && !name.ends_with(".rb")
     }
     fn secret(name: &str) -> bool {
         let lower = name.to_ascii_lowercase();
@@ -17162,7 +17169,10 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                             || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
                             || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
                     });
-                    !excluded && parts.join("/") != "config/database.yml" && parts.last().is_some_and(|last| data_file(last))
+                    let inside_rel = parts.join("/");
+                    !excluded
+                        && inside_rel != "config/database.yml"
+                        && parts.last().is_some_and(|last| data_file(&inside_rel, last))
                 });
             if ty.is_dir() {
                 // `out/` is the CLI's default output root (`out/<target>`):
@@ -17171,7 +17181,7 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                 if !SKIP_DIRS.contains(&name.as_str()) && !top_skip {
                     stack.push((entry.path(), format!("{rel}/")));
                 }
-            } else if (ty.is_file() || linked_file) && data_file(&name) && rel != "config/database.yml" {
+            } else if (ty.is_file() || linked_file) && data_file(&rel, &name) && rel != "config/database.yml" {
                 // Not UTF-8: `collect_binary_assets` carries what it can.
                 if let Ok(content) = fs::read_to_string(entry.path()) {
                     out.push((rel, content));
@@ -17180,6 +17190,79 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         }
     }
     Ok(())
+}
+
+/// Carry the original source `.rb` file for any relocated app file that reads
+/// `__FILE__` (`SOURCE_FILE_PATH`) when the emitted tree puts its compiled code
+/// elsewhere (e.g. `app/helpers/application_helper.rb` emitted under
+/// `app/models/application_helper.rb`), so runtime reads like
+/// `Digest::SHA256.file(__FILE__)` resolve to the real file.
+fn carry_source_file_path_targets(
+    app: &App,
+    fixture: &Path,
+    emitted: &[(String, String)],
+    out: &mut Vec<(String, String)>,
+) {
+    use crate::expr::{Expr, ExprNode, Literal, SOURCE_FILE_PATH};
+    use std::collections::BTreeSet;
+
+    fn collect(expr: &Expr, paths: &mut BTreeSet<String>) {
+        if expr.decisions & SOURCE_FILE_PATH != 0
+            && let ExprNode::Lit { value: Literal::Str { value } } = &*expr.node
+            && value.ends_with(".rb")
+        {
+            paths.insert(value.clone());
+        }
+        expr.node.for_each_child(&mut |c| collect(c, paths));
+    }
+
+    let mut needed = BTreeSet::new();
+    crate::lower::for_each_emit_body_ref(app, &mut |e| collect(e, &mut needed));
+    for lc in &app.library_classes {
+        for (_, val) in &lc.constants {
+            collect(val, &mut needed);
+        }
+        for init in &lc.class_ivar_initializers {
+            collect(init, &mut needed);
+        }
+    }
+    for m in &app.models {
+        for item in &m.body {
+            if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item {
+                collect(expr, &mut needed);
+            }
+        }
+    }
+
+    let existing: std::collections::HashSet<String> = emitted
+        .iter()
+        .chain(out.iter())
+        .map(|(p, _)| p.clone())
+        .collect();
+    for rel in needed {
+        if existing.contains(&rel) {
+            continue;
+        }
+        let path = Path::new(&rel);
+        if path.is_absolute()
+            || path.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let lower = rel.to_ascii_lowercase();
+        if ["credential", "secret", "password", "token"]
+            .iter()
+            .any(|w| lower.contains(w))
+        {
+            continue;
+        }
+        let full = fixture.join(path);
+        if full.is_file()
+            && let Ok(content) = fs::read_to_string(&full)
+        {
+            out.push((rel, content));
+        }
+    }
 }
 
 /// Orchestrates the `--site` mode of the `roundhouse` binary: for

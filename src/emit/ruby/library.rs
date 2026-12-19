@@ -11065,7 +11065,15 @@ fn emit_library_class_decl_inner(
             .find(|(n, _)| n == first)
             .map(|(_, a)| a.clone())
             .or_else(|| require_path_for_body_const(path, app, classes, name))?;
-        if !load_time && !load_time_bodies && anchor.starts_with("app/models/") {
+        // Both `app/models/*` and `app/views` are loaded by `boot.rb` before
+        // any request dispatches. Emitting a method-body `require_relative "../views"`
+        // at the top of a base controller (e.g. `ApplicationController`) closes a
+        // load-time cycle when any view requires a subclass of that controller
+        // before `class ApplicationController` has been defined.
+        if !load_time
+            && !load_time_bodies
+            && (anchor.starts_with("app/models/") || anchor == "app/views")
+        {
             return None;
         }
         // A view never requires the aggregator that loads it: views load

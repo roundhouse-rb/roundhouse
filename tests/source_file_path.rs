@@ -122,3 +122,25 @@ fn emitted_ruby_answers_the_same_from_another_cwd() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), EXPECTED);
 }
+
+#[test]
+fn relocated_helper_file_is_readable_via_file_and_config_script_data_are_carried() {
+    let helper = r#"module DigestHelper
+  SELF_DIGEST = File.read(__FILE__).bytesize
+end
+"#;
+    let run = emit_and_run::real_blog()
+        .write("app/helpers/digest_helper.rb", helper)
+        .write("config/board_usage.md", "# usage\n")
+        .write("script/docker-address-pools", "10.0.0.0/8\n")
+        .run_ruby(
+            r##"
+raise "helper digest failed" unless DigestHelper::SELF_DIGEST > 0
+raise "config md missing" unless File.read("config/board_usage.md").include?("usage")
+raise "script missing" unless File.read("script/docker-address-pools").include?("10.0.0.0/8")
+puts "file_and_data_carried passed"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("file_and_data_carried passed"), "{}", run.stdout);
+}

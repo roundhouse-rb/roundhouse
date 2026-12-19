@@ -132,7 +132,7 @@ fn observe(
         // Faithful lookup is essential: removing a local accessor here
         // could select an inherited reader of a different type and hide
         // a real post-analysis producer (e.g. the JSON writer).
-        crate::session::analyze_and_lower(&mut probe);
+        crate::analyze::without_sealing(|| crate::session::analyze_and_lower(&mut probe));
         observe_analyzed(&probe, selected, &source_ivars)
     });
     Inheritance::of(app, requested)

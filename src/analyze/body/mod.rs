@@ -6904,7 +6904,67 @@ fn push_union_variants(t: Ty, acc: &mut UnionAcc) {
 /// side). `Untyped` stays an arm: gradual absorption is unchanged
 /// (#617).
 pub(crate) fn join_ivar_slot(a: Ty, b: Ty) -> Ty {
+    if sealing_pending() {
+        return union_of(seal_pending(a), seal_pending(b));
+    }
     drop_pending_arms(union_of(a, b))
+}
+
+thread_local! {
+    // Not a process-wide flag: the tests analyze apps on parallel threads, and one app's seal reached another's.
+    static SEALING_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn with_sealed_pending<R>(f: impl FnOnce() -> R) -> R {
+    struct Unseal;
+    impl Drop for Unseal {
+        fn drop(&mut self) {
+            SEALING_PENDING.with(|s| s.set(false));
+        }
+    }
+    SEALING_PENDING.with(|s| s.set(true));
+    let _unseal = Unseal;
+    f()
+}
+
+pub(crate) fn sealing_pending() -> bool {
+    SEALING_PENDING.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    // Not sealed in the accessor-surface probe: it reads which accessors exist, not their types, and runs per concern.
+    static SEALING_SKIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn without_sealing<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SEALING_SKIPPED.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(SEALING_SKIPPED.with(|s| s.replace(true)));
+    f()
+}
+
+pub(crate) fn sealing_skipped() -> bool {
+    SEALING_SKIPPED.with(std::cell::Cell::get)
+}
+
+pub(crate) fn seal_pending(t: Ty) -> Ty {
+    match t {
+        Ty::Var { .. } => Ty::Untyped,
+        Ty::Hash { key, value } => Ty::Hash {
+            key: std::sync::Arc::new(seal_pending(std::sync::Arc::unwrap_or_clone(key))),
+            value: std::sync::Arc::new(seal_pending(std::sync::Arc::unwrap_or_clone(value))),
+        },
+        Ty::Array { elem } => Ty::Array { elem: std::sync::Arc::new(seal_pending(std::sync::Arc::unwrap_or_clone(elem))) },
+        Ty::Union { variants } => {
+            let variants: Vec<Ty> = variants.iter().cloned().map(seal_pending).collect();
+            variants.into_iter().reduce(union_of).unwrap_or(Ty::Untyped)
+        }
+        other => other,
+    }
 }
 
 /// Remove `Var` arms that sit beside a non-`Var` arm, in a union and

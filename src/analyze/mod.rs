@@ -30,6 +30,7 @@ pub(crate) mod assoc_pluck;
 mod enum_raw_input;
 pub(crate) use enum_raw_input::{generated_reads, raw_input_columns, roda_generated_reads};
 mod body;
+pub(crate) use body::without_sealing;
 pub(crate) use body::some_operands_take_it;
 mod class_configuration;
 mod data;
@@ -2190,6 +2191,49 @@ impl Analyzer {
                     TypingMode::ViewsAndTests,
                 )
             });
+        }
+        // Not sealed after the production loop alone: the view and test loops retype it unsealed and harvest the pending again.
+        let mut sealed_hints = self.capture_dirty_hints();
+        if !crate::analyze::body::sealing_skipped() {
+        crate::analyze::body::with_sealed_pending(|| {
+            let mut last_changed = usize::MAX;
+            for round in 0..FIXPOINT_CAP {
+                // Not a dirty frontier: the body surveys' kept reads track only the loops' own retypes.
+                let dirty: Option<crate::det::HashSet<ClassId>> = None;
+                sealed_hints = self.capture_dirty_hints();
+                crate::timings::phase(format_args!("sealed round {round}: typing passes"), || {
+                    self.run_typing_passes(
+                        app,
+                        &dynamic_render_ivars,
+                        &existing_view_names,
+                        &module_methods,
+                        &module_includes,
+                        &parent_link_by_name,
+                        TypingMode::Production { dirty: dirty.as_ref() },
+                    )
+                });
+                self.harvest_returns_to_registry(app, true);
+                // As the production loop: a return that flips between rounds is settled, or the loop runs to its cap.
+                self.settle_oscillations(&sealed_hints.sig);
+                let changed = self.inference_changed_classes(&sealed_hints.sig);
+                // Not on to the cap while the count holds: an app whose restamp never settled churns here too.
+                if changed == 0 || round > 0 && changed >= last_changed {
+                    break;
+                }
+                last_changed = changed;
+            }
+            crate::timings::phase("sealed: typing passes (views and tests)", || {
+                self.run_typing_passes(
+                    app,
+                    &dynamic_render_ivars,
+                    &existing_view_names,
+                    &module_methods,
+                    &module_includes,
+                    &parent_link_by_name,
+                    TypingMode::ViewsAndTests,
+                )
+            });
+        });
         }
         self.fixpoint_rounds = rounds;
         // Effects are a function of the converged typed trees, not of
@@ -6055,6 +6099,19 @@ impl Analyzer {
         self.settle.params(&mut self.inferred_params, &prev.params);
     }
 
+    fn inference_changed_classes(&self, prev: &InferenceSig) -> usize {
+        let params = usize::from(self.inferred_params != prev.params);
+        let gone = prev.instance.keys().filter(|id| !self.classes.contains_key(*id)).count();
+        let classes: Vec<(&ClassId, &ClassInfo)> = self.classes.iter().collect();
+        let changed = crate::par::map_chunked(&classes, |(id, cls)| {
+            prev.instance.get(*id) != Some(&cls.instance_methods) || prev.class_methods.get(*id) != Some(&cls.class_methods)
+        })
+        .into_iter()
+        .filter(|c| *c)
+        .count();
+        params + gone + changed
+    }
+
     fn inference_matches(&self, prev: &InferenceSig) -> bool {
         if self.classes.len() != prev.instance.len() || self.inferred_params != prev.params {
             return false;
@@ -6927,7 +6984,13 @@ impl Analyzer {
         }
     }
 
-    fn method_return_ty(&self, _class_id: &ClassId, method: &crate::dialect::MethodDef) -> Option<Ty> {
+    fn method_return_ty(&self, class_id: &ClassId, method: &crate::dialect::MethodDef) -> Option<Ty> {
+        let ret = self.method_return_ty_unsealed(class_id, method);
+        // Not the pending identity a later join drops: after the fixpoint no row will type it, so callers read Untyped.
+        if body::sealing_pending() { ret.map(body::seal_pending) } else { ret }
+    }
+
+    fn method_return_ty_unsealed(&self, _class_id: &ClassId, method: &crate::dialect::MethodDef) -> Option<Ty> {
         // A declared signature (ingest-expanded DSL, RBS, …) wins over
         // body harvest: `delegated_type`'s `def page; leafable if page?;
         // end` body types as the full polymorphic union, but the useful

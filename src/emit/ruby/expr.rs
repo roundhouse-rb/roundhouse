@@ -339,7 +339,10 @@ fn is_empty_branch(e: &Expr) -> bool {
 fn contains_assign(e: &Expr) -> bool {
     if matches!(
         &*e.node,
-        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. }
+        ExprNode::Assign { .. }
+            | ExprNode::OpAssign { .. }
+            | ExprNode::MultiAssign { .. }
+            | ExprNode::Let { .. }
     ) {
         return true;
     }
@@ -562,7 +565,11 @@ fn emit_node(n: &ExprNode) -> String {
             // `x ||= (y if c)`, every form below: bare, the modifier
             // guards the assignment.
             let rhs = emit_expr(value);
-            let rhs = if assigns_as_modifier_if(value) || is_word_bool_op(value) { format!("({rhs})") } else { rhs };
+            let rhs = if is_multi_seq(value) || assigns_as_modifier_if(value) || is_word_bool_op(value) {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
             // `ENV[k] ||= v`: spinel models ENV only as a call receiver,
             // and an op-assign target reads it as a value. Expand to the
             // read-then-write Ruby defines it as.
@@ -671,7 +678,11 @@ fn emit_node(n: &ExprNode) -> String {
         ExprNode::MultiAssign { targets, value } => {
             let lhs: Vec<String> = targets.iter().map(emit_lvalue).collect();
             let rhs = emit_expr(value);
-            let rhs = if is_word_bool_op(value) { format!("({rhs})") } else { rhs };
+            let rhs = if is_multi_seq(value) || assigns_as_modifier_if(value) || is_word_bool_op(value) {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
             if lhs.len() == 1 {
                 format!("{}, = {rhs}", lhs[0])
             } else {
@@ -976,7 +987,12 @@ fn emit_bool_op_operand(
         // as `a && (user = (find && user.active?))` — evaluating
         // `user.active?` before `user` is bound (nil crash), then
         // binding `user` to a boolean.
-        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } => {
+        ExprNode::Assign { .. }
+        | ExprNode::OpAssign { .. }
+        | ExprNode::Let { .. } => {
+            return format!("({s})");
+        }
+        ExprNode::Seq { exprs } if exprs.len() > 1 => {
             return format!("({s})");
         }
         // A command (`raise E`, `puts a, b`) or a method assignment
@@ -1317,6 +1333,7 @@ fn assigns_as_modifier_if(e: &Expr) -> bool {
 /// `(a\nb)` as one grouped expression answering `b`.
 fn is_multi_seq(e: &Expr) -> bool {
     matches!(&*e.node, ExprNode::Seq { exprs } if exprs.len() > 1)
+        || matches!(&*e.node, ExprNode::Let { .. })
 }
 
 fn recv_needs_parens(r: &Expr) -> bool {
@@ -1326,6 +1343,7 @@ fn recv_needs_parens(r: &Expr) -> bool {
     }
     match &*r.node {
         ExprNode::Seq { exprs } if exprs.len() > 1 => true,
+        ExprNode::Let { .. } => true,
         ExprNode::BoolOp { .. } | ExprNode::Range { .. } | ExprNode::RescueModifier { .. } => true,
         // `raise E.new(m).f` raises `E.new(m).f`: the call would bind inside the raise's argument.
         ExprNode::Raise { .. } | ExprNode::Return { .. } => true,
@@ -1374,42 +1392,74 @@ fn recv_needs_parens(r: &Expr) -> bool {
 /// `classify_add`/`_sub`/`_cmp` operator dispatch) where a future
 /// indifferent-access *effect/color* would be consulted in place of the
 /// raw type: the emit site stays put, only the predicate swaps.
-fn is_string_keyed_hash(recv: &Expr) -> bool {
-    match recv.ty.as_ref() {
-        Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
-        // Not left to the source's Symbol keys: every hash in a request's params is String-keyed at run time.
-        Some(Ty::Class { id, .. }) => id.0.as_str() == crate::analyze::PARAM_VALUE,
-        _ => false,
-    }
-}
-
-/// Is `recv` a request's params, the indifferent-access store? Either a
-/// params value (`ParamValue`) or the lowered controller's own `@params`,
-/// which is typed as a plain `Hash[String, untyped]` and is told apart
-/// from other hashes by being that ivar.
+/// Does `recv` carry a request-params indifferent-access hash?
+/// `@params`, `Roundhouse::ParamValue`, and `Hash[String, Roundhouse::ParamValue]`
+/// (`Current.controller.params`, `request.params`, `request.query_parameters`,
+/// `request.request_parameters`) hold String keys at run time while Rails lets
+/// callers index them with Symbols. A plain `Hash[String, _]` (such as a JSON
+/// column or a method parameter inferred from String-keyed call sites) is NOT
+/// indifferent — rewriting `h[:read] || h["read"]` to `h["read"] || h["read"]`
+/// breaks callers that pass Symbol-keyed Hashes.
 fn is_indifferent_params(recv: &Expr) -> bool {
+    let ty = recv.ty.as_ref().map(Ty::peel_nilable);
+    let is_param_ty = |t: Option<&Ty>| match t {
+        Some(Ty::Class { id, .. }) => {
+            id.0.as_str() == crate::analyze::PARAM_VALUE
+                || id.0.as_str() == "ActionController::Parameters"
+        }
+        Some(Ty::Hash { key, value }) => {
+            matches!(key.as_ref(), Ty::Str)
+                && matches!(value.as_ref().peel_nilable(), Ty::Class { id, .. } if id.0.as_str() == crate::analyze::PARAM_VALUE)
+        }
+        _ => false,
+    };
     match &*recv.node {
-        ExprNode::Ivar { name } if name.as_str() == "params" => true,
-        _ => matches!(recv.ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == crate::analyze::PARAM_VALUE),
+        ExprNode::Ivar { name } if name.as_str() == "params" => match ty {
+            None | Some(Ty::Untyped | Ty::Var { .. }) => true,
+            Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
+            other => is_param_ty(other),
+        },
+        // Unlowered controller `params` call (e.g. Futamura specialization) is
+        // Rails' native ActionController::Parameters and keeps symbol keys.
+        ExprNode::Send { recv: None, method, args, block: None, .. }
+            if method.as_str() == "params" && args.is_empty() => false,
+        _ => is_param_ty(ty),
     }
 }
 
-/// Coerce a key indexing a string-keyed hash: a symbol literal `:id` →
-/// `"id"`, an already-string key unchanged, and a dynamic key wrapped
-/// with `.to_s`. On params (`indifferent`) every dynamic key is wrapped:
-/// the key may hold a Symbol the static type does not show, and the store
-/// reads it by its String. On a plain `Hash[String, _]` only a key typed
-/// Symbol is, since the signature may sit over a hash that natively
-/// misses a Symbol key and an untyped key is then emitted as written.
+fn is_string_keyed_hash(recv: &Expr) -> bool {
+    is_indifferent_params(recv)
+}
+
+/// Coerce a key indexing an indifferent params hash: a symbol literal `:id` →
+/// `"id"`, an already-string or non-Symbol scalar literal/type unchanged, a
+/// Symbol-typed expression via `.to_s`, and an untyped dynamic key via
+/// `ActiveSupport.indifferent_key` so Symbols normalize to Strings while
+/// Integers and other key types stay intact.
 fn coerce_str_key(key: &Expr, indifferent: bool) -> String {
     match &*key.node {
         ExprNode::Lit { value: Literal::Sym { value } } => ruby_quoted(value.as_str()),
-        ExprNode::Lit { value: Literal::Str { .. } } => emit_expr(key),
-        _ if !indifferent && !matches!(key.ty, Some(Ty::Sym)) => emit_expr(key),
-        _ => {
+        ExprNode::Lit {
+            value:
+                Literal::Str { .. }
+                | Literal::Int { .. }
+                | Literal::Float { .. }
+                | Literal::Bool { .. }
+                | Literal::Nil,
+        } => emit_expr(key),
+        _ if matches!(key.ty, Some(Ty::Sym)) => {
             let k = emit_expr(key);
             if recv_needs_parens(key) { format!("({k}).to_s") } else { format!("{k}.to_s") }
         }
+        _ if !indifferent
+            || matches!(
+                key.ty,
+                Some(Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil)
+            ) =>
+        {
+            emit_arg(key)
+        }
+        _ => format!("ActiveSupport.indifferent_key({})", emit_arg(key)),
     }
 }
 
@@ -1431,13 +1481,18 @@ fn coerce_str_sym_key(key: &Expr) -> String {
 /// normalized here at the single emit chokepoint (covering the dynamic
 /// `h[x]` → `h[x.to_s]` case a literal-only pre-pass could not).
 fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<String> {
-    let recv_s = emit_expr(recv);
+    let recv_s = emit_postfix_recv(recv);
     let indifferent = is_indifferent_params(recv);
+    let param_value = matches!(
+        recv.ty.as_ref().map(Ty::peel_nilable),
+        Some(Ty::Class { id, .. }) if id.0.as_str() == crate::analyze::PARAM_VALUE
+    );
     match method {
         "[]" if args.len() == 1 => {
             let key = &args[0];
-            let param_value = matches!(recv.ty.as_ref(), Some(Ty::Class { id, .. })
-                if id.0.as_str() == crate::analyze::PARAM_VALUE);
+            if matches!(&*key.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs) {
+                return Some(format!("{recv_s}[{}]", emit_arg(key)));
+            }
             let string_key = matches!(&*key.node,
                 ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })
                 || key.ty.as_ref().is_some_and(Ty::is_stringish);
@@ -1448,13 +1503,23 @@ fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<Stri
             };
             Some(format!("{recv_s}[{key_s}]"))
         }
-        "[]=" if args.len() == 2 => Some(format!(
-            "{recv_s}[{}] = {}",
-            coerce_str_key(&args[0], indifferent),
-            emit_arg(&args[1])
-        )),
+        "[]=" if args.len() == 2 => {
+            let key_s = if matches!(&*args[0].node, ExprNode::Splat { .. } | ExprNode::ForwardArgs) {
+                emit_arg(&args[0])
+            } else {
+                coerce_str_key(&args[0], indifferent)
+            };
+            Some(format!("{recv_s}[{key_s}] = {}", emit_arg(&args[1])))
+        }
         "fetch" | "key?" | "has_key?" | "include?" | "delete" if !args.is_empty() => {
-            let mut parts = vec![coerce_str_sym_key(&args[0])];
+            let first = if matches!(&*args[0].node, ExprNode::Splat { .. }) {
+                emit_arg(&args[0])
+            } else if matches!(method, "key?" | "has_key?") || !param_value {
+                coerce_str_key(&args[0], indifferent)
+            } else {
+                coerce_str_sym_key(&args[0])
+            };
+            let mut parts = vec![first];
             parts.extend(args[1..].iter().map(emit_arg));
             Some(format!("{recv_s}.{method}({})", parts.join(", ")))
         }

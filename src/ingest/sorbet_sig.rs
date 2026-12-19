@@ -44,25 +44,60 @@ pub fn ingest_sorbet_declarations(
     HashMap<ClassId, HashMap<Symbol, Ty>>,
     HashMap<ClassId, crate::det::HashSet<Symbol>>,
 ) {
+    let read = ingest_sorbet_file(source);
+    (read.signatures, read.abstracts)
+}
+
+/// What one file declares with `sig`: [`ingest_sorbet_declarations`], and
+/// for each signature a load-time branch settled, the class whose body
+/// holds the branch. That signature holds only where the class reader
+/// admits the branch as a conditional definition of that class.
+#[derive(Default)]
+pub struct SorbetDeclarations {
+    pub signatures: HashMap<ClassId, HashMap<Symbol, Ty>>,
+    pub abstracts: HashMap<ClassId, crate::det::HashSet<Symbol>>,
+    pub from_branch: HashMap<(ClassId, Symbol), BranchSignature>,
+    /// Every method the file defines, with a signature or without.
+    pub defined: crate::det::HashSet<(ClassId, Symbol)>,
+}
+
+/// Where a signature a load-time branch settled comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchSignature {
+    /// The class whose body holds the branch.
+    pub holder: ClassId,
+    /// Settled by not every path through the branch defining the method:
+    /// it holds only while nothing else defines the method, which another
+    /// file may.
+    pub partial: bool,
+}
+
+pub fn ingest_sorbet_file(source: &[u8]) -> SorbetDeclarations {
     let result = super::prism::parse_silent(source);
     let node = result.node();
     let Some(program) = node.as_program_node() else {
-        return (HashMap::default(), HashMap::default());
+        return SorbetDeclarations::default();
     };
     let mut out: HashMap<ClassId, HashMap<Symbol, Ty>> = HashMap::default();
     let mut abstracts = HashMap::default();
     let mut sides = MethodSides::default();
-    walk(
-        &program.statements().body().iter().collect::<Vec<_>>(),
-        None,
-        false,
-        &HashMap::default(),
-        &HashMap::default(),
-        &mut out,
-        &mut abstracts,
-        &mut sides,
-        source,
-    );
+    let mut unsettled = Unsettled::default();
+    // A branch compares its signatures' spellings with those filed
+    // before it, so they are filed even where no caller collects them.
+    crate::rbs::filing_spellings(|| {
+        walk(
+            &program.statements().body().iter().collect::<Vec<_>>(),
+            None,
+            false,
+            &HashMap::default(),
+            &HashMap::default(),
+            &mut out,
+            &mut abstracts,
+            &mut sides,
+            &mut unsettled,
+            source,
+        )
+    });
     // The table holds one signature per (class, name), read by both the
     // instance and the singleton side. A class that defines `def
     // self.to_entity(record)` beside `def to_entity(lookup: nil)` has
@@ -81,7 +116,12 @@ pub fn ingest_sorbet_declarations(
             *ty = unnamed_relation_is_gradual(ty);
         }
     }
-    (out, abstracts)
+    let from_branch = unsettled
+        .from_branch
+        .into_iter()
+        .filter(|((owner, name), _)| out.get(owner).is_some_and(|methods| methods.contains_key(name)))
+        .collect();
+    SorbetDeclarations { signatures: out, abstracts, from_branch, defined: unsettled.defined }
 }
 
 /// A relation type that does not name its model, `ActiveRecord::Relation`
@@ -123,6 +163,51 @@ fn unnamed_relation_is_gradual(ty: &Ty) -> Ty {
 /// singleton)`.
 type MethodSides = HashMap<(ClassId, Symbol), (bool, bool)>;
 
+/// Methods the file has defined so far without a signature, or with
+/// signatures a load-time branch's arms disagree on, across every opening
+/// of their class: a later branch that not every path takes cannot type
+/// them. Also, for each signature a branch settled, the class whose body
+/// holds that branch.
+#[derive(Default)]
+struct Unsettled {
+    open: crate::det::HashSet<(ClassId, Symbol)>,
+    from_branch: HashMap<(ClassId, Symbol), BranchSignature>,
+    /// Every method defined so far.
+    defined: crate::det::HashSet<(ClassId, Symbol)>,
+}
+
+impl Unsettled {
+    fn contains(&self, key: &(ClassId, Symbol)) -> bool {
+        self.open.contains(key)
+    }
+
+    fn insert(&mut self, key: (ClassId, Symbol)) {
+        self.from_branch.remove(&key);
+        self.defined.insert(key.clone());
+        self.open.insert(key);
+    }
+
+    /// Settled by a signature outside any branch.
+    fn remove(&mut self, key: &(ClassId, Symbol)) {
+        self.from_branch.remove(key);
+        self.defined.insert(key.clone());
+        self.open.remove(key);
+    }
+
+    fn extend(&mut self, keys: impl IntoIterator<Item = (ClassId, Symbol)>) {
+        for key in keys {
+            self.insert(key);
+        }
+    }
+
+    /// Settled by the agreeing signatures of a branch in `holder`'s body.
+    fn settle_in_branch(&mut self, key: (ClassId, Symbol), holder: ClassId, partial: bool) {
+        self.open.remove(&key);
+        self.defined.insert(key.clone());
+        self.from_branch.insert(key, BranchSignature { holder, partial });
+    }
+}
+
 /// `in_singleton_class` is true while walking a `class << self` body.
 /// The methods there are the enclosing class's SINGLETON methods even
 /// though their `def` carries no receiver, which is the one thing a
@@ -137,6 +222,7 @@ fn walk(
     out: &mut HashMap<ClassId, HashMap<Symbol, Ty>>,
     abstracts: &mut HashMap<ClassId, crate::det::HashSet<Symbol>>,
     sides: &mut MethodSides,
+    unsettled: &mut Unsettled,
     source: &[u8],
 ) {
     let (scope, nesting_matches) = scope.map_or((None, true), |(name, matches)| (Some(name), matches));
@@ -169,7 +255,7 @@ fn walk(
                     // matter; an enclosing scope's aliases stay visible.
                     let inner = collect_type_aliases(&statements, aliases);
                     let inner_rbs = scoped_rbs_aliases(source, class.location(), &statements, rbs_aliases);
-                    walk(&statements, Some((&name, nesting_matches && class.constant_path().as_constant_read_node().is_some())), false, &inner, &inner_rbs, out, abstracts, sides, source);
+                    walk(&statements, Some((&name, nesting_matches && class.constant_path().as_constant_read_node().is_some())), false, &inner, &inner_rbs, out, abstracts, sides, unsettled, source);
                 }
             }
             pending = None;
@@ -182,7 +268,7 @@ fn walk(
                     let statements = body.body().iter().collect::<Vec<_>>();
                     let inner = collect_type_aliases(&statements, aliases);
                     let inner_rbs = scoped_rbs_aliases(source, module.location(), &statements, rbs_aliases);
-                    walk(&statements, Some((&name, nesting_matches && module.constant_path().as_constant_read_node().is_some())), false, &inner, &inner_rbs, out, abstracts, sides, source);
+                    walk(&statements, Some((&name, nesting_matches && module.constant_path().as_constant_read_node().is_some())), false, &inner, &inner_rbs, out, abstracts, sides, unsettled, source);
                 }
             }
             pending = None;
@@ -198,13 +284,111 @@ fn walk(
             if let Some(body) = singleton.body() {
                 if let Some(body) = body.as_statements_node() {
                     // The sidecar has no eigenclass lexical scope.
-                    walk(&body.body().iter().collect::<Vec<_>>(), scope.map(|name| (name, false)), true, aliases, rbs_aliases, out, abstracts, sides, source);
+                    walk(&body.body().iter().collect::<Vec<_>>(), scope.map(|name| (name, false)), true, aliases, rbs_aliases, out, abstracts, sides, unsettled, source);
                 }
             }
             pending = None;
             continue;
         }
-        if let Some(def) = statement.as_def_node() {
+        // `if defined?(Rails::Console)` declares nothing in the emitted
+        // app, so its `sig`s annotate nothing either.
+        if super::visibility::console_only_node(statement) {
+            pending = None;
+            continue;
+        }
+        // A class-body `if` / `unless` that Ruby evaluates while the class
+        // loads (`if Rails.env.development?`): each branch's `sig` annotates
+        // the `def` after it, as in the class body. Only one branch runs,
+        // so a method (of this class or of one a branch declares) is typed
+        // only when every branch that defines it, however deeply, gives it
+        // the same signature, spelled the same; otherwise it is inferred as
+        // before. Unless every branch defines it on every path through it,
+        // what came before also counts: a definition with another
+        // signature, or the same one spelled differently, or none. A branch
+        // the class reader refuses as a conditional definition (one with a
+        // `sig` that is more than an annotation, such as `sig(register!)` or
+        // an abstract one, or with a statement such as a bare `private`)
+        // types nothing.
+        if let (Some(class), Some((arms, exhaustive))) = (scope, branch_bodies(statement)) {
+            if super::visibility::conditional_definition(statement).is_none() {
+                let mut names = crate::det::HashSet::default();
+                for arm in &arms {
+                    defined_names(arm, class, false, &mut names);
+                }
+                for (owner, name) in names {
+                    crate::rbs::file_spellings(&owner, &name, Default::default(), nesting_matches);
+                    out.entry(owner.clone()).or_default().remove(&name);
+                    unsettled.insert((owner, name));
+                }
+                pending = None;
+                continue;
+            }
+            type Typed = Option<(Ty, crate::rbs::Spellings)>;
+            // The agreed signature, how many branches define the name, and
+            // how many define it on every path through them.
+            let mut agreed: HashMap<(ClassId, Symbol), (Typed, usize, usize)> = HashMap::default();
+            for arm in &arms {
+                let mut arm_out: HashMap<ClassId, HashMap<Symbol, Ty>> = HashMap::default();
+                // A branch with an abstract `sig` is refused, and what is
+                // abstract is the business of the files that are ingested.
+                let mut arm_abstracts = HashMap::default();
+                let ((), spellings) = crate::rbs::collect_spellings(|| {
+                    walk(arm, Some((class, nesting_matches)), in_singleton_class, aliases, rbs_aliases, &mut arm_out, &mut arm_abstracts, sides, &mut Unsettled::default(), source)
+                });
+                let mut defined = crate::det::HashSet::default();
+                defined_names(arm, class, false, &mut defined);
+                let mut guaranteed = crate::det::HashSet::default();
+                defined_names(arm, class, true, &mut guaranteed);
+                for (other, methods) in &arm_out {
+                    defined.extend(methods.keys().map(|name| (other.clone(), name.clone())));
+                }
+                let redefined = redefined_unannotated(arm, class);
+                for key in defined {
+                    let ty = arm_out.get(&key.0).and_then(|methods| methods.get(&key.1)).cloned().filter(|_| !redefined.contains(&key));
+                    let spelled = spellings.get(&key.0).and_then(|methods| methods.get(&key.1)).cloned().unwrap_or_default();
+                    // A class written two ways in one signature (an empty
+                    // spelling) cannot show two signatures name the same classes.
+                    let typed: Typed = ty.filter(|_| !crate::rbs::ambiguous(&spelled)).map(|ty| (ty, spelled));
+                    let sure = usize::from(guaranteed.contains(&key));
+                    let entry = match agreed.get(&key) {
+                        None => (typed, 1, sure),
+                        Some((Some(seen), n, m)) if typed.as_ref() == Some(seen) => (typed, n + 1, m + sure),
+                        Some((_, n, m)) => (None, n + 1, m + sure),
+                    };
+                    agreed.insert(key, entry);
+                }
+            }
+            for ((owner, name), (typed, _, arms_replacing)) in agreed {
+                let key = (owner.clone(), name.clone());
+                let methods = out.entry(owner.clone()).or_default();
+                let replaces_all = exhaustive && arms_replacing == arms.len();
+                let typed = typed.filter(|(ty, spelled)| {
+                    replaces_all
+                        || (!unsettled.contains(&key)
+                            && methods.get(&name).is_none_or(|earlier| {
+                                earlier == ty && crate::rbs::spelled_as_filed(&owner, &name, spelled)
+                            }))
+                });
+                match typed {
+                    Some((ty, spelled)) => {
+                        let matches = spelled.values().next().map_or(nesting_matches, |(_, m)| *m);
+                        crate::rbs::file_spellings(&owner, &name, spelled, matches);
+                        methods.insert(name, ty);
+                        unsettled.settle_in_branch(key, ClassId(Symbol::new(class)), !replaces_all);
+                    }
+                    None => {
+                        crate::rbs::file_spellings(&owner, &name, Default::default(), nesting_matches);
+                        methods.remove(&name);
+                        unsettled.insert(key);
+                    }
+                }
+            }
+            pending = None;
+            continue;
+        }
+        // `def`, or one handed to `private` and the like, as the class
+        // reader admits it: the `sig` above annotates it either way.
+        if let Some(def) = super::visibility::definition(statement) {
             if let Some(scope) = scope {
                 // A replacement without an accepted signature owns no spellings.
                 crate::rbs::file_spellings(&ClassId(Symbol::new(scope)), &Symbol::new(constant_id_str(&def.name())), Default::default(), nesting_matches);
@@ -217,6 +401,15 @@ fn walk(
                     entry.0 = true;
                 }
             }
+            if let Some(scope) = scope {
+                let key = (ClassId(Symbol::new(scope)), Symbol::new(constant_id_str(&def.name())));
+                // Replaced: until a signature below is read for this
+                // definition, the earlier one's type no longer holds.
+                if let Some(methods) = out.get_mut(&key.0) {
+                    methods.remove(&key.1);
+                }
+                unsettled.insert(key);
+            }
             if let (Some(sig), Some(scope)) = (pending.take(), scope) {
                 if !in_singleton_class && def.receiver().is_none() && sig_is_abstract(&statements[sig]) {
                     abstracts
@@ -228,6 +421,7 @@ fn walk(
                 if let Some(ty) = ty {
                     let name = Symbol::new(constant_id_str(&def.name()));
                     crate::rbs::file_spellings(&ClassId(Symbol::new(scope)), &name, spelled, nesting_matches);
+                    unsettled.remove(&(ClassId(Symbol::new(scope)), name.clone()));
                     out.entry(ClassId(Symbol::new(scope))).or_default().insert(name, ty);
                 }
             }
@@ -236,16 +430,162 @@ fn walk(
                 if let Some(ty) = ty {
                     let name = Symbol::new(constant_id_str(&def.name()));
                     crate::rbs::file_spellings(&ClassId(Symbol::new(scope)), &name, spelled, nesting_matches);
+                    unsettled.remove(&(ClassId(Symbol::new(scope)), name.clone()));
                     out.entry(ClassId(Symbol::new(scope))).or_default().insert(name, ty);
                 }
             }
             continue;
+        }
+        // `private def value`, `attr_reader :value`: defined, with no
+        // signature the reader takes.
+        if let (Some(scope), Some(_)) = (scope, statement.as_call_node()) {
+            let mut names = crate::det::HashSet::default();
+            defined_names(std::slice::from_ref(statement), scope, false, &mut names);
+            for key in &names {
+                if let Some(methods) = out.get_mut(&key.0) {
+                    methods.remove(&key.1);
+                }
+                // An accessor defines a method on the side this body is for.
+                let entry = sides.entry(key.clone()).or_default();
+                if in_singleton_class {
+                    entry.1 = true;
+                } else {
+                    entry.0 = true;
+                }
+            }
+            unsettled.extend(names);
         }
         pending = match statement.as_call_node() {
             Some(call) if is_sig_call(&call) => Some(index),
             _ => None,
         };
     }
+}
+
+/// Every method `statements` define, as `(owner, name)`: a `def` (also
+/// one handed to `private` and the like), an accessor, and what a nested
+/// class, module, `class << self` or branch defines. A branch's typing
+/// agreement counts them all, so a name one branch defines without a
+/// `sig` falls back to inference. With `every_path`, only what is defined
+/// whichever way the nested branches go: what every branch of one with an
+/// `else` defines.
+fn defined_names(statements: &[Node<'_>], scope: &str, every_path: bool, out: &mut crate::det::HashSet<(ClassId, Symbol)>) {
+    let owner = || ClassId(Symbol::new(scope));
+    for statement in statements {
+        if let Some(def) = statement.as_def_node() {
+            out.insert((owner(), Symbol::new(constant_id_str(&def.name()))));
+        } else if let Some(class) = statement.as_class_node() {
+            let name = qualify(Some(scope), &constant_path_name(&class.constant_path()));
+            if let Some(body) = class.body().and_then(|b| b.as_statements_node()) {
+                defined_names(&body.body().iter().collect::<Vec<_>>(), &name, every_path, out);
+            }
+        } else if let Some(module) = statement.as_module_node() {
+            let name = qualify(Some(scope), &constant_path_name(&module.constant_path()));
+            if let Some(body) = module.body().and_then(|b| b.as_statements_node()) {
+                defined_names(&body.body().iter().collect::<Vec<_>>(), &name, every_path, out);
+            }
+        } else if let Some(singleton) = statement.as_singleton_class_node() {
+            if let Some(body) = singleton.body().and_then(|b| b.as_statements_node()) {
+                defined_names(&body.body().iter().collect::<Vec<_>>(), scope, every_path, out);
+            }
+        } else if let Some((arms, exhaustive)) =
+            branch_bodies(statement).filter(|_| !super::visibility::console_only_node(statement))
+        {
+            if !every_path {
+                for arm in &arms {
+                    defined_names(arm, scope, false, out);
+                }
+            } else if exhaustive {
+                let mut common: Option<crate::det::HashSet<(ClassId, Symbol)>> = None;
+                for arm in &arms {
+                    let mut mine = crate::det::HashSet::default();
+                    defined_names(arm, scope, true, &mut mine);
+                    common = Some(match common {
+                        None => mine,
+                        Some(common) => common.intersection(&mine).cloned().collect(),
+                    });
+                }
+                out.extend(common.unwrap_or_default());
+            }
+        } else if let Some(call) = statement.as_call_node() {
+            let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+            let (reader, writer) = match constant_id_str(&call.name()) {
+                "attr_reader" => (true, false),
+                "attr_writer" => (false, true),
+                "attr_accessor" => (true, true),
+                _ => (false, false),
+            };
+            for arg in &args {
+                if arg.as_def_node().is_some() {
+                    defined_names(std::slice::from_ref(arg), scope, every_path, out);
+                } else if let Some(name) = (reader || writer).then(|| super::util::symbol_or_string_value(arg)).flatten() {
+                    if reader {
+                        out.insert((owner(), Symbol::new(&name)));
+                    }
+                    if writer {
+                        out.insert((owner(), Symbol::new(&format!("{name}="))));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The branches of a class-body `if` / `unless` with an `end` (not a
+/// modifier, nor a ternary), each as its statements: `if`, each `elsif`,
+/// then `else`; and whether there is an `else`, so one of them runs.
+fn branch_bodies<'pr>(node: &Node<'pr>) -> Option<(Vec<Vec<Node<'pr>>>, bool)> {
+    let body = |statements: Option<ruby_prism::StatementsNode<'pr>>| -> Vec<Node<'pr>> {
+        statements.map(|s| s.body().iter().collect()).unwrap_or_default()
+    };
+    let mut arms = Vec::new();
+    let mut exhaustive = false;
+    if let Some(branch) = node.as_if_node() {
+        branch.if_keyword_loc()?;
+        branch.end_keyword_loc()?;
+        arms.push(body(branch.statements()));
+        let mut next = branch.subsequent();
+        while let Some(sub) = next {
+            if let Some(elsif) = sub.as_if_node() {
+                arms.push(body(elsif.statements()));
+                next = elsif.subsequent();
+            } else {
+                arms.push(body(sub.as_else_node()?.statements()));
+                exhaustive = true;
+                next = None;
+            }
+        }
+    } else if let Some(branch) = node.as_unless_node() {
+        branch.end_keyword_loc()?;
+        arms.push(body(branch.statements()));
+        if let Some(other) = branch.else_clause() {
+            arms.push(body(other.statements()));
+            exhaustive = true;
+        }
+    } else {
+        return None;
+    }
+    Some((arms, exhaustive))
+}
+
+/// The methods a branch defines more than once, not each time as a `def`
+/// right after its `sig`: the signature the reader kept may belong to a
+/// definition a later one replaced.
+fn redefined_unannotated(statements: &[Node<'_>], scope: &str) -> crate::det::HashSet<(ClassId, Symbol)> {
+    let mut seen: HashMap<(ClassId, Symbol), (usize, bool)> = HashMap::default();
+    for (index, statement) in statements.iter().enumerate() {
+        let mut names = crate::det::HashSet::default();
+        defined_names(std::slice::from_ref(statement), scope, false, &mut names);
+        let annotated = super::visibility::definition(statement).is_some()
+            && index > 0
+            && statements[index - 1].as_call_node().is_some_and(|call| is_sig_call(&call));
+        for key in names {
+            let entry = seen.entry(key).or_insert((0, true));
+            entry.0 += 1;
+            entry.1 &= annotated;
+        }
+    }
+    seen.into_iter().filter(|(_, (count, annotated))| *count > 1 && !annotated).map(|(key, _)| key).collect()
 }
 
 /// `T::Struct` / `T::ImmutableStruct` — sorbet-runtime's typed value
@@ -396,7 +736,7 @@ pub(super) fn symbol_name(node: &Node<'_>) -> Option<String> {
 }
 
 /// Does the `sig` chain carry the `abstract` modifier?
-fn sig_is_abstract(sig: &Node<'_>) -> bool {
+pub(super) fn sig_is_abstract(sig: &Node<'_>) -> bool {
     let Some(call) = sig.as_call_node() else { return false };
     let Some(block) = call.block() else { return false };
     let Some(block) = block.as_block_node() else { return false };
@@ -653,6 +993,16 @@ pub(super) fn collect_type_aliases(
 /// cannot spell, so it stays unread. `T.attached_class` needs no such
 /// test — it MEANS "an instance of the attached class" and sorbet only
 /// admits it where that is what it is.
+/// Notes how a class constant in a signature is written, `::` included,
+/// for [`crate::rbs::note_spelling`].
+fn note_written(node: &Node<'_>) {
+    fn rooted(node: &Node<'_>) -> bool {
+        node.as_constant_path_node().is_some_and(|p| p.parent().is_none_or(|parent| rooted(&parent)))
+    }
+    let name = constant_path_name(node);
+    crate::rbs::note_spelling(&name, format!("{}{name}", if rooted(node) { "::" } else { "" }));
+}
+
 pub(super) fn sorbet_ty(
     node: &Node<'_>,
     self_is_instance: bool,
@@ -663,15 +1013,12 @@ pub(super) fn sorbet_ty(
         if let Some(ty) = aliases.get(name) {
             return Some(ty.clone());
         }
-        crate::rbs::note_spelling(name, name.to_string());
+        note_written(node);
         return Some(named_ty(name));
     }
     if let Some(path) = node.as_constant_path_node() {
         let name = constant_path_name(node);
-        fn rooted(node: &Node<'_>) -> bool {
-            node.as_constant_path_node().is_some_and(|p| p.parent().is_none_or(|parent| rooted(&parent)))
-        }
-        crate::rbs::note_spelling(&name, format!("{}{name}", if rooted(node) { "::" } else { "" }));
+        note_written(node);
         // `T::Boolean` is a type of its own; every other `T::…`
         // constant in a signature position is a container handled
         // below or something this grammar does not read.
@@ -738,6 +1085,7 @@ pub(super) fn sorbet_ty(
             // parameter this grammar cannot read is `untyped`, not a
             // reason to lose the class.
             if !container.is_empty() && !container.starts_with("T::") {
+                note_written(&receiver);
                 let args = index
                     .arguments()?
                     .arguments()
@@ -774,6 +1122,9 @@ pub(super) fn sorbet_ty(
             "class_of" => {
                 let argument = index.arguments()?.arguments().iter().next()?;
                 let id = constant_path_name(&argument);
+                if !id.is_empty() {
+                    note_written(&argument);
+                }
                 (!id.is_empty()).then(|| Ty::Class { id: ClassId(Symbol::new(&id)), args: Vec::new().into() })
             }
             // What `raise` returns: no value.

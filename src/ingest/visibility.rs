@@ -73,7 +73,7 @@ pub(super) fn conditional_definition<'pr>(node: &Node<'pr>) -> Option<(bool, Vec
         return None;
     }
     let body = |statements: Option<ruby_prism::StatementsNode<'pr>>| -> Vec<Node<'pr>> {
-        statements.map(|s| flatten_statements(s.as_node())).unwrap_or_default()
+        without_sigs(statements.map(|s| flatten_statements(s.as_node())).unwrap_or_default())
     };
     let mut arms = Vec::new();
     let negated;
@@ -120,6 +120,37 @@ pub(super) fn conditional_definition<'pr>(node: &Node<'pr>) -> Option<(bool, Vec
     (defines && only_defs).then_some((negated, arms))
 }
 
+/// A branch's statements without the Sorbet `sig { ... }` that annotates
+/// the definition right after it: a type annotation, which the signature
+/// reader pairs with that definition (`sorbet_sig`), not a statement the
+/// branch runs for the class, as a `sig` beside a `def` in the class body is
+/// not (`if Rails.env.development?` / `sig { void }` / `def before_template`).
+/// A `sig` followed by anything else stays, and keeps the branch refused,
+/// as does one that is more than an annotation (`annotation_sig`).
+fn without_sigs(stmts: Vec<Node<'_>>) -> Vec<Node<'_>> {
+    let annotates = |at: usize| {
+        stmts[at].as_call_node().is_some_and(|call| annotation_sig(&call))
+            && stmts.get(at + 1).is_some_and(|next| definition(next).is_some())
+    };
+    let keep: Vec<bool> = (0..stmts.len()).map(|at| !annotates(at)).collect();
+    stmts.into_iter().zip(keep).filter_map(|(stmt, keep)| keep.then_some(stmt)).collect()
+}
+
+/// A `sig` that only annotates the definition after it: `sig { ... }`, or
+/// `sig(:final) { ... }`. Any other argument is a call the branch makes
+/// (`sig(register!) { void }`). An `abstract` one marks its `def` as a
+/// declaration with no body to run, which a branch taken here would define
+/// as an implementation.
+fn annotation_sig(call: &ruby_prism::CallNode<'_>) -> bool {
+    let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+    let plain = match args.as_slice() {
+        [] => true,
+        [only] => only.as_symbol_node().is_some() && super::util::symbol_value(only).as_deref() == Some("final"),
+        _ => false,
+    };
+    super::sorbet_sig::is_sig_call(call) && plain && !super::sorbet_sig::sig_is_abstract(&call.as_node())
+}
+
 /// A [`conditional_definition`] whose branches only load: each statement an
 /// `include` of a constant, a `require` of a string, or a nested conditional
 /// of the same kind (#2282). It defines nothing itself.
@@ -141,7 +172,7 @@ fn refused_conditional_definition<'pr>(node: &Node<'pr>) -> Option<(Node<'pr>, &
     }
     let mut arms: Vec<Vec<Node<'pr>>> = Vec::new();
     let body = |statements: Option<ruby_prism::StatementsNode<'pr>>| -> Vec<Node<'pr>> {
-        statements.map(|s| flatten_statements(s.as_node())).unwrap_or_default()
+        without_sigs(statements.map(|s| flatten_statements(s.as_node())).unwrap_or_default())
     };
     if let Some(branch) = node.as_if_node() {
         branch.if_keyword_loc()?;

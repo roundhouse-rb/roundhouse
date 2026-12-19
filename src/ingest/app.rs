@@ -3639,6 +3639,16 @@ end
     // dropped whole and the method is inferred as before.
     let external_methods: HashSet<_> = app.rbs_signatures.iter()
         .flat_map(|(owner, methods)| methods.keys().map(move |name| (owner.clone(), name.clone()))).collect();
+    // A `sig` in a class-body branch annotates only where the class was
+    // read with its load-time conditionals, from this very file: a model
+    // refuses them, and a refused file holds no class at all, though
+    // another file may open the class.
+    let admits_branches: HashSet<crate::ident::ClassId> = app.library_classes.iter()
+        .filter(|class| !class.conditional_definitions.is_empty())
+        .map(|class| class.name.clone())
+        .collect();
+    let read_files: HashSet<String> = app.library_class_files.iter().map(|(path, _)| path.clone()).collect();
+    let mut reads = Vec::new();
     for root in ["app", "lib"] {
         let tree = dir.join(root);
         if !vfs.is_dir(&tree) {
@@ -3647,26 +3657,46 @@ end
         let Ok(entries) = read_rb_files(vfs, &tree) else { continue };
         for entry in entries {
             let Ok(source) = vfs.read(&entry) else { continue };
-            let ((signatures, abstracts), spellings) =
-                crate::rbs::collect_spellings(|| super::sorbet_sig::ingest_sorbet_declarations(&source));
-            drop_abstract_stubs(&mut app, &abstracts);
-            for (class_id, methods) in &signatures {
-                let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
-                for (name, ty) in methods {
-                    declared.entry(name.clone()).or_insert_with(|| ty.clone());
+            let (read, spellings) =
+                crate::rbs::collect_spellings(|| super::sorbet_sig::ingest_sorbet_file(&source));
+            reads.push((entry.display().to_string(), read, spellings));
+        }
+    }
+    // How many files define each method: a branch that not every path
+    // through defines it leaves another file's definition in place.
+    let mut defining: HashMap<(crate::ident::ClassId, crate::ident::Symbol), usize> = HashMap::default();
+    for (_, read, _) in &reads {
+        for key in &read.defined {
+            *defining.entry(key.clone()).or_default() += 1;
+        }
+    }
+    for (path, read, spellings) in reads {
+        let super::sorbet_sig::SorbetDeclarations { mut signatures, abstracts, from_branch, .. } = read;
+        for ((owner, name), branch) in &from_branch {
+            let shared = branch.partial && defining.get(&(owner.clone(), name.clone())).is_some_and(|files| *files > 1);
+            if shared || !admits_branches.contains(&branch.holder) || !read_files.contains(&path) {
+                if let Some(methods) = signatures.get_mut(owner) {
+                    methods.remove(name);
                 }
             }
-            // Provenance follows definitions, even when the shared signature
-            // table keeps an earlier seed. Sidecars and façades still win.
-            for (class_id, methods) in spellings {
-                for (name, mut spelled) in methods {
-                    if external_methods.contains(&(class_id.clone(), name.clone())) { continue; }
-                    let current = signatures.get(&class_id).and_then(|m| m.get(&name));
-                    let selected = app.rbs_signatures.get(&class_id).and_then(|m| m.get(&name));
-                    if selected.is_none() { continue; }
-                    if current != selected { spelled.clear(); }
-                    app.rbs_spellings.entry(class_id.clone()).or_default().insert(name, spelled);
-                }
+        }
+        drop_abstract_stubs(&mut app, &abstracts);
+        for (class_id, methods) in &signatures {
+            let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
+            for (name, ty) in methods {
+                declared.entry(name.clone()).or_insert_with(|| ty.clone());
+            }
+        }
+        // Provenance follows definitions, even when the shared signature
+        // table keeps an earlier seed. Sidecars and façades still win.
+        for (class_id, methods) in spellings {
+            for (name, mut spelled) in methods {
+                if external_methods.contains(&(class_id.clone(), name.clone())) { continue; }
+                let current = signatures.get(&class_id).and_then(|m| m.get(&name));
+                let selected = app.rbs_signatures.get(&class_id).and_then(|m| m.get(&name));
+                if selected.is_none() { continue; }
+                if current != selected { spelled.clear(); }
+                app.rbs_spellings.entry(class_id.clone()).or_default().insert(name, spelled);
             }
         }
     }

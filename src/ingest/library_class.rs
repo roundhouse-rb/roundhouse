@@ -667,10 +667,9 @@ fn ingest_library_classes_impl(
             out.extend(model_value_classes(&ClassId(Symbol::from(nested_in.unwrap_or_default())), &class, file));
         }
     }
-    for (scope, class) in find_all_classes_with_nesting(&root)
+    for (scope, nesting, class) in find_all_classes_with_nesting(&root)
         .into_iter()
         .filter(|(scope, nesting, class)| walked(scope, nesting, class_name_path(class)))
-        .map(|(scope, _, class)| (scope, class))
     {
         let outer = is_outer(&scope, &class);
         let values = match outer {
@@ -687,8 +686,11 @@ fn ingest_library_classes_impl(
         let (mut lc, struct_base) = match outer {
             true => (None, None),
             false => {
-                let (lc, base) = library_class_and_struct_base(&class, &scope, file)
+                let (mut lc, base) = library_class_and_struct_base(&class, &scope, file)
                     .map_err(|err| super::error_site::at(err, &class.as_node()))?;
+                if let Some(path) = class_name_path(&class) {
+                    root_shadowed_constants(&mut lc, &scope, &path, &nesting);
+                }
                 (Some(lc), base)
             }
         };
@@ -712,10 +714,9 @@ fn ingest_library_classes_impl(
         out.extend(made.into_iter().map(|(_, c)| c));
         out.extend(values);
     }
-    for (scope, module) in find_all_modules_with_nesting(&root)
+    for (scope, nesting, module) in find_all_modules_with_nesting(&root)
         .into_iter()
         .filter(|(scope, nesting, module)| walked(scope, nesting, module_name_path(module)))
-        .map(|(scope, _, module)| (scope, module))
     {
         // A nested `ClassMethods` is not a namespace of its own — it's
         // ActiveSupport::Concern's class-side carrier, already folded
@@ -728,6 +729,9 @@ fn ingest_library_classes_impl(
         }
         let mut lc = library_class_from_module_node_with_scope(&module, &scope, file)
             .map_err(|err| super::error_site::at(err, &module.as_node()))?;
+        if let Some(path) = module_name_path(&module) {
+            root_shadowed_constants(&mut lc, &scope, &path, &nesting);
+        }
         let owner = lc.name.clone();
         let structs = struct_constant_classes(&owner, &module.body(), file)?;
         lc.constants.retain(|(name, _)| !structs.iter().any(|(s, _)| s == name));
@@ -3184,6 +3188,46 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
         class.class_ivar_initializers.extend(body.class_initializers);
     }
     Ok(base.into_iter().chain([class]).collect())
+}
+
+/// A bare constant of a module or class written compact (`module Jquery::Rails` around `module Cdn`) is looked up
+/// outside the namespaces its own name goes through: the source is lexically inside `Jquery::Rails`, not `Jquery`,
+/// so `Rails.env` in it is `::Rails.env`. The emitted file nests every segment (`module Jquery; module Rails; …`),
+/// which opens `Jquery` and finds `Jquery::Rails` first. Rooted here, each such reference keeps its meaning. A
+/// namespace the source opened itself (`module Jquery; module Rails`) is not one it is shadowed by.
+fn root_shadowed_constants(lc: &mut LibraryClass, scope: &[String], path: &[String], nesting: &[String]) {
+    let full: Vec<&String> = scope.iter().chain(path).collect();
+    let mut opened: Vec<String> = nesting.to_vec();
+    opened.push(full.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"));
+    let shadowed: crate::det::HashSet<Symbol> = (1..full.len())
+        .filter(|&i| !opened.contains(&full[..i].iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")))
+        .map(|i| Symbol::from(full[i].as_str()))
+        .collect();
+    if shadowed.is_empty() {
+        return;
+    }
+    fn root(e: &mut Expr, shadowed: &crate::det::HashSet<Symbol>) {
+        e.node.for_each_child_mut(&mut |child| root(child, shadowed));
+        if let ExprNode::Const { path } = &mut *e.node
+            && path.first().is_some_and(|first| shadowed.contains(first))
+        {
+            path.insert(0, Symbol::from(""));
+        }
+    }
+    for method in &mut lc.methods {
+        root(&mut method.body, &shadowed);
+        for param in &mut method.params {
+            if let Some(default) = &mut param.default {
+                root(default, &shadowed);
+            }
+        }
+    }
+    for (_, value) in &mut lc.constants {
+        root(value, &shadowed);
+    }
+    for e in lc.class_ivar_initializers.iter_mut().chain(lc.unknown_calls.iter_mut()) {
+        root(e, &shadowed);
+    }
 }
 
 /// Same as `library_class_from_node` but for module-as-namespace

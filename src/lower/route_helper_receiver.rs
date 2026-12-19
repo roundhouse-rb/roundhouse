@@ -113,10 +113,18 @@ pub(crate) fn qualify(
     id_segments: &HashMap<String, Vec<bool>>,
 ) -> Expr {
     crate::lower::controller_to_library::util::map_expr(body, &|e: &Expr| {
-        let ExprNode::Send { recv: None, method, args, block, parenthesized } = &*e.node else {
+        let ExprNode::Send { recv, method, args, block, parenthesized } = &*e.node else {
             return None;
         };
-        if !answered.contains(&*method) || shadowed.contains(&*method) {
+        let already_route_helpers = matches!(
+            recv.as_ref().map(|r| &*r.node),
+            Some(ExprNode::Const { path }) if matches!(path.as_slice(), [c] if c.as_str() == "RouteHelpers")
+        );
+        if recv.is_none() {
+            if !answered.contains(&*method) || shadowed.contains(&*method) {
+                return None;
+            }
+        } else if !already_route_helpers {
             return None;
         }
         // `params: h` and an erased `**h` are the query string, which
@@ -124,12 +132,16 @@ pub(crate) fn qualify(
         // through `RouteHelpers.query_suffix`, as controllers and
         // tests already do (`route_helper_query_splat_index`).
         // Without it a concern's `shop_checkout_path(shop, token,
-        // params: h)` reached the helper as a third positional.
+        // params: h)` or a view's `link_to "Cancel", admin_connectors_path(h)`
+        // reached the helper as an extra positional argument.
         let splat_at = crate::lower::controller_to_library::rewrites::route_helper_query_splat_index(
             method.as_str(),
             args,
             id_segments,
         );
+        if already_route_helpers && splat_at.is_none() {
+            return None;
+        }
         let kept = &args[..splat_at.unwrap_or(args.len())];
         let call = Expr::new(
             e.span,

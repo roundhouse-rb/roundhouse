@@ -5162,6 +5162,13 @@ module ActiveRecord
         format_order_hash(p)
       elsif p.is_a?(Arel::Nodes::Node) || p.is_a?(Arel::Attribute)
         p.to_s
+      elsif p.is_a?(Symbol)
+        name = sql_ident(p)
+        if !name.include?(".") && from_names_table? && @model.schema_columns.include?(name.to_sym)
+          "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(name)}"
+        else
+          order_string(p.to_s)
+        end
       else
         order_string(p.to_s)
       end

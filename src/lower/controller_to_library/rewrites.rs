@@ -4082,8 +4082,12 @@ fn rewrite_expect(
 ) -> Expr {
     if args.len() == 1 {
         let arg = &args[0];
-        // Single-symbol form → @params[:sym].to_i
-        if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node {
+        // Single-symbol ID form (`params.expect(:id)`, `params.expect(:article_id)`) → @params[:sym].to_i.
+        // Non-ID scalars (`params.expect(:board)`, `params.expect(:archived_at)`) stay `@params.expect(:sym)`
+        // so they preserve String values and raise ParameterMissing when absent.
+        if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node
+            && (value.as_str() == "id" || value.as_str().ends_with("_id"))
+        {
             return params_index_to_i(value, span);
         }
         // Single-keyword-hash form → @params.require(:k).permit(:f1, :f2, ...)
@@ -4231,7 +4235,7 @@ fn single_resource_hash(entries: &[(Expr, Expr)]) -> Option<(Symbol, Vec<Symbol>
         _ => return None,
     };
     let fields = match &*v.node {
-        ExprNode::Array { elements, .. } => {
+        ExprNode::Array { elements, .. } if !elements.is_empty() => {
             let mut out = Vec::with_capacity(elements.len());
             for el in elements {
                 match &*el.node {

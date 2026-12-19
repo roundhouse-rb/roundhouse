@@ -139,5 +139,135 @@ module ActiveRecord
       return to_a.select(&block) if block && specs.empty?
       rh_shared_select(*specs)
     end
+
+    # Dynamic association joins (`joins(:card)`, `joins(card: :column)`,
+    # `left_outer_joins([:column, { card: :board }])`) when the receiver's
+    # model was not statically visible to `lower::scope_chain` (for example,
+    # a relation returned by a helper method). Resolves via `Model._join_tail`
+    # when present and falls back to `reflect_on_association` + target class
+    # metadata so nested Hashes and Arrays compose hop by hop.
+    def joins_specs!(method, specs)
+      raise ArgumentError, "The method .#{method}() must contain arguments." if specs.empty?
+      kind = method == "joins" ? "INNER JOIN" : "LEFT OUTER JOIN"
+      specs.each do |spec|
+        if spec.is_a?(String)
+          joins!(spec)
+        else
+          frags = rh_resolve_join_spec(@model, spec, kind)
+          if frags
+            frags.each { |frag| joins!(frag) }
+          else
+            joins!(spec)
+          end
+        end
+      end
+      self
+    end
+
+    private
+
+    def rh_resolve_join_spec(from_model, spec, kind)
+      case spec
+      when String
+        [spec]
+      when Symbol
+        frags, _next = rh_resolve_single_join(from_model, spec, kind)
+        frags
+      when Array
+        out = []
+        spec.each do |item|
+          part = rh_resolve_join_spec(from_model, item, kind)
+          return nil if part.nil?
+          out.concat(part)
+        end
+        out
+      when Hash
+        out = []
+        spec.each do |assoc, nested|
+          head, next_model = rh_resolve_single_join(from_model, assoc, kind)
+          return nil if head.nil? || next_model.nil?
+          out.concat(head)
+          tail = rh_resolve_join_spec(next_model, nested, kind)
+          return nil if tail.nil?
+          out.concat(tail)
+        end
+        out
+      end
+    end
+
+    def rh_resolve_single_join(from_model, assoc, kind)
+      return [nil, nil] if from_model.nil?
+      sym = assoc.to_sym
+      target = from_model._association_target_class(sym)
+      if from_model.respond_to?(:_join_tail)
+        tail = from_model._join_tail(sym)
+        unless tail.nil?
+          rendered = kind == "INNER JOIN" ? "#{kind} #{tail}" : "#{kind} #{tail.gsub(" INNER JOIN ", " #{kind} ")}"
+          return [[rendered], target]
+        end
+      end
+      refl = from_model.reflect_on_association(sym)
+      return [nil, nil] if refl.nil? || refl.polymorphic? || target.nil?
+      from_table = from_model.table_name
+      to_table = target.table_name
+      fk = refl.foreign_key
+      return [nil, nil] if fk.nil? || fk.empty?
+      frag = case refl.macro
+             when :belongs_to
+               "#{kind} #{to_table} ON #{to_table}.#{target.primary_key} = #{from_table}.#{fk}"
+             when :has_many, :has_one
+               "#{kind} #{to_table} ON #{to_table}.#{fk} = #{from_table}.#{from_model.primary_key}"
+             else
+               return [nil, nil]
+             end
+      [[frag], target]
+    end
+  end
+
+  module Reflection
+    class AssociationReflection
+      attr_writer :_target_class_name
+
+      def klass
+        cname = @_target_class_name
+        return nil if cname.nil? || cname.empty?
+        Object.const_get(cname)
+      rescue NameError
+        nil
+      end
+    end
+  end
+
+  class Base
+    def self._association_class_name(name)
+      needle = name.to_s
+      names = _association_names
+      cnames = _association_class_names
+      i = 0
+      while i < names.length
+        return cnames[i].to_s if names[i].to_s == needle
+        i += 1
+      end
+      ""
+    end
+
+    def self._association_target_class(name)
+      cname = _association_class_name(name)
+      return nil if cname.empty?
+      Object.const_get(cname)
+    rescue NameError
+      nil
+    end
+
+    class << self
+      alias_method :rh_shared_reflect_on_association, :reflect_on_association
+
+      def reflect_on_association(name)
+        refl = rh_shared_reflect_on_association(name)
+        return nil if refl.nil?
+        refl._target_class_name = _association_class_name(name)
+        refl
+      end
+    end
   end
 end

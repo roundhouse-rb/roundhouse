@@ -2052,6 +2052,9 @@ fn match_permit_call_full(expr: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<Symbo
         let (k, v) = &entries[0];
         let resource = sym_of(k)?;
         let (fields, nested) = sym_array(v)?;
+        if fields.is_empty() && nested.is_empty() {
+            return None;
+        }
         return Some((resource, fields, nested));
     }
 
@@ -2218,6 +2221,23 @@ fn sym_list(elements: &[Expr]) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
 /// A value of any other shape (an expression) is still unrecognized, so
 /// the caller falls back to leaving the permit alone rather than
 /// guessing at it.
+fn nested_value_static(v: &Expr) -> bool {
+    match &*v.node {
+        ExprNode::Hash { entries, .. } => {
+            entries.is_empty()
+                || entries.iter().all(|(k, val)| sym_of(k).is_some() && nested_value_static(val))
+        }
+        ExprNode::Array { elements, .. } => match elements.as_slice() {
+            [] => true,
+            [inner] if matches!(&*inner.node, ExprNode::Array { .. }) => nested_value_static(inner),
+            _ => elements.iter().enumerate().all(|(i, el)| {
+                sym_of(el).is_some() || (i + 1 == elements.len() && nested_keys(el).is_some())
+            }),
+        },
+        _ => false,
+    }
+}
+
 fn nested_keys(e: &Expr) -> Option<Vec<Symbol>> {
     let ExprNode::Hash { entries, .. } = &*e.node else {
         return None;
@@ -2227,7 +2247,7 @@ fn nested_keys(e: &Expr) -> Option<Vec<Symbol>> {
     }
     let mut out = Vec::with_capacity(entries.len());
     for (k, v) in entries {
-        if !matches!(&*v.node, ExprNode::Array { .. } | ExprNode::Hash { .. }) {
+        if !nested_value_static(v) {
             return None;
         }
         out.push(sym_of(k)?);

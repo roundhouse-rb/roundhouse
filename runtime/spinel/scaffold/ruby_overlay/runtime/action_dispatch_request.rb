@@ -536,4 +536,124 @@ module ActionController
       c.nil? ? nil : c.session
     end
   end
+
+  unless defined?(ExpectedParameterMissing)
+    class ExpectedParameterMissing < ParameterMissing
+    end
+  end
+end
+
+# Rails 8 strong-parameters `params.expect(...)` / `params.expect!(...)` /
+# `params.permit(...)` on CRuby controller param hashes (`@params` is a
+# `HashWithIndifferentAccess` subclass of `Hash`). Covers dynamic or complex
+# filter trees that `controller_to_library::params` leaves for runtime
+# evaluation (arbitrary hashes `credentials: {}`, scalar arrays `ids: []`,
+# arrays of hashes `steps: [[:a, :b]]`, computed key lists, bare scalars).
+class Hash
+  unless method_defined?(:permit)
+    def permit(*filters)
+      rh_permit_filters(self, filters)
+    end
+  end
+
+  unless method_defined?(:expect)
+    def expect(*filters)
+      permitted = rh_permit_filters(self, filters)
+      keys = filters.flatten.flat_map { |f| f.is_a?(Hash) ? f.keys : f }
+      values = keys.map do |key|
+        k = key.to_s
+        raise ActionController::ParameterMissing.new(key) unless permitted.key?(k)
+        val = permitted[k]
+        if val != false && ActiveSupport.blank?(val)
+          raise ActionController::ParameterMissing.new(key)
+        end
+        val
+      end
+      values.size == 1 ? values.first : values
+    end
+
+    def expect!(*filters)
+      expect(*filters)
+    rescue ActionController::ParameterMissing => e
+      raise ActionController::ExpectedParameterMissing.new(e.param)
+    end
+  end
+
+  private
+
+  def rh_param_has_key?(source, key_str)
+    source.key?(key_str) || source.key?(key_str.to_sym)
+  end
+
+  def rh_param_fetch(source, key_str)
+    return source[key_str] if source.key?(key_str)
+    source[key_str.to_sym]
+  end
+
+  def rh_permitted_scalar?(value)
+    !value.is_a?(Hash) && !value.is_a?(Array)
+  end
+
+  def rh_permit_arbitrary_hash(source)
+    out = ActiveSupport::HashWithIndifferentAccess.new
+    source.each do |k, v|
+      if rh_permitted_scalar?(v)
+        out[k.to_s] = v
+      elsif v.is_a?(Array)
+        out[k.to_s] = v.map { |el| el.is_a?(Hash) ? rh_permit_arbitrary_hash(el) : el }
+      elsif v.is_a?(Hash)
+        out[k.to_s] = rh_permit_arbitrary_hash(v)
+      end
+    end
+    out
+  end
+
+  def rh_permit_filters(source, filters)
+    out = ActiveSupport::HashWithIndifferentAccess.new
+    filters.flatten.each do |filter|
+      case filter
+      when Symbol, String
+        key = filter.to_s
+        if rh_param_has_key?(source, key)
+          val = rh_param_fetch(source, key)
+          out[key] = val if rh_permitted_scalar?(val)
+        end
+        prefix = "#{key}("
+        source.each do |sk, sv|
+          sk_s = sk.to_s
+          if sk_s.start_with?(prefix) && sk_s.end_with?(")") && rh_permitted_scalar?(sv)
+            out[sk_s] = sv
+          end
+        end
+      when Hash
+        filter.each do |k, spec|
+          key = k.to_s
+          next unless rh_param_has_key?(source, key)
+          val = rh_param_fetch(source, key)
+          if spec == []
+            if val.is_a?(Array) && val.all? { |el| rh_permitted_scalar?(el) }
+              out[key] = val
+            end
+          elsif spec == {}
+            if val.is_a?(Hash)
+              out[key] = rh_permit_arbitrary_hash(val)
+            end
+          elsif spec.is_a?(Array) && spec.length == 1 && spec[0].is_a?(Array)
+            if val.is_a?(Array)
+              out[key] = val.select { |el| el.is_a?(Hash) }.map { |el| rh_permit_filters(el, spec[0]) }
+            end
+          elsif spec.is_a?(Array)
+            if val.is_a?(Hash)
+              out[key] = rh_permit_filters(val, spec)
+            end
+          elsif spec.is_a?(Hash)
+            if val.is_a?(Hash)
+              out[key] = rh_permit_filters(val, [spec])
+            end
+          end
+        end
+      end
+    end
+    out
+  end
 end

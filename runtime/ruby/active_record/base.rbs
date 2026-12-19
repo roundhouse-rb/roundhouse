@@ -173,6 +173,7 @@ module ActiveRecord
     def self._association_macros: () -> Array[Symbol]
     def self._association_foreign_keys: () -> Array[String]
     def self._association_polymorphic: () -> Array[bool]
+    def self._association_class_names: () -> Array[String]
     def self.reflect_on_association: (Symbol | String name) -> ActiveRecord::Reflection::AssociationReflection?
     def self.reflect_on_association_at: (String needle, Integer i) -> ActiveRecord::Reflection::AssociationReflection?
     def self._cast_primary_key: (Integer | String id) -> (Integer | String | nil)

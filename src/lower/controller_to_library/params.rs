@@ -380,6 +380,9 @@ impl ParamsSpec {
 
     fn lookup_allowed(&self) -> bool {
         !self.lookup_blocked && self.file_fields.is_empty() && self.file_array_fields.is_empty()
+            // Only the value map takes a reverse_merge's defaults in; the
+            // record keeps its fields (`build_from_raw_defaults`).
+            && (self.ruby_values || !self.lookup_methods.contains(&Symbol::from("reverse_merge")))
     }
 
     pub(crate) fn value_map(&self) -> bool {
@@ -926,6 +929,10 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     || (method.as_str() == "except" && block.is_none())
                 {
                     calls.push((class, method.clone()));
+                } else if reverse_merge_fills_value_map(expr) {
+                    // The defaults a reverse_merge takes in build the value
+                    // map (`__rh_reverse_merge`), rather than writing into it.
+                    calls.push((class, Symbol::from("reverse_merge")));
                 } else if matches!(method.as_str(), "merge" | "merge!"
                     | "reverse_merge" | "reverse_merge!" | "delete" | "[]=")
                     || (method.as_str().ends_with('=')
@@ -2113,6 +2120,17 @@ fn match_reverse_merge(expr: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<Symbol>)
         }
     }
     Some((resource, fields, nested))
+}
+
+/// A Form 4 expression whose defaults a value map can hold: Symbol keys
+/// and scalar values (a String, a number, a boolean or nil). Anything
+/// else keeps the record form, as any other write does.
+fn reverse_merge_fills_value_map(expr: &Expr) -> bool {
+    if match_reverse_merge(expr).is_none() { return false; }
+    let ExprNode::Send { recv: Some(recv), .. } = &*expr.node else { return false };
+    let ExprNode::Hash { entries, .. } = &*recv.node else { return false };
+    entries.iter().all(|(k, v)| sym_of(k).is_some()
+        && matches!(v.ty, Some(Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil)))
 }
 
 /// The params class a Form 4 expression lowers to, as
@@ -3341,7 +3359,25 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
     }), params_hash_ty());
     let mut reads = Vec::new();
     for field in &spec.fields {
-        let (provided, value) = field_reads(spec, field, values(), spec.span);
+        let (provided, value) = if spec.lookup_methods.contains(&Symbol::from("reverse_merge"))
+            && written_scalar_ty(spec, field).is_some()
+        {
+            // A reverse_merge default other than a String (`7`, `false`,
+            // nil) is in the map as written: present, whatever its value.
+            let owner: Vec<Symbol> = spec.class_id.0.as_str().split("::").map(Symbol::from).collect();
+            let call = |method: &str, ty: Ty| with_ty(Expr::new(spec.span, ExprNode::Send {
+                recv: Some(Expr::new(spec.span, ExprNode::Const { path: owner.clone() })),
+                method: Symbol::from(method),
+                args: vec![values(), with_ty(
+                    Expr::new(spec.span, ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } }),
+                    Ty::Str,
+                )],
+                block: None, parenthesized: true,
+            }), ty);
+            (call("__rh_written_provided", Ty::Bool), call("__rh_written_value", param_value_ty()))
+        } else {
+            field_reads(spec, field, values(), spec.span)
+        };
         reads.push((provided_field(field), provided, Ty::Bool));
         reads.push((field.clone(), value, field_ty(spec, field)));
     }
@@ -3457,12 +3493,22 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
             // carry keeps the unconditional default.
             permitted.extend(nested.into_iter().filter(|k| spec.nested_fields.contains_key(k)));
             let arg = factory_arg(&args[0], guard, e.span);
+            if spec.value_map() {
+                // `<chain>.compact.reverse_merge(...)`: a nil the request
+                // sent is gone before the defaults go in.
+                let compact = matches!(&*args[0].node, ExprNode::Send { method, args, block: None, .. }
+                    if method.as_str() == "compact" && args.is_empty());
+                return Some(build_value_map_defaults(&spec.class_id, entries, &permitted, compact, e.span, arg));
+            }
             Some(build_from_raw_defaults(&spec.class_id, entries, &permitted, e.span, arg, &|k| typed_write(spec, k)))
         };
         if let ExprNode::Return { value } = &*e.node {
             if std::ptr::eq(value, tail) {
                 if let Some(seq) = defaults(value) {
-                    let ExprNode::Seq { mut exprs } = *seq.node else { unreachable!() };
+                    let ExprNode::Seq { mut exprs } = *seq.node else {
+                        // The value map's form is one call.
+                        return Some(Expr::new(e.span, ExprNode::Return { value: seq }));
+                    };
                     let last = exprs.pop().expect("from_raw Seq ends in `_p`");
                     exprs.push(Expr::new(e.span, ExprNode::Return { value: last }));
                     return Some(Expr::new(e.span, ExprNode::Seq { exprs }));
@@ -3475,6 +3521,44 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
         let (resource, fields) = match_permit_call(e)?;
         let spec = specs.find(&resource, &fields, &nested_signature(e))?;
         Some(build_from_raw_call(&spec.class_id, e.span, factory_arg(e, guard, e.span)))
+    })
+}
+
+/// `<chain>.reverse_merge(k: v)` on a value map:
+/// `<Class>.from_raw(@params).__rh_reverse_merge({ "k" => v }, [...], compact)`.
+/// Rails' `defaults.merge(permitted)`: the defaults first, in order, and
+/// a key the request sent wins, unless the chain does not permit it (the
+/// second argument), which always takes its default and drops the
+/// request's multiparameter keys for it (`k(1i)`). `compact` (the chain
+/// ends in `.compact`) drops the request's nils first.
+fn build_value_map_defaults(
+    class_id: &ClassId,
+    entries: &[(Expr, Expr)],
+    permitted: &[Symbol],
+    compact: bool,
+    span: Span,
+    arg: Expr,
+) -> Expr {
+    let str_lit = |v: &str| Expr::new(span, ExprNode::Lit { value: Literal::Str { value: v.to_string() } });
+    let mut defaults = Vec::new();
+    let mut forced = Vec::new();
+    for (k, v) in entries {
+        let Some(name) = sym_of(k) else { continue };
+        if !permitted.contains(&name) {
+            forced.push(str_lit(name.as_str()));
+        }
+        defaults.push((str_lit(name.as_str()), v.clone()));
+    }
+    Expr::new(span, ExprNode::Send {
+        recv: Some(build_from_raw_call(class_id, span, arg)),
+        method: Symbol::from("__rh_reverse_merge"),
+        args: vec![
+            Expr::new(span, ExprNode::Hash { entries: defaults, kwargs: false }),
+            Expr::new(span, ExprNode::Array { elements: forced, style: Default::default() }),
+            Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: compact } }),
+        ],
+        block: None,
+        parenthesized: true,
     })
 }
 

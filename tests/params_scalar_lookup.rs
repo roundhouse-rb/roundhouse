@@ -100,13 +100,24 @@ fn local_alias_demand_uses_the_binding_at_the_read() {
 fn writes_and_merges_keep_the_lookup_boundary() {
     for (body, helper) in [
         ("    item_params.key?(key)", format!("{HELPER}.merge(token: \"server\")")),
-        ("    item_params.key?(key)", format!("{HELPER}.reverse_merge(token: \"default\")")),
+        ("    item_params.key?(key)", format!("{HELPER}.reverse_merge(token: [\"default\"])")),
         ("    p = item_params\n    p.token = \"changed\"\n    p.key?(key)", HELPER.into()),
     ] {
         let source = emitted(body, &helper);
         assert!(!source.contains("__rh_permitted_values"), "unsupported mutable lookup for {helper}, {body}:\n{source}");
         assert!(!source.contains("def key?(key)"), "{source}");
     }
+}
+
+/// A reverse_merge whose defaults are scalars builds the value map (the
+/// defaults first, the request's values over them) instead of blocking
+/// it; a default the map does not hold (an Array above) still blocks.
+#[test]
+fn scalar_reverse_merge_defaults_build_the_value_map() {
+    let source = emitted("    item_params.key?(key)", &format!("{HELPER}.reverse_merge(token: \"default\")"));
+    assert!(source.contains("def __rh_reverse_merge(defaults, forced, compact)"), "{source}");
+    assert!(source.contains("def key?(key)"), "{source}");
+    assert!(source.contains("Params.filtered_values(sub,"), "{source}");
 }
 
 #[test]

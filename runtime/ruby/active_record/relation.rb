@@ -3156,10 +3156,12 @@ module ActiveRecord
     # hydrated model fields; otherwise SQLite returns temporal values as text.
     def cast_schema_value(value, column)
       return nil if value.nil?
-      return ActiveSupport.cast_boolean(value) if @model.schema_boolean_columns.include?(column)
-      return ActiveSupport.parse_db_time(value) if @model.schema_time_columns.include?(column)
-      return cast_schema_date(value) if @model.schema_date_columns.include?(column)
-      return value.to_f if @model.schema_decimal_columns.include?(column)
+      unless column.nil?
+        return ActiveSupport.cast_boolean(value) if @model.schema_boolean_columns.include?(column)
+        return ActiveSupport.parse_db_time(value) if @model.schema_time_columns.include?(column)
+        return cast_schema_date(value) if @model.schema_date_columns.include?(column)
+        return value.to_f if @model.schema_decimal_columns.include?(column)
+      end
       value
     end
     private :cast_schema_value
@@ -3608,10 +3610,15 @@ module ActiveRecord
       ensure
         @select_sql = prior
       end
-      return rows.map { |row| @model.decode_plucked(columns[0], row["v0"]) } if columns.length == 1
+      if columns.length == 1
+        col0 = columns[0]
+        cast0 = schema_group_column(col0.to_s)
+        return rows.map { |row| cast_schema_value(@model.decode_plucked(col0, row["v0"]), cast0) }
+      end
+      casts = columns.map { |col| schema_group_column(col.to_s) }
       rows.map do |row|
         values = []
-        columns.each_with_index { |col, index| values << @model.decode_plucked(col, row["v#{index}"]) }
+        columns.each_with_index { |col, index| values << cast_schema_value(@model.decode_plucked(col, row["v#{index}"]), casts[index]) }
         values
       end
     end
@@ -3671,7 +3678,7 @@ module ActiveRecord
         values = []
         row.each do |name, value|
           column = plain.key?(name) ? plain[name] : name
-          values << @model.decode_plucked(column, value)
+          values << cast_schema_value(@model.decode_plucked(column, value), schema_group_column(column))
         end
         if values.length < expected
           raise ArgumentError, "pluck expected #{expected} columns but the row has #{values.length}: result columns share a name, give them distinct names with AS"
@@ -5162,8 +5169,24 @@ module ActiveRecord
         format_order_hash(p)
       elsif p.is_a?(Arel::Nodes::Node) || p.is_a?(Arel::Attribute)
         p.to_s
+      elsif p.is_a?(Symbol)
+        format_order_symbol(p)
       else
         order_string(p.to_s)
+      end
+    end
+
+    # A Symbol naming one of this table's columns is qualified by the table
+    # (`"boards"."id"`), matching `format_order_hash` and Rails' `order(:id)`
+    # so JOINs against tables that also have `id` stay unambiguous.
+    def format_order_symbol(sym)
+      name = sql_ident(sym)
+      if name.include?(".")
+        quote_qualified_ident(name)
+      elsif from_names_table? && @model.schema_columns.include?(sym)
+        "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(name)}"
+      else
+        order_string(name)
       end
     end
 

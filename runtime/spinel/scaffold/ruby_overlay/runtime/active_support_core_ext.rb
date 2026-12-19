@@ -135,6 +135,11 @@ class String
     empty? || match?(/\A[[:space:]]*\z/)
   end
 
+  # Rails' non-destructive form returns a squished copy (and marks a SafeString unsafe).
+  def squish
+    dup.squish!
+  end
+
   # Rails' destructive form returns the receiver even when unchanged.
   def squish!
     gsub!(/[[:space:]]+/, " ")

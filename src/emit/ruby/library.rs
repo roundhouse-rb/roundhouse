@@ -11810,6 +11810,26 @@ fn emit_library_class_decl_inner(
         if render_conditional(s, m) {
             return;
         }
+        // On CRuby/JRuby, a tableless `ActiveModel::Model`/`Validations` class
+        // does not inherit `ActiveRecord::Base#errors`, so wrap its synthetic
+        // `@errors` accumulator in `ActiveRecord::Base::ErrorMessages` just
+        // like `ActiveRecord::Base#errors` on the overlay.
+        if app.native_object_extend
+            && lc.parent.is_none()
+            && m.receiver == MethodReceiver::Instance
+            && m.name.as_str() == "errors"
+            && m.name_span.is_synthetic()
+            && m.params.is_empty()
+            && lc.methods.iter().any(|other| other.receiver == MethodReceiver::Instance && other.name.as_str() == "error_details")
+        {
+            writeln!(s, "{body_pad}def errors").unwrap();
+            writeln!(s, "{body_pad}  e = @errors").unwrap();
+            writeln!(s, "{body_pad}  return @errors = ActiveRecord::Base::ErrorMessages.new(self, ActiveRecord::Base::NO_ERROR_MESSAGES) if e.nil?").unwrap();
+            writeln!(s, "{body_pad}  @errors = ActiveRecord::Base::ErrorMessages.new(self, e) if e.instance_of?(Array)").unwrap();
+            writeln!(s, "{body_pad}  @errors").unwrap();
+            writeln!(s, "{body_pad}end").unwrap();
+            return;
+        }
         if lc.data_define().is_some_and(|(_, span)| m.name_span.file == span.file && m.name_span.start >= span.start && m.name_span.end <= span.end) {
             let mut m = m.clone();
             m.body = top_level(&m.body);

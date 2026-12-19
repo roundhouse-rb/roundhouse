@@ -449,11 +449,13 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
     let defines_initialize = model.body.iter().any(|item| matches!(
         item,
         crate::dialect::ModelBodyItem::Method { method, .. }
-            if method.name.as_str() == "initialize"
-    )) || methods.iter().any(|m| m.name.as_str() == "initialize");
-    if defines_initialize {
-        return;
-    }
+            if method.receiver == MethodReceiver::Instance && method.name.as_str() == "initialize"
+    )) || methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize");
+    let defines_assign_attributes = model.body.iter().any(|item| matches!(
+        item,
+        crate::dialect::ModelBodyItem::Method { method, .. }
+            if method.receiver == MethodReceiver::Instance && method.name.as_str() == "assign_attributes"
+    )) || methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "assign_attributes");
     let mut names = super::markers::declared_attr_names(model);
     // `attribute :name, :type` (ActiveModel::Attributes) names, assigned
     // through their casting writers.
@@ -464,23 +466,55 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
             names.push(name.clone());
         }
     }
-    if names.is_empty() {
-        return;
+    if !defines_initialize && !names.is_empty() {
+        // ONE definition of what the module's constructor is — the
+        // library-class twin (`lower::active_model_model`) covers the
+        // classes ingest cannot classify as tableless models (campfire's
+        // `ActionText::Attachment::OpengraphEmbed`, which lives in `lib/`),
+        // and the two must not drift into two constructors.
+        let defaulted: Vec<Symbol> =
+            super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
+        methods.push(crate::lower::active_model_model::attributes_initialize(
+            &model.name,
+            model.span,
+            &names,
+            &attribute_api,
+            &defaulted,
+        ));
     }
-    // ONE definition of what the module's constructor is — the
-    // library-class twin (`lower::active_model_model`) covers the
-    // classes ingest cannot classify as tableless models (campfire's
-    // `ActionText::Attachment::OpengraphEmbed`, which lives in `lib/`),
-    // and the two must not drift into two constructors.
-    let defaulted: Vec<Symbol> =
-        super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
-    methods.push(crate::lower::active_model_model::attributes_initialize(
-        &model.name,
-        model.span,
-        &names,
-        &attribute_api,
-        &defaulted,
-    ));
+    // `ActiveModel::AttributeAssignment#assign_attributes`: synthesize even
+    // when the class defines its own `initialize`, collecting public custom
+    // writers (`def foo=`) alongside declared attributes.
+    if !defines_assign_attributes {
+        let mut assignable = names;
+        for item in &model.body {
+            let crate::dialect::ModelBodyItem::Method { method, .. } = item else { continue };
+            if method.receiver != MethodReceiver::Instance
+                || method.visibility != crate::dialect::MethodVisibility::Public
+                || method.params.len() != 1
+            {
+                continue;
+            }
+            let Some(stem) = method.name.as_str().strip_suffix('=') else { continue };
+            let mut chars = stem.chars();
+            if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            let sym = Symbol::from(stem);
+            if !assignable.contains(&sym) {
+                assignable.push(sym);
+            }
+        }
+        if !assignable.is_empty() {
+            methods.push(crate::lower::active_model_model::attributes_assign_attributes(
+                &model.name,
+                model.span,
+                &assignable,
+            ));
+        }
+    }
 }
 
 /// Bare `include ActiveModel::<leaf>` in the class body for any of `modules`.

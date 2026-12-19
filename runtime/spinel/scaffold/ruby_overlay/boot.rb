@@ -302,6 +302,7 @@ require_relative "runtime/view_buffer_cap"
 # subclasses, and after broadcasts, whose `record` it calls.
 require_relative "runtime/action_cable"
 require_relative "runtime/turbo_streams"
+require_relative "runtime/turbo_streams_cruby"
 require_relative "runtime/cgi_io"
 # The Cookie header parsed once per distinct header per thread, a
 # permanent cookie's Expires formatted once per second.

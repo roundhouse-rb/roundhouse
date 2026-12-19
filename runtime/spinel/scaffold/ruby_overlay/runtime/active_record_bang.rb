@@ -128,6 +128,96 @@ module ActiveRecord
         super
       end
 
+      def objects
+        @record.error_details
+      end
+
+      def where(attribute, type = nil, **_options)
+        attr = attribute.to_s
+        if type.nil?
+          @record.error_details.select { |e| e.attribute == attr }
+        else
+          symbolic = type.is_a?(Symbol)
+          kind = type.to_s
+          @record.error_details.select { |e| e.attribute == attr && e.symbolic == symbolic && e.kind == kind }
+        end
+      end
+
+      def of_kind?(attribute, type = :invalid)
+        where(attribute, type).any?
+      end
+
+      def added?(attribute, type = :invalid, **options)
+        where(attribute, type, **options).any?
+      end
+
+      def delete(attribute, type = nil)
+        attr = attribute.to_s
+        removed = []
+        @record.error_details.reject! do |e|
+          match = e.attribute == attr && (type.nil? || (e.symbolic == type.is_a?(Symbol) && e.kind == type.to_s))
+          removed << e.message if match
+          match
+        end
+        if !removed.empty?
+          replace(@record.error_details.map(&:full_message))
+          removed
+        else
+          nil
+        end
+      end
+
+      def full_messages_for(attribute)
+        @record.error_full_messages_for(attribute.to_s)
+      end
+
+      def messages_for(attribute)
+        @record.error_messages_for(attribute.to_s)
+      end
+
+      def include?(attribute)
+        if attribute.is_a?(Symbol) || attribute.is_a?(String)
+          where(attribute).any? || super
+        else
+          super
+        end
+      end
+      alias_method :key?, :include?
+
+      def to_hash(full_messages = false)
+        out = {}
+        @record.error_details.each do |e|
+          (out[e.attribute.to_sym] ||= []) << (full_messages ? e.full_message : e.message)
+        end
+        out
+      end
+
+      def details
+        out = {}
+        @record.error_details.each do |e|
+          (out[e.attribute.to_sym] ||= []) << { error: e.type }
+        end
+        out
+      end
+
+      def merge!(other)
+        if other.respond_to?(:objects)
+          other.objects.each do |e|
+            self << e.full_message
+            @record.error_details << e
+          end
+        elsif other.respond_to?(:each)
+          other.each { |m| add(:base, m.to_s) }
+        end
+        self
+      end
+
+      def import(error, override_options = {})
+        attr = (override_options[:attribute] || error.attribute).to_s
+        type = override_options.key?(:type) ? override_options[:type] : error.type
+        add(attr, type, message: error.message)
+      end
+
       # Runtime fallback for `errors.add(attribute, type = :invalid, **options)`
       # when a dynamic attribute or unlowered keyword form (`errors.add(:url, :invalid, message: "...")`)
       # reaches CRuby without compile-time `lower::errors_add` expansion.
@@ -242,6 +332,108 @@ module ActiveRecord
       ivar = :"@#{key}"
       return instance_variable_get(ivar) if instance_variable_defined?(ivar)
       self[key]
+    end
+
+    # Rails / turbo-rails `Turbo::Broadcastable` instance methods delegating to
+    # `Turbo::StreamsChannel` (respecting `suppressing_turbo_broadcasts?`).
+    def _turbo_broadcast_suppressed?
+      self.class.respond_to?(:suppressing_turbo_broadcasts?) && self.class.suppressing_turbo_broadcasts?
+    end
+    private :_turbo_broadcast_suppressed?
+
+    def broadcast_replace_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_replace_to(*streamables, **rendering)
+    end
+
+    def broadcast_replace_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_replace_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_update_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_update_to(*streamables, **rendering)
+    end
+
+    def broadcast_update_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_update_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_append_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_append_to(*streamables, **rendering)
+    end
+
+    def broadcast_append_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_append_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_prepend_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_prepend_to(*streamables, **rendering)
+    end
+
+    def broadcast_prepend_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_prepend_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_remove_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_remove_to(*streamables, **rendering)
+    end
+
+    def broadcast_before_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_before_to(*streamables, **rendering)
+    end
+
+    def broadcast_after_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_after_to(*streamables, **rendering)
+    end
+
+    def broadcast_action_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_action_to(*streamables, **rendering)
+    end
+
+    def broadcast_action_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_action_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_render_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_render_to(*streamables, **rendering)
+    end
+
+    def broadcast_render_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_render_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_replace(**rendering)
+      broadcast_replace_to(self, **rendering)
+    end
+
+    def broadcast_replace_later(**rendering)
+      broadcast_replace_later_to(self, **rendering)
+    end
+
+    def broadcast_update(**rendering)
+      broadcast_update_to(self, **rendering)
+    end
+
+    def broadcast_update_later(**rendering)
+      broadcast_update_later_to(self, **rendering)
+    end
+
+    def broadcast_remove(**rendering)
+      broadcast_remove_to(self, **rendering)
     end
   end
 end

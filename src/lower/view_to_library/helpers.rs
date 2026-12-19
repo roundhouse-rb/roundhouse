@@ -1406,8 +1406,7 @@ fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
         // The local already holds the url — read it.
         ViewUrlArg::LocalUrl { name } => Some(var_ref(Symbol::from(name))),
         ViewUrlArg::PathHelper { name, args } => {
-            let route_args = rewrite_path_args(name, args, ctx);
-            Some(route_helpers_call(name, route_args))
+            Some(emit_route_helper_path_call(name, args, ctx))
         }
         ViewUrlArg::RecordRef { name } => {
             let singular = singularize(name);
@@ -1597,6 +1596,52 @@ fn nested_element_parts(kind: &NestedUrlElement<'_>) -> (String, Expr) {
 /// assigns (`<% rec = @article %>`) is typed as the record. Not for a
 /// helper whose body the app wrote, an app helper of the name or a
 /// `direct` route, which reads the record.
+/// Split a route helper's positional arguments into required path segments and
+/// an optional trailing runtime options Hash (`settings_tags_path(back)` with
+/// arity 0, or `properties_settings_tag_path(@entry.name, back)` with arity 1),
+/// matching `controller_to_library::rewrites::route_helper_query_splat_index`.
+pub(super) fn split_route_helper_query_arg<'a>(
+    name: &str,
+    args: &'a [Expr],
+    ctx: &ViewCtx,
+) -> (&'a [Expr], Option<&'a Expr>) {
+    if ctx.app_helper_names.contains(name) || ctx.direct_route_helpers.contains(name) {
+        return (args, None);
+    }
+    let path_name = if let Some(stem) = name.strip_suffix("_url") {
+        format!("{stem}_path")
+    } else {
+        name.to_string()
+    };
+    let Some(&arity) = ctx.route_helper_arity.get(&path_name) else {
+        return (args, None);
+    };
+    if args.len() == arity + 1 {
+        if let Some(last) = args.last() {
+            if !matches!(&*last.node, ExprNode::Hash { kwargs: true, .. } | ExprNode::Lit { .. }) {
+                return (&args[..arity], Some(last));
+            }
+        }
+    }
+    (args, None)
+}
+
+pub(super) fn emit_route_helper_path_call(name: &str, args: &[Expr], ctx: &ViewCtx) -> Expr {
+    let (seg_args, trailing_query) = split_route_helper_query_arg(name, args, ctx);
+    let route_args = rewrite_path_args(name, seg_args, ctx);
+    let base = route_helpers_call(name, route_args);
+    match trailing_query {
+        Some(extra) => send(
+            Some(base),
+            "+",
+            vec![route_helpers_call("query_suffix", vec![rewrite_helpers_in_expr(extra, ctx)])],
+            None,
+            false,
+        ),
+        None => base,
+    }
+}
+
 pub(super) fn rewrite_path_args(helper: &str, args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
     if ctx.direct_route_helpers.contains(helper) {
         return args.to_vec();
@@ -1626,6 +1671,16 @@ fn project_path_arg(arg: &Expr, ctx: &ViewCtx, param: &str, typed: bool) -> Expr
     };
     match local_name {
         Some(name) => {
+            // An ivar the controller typed as a String (or scalar) is not a
+            // model record even when its name matches a model (`@tag` as a
+            // tag-name String when model `Tag` exists).
+            if ctx.str_ivars.contains(name.as_str())
+                || arg.ty.as_ref().map(Ty::peel_nilable).is_some_and(|ty| {
+                    matches!(ty, Ty::Str | Ty::Int | Ty::Float | Ty::Sym | Ty::Bool)
+                })
+            {
+                return arg.clone();
+            }
             // The record's own `to_param` whatever the helper (`edit_mod_domain_path(domain)` is a domain name).
             let own = ctx.slug_models.iter().any(|m| *m == singularize(name.as_str()));
             send(Some(var_ref(name)), if own { "to_param" } else { param }, Vec::new(), None, false)

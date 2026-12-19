@@ -232,7 +232,9 @@ module ActiveRecord
     def joins: (*(String | Symbol) specs) -> Relation
     def joins_specs!: (String method, Array[String | Symbol] specs) -> Relation
     def joins!: (String | Symbol spec) -> Relation
+    def joins_with_kind!: (String kind, String | Symbol spec) -> Relation
     def join_fragment: (String | Symbol spec) -> String
+    def join_fragment_for: (String kind, String | Symbol spec) -> String
     def left_outer_joins: (*(String | Symbol) specs) -> Relation
     def left_joins: (*(String | Symbol) specs) -> Relation
     # Two methods sharing a name: field args PROJECT columns and keep

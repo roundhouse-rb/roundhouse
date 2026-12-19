@@ -661,6 +661,15 @@ module ActiveRecord
       []
     end
 
+    # Resolvable association join tail (`"<table> ON <cond>"`) for a
+    # runtime `joins(:assoc)` / `left_joins(:assoc)` whose receiver model
+    # was not statically visible to `lower::scope_chain`. Overridden per
+    # model on the Ruby-family emit when it declares resolvable joins;
+    # nil otherwise (preserving `Relation#join_fragment`'s explicit error).
+    def self._join_tail(_assoc)
+      nil
+    end
+
     # Per-model adapter primitives — public AR API delegates here.
     # Default implementations route through the legacy
     # `ActiveRecord.adapter.X` + `instantiate` path so subclasses that

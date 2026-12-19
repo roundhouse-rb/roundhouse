@@ -5381,6 +5381,22 @@ fn is_framework_view_helper(name: &str) -> bool {
             // file. campfire's quick-boost forms carry the emoji this
             // way, one per reaction on every message.
             | "hidden_field_tag"
+            | "text_field_tag"
+            | "password_field_tag"
+            | "file_field_tag"
+            | "email_field_tag"
+            | "number_field_tag"
+            | "search_field_tag"
+            | "telephone_field_tag"
+            | "tel_field_tag"
+            | "url_field_tag"
+            | "date_field_tag"
+            | "time_field_tag"
+            | "datetime_local_field_tag"
+            | "month_field_tag"
+            | "week_field_tag"
+            | "color_field_tag"
+            | "range_field_tag"
             | "text_area_tag"
             | "select_tag"
             | "options_for_select"
@@ -5709,7 +5725,34 @@ fn plain_text_helpers(
 /// an app helper that returns a plain string); the corpus' helpers all
 /// return tag-helper compositions, and per-method safety inference can
 /// refine this when a counterexample shows up.
+fn is_html_safe_branch_or_empty(e: &Expr, index: &HashMap<Symbol, ClassId>, saw_safe: &mut bool) -> bool {
+    let e = strip_to_s(e);
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Nil } => true,
+        ExprNode::Lit { value: Literal::Str { value } } if value.is_empty() => true,
+        ExprNode::If { then_branch, else_branch, .. } => {
+            is_html_safe_branch_or_empty(then_branch, index, saw_safe)
+                && is_html_safe_branch_or_empty(else_branch, index, saw_safe)
+        }
+        ExprNode::Case { arms, .. } if !arms.is_empty() => {
+            arms.iter().all(|a| is_html_safe_branch_or_empty(&a.body, index, saw_safe))
+        }
+        _ => {
+            if is_html_safe_call(e, index) {
+                *saw_safe = true;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
+    if matches!(&*e.node, ExprNode::If { .. } | ExprNode::Case { .. }) {
+        let mut saw_safe = false;
+        return is_html_safe_branch_or_empty(e, index, &mut saw_safe) && saw_safe;
+    }
     let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node else {
         return false;
     };
@@ -5773,9 +5816,15 @@ fn is_view_helper_element(method: &str) -> bool {
                 | "number_field_tag"
                 | "search_field_tag"
                 | "telephone_field_tag"
+                | "tel_field_tag"
                 | "url_field_tag"
                 | "date_field_tag"
+                | "time_field_tag"
+                | "datetime_local_field_tag"
+                | "month_field_tag"
+                | "week_field_tag"
                 | "color_field_tag"
+                | "range_field_tag"
                 // The `<option>` builders, same rule.
                 | "options_for_select"
                 | "options_from_collection_for_select"
@@ -5787,8 +5836,35 @@ fn is_view_helper_element(method: &str) -> bool {
 /// A `link_to` label or `content_tag` content Rails holds as a safe buffer: a framework element, or an app helper
 /// known to answer one (`element_helpers`). A bare call
 /// is the enclosing helper module's own method when it defines one, as Ruby dispatches it, else the indexed helper's.
+fn is_html_safe_text_branch_or_empty(e: &Expr, index: &HashMap<Symbol, ClassId>, saw_safe: &mut bool) -> bool {
+    let e = strip_to_s(e);
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Nil } => true,
+        ExprNode::Lit { value: Literal::Str { value } } if value.is_empty() => true,
+        ExprNode::If { then_branch, else_branch, .. } => {
+            is_html_safe_text_branch_or_empty(then_branch, index, saw_safe)
+                && is_html_safe_text_branch_or_empty(else_branch, index, saw_safe)
+        }
+        ExprNode::Case { arms, .. } if !arms.is_empty() => {
+            arms.iter().all(|a| is_html_safe_text_branch_or_empty(&a.body, index, saw_safe))
+        }
+        _ => {
+            if is_html_safe_text(e, index) {
+                *saw_safe = true;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 fn is_html_safe_text(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     let e = strip_to_s(e);
+    if matches!(&*e.node, ExprNode::If { .. } | ExprNode::Case { .. }) {
+        let mut saw_safe = false;
+        return is_html_safe_text_branch_or_empty(e, index, &mut saw_safe) && saw_safe;
+    }
     let ExprNode::Send { recv, method, block, .. } = &*e.node else {
         return false;
     };
@@ -7529,6 +7605,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
         self_returns: crate::det::HashMap::default(),
         own_methods: None,
         local_records: crate::det::HashMap::default(),
+        scalar_locals: crate::det::HashSet::default(),
         self_model: None,
         next_local: std::cell::Cell::new(0),
         taken_locals: std::cell::RefCell::new(crate::det::HashSet::default()),
@@ -7617,9 +7694,34 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
             (tests || controller_classes.contains(lc.name.0.as_str())).then_some(&route_helpers.own_to_param_segments);
         sig.self_model = Some(lc.name.0.as_str().to_string())
             .filter(|n| all_models.contains(n));
+        let wrapper_scalar_params: crate::det::HashMap<String, Vec<String>> = lc
+            .methods
+            .iter()
+            .filter_map(|m| {
+                let Some(crate::ty::Ty::Fn(fn_ty)) = &m.signature else { return None };
+                let scalars: Vec<String> = fn_ty
+                    .params
+                    .iter()
+                    .filter(|p| is_scalar_route_ty(p.ty.peel_nilable()))
+                    .map(|p| p.name.as_str().to_string())
+                    .collect();
+                (!scalars.is_empty()).then(|| (m.name.as_str().to_string(), scalars))
+            })
+            .collect();
         for m in &mut lc.methods {
             sig.local_records.clear();
-            sig.local_records = collect_local_records(&m.body, &sig);
+            sig.scalar_locals.clear();
+            if let Some(scalars) = wrapper_scalar_params.get(m.name.as_str()) {
+                sig.scalar_locals.extend(scalars.iter().cloned());
+            }
+            if let Some(base) = m.name.as_str().strip_suffix("_into") {
+                if let Some(scalars) = wrapper_scalar_params.get(base) {
+                    sig.scalar_locals.extend(scalars.iter().cloned());
+                }
+            }
+            let (records, assigned_scalars) = collect_local_records(&m.body, &sig);
+            sig.local_records = records;
+            sig.scalar_locals.extend(assigned_scalars);
             {
                 let mut taken = sig.taken_locals.borrow_mut();
                 taken.clear();
@@ -7646,21 +7748,40 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
 /// any assignment does not resolve (or two disagree about) answers
 /// nothing — including through `OpAssign`/`MultiAssign`, which this
 /// pass cannot read.
+fn is_scalar_route_ty(ty: &crate::ty::Ty) -> bool {
+    matches!(
+        ty,
+        crate::ty::Ty::Str
+            | crate::ty::Ty::Int
+            | crate::ty::Ty::Float
+            | crate::ty::Ty::Sym
+            | crate::ty::Ty::Bool
+    )
+}
+
 fn collect_local_records(
     body: &Expr,
     sig: &RecordSignals<'_>,
-) -> crate::det::HashMap<String, String> {
+) -> (crate::det::HashMap<String, String>, crate::det::HashSet<String>) {
     fn walk(
         e: &Expr,
         sig: &RecordSignals<'_>,
         out: &mut crate::det::HashMap<String, String>,
         poisoned: &mut crate::det::HashSet<String>,
+        scalars: &mut crate::det::HashSet<String>,
+        scalar_poisoned: &mut crate::det::HashSet<String>,
     ) {
         let unresolve = |name: &Symbol,
                              out: &mut crate::det::HashMap<String, String>,
                              poisoned: &mut crate::det::HashSet<String>| {
             out.remove(name.as_str());
             poisoned.insert(name.as_str().to_string());
+        };
+        let unresolve_scalar = |name: &Symbol,
+                                    scalars: &mut crate::det::HashSet<String>,
+                                    scalar_poisoned: &mut crate::det::HashSet<String>| {
+            scalars.remove(name.as_str());
+            scalar_poisoned.insert(name.as_str().to_string());
         };
         match &*e.node {
             ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
@@ -7673,28 +7794,42 @@ fn collect_local_records(
                                 out.insert(name.as_str().to_string(), model);
                             }
                         }
+                        unresolve_scalar(name, scalars, scalar_poisoned);
                     }
-                    _ => unresolve(name, out, poisoned),
+                    _ => {
+                        unresolve(name, out, poisoned);
+                        if !scalar_poisoned.contains(name.as_str())
+                            && value.ty.as_ref().map(crate::ty::Ty::peel_nilable).is_some_and(is_scalar_route_ty)
+                        {
+                            scalars.insert(name.as_str().to_string());
+                        } else {
+                            unresolve_scalar(name, scalars, scalar_poisoned);
+                        }
+                    }
                 }
             }
             ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
                 unresolve(name, out, poisoned);
+                unresolve_scalar(name, scalars, scalar_poisoned);
             }
             ExprNode::MultiAssign { targets, .. } => {
                 for t in targets {
                     if let LValue::Var { name, .. } = t {
                         unresolve(name, out, poisoned);
+                        unresolve_scalar(name, scalars, scalar_poisoned);
                     }
                 }
             }
             _ => {}
         }
-        e.node.for_each_child(&mut |c| walk(c, sig, out, poisoned));
+        e.node.for_each_child(&mut |c| walk(c, sig, out, poisoned, scalars, scalar_poisoned));
     }
     let mut out = crate::det::HashMap::default();
     let mut poisoned = crate::det::HashSet::default();
-    walk(body, sig, &mut out, &mut poisoned);
-    out
+    let mut scalars = crate::det::HashSet::default();
+    let mut scalar_poisoned = crate::det::HashSet::default();
+    walk(body, sig, &mut out, &mut poisoned, &mut scalars, &mut scalar_poisoned);
+    (out, scalars)
 }
 
 /// The last expression a body evaluates to — its return value for
@@ -7986,6 +8121,11 @@ pub(crate) struct RecordSignals<'a> {
     /// assignment must resolve, and to the same model, or the name
     /// answers nothing.
     local_records: crate::det::HashMap<String, String>,
+    /// Parameters declared as scalars in the method's signature (or its
+    /// wrapper twin for `<view>_into`) plus locals exclusively assigned
+    /// scalar-typed values: these never resolve to a model by name alone
+    /// (`tag` typed `String` when a `Tag` model also exists).
+    scalar_locals: crate::det::HashSet<String>,
     /// The model whose methods are being rewritten, when the enclosing
     /// class is one — what a bare `self` names there.
     self_model: Option<String>,
@@ -8565,6 +8705,9 @@ fn arg_record_model(arg: &Expr, sig: &RecordSignals<'_>) -> Option<String> {
         // `room_path(room)` unconverted — the same owner-form note
         // `scope_chain::owner_model_from_name` carries.
         ExprNode::Var { name, .. } | ExprNode::Ivar { name } => {
+            if matches!(&*arg.node, ExprNode::Var { .. }) && sig.scalar_locals.contains(name.as_str()) {
+                return None;
+            }
             let camel = crate::naming::camelize(name.as_str());
             if all_models.contains(&camel) {
                 return Some(camel);
@@ -8588,6 +8731,9 @@ fn arg_record_model(arg: &Expr, sig: &RecordSignals<'_>) -> Option<String> {
                 .find(|camel| all_models.contains(camel))
         }
         ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+            if sig.scalar_locals.contains(method.as_str()) {
+                return None;
+            }
             let camel = crate::naming::camelize(method.as_str());
             if all_models.contains(&camel) {
                 return Some(camel);
@@ -14330,6 +14476,45 @@ pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
             }) {
                 continue; // user-defined names win
             }
+            m.enclosing_class = Some(lc.name.0.clone());
+            lc.methods.push(m);
+        }
+    }
+}
+
+/// Synthesize `def self._join_tail(assoc)` on every model class that declares
+/// at least one resolvable association join in `scope_chain::build_assoc_registry`.
+/// Consumed by `ActiveRecord::Relation#join_fragment_for` when `joins(:assoc)` /
+/// `left_joins(:assoc)` runs on a dynamic relation whose model wasn't statically
+/// known at transpile time.
+pub(crate) fn apply_join_tail_lowering(lcs: &mut [LibraryClass], app: &App) {
+    if app.models.is_empty() {
+        return;
+    }
+    let reg = crate::lower::scope_chain::build_assoc_registry(&app.models);
+    let tails = reg.join_tails();
+    if tails.is_empty() {
+        return;
+    }
+    let mut by_model: HashMap<&str, Vec<(&str, &str)>> = HashMap::default();
+    for ((model, assoc), tail) in tails {
+        by_model.entry(model.0.as_str()).or_default().push((assoc.as_str(), tail.as_str()));
+    }
+    for lc in lcs.iter_mut() {
+        let Some(entries) = by_model.get_mut(lc.name.0.as_str()) else { continue };
+        if lc.methods.iter().any(|m| m.name.as_str() == "_join_tail" && m.receiver == MethodReceiver::Class) {
+            continue;
+        }
+        entries.sort_by_key(|(assoc, _)| *assoc);
+        let mut src = String::from("def self._join_tail(assoc)\n  case assoc\n");
+        for (assoc, tail) in entries.iter() {
+            let _ = write!(src, "  when :{assoc}\n    {tail:?}\n");
+        }
+        src.push_str("  else\n    nil\n  end\nend\n");
+        let methods = crate::runtime_src::parse_methods(&src).unwrap_or_else(|e| {
+            panic!("apply_join_tail_lowering: generated source failed to parse: {e}\n{src}")
+        });
+        for mut m in methods {
             m.enclosing_class = Some(lc.name.0.clone());
             lc.methods.push(m);
         }

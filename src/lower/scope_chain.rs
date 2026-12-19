@@ -2149,6 +2149,15 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     reg
 }
 
+impl AssocRegistry {
+    /// Every resolvable `(model, association_name) -> "<table> ON <cond>"` join
+    /// tail computed by `build_assoc_registry`. Used by the Ruby-family emit to
+    /// synthesize `Model._join_tail(assoc)` for dynamic `rel.joins(:assoc)` calls.
+    pub(crate) fn join_tails(&self) -> &HashMap<(ClassId, Symbol), String> {
+        &self.join_tails
+    }
+}
+
 pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
     let mut reg = AssocRegistry::default();
     for model in models {

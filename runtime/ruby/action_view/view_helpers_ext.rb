@@ -280,6 +280,86 @@ module ActionView
       "<input#{render_attrs(attrs)} />"
     end
 
+    # Shared builder for the bare (builder-less) `<input type="…">` helpers
+    # (`text_field_tag`, `number_field_tag`, `search_field_tag`, `date_field_tag`,
+    # etc.), matching `hidden_field_tag`'s attribute order and id derivation.
+    def self.input_field_tag(type, name, value = nil, opts = {})
+      name_s = name.to_s
+      attrs = {}
+      attrs[:type] = type
+      attrs[:name] = name_s
+      attrs[:id] = sanitize_to_id(name_s)
+      attrs[:value] = value.to_s unless value.nil?
+      opts.to_h.each do |k, v|
+        attrs[k] = v
+      end
+      "<input#{render_attrs(attrs)} />"
+    end
+
+    def self.text_field_tag(name, value = nil, opts = {})
+      input_field_tag("text", name, value, opts)
+    end
+
+    def self.password_field_tag(name, value = nil, opts = {})
+      input_field_tag("password", name, value, opts)
+    end
+
+    def self.email_field_tag(name, value = nil, opts = {})
+      input_field_tag("email", name, value, opts)
+    end
+
+    def self.number_field_tag(name, value = nil, opts = {})
+      input_field_tag("number", name, value, opts)
+    end
+
+    def self.search_field_tag(name, value = nil, opts = {})
+      input_field_tag("search", name, value, opts)
+    end
+
+    def self.telephone_field_tag(name, value = nil, opts = {})
+      input_field_tag("tel", name, value, opts)
+    end
+
+    def self.tel_field_tag(name, value = nil, opts = {})
+      input_field_tag("tel", name, value, opts)
+    end
+
+    def self.url_field_tag(name, value = nil, opts = {})
+      input_field_tag("url", name, value, opts)
+    end
+
+    def self.date_field_tag(name, value = nil, opts = {})
+      input_field_tag("date", name, value, opts)
+    end
+
+    def self.time_field_tag(name, value = nil, opts = {})
+      input_field_tag("time", name, value, opts)
+    end
+
+    def self.datetime_local_field_tag(name, value = nil, opts = {})
+      input_field_tag("datetime-local", name, value, opts)
+    end
+
+    def self.month_field_tag(name, value = nil, opts = {})
+      input_field_tag("month", name, value, opts)
+    end
+
+    def self.week_field_tag(name, value = nil, opts = {})
+      input_field_tag("week", name, value, opts)
+    end
+
+    def self.color_field_tag(name, value = nil, opts = {})
+      input_field_tag("color", name, value, opts)
+    end
+
+    def self.range_field_tag(name, value = nil, opts = {})
+      input_field_tag("range", name, value, opts)
+    end
+
+    def self.file_field_tag(name, opts = {})
+      input_field_tag("file", name, nil, opts)
+    end
+
     # `text_area_tag(name, content, rows: 5)` — Rails' `content_tag
     # :textarea` with name/id first, the options after, and the content
     # escaped behind a leading newline (the newline `content_tag`

@@ -1568,13 +1568,18 @@ module ActiveRecord
 
     def joins_specs!(method, specs)
       raise ArgumentError, "The method .#{method}() must contain arguments." if specs.empty?
-      specs.each { |spec| joins!(spec) }
+      kind = method == "joins" ? "INNER JOIN" : "LEFT OUTER JOIN"
+      specs.each { |spec| joins_with_kind!(kind, spec) }
       self
     end
 
     def joins!(spec)
+      joins_with_kind!("INNER JOIN", spec)
+    end
+
+    def joins_with_kind!(kind, spec)
       unload_records
-      frag = join_fragment(spec)
+      frag = join_fragment_for(kind, spec)
       unless @joins.include?(frag)
         own_joins
         @joins << frag
@@ -1587,7 +1592,15 @@ module ActiveRecord
     end
 
     def join_fragment(spec)
+      join_fragment_for("INNER JOIN", spec)
+    end
+
+    def join_fragment_for(kind, spec)
       return spec if spec.is_a?(String)
+      if spec.is_a?(Symbol)
+        tail = @model._join_tail(spec)
+        return "#{kind} #{tail}" unless tail.nil?
+      end
       raise("joins(#{spec}): an association join is resolved at transpile " \
             "time and this one was not — the receiver's class has no entry " \
             "in the association registry (an STI subclass, a habtm, or an " \

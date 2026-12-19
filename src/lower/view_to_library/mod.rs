@@ -4782,17 +4782,34 @@ fn declared_local_ty(
 /// so the param was `untyped` and every read inside the loop
 /// (`ms.comments.build`) was gradual.
 fn closure_ivar_ty(view: &View, name: &str, known_models: &[String], app: &App) -> crate::ty::Ty {
-    let by_name = ivar_ty(name, known_models);
-    if !matches!(by_name, crate::ty::Ty::Untyped) {
-        return by_name;
-    }
-    app.view_ivar_types
+    let from_controller = app
+        .view_ivar_types
         .get(&view.name)
         .and_then(|ivars| ivars.get(&Symbol::from(name)))
         .filter(|t| !matches!(t, crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. }))
         .filter(|t| !mentions_relation(t))
-        .cloned()
-        .unwrap_or(by_name)
+        .cloned();
+    // Mirror `declared_local_ty`: a controller assigning a scalar (String,
+    // Integer, etc.) to an ivar whose name happens to match a model
+    // (`@tag = Card.normalize_tag(...)` when a `Tag` model also exists)
+    // is a fact that wins over the name-based convention guess.
+    if let Some(ref ty) = from_controller {
+        if matches!(
+            ty.peel_nilable(),
+            crate::ty::Ty::Str
+                | crate::ty::Ty::Int
+                | crate::ty::Ty::Float
+                | crate::ty::Ty::Bool
+                | crate::ty::Ty::Sym
+        ) {
+            return ty.clone();
+        }
+    }
+    let by_name = ivar_ty(name, known_models);
+    if !matches!(by_name, crate::ty::Ty::Untyped) {
+        return by_name;
+    }
+    from_controller.unwrap_or(by_name)
 }
 
 /// Does this type mention an unspecialized `Relation`? Such a type is
@@ -4810,14 +4827,14 @@ fn mentions_relation(ty: &crate::ty::Ty) -> bool {
     }
 }
 
-/// This view's ivars the analyzer typed `String` (`App::view_ivar_types`).
+/// This view's ivars the analyzer typed `String` (or `String?`) (`App::view_ivar_types`).
 fn view_str_ivars(app: &App, view_name: &Symbol) -> crate::det::HashSet<String> {
     app.view_ivar_types
         .get(view_name)
         .map(|ivars| {
             ivars
                 .iter()
-                .filter(|(_, ty)| matches!(ty, crate::ty::Ty::Str))
+                .filter(|(_, ty)| matches!(ty.peel_nilable(), crate::ty::Ty::Str))
                 .map(|(name, _)| name.as_str().to_string())
                 .collect()
         })

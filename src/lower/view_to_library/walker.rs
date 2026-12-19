@@ -2072,8 +2072,22 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 // reaches first (Rails mixes app helpers in above the url
                 // helpers), so it stays a call to that method.
                 if ctx.route_helper_names.contains(&path_helper) && !ctx.app_helper_names.contains(method.as_str()) {
-                    let args = route_args(method.as_str(), args, ctx);
-                    let mut call = super::absolute_url_interp(stem, args);
+                    let (seg_args, trailing_query) =
+                        super::helpers::split_route_helper_query_arg(method.as_str(), args, ctx);
+                    let route_args = route_args(method.as_str(), seg_args, ctx);
+                    let mut call = super::absolute_url_interp(stem, route_args);
+                    if let Some(extra) = trailing_query {
+                        call = send(
+                            Some(call),
+                            "+",
+                            vec![super::route_helpers_call(
+                                "query_suffix",
+                                vec![rewrite_helpers_in_expr(extra, ctx)],
+                            )],
+                            None,
+                            false,
+                        );
+                    }
                     call.inherit_span(e.span);
                     return call;
                 }
@@ -2225,9 +2239,15 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
 /// `direct` route's block (`direct_route_helpers`).
 fn route_args(helper: &str, args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
     let shadowed = ctx.app_helper_names.contains(helper) || ctx.direct_route_helpers.contains(helper);
+    let (_, trailing_query) = super::helpers::split_route_helper_query_arg(helper, args, ctx);
+    let segment_limit = if trailing_query.is_some() { args.len() - 1 } else { args.len() };
     args.iter()
-        .map(|a| {
+        .enumerate()
+        .map(|(idx, a)| {
             let arg = rewrite_helpers_in_expr(a, ctx);
+            if idx >= segment_limit {
+                return arg;
+            }
             match record_segment_method(a, ctx) {
                 Some(param) if !shadowed => send(Some(arg), param, Vec::new(), None, false),
                 _ => arg,

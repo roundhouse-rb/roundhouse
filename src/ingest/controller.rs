@@ -2797,7 +2797,7 @@ pub(super) fn ir_symbol(e: &Expr) -> Option<Symbol> {
 /// (`.each do |x| next if x.odd?; … end`, `while … next if … end`):
 /// those survive emission as real Ruby blocks and loops, so a `next`
 /// inside one was always fine and is left untouched.
-fn restructure_next_in_block(body: &Expr) -> Option<Expr> {
+pub(crate) fn restructure_next_in_block(body: &Expr) -> Option<Expr> {
     if !contains_next_outside_loop_or_block(body) {
         return Some(body.clone());
     }

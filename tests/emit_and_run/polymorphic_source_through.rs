@@ -63,3 +63,50 @@ fn a_polymorphic_source_through_reads_and_writes_its_own_type() {
     run.assert_passes();
     assert!(run.stdout.contains("polymorphic through passed"), "{}", run.stdout);
 }
+
+const LOOP_ASSERTIONS: &str = r#"
+a = Article.create!(title: "Pinned", body: "A body long enough for validation.")
+c = Comment.create!(article: a, commenter: "x", body: "y")
+b = Board.new(name: "b")
+b.pinned_Article = [a]
+b.pinned_Comment = [c]
+b.save!
+b2 = Board.find(b.id)
+raise "articles: #{b2.pinned_Article.map(&:id).inspect}" unless b2.pinned_Article.map(&:id) == [a.id]
+raise "comments: #{b2.pinned_Comment.map(&:id).inspect}" unless b2.pinned_Comment.map(&:id) == [c.id]
+puts "polymorphic loop through passed"
+"#;
+
+// A loop's `source_type:` names the class as a written one does: the join then takes the polymorphic writer.
+#[test]
+fn a_polymorphic_source_through_declared_in_a_loop_reads_and_writes_its_own_type() {
+    let run = emit_and_run::real_blog()
+        .edit(
+            "db/schema.rb",
+            "  add_foreign_key \"comments\", \"articles\"\n",
+            concat!(
+                "  create_table \"boards\", force: :cascade do |t|\n    t.string \"name\"\n    t.datetime \"created_at\", null: false\n    t.datetime \"updated_at\", null: false\n  end\n\n",
+                "  create_table \"pins\", force: :cascade do |t|\n    t.integer \"board_id\", null: false\n    t.string \"pinned_type\"\n    t.integer \"pinned_id\"\n    t.datetime \"created_at\", null: false\n    t.datetime \"updated_at\", null: false\n  end\n\n",
+                "  add_foreign_key \"comments\", \"articles\"\n",
+            ),
+        )
+        .write(
+            "app/models/board.rb",
+            concat!(
+                "class Board < ApplicationRecord\n",
+                "  has_many :pins\n",
+                "  PINNED_TYPES = %w[Comment Article].freeze\n",
+                "  PINNED_TYPES.each do |type|\n",
+                "    has_many :\"pinned_#{type}\", through: :pins, source: :pinned, source_type: type\n",
+                "  end\n",
+                "end\n",
+            ),
+        )
+        .write(
+            "app/models/pin.rb",
+            "class Pin < ApplicationRecord\n  belongs_to :board\n  belongs_to :pinned, polymorphic: true\nend\n",
+        )
+        .run_ruby(LOOP_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("polymorphic loop through passed"), "{}", run.stdout);
+}

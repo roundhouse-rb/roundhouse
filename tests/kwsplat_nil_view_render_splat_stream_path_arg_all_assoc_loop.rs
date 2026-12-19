@@ -142,7 +142,10 @@ const WORKSTREAMS_CONTROLLER: &str = r#"class WorkstreamsController < Applicatio
 
   def visible_loops(admin)
     if admin
-      Loop.all
+      case @tag_name
+      when "none" then Loop.all
+      else Loop.all
+      end
     else
       Loop.where(id: Loop.where(title: "alpha").select(:id))
     end

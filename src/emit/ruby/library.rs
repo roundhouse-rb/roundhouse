@@ -3623,7 +3623,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut [LibraryClass], app: &App) {
                 "  def build_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
                  \x20   merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
                  \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
-                 \x20   merged[:{fk}] = @{owner_key}\n\
+                 \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
                  \x20   yield(record) if block_given?\n\
@@ -3634,7 +3634,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut [LibraryClass], app: &App) {
                  \x20 def create_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
                  \x20   merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
                  \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
-                 \x20   merged[:{fk}] = @{owner_key}\n\
+                 \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
                  \x20   yield(record) if block_given?\n\
@@ -3646,7 +3646,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut [LibraryClass], app: &App) {
                  \x20 def create_{n}!(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
                  \x20   merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
                  \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
-                 \x20   merged[:{fk}] = @{owner_key}\n\
+                 \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
                  \x20   yield(record) if block_given?\n\
@@ -3675,6 +3675,14 @@ pub(crate) fn apply_has_one_builders(lcs: &mut [LibraryClass], app: &App) {
                     .iter()
                     .any(|x| x.name == m.name && x.receiver == MethodReceiver::Instance)
                 {
+                    continue;
+                }
+                // Not only the class's own methods: a class-local builder would shadow an included concern's override.
+                if crate::app::model_includes(model).iter().any(|id| {
+                    app.library_classes.iter().any(|c| {
+                        c.name == *id && c.methods.iter().any(|x| x.name == m.name && x.receiver == MethodReceiver::Instance)
+                    })
+                }) {
                     continue;
                 }
                 m.body.inherit_span(span);
@@ -5352,7 +5360,7 @@ fn rewrite_helper_ivars(e: &mut Expr, names: &std::collections::BTreeSet<Symbol>
                 })
                 .collect();
             // Not the bare multiple assignment first: the Seq then answers the last write, where Ruby answers the right side.
-            let saved = Symbol::from("__rh_helper_masgn");
+            let saved = Symbol::from("__rh_masgn_value");
             let saved_read = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: saved.clone() });
             let mut exprs = vec![
                 Expr::new(

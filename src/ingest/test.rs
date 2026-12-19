@@ -789,9 +789,11 @@ pub fn ingest_test_case_setup(source: &[u8], file: &str) -> IngestResult<Option<
     let root = result.node();
     let mut classes: Vec<ScopedClass<'_>> = Vec::new();
     collect_top_level_classes(&root, &[], &mut classes);
-    for (_, class) in classes {
+    for (scope, class) in classes {
         let Some(path) = class_name_path(&class) else { continue };
-        if path.last().map(String::as_str) != Some("TestCase") {
+        // Not any `…::TestCase`: an `ActionController::TestCase` reopen's callbacks would run on model tests too.
+        let full: Vec<&str> = scope.iter().chain(path.iter()).map(String::as_str).collect();
+        if full != ["ActiveSupport", "TestCase"] {
             continue;
         }
         let Some(body) = class.body() else { continue };
@@ -835,9 +837,11 @@ pub fn ingest_test_case_teardown(source: &[u8], file: &str) -> IngestResult<Opti
     let mut classes: Vec<ScopedClass<'_>> = Vec::new();
     collect_top_level_classes(&root, &[], &mut classes);
     let mut teardowns: Vec<Expr> = Vec::new();
-    for (_, class) in classes {
+    for (scope, class) in classes {
         let Some(path) = class_name_path(&class) else { continue };
-        if path.last().map(String::as_str) != Some("TestCase") {
+        // Not any `…::TestCase`: an `ActionController::TestCase` reopen's callbacks would run on model tests too.
+        let full: Vec<&str> = scope.iter().chain(path.iter()).map(String::as_str).collect();
+        if full != ["ActiveSupport", "TestCase"] {
             continue;
         }
         let Some(body) = class.body() else { continue };
@@ -1721,7 +1725,13 @@ fn ingest_teardown_block(stmt: &Node<'_>, file: &str) -> IngestResult<Option<Exp
     let block = call.block().and_then(|b| b.as_block_node());
     match block {
         Some(block) if call.arguments().is_none() => Ok(Some(match block.body() {
-            Some(body_node) => ingest_expr(&body_node, file)?,
+            // Not the block body as written: composed into `def teardown`, a `next` would leave the method, skipping the other callbacks.
+            Some(body_node) => super::controller::restructure_next_in_block(&ingest_expr(&body_node, file)?).ok_or_else(|| {
+                IngestError::Unsupported {
+                    file: file.into(),
+                    message: "test teardown not modeled: a `next` the teardown block cannot end at as an if/unless".into(),
+                }
+            })?,
             None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
         })),
         _ => Err(IngestError::Unsupported {

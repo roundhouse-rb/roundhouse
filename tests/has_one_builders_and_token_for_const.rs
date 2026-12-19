@@ -224,3 +224,51 @@ end
         "non-native_library_keywords models must not synthesize keyword-splat builders:\n{models_out}"
     );
 }
+
+// A held NOT NULL owner key is read through its reader (the ivar is `@source_id_raw`), and a concern's own
+// `build_<name>` is not shadowed by a class-local builder.
+#[test]
+fn cruby_has_one_builders_read_a_held_owner_key_and_keep_a_concerns_override() {
+    let schema = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table "accounts", force: :cascade do |t|
+    t.integer "source_id", null: false
+  end
+
+  create_table "profiles", force: :cascade do |t|
+    t.integer "account_source_id"
+  end
+end
+"#;
+    let account_rb = r#"class Account < ApplicationRecord
+  include ProfileBuilding
+
+  validates :source_id, presence: true
+  has_one :profile, primary_key: :source_id, foreign_key: :account_source_id
+end
+"#;
+    let concern_rb = r#"module ProfileBuilding
+  extend ActiveSupport::Concern
+
+  def build_profile(attrs = {})
+    "concern"
+  end
+end
+"#;
+    let assertions = r#"
+a = Account.create!(source_id: 42)
+raise "concern override shadowed: #{a.build_profile.inspect}" unless a.build_profile == "concern"
+p = a.create_profile
+raise "owner key: #{p.account_source_id.inspect}" unless p.account_source_id == 42
+puts "PASS held owner key and concern override"
+"#;
+    let run = emit_and_run::empty_app()
+        .write("db/schema.rb", schema)
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("app/models/account.rb", account_rb)
+        .write("app/models/concerns/profile_building.rb", concern_rb)
+        .write("app/models/profile.rb", "class Profile < ApplicationRecord\nend\n")
+        .run_ruby(assertions);
+    run.assert_passes();
+    assert!(run.stdout.contains("PASS held owner key and concern override"), "{}", run.stdout);
+}

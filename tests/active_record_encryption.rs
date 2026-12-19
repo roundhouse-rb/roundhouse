@@ -625,3 +625,20 @@ puts "RAILS_CONFIGURE_ENCRYPTION_OK"
         "rails configure encryption probe failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+const CONFIGURE_ENCRYPTION_LINE: &str = "  config.active_record.encryption.primary_key = \"k\" * 32\n";
+
+// A jump or a bare call needing the application as self is not unwrapped to the initializers file's top level.
+#[test]
+fn a_configure_block_that_jumps_or_needs_application_self_is_left_on_the_ledger() {
+    for (label, extra) in [("bare self call", "  puts secret_key_base\n"), ("next", "  next if ENV[\"SKIP_ENCRYPTION\"]\n")] {
+        let app = App::new();
+        app.write(
+            "config/initializers/active_record_encryption.rb",
+            &format!("Rails.application.configure do\n{extra}{CONFIGURE_ENCRYPTION_LINE}end\n"),
+        );
+        let (_, _, out_ruby) = app.emit("ruby");
+        let inits = std::fs::read_to_string(out_ruby.join("config/initializers.rb")).unwrap_or_default();
+        assert!(!inits.contains("ActiveRecord::Encryption.config.primary_key"), "{label}: unwrapped:\n{inits}");
+    }
+}

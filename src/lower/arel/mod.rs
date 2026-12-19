@@ -826,6 +826,9 @@ fn branch_is_unlifted_relation(
         return branch_is_unlifted_relation(then_branch, schema, registry, assocs, scopes)
             || branch_is_unlifted_relation(else_branch, schema, registry, assocs, scopes);
     }
+    if let ExprNode::Case { arms, .. } = &*tail.node {
+        return arms.iter().any(|arm| branch_is_unlifted_relation(&arm.body, schema, registry, assocs, scopes));
+    }
     if build::try_build_arel_with_assocs(tail, schema, registry, assocs).is_some() {
         return false;
     }
@@ -880,6 +883,16 @@ fn rewrite_arel_branch_keeping_relation(
         changed |= rewrite_arel_inner(cond, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
         changed |= rewrite_arel_branch_keeping_relation(then_branch, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
         changed |= rewrite_arel_branch_keeping_relation(else_branch, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+        return changed;
+    }
+    if let ExprNode::Case { scrutinee, arms } = &mut *expr.node {
+        let mut changed = rewrite_arel_inner(scrutinee, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+        for arm in arms {
+            if let Some(guard) = arm.guard.as_mut() {
+                changed |= rewrite_arel_inner(guard, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+            }
+            changed |= rewrite_arel_branch_keeping_relation(&mut arm.body, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+        }
         return changed;
     }
     if is_liftable_multi_row_select(expr, schema, registry, assocs) {

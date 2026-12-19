@@ -85,6 +85,7 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
                 span,
                 ExprNode::Const { path: vec![Symbol::from("ActiveSupport"), Symbol::from("JSON")] },
             ));
+            typed_active_support_json(recv);
             *method = Symbol::from("encode_without_escape");
             args.clear();
             args.push(receiver);
@@ -104,6 +105,7 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
             span,
             ExprNode::Const { path: vec![Symbol::from("ActiveSupport"), Symbol::from("JSON")] },
         ));
+        typed_active_support_json(recv);
         *method = Symbol::from("encode_without_escape");
         args.clear();
         args.push(receiver);
@@ -120,6 +122,14 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
     expr.ty = Some(Ty::Str);
 }
 
+
+/// Typed so a strict target reports the module it does not load, as it does a written one: not a call that
+/// compiles against nothing (`runtime/ruby/active_support_ext.rb` ships to the ruby family and spinel only).
+fn typed_active_support_json(recv: &mut Option<Expr>) {
+    if let Some(r) = recv.as_mut() {
+        r.ty = Some(Ty::Class { id: crate::ident::ClassId(Symbol::from("ActiveSupport::JSON")), args: vec![].into() });
+    }
+}
 
 fn holds_object(ty: &Ty) -> bool {
     match ty {

@@ -357,7 +357,8 @@ fn rails_encryption_configure(
     let expr = read.ok()?;
     let mut touched_encryption = false;
     let rewritten = rewrite_ar_encryption_config_inner(&expr, &mut touched_encryption);
-    if !touched_encryption {
+    // Not unwrapped to the file's top level: a jump would leave no block, and a bare call there has no application self.
+    if !touched_encryption || leaves_or_needs_application_self(&rewritten, true) {
         return None;
     }
     let exprs = match *rewritten.node {
@@ -365,6 +366,22 @@ fn rails_encryption_configure(
         _ => vec![rewritten],
     };
     Some((starts, exprs))
+}
+
+fn leaves_or_needs_application_self(expr: &Expr, outside_blocks: bool) -> bool {
+    let here = match &*expr.node {
+        ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Return { .. } | ExprNode::Redo | ExprNode::Retry => outside_blocks,
+        ExprNode::Send { recv: None, method, .. } => !matches!(method.as_str(), "config" | "raise" | "require" | "lambda" | "proc"),
+        _ => false,
+    };
+    let outside_blocks = outside_blocks && !matches!(&*expr.node, ExprNode::Lambda { .. } | ExprNode::While { .. });
+    let mut found = here;
+    expr.node.for_each_child(&mut |c| {
+        if !found && leaves_or_needs_application_self(c, outside_blocks) {
+            found = true;
+        }
+    });
+    found
 }
 
 fn is_rails_application_expr(expr: &Expr) -> bool {

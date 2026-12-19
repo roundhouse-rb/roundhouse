@@ -7,7 +7,8 @@
 //!   3. Carrying nested classes/structs defined inside reopened Rails test bases
 //!      (e.g. `FakeSamlResponse = Struct.new(:nameid) { def is_valid? = true }` on
 //!      `ActionDispatch::IntegrationTest`).
-//!   4. Splicing app-wide `teardown do ... end` from `ActiveSupport::TestCase` in
+//!   4. Splicing app-wide `teardown do ... end` from `ActiveSupport::TestCase` (only that owner, and a
+//!      `next` ending just its own block; a support file's helper module beside a class) in
 //!      `test/test_helper.rb` alongside `setup do ... end`.
 
 #[path = "support/emit_and_run.rs"]
@@ -62,6 +63,17 @@ module ActiveSupport
     teardown do
       LifecycleTracker.record(:case_teardown)
     end
+
+    teardown do
+      next if LifecycleTracker.events.empty?
+      LifecycleTracker.record(:guarded_teardown)
+    end
+  end
+end
+
+class ActionController::TestCase
+  teardown do
+    LifecycleTracker.record(:controller_teardown)
   end
 end
 
@@ -89,7 +101,13 @@ end
 end
 "#;
 
-    let item_assertions_rb = r##"module ItemAssertions
+    let item_assertions_rb = r##"class ItemAssertionStub
+  def label
+    "stub"
+  end
+end
+
+module ItemAssertions
   DEFAULT_PREFIX = "item:".freeze
 
   def build_named_item(name: "Alpha")
@@ -144,6 +162,8 @@ class SupportSmokeTest < ActionDispatch::IntegrationTest
     assert_includes LifecycleTracker.events, :case_setup
     assert_includes LifecycleTracker.events, :own_teardown
     assert_includes LifecycleTracker.events, :case_teardown
+    assert_includes LifecycleTracker.events, :guarded_teardown
+    refute_includes LifecycleTracker.events, :controller_teardown
   end
 end
 "#;

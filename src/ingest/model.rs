@@ -5070,7 +5070,7 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
         }
     }
     let owner_snake = snake_case(owner.0.as_str().rsplit("::").next().unwrap_or(owner.0.as_str()));
-    let class_explicit = class_name.is_some();
+    let class_explicit = class_name.is_some() || source_type.is_some();
     let source_name = source.as_deref().map(Symbol::from);
     match method.as_str() {
         "belongs_to" => Some(Association::BelongsTo {

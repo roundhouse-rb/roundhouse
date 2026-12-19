@@ -55,6 +55,11 @@ end
   def pair_joined
     (@first, @second = "p", "q").join("+") + "/#{@first}"
   end
+
+  def masgn_named
+    @masgn
+    (@masgn, @other = 1, 2).join("+")
+  end
 end
 "##,
         )
@@ -92,6 +97,7 @@ end
   <p class="memo"><%= memoized_banner %>|<%= memoized_banner %></p>
   <p class="bump"><%= bump_count %></p>
   <p class="pair"><%= pair_joined %></p>
+  <p class="masgn"><%= masgn_named %></p>
 <% end %>
 "#,
         )
@@ -116,6 +122,7 @@ raise "bad zone dates:\n#{body1}" unless body1.include?('<p class="dates">true,t
 raise "bad memoized_banner #1:\n#{body1}" unless body1.include?('<p class="memo">banner:first|banner:first</p>')
 raise "compound helper ivar writes:\n#{body1}" unless body1.include?('<p class="bump">20:xy</p>')
 raise "multiple assignment value:\n#{body1}" unless body1.include?('<p class="pair">p+q/p</p>')
+raise "an @masgn target:\n#{body1}" unless body1.include?('<p class="masgn">1+2</p>')
 
 # Second request MUST get fresh per-request memoization, not stale "first"
 body2 = req("/widgets", "tag=second")

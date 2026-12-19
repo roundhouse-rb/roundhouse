@@ -19023,9 +19023,13 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
         else {
             continue;
         };
-        let Some(top) = classes.iter().find(|c| {
-            !c.name.0.as_str().contains("::") && (c.is_module || !in_test_folder)
-        }) else {
+        let top_level = |c: &&LibraryClass| !c.name.0.as_str().contains("::");
+        // Not the first top-level declaration: classes come before modules, and a test includes the helper module by name.
+        let Some(top) = classes
+            .iter()
+            .find(|c| top_level(c) && c.is_module)
+            .or_else(|| classes.iter().find(|c| top_level(c) && !in_test_folder))
+        else {
             continue;
         };
         if shared.iter().any(|lc| lc.name == top.name) {

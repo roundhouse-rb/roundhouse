@@ -1405,6 +1405,25 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         }
     }
 
+    // The call form of the builder, `<%= tag(:meta, property: "og:title") %>`: `tag.meta(...)` with the element
+    // named by the first argument. Rails' `tag(:br)` writes `<br />` where the builder writes `<br>`; nothing reads
+    // the difference in HTML.
+    if let ExprNode::Send { recv: None, method, args: sa, block: None, .. } = &*inner.node
+        && method.as_str() == "tag"
+        && !ctx.is_local("tag")
+        && !ctx.app_helper_names.contains("tag")
+        && let Some(ExprNode::Lit { value: Literal::Sym { value: element } }) = sa.first().map(|a| &*a.node)
+        // Only the shapes the builder reads the same way: the element alone, or with a literal options Hash. A
+        // computed `opts` or the legacy `open` argument would be read as content, so those stay as written.
+        && match &sa[1..] {
+            [] => true,
+            [opts] => matches!(&*opts.node, ExprNode::Hash { .. }),
+            _ => false,
+        }
+    {
+        return emit_tag_builder_void_or_content(element.as_str(), &sa[1..], ctx);
+    }
+
     // ActionView dynamic tag builder: `<%= tag.<element>(opts) do
     // ...inner... %>` (lobsters' stories/_form `tag.details`). The
     // receiver is the bare `tag` builder and the method name is the HTML

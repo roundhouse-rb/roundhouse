@@ -381,10 +381,28 @@ pub(super) fn push_schema_methods(
     // format intrinsic; hydration writes stored text via `<col>_raw=`
     // directly. Date seams are native-Ruby-only for now.
     // `normalizes` — the class method the column writers below call.
+    // JSON, serialized, store, and temporal columns store text/ints in the DB
+    // slot while exposing their decoded Ruby value (Array/Hash/Date/Time/Duration)
+    // to `normalizes`, so pass their logical type rather than the raw storage
+    // slot type to avoid coercing non-String values to String before normalizing.
     crate::lower::normalizes::push_normalize_methods(
         methods,
         model,
-        &table.columns.iter().map(|c| (c.name.clone(), super::ty_of_column_slot(c))).collect(),
+        &table
+            .columns
+            .iter()
+            .map(|c| {
+                let slot = ColumnSlot::classify(c, model);
+                let ty = if slot.is_json() || slot.is_serialized() || slot.is_store() {
+                    Ty::Untyped
+                } else if let Some((logical_ty, _, _)) = slot.temporal_seam() {
+                    logical_ty
+                } else {
+                    super::ty_of_column_slot(c)
+                };
+                (c.name.clone(), ty)
+            })
+            .collect(),
         runtime_relation == super::RuntimeRelation::Present,
         &|attr, value, stored| {
             let col = table.columns.iter().find(|c| &c.name == attr)?;
@@ -1947,8 +1965,10 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
     let rhs = if let Some(assigned) = json_assignment {
         crate::lower::normalizes::normalized_write(model, &col.name, assigned.clone())
             .unwrap_or(assigned)
-    } else if let Some(dumped) = slot.json_dump(value.clone()) {
-        dumped
+    } else if slot.is_json() {
+        let value = crate::lower::normalizes::normalized_write(model, &col.name, value.clone())
+            .unwrap_or(value);
+        slot.json_dump(value).expect("is_json")
     } else {
         let normalized = crate::lower::normalizes::normalized_write(model, &col.name, value.clone());
         match normalized.as_ref().filter(|_| raw_inputs).and_then(|call| normalized_enum_store(model, col, call.clone())) {

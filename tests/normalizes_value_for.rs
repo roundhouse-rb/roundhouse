@@ -131,3 +131,48 @@ fn a_normalizes_this_lowering_skips_is_still_reported() {
     );
     assert_eq!(warnings.len(), 2, "{warnings:?}");
 }
+
+// Top-level `next` in a `normalizes` lambda returns from the lambda (and must
+// lower to `return` inside the synthesized `_normalize_<attr>` method, while
+// leaving `next` inside nested blocks alone). A JSON column keeps its Ruby
+// value (Array/Hash) instead of being coerced to a String before normalizing.
+const JSON_AND_NEXT_ARTICLE: &str = r##"  has_many :comments, dependent: :destroy
+  normalizes :tags, with: ->(items) {
+    next items unless items.is_a?(Array)
+    items.filter_map { |item|
+      s = item.to_s.strip
+      next if s.empty?
+      s.downcase
+    }.uniq
+  }
+  normalizes :title, with: ->(title) {
+    next "empty" if title.strip.empty?
+    title.strip
+  }
+"##;
+
+const JSON_AND_NEXT_SCRIPT: &str = r##"
+def check(label, got, want)
+  raise "#{label}: #{got.inspect} (want #{want.inspect})" unless got == want
+end
+a = Article.new(title: "   ", tags: ["  Alpha ", "", "ALPHA", "Beta"])
+check("string top-level next lowers to return", a.title, "empty")
+check("json column keeps Array and preserves nested block next", a.tags, ["alpha", "beta"])
+b = Article.new(title: "  Hi  ", tags: { "keep" => 1 })
+check("string normal path", b.title, "Hi")
+check("json column top-level next passes non-Array through", b.tags, { "keep" => 1 })
+a.body = "A body long enough to validate."
+a.save!
+check("json normalized value round-trips through DB", Article.find(a.id).tags, ["alpha", "beta"])
+puts "json_and_next passed"
+"##;
+
+#[test]
+fn normalizes_top_level_next_and_json_column_on_ruby() {
+    let run = emit_and_run::real_blog()
+        .edit("db/schema.rb", "    t.string \"title\"\n", "    t.string \"title\"\n    t.json \"tags\"\n")
+        .edit("app/models/article.rb", "  has_many :comments, dependent: :destroy\n", JSON_AND_NEXT_ARTICLE)
+        .run_ruby(JSON_AND_NEXT_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("json_and_next passed"), "{}", run.stdout);
+}

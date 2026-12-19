@@ -146,6 +146,7 @@ pub(crate) fn push_normalize_methods(
         let lambda_with = |input: Expr| {
             let mut normalized = body.clone();
             crate::lower::case_lambda::subst(&mut normalized, &param, &input);
+            next_to_return(&mut normalized);
             normalized
         };
         let nil_lit = || synthetic(ExprNode::Lit { value: Literal::Nil });
@@ -472,6 +473,40 @@ fn normalize_condition(model: &ClassId, method: &Symbol, value: Expr) -> Expr {
 
 fn is_normalizer_call(e: &Expr) -> bool {
     matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str().starts_with("_normalize_"))
+}
+
+/// Rewrite top-level `next` in a `normalizes` lambda body to `return`
+/// before inlining it into `def self._normalize_<attr>(value)`: a
+/// lambda's own `next` returns from the lambda, whereas inside a `def`
+/// without an enclosing block it is a Ruby syntax error (`Invalid next`).
+/// Nested lambdas/blocks and `while`/`until` loops own their own `next`
+/// and are not entered.
+fn next_to_return(expr: &mut Expr) {
+    match &mut *expr.node {
+        ExprNode::Lambda { extra_params, .. } => {
+            for p in extra_params {
+                if let Some(default) = &mut p.default {
+                    next_to_return(default);
+                }
+            }
+        }
+        ExprNode::While { cond, .. } => {
+            next_to_return(cond);
+        }
+        ExprNode::Next { value } => {
+            let ret_val = match value.take() {
+                Some(mut v) => {
+                    next_to_return(&mut v);
+                    v
+                }
+                None => synthetic(ExprNode::Lit { value: Literal::Nil }),
+            };
+            *expr.node = ExprNode::Return { value: ret_val };
+        }
+        _ => {
+            expr.node.for_each_child_mut(&mut next_to_return);
+        }
+    }
 }
 
 fn synthetic(node: ExprNode) -> Expr {

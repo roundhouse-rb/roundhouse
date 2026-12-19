@@ -200,9 +200,14 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
         !lc.is_module && lc.parent.is_none() && spliced_factories.contains(lc.name.0.as_str())
     };
     let data_blocks: Vec<&LibraryClass> = lcs.iter().filter(|lc| is_spliced_factory(lc)).collect();
+    let model_names: crate::det::HashSet<&str> =
+        app.models.iter().map(|m| m.name.0.as_str()).collect();
+    let is_model_reopening = |lc: &LibraryClass| {
+        !lc.is_module && lc.parent.is_none() && model_names.contains(lc.name.0.as_str())
+    };
     let emitted_here: crate::det::HashSet<&str> = lcs
         .iter()
-        .filter(|lc| !is_spliced_factory(lc))
+        .filter(|lc| !is_spliced_factory(lc) && !is_model_reopening(lc))
         .map(|lc| lc.name.0.as_str())
         .collect();
     let owner_in_this_tree = |lc: &LibraryClass| -> Option<String> {
@@ -2253,7 +2258,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         library_parent.entry(&other.name).or_insert(other.parent.as_ref());
     }
     for lc in lcs.iter_mut() {
-        if let Some(model) = model_named.get(&lc.name).copied() {
+        if lc.parent.is_some()
+            && let Some(model) = model_named.get(&lc.name).copied()
+        {
             crate::lower::rich_text::push_preload_scope_methods(&mut lc.methods, model);
             if crate::lower::plain_text_attr::record_table_present(&app.schema) {
                 crate::lower::plain_text_attr::push_preload_scope_methods(&mut lc.methods, model);
@@ -2434,7 +2441,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                     .flatten()
                     .filter(|owner| model_named.contains_key(owner))
             });
-        if let Some(model) = model_named.get(&lc.name).copied() {
+        if lc.parent.is_some()
+            && let Some(model) = model_named.get(&lc.name).copied()
+        {
             crate::lower::model_to_library::push_scope_methods(
                 &mut lc.methods,
                 model,
@@ -12586,6 +12595,9 @@ pub(super) fn file_owner(name: &str, app: &App, classes: &[LibraryClass]) -> Str
 /// the MODEL `Account` — whose file then referenced a constant nothing
 /// had loaded. Both sides ask this now.
 fn owns_a_file(name: &str, app: &App, classes: &[LibraryClass]) -> bool {
+    if is_model_named(name, app) {
+        return false;
+    }
     library_classes_named(name, app, classes).iter().any(|c| !c.is_module)
 }
 

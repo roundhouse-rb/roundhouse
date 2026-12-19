@@ -12998,7 +12998,35 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // under the Ruby→Ruby round-trip; under spinel AOT they are priced by
     // the strict whole-graph check, which is the point (spinel as
     // completeness oracle).
-    files.extend(sort_files(emit::ruby::emit_library(app)));
+    // Append reopenings of ActiveRecord models (e.g. `app/models/judge/calibration.rb`
+    // reopening `class Judge` to define `Calibration = Data.define(...)`) onto the
+    // model's own emitted `.rb`/`.rbs` file instead of letting `dedupe_last_wins`
+    // overwrite the lowered model with the parentless reopening.
+    let model_paths: std::collections::HashSet<String> = app
+        .models
+        .iter()
+        .flat_map(|m| {
+            let rb = emit::ruby::class_paths::class_rb(m.name.0.as_str())
+                .to_string_lossy()
+                .into_owned();
+            let rbs = emit::ruby::class_paths::class_rbs(m.name.0.as_str())
+                .to_string_lossy()
+                .into_owned();
+            [rb, rbs]
+        })
+        .collect();
+    for (path, content) in sort_files(emit::ruby::emit_library(app)) {
+        if model_paths.contains(&path)
+            && let Some((_, existing)) = files.iter_mut().rev().find(|(p, _)| p == &path)
+        {
+            if *existing != content {
+                existing.push('\n');
+                existing.push_str(&content);
+            }
+        } else {
+            files.push((path, content));
+        }
+    }
     // Vendored extras whose bodies drive surface no spinel package
     // carries (`facades::EXTRAS_FACADES`) get raising façades at the same
     // require path — spinel AOT prices every reachable body and the

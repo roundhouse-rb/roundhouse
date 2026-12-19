@@ -1954,6 +1954,12 @@ module ActiveRecord
       self
     end
 
+    # Rails' `reset` — drop the loaded records without re-querying immediately.
+    def reset
+      unload_records
+      self
+    end
+
     # Rails' `load` — force the query now and memoize the records.
     def load
       to_a

@@ -369,7 +369,8 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     let params_lcs = self::params::synthesize_params_classes(&params_specs);
     // What `@parent.<assoc>.build` / `.find` expand to: the same
     // declarations the typed association seed reads.
-    let assoc_registry = crate::lower::scope_chain::build_assoc_registry(models);
+    let mut assoc_registry = crate::lower::scope_chain::build_assoc_registry(models);
+    assoc_registry.mark_ambiguous_from_library_classes(library_classes, None);
     let assoc_registry = if let Some(classes) = finder_classes {
         assoc_registry.with_finder_classes(classes)
     } else { assoc_registry };

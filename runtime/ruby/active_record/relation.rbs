@@ -291,6 +291,7 @@ module ActiveRecord
     def none: () -> Relation
     def none!: () -> Relation
     def reload: () -> Relation
+    def reset: () -> Relation
     def load: () -> Relation
     def load_async: () -> Relation
     # `records` is `untyped`, NOT `Array[untyped]`: the body only stores

@@ -4799,6 +4799,11 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             // functions with no instance to receive them.
             if is_helper_module && m.receiver == MethodReceiver::Instance {
                 m.receiver = MethodReceiver::Class;
+                // Rails mixes every helper module into the same ActionView::Base
+                // instance, so private helper methods are callable from templates
+                // and sibling helpers; promoting them to module functions must
+                // expose them publicly on the module.
+                m.visibility = crate::dialect::MethodVisibility::Public;
             }
             // Ground `…url_helpers.<x>_url(record?, host:)` → absolute-URL
             // interpolation BEFORE `rewrite_helper_calls` collapses the

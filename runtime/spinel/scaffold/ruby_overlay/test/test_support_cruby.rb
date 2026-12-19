@@ -228,6 +228,15 @@ module Rails
         ActiveSupport::Notifications.instrument("cache_write.active_support", { key: key.to_s })
         stored
       end
+
+      def read_multi(*names)
+        found = super
+        ActiveSupport::Notifications.instrument("cache_read_multi.active_support", {
+          key: names.map(&:to_s),
+          hits: found.keys.map(&:to_s)
+        })
+        found
+      end
     end
     prepend Instrumented
   end

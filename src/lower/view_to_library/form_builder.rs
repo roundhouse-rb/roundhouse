@@ -2811,11 +2811,16 @@ fn nested_builder_object(binding: &FormBuilderBinding, param: &Symbol, model_nam
         template,
         // Rails' `fields_for` hands the nested builder the form's `namespace:`, and a has_many child its index as
         // `child_index:` (not `index:`, which the builder adds to every field name), for a builder's own `index`.
+        // Forms built by `form_with` also default `allow_method_names_outside_object: true`.
         Expr::new(Span::synthetic(), ExprNode::Hash {
             entries: (!binding.id_prefix.is_empty())
                 .then(|| (lit_sym(Symbol::from("namespace")), lit_str(binding.id_prefix.clone())))
                 .into_iter()
                 .chain(index.map(|i| (lit_sym(Symbol::from("child_index")), i)))
+                .chain(std::iter::once((
+                    lit_sym(Symbol::from("allow_method_names_outside_object")),
+                    Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+                )))
                 .collect(),
             kwargs: false,
         }),

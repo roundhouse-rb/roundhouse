@@ -190,7 +190,50 @@ module Rails
     end
 
     def exist?(key, opts = {})
-      !read(key).nil?
+      k = key.to_s
+      s = shard_of(k)
+      entry = @shards[s][k]
+      return false if entry.nil?
+      return true unless expired?(entry)
+      !live_encoded_after_expiry_recheck(s, k).nil?
+    end
+
+    # Rails' `ActiveSupport::Cache::Store#read_multi(*names)`: returns a Hash
+    # mapping only the requested keys that are present (and unexpired) in the
+    # store to their decoded values.
+    def read_multi(*names)
+      out = {}
+      names.each do |name|
+        k = name.to_s
+        s = shard_of(k)
+        entry = @shards[s][k]
+        next if entry.nil?
+        encoded = expired?(entry) ? live_encoded_after_expiry_recheck(s, k) : entry[0]
+        out[name] = decode(encoded) unless encoded.nil?
+      end
+      out
+    end
+
+    # Rails' `ActiveSupport::Cache::Store#write_multi(hash, options = nil)`.
+    def write_multi(hash, opts = {})
+      hash.each { |name, value| write(name, value, opts) }
+      true
+    end
+
+    # Rails' `ActiveSupport::Cache::Store#fetch_multi(*names, **options, &block)`.
+    def fetch_multi(*names, **opts)
+      found = read_multi(*names)
+      out = {}
+      names.each do |name|
+        if found.key?(name)
+          out[name] = found[name]
+        else
+          value = yield(name)
+          write(name, value, opts)
+          out[name] = value
+        end
+      end
+      out
     end
 
     def clear

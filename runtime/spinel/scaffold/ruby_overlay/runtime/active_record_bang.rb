@@ -257,6 +257,43 @@ module ActiveRecord
       snap.instance_of?(Hash) && !snap.compare_by_identity? ? snap : {}.merge!(snap)
     end
 
+    # Rails' `ActiveModel::Dirty` per-attribute change readers (`<col>_change_to_be_saved`
+    # and `<col>_previous_change`).
+    def attribute_change_to_be_saved(attr_name)
+      attribute_change(attr_name)
+    end
+
+    def attribute_previous_change(attr_name)
+      saved_change_to_attribute(attr_name)
+    end
+
+    def _dirty_change_dispatch(method_name)
+      s = method_name.to_s
+      cols = self.class.schema_columns
+      return nil if cols.empty?
+      if s.end_with?("_change_to_be_saved")
+        col = s[0...-19]
+        return [:attribute_change_to_be_saved, col] if !col.empty? && cols.include?(col.to_sym)
+      elsif s.end_with?("_previous_change")
+        col = s[0...-16]
+        return [:attribute_previous_change, col] if !col.empty? && cols.include?(col.to_sym)
+      end
+      nil
+    end
+
+    def method_missing(name, *args, **kwargs, &block)
+      if args.empty? && kwargs.empty? && block.nil?
+        if (hit = _dirty_change_dispatch(name))
+          return public_send(hit[0], hit[1])
+        end
+      end
+      super
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      !_dirty_change_dispatch(name).nil? || super
+    end
+
     # Rails' `ActiveModel::AttributeMethods::BeforeTypeCast#read_attribute_before_type_cast`:
     # returns the raw stored ivar (`@<attr>_raw` for temporal columns, `@<attr>`
     # for serialized / rich-text columns like `ActionText::RichText#body`, or

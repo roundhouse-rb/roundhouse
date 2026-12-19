@@ -759,3 +759,277 @@ unless ERB::Util.respond_to?(:json_escape)
     end
   end
 end
+
+# ActiveSupport's `core_ext/object/json.rb`: `#as_json(options = nil)` on Ruby
+# core classes so tests and app code calling `.as_json` on Hashes, Arrays,
+# Times, Dates, or scalars behave as in Rails.
+require "time"
+require "date"
+
+class Object
+  unless method_defined?(:as_json)
+    def as_json(options = nil)
+      if respond_to?(:to_hash)
+        to_hash.as_json(options)
+      else
+        h = {}
+        instance_variables.each { |iv| h[iv.to_s.delete_prefix("@")] = instance_variable_get(iv) }
+        h.as_json(options)
+      end
+    end
+  end
+end
+
+[NilClass, TrueClass, FalseClass, Numeric, String].each do |klass|
+  klass.define_method(:as_json) { |_options = nil| self } unless klass.method_defined?(:as_json, false)
+end
+
+class Symbol
+  unless method_defined?(:as_json, false)
+    def as_json(_options = nil)
+      to_s
+    end
+  end
+end
+
+class Array
+  unless method_defined?(:as_json, false)
+    def as_json(options = nil)
+      map { |v| options ? v.as_json(options.dup) : v.as_json }
+    end
+  end
+end
+
+class Hash
+  unless method_defined?(:as_json, false)
+    def as_json(options = nil)
+      subset = if options
+        if (attrs = options[:only])
+          slice(*Array(attrs))
+        elsif (attrs = options[:except])
+          except(*Array(attrs))
+        else
+          self
+        end
+      else
+        self
+      end
+      result = {}
+      subset.each do |k, v|
+        result[k.to_s] = options ? v.as_json(options.dup) : v.as_json
+      end
+      result
+    end
+  end
+end
+
+class Time
+  unless method_defined?(:as_json, false)
+    def as_json(_options = nil)
+      if defined?(ActiveSupport::JSON) && ActiveSupport::JSON.respond_to?(:time_json)
+        ActiveSupport::JSON.time_json(self)
+      else
+        iso8601(3)
+      end
+    end
+  end
+end
+
+class Date
+  unless method_defined?(:as_json, false)
+    def as_json(_options = nil)
+      iso8601
+    end
+  end
+end
+
+# Rails' `ActionController::Parameters` (distinct from `Hash`, as in Rails 5+):
+# tests and app helpers pass `ActionController::Parameters.new(...)` into model
+# sanitizers or strong-parameter boundaries.
+module ActionController
+  unless const_defined?(:Parameters, false)
+    class Parameters
+      def initialize(parameters = {})
+        @parameters = {}
+        (parameters || {}).each do |k, v|
+          @parameters[k.to_s] = convert_value(v)
+        end
+        @permitted = false
+      end
+
+      def permitted?
+        @permitted
+      end
+
+      def permit!
+        @permitted = true
+        @parameters.each_value do |v|
+          v.permit! if v.is_a?(Parameters)
+          v.each { |item| item.permit! if item.is_a?(Parameters) } if v.is_a?(Array)
+        end
+        self
+      end
+
+      def [](key)
+        @parameters[key.to_s]
+      end
+
+      def []=(key, value)
+        @parameters[key.to_s] = convert_value(value)
+      end
+
+      def fetch(key, *args, &block)
+        @parameters.fetch(key.to_s, *args, &block)
+      end
+
+      def dig(*keys)
+        return nil if keys.empty?
+        cur = self[keys.first]
+        keys[1..].each do |k|
+          return nil if cur.nil?
+          cur = cur.is_a?(Parameters) ? cur[k] : (cur.respond_to?(:[]) ? cur[k] : nil)
+        end
+        cur
+      end
+
+      def key?(key)
+        @parameters.key?(key.to_s)
+      end
+      alias has_key? key?
+      alias include? key?
+
+      def keys
+        @parameters.keys
+      end
+
+      def values
+        @parameters.values
+      end
+
+      def empty?
+        @parameters.empty?
+      end
+
+      def blank?
+        @parameters.empty?
+      end
+
+      def present?
+        !blank?
+      end
+
+      def each(&block)
+        return enum_for(:each) unless block
+        @parameters.each(&block)
+        self
+      end
+      alias each_pair each
+
+      def slice(*keys)
+        sub = self.class.new
+        keys.each do |k|
+          ks = k.to_s
+          sub[ks] = @parameters[ks] if @parameters.key?(ks)
+        end
+        sub.permit! if @permitted
+        sub
+      end
+
+      def except(*keys)
+        drop = keys.map(&:to_s)
+        sub = self.class.new(@parameters.reject { |k, _| drop.include?(k) })
+        sub.permit! if @permitted
+        sub
+      end
+
+      def merge(other)
+        other_h = other.is_a?(Parameters) ? other.to_unsafe_h : other.to_h
+        self.class.new(@parameters.merge(other_h.transform_keys(&:to_s)))
+      end
+
+      def require(key)
+        val = self[key]
+        if val.nil? || (val.respond_to?(:empty?) && val.empty?)
+          raise ActionController::ParameterMissing, key if defined?(ActionController::ParameterMissing)
+          raise KeyError, "param is missing or the value is empty: #{key}"
+        end
+        val
+      end
+
+      def permit(*filters)
+        out = {}
+        filters.each do |f|
+          if f.is_a?(Hash)
+            f.each do |k, v|
+              ks = k.to_s
+              next unless @parameters.key?(ks)
+              val = @parameters[ks]
+              if v.is_a?(Array) && v.empty? && val.is_a?(Array)
+                out[ks] = val.select { |item| scalar?(item) }
+              elsif v.is_a?(Array) && val.is_a?(Parameters)
+                out[ks] = val.permit(*v)
+              elsif v.is_a?(Hash) && val.is_a?(Parameters)
+                out[ks] = val.permit(v)
+              end
+            end
+          else
+            ks = f.to_s
+            out[ks] = @parameters[ks] if @parameters.key?(ks) && scalar?(@parameters[ks])
+          end
+        end
+        res = self.class.new(out)
+        res.permit!
+        res
+      end
+
+      def to_unsafe_h
+        @parameters.transform_values { |v| unwrap_value(v) }
+      end
+      alias to_unsafe_hash to_unsafe_h
+
+      def to_h
+        raise "unable to convert unpermitted parameters to hash" unless @permitted
+        to_unsafe_h
+      end
+      alias to_hash to_h
+
+      def stringify_keys
+        to_unsafe_h
+      end
+
+      def as_json(options = nil)
+        to_unsafe_h.as_json(options)
+      end
+
+      def ==(other)
+        other.is_a?(Parameters) && @permitted == other.permitted? && @parameters == other.instance_variable_get(:@parameters)
+      end
+
+      def inspect
+        "#<ActionController::Parameters #{@parameters.inspect} permitted: #{@permitted}>"
+      end
+
+      private
+
+      def scalar?(v)
+        v.nil? || v.is_a?(String) || v.is_a?(Symbol) || v.is_a?(Numeric) || v == true || v == false
+      end
+
+      def convert_value(v)
+        case v
+        when Hash then self.class.new(v)
+        when Array then v.map { |item| convert_value(item) }
+        else v
+        end
+      end
+
+      def unwrap_value(v)
+        case v
+        when Parameters then v.to_unsafe_h
+        when Array then v.map { |item| unwrap_value(item) }
+        else v
+        end
+      end
+    end
+  end
+end

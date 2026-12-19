@@ -99,13 +99,20 @@ pub fn apply_helper_kwarg_positional_lowering(app: &mut App) -> Vec<crate::diagn
         }
         // A test calls the app's methods the same way the app does
         // (`@comment.announce(html: "…")`), against the same flattened
-        // definitions.
+        // definitions — including from constants and carried support modules.
         for tm in &mut app.test_modules {
             let bodies = tm
                 .setup
                 .iter_mut()
                 .chain(tm.tests.iter_mut().map(|t| &mut t.body))
-                .chain(tm.helpers.iter_mut().map(|m| &mut m.body));
+                .chain(tm.helpers.iter_mut().map(|m| &mut m.body))
+                .chain(tm.constants.iter_mut().map(|(_, v)| v))
+                .chain(tm.inner_classes.iter_mut().flat_map(|lc| {
+                    lc.methods
+                        .iter_mut()
+                        .map(|m| &mut m.body)
+                        .chain(lc.constants.iter_mut().map(|(_, v)| v))
+                }));
             for body in bodies {
                 rewrite_class_and_instance(body, &class_params, &instance_params, &mut diagnostics);
             }
@@ -362,8 +369,10 @@ fn carries_keywords(args: &[Expr]) -> bool {
 /// because then the call site genuinely does not say which.
 fn apply_to_test_modules(app: &mut App) {
     for tm in &mut app.test_modules {
-        let mut params: HashMap<Symbol, Vec<Slot>> = HashMap::default();
-        let mut ambiguous: Vec<Symbol> = Vec::new();
+        let mut instance_params: HashMap<Symbol, Vec<Slot>> = HashMap::default();
+        let mut instance_ambiguous: Vec<Symbol> = Vec::new();
+        let mut class_params: HashMap<Symbol, Vec<Slot>> = HashMap::default();
+        let mut class_ambiguous: Vec<Symbol> = Vec::new();
         for m in &tm.helpers {
             // Same two exclusions as the module path: a `rest` parameter
             // ends the simple positional story, and one that SURVIVED as
@@ -372,26 +381,140 @@ fn apply_to_test_modules(app: &mut App) {
                 continue;
             }
             let names: Vec<Slot> = m.params.iter().map(slot_of).collect();
-            if params.insert(m.name.clone(), names).is_some() {
-                ambiguous.push(m.name.clone());
+            match m.receiver {
+                crate::dialect::MethodReceiver::Instance => {
+                    if instance_params.insert(m.name.clone(), names).is_some() {
+                        instance_ambiguous.push(m.name.clone());
+                    }
+                }
+                crate::dialect::MethodReceiver::Class => {
+                    if class_params.insert(m.name.clone(), names).is_some() {
+                        class_ambiguous.push(m.name.clone());
+                    }
+                }
             }
         }
-        for name in ambiguous {
-            params.remove(&name);
+        // Carried support modules (`include SubboardQueries`) also define
+        // instance helpers mixed into the test class; include any whose names
+        // are not already owned by `tm.helpers`.
+        let own_instance_names: crate::det::HashSet<Symbol> =
+            instance_params.keys().cloned().collect();
+        for lc in &tm.inner_classes {
+            if !lc.is_module {
+                continue;
+            }
+            for m in &lc.methods {
+                if m.receiver != crate::dialect::MethodReceiver::Instance
+                    || m.params.iter().any(|p| p.rest || p.keyword || p.forwarding)
+                    || own_instance_names.contains(&m.name)
+                {
+                    continue;
+                }
+                let names: Vec<Slot> = m.params.iter().map(slot_of).collect();
+                if instance_params.insert(m.name.clone(), names).is_some() {
+                    instance_ambiguous.push(m.name.clone());
+                }
+            }
         }
-        if params.is_empty() {
+        for name in instance_ambiguous {
+            instance_params.remove(&name);
+        }
+        for name in class_ambiguous {
+            class_params.remove(&name);
+        }
+        if instance_params.is_empty() && class_params.is_empty() {
             continue;
         }
+        let tm_name = tm.name.0.as_str().to_string();
         if let Some(setup) = &mut tm.setup {
-            rewrite_calls(setup, &params);
+            rewrite_test_calls(setup, &tm_name, &instance_params, &class_params, false);
         }
         for t in &mut tm.tests {
-            rewrite_calls(&mut t.body, &params);
+            rewrite_test_calls(&mut t.body, &tm_name, &instance_params, &class_params, false);
         }
         for m in &mut tm.helpers {
-            rewrite_calls(&mut m.body, &params);
+            let class_scope = m.receiver == crate::dialect::MethodReceiver::Class;
+            rewrite_test_calls(&mut m.body, &tm_name, &instance_params, &class_params, class_scope);
+        }
+        for (_, val) in &mut tm.constants {
+            rewrite_test_calls(val, &tm_name, &instance_params, &class_params, true);
+        }
+        for lc in &mut tm.inner_classes {
+            if !lc.is_module {
+                continue;
+            }
+            for m in &mut lc.methods {
+                let class_scope = m.receiver == crate::dialect::MethodReceiver::Class;
+                rewrite_test_calls(&mut m.body, &tm_name, &instance_params, &class_params, class_scope);
+            }
+            for (_, val) in &mut lc.constants {
+                rewrite_test_calls(val, &tm_name, &instance_params, &class_params, true);
+            }
         }
     }
+}
+
+fn rewrite_test_calls(
+    e: &mut Expr,
+    tm_name: &str,
+    instance_params: &HashMap<Symbol, Vec<Slot>>,
+    class_params: &HashMap<Symbol, Vec<Slot>>,
+    class_scope: bool,
+) {
+    e.node.for_each_child_mut(&mut |c| {
+        rewrite_test_calls(c, tm_name, instance_params, class_params, class_scope);
+    });
+    let ExprNode::Send {
+        recv, method, args, ..
+    } = &mut *e.node
+    else {
+        return;
+    };
+    let slots = match recv {
+        None => {
+            if class_scope {
+                class_params.get(method)
+            } else {
+                instance_params.get(method)
+            }
+        }
+        Some(r) => match &*r.node {
+            ExprNode::SelfRef => {
+                if class_scope {
+                    class_params.get(method)
+                } else {
+                    instance_params.get(method)
+                }
+            }
+            ExprNode::Send { recv: inner_recv, method: m, args: inner_args, .. }
+                if !class_scope
+                    && m.as_str() == "class"
+                    && inner_args.is_empty()
+                    && inner_recv.as_ref().is_none_or(|ir| matches!(&*ir.node, ExprNode::SelfRef)) =>
+            {
+                class_params.get(method)
+            }
+            ExprNode::Const { path } => {
+                let joined: String = path
+                    .iter()
+                    .filter(|s| !s.as_str().is_empty())
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                let short = tm_name.rsplit("::").next().unwrap_or(tm_name);
+                if joined == tm_name || joined == short {
+                    class_params.get(method)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+    };
+    let Some(slots) = slots else {
+        return;
+    };
+    let _ = respell(args, slots, false);
 }
 
 /// One positional slot of a helper: its name, and its default when it

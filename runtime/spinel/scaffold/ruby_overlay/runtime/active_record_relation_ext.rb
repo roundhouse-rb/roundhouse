@@ -139,5 +139,21 @@ module ActiveRecord
       return to_a.select(&block) if block && specs.empty?
       rh_shared_select(*specs)
     end
+
+    # Rails' `FinderMethods#first(limit = nil)` and `#last(limit = nil)`:
+    # the shared runtime splits counted forms into `first_n` / `last_n` for
+    # strict targets, while dynamic call sites and tests invoke `first(n)` /
+    # `last(n)` directly on CRuby.
+    alias_method :rh_shared_first, :first
+
+    def first(limit = nil)
+      limit.nil? ? rh_shared_first : first_n(limit)
+    end
+
+    alias_method :rh_shared_last, :last
+
+    def last(limit = nil)
+      limit.nil? ? rh_shared_last : last_n(limit)
+    end
   end
 end

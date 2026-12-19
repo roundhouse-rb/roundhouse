@@ -367,8 +367,11 @@ fn classify(ty: Option<&Ty>, defs: &AppDefinitions) -> Grounding {
                 // Folding either to never-blank would render
                 // errors_for-style guards unconditionally.
                 Container { nilable: false, whitespace: false }
-            } else if last == "ParamValue" {
-                // Not a fold nor the method: a request value is a string, a hash or an array, and only the runtime predicate answers all three.
+            } else if last == "ParamValue" || matches!(raw.trim_start_matches("::"), "Object" | "BasicObject") {
+                // Not a fold nor the method: a request value is a string, a hash or an array,
+                // and `Object` / `BasicObject` is Ruby's top type (e.g. a sentinel default
+                // `UNCHANGED = Object.new.freeze` on a parameter callers also pass `nil` or `""`
+                // to). Only the runtime predicate answers safely for every value.
                 Runtime
             } else {
                 NeverBlank { nilable: false }

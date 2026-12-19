@@ -162,6 +162,10 @@ module Turbo
         StreamName.signed(StreamName.stream_name_from(streamables))
       end
 
+      def verified_stream_name(signed_stream_name)
+        StreamName.verified(signed_stream_name)
+      end
+
       module ClassMethods
         def verified_stream_name_from_params
           StreamName.verified(params[:signed_stream_name])
@@ -243,6 +247,22 @@ end
 module Turbo
   class StreamsChannel < ActionCable::Channel::Base
     include Turbo::Streams::StreamName::ClassMethods
+
+    # Class-level stream-name API (`turbo-rails` extends `Turbo::Streams::StreamName`
+    # onto `Turbo::StreamsChannel` so callers and tests can call
+    # `Turbo::StreamsChannel.signed_stream_name(...)`, `.verified_stream_name(...)`,
+    # and `.stream_name_from(...)`).
+    def self.stream_name_from(streamables)
+      Turbo::Streams::StreamName.stream_name_from(streamables)
+    end
+
+    def self.signed_stream_name(streamables)
+      Turbo::Streams::StreamName.signed(Turbo::Streams::StreamName.stream_name_from(streamables))
+    end
+
+    def self.verified_stream_name(signed_stream_name)
+      Turbo::Streams::StreamName.verified(signed_stream_name)
+    end
 
     # What `lower_channel_names` bakes into an app channel, spelled here
     # by hand because this class is the runtime's, not the app's:

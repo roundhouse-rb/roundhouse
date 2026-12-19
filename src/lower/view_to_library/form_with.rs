@@ -441,6 +441,17 @@ fn emit_form_inline(
                 *mp_val = var_ref.clone();
             }
         }
+        if !entries.iter().any(|(k, _)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "allow_method_names_outside_object")
+        }) {
+            entries.push((
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from("allow_method_names_outside_object") } },
+                ),
+                Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+            ));
+        }
         let options = Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: false });
         out.push(Expr::new(
             Span::synthetic(),

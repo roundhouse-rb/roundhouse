@@ -281,6 +281,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("broadcast_append_to", Ty::Nil), ("broadcast_prepend_to", Ty::Nil),
         ("broadcast_replace_to", Ty::Nil), ("broadcast_update_to", Ty::Nil),
         ("broadcast_remove_to", Ty::Nil),
+        ("broadcast_refresh_to", Ty::Nil), ("broadcast_refresh_later_to", Ty::Nil),
+        ("broadcast_action_to", Ty::Nil), ("broadcast_action_later_to", Ty::Nil),
+        ("broadcast_render_to", Ty::Nil), ("broadcast_render_later_to", Ty::Nil),
     ], &[]);
     // turbo-rails' helper modules, which a component includes (maybe's ApplicationComponent); the runtime defines
     // them empty, as a template's `turbo_frame_tag` is lowered where it is written.

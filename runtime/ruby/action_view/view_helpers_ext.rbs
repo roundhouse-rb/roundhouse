@@ -23,6 +23,7 @@ module ActionView
     type radio_arg = String | Symbol | Integer | Float | bool | nil | Hash[Symbol | String, html_option_value]
     def self.radio_button_tag_build: (String | Symbol | Integer | Float | bool | nil name, String | Symbol | Integer | Float | bool | nil value, bool is_checked, radio_arg opts) -> String
     def self.radio_button_tag: (String | Symbol | Integer | Float | bool | nil name, String | Symbol | Integer | Float | bool | nil value, *radio_arg args) -> String
+    def self.check_box_tag: (String | Symbol | Integer | Float | bool | nil name, ?(String | Symbol | Integer | Float | bool | nil) value, ?radio_arg checked, ?Hash[Symbol | String, html_option_value] opts) -> String
     def self.capture: () { () -> untyped } -> String
     def self.concat: (String string) -> String
     def self.polymorphic_url: (untyped record, ?only_path: bool) -> String

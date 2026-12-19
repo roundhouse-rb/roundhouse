@@ -266,6 +266,24 @@ module ActionView
       end
     end
 
+    # Bare `check_box_tag name[, value[, checked]][, opts]` — Rails'
+    # `FormTagHelper#check_box_tag` for helper bodies and dynamic calls.
+    def self.check_box_tag(name, value = "1", checked = false, opts = {})
+      name_s = name.to_s
+      attrs = {}
+      attrs[:type] = "checkbox"
+      attrs[:name] = name_s unless name.nil?
+      attrs[:id] = sanitize_to_id(name_s)
+      attrs[:value] = value.to_s unless value.nil?
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          attrs[k.to_sym] = v
+        end
+      end
+      attrs[:checked] = "checked" if checked && !attr_falsy?(checked)
+      "<input#{render_attrs(attrs)}>"
+    end
+
     # `hidden_field_tag "boost[content]", "\u{1F389}"` →
     # `<input type="hidden" name="boost[content]" id="boost_content" value="\u{1F389}" />`
     #

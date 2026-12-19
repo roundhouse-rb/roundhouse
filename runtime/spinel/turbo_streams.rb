@@ -323,6 +323,47 @@ module Turbo
       Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "")
     end
 
+    def self.broadcast_refresh_later_to(*streamables, **attributes)
+      broadcast_refresh_to(*streamables, **attributes)
+    end
+
+    # turbo-rails `broadcast_action_to(*streamables, action:, target: nil, targets: nil, **rendering)`
+    # and its `_later_to` counterpart. When `targets:` is passed without `target:`,
+    # writes `targets="..."` on the `<turbo-stream>` element.
+    def self.broadcast_action_to(*streamables, action:, target: nil, targets: nil, html: nil, content: nil, attributes: "", **_rendering)
+      parts = streamables.flatten.reject do |streamable|
+        streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
+      end
+      return nil if parts.empty?
+      stream = Turbo::Streams::StreamName.stream_name_from(parts)
+      body = (html || content || "").to_s
+      if target.nil? && !targets.nil?
+        extra = %( targets="#{ActionView::ViewHelpers.html_escape(targets.to_s)}")
+        Broadcasts.record(action: action.to_sym, stream: stream, target: "", html: body, attributes: "#{attributes}#{extra}")
+      else
+        Broadcasts.record(action: action.to_sym, stream: stream, target: target.to_s, html: body, attributes: attributes)
+      end
+    end
+
+    def self.broadcast_action_later_to(*streamables, action:, target: nil, targets: nil, html: nil, content: nil, attributes: "", **rendering)
+      broadcast_action_to(*streamables, action: action, target: target, targets: targets, html: html, content: content, attributes: attributes, **rendering)
+    end
+
+    # turbo-rails `broadcast_render_to` / `broadcast_render_later_to`.
+    def self.broadcast_render_to(*streamables, html: nil, content: nil, **_rendering)
+      parts = streamables.flatten.reject do |streamable|
+        streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
+      end
+      return nil if parts.empty?
+      stream = Turbo::Streams::StreamName.stream_name_from(parts)
+      body = (html || content || "").to_s
+      Broadcasts.record(action: :render, stream: stream, target: "", html: body)
+    end
+
+    def self.broadcast_render_later_to(*streamables, **rendering)
+      broadcast_render_to(*streamables, **rendering)
+    end
+
     def self.broadcast_append_to(stream, target:, html:, attributes: "")
       Broadcasts.record(action: :append, stream: stream, target: target, html: html, attributes: attributes)
     end

@@ -9345,6 +9345,7 @@ fn apply_views_aggregator(files: &mut [(String, String)]) {
          # Each file pulls its own dependencies, so the order here is only\n\
          # for legibility (partials first).\n",
     );
+    let has_views = !views.is_empty();
     for path in views {
         // `app/views/x/y.rb` -> require_relative "views/x/y" (relative to
         // `app/views.rb`, whose directory is `app/`).
@@ -9354,6 +9355,11 @@ fn apply_views_aggregator(files: &mut [(String, String)]) {
             .strip_suffix(".rb")
             .unwrap_or(path);
         writeln!(body, "require_relative {anchor:?}").unwrap();
+    }
+    if has_views {
+        body.push_str(
+            "\nActionView::ViewDynamicDispatch.install_on(Views) if defined?(Views) && defined?(ActionView::ViewDynamicDispatch)\n",
+        );
     }
 
     for (path, content) in files.iter_mut() {
@@ -10048,6 +10054,24 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
             .strip_suffix(".rb")
             .unwrap_or(path);
         writeln!(body, "require_relative {anchor:?}").unwrap();
+    }
+
+    let helper_consts: Vec<String> = app
+        .library_classes
+        .iter()
+        .filter(|lc| lc.is_module && app.helper_modules.contains(&lc.name))
+        .map(|lc| lc.name.0.as_str().to_string())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !helper_consts.is_empty() {
+        body.push_str(
+            "\nif defined?(ActionController::Base) && ActionController::Base.respond_to?(:register_helpers)\n  ActionController::Base.register_helpers(*[\n",
+        );
+        for name in &helper_consts {
+            writeln!(body, "    ({name} if defined?({name})),").unwrap();
+        }
+        body.push_str("  ].compact)\nend\n");
     }
 
     if let Some((_, content)) = files.iter_mut().find(|(p, _)| p == "app/models.rb") {

@@ -131,6 +131,91 @@ module ActionView
       out
     end
   end
+
+  # Dynamic helper fallback for `Views::*` modules on CRuby when a template
+  # calls `send(helper_name, ...)` (e.g. `send(:check_box_tag, ...)` or
+  # `send(:radio_button_tag, ...)`). Static calls never enter `method_missing`.
+  module ViewDynamicDispatch
+    def method_missing(name, *args, **kwargs, &block)
+      if ActionView::ViewHelpers.respond_to?(name)
+        return ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
+      end
+      if defined?(ActionController::Base) && ActionController::Base.respond_to?(:helpers)
+        proxy = ActionController::Base.helpers
+        return proxy.public_send(name, *args, **kwargs, &block) if proxy.respond_to?(name)
+      end
+      super
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      ActionView::ViewHelpers.respond_to?(name) ||
+        (defined?(ActionController::Base) && ActionController::Base.respond_to?(:helpers) && ActionController::Base.helpers.respond_to?(name)) ||
+        super
+    end
+
+    def self.install_on(mod)
+      return unless mod.is_a?(Module)
+      mod.constants(false).each do |const_name|
+        child = mod.const_get(const_name, false)
+        next unless child.is_a?(Module) && !child.is_a?(Class)
+        child.extend(self) unless child.is_a?(self)
+        install_on(child)
+      end
+    end
+  end
+end
+
+# Rails' `ApplicationController.helpers` / `ActionController::Base.helpers`
+# class-level proxy: exposes registered `app/helpers/*` module functions,
+# `ActionView::ViewHelpers`, and `RouteHelpers` for callers that hold a
+# reference (`helpers = ApplicationController.helpers; helpers.foo(...)`).
+module ActionController
+  class HelperProxy
+    def initialize(modules)
+      @modules = modules
+    end
+
+    def method_missing(name, *args, **kwargs, &block)
+      @modules.each do |mod|
+        return mod.public_send(name, *args, **kwargs, &block) if mod.respond_to?(name)
+      end
+      if ActionView::ViewHelpers.respond_to?(name)
+        return ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
+      end
+      if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
+        return RouteHelpers.public_send(name, *args, **kwargs, &block)
+      end
+      super
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      @modules.any? { |mod| mod.respond_to?(name) } ||
+        ActionView::ViewHelpers.respond_to?(name) ||
+        (defined?(RouteHelpers) && RouteHelpers.respond_to?(name)) ||
+        super
+    end
+  end
+
+  class Base
+    def self.rh_helper_modules
+      @rh_helper_modules ||= []
+    end
+
+    def self.register_helpers(*mods)
+      list = ActionController::Base.rh_helper_modules
+      mods.each { |m| list << m if m && !list.include?(m) }
+      ActionController::Base.instance_variable_set(:@rh_helpers_proxy, nil)
+    end
+
+    def self.helpers
+      proxy = ActionController::Base.instance_variable_get(:@rh_helpers_proxy)
+      if proxy.nil?
+        proxy = HelperProxy.new(ActionController::Base.rh_helper_modules)
+        ActionController::Base.instance_variable_set(:@rh_helpers_proxy, proxy)
+      end
+      proxy
+    end
+  end
 end
 
 module I18n

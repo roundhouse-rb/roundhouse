@@ -93,6 +93,27 @@ module ActionView
     def self.content_for?(slot)
       !get_slot(slot).strip.empty?
     end
+
+    # FormTagHelper input builders return SafeBuffer in Rails so dynamic calls
+    # (e.g. `<%= send(type, name, value, checked, ...) %>` wrapped in
+    # `html_escape(... .to_s)`) render unescaped HTML.
+    if singleton_class.method_defined?(:check_box_tag)
+      class << self
+        alias_method :__rh_raw_check_box_tag, :check_box_tag
+      end
+      def self.check_box_tag(name, value = "1", checked = false, opts = {})
+        SafeString.new(__rh_raw_check_box_tag(name, value, checked, opts))
+      end
+    end
+
+    if singleton_class.method_defined?(:radio_button_tag)
+      class << self
+        alias_method :__rh_raw_radio_button_tag, :radio_button_tag
+      end
+      def self.radio_button_tag(name, value, *args)
+        SafeString.new(__rh_raw_radio_button_tag(name, value, *args))
+      end
+    end
   end
 end
 

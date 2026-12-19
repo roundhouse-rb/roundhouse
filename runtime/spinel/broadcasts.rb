@@ -145,6 +145,8 @@ module Broadcasts
       %(<turbo-stream#{attributes} action="refresh"></turbo-stream>)
     elsif action == "remove"
       %(<turbo-stream#{attributes} action="remove" target="#{target}"></turbo-stream>)
+    elsif target.empty? && attributes.include?("targets=")
+      %(<turbo-stream#{attributes} action="#{action}"><template>#{html}</template></turbo-stream>)
     else
       %(<turbo-stream#{attributes} action="#{action}" target="#{target}"><template>#{html}</template></turbo-stream>)
     end

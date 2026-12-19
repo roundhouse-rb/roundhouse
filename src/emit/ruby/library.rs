@@ -5437,6 +5437,8 @@ fn is_framework_view_helper(name: &str) -> bool {
             // file. campfire's quick-boost forms carry the emoji this
             // way, one per reaction on every message.
             | "hidden_field_tag"
+            | "check_box_tag"
+            | "radio_button_tag"
             | "text_area_tag"
             | "select_tag"
             | "options_for_select"
@@ -5939,6 +5941,21 @@ fn ground_helper_super(body: &mut Expr, name: &Symbol, params: &[crate::dialect:
     walk(body, name, params, simple);
 }
 
+/// `<Const ending in Base or Controller>.helpers` — e.g.
+/// `ActionController::Base.helpers` or `ApplicationController.helpers`.
+fn is_controller_dot_helpers(node: &ExprNode) -> bool {
+    if let ExprNode::Send { recv: Some(r), method, args, block, .. } = node {
+        if method.as_str() == "helpers" && args.is_empty() && block.is_none() {
+            if let ExprNode::Const { path } = &*r.node {
+                return path
+                    .last()
+                    .is_some_and(|s| s.as_str() == "Base" || s.as_str().ends_with("Controller"));
+            }
+        }
+    }
+    false
+}
+
 /// `<Const ending in Base>.helpers` — the Rails idiom
 /// `ActionController::Base.helpers.image_path(...)` used to reach view
 /// helpers from a model. Collapses to the ViewHelpers module so the
@@ -6149,6 +6166,23 @@ fn rewrite_helper_calls(
     view_visible: &std::collections::BTreeSet<Symbol>,
     view_context: &crate::det::HashSet<Symbol>,
 ) {
+    // `<ControllerConst>.helpers.<app_helper>(…)` (e.g.
+    // `ApplicationController.helpers.step_duration(seconds)` or
+    // `ActionController::Base.helpers.my_helper(x)`): rewrite the receiver
+    // directly to the defining app helper module before descending so Case 1
+    // does not prematurely collapse `ActionController::Base.helpers` to
+    // `ActionView::ViewHelpers`. Saved references (`h = ApplicationController.helpers`)
+    // fall through to the runtime `ActionController::Base.helpers` proxy on CRuby.
+    if let ExprNode::Send { recv: Some(r), method, .. } = &mut *expr.node {
+        if is_controller_dot_helpers(&r.node) {
+            if let Some(module) = index.get(method) {
+                *r.node = ExprNode::Const {
+                    path: module.0.as_str().split("::").map(Symbol::from).collect(),
+                };
+            }
+        }
+    }
+
     expr.node.for_each_child_mut(&mut |c| {
         rewrite_helper_calls(
             c,

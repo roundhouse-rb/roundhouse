@@ -471,6 +471,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
+                        ctx.app_has_custom_any,
                     ),
                     then_branch,
                     else_branch,
@@ -1430,18 +1431,25 @@ fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
         }
         ViewUrlArg::RecordRef { name } => {
             let singular = singularize(name);
+            let helper = format!("{singular}_path");
             // The NAME is the convention; when it names no route
             // (lobsters' `link_to recipient.username, recipient` over
             // `mod_mail.recipients`), the analyzer's type for the local
             // names the one Rails' polymorphic_path would pick. The
             // record rides whole, like the association-reader arm above.
-            if !ctx.route_helper_arity.contains_key(format!("{singular}_path").as_str()) {
+            if !ctx.route_helper_arity.contains_key(helper.as_str()) {
                 if let Some(crate::ty::Ty::Class { id, .. }) =
                     url.ty.as_ref().map(crate::ty::Ty::peel_nilable)
                 {
                     if let Some(call) = typed_record_path(ctx, id.0.as_str(), url) {
                         return Some(call);
                     }
+                }
+                // When the route table is populated and neither a route helper
+                // nor a model matches this local name (e.g. `each do |_, label, path|
+                // link_to label, path`), the local holds a URL string directly.
+                if !ctx.route_helper_arity.is_empty() && !ctx.model_singulars.contains(&singular) {
+                    return Some(var_ref(Symbol::from(name)));
                 }
             }
             let param = if ctx.slug_models.contains(&singular) { "to_param" } else { "id" };
@@ -1454,7 +1462,7 @@ fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
             );
             Some(super::member_path_call(
                 ctx,
-                &format!("{singular}_path"),
+                &helper,
                 id_expr,
             ))
         }

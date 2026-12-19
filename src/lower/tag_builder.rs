@@ -155,6 +155,39 @@ pub fn apply_tag_builder_lowering(
     diags
 }
 
+/// Lower expression-position `tag.<el>(...)` (and legacy `tag(:el, ...)`)
+/// calls that survive inside a lowered view method body — for example
+/// `locals: { head: tag.label(...), foot: tag.footer(...) { ... } }` or
+/// `link_to tag.span(label), path`. ERB-statement `<%= tag.div do %>`
+/// blocks have already been walked into `io <<` statements by
+/// `view_to_library`, so every remaining bare `tag.<el>` send in a view
+/// method is a plain-Ruby expression whose block is captured via
+/// `ActionView::ViewHelpers.capture`.
+pub(crate) fn lower_view_tag_builders_in_method(
+    method: &mut crate::dialect::MethodDef,
+    app: &App,
+    local_shadows_tag: bool,
+    mark_html_safe: bool,
+) {
+    let app_tag = app.helper_method_index.contains_key(&Symbol::from("tag"))
+        || app.view_visible_controller_methods.contains(&Symbol::from("tag"));
+    if app_tag || local_shadows_tag {
+        return;
+    }
+    let mut diags = Vec::new();
+    rewrite_view_tag_expr(&mut method.body, mark_html_safe, &mut diags);
+}
+
+fn rewrite_view_tag_expr(expr: &mut Expr, mark_html_safe: bool, diags: &mut Vec<Diagnostic>) {
+    expr.node.for_each_child_mut(&mut |child| {
+        rewrite_view_tag_expr(child, mark_html_safe, diags);
+    });
+    if rewrite_legacy_tag_with_safe(expr, mark_html_safe, diags) {
+        return;
+    }
+    rewrite_tag_send(expr, /*qualify_capture=*/ true, mark_html_safe, diags);
+}
+
 /// An app's own `stylesheet_link_tag` that a view's or helper's bare call
 /// reaches: an instance method of an `app/helpers` module, or a
 /// controller's `helper_method`. A helper's `def self.stylesheet_link_tag`
@@ -494,10 +527,22 @@ fn rewrite(
         return;
     }
 
+    if own_tag {
+        return;
+    }
+    rewrite_tag_send(expr, /*qualify_capture=*/ false, /*mark_html_safe=*/ true, diags);
+}
+
+fn rewrite_tag_send(
+    expr: &mut Expr,
+    qualify_capture: bool,
+    mark_html_safe: bool,
+    diags: &mut Vec<Diagnostic>,
+) {
     let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node else {
         return;
     };
-    if own_tag || !is_tag_helper(recv) {
+    if !is_tag_helper(recv) {
         return;
     }
     let name = match method.as_str() {
@@ -559,7 +604,15 @@ fn rewrite(
             expr,
             "attributes are a computed expression, not a literal hash",
         ));
-        *expr = content_tag_fallback(&name, content, args.last().cloned(), block, expr.span);
+        *expr = content_tag_fallback(
+            &name,
+            content,
+            args.last().cloned(),
+            block,
+            expr.span,
+            qualify_capture,
+            mark_html_safe,
+        );
         return;
     }
 
@@ -574,7 +627,7 @@ fn rewrite(
             // `tag.div(…) { … }` — the block IS the content, and it is
             // written with `concat`, which is what `capture` models.
             (Some(block), _) => {
-                parts.push(InterpPart::Expr { expr: capture_call(block, span) });
+                parts.push(InterpPart::Expr { expr: capture_call_with(block, span, qualify_capture) });
             }
             (None, Some(content)) => {
                 parts.push(InterpPart::Expr { expr: escaped_content(content) });
@@ -586,7 +639,7 @@ fn rewrite(
 
     let mut built = string_interp(parts);
     qualify_view_helpers(&mut built);
-    *expr = html_safe(built, span);
+    *expr = if mark_html_safe { html_safe(built, span) } else { built };
 }
 
 /// turbo-rails' `turbo_frame_tag` written in a HELPER body — the same
@@ -1081,7 +1134,7 @@ fn rewrite_content_tag(expr: &mut Expr, diags: &mut Vec<Diagnostic>) -> bool {
         Some(ExprNode::Hash { entries, .. }) => entries.clone(),
         Some(_) => {
             diags.push(residue(expr, "attributes are a computed expression, not a literal hash"));
-            *expr = content_tag_fallback(&name, content, opts, block, span);
+            *expr = content_tag_fallback(&name, content, opts, block, span, false, true);
             return true;
         }
     };
@@ -1110,6 +1163,10 @@ fn rewrite_content_tag(expr: &mut Expr, diags: &mut Vec<Diagnostic>) -> bool {
 }
 
 fn rewrite_legacy_tag(expr: &mut Expr, diags: &mut Vec<Diagnostic>) -> bool {
+    rewrite_legacy_tag_with_safe(expr, true, diags)
+}
+
+fn rewrite_legacy_tag_with_safe(expr: &mut Expr, mark_html_safe: bool, diags: &mut Vec<Diagnostic>) -> bool {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
         return false;
     };
@@ -1148,7 +1205,7 @@ fn rewrite_legacy_tag(expr: &mut Expr, diags: &mut Vec<Diagnostic>) -> bool {
     // A lone `ViewHelpers` resolves against the enclosing helper module
     // and raises NameError — same reason the two builder paths do this.
     qualify_view_helpers(&mut built);
-    *expr = html_safe(built, span);
+    *expr = if mark_html_safe { html_safe(built, span) } else { built };
     true
 }
 
@@ -1210,10 +1267,21 @@ fn qualify_view_helpers(expr: &mut Expr) {
 /// belongs here rather than in nine runtime `capture`s, whose `yield`
 /// would otherwise raise LocalJumpError on the frame that has no body.
 fn capture_call(block: Expr, span: crate::span::Span) -> Expr {
+    capture_call_with(block, span, false)
+}
+
+fn capture_call_with(block: Expr, span: crate::span::Span, qualify: bool) -> Expr {
     let call = Expr::new(
         span,
         ExprNode::Send {
-            recv: None,
+            recv: qualify.then(|| {
+                Expr::new(
+                    span,
+                    ExprNode::Const {
+                        path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")],
+                    },
+                )
+            }),
             method: Symbol::from("capture"),
             args: vec![],
             block: Some(block.clone()),
@@ -1293,6 +1361,8 @@ fn content_tag_fallback(
     opts: Option<Expr>,
     block: Option<Expr>,
     span: crate::span::Span,
+    qualify_capture: bool,
+    mark_html_safe: bool,
 ) -> Expr {
     let mut sym = Expr::new(
         span,
@@ -1302,17 +1372,26 @@ fn content_tag_fallback(
     let body = match (block, content) {
         (Some(block), Some(content)) if matches!(&*block.node, ExprNode::Var { .. }) => {
             let given = Expr::new(span, ExprNode::Send { recv: Some(block.clone()), method: Symbol::from("nil?"), args: vec![], block: None, parenthesized: false });
-            let captured = Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("capture"), args: vec![], block: Some(block), parenthesized: false });
+            let captured = Expr::new(span, ExprNode::Send {
+                recv: qualify_capture.then(|| {
+                    Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] })
+                }),
+                method: Symbol::from("capture"),
+                args: vec![],
+                block: Some(block),
+                parenthesized: false,
+            });
             Expr::new(span, ExprNode::If { cond: given, then_branch: content, else_branch: captured })
         }
-        (Some(block), _) => capture_call(block, span),
+        (Some(block), _) => capture_call_with(block, span, qualify_capture),
         (None, content) => content.unwrap_or_else(|| lit_str(String::new())),
     };
     let mut args = vec![sym, body];
     if let Some(opts) = opts {
         args.push(opts);
     }
-    let mut built = html_safe(view_helpers_call("content_tag", args), span);
+    let call = view_helpers_call("content_tag", args);
+    let mut built = if mark_html_safe { html_safe(call, span) } else { call };
     // QUALIFY HERE, not at the call sites. `view_helpers_call` builds a bare
     // `ViewHelpers.<m>`, and the emitted tree defines the module only as
     // `ActionView::ViewHelpers` — there is no top-level alias. The inline

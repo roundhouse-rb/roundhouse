@@ -294,6 +294,7 @@ pub struct ViewLowerCtx<'a> {
     /// See the ViewCtx field of the same name. Off unless the emitter
     /// opts in with [`ViewLowerCtx::observe_form_with_entry`].
     form_with_entry: bool,
+    app_has_custom_any: bool,
     model_param_keys: std::rc::Rc<crate::det::HashMap<String, String>>,
 }
 
@@ -396,6 +397,7 @@ impl<'a> ViewLowerCtx<'a> {
             hidden_autocomplete: app.hidden_field_autocomplete,
             nested_attributes: std::rc::Rc::new(crate::lower::view::nested_attribute_associations(app)),
             form_with_entry: false,
+            app_has_custom_any: app_has_custom_any(app),
         }
     }
 
@@ -930,6 +932,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         hidden_autocomplete: lx.hidden_autocomplete,
         nested_attributes: lx.nested_attributes.clone(),
         form_with_entry: lx.form_with_entry,
+        app_has_custom_any: lx.app_has_custom_any,
         model_param_keys: lx.model_param_keys.clone(),
         stylesheets: app.stylesheets.clone(),
         lexxy: app.gem_lock.as_ref().is_some_and(|lock| lock.has("lexxy")),
@@ -1004,35 +1007,40 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             record_var: record_var.clone(),
             form_method_var: form_method_var.clone(),
             id_prefix: binding.id_prefix.clone(),
-            recordless: false,
+            recordless: binding.recordless,
             overridden: overridden.clone(),
             builder: builder.clone(),
             child_counters: Default::default(),
         });
 
-        let record_ref = Expr::new(
-            Span::synthetic(),
-            ExprNode::Var { id: VarId(0), name: record_var },
-        );
-        let persisted = send(
-            Some(record_ref),
-            "persisted?",
-            Vec::new(),
-            None,
-            false,
-        );
+        let form_method_value = if binding.recordless {
+            lit_sym(Symbol::from("post"))
+        } else {
+            let record_ref = Expr::new(
+                Span::synthetic(),
+                ExprNode::Var { id: VarId(0), name: record_var },
+            );
+            let persisted = send(
+                Some(record_ref),
+                "persisted?",
+                Vec::new(),
+                None,
+                false,
+            );
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::If {
+                    cond: persisted,
+                    then_branch: lit_sym(Symbol::from("patch")),
+                    else_branch: lit_sym(Symbol::from("post")),
+                },
+            )
+        };
         prelude.push(Expr::new(
             Span::synthetic(),
             ExprNode::Assign {
                 target: LValue::Var { id: VarId(0), name: form_method_var },
-                value: Expr::new(
-                    Span::synthetic(),
-                    ExprNode::If {
-                        cond: persisted,
-                        then_branch: lit_sym(Symbol::from("patch")),
-                        else_branch: lit_sym(Symbol::from("post")),
-                    },
-                ),
+                value: form_method_value,
             },
         ));
     }
@@ -1073,6 +1081,22 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             mutates_self: false,
             block_param: None,
     };
+
+    // Lower expression-position `tag.<el>(...)` calls that survived the
+    // ERB walk (e.g. `locals: { head: tag.label(...) }` or `link_to
+    // tag.span(...), path`). Runs before typing and Ruby helper/route
+    // qualification so expressions inside the tag builder get both.
+    // Only a genuine view local named `tag` shadows Rails' tag builder;
+    // an ivar parameter lowered from `@tag` does not.
+    let local_shadows_tag = (ctx.locals.iter().any(|l| l == "tag")
+        && !ctx.ivar_params.iter().any(|l| l == "tag"))
+        || ctx.assigned_locals.iter().any(|l| l == "tag");
+    crate::lower::tag_builder::lower_view_tag_builders_in_method(
+        &mut method,
+        app,
+        local_shadows_tag,
+        lx.form_with_entry,
+    );
 
     // Run the body-typer over the lowered body so per-target emitters
     // get typed Sends (e.g. `articles.empty?` with recv typed as
@@ -2533,6 +2557,8 @@ pub(crate) struct PartialFormBinding {
     pub(crate) builder: Option<String>,
     /// The defining form's options with a literal value, which Rails hands the builder (`layout: :horizontal`).
     pub(crate) builder_options: Vec<(Symbol, Literal)>,
+    /// True when the defining `form_with` had no backing model record (`scope:` / `url:` only, `f.object == nil`).
+    pub(crate) recordless: bool,
 }
 
 pub(crate) fn partial_form_bindings(
@@ -2707,6 +2733,7 @@ fn partial_form_bindings_and_conflicts(
                                     builder: form.builder.clone(),
                                     // Not a stock builder's options: only an overriding builder is rebuilt from them, and they would split equal bindings.
                                     builder_options: if form.builder.is_some() { form.options.clone() } else { Vec::new() },
+                                    recordless: form.recordless,
                                 },
                             ));
                         }
@@ -2725,6 +2752,7 @@ fn partial_form_bindings_and_conflicts(
         /// The typed model's class, unless an explicit `scope:` names the fields.
         model_class: Option<String>,
         scoped: bool,
+        recordless: bool,
         builder: Option<String>,
         options: Vec<(Symbol, Literal)>,
     }
@@ -2746,7 +2774,8 @@ fn partial_form_bindings_and_conflicts(
                     if let Some(form_param) = params.first().filter(|_| extra_params.is_empty()) {
                         let mut record_refs: HashSet<String> = HashSet::default();
                         let mut id_prefix = String::new();
-                        let mut scope = FormScope { model_name: None, model_class: None, scoped: false, builder: None, options: Vec::new() };
+                        let mut has_model = false;
+                        let mut scope = FormScope { model_name: None, model_class: None, scoped: false, recordless: false, builder: None, options: Vec::new() };
                         for arg in args {
                             if let ExprNode::Hash { entries, .. } = &*arg.node {
                                 for (k, v) in entries {
@@ -2762,6 +2791,9 @@ fn partial_form_bindings_and_conflicts(
                                     }
                                     match key.as_str() {
                                         "model" => {
+                                            if !matches!(&*v.node, ExprNode::Lit { value: Literal::Nil }) {
+                                                has_model = true;
+                                            }
                                             // Rails' prefix is the model's `param_key`, not the reference's name (`@edit_user` → `user`).
                                             // `model: [account, article]` names the fields after its last element, as Rails does.
                                             let named = match &*v.node {
@@ -2808,6 +2840,7 @@ fn partial_form_bindings_and_conflicts(
                                 }
                             }
                         }
+                        scope.recordless = !has_model;
                         render_edges(
                             body,
                             own_dir,
@@ -2872,7 +2905,7 @@ fn partial_form_bindings_and_conflicts(
                     &binding.form_local,
                     &refs,
                     &binding.id_prefix,
-                    &FormScope { model_name: Some(binding.model_name.clone()), model_class: binding.model_class.clone(), scoped: false, builder: binding.builder.clone(), options: binding.builder_options.clone() },
+                    &FormScope { model_name: Some(binding.model_name.clone()), model_class: binding.model_class.clone(), scoped: false, recordless: binding.recordless, builder: binding.builder.clone(), options: binding.builder_options.clone() },
                     &stems,
                     &mut next,
                 );
@@ -5841,6 +5874,10 @@ pub(super) struct ViewCtx {
     /// `ActionView::Base.new.form_with` entry (Ruby family only — see
     /// `form_with::form_with_entry`).
     pub(super) form_with_entry: bool,
+    /// True when any app class/model/Data defines an instance `def any?`
+    /// without defining `def empty?`; keeps untyped `x.any?` calls from
+    /// being rewritten to `!x.empty?`.
+    pub(super) app_has_custom_any: bool,
     pub(super) model_param_keys: std::rc::Rc<crate::det::HashMap<String, String>>,
     /// Stylesheet logical names ingested from `app/assets/stylesheets/`
     /// + `app/assets/builds/`. Used by the `stylesheet_link_tag(:app,
@@ -6427,6 +6464,36 @@ fn nilable_scalar_reader_names(app: &App) -> crate::det::HashSet<String> {
         }
     }
     out
+}
+
+/// True when any class, `Data.define` block, or model defines an instance
+/// `any?` without also defining `empty?`. In that case `predicates.rs`
+/// preserves `x.any?` on untyped/class receivers instead of rewriting to
+/// `!x.empty?`.
+fn app_has_custom_any(app: &App) -> bool {
+    let custom_any = |methods: &[&MethodDef]| {
+        let has_any = methods.iter().any(|m| {
+            matches!(m.receiver, MethodReceiver::Instance) && m.name.as_str() == "any?"
+        });
+        let has_empty = methods.iter().any(|m| {
+            matches!(m.receiver, MethodReceiver::Instance) && m.name.as_str() == "empty?"
+        });
+        has_any && !has_empty
+    };
+    app.library_classes.iter().any(|lc| {
+        let refs: Vec<&MethodDef> = lc.methods.iter().collect();
+        custom_any(&refs)
+    }) || app.models.iter().any(|m| {
+        let refs: Vec<&MethodDef> = m
+            .body
+            .iter()
+            .filter_map(|item| match item {
+                crate::dialect::ModelBodyItem::Method { method, .. } => Some(method),
+                _ => None,
+            })
+            .collect();
+        custom_any(&refs)
+    })
 }
 
 /// Per-model bool-reader names (full class identity → reader set):

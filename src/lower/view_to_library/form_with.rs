@@ -681,6 +681,7 @@ fn bind_form_options_if_needed(
             &ctx.nullable_locals,
             &ctx.reference_reads,
             &ctx.nilable_scalar_reads,
+            ctx.app_has_custom_any,
         )
     }
     fn bind_val(
@@ -795,6 +796,7 @@ fn emit_open_form_tag_led(
             &ctx.nullable_locals,
             &ctx.reference_reads,
             &ctx.nilable_scalar_reads,
+            ctx.app_has_custom_any,
         )),
         other => other,
     };
@@ -2319,6 +2321,7 @@ mod tests {
             hidden_autocomplete: false,
             nested_attributes: Default::default(),
             form_with_entry: true,
+            app_has_custom_any: false,
             model_param_keys: Default::default(),
             stylesheets: Vec::new(),
             lexxy: false,

@@ -448,7 +448,7 @@ fn wrap_field_errors(
     binding: &FormBuilderBinding,
     ctx: &ViewCtx,
 ) -> Vec<Expr> {
-    if !kind.wraps_field_errors() || !binding.metadata_class(ctx).is_some_and(|class| ctx.i18n.has_errors_for(class)) || ctx.i18n.field_error_proc().is_some() {
+    if binding.recordless || !kind.wraps_field_errors() || !binding.metadata_class(ctx).is_some_and(|class| ctx.i18n.has_errors_for(class)) || ctx.i18n.field_error_proc().is_some() {
         return out;
     }
     let Some(field_sym) = field_symbol(field) else { return out };
@@ -857,7 +857,13 @@ fn emit_select_reading(
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     };
     let field_str = field_sym.as_str();
-    let value_read = current.unwrap_or_else(|| field_value_read(binding, field_sym.clone(), ctx));
+    let selected_opt = opts.iter().find_map(|(k, v)| match &*k.node {
+        ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "selected" => Some(v.clone()),
+        _ => None,
+    });
+    let value_read = current
+        .or(selected_opt)
+        .unwrap_or_else(|| field_value_read(binding, field_sym.clone(), ctx));
     // Read once into locals: Rails evaluates `required:` and `disabled:` once, and here each is read by the blank option,
     // the hidden companion and the select.
     // Not only those two: binding them alone would run them ahead of the options written before them.
@@ -912,7 +918,7 @@ fn emit_select_reading(
         .iter()
         .filter(|(k, _)| {
             !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
-                if matches!(value.as_str(), "include_blank" | "multiple" | "include_hidden" | "prompt"))
+                if matches!(value.as_str(), "include_blank" | "multiple" | "include_hidden" | "prompt" | "selected"))
         })
         .cloned()
         .collect();
@@ -3134,6 +3140,7 @@ fn emit_valueless_input_field(
                     &ctx.nullable_locals,
                     &ctx.reference_reads,
                     &ctx.nilable_scalar_reads,
+                    ctx.app_has_custom_any,
                 )
             }
             fn bind_opt_val(
@@ -3337,6 +3344,7 @@ fn ground_merged(v: Expr, ctx: &ViewCtx) -> Expr {
         &ctx.nullable_locals,
         &ctx.reference_reads,
         &ctx.nilable_scalar_reads,
+        ctx.app_has_custom_any,
     );
     let then_branch = ground_merged(then_branch.clone(), ctx);
     let else_branch = ground_merged(else_branch.clone(), ctx);

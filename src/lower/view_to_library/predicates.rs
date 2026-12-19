@@ -49,6 +49,7 @@ pub(super) fn rewrite_predicates(
     nullable: &crate::det::HashSet<String>,
     refs: &crate::det::HashSet<String>,
     nilable_reads: &crate::det::HashSet<String>,
+    app_has_custom_any: bool,
 ) -> Expr {
     let new_node = match &*cond.node {
         ExprNode::Send {
@@ -58,7 +59,7 @@ pub(super) fn rewrite_predicates(
             block: None,
             ..
         } if args.is_empty() => {
-            let rewritten_recv = rewrite_predicates(r, nullable, refs, nilable_reads);
+            let rewritten_recv = rewrite_predicates(r, nullable, refs, nilable_reads, app_has_custom_any);
             // Bareword references (Rails flash helpers like `notice`) are
             // parsed as `Send { recv: None, method: <name>, args: [] }`
             // until something binds them as Vars; accept either shape.
@@ -148,14 +149,35 @@ pub(super) fn rewrite_predicates(
                     return call;
                 }
                 "any?" => {
-                    let empty_call = send(
-                        Some(rewritten_recv.clone()),
-                        "empty?",
-                        Vec::new(),
-                        None,
-                        false,
+                    // When the app defines a class/Data with a custom `def any?`
+                    // and no `def empty?`, rewriting an untyped or nominal-class
+                    // `r.any?` to `!r.empty?` raises NoMethodError at runtime.
+                    let known_collection = matches!(
+                        r.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+                        Some(
+                            crate::ty::Ty::Array { .. }
+                                | crate::ty::Ty::Hash { .. }
+                                | crate::ty::Ty::Relation { .. }
+                        )
                     );
-                    let not_empty = send(None, "!", vec![empty_call], None, false);
+                    let predicate = if app_has_custom_any && !known_collection {
+                        send(
+                            Some(rewritten_recv.clone()),
+                            "any?",
+                            Vec::new(),
+                            None,
+                            false,
+                        )
+                    } else {
+                        let empty_call = send(
+                            Some(rewritten_recv.clone()),
+                            "empty?",
+                            Vec::new(),
+                            None,
+                            false,
+                        );
+                        send(None, "!", vec![empty_call], None, false)
+                    };
                     if recv_is_nullable {
                         let nil_call = send(
                             Some(rewritten_recv),
@@ -171,11 +193,11 @@ pub(super) fn rewrite_predicates(
                                 op: crate::expr::BoolOpKind::And,
                                 surface: crate::expr::BoolOpSurface::Symbol,
                                 left: not_nil,
-                                right: not_empty,
+                                right: predicate,
                             },
                         );
                     }
-                    return not_empty;
+                    return predicate;
                 }
                 "empty?" | "none?" => {
                     let empty_call = send(
@@ -217,14 +239,14 @@ pub(super) fn rewrite_predicates(
         ExprNode::BoolOp { op, surface, left, right } => ExprNode::BoolOp {
             op: *op,
             surface: *surface,
-            left: rewrite_predicates(left, nullable, refs, nilable_reads),
-            right: rewrite_predicates(right, nullable, refs, nilable_reads),
+            left: rewrite_predicates(left, nullable, refs, nilable_reads, app_has_custom_any),
+            right: rewrite_predicates(right, nullable, refs, nilable_reads, app_has_custom_any),
         },
         ExprNode::Send { recv, method, args, block, parenthesized } => ExprNode::Send {
-            recv: recv.as_ref().map(|r| rewrite_predicates(r, nullable, refs, nilable_reads)),
+            recv: recv.as_ref().map(|r| rewrite_predicates(r, nullable, refs, nilable_reads, app_has_custom_any)),
             method: method.clone(),
-            args: args.iter().map(|a| rewrite_predicates(a, nullable, refs, nilable_reads)).collect(),
-            block: block.as_ref().map(|b| rewrite_predicates(b, nullable, refs, nilable_reads)),
+            args: args.iter().map(|a| rewrite_predicates(a, nullable, refs, nilable_reads, app_has_custom_any)).collect(),
+            block: block.as_ref().map(|b| rewrite_predicates(b, nullable, refs, nilable_reads, app_has_custom_any)),
             parenthesized: *parenthesized,
         },
         // `list.filter(&:present?)` — ingest expands the symbol-to-proc

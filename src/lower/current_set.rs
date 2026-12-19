@@ -135,10 +135,6 @@ fn rewrite(e: &mut Expr, classes: &BTreeSet<String>, sites: &mut usize, diags: &
         report(span, &class, "it takes no block, so there is no scope to restore after", diags);
         return;
     };
-    if !matches!(&*body.node, ExprNode::Lambda { .. }) {
-        report(span, &class, "its block is passed as a value (`&blk`, `&method(:m)`), not written at the call", diags);
-        return;
-    }
     let Some(pairs) = keyword_pairs(args) else {
         report(span, &class, "its argument is not a literal keyword hash", diags);
         return;
@@ -185,6 +181,13 @@ fn expand(span: Span, class: &str, pairs: &[(String, Expr)], body: &Expr, site: 
             values.push((name.clone(), local_read(span, arg)));
         }
     }
+    let block_expr = if matches!(&*body.node, ExprNode::Lambda { .. } | ExprNode::Var { .. }) {
+        body.clone()
+    } else {
+        let blk = Symbol::from(format!("__current_set{level}_blk"));
+        stmts.push(assign_local(span, blk.clone(), body.clone()));
+        local_read(span, blk)
+    };
     // Then Rails' `Object#with`: per attribute in order, save it and
     // assign it, so each save reads after the writes before it; on the
     // way out, restore the attributes saved so far, in order. The count
@@ -226,7 +229,7 @@ fn expand(span: Span, class: &str, pairs: &[(String, Expr)], body: &Expr, site: 
     if values.len() > 1 {
         stmts.push(assign_local(span, count, int(span, 1)));
     }
-    setup.push(run_block(span, class, body));
+    setup.push(run_block(span, class, &block_expr));
     stmts.push(Expr::new(
         span,
         ExprNode::BeginRescue {
@@ -255,10 +258,14 @@ fn int(span: Span, value: i64) -> Expr {
 /// as Rails' `set` does and keeps the block's own `next`, `break` and
 /// parameters.
 fn run_block(span: Span, class: &str, block: &Expr) -> Expr {
-    let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*block.node else {
-        return block.clone();
-    };
-    if params.is_empty() && rest_param.is_none() && extra_params.is_empty() && block_param.is_none() && !jumps_out(body) && !binds_local(body) {
+    if let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*block.node
+        && params.is_empty()
+        && rest_param.is_none()
+        && extra_params.is_empty()
+        && block_param.is_none()
+        && !jumps_out(body)
+        && !binds_local(body)
+    {
         return body.clone();
     }
     let instance = Expr::new(
@@ -499,14 +506,26 @@ mod tests {
         assert!(out.contains("__current_set1_arg0_user = a") && out.contains("__current_set_arg0_user = b"), "{out}");
     }
 
-    /// A block passed as a value has no body to run in place: the call
-    /// is reported and left as written.
+    /// A block passed as a value (`&blk`, `&build_handler`) runs through
+    /// `Current.instance.then(&...)` inside the save/restore `ensure`, evaluating
+    /// any non-variable block expression before mutating `Current`.
     #[test]
-    fn a_block_passed_as_a_value_is_reported_and_left() {
-        let mut app = app_with("Current.set(request: \"r\", &handler)");
+    fn a_block_passed_as_a_value_runs_through_then() {
+        let mut app = app_with("blk = ->(c) { c.request }\n    Current.set(request: \"r\", &blk)");
         let diags = apply_current_set_lowering(&mut app);
-        assert_eq!(diags.len(), 1, "{diags:?}");
-        assert!(lowered(&app).contains("Current.set"), "{}", lowered(&app));
+        assert!(diags.is_empty(), "{diags:?}");
+        let out = lowered(&app);
+        assert!(!out.contains("Current.set"), "{out}");
+        assert!(out.contains("Current.instance.then(&blk)"), "{out}");
+
+        let mut app2 = app_with("Current.set(request: \"r\", &build_handler)");
+        let diags2 = apply_current_set_lowering(&mut app2);
+        assert!(diags2.is_empty(), "{diags2:?}");
+        let out2 = lowered(&app2);
+        let blk_at = out2.find("__current_set_blk = build_handler").expect(&out2);
+        let save_at = out2.find("__current_set_was0_request = Current.request").expect(&out2);
+        assert!(blk_at < save_at, "{out2}");
+        assert!(out2.contains("Current.instance.then(&__current_set_blk)"), "{out2}");
     }
 
     /// The same attribute named twice keeps two locals of its own.

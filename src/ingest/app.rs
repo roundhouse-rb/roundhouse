@@ -18629,6 +18629,18 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
                 // body or default can name them.
                 && (lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance) || !lc.constants.is_empty())
         })
+        .map(|mut lc| {
+            // `helper_kwargs` cannot flatten call sites of methods with `*rest`
+            // or `**kwrest` (`ready_loop(board: nil, **choices)`,
+            // `account_group(*agents, owner: ...)`), so those methods must keep
+            // their source Ruby keyword parameters rather than positional slots.
+            for m in &mut lc.methods {
+                if m.params.iter().any(|p| p.from_kwrest || p.rest) {
+                    restore_source_keywords(&mut m.params);
+                }
+            }
+            lc
+        })
         .collect();
     // A reopened method whose `super` reaches a farther reopened base's
     // definition of the name (`IntegrationTest#value` calling
@@ -18761,8 +18773,13 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
         else {
             continue;
         };
-        for lc in classes {
+        for mut lc in classes {
             if wanted.iter().any(|w| w == &lc.name.0) {
+                for m in &mut lc.methods {
+                    if m.params.iter().any(|p| p.from_kwrest || p.rest) {
+                        restore_source_keywords(&mut m.params);
+                    }
+                }
                 out.push(lc);
             }
         }
@@ -18793,6 +18810,27 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
     let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
     if vfs.is_dir(&helpers_dir) {
         candidates.extend(read_rb_files(vfs, &helpers_dir)?.into_iter().map(|f| (f, false)));
+    }
+    // Direct non-test helper/stub files under `test/` (e.g. `test/vknowledge_stubs.rb`,
+    // `test/pool_image_stubs.rb`), excluding `test_helper.rb`, system test base,
+    // and `*_test.rb`.
+    let test_root = dir.join("test");
+    if vfs.is_dir(&test_root) {
+        let mut root_entries: Vec<PathBuf> = vfs
+            .read_dir(&test_root)?
+            .into_iter()
+            .filter(|entry| {
+                if vfs.is_dir(entry) || entry.extension().and_then(|e| e.to_str()) != Some("rb") {
+                    return false;
+                }
+                let Some(fname) = entry.file_name().and_then(|n| n.to_str()) else { return false };
+                fname != "test_helper.rb"
+                    && fname != "application_system_test_case.rb"
+                    && !fname.ends_with("_test.rb")
+            })
+            .collect();
+        root_entries.sort();
+        candidates.extend(root_entries.into_iter().map(|entry| (entry, false)));
     }
     candidates.extend(test_files.iter().map(|f| (f.clone(), true)));
     let mut out = Vec::new();

@@ -2973,6 +2973,7 @@ module RequestDispatch
     CgiIo.parse_form_into(query, from_query) unless query.empty?
     from_caller = stringify_keys({})
     request_body = +""
+    stringify_scalars = as != :json || wire_method == "GET"
     if params.is_a?(String)
       request_body = params.to_s
       # Rack parses a form-urlencoded String body into the params, as
@@ -2982,9 +2983,11 @@ module RequestDispatch
     else
       params.each do |k, v|
         if v.is_a?(Hash)
-          from_caller[k.to_s] = stringify_keys(v)
+          from_caller[k.to_s] = stringify_keys(v, stringify_scalars)
+        elsif v.is_a?(Array)
+          from_caller[k.to_s] = stringify_list(v, stringify_scalars)
         else
-          from_caller[k.to_s] = v
+          from_caller[k.to_s] = stringify_scalars ? stringify_scalar(v) : v
         end
       end
     end
@@ -3265,31 +3268,39 @@ module RequestDispatch
   # the spinel #585 early-return-vs-Hash-build unification gap, and
   # the Rust/Crystal/Kotlin equivalent of "force the whole signature
   # to Value-everywhere").
-  def stringify_keys(hash)
+  def stringify_keys(hash, stringify_scalars = false)
     out = {}
     hash.each do |k, v|
       if v.is_a?(Hash)
-        out[k.to_s] = stringify_keys(v)
+        out[k.to_s] = stringify_keys(v, stringify_scalars)
       elsif v.is_a?(Array)
         # A form's `items[][name]` arrives as String-keyed hashes too,
         # at any depth of nesting.
-        out[k.to_s] = stringify_list(v)
+        out[k.to_s] = stringify_list(v, stringify_scalars)
       else
-        out[k.to_s] = v
+        out[k.to_s] = stringify_scalars ? stringify_scalar(v) : v
       end
     end
     out
   end
 
-  def stringify_list(list)
+  def stringify_list(list, stringify_scalars = false)
     list.map do |item|
       if item.is_a?(Hash)
-        stringify_keys(item)
+        stringify_keys(item, stringify_scalars)
       elsif item.is_a?(Array)
-        stringify_list(item)
+        stringify_list(item, stringify_scalars)
       else
-        item
+        stringify_scalars ? stringify_scalar(item) : item
       end
+    end
+  end
+
+  def stringify_scalar(v)
+    if v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(Symbol) || v == true || v == false
+      v.to_s
+    else
+      v
     end
   end
 

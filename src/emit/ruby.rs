@@ -1650,7 +1650,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // even when no test files are produced yet.
     files.push(EmittedFile {
         path: PathBuf::from("test/test_helper.rb"),
-        content: render_test_helper(&fixture_lcs, &truncate_lines),
+        content: render_test_helper(&fixture_lcs, &truncate_lines, cruby),
     });
 
     // Test fixtures — one `<Plural>Fixtures` LibraryClass per YAML file
@@ -2422,7 +2422,11 @@ fn fixture_file_stem(class_name: &str) -> String {
 ///   1. the runtime require chain → `require_relative "../main"`
 ///   2. `SchemaSetup.reset!`'s truncate list → the app's own models
 ///   3. `FixtureLoader.load_all!`'s constant scan → explicit calls
-fn render_test_helper(fixture_lcs: &[LibraryClass], truncate_lines: &[String]) -> String {
+fn render_test_helper(
+    fixture_lcs: &[LibraryClass],
+    truncate_lines: &[String],
+    cruby: bool,
+) -> String {
     // (1) The require chain. The source list is a hand-maintained
     // SUBSET that stopped tracking the runtime as it grew: by
     // 2026-08-16 `boot.rb` required 23 files this did not, so a
@@ -2535,7 +2539,64 @@ fn render_test_helper(fixture_lcs: &[LibraryClass], truncate_lines: &[String]) -
             .collect::<Vec<_>>()
             .join("\n")
     };
-    out.replace(SCAN_BLOCK, &explicit)
+    let mut out = out.replace(SCAN_BLOCK, &explicit);
+    if cruby {
+        out.push_str(
+            r#"
+# Minitest::Mock's `Object#stub` for CRuby test suites (`require "minitest/mock"`).
+# Defined test-only on the CRuby harness (never in production `boot.rb` or Spinel AOT).
+unless Object.method_defined?(:stub)
+  class Object
+    def stub(name, val_or_callable, *block_args, **block_kwargs, &block)
+      $__minitest_stub_seq = ($__minitest_stub_seq || 0) + 1
+      new_name = :"__minitest_stub__#{name}_#{$__minitest_stub_seq}"
+      metaclass = singleton_class
+      was_private = metaclass.private_method_defined?(name, false)
+      was_protected = metaclass.protected_method_defined?(name, false)
+      owns_method = metaclass.method_defined?(name, false) || was_private
+      aliased = false
+      defined = false
+      if owns_method
+        metaclass.send(:alias_method, new_name, name)
+        aliased = true
+      end
+      metaclass.send(:define_method, name) do |*args, **kwargs, &blk|
+        if val_or_callable.respond_to?(:call)
+          if kwargs.empty?
+            val_or_callable.call(*args, &blk)
+          else
+            val_or_callable.call(*args, **kwargs, &blk)
+          end
+        else
+          if blk
+            if block_kwargs.empty?
+              blk.call(*block_args)
+            else
+              blk.call(*block_args, **block_kwargs)
+            end
+          end
+          val_or_callable
+        end
+      end
+      defined = true
+      yield self
+    ensure
+      if defined && metaclass && (metaclass.method_defined?(name, false) || metaclass.private_method_defined?(name, false))
+        metaclass.send(:remove_method, name)
+      end
+      if aliased
+        metaclass.send(:alias_method, name, new_name)
+        metaclass.send(:private, name) if was_private
+        metaclass.send(:protected, name) if was_protected
+        metaclass.send(:remove_method, new_name)
+      end
+    end
+  end
+end
+"#,
+        );
+    }
+    out
 }
 
 /// `ArticleTest` → `article`, `ArticlesControllerTest` →

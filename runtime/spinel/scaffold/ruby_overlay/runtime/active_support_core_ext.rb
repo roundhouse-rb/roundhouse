@@ -84,6 +84,18 @@ end
 # carries safety across the value boundaries it can't — a `raw()`
 # label threaded through an app helper's parameter into `link_to`, or
 # a model method that ends in `.html_safe` (lobsters' Hat#to_html_label).
+class Object
+  def html_safe?
+    false
+  end unless method_defined?(:html_safe?)
+end
+
+class Numeric
+  def html_safe?
+    true
+  end
+end
+
 class SafeString < String
   def initialize(value)
     super(value)

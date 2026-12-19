@@ -113,6 +113,15 @@ pub fn apply_html_safe_lowering(app: &mut App) {
         app.html_safe_method_owners.insert((owner, name.as_str().to_string()));
         app.html_safe_methods.insert(name);
     }
+    // CRuby and JRuby ship `SafeString` (`String#html_safe` / `html_safe?` +
+    // SafeString-aware `ActionView::ViewHelpers.html_escape`), so runtime
+    // `.html_safe` marks survive across value boundaries the static view
+    // walker cannot see (e.g. wrapper blocks like `Timing.span { helper }` or
+    // helpers inspecting `html.html_safe?`). Strict targets and Spinel have no
+    // `SafeString` type and still erase the mark below.
+    if app.native_object_extend {
+        return;
+    }
     for model in &mut app.models {
         for item in &mut model.body {
             match item {

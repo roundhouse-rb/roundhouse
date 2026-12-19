@@ -121,6 +121,10 @@ mod time_tag;
 mod attribute_name_escape;
 #[path = "emit_and_run/multiparameter_params.rs"]
 mod multiparameter_params;
+#[path = "emit_and_run/time_select.rs"]
+mod time_select;
+#[path = "support/time_select_app.rs"]
+mod time_select_app;
 #[path = "support/format_variant_to_param_app.rs"]
 mod format_variant_to_param_app;
 #[path = "emit_and_run/format_variant_to_param.rs"]

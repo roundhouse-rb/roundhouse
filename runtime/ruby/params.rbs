@@ -15,6 +15,11 @@ module Params
   def self.multiparameter_fields: (Hash[String, Roundhouse::ParamValue], Array[String]) -> Array[String]
   def self.multiparameter_unsupported: (Hash[String, Roundhouse::ParamValue], Array[String]) -> bool
   def self.multiparameter_cast: (Hash[String, Roundhouse::ParamValue], String) -> String
+  def self.multiparameter_temporal: (String text, String kind) -> String
+  def self.multiparameter_temporal_refusal: (String text, String kind) -> String
+  def self.multiparameter_temporal_parts: (String text, String kind) -> Array[Integer]
+  def self.multiparameter_temporal_given: (String text, String kind) -> Array[Integer]
+  def self.digits: (String text) -> bool
   def self.multiparameter_names: (Hash[String, Roundhouse::ParamValue], String) -> Array[String]
   def self.multiparameter_key: (String, String) -> bool
   def self.plain_text: (String) -> bool

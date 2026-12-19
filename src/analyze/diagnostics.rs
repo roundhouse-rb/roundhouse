@@ -158,6 +158,10 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                 if let Some(reason) = crate::lower::view::collection_check_boxes_refusal(args, block) {
                     out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.{m}`: {reason}")));
                 }
+            } else if m == "time_select"
+                && let Some(reason) = crate::lower::view::time_select_refusal(args).map(str::to_string).or_else(|| time_select_column_refusal(app, r.ty.as_ref(), args))
+            {
+                out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.time_select`: {reason}")));
             } else if m == "collection_select" {
                 if let Some(reason) = crate::lower::view::collection_select_refusal(args) {
                     out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.collection_select`: {reason}")));
@@ -344,6 +348,33 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
 /// zone's wall time only when the app's zone is UTC, and writes a string
 /// column's value as given. `min:`/`max:`/`include_seconds:` are refused
 /// with the other rewritten options.
+/// Why a `form.time_select` the arguments allow still has no lowering: its record is no known model, its attribute
+/// no time or datetime column, or the app shows times in a `config.time_zone` other than UTC, where Rails presents
+/// the value in that zone and the lowering writes the stored one.
+fn time_select_column_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Option<String> {
+    use crate::schema::ColumnType;
+    let (field, _) = crate::lower::classify_form_builder_args(args);
+    let field = field?;
+    let model = match builder {
+        Some(Ty::Class { args, .. }) => match args.as_slice() {
+            [Ty::Class { id, .. }] => app.models.iter().find(|m| m.name.0 == id.0),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(model) = model else {
+        return Some(format!("the form's record isn't a known model, so `{field}` is no column the lowering reads"));
+    };
+    let column = app.schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name.as_str() == field));
+    match column.map(|c| &c.col_type) {
+        Some(ColumnType::Time | ColumnType::DateTime) if crate::emit::ruby::app_presents_time_zoned(app) => {
+            Some(format!("`{field}` is shown in the app's `config.time_zone`, and the lowering writes the stored time"))
+        }
+        Some(ColumnType::Time | ColumnType::DateTime) => None,
+        _ => Some(format!("`{field}` is not a time or datetime column of {}, so its value isn't one the lowering reads", model.name.0)),
+    }
+}
+
 fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Option<String> {
     use crate::expr::Literal;
     use crate::schema::ColumnType;

@@ -538,6 +538,10 @@ mod job_literal_defaults;
 mod mutable_literals_contract;
 #[path = "spinel_toolchain/mutable_literals.rs"]
 mod mutable_literals;
+#[path = "support/time_select_app.rs"]
+mod time_select_app;
+#[path = "spinel_toolchain/time_select.rs"]
+mod time_select;
 #[path = "support/auto_source_gem.rs"]
 mod auto_source_gem_contract;
 #[path = "spinel_toolchain/auto_source_gem.rs"]

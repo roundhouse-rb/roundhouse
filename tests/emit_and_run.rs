@@ -740,6 +740,10 @@ mod sti_global_id;
 mod sti_has_many;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
+#[path = "emit_and_run/string_in_time_zone.rs"]
+mod string_in_time_zone;
+#[path = "support/string_in_time_zone_app.rs"]
+mod string_in_time_zone_app;
 #[path = "support/job_literal_defaults_app.rs"]
 mod job_literal_defaults_app;
 #[path = "support/sqlite3_batch_transaction.rs"]

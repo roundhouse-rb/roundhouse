@@ -10074,9 +10074,44 @@ fn rewrite_zoned_encode_datetime(expr: &mut Expr) {
     *args = vec![zoned];
 }
 
+/// A String, or a String that may be nil.
+/// A String, or a String that may be nil.
+pub(crate) fn string_or_nil(ty: Option<&Ty>) -> bool {
+    match ty {
+        Some(Ty::Str) => true,
+        Some(Ty::Union { variants }) => variants.iter().all(|v| matches!(v, Ty::Str | Ty::Nil)) && variants.iter().any(|v| matches!(v, Ty::Str)),
+        _ => false,
+    }
+}
+
+/// `x.in_time_zone`, or `x.send(:in_time_zone)` / `public_send` / `__send__` naming it: the receiver, when the call is zone-less.
+pub(crate) fn zoneless_in_time_zone(expr: &Expr) -> Option<&Expr> {
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return None };
+    let named = match method.as_str() {
+        "in_time_zone" => args.is_empty(),
+        "send" | "public_send" | "__send__" => matches!(args.as_slice(), [a] if matches!(&*a.node,
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "in_time_zone")
+            || matches!(&*a.node, ExprNode::Lit { value: crate::expr::Literal::Str { value } } if value.as_str() == "in_time_zone")),
+        _ => false,
+    };
+    (named && string_or_nil(r.ty.as_ref())).then_some(r)
+}
+
 // Not left as `Time.parse`: a time-only string takes its date from now, and `travel_to` moves only `ActiveSupport.now`.
 fn rewrite_time_parse(expr: &mut Expr) {
     expr.node.for_each_child_mut(&mut |c| rewrite_time_parse(c));
+    // `"…".in_time_zone`: ActiveSupport's `Time.zone.parse(self)`.
+    if let Some(r) = zoneless_in_time_zone(expr) {
+        let text = r.clone();
+        *expr.node = ExprNode::Send {
+            recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+            method: Symbol::from("string_in_time_zone"),
+            args: vec![text],
+            block: None,
+            parenthesized: true,
+        };
+        return;
+    }
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else {
         return;
     };

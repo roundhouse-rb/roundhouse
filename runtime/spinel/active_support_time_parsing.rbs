@@ -14,6 +14,7 @@ module ActiveSupport
   def self.format_db_time: (untyped value) -> String?
   def self.parse_time: (String str) -> Time
   def self.zone_parse: (String str) -> Time?
+  def self.string_in_time_zone: (String? str) -> Time?
   def self.cast_datetime: (untyped value) -> Time?
   def self.parse_fields: (String str, bool in_zone) -> Time?
   def self.build_time: (bool in_zone, Integer year, Integer mon, Integer mday, String? hour_s, String? min_s, String? sec_s, String? frac, String? zone) -> Time

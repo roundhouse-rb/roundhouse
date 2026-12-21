@@ -400,6 +400,21 @@ module ActiveRecord
       end unless method_defined?(:delete)
     end
   end
+
+  # Tag `sql.active_record` notifications with `"<Model> Load"` while a
+  # relation hydrates model rows, matching Rails' ActiveRecord::LogSubscriber.
+  if const_defined?(:Relation)
+    module RelationSqlLoadName
+      def load_records
+        prev = Thread.current[:__rh_sql_query_name]
+        Thread.current[:__rh_sql_query_name] = "#{@model.name} Load" if @model && @model.respond_to?(:name)
+        super
+      ensure
+        Thread.current[:__rh_sql_query_name] = prev
+      end
+    end
+    Relation.prepend(RelationSqlLoadName)
+  end
 end
 
 # Rails' `ActiveModel::Type` namespace (e.g. `ActiveModel::Type::Boolean.new.cast`),
@@ -451,21 +466,6 @@ module ActiveModel
       else Value.new
       end
     end unless respond_to?(:lookup)
-  end
-
-  # Tag `sql.active_record` notifications with `"<Model> Load"` while a
-  # relation hydrates model rows, matching Rails' ActiveRecord::LogSubscriber.
-  if const_defined?(:Relation)
-    module RelationSqlLoadName
-      def load_records
-        prev = Thread.current[:__rh_sql_query_name]
-        Thread.current[:__rh_sql_query_name] = "#{@model.name} Load" if @model && @model.respond_to?(:name)
-        super
-      ensure
-        Thread.current[:__rh_sql_query_name] = prev
-      end
-    end
-    Relation.prepend(RelationSqlLoadName)
   end
 end
 

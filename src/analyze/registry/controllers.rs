@@ -187,12 +187,14 @@ pub(in crate::analyze) fn register(
     // a template (campfire's `@message_html`).
     app_ctrl.class_methods.insert(Symbol::from("render_to_string"), Ty::Str);
     app_ctrl.class_methods.insert(Symbol::from("redirect_to"), Ty::Nil);
+    app_ctrl.class_methods.insert(Symbol::from("redirect_back"), Ty::Nil);
     app_ctrl.class_methods.insert(Symbol::from("redirect_back_or_to"), Ty::Nil);
     app_ctrl.class_methods.insert(Symbol::from("head"), Ty::Nil);
     // Rails' implicit forgery check — also a known filter target so
     // `filter_targets::framework_methods` keeps it (and analyzer
     // dispatch on a bare call resolves).
     app_ctrl.class_methods.insert(Symbol::from("verify_authenticity_token"), Ty::Nil);
+    app_ctrl.class_methods.insert(Symbol::from("verify_same_origin_request"), Ty::Nil);
     app_ctrl.class_methods.insert(Symbol::from("verified_request?"), Ty::Bool);
     // HTTP cache-control declarations (`expires_in 3.minutes,
     // public: true`) — side-effecting header writes.
@@ -336,6 +338,7 @@ pub(in crate::analyze) fn register(
     for m in ["action_name", "controller_name", "controller_path"] {
         app_ctrl.class_methods.insert(Symbol::from(m), Ty::Str);
     }
+    app_ctrl.class_methods.insert(Symbol::from("default_render"), Ty::Nil);
     // Route URL helpers (controller side — `redirect_to articles_url`).
     for name in route_helper_names {
         app_ctrl

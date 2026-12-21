@@ -913,6 +913,13 @@ module Db
     nil
   end
 
+  # Whether this thread is being killed: its `ensure` clauses run with
+  # status "aborting". Rails' `within_new_transaction` rolls back then,
+  # rather than committing a block that never finished.
+  def self.thread_aborting?
+    Thread.current.status == "aborting"
+  end
+
   def self.transaction_open?
     st = current_conn.status
     st == PG::PQTRANS_INTRANS || st == PG::PQTRANS_INERROR

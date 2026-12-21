@@ -493,9 +493,27 @@ fn carry_framework_include(call: &ruby_prism::CallNode<'_>, scope: &[String], fi
         })
         .flatten();
     let Some(mixins) = mixins.filter(|m| !m.is_empty()) else { return false };
+    let call_span = super::util::node_span(&call.as_node(), file);
     let source = format!("class {class}\n  include {}\nend\n", mixins.join(", "));
     match super::library_class::ingest_library_classes(source.as_bytes(), file) {
-        Ok(classes) => app.library_classes.extend(classes),
+        Ok(mut classes) => {
+            for lc in &mut classes {
+                lc.include_spans = vec![call_span; lc.includes.len()];
+                if !lc.include_statements.is_empty() {
+                    lc.include_statements =
+                        crate::dialect::include_statements::of_spans(&lc.include_spans);
+                }
+            }
+            // `top_level_mixins::openings` also records a top-level
+            // `Framework::Base.include(M)` statement as an opening of the
+            // receiver. Remove that duplicate opening for the same span so the
+            // framework class is carried once rather than declared twice
+            // (which marks its ownership ambiguous and declines `validate` on
+            // every subclass).
+            app.library_classes
+                .retain(|lc| !super::top_level_mixins::is_opening_at(lc, call_span));
+            app.library_classes.extend(classes);
+        }
         Err(err) => survey::record(&err),
     }
     true

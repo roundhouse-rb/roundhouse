@@ -24,7 +24,8 @@ const MODELS: &[(&str, &str, &str)] = &[
     ("Seeded", "ApplicationRecord", "  @seed = \"class seed\"\n  attribute :title, default: -> { @seed }\n"),
     // A block that rebinds `self`.
     ("Rebound", "ApplicationRecord", "  attribute :title, default: -> { String.instance_eval { name } }\n"),
-    // A temporal column, stored as raw text.
+    // A temporal column: modelled by the Ruby-family constructor (which formats the default), refused by a strict
+    // target's (`stamped_temporal_default_is_modelled_on_ruby_and_refused_on_rust`).
     ("Stamped", "ApplicationRecord", "  attribute :published_at, :datetime, default: -> { Time.now }\n"),
     // The framework's configuration.
     ("Configured", "ApplicationRecord", "  attribute :title, default: -> { Rails.application.config.x.title }\n"),
@@ -89,7 +90,7 @@ fn defaults_read_in_another_context_or_order_stay_reported() {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
-    for model in ["Converter", "Seeded", "Rebound", "Stamped", "Configured", "Mistyped"] {
+    for model in ["Converter", "Seeded", "Rebound", "Configured", "Mistyped"] {
         assert!(stderr.contains(&format!("`attribute` in the body of `{model}` is not modelled")), "{model}: {stderr}");
     }
     for subclass in ["OwnConstructor", "AfterCallback", "UnderScope", "OverComputed", "UnderWriter", "NextToSibling"] {
@@ -97,4 +98,30 @@ fn defaults_read_in_another_context_or_order_stay_reported() {
     }
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&out);
+}
+
+#[test]
+fn stamped_temporal_default_is_modelled_on_ruby_and_refused_on_rust() {
+    let src = scratch::dir("roundhouse-column-default-temporal-src");
+    write(&src, "Gemfile", "source \"https://rubygems.org\"\ngem \"rails\"\n");
+    write(&src, "db/schema.rb", &format!("ActiveRecord::Schema.define do\n{}end\n", tables()));
+    write(&src, "app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n");
+    let (name, parent, body) = MODELS.iter().find(|(n, _, _)| *n == "Stamped").unwrap();
+    write(&src, &format!("app/models/{}.rb", roundhouse_table(name).trim_end_matches('s')), &format!("class {name} < {parent}\n{body}end\n"));
+    let run = |target: &str| {
+        let out = scratch::dir(&format!("roundhouse-column-default-temporal-{target}"));
+        let run = Command::new(env!("CARGO_BIN_EXE_roundhouse"))
+            .args(["--target", target, "--allow-unsupported", "-o"])
+            .arg(&out)
+            .arg(&src)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&out);
+        String::from_utf8_lossy(&run.stderr).into_owned()
+    };
+    let ruby = run("ruby");
+    assert!(!ruby.contains("`attribute` in the body of `Stamped`") && !ruby.contains("over a date/time column"), "{ruby}");
+    let rust = run("rust");
+    assert!(rust.contains("`attribute :published_at, default:` over a date/time column is lowered for the Ruby-family targets only"), "{rust}");
+    let _ = fs::remove_dir_all(&src);
 }

@@ -98,6 +98,43 @@ fn a_gem_s_bare_read_of_a_constant_nested_elsewhere_is_ruby_s_name_error() {
     assert!(errors.is_empty(), "{errors:#?}");
 }
 
+/// A gem's read whose root is only another namespace's last segment is Ruby's NameError where it runs.
+#[test]
+fn a_gem_s_read_of_a_root_only_nested_elsewhere_is_ruby_s_name_error() {
+    let (_emitted, errors) = auto_source_gem::nested_leaf_overlay().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+/// A gem class that mixes in a module named relatively (`include Shared` inside `module Greetings`) reads that
+/// module's `Rules::Check` through its ancestors, as Ruby does: plain Ruby answers 7, not a NameError.
+#[test]
+fn a_gem_s_read_through_a_relatively_named_mixin_is_not_absent() {
+    let run = auto_source_gem::misnamed_overlay()
+        .write(
+            "vendor/bundle/ruby/3.4.0/gems/greetings-1.0/lib/greetings/shared.rb",
+            "module Greetings\n  module Shared\n    module Rules\n      Check = 7\n    end\n  end\n\n  module Codec\n    class Reader\n      include Shared\n\n      def check\n        Rules::Check\n      end\n    end\n  end\nend\n",
+        )
+        .edit("vendor/bundle/ruby/3.4.0/gems/greetings-1.0/lib/greetings.rb", "require \"greetings/codec\"\n", "require \"greetings/codec\"\nrequire \"greetings/shared\"\n")
+        .write("app/models/widgets.rb", "module Widgets\n  module Rules\n    LIMIT = 1\n  end\nend\n")
+        .edit("app/models/article.rb", "  def shouted_title\n", "  def mixed_check\n    Greetings::Codec::Reader.new.check\n  end\n\n  def shouted_title\n")
+        .emit(BuildTarget::Spinel);
+    let (emitted, errors) = run;
+    let raised = |dir: &std::path::Path| -> bool {
+        walk(dir).iter().any(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains("uninitialized constant Greetings::Codec::Reader::Rules")))
+    };
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert!(!raised(&emitted), "the mixin's Rules::Check was rewritten to a NameError: {errors:#?}");
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() { out.extend(walk(&path)); } else { out.push(path); }
+    }
+    out
+}
+
 /// A gem's `const_set` of a name built with a literal prefix (aasm's `klass.const_set("STATE_#{name.upcase}", …)`,
 /// through a local) makes only names with that prefix, so the constants nothing defines stay Ruby's NameError; a name
 /// of no known shape may be any, and the read stays unsupported.
@@ -212,4 +249,40 @@ fn a_gem_namespace_with_no_body_under_a_runtime_class_namespace_loads() {
         .expect("spawn ruby");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && stdout.trim() == "16", "widget.rb does not load on Ruby: {stdout}{}\n{text}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// The `sig/` of an installed gem, whose `lib/greetings/formatter.rb` is readable or is not text (so the gem cannot be compiled).
+fn gem_with_sig(readable: bool) -> roundhouse::App {
+    const GEMS: &str = "vendor/bundle/ruby/3.4.0/gems";
+    let overlay = auto_source_gem::overlay()
+        .write(&format!("{GEMS}/greetings-1.0/sig/greetings.rbs"), "module Greetings\n  class Formatter\n    def self.shout: (String text) -> Symbol\n  end\nend\n");
+    let overlay = if readable {
+        overlay
+    } else {
+        overlay.write_bytes(&format!("{GEMS}/greetings-1.0/lib/greetings/formatter.rb"), b"module Greetings\n  class Formatter\n    def self.shout(text)\n      \xff\n    end\n  end\nend\n")
+    };
+    let (_emitted, app, _errors) = overlay.emit_with_app(BuildTarget::Spinel);
+    app
+}
+
+fn declares_shout(app: &roundhouse::App) -> bool {
+    app.rbs_signatures
+        .get(&roundhouse::ident::ClassId(roundhouse::ident::Symbol::from("Greetings::Formatter")))
+        .is_some_and(|methods| methods.contains_key(&roundhouse::ident::Symbol::from("shout")))
+}
+
+/// The `sig/` of a gem the compiler takes automatically is read, as a listed source gem's is.
+#[test]
+fn an_automatic_source_gems_shipped_sig_is_read() {
+    let app = gem_with_sig(true);
+    assert!(app.auto_source_gems.iter().any(|g| g == "greetings"), "greetings was not compiled: {:?}", app.auto_source_gems);
+    assert!(declares_shout(&app), "the gem's sig was not read");
+}
+
+/// A candidate that fails to resolve (a file it requires is not text) is not compiled, so its sig is not read.
+#[test]
+fn a_candidate_that_fails_to_resolve_ships_no_sig() {
+    let app = gem_with_sig(false);
+    assert!(!app.auto_source_gems.iter().any(|g| g == "greetings"), "greetings was compiled: {:?}", app.auto_source_gems);
+    assert!(!declares_shout(&app), "the sig of a gem that was not compiled was read");
 }

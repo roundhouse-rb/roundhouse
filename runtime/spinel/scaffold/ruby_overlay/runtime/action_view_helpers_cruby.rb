@@ -114,21 +114,76 @@ module ActionView
         # A blank name is no attribute, as in the shared body.
         next if name.empty?
         if v.is_a?(Hash) && name == "class"
-          out << " class=\"" << html_escape(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
+          out << " class=\"" << attr_escape(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
         elsif v.is_a?(Hash)
           v.each do |inner_k, inner_v|
             next if inner_v.nil?
             inner_name = nested_attribute_name(k, inner_k)
             next if inner_name.empty?
-            out << " " << inner_name << "=\"" << html_escape(inner_v.to_s) << "\""
+            out << " " << inner_name << "=\"" << attr_escape(inner_v.to_s) << "\""
           end
         elsif boolean_attr?(name)
-          out << " " << name << "=\"" << name << "\"" unless v.to_s == "false"
+          out << " " << name << "=\"" << name << "\"" unless v == false
         else
-          out << " " << name << "=\"" << html_escape(attr_value_text(name, v)) << "\""
+          out << " " << name << "=\"" << attr_escape(attr_value_text(name, v)) << "\""
         end
       end
       out
     end
+
+    def self.form_input_tag(ty, name, id, value_attr, opts)
+      out = {}
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          out[k.to_s] = v
+        end
+      end
+      if out.key?("type") && (out["type"].nil? || out["type"] == false)
+        out.delete("type")
+      end
+      maxlength = out["maxlength"]
+      size_attr = (!out.key?("size") && !maxlength.nil? && !maxlength.to_s.empty?) ? %( size="#{html_escape(maxlength.to_s)}") : ""
+      type_attr = out.key?("type") ? "" : %( type="#{html_escape(ty)}")
+      val_part = out.key?("value") ? "" : value_attr
+      name_attr = (out.key?("name") || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<input#{render_attrs(out)}#{size_attr}#{type_attr}#{val_part}#{name_attr}#{id_attr} />"
+    end
+
+    def self.form_text_area_tag(name, id, escaped_body, opts)
+      out = {}
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          out[k.to_s] = v
+        end
+      end
+      body = if out.key?("value")
+        raw_val = out.delete("value")
+        raw_val.nil? ? "" : html_escape(raw_val.to_s)
+      else
+        escaped_body
+      end
+      if out.key?("size")
+        size = out.delete("size")
+        unless size.nil?
+          parts = size.to_s.split("x", 2)
+          out["cols"] = parts[0] unless out.key?("cols")
+          out["rows"] = parts[1] if parts.length > 1 && !out.key?("rows")
+        end
+      end
+      name_attr = (out.key?("name") || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<textarea#{render_attrs(out)}#{name_attr}#{id_attr}>\n#{body}</textarea>"
+    end
   end
+end
+
+module I18n
+  def self.localize(object, format: :default, locale: nil)
+    ActionView::ViewHelpers.localize(object, format: format, locale: locale)
+  end unless respond_to?(:localize)
+
+  def self.l(object, format: :default, locale: nil)
+    ActionView::ViewHelpers.localize(object, format: format, locale: locale)
+  end unless respond_to?(:l)
 end

@@ -110,8 +110,53 @@ pub(super) fn rewrite_predicates(
                 };
             }
             match method.as_str() {
-                // Nil guard in the IR, no `strip`: the receiver is untyped.
                 "present?" | "blank?" => {
+                    // When the receiver is provably a String (e.g. a local bound
+                    // from `yield` / `capture` / `content_for` / `raw(...)`), use
+                    // ActiveSupport's whitespace-aware predicate so whitespace-only
+                    // captured layout blocks (`"\n      \n    "`) read as blank.
+                    let known_string = matches!(
+                        rewritten_recv.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+                        Some(crate::ty::Ty::Str)
+                    ) || matches!(
+                        &*rewritten_recv.node,
+                        ExprNode::Lit { value: crate::expr::Literal::Str { .. } }
+                            | ExprNode::StringInterp { .. }
+                            | ExprNode::Yield { .. }
+                    ) || matches!(
+                        &*rewritten_recv.node,
+                        ExprNode::Send { recv: Some(av), method: m, .. }
+                            if m.as_str() == "raw"
+                                && matches!(
+                                    &*av.node,
+                                    ExprNode::Const { path }
+                                        if path.iter().map(|s| s.as_str()).eq(["ActionView", "ViewHelpers"])
+                                )
+                    );
+                    if known_string {
+                        // `(recv || "").strip.empty?` — portable across all
+                        // targets (including strict targets like Rust that do
+                        // not ship `ActiveSupport.present?`), while treating
+                        // whitespace-only captured strings as blank.
+                        let span = rewritten_recv.span;
+                        let guarded = crate::lower::blank::or_empty_string(
+                            span,
+                            rewritten_recv,
+                            crate::ty::Ty::Str,
+                        );
+                        let mut stripped = send(Some(guarded), "strip", Vec::new(), None, true);
+                        stripped.ty = Some(crate::ty::Ty::Str);
+                        let mut empty_call = send(Some(stripped), "empty?", Vec::new(), None, false);
+                        empty_call.ty = Some(crate::ty::Ty::Bool);
+                        return if method.as_str() == "present?" {
+                            let mut not_empty = send(None, "!", vec![empty_call], None, false);
+                            not_empty.ty = Some(crate::ty::Ty::Bool);
+                            not_empty
+                        } else {
+                            empty_call
+                        };
+                    }
+                    // Nil guard in the IR, no `strip`: the receiver is untyped.
                     let span = rewritten_recv.span;
                     let guarded = crate::lower::blank::or_empty_string(
                         span,
@@ -266,5 +311,12 @@ pub(super) fn rewrite_predicates(
         }
         other => other.clone(),
     };
-    Expr::new(cond.span, new_node)
+    let mut out = Expr::new(cond.span, new_node);
+    out.decisions |= cond.decisions
+        & (crate::expr::CONST_PATH
+            | crate::expr::GROUNDED_TIME_FORMAT
+            | crate::expr::ERASED_KEYWORD_SPLAT);
+    out.ty = cond.ty.clone();
+    out.set_hint(*cond.hint());
+    out
 }

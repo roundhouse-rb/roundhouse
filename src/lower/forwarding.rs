@@ -201,18 +201,23 @@ pub(super) fn project_with_plans(
                         });
                     (Some(args), constructor_splat)
                 }
-                ExprNode::Super { args: Some(args) } => (Some(args), false),
+                ExprNode::Super { args: Some(args), .. } => (Some(args), false),
                 _ => (None, false),
             };
+            let mut erased = false;
             if let Some(args) = args.filter(|_| !constructor_splat) {
                 for arg in args {
                     if let ExprNode::KeywordSplat { value } = &mut *arg.node {
                         *arg = std::mem::replace(value, super::typing::nil_lit());
                         if callee_unresolved || plans.get(&e.span) == Some(&KeywordPolicy::LegacyRubySplat) {
                             arg.decisions |= crate::expr::ERASED_KEYWORD_SPLAT;
+                            erased = true;
                         }
                     }
                 }
+            }
+            if erased {
+                crate::expr::ExprCold::update(&mut e.cold, |cold| cold.keyword_splat = true);
             }
         }
         e.node.for_each_child_mut(&mut |c| project(c, plans, names));

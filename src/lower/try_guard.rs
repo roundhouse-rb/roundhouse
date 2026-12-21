@@ -121,9 +121,10 @@ pub(crate) fn rewrite_node(
     call.ty = try_ty.clone();
 
     // Not narrowed to the definers this pass can see when Ruby's own classes define the name too: lobsters' `current_vote.try(:[], :vote)` holds `{vote: 1}` or a `Vote` (whose `[]` is the runtime's), and `is_a?(CommentVoteHydrator)` answered nil for both.
-    let core_receiver = crate::ruby_core::instance_methods::object_answers(name.as_str())
-        || (!crate::ruby_core::instance_methods::core_value_definers(name.as_str()).is_empty()
-            && recv.ty.as_ref().is_none_or(may_hold_a_core_value));
+    let ruby_answers = !crate::ruby_core::instance_methods::core_value_definers(name.as_str()).is_empty();
+    let answerers = core_value_answerers(name.as_str());
+    let core_receiver = every_object_answers(name.as_str())
+        || recv.ty.as_ref().map_or(ruby_answers, |ty| may_hold_one_of(ty, &answerers, ruby_answers));
     let arms = if bang || core_receiver { None } else { narrowing(&name, definers, parents) };
     // Not the app's definers alone where the receiver's class is not known: a runtime object answers the name too
     // (Devise's `Rails.application.config.try(:relative_url_root)`), which `is_a?(Devise::FailureApp)` answered nil for.
@@ -133,6 +134,27 @@ pub(crate) fn rewrite_node(
             runtime.sort_by(|a, b| a.as_str().cmp(b.as_str()));
             arms.extend(runtime);
             (arms.len() <= MAX_ARMS).then_some(arms)
+        }
+        other => other,
+    };
+    // Not the app's definers alone on a union some of whose core values answer: `Array | Integer` with `push` would
+    // answer nil for the Array, where Rails pushes.
+    // Not capped at MAX_ARMS: the core arms are a handful at most, and the nil guard a cap fell back to would call
+    // the name on the variant that does not answer.
+    let arms = match arms {
+        Some(mut arms) if !arms.is_empty() => {
+            let core: Vec<&'static str> = match recv.ty.as_ref() {
+                Some(Ty::Union { variants }) => variants.iter().flat_map(core_classes_of).collect(),
+                Some(ty) => core_classes_of(ty),
+                None => Vec::new(),
+            };
+            for class in core.into_iter().filter(|class| answerers.contains(class)) {
+                let class = Symbol::from(class);
+                if !arms.contains(&class) {
+                    arms.push(class);
+                }
+            }
+            Some(arms)
         }
         other => other,
     };
@@ -215,15 +237,72 @@ fn runtime_definers(name: &str) -> Vec<Symbol> {
     table.get(&Symbol::from(name)).cloned().unwrap_or_default()
 }
 
-fn may_hold_a_core_value(ty: &Ty) -> bool {
+/// Does every object answer `name`? Ruby's `Object`, and what ActiveSupport adds to it (`presence`, `to_param`): an
+/// app class that defines its own is no reason to answer nil for the rest.
+///
+/// Of ActiveSupport's, only the names the emitted Ruby gives every object. Rails answers `7.try(:duplicable?)` too,
+/// but the nil guard would call a `duplicable?` no emitted file defines on an Integer, and raise where the narrowing
+/// to the app's definers answers nil.
+fn every_object_answers(name: &str) -> bool {
+    crate::ruby_core::instance_methods::object_answers(name) || super::active_support_instance_methods::emitted_object_answers(name)
+}
+
+/// The core value classes whose instances answer `name` in a Rails app, where not every object does: Ruby's own
+/// (`Array#push`) and ActiveSupport's additions (`String#truncate`).
+fn core_value_answerers(name: &str) -> Vec<&'static str> {
+    let mut classes = crate::ruby_core::instance_methods::core_value_definers(name);
+    for class in super::active_support_instance_methods::core_value_definers(name) {
+        if !classes.contains(&class) {
+            classes.push(class);
+        }
+    }
+    classes
+}
+
+/// May a value of `ty` be an instance of one of `answerers`, the core value classes that answer the name asked?
+///
+/// A receiver known to be one core value is asked about its OWN class: a Hash holds no `push`, though an Array does,
+/// so `hash.try(:push)` is nil in Rails, where the nil guard called `push` on the Hash.
+///
+/// A type that does not say which core value it holds (`Object`, a gradual one) answers `unknown`, which is whether
+/// one of Ruby's own classes defines the name. ActiveSupport's additions do not count there: the nil guard calls the
+/// name on whatever arrives, and the emitted runtime does not hold every one of them (`String#squish` is a lowering
+/// that needs the String's type), so `other.try(:squish)` would raise where it answers nil today.
+fn core_classes_of(ty: &Ty) -> Vec<&'static str> {
+    match ty {
+        Ty::Str => vec!["String"],
+        Ty::Sym => vec!["Symbol"],
+        Ty::Int => vec!["Integer"],
+        Ty::Float => vec!["Float"],
+        Ty::Array { .. } | Ty::Tuple { .. } => vec!["Array"],
+        Ty::Hash { .. } | Ty::Record { .. } => vec!["Hash"],
+        Ty::Class { id, .. } if id.0.as_str() == "Numeric" => vec!["Integer", "Float"],
+        _ => Vec::new(),
+    }
+}
+
+fn may_hold_one_of(ty: &Ty, answerers: &[&'static str], unknown: bool) -> bool {
+    let is = |class: &str| answerers.contains(&class);
     match ty {
         Ty::Nil | Ty::SelfInstance | Ty::Relation { .. } | Ty::Date | Ty::Time => false,
-        Ty::Class { id, .. } => matches!(
-            id.0.as_str(),
-            "Object" | "BasicObject" | "Hash" | "Array" | "String" | "Symbol" | "Integer" | "Float" | "Numeric"
-        ),
-        Ty::Union { variants } => variants.iter().any(may_hold_a_core_value),
-        _ => true,
+        Ty::Str => is("String"),
+        Ty::Sym => is("Symbol"),
+        Ty::Int => is("Integer"),
+        Ty::Float => is("Float"),
+        Ty::Array { .. } | Ty::Tuple { .. } => is("Array"),
+        Ty::Hash { .. } | Ty::Record { .. } => is("Hash"),
+        Ty::Class { id, .. } => match id.0.as_str() {
+            "Object" | "BasicObject" => unknown,
+            // Not either one: a Numeric may be the one that does not answer.
+            "Numeric" => is("Integer") && is("Float"),
+            class => is(class),
+        },
+        // Not any variant: the call is made on whichever arrives, so `String | Integer` with `squish` would call it on 7.
+        Ty::Union { variants } => {
+            let mut held = variants.iter().filter(|variant| !matches!(variant, Ty::Nil)).peekable();
+            held.peek().is_some() && held.all(|variant| may_hold_one_of(variant, answerers, unknown))
+        }
+        _ => unknown,
     }
 }
 

@@ -483,7 +483,7 @@ fn excluded_blocks_and_shadowing_subtrees_keep_main_handling() {
     end
   end
 
-  # CodeRabbit minor: scope constraints: { format: } -> main's output.
+  # A scope's constraints: { format: } holds for every route under it, one with its own format: too (railties 8.1).
   scope "formats", constraints: { format: /xml/ } do
     get "report", to: "rooms#export", format: /json/
     get "plain", to: "rooms#export"
@@ -580,8 +580,6 @@ fn excluded_blocks_and_shadowing_subtrees_keep_main_handling() {
         "/cr3/tickets/:id",
         "/cr3/tickets/:ticket_id/badge",
         "/cr3/tickets/:id/ping",
-        "/formats/report",
-        "/formats/plain",
         "/ns/:id/admin/live",
         "/conc/:id/ping",
         "/rt/:id",
@@ -601,6 +599,11 @@ fn excluded_blocks_and_shadowing_subtrees_keep_main_handling() {
             r.int_params.is_empty() && r.constraints.is_empty() && r.seg_patterns.is_empty(),
             "{path} must keep main's unconstrained output: {r:#?}"
         );
+    }
+
+    for path in ["/formats/report", "/formats/plain"] {
+        let r = find(path);
+        assert!(r.refused.is_none() && r.seg_patterns.iter().any(|(name, _)| name == "format"), "{path}: {r:#?}");
     }
 
     // Sibling after masked-all splat subtree keeps outer `\d+`:
@@ -679,7 +682,7 @@ end
         ("/cr3/tickets/abc", "200|ticket::abc"),
         ("/cr3/tickets/abc/badge", "200|badge:abc"),
         ("/formats/report.xml", "200|export:xml"),
-        ("/formats/report.json", "200|export:json"),
+        ("/formats/report.json", "404|"),
         ("/nest1/123/live", "200|live:123"),
         ("/nest1/abc/live", "200|live:abc"),
         ("/nest1/123/outer", "200|live:123"),
@@ -876,7 +879,7 @@ end
         assert!(route.constraints.is_empty(), "{path}: {route:#?}");
     }
     let report = flat_routes.iter().find(|r| r.path == "/report").expect("missing /report");
-    assert!(report.seg_patterns.is_empty(), "format: /json/ route keeps main output: {report:#?}");
+    assert!(report.seg_patterns.iter().any(|(name, _)| name == "format"), "the scope's format constraint holds over the route's own: {report:#?}");
 
     // On the emitted Ruby app: overriding routes keep main's answers (200 for both `/abc/` and `/123/`),
     // and non-overriding siblings match Rails 8.1.4 (200 for `/123/`, 404 for `/abc/`).

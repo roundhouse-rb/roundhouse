@@ -6,11 +6,11 @@ end
 
 module ActionMailer
   module Delivery
-    def self.deliver: (Symbol method, Message mail, Hash[Symbol, untyped] smtp_settings) -> nil
+    def self.deliver: (Symbol method, Message mail, Hash[Symbol, untyped] settings) -> nil
     def self.smtp: (Hash[Symbol, untyped] settings, String text, String from, Array[String] to) -> nil
     SMTP_DEFAULTS: Hash[Symbol, untyped]
     def self.ssl_context: (Hash[Symbol, untyped] settings) -> OpenSSL::SSL::SSLContext
     def self.sendmail: (String text, String from, Array[String] to) -> nil
-    def self.file: (String text, Array[String] to) -> nil
+    def self.file: (String text, Array[String] to, String? location) -> nil
   end
 end

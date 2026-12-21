@@ -689,36 +689,66 @@ pub fn database_pragmas(vfs: &dyn Vfs, dir: &Path) -> Vec<(String, Vec<String>)>
     parse(&text)
 }
 
-fn parse(text: &str) -> Vec<(String, Vec<String>)> {
+/// Each environment's primary configuration, chosen as
+/// [`database_configurations`] chooses it: in a three-tier environment
+/// (every value a mapping) the one named `primary`, else the first; any
+/// other environment is its own primary, `url:` or not. ERB output tags
+/// read as [`ERB_VALUE`], so a value they computed is known to be one,
+/// and a control tag, which can change what exists, leaves out all.
+fn env_primaries(text: &str) -> Vec<(String, serde_yaml_ng::Mapping)> {
     use serde_yaml_ng::Value;
-    // ERB is evaluated before the YAML is read. Values it produces are
-    // not ours to know, so each tag reads as an empty scalar; a pragma
-    // whose value was ERB is then dropped by `sql_value`.
-    let text = strip_erb(text);
-    let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(&text) else { return Vec::new() };
+    if control_tag(text).is_some() {
+        return Vec::new();
+    }
+    let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(&erb_as_values(text)) else { return Vec::new() };
     if doc.apply_merge().is_err() {
         return Vec::new();
     }
-    let Value::Mapping(envs) = doc else { return Vec::new() };
+    let Value::Mapping(mut envs) = doc else { return Vec::new() };
+    // Rails fills each configuration's missing keys from a top-level
+    // `shared:` block (a null or `false` one fills nothing); it is not an
+    // environment of its own.
+    let shared = match envs.remove("shared") {
+        Some(Value::Mapping(shared)) => shared,
+        _ => serde_yaml_ng::Mapping::new(),
+    };
     let mut out = Vec::new();
     for (env, config) in envs {
         let Value::String(env) = env else { continue };
         let Value::Mapping(config) = config else { continue };
-        // Flat (`adapter:` at the top) or one level of named databases.
-        let primary = if config.contains_key("adapter") || config.contains_key("database") {
-            Some(config)
-        } else {
+        let three_tier = !config.is_empty() && config.values().all(|value| matches!(value, Value::Mapping(_)));
+        let primary = if three_tier {
             match config.get("primary") {
                 Some(Value::Mapping(m)) => Some(m.clone()),
-                _ => None,
+                _ => config.values().find_map(|value| match value {
+                    Value::Mapping(m) => Some(m.clone()),
+                    _ => None,
+                }),
             }
+        } else {
+            Some(config)
         };
-        let Some(primary) = primary else { continue };
+        if let Some(mut primary) = primary {
+            for (key, value) in &shared {
+                if !primary.contains_key(key) {
+                    primary.insert(key.clone(), value.clone());
+                }
+            }
+            out.push((env, primary));
+        }
+    }
+    out
+}
+
+fn parse(text: &str) -> Vec<(String, Vec<String>)> {
+    use serde_yaml_ng::Value;
+    let mut out = Vec::new();
+    for (env, primary) in env_primaries(text) {
         let Some(Value::Mapping(pragmas)) = primary.get("pragmas") else { continue };
         let mut statements = Vec::new();
         for (name, value) in pragmas {
             let Value::String(name) = name else { continue };
-            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.is_empty() {
+            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.is_empty() || name.contains(ERB_VALUE) {
                 continue;
             }
             let Some(value) = sql_value(value) else { continue };
@@ -732,41 +762,48 @@ fn parse(text: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
+/// Each environment's connection pool size for its primary database:
+/// `max_connections:`, or `pool:`, the name Rails read before 8.1 and
+/// still takes when `max_connections` is absent. Only a positive integer
+/// literal; a computed one (`<%= ENV.fetch("RAILS_MAX_THREADS") { 5 } %>`,
+/// the generated file's) is left to the Db shim's own default, which
+/// reads the same variable.
+pub fn database_pool_sizes(vfs: &dyn Vfs, dir: &Path) -> Vec<(String, u32)> {
+    let path = dir.join("config/database.yml");
+    let Ok(bytes) = vfs.read(&path) else { return Vec::new() };
+    let Ok(text) = String::from_utf8(bytes) else { return Vec::new() };
+    pool_sizes(&text)
+}
+
+fn pool_sizes(text: &str) -> Vec<(String, u32)> {
+    use serde_yaml_ng::Value;
+    let mut out = Vec::new();
+    for (env, primary) in env_primaries(text) {
+        let value = primary.get("max_connections").or_else(|| primary.get("pool"));
+        let Some(Value::Number(n)) = value else { continue };
+        let Some(size) = n.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0) else { continue };
+        out.push((env, size));
+    }
+    out.sort();
+    out
+}
+
 fn sql_value(value: &serde_yaml_ng::Value) -> Option<String> {
     use serde_yaml_ng::Value;
     match value {
         Value::Number(n) if n.is_i64() || n.is_u64() => Some(n.to_string()),
         Value::Bool(true) => Some("ON".to_string()),
         Value::Bool(false) => Some("OFF".to_string()),
-        Value::String(s) if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+        Value::String(s) if !s.is_empty() && !s.contains(ERB_VALUE) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
             Some(s.clone())
         }
         _ => None,
     }
 }
 
-fn strip_erb(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("<%") {
-        out.push_str(&rest[..start]);
-        match rest[start..].find("%>") {
-            Some(end) => {
-                out.push_str("\"\"");
-                rest = &rest[start + end + 2..];
-            }
-            None => {
-                rest = "";
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{database_configurations, parse};
+    use super::{database_configurations, parse, pool_sizes};
     use crate::database::DatabaseAdapter;
     use crate::span::FileId;
 
@@ -1007,5 +1044,96 @@ test:
                 vec!["PRAGMA journal_mode = wal".to_string(), "PRAGMA foreign_keys = ON".to_string()]
             )]
         );
+    }
+
+    /// auction-rails: the `default:` anchor's pool is ERB, and the test
+    /// environment states its own for the threads its tests start.
+    #[test]
+    fn a_literal_pool_size_is_read_per_environment() {
+        let yml = r#"
+default: &default
+  adapter: sqlite3
+  max_connections: <%= ENV.fetch("RAILS_MAX_THREADS") { 5 } %>
+  timeout: 5000
+
+development:
+  <<: *default
+  database: storage/development.sqlite3
+
+test:
+  <<: *default
+  database: storage/test.sqlite3
+  max_connections: 20
+
+staging:
+  adapter: sqlite3
+  database: storage/staging.sqlite3
+  pool: 7
+
+production:
+  primary:
+    <<: *default
+    database: storage/production.sqlite3
+    max_connections: 0
+"#;
+        assert_eq!(pool_sizes(yml), vec![("staging".to_string(), 7), ("test".to_string(), 20)]);
+    }
+
+    /// The primary as the configurations read it: a three-tier
+    /// environment's first configuration when none is named `primary`, and
+    /// a flat one with only a `url:`.
+    #[test]
+    fn the_pool_size_is_read_from_the_primary_the_configurations_choose() {
+        let yml = r#"
+test:
+  main:
+    adapter: sqlite3
+    database: storage/test.sqlite3
+    pool: 20
+  cache:
+    adapter: sqlite3
+    database: storage/test_cache.sqlite3
+    pool: 2
+production:
+  url: sqlite3:storage/production.sqlite3
+  max_connections: 12
+"#;
+        assert_eq!(pool_sizes(yml), vec![("production".to_string(), 12), ("test".to_string(), 20)]);
+    }
+
+    /// A `shared:` block fills each environment's missing keys, and is not an
+    /// environment itself.
+    #[test]
+    fn a_shared_pool_reaches_each_environment_without_its_own() {
+        let yml = r#"
+shared:
+  pool: 20
+test:
+  adapter: sqlite3
+  database: storage/test.sqlite3
+development:
+  adapter: sqlite3
+  database: storage/development.sqlite3
+  pool: 4
+"#;
+        assert_eq!(pool_sizes(yml), vec![("development".to_string(), 4), ("test".to_string(), 20)]);
+    }
+
+    /// ERB in a quoted value no longer breaks the YAML, and the value it
+    /// computed is not taken as a literal.
+    #[test]
+    fn a_computed_value_is_left_to_the_shim() {
+        let yml = r#"
+test:
+  adapter: sqlite3
+  database: "storage/<%= ENV["SHARD"] %>.sqlite3"
+  max_connections: "<%= ENV["POOL"] %>"
+  pragmas:
+    journal_mode: "<%= ENV["MODE"] %>"
+    synchronous: "N<%= 1 %>RMAL"
+    cache_size: 2000
+"#;
+        assert_eq!(pool_sizes(yml), vec![]);
+        assert_eq!(parse(yml), vec![("test".to_string(), vec!["PRAGMA cache_size = 2000".to_string()])]);
     }
 }

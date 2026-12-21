@@ -170,3 +170,41 @@ fn method_body<'a>(src: &'a str, name: &str) -> &'a str {
     let rest = &src[at..];
     rest.split("\n  def ").next().unwrap_or(rest)
 }
+
+/// `from_attachable` takes one attachable: a list held in a value attached
+/// nothing, silently, and a splat of two raised. The proxy is bound once,
+/// ahead of the list.
+#[test]
+fn a_list_in_a_value_attaches_each_of_its_elements() {
+    let src = emitted_model(
+        r#"class Doc < ApplicationRecord
+  has_one_attached :cover
+  has_many_attached :files
+  has_many_attached :copies
+  def copy_all
+    copies.attach(files.map(&:blob))
+  end
+  def put_all(uploads)
+    files.attach(*uploads)
+  end
+  def put_any(upload)
+    files.attach(upload)
+  end
+  def put_cover(upload)
+    cover.attach(upload)
+  end
+end
+"#,
+    );
+    for (name, list) in [("copy_all", "files.map"), ("put_all", "[*uploads].flatten.each"), ("put_any", "[upload].flatten.each")] {
+        let body = method_body(&src, name);
+        let bound = body.find("_attach_recv_").expect("the proxy is bound");
+        let each = body.find(list).unwrap_or_else(|| panic!("{name} goes over its list:\n{body}"));
+        assert!(
+            bound < each && body.matches(" = self.").count() == 1 && body.contains("from_attachable(_attachable)"),
+            "{name} binds the proxy once and attaches each:\n{body}"
+        );
+    }
+    let body = method_body(&src, "put_cover");
+    assert!(body.contains("from_attachable(upload)") && !body.contains(".each"), "has_one_attached takes one:\n{body}");
+}

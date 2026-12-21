@@ -23,6 +23,7 @@ module SidekiqPush
     def args_json: () -> String
   end
 
+  def self.later_at: (Float held, Float at) -> Float
   def self.enqueue_native: (String job_class, String retry_json, String queue, String extra, Float at, Integer shape, String args_json) -> nil
   def self.native_value: (String | Integer | Float | bool | nil value) -> String
   class BulkBatch

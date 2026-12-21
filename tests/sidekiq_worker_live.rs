@@ -336,7 +336,8 @@ fn heartbeat_round(dir: &Path, url: &str, worker: &dyn Fn() -> Command) {
     let mut w = Worker::start(worker(), url, "120");
     let pid = w.child.id();
     w.wait_for("ran r1", 20);
-    let seen = wait_process(dir, url, 15, &|l| l.starts_with("process pid="));
+    // Not the first beat: one taken while r1 is still being accounted shows busy=1 (seen on a loaded CI runner).
+    let seen = wait_process(dir, url, 15, &|l| l.starts_with("process pid=") && l.contains("busy=0 "));
     for part in [
         format!("pid={pid} "),
         "tag=live ".to_string(),

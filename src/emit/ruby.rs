@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use super::EmittedFile;
 use crate::App;
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
+use crate::expr::{Expr, ExprNode};
 use crate::lower::controller::body::FormatBreadth;
 
 /// Canonical spinel test bootstrap. Single source of truth for what
@@ -28,6 +29,7 @@ mod library;
 mod par_render;
 pub(crate) use library::install_lookup_indexes;
 pub(crate) use library::app_presents_time_zoned;
+pub(crate) use library::zoneless_in_time_zone;
 pub(crate) use library::{models_class_body_call, replayed_class_body_calls};
 mod rbs;
 /// Host-only, like the `project` tree passes that run it and whose RBS
@@ -130,7 +132,9 @@ pub fn emit_method(m: &MethodDef) -> String {
             // `name = (marker = true; nil)`: the statements, or an
             // assignment, stay one parenthesized expression.
             let src = expr::emit_expr(default);
-            format!("({})", src.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; "))
+            // Not kept as a statement: joined by `; `, a source marker's comment would swallow the rest of the signature.
+            let stmts = src.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("#<SPINEL_SOURCE>"));
+            format!("({})", stmts.collect::<Vec<_>>().join("; "))
         } else {
             expr::emit_arg(default)
         }
@@ -227,6 +231,7 @@ pub(crate) fn materialize_models(
         app,
         materialization,
         crate::build_target::BuildTarget::Ruby.param_binds_enabled(None),
+        false,
     )
 }
 
@@ -234,6 +239,7 @@ fn materialize_models_with_param_binds(
     app: &App,
     materialization: crate::lower::model_to_library::Materialization<'_>,
     param_binds: bool,
+    cruby: bool,
 ) -> (Vec<LibraryClass>, crate::lower::controller_to_library::params::ParamsSpecs) {
     // Collect controller `permit(...)` declarations so the model lowerer
     // can synthesize `from_params(p: <Resource>Params)` factories sized
@@ -282,6 +288,8 @@ fn materialize_models_with_param_binds(
         crate::lower::model_to_library::RuntimeRelation::Present,
         &crate::lower::view_to_library::PartialStems::of(&app.views),
         &crate::lower::model_to_library::hydration_keeps_defaults(app),
+        cruby,
+        cruby,
     ).0;
     (lcs, params_specs)
 }
@@ -291,8 +299,8 @@ pub fn emit_lowered_models(app: &App) -> Vec<EmittedFile> {
     emit_model_classes(&lcs, app, &params_specs)
 }
 
-fn emit_lowered_models_with_param_binds(app: &App, param_binds: bool) -> Vec<EmittedFile> {
-    let (lcs, params_specs) = lowered_model_lcs_with_param_binds(app, param_binds);
+fn emit_lowered_models_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
+    let (lcs, params_specs) = lowered_model_lcs_with_param_binds(app, param_binds, cruby);
     emit_model_classes(&lcs, app, &params_specs)
 }
 
@@ -304,17 +312,20 @@ pub(crate) fn lowered_model_lcs(
     lowered_model_lcs_with_param_binds(
         app,
         crate::build_target::BuildTarget::Ruby.param_binds_enabled(None),
+        false,
     )
 }
 
 fn lowered_model_lcs_with_param_binds(
     app: &App,
     param_binds: bool,
+    cruby: bool,
 ) -> (Vec<LibraryClass>, crate::lower::controller_to_library::params::ParamsSpecs) {
     let (mut lcs, params_specs) = materialize_models_with_param_binds(
         app,
         crate::lower::model_to_library::Materialization::Emit,
         param_binds,
+        cruby,
     );
     library::preserve_record_receiver_returns(&mut lcs, app);
     // The sqlite statement handle `Db.prepare` returns is a per-target
@@ -337,7 +348,7 @@ fn lowered_model_lcs_with_param_binds(
 /// The existing ordered Ruby IR producers, shared with accessor admission.
 /// Keep their implementations in place: sharing does not require moving
 /// unrelated controller, view and library transformations.
-pub(crate) fn apply_model_lowering(mut lcs: &mut [LibraryClass], app: &App) {
+pub(crate) fn apply_model_lowering(mut lcs: &mut Vec<LibraryClass>, app: &App) {
     // Ruby-family scope lowering: synthesize model scope methods +
     // normalize scope chains before rendering (no-op for scope-free apps).
     library::apply_scope_lowering(&mut lcs, app);
@@ -349,6 +360,9 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut [LibraryClass], app: &App) {
     // writer is saved before validation and its id taken (no-op for
     // models with no belongs_to). Ruby-family only — see the pass.
     library::apply_belongs_to_autosave(&mut lcs, app);
+    // CRuby has_one builders (`build_<x>`, `create_<x>`, `create_<x>!`,
+    // `reload_<x>`), gated on `app.native_library_keywords`.
+    library::apply_has_one_builders(lcs, app);
     // An STI row hydrates as its subclass (no-op for apps with no STI).
     library::apply_sti_hydration(&mut lcs, app);
     // belongs_to writers are synthesized by the shared model lowering
@@ -653,8 +667,21 @@ pub(crate) fn lowered_controller_lcs_with_layout(app: &App) -> Vec<LibraryClass>
 fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bool) -> Vec<LibraryClass> {
     // FULL: the CRuby/JRuby trees ship the overlay (JsonRender) so the
     // widened respond_to arms all resolve; these files dedupe last-wins
-    // over the spinel-shape ones.
-    let mut lcs = lower_controllers_for_spinel(app, FormatBreadth::FULL, param_binds);
+    // over the spinel-shape ones. Controller-body `allow_browser` macros
+    // also lower here (where `request.user_agent` is always available).
+    let lowered_controllers = app.controllers.iter().any(|c| {
+        c.body.iter().any(|item| matches!(
+            item,
+            crate::dialect::ControllerBodyItem::Unknown { expr, .. }
+                if matches!(&*expr.node, crate::expr::ExprNode::Send { recv: None, method, .. } if method.as_str() == "allow_browser")
+        ))
+    }).then(|| {
+        let mut cloned = app.controllers.clone();
+        crate::ingest::allow_browser::lower_controller_allow_browser(&mut cloned);
+        cloned
+    });
+    let controllers_slice = lowered_controllers.as_deref().unwrap_or(&app.controllers);
+    let mut lcs = lower_controllers_for_spinel_slice(app, controllers_slice, FormatBreadth::FULL, param_binds);
     library::apply_scope_lowering(&mut lcs, app);
     library::apply_helper_lowering(&mut lcs, app);
     // A record handed to a path helper becomes its slug here, not
@@ -680,6 +707,15 @@ fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bo
 /// them to resolve `Article.includes(...).order(...)` chain
 /// receivers to a TableRef.
 fn lower_controllers_for_spinel(app: &App, format_breadth: FormatBreadth, param_binds: bool) -> Vec<LibraryClass> {
+    lower_controllers_for_spinel_slice(app, &app.controllers, format_breadth, param_binds)
+}
+
+fn lower_controllers_for_spinel_slice(
+    app: &App,
+    controllers: &[crate::dialect::Controller],
+    format_breadth: FormatBreadth,
+    param_binds: bool,
+) -> Vec<LibraryClass> {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let finder_classes = crate::analyze::source_finder_classes(app, &resolver);
     // Use lower_models_with_registry (not lower_models_to_library_classes
@@ -708,7 +744,7 @@ fn lower_controllers_for_spinel(app: &App, format_breadth: FormatBreadth, param_
     }
     let route_ids = crate::lower::routes::ruby_family_helper_id_segments(app);
     crate::lower::lower_controllers_with_arel_views_assocs_and_routes(
-        &app.controllers,
+        controllers,
         model_extras,
         crate::lower::controller_to_library::LowerControllerOptions {
             ruby_read_values: true,
@@ -832,9 +868,400 @@ pub fn emit_lowered_views(app: &App) -> Vec<EmittedFile> {
         .zip(lcs.iter())
         .flat_map(|(v, lc)| {
             let out_path = view_output_path(&crate::lower::view::view_output_stem(v));
-            library::emit_library_class_pair(lc, app, out_path)
+            emit_view_pair(lc, app, out_path)
         })
         .collect()
+}
+
+/// Emit a view's `.rb`/`.rbs` pair with frozen static template strings.
+///
+/// When every string literal in the lowered view is proven safe (static
+/// HTML/JSON chunks, compiler-synthesized strings, literals from sources that
+/// already enable `# frozen_string_literal: true`, or arguments to proven
+/// read-only runtime/stdlib helpers), emit `# frozen_string_literal: true` on
+/// the `.rb` file so CRuby compiles bare literals to `putobject` with zero
+/// per-request allocations.
+///
+/// When a non-frozen template contains user string literals that can escape
+/// through variables, containers (`["a"].first << "b"`, `%w[a b]`, `{ k: "a" }`),
+/// or arbitrary calls, omit the file-wide pragma so user expressions keep exact
+/// Rails/Erubi mutable-literal semantics, and freeze only the proven-safe static
+/// chunks and helper literals with `.freeze` (zero-allocation `opt_str_freeze`).
+fn emit_view_pair(lc: &LibraryClass, app: &App, out_path: PathBuf) -> Vec<EmittedFile> {
+    let (frozen_lc, has_escaping) = analyze_and_freeze_safe_view_literals(lc, app);
+    let emit_lc = if has_escaping { &frozen_lc } else { lc };
+    let mut pair = library::emit_library_class_pair(emit_lc, app, out_path);
+    if !has_escaping {
+        for file in &mut pair {
+            if file.path.extension().and_then(|e| e.to_str()) == Some("rb") {
+                file.content.insert_str(0, "# frozen_string_literal: true\n");
+            }
+        }
+    }
+    pair
+}
+
+fn analyze_and_freeze_safe_view_literals(lc: &LibraryClass, app: &App) -> (LibraryClass, bool) {
+    let mut lc = lc.clone();
+    let mut has_escaping = false;
+    let mut frozen_cache = crate::det::HashMap::default();
+    for m in &mut lc.methods {
+        for p in &mut m.params {
+            if let Some(d) = &mut p.default {
+                visit_view_literals(d, app, false, &mut has_escaping, &mut frozen_cache);
+            }
+        }
+        visit_view_literals(&mut m.body, app, false, &mut has_escaping, &mut frozen_cache);
+    }
+    for init in &mut lc.class_ivar_initializers {
+        visit_view_literals(init, app, false, &mut has_escaping, &mut frozen_cache);
+    }
+    for call in &mut lc.unknown_calls {
+        visit_view_literals(call, app, false, &mut has_escaping, &mut frozen_cache);
+    }
+    for cd in &mut lc.conditional_definitions {
+        visit_view_literals_in_cond_defs(cd, app, &mut has_escaping, &mut frozen_cache);
+    }
+    for (name, val) in &mut lc.constants {
+        if !name.as_str().starts_with("HOISTED_") {
+            visit_view_literals(val, app, false, &mut has_escaping, &mut frozen_cache);
+        }
+    }
+    (lc, has_escaping)
+}
+
+fn visit_view_literals_in_cond_defs(
+    cd: &mut crate::dialect::ConditionalDefinitions,
+    app: &App,
+    has_escaping: &mut bool,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
+) {
+    for arm in &mut cd.arms {
+        if let Some(cond) = &mut arm.condition {
+            visit_view_literals(cond, app, false, has_escaping, frozen_cache);
+        }
+        for stmt in &mut arm.statements {
+            visit_view_literals(stmt, app, false, has_escaping, frozen_cache);
+        }
+        for nested in &mut arm.nested {
+            visit_view_literals_in_cond_defs(nested, app, has_escaping, frozen_cache);
+        }
+    }
+}
+
+/// Only plain Ruby view sources (`.jbuilder`, `.rb`, `.ruby`) honor a leading
+/// `# frozen_string_literal: true` magic comment. Text templates (`.erb`,
+/// `.haml`, `.slim`, etc.) render a leading `# frozen_string_literal: true`
+/// line as output rather than a Ruby directive.
+fn is_ruby_view_source_path(path: &str) -> bool {
+    path.ends_with(".jbuilder") || path.ends_with(".rb") || path.ends_with(".ruby")
+}
+
+fn source_freezes_literals(
+    app: &App,
+    file: crate::span::FileId,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
+) -> bool {
+    if let Some(&cached) = frozen_cache.get(&file) {
+        return cached;
+    }
+    let freezes = (file.0 as usize)
+        .checked_sub(1)
+        .and_then(|i| app.sources.get(i))
+        .is_some_and(|f| {
+            if !is_ruby_view_source_path(&f.path) {
+                return false;
+            }
+            ruby_prism::parse(f.text.as_bytes()).frozen_string_literals()
+        });
+    frozen_cache.insert(file, freezes);
+    freezes
+}
+
+fn recv_const_path_is(recv: &Option<Expr>, expected: &[&str]) -> bool {
+    let Some(r) = recv else { return false };
+    let ExprNode::Const { path } = &*r.node else { return false };
+    let segs = if path.first().is_some_and(|s| s.as_str().is_empty()) {
+        &path[1..]
+    } else {
+        &path[..]
+    };
+    segs.len() == expected.len() && segs.iter().zip(expected).all(|(a, b)| a.as_str() == *b)
+}
+
+fn is_safe_view_helper_method(method: &str) -> bool {
+    matches!(
+        method,
+        "html_escape"
+            | "h"
+            | "erb_url_encode"
+            | "escape_segment"
+            | "url_encode"
+            | "builder_text"
+            | "builder_attr"
+            | "raw"
+            | "safe_join"
+            | "pluralize"
+            | "number_to_human_size"
+            | "number_with_delimiter"
+            | "number_with_precision"
+            | "number_to_currency"
+            | "number_to_percentage"
+            | "time_ago_in_words"
+            | "distance_of_time_in_words"
+            | "truncate"
+            | "simple_format"
+            | "dom_id"
+            | "dom_class"
+            | "tag_open"
+            | "tag_content"
+            | "void_tag"
+            | "content_tag"
+            | "tag_attr"
+            | "link_to"
+            | "link_to_if"
+            | "link_to_unless"
+            | "link_to_raw"
+            | "mail_to"
+            | "button_to"
+            | "image_tag"
+            | "stylesheet_link_tag"
+            | "javascript_include_tag"
+            | "javascript_tag"
+            | "asset_path"
+            | "asset_url"
+            | "stylesheet_href"
+    )
+}
+
+fn is_options_hash_view_helper(method: &str) -> bool {
+    matches!(
+        method,
+        "tag_open"
+            | "tag_content"
+            | "void_tag"
+            | "content_tag"
+            | "link_to"
+            | "link_to_if"
+            | "link_to_unless"
+            | "link_to_raw"
+            | "mail_to"
+            | "button_to"
+            | "image_tag"
+            | "stylesheet_link_tag"
+            | "javascript_include_tag"
+            | "javascript_tag"
+            | "simple_format"
+            | "truncate"
+    )
+}
+
+fn wrap_literal_freeze(expr: &mut Expr) {
+    let span = expr.span;
+    let ty = expr.ty.clone();
+    let placeholder = Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil });
+    let lit = std::mem::replace(expr, placeholder);
+    let mut frozen = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(lit),
+            method: crate::Symbol::from("freeze"),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        },
+    );
+    frozen.ty = ty;
+    *expr = frozen;
+}
+
+fn visit_safe_helper_arg(
+    arg: &mut Expr,
+    app: &App,
+    allow_options_hash: bool,
+    has_escaping: &mut bool,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
+) {
+    if allow_options_hash && let ExprNode::Hash { entries, .. } = &mut *arg.node {
+        for (k, v) in entries {
+            if !matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
+                visit_view_literals(k, app, false, has_escaping, frozen_cache);
+            }
+            visit_safe_helper_arg(v, app, true, has_escaping, frozen_cache);
+        }
+        return;
+    }
+    visit_view_literals(arg, app, true, has_escaping, frozen_cache);
+}
+
+fn visit_pattern_literals(
+    pattern: &mut crate::expr::Pattern,
+    app: &App,
+    has_escaping: &mut bool,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
+) {
+    match pattern {
+        crate::expr::Pattern::Wildcard
+        | crate::expr::Pattern::Bind { .. }
+        | crate::expr::Pattern::Lit { .. } => {}
+        crate::expr::Pattern::Array { elems, .. } => {
+            for e in elems {
+                visit_pattern_literals(e, app, has_escaping, frozen_cache);
+            }
+        }
+        crate::expr::Pattern::Record { fields, .. } => {
+            for (_, p) in fields {
+                visit_pattern_literals(p, app, has_escaping, frozen_cache);
+            }
+        }
+        crate::expr::Pattern::Expr { expr } => {
+            visit_view_literals(expr, app, false, has_escaping, frozen_cache);
+        }
+    }
+}
+
+/// Walk a view expression tree in a single pass:
+/// - Proven-safe `Literal::Str` nodes (`safe_context`, synthetic spans, or
+///   Ruby sources with a real `# frozen_string_literal: true` magic comment)
+///   are wrapped in `.freeze` so the fallback non-pragma file still gets
+///   zero-allocation `opt_str_freeze`.
+/// - Any non-frozen `Literal::Str` outside a proven-safe position sets
+///   `*has_escaping = true` and is left untouched.
+fn visit_view_literals(
+    expr: &mut Expr,
+    app: &App,
+    safe_context: bool,
+    has_escaping: &mut bool,
+    frozen_cache: &mut crate::det::HashMap<crate::span::FileId, bool>,
+) {
+    if matches!(&*expr.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
+        if expr.decisions & crate::expr::SOURCE_FILE_PATH != 0 {
+            return;
+        }
+        if expr.hint() == &Some(crate::expr::IrHint::MutableStringLiteral) {
+            return;
+        }
+        if safe_context
+            || expr.span.is_synthetic()
+            || source_freezes_literals(app, expr.span.file, frozen_cache)
+        {
+            wrap_literal_freeze(expr);
+        } else {
+            *has_escaping = true;
+        }
+        return;
+    }
+
+    if expr.hint() == &Some(crate::expr::IrHint::StringBuilderAppend)
+        && let ExprNode::Send { recv, args, block, .. } = &mut *expr.node
+    {
+        if let Some(r) = recv {
+            visit_view_literals(r, app, false, has_escaping, frozen_cache);
+        }
+        for arg in args {
+            visit_view_literals(arg, app, true, has_escaping, frozen_cache);
+        }
+        if let Some(b) = block {
+            visit_view_literals(b, app, false, has_escaping, frozen_cache);
+        }
+        return;
+    }
+
+    match &mut *expr.node {
+        ExprNode::Defined { .. } => {}
+        ExprNode::Hash { entries, .. } => {
+            for (k, v) in entries {
+                // Ruby freezes bare String hash keys even without `frozen_string_literal: true`.
+                if !matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
+                    visit_view_literals(k, app, false, has_escaping, frozen_cache);
+                }
+                visit_view_literals(v, app, false, has_escaping, frozen_cache);
+            }
+        }
+        ExprNode::StringInterp { parts } => {
+            for part in parts {
+                if let crate::expr::InterpPart::Expr { expr: inner } = part
+                    && !matches!(&*inner.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } })
+                {
+                    visit_view_literals(inner, app, false, has_escaping, frozen_cache);
+                }
+            }
+        }
+        ExprNode::Seq { exprs } => {
+            let last = exprs.len().saturating_sub(1);
+            for (i, stmt) in exprs.iter_mut().enumerate() {
+                if i == last {
+                    visit_view_literals(stmt, app, safe_context, has_escaping, frozen_cache);
+                } else if !matches!(&*stmt.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } }) {
+                    visit_view_literals(stmt, app, false, has_escaping, frozen_cache);
+                }
+            }
+        }
+        ExprNode::If { cond, then_branch, else_branch } => {
+            visit_view_literals(cond, app, false, has_escaping, frozen_cache);
+            visit_view_literals(then_branch, app, safe_context, has_escaping, frozen_cache);
+            visit_view_literals(else_branch, app, safe_context, has_escaping, frozen_cache);
+        }
+        ExprNode::BoolOp { left, right, .. } => {
+            visit_view_literals(left, app, safe_context, has_escaping, frozen_cache);
+            visit_view_literals(right, app, safe_context, has_escaping, frozen_cache);
+        }
+        ExprNode::Case { scrutinee, arms } => {
+            visit_view_literals(scrutinee, app, false, has_escaping, frozen_cache);
+            for arm in arms {
+                visit_pattern_literals(&mut arm.pattern, app, has_escaping, frozen_cache);
+                if let Some(g) = arm.guard.as_mut() {
+                    visit_view_literals(g, app, false, has_escaping, frozen_cache);
+                }
+                visit_view_literals(&mut arm.body, app, safe_context, has_escaping, frozen_cache);
+            }
+        }
+        ExprNode::Send { recv, method, args, block, .. } => {
+            let m = method.as_str();
+            let is_view_helper = safe_context
+                && recv_const_path_is(recv, &["ActionView", "ViewHelpers"])
+                && is_safe_view_helper_method(m);
+            let is_inflector = safe_context
+                && recv_const_path_is(recv, &["Inflector"])
+                && matches!(m, "pluralize" | "pluralize_formatted" | "singularize");
+            let is_file_path = recv_const_path_is(recv, &["File"])
+                && matches!(m, "basename" | "extname" | "dirname" | "join");
+            let is_instrumentation = recv_const_path_is(recv, &["ActiveSupport", "Notifications"])
+                && m == "render_finish";
+            // Not an app's `direct` helper: its block is app code, which may mutate the string it is handed.
+            let is_direct = app.routes.direct_helpers.iter().any(|h| {
+                m.strip_suffix("_path").or_else(|| m.strip_suffix("_url")) == Some(h.name.as_str())
+            });
+            let is_route_or_json = (recv_const_path_is(recv, &["RouteHelpers"]) && !is_direct)
+                || recv_const_path_is(recv, &["JsonBuilder"]);
+
+            if is_view_helper || is_inflector || is_file_path || is_instrumentation || is_route_or_json {
+                let allow_opts = recv_const_path_is(recv, &["RouteHelpers"])
+                    || (is_view_helper && is_options_hash_view_helper(m));
+                for arg in args {
+                    visit_safe_helper_arg(arg, app, allow_opts, has_escaping, frozen_cache);
+                }
+                if let Some(b) = block {
+                    visit_view_literals(b, app, false, has_escaping, frozen_cache);
+                }
+                return;
+            }
+
+            if let Some(r) = recv {
+                visit_view_literals(r, app, false, has_escaping, frozen_cache);
+            }
+            for arg in args {
+                visit_view_literals(arg, app, false, has_escaping, frozen_cache);
+            }
+            if let Some(b) = block {
+                visit_view_literals(b, app, false, has_escaping, frozen_cache);
+            }
+        }
+        _ => {
+            expr.node
+                .for_each_child_mut(&mut |c| visit_view_literals(c, app, false, has_escaping, frozen_cache));
+        }
+    }
 }
 
 /// The html view classes `emit_lowered_views` writes, paired with their
@@ -917,6 +1344,8 @@ fn finish_lowered_view_lcs(lcs: &mut Vec<LibraryClass>, app: &App) {
 pub fn emit_lowered_jbuilder_views(app: &App) -> Vec<EmittedFile> {
     let (jbuilder_views, mut lcs) = jbuilder_view_lcs_pre_helper(app);
     library::apply_helper_lowering(&mut lcs, app);
+    // Nested in `Views::…` like an ERB view, so rooted like one (#2494).
+    library::apply_constant_rooting(&mut lcs, app, library::RootingScope::AppAndRuntime);
     emit_jbuilder_view_files(&jbuilder_views, &lcs, app)
 }
 
@@ -963,7 +1392,7 @@ fn emit_jbuilder_view_files(
         .zip(lcs.iter())
         .flat_map(|(v, lc)| {
             let out_path = jbuilder_view_output_path(v.name.as_str());
-            library::emit_library_class_pair(lc, app, out_path)
+            emit_view_pair(lc, app, out_path)
         })
         .collect()
 }
@@ -1006,13 +1435,26 @@ pub(crate) fn emit_lowered_views_and_jbuilder(app: &App) -> Vec<EmittedFile> {
     let jbuilder_lcs = combined.split_off(html_len);
     let mut html_lcs = combined;
     finish_lowered_view_lcs(&mut html_lcs, app);
+    // Constant rooting over BOTH formats (#2494). A jbuilder view nests
+    // in `Views::…` exactly as an ERB one does, so its template constants
+    // need the same rooting, and each format's directories open
+    // namespaces that shadow the other's references: a jbuilder-only
+    // `app/views/api/v1/audit/` makes the `Views::Api::V1::Audit` that
+    // captures a sibling's `Audit::Score`. The html slice was rooted
+    // above against its own names; the pass is idempotent (a rooted
+    // head is skipped), so this second run only adds what the combined
+    // view of the namespaces reveals.
+    let html_len = html_lcs.len();
+    html_lcs.extend(jbuilder_lcs);
+    library::apply_constant_rooting(&mut html_lcs, app, library::RootingScope::AppAndRuntime);
+    let jbuilder_lcs = html_lcs.split_off(html_len);
 
     let mut files: Vec<EmittedFile> = html_views
         .iter()
         .zip(html_lcs.iter())
         .flat_map(|(v, lc)| {
             let out_path = view_output_path(&crate::lower::view::view_output_stem(v));
-            library::emit_library_class_pair(lc, app, out_path)
+            emit_view_pair(lc, app, out_path)
         })
         .collect();
     files.extend(emit_jbuilder_view_files(&jbuilder_views, &jbuilder_lcs, app));
@@ -1061,12 +1503,16 @@ pub fn emit_spinel(app: &App) -> Vec<EmittedFile> {
 /// Ruby-family emit with the build target's resolved bind policy.
 ///
 /// `cruby` says the tree runs on a real Ruby VM (the ruby and jruby
-/// trees) rather than being compiled by spinel AOT. It reaches exactly
-/// one place — the per-test driver's `FAIL` report, which names the
-/// exception class and raise site only where `Exception#backtrace`
-/// exists (`render_autorun_shim`). The rest of the tree is the same
-/// text for both, which is why this is a flag and not a second emit.
+/// trees) rather than being compiled by spinel AOT. It reaches the
+/// per-test driver's `FAIL` report (`render_autorun_shim`) and gates
+/// Spinel-only lowering such as `OpenSSL::PKey::RSA.new` PEM rewriting.
 pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
+    expr::with_spinel_app_emit(!cruby && !expr::carries_body_statements(), || {
+        emit_spinel_with_param_binds_inner(app, param_binds, cruby)
+    })
+}
+
+fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
     let _indexes = library::install_lookup_indexes(app);
     let mut files = Vec::new();
     files.extend(emit_lowered_schema_pair(app));
@@ -1127,7 +1573,7 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                 .to_string(),
         }),
     }
-    files.extend(emit_lowered_models_with_param_binds(app, param_binds));
+    files.extend(emit_lowered_models_with_param_binds(app, param_binds, cruby));
     if let Some(f) = library::emit_relation_scope_delegates(app) {
         files.push(f);
     }
@@ -1143,8 +1589,12 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     // per named route. Generated from `app.routes`; supersedes the
     // hand-written `runtime/ruby/action_view/route_helpers.rb` (which
     // is being kept for backward compat until callers migrate).
-    let mut route_helper_funcs = crate::lower::lower_ruby_family_route_helpers(app);
-    crate::lower::routes_to_library::guard_required_segments(&mut route_helper_funcs, app);
+    let mut route_helper_funcs = if cruby {
+        crate::lower::lower_cruby_route_helpers(app)
+    } else {
+        crate::lower::lower_ruby_family_route_helpers(app)
+    };
+    crate::lower::routes_to_library::guard_required_segments(&mut route_helper_funcs, app, cruby);
     // The segment interpolations stay bare. `to_param` used to be
     // applied here, to every segment of every helper — which reads as
     // Rails-faithful but isn't, because our segments are declared
@@ -1153,11 +1603,49 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     // site, where the record still is one
     // (`library::apply_route_param_lowering`).
     if !route_helper_funcs.is_empty() {
-        files.extend(library::emit_module_file_pair(
+        let mut pair = library::emit_module_file_pair(
             &route_helper_funcs,
             app,
             PathBuf::from("app/route_helpers.rb"),
-        ));
+        );
+        if cruby {
+            if let Some(rb) = pair.iter_mut().find(|f| f.path == PathBuf::from("app/route_helpers.rb")) {
+                rb.content.push_str(
+                    "\nmodule RouteHelpers\n\
+                     \x20\x20def self._append_extra_query(path, extra, handle_anchor)\n\
+                     \x20\x20\x20\x20return path if extra.nil? || extra.empty?\n\
+                     \x20\x20\x20\x20anchor_val = nil\n\
+                     \x20\x20\x20\x20filtered = {}\n\
+                     \x20\x20\x20\x20extra.each do |k, v|\n\
+                     \x20\x20\x20\x20\x20\x20next if v.nil?\n\
+                     \x20\x20\x20\x20\x20\x20ks = k.to_s\n\
+                     \x20\x20\x20\x20\x20\x20if handle_anchor && ks == \"anchor\"\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20anchor_val = v\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20next\n\
+                     \x20\x20\x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20\x20\x20next if ks == \"only_path\" || ks == \"host\" || ks == \"protocol\" || ks == \"port\" || ks == \"subdomain\" || ks == \"domain\" || ks == \"trailing_slash\" || ks == \"script_name\"\n\
+                     \x20\x20\x20\x20\x20\x20next if (v.is_a?(Array) || v.is_a?(Hash)) && v.empty?\n\
+                     \x20\x20\x20\x20\x20\x20filtered[k] = v\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20out = path\n\
+                     \x20\x20\x20\x20unless filtered.empty?\n\
+                     \x20\x20\x20\x20\x20\x20q = ActionView::ViewHelpers.to_query(filtered)\n\
+                     \x20\x20\x20\x20\x20\x20out = out + (out.include?(\"?\") ? \"&\" : \"?\") + q unless q.empty?\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20out = \"#{out}##{ActionView::ViewHelpers.url_encode(anchor_val.to_s)}\" unless anchor_val.nil?\n\
+                     \x20\x20\x20\x20out\n\
+                     \x20\x20end\n\n\
+                     \x20\x20def self.included(base)\n\
+                     \x20\x20\x20\x20singleton_methods(false).each do |name|\n\
+                     \x20\x20\x20\x20\x20\x20next if name == :included || name == :_append_extra_query || base.method_defined?(name)\n\
+                     \x20\x20\x20\x20\x20\x20base.define_method(name) { |*args, **kwargs, &block| RouteHelpers.public_send(name, *args, **kwargs, &block) }\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20end\n\
+                     end\n"
+                );
+            }
+        }
+        files.extend(pair);
     }
 
     // Seeds — `db/seeds.rb` as a `Seeds.run` module method. Mirrors
@@ -1237,7 +1725,7 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     // even when no test files are produced yet.
     files.push(EmittedFile {
         path: PathBuf::from("test/test_helper.rb"),
-        content: render_test_helper(&fixture_lcs, &truncate_lines),
+        content: render_test_helper(&fixture_lcs, &truncate_lines, cruby),
     });
 
     // Test fixtures — one `<Plural>Fixtures` LibraryClass per YAML file
@@ -1435,7 +1923,41 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
             .iter()
             .filter_map(|l| l.test_class.parent.as_ref().map(|p| p.0.as_str()))
             .collect();
+        let controller_stems: crate::det::HashMap<&str, String> = app
+            .controllers
+            .iter()
+            .map(|c| (c.name.0.as_str(), crate::naming::underscore(c.name.0.as_str())))
+            .collect();
+        // Collect constant references per test file so CRuby test files can
+        // require lazily-loaded controllers (e.g. `Api::V1::BoardCommentsController::LIMIT`)
+        // and sibling test classes (e.g. `BoardCardTemplateTest::TEMPLATE`) split
+        // from the same source file.
+        let mut sibling_test_deps: Vec<Vec<String>> = Vec::with_capacity(test_lowered.len());
+        let mut controller_deps: Vec<Vec<String>> = Vec::with_capacity(test_lowered.len());
+        let mut test_required_by_sibling: crate::det::HashSet<String> = crate::det::HashSet::default();
         for lowered in &test_lowered {
+            let class_name = lowered.test_class.name.0.as_str();
+            let parent_name = lowered.test_class.parent.as_ref().map(|p| p.0.as_str());
+            let mut sibs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let mut ctls: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            if cruby {
+                collect_test_extra_requires(
+                    lowered,
+                    class_name,
+                    parent_name,
+                    &test_paths,
+                    &controller_stems,
+                    &mut sibs,
+                    &mut ctls,
+                );
+            }
+            for s in &sibs {
+                test_required_by_sibling.insert(s.clone());
+            }
+            sibling_test_deps.push(sibs.into_iter().collect());
+            controller_deps.push(ctls.into_iter().collect());
+        }
+        for (idx, lowered) in test_lowered.iter().enumerate() {
             let lc = &lowered.test_class;
             let class_name = lc.name.0.as_str();
             let out_path = test_paths[class_name].clone();
@@ -1523,6 +2045,17 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                     // type (matz/spinel#1255).
                     files.push(library::emit_rbs_sidecar(inner, &inner_rb_path));
                 }
+                // `Bid.prepend(BidHooks)` from the test class body, after
+                // the modules it names: the model keeps them for the run,
+                // as it does when Rails loads the class body.
+                if let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name) {
+                    for (model, module, _) in &tm.prepends {
+                        writeln!(companion_block, "{}.prepend({})", model.0.as_str(), module.0.as_str()).unwrap();
+                    }
+                    if !tm.prepends.is_empty() {
+                        companion_block.push('\n');
+                    }
+                }
                 // Splice companions ahead of the main class body but
                 // after the file-level `require_relative` headers
                 // produced by `emit_library_class_decl_with_synthesized`.
@@ -1545,6 +2078,21 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                 let rel = parent_path.strip_prefix("test").unwrap_or(parent_path).with_extension("");
                 writeln!(preamble, "require_relative \"../{}\"", rel.display()).unwrap();
             }
+            for sib_name in &sibling_test_deps[idx] {
+                if let Some(sib_path) = test_paths.get(sib_name.as_str()) {
+                    let rel = sib_path.strip_prefix("test").unwrap_or(sib_path).with_extension("");
+                    writeln!(preamble, "__rh_prev_sib = $__rh_loading_sibling_test").unwrap();
+                    writeln!(preamble, "$__rh_loading_sibling_test = true").unwrap();
+                    writeln!(preamble, "begin").unwrap();
+                    writeln!(preamble, "  require_relative \"../{}\"", rel.display()).unwrap();
+                    writeln!(preamble, "ensure").unwrap();
+                    writeln!(preamble, "  $__rh_loading_sibling_test = __rh_prev_sib").unwrap();
+                    writeln!(preamble, "end").unwrap();
+                }
+            }
+            for ctl_stem in &controller_deps[idx] {
+                writeln!(preamble, "require_relative \"../../app/controllers/{ctl_stem}\"").unwrap();
+            }
             for (_, anchor) in &fixture_siblings {
                 // Test files live at `test/{models,controllers}/…`,
                 // fixture anchors at `test/fixtures/<stem>`, so the
@@ -1555,13 +2103,38 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                     .unwrap_or(anchor.as_str());
                 writeln!(preamble, "require_relative \"../fixtures/{stem}\"").unwrap();
             }
+            if cruby
+                && let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name)
+                && !tm.file_requires.is_empty()
+            {
+                let depth = emitted.path.parent().map(|p| p.components().count()).unwrap_or(0);
+                let prefix = "../".repeat(depth);
+                for req in &tm.file_requires {
+                    writeln!(preamble, "require_relative \"{prefix}{req}\"").unwrap();
+                }
+            }
             emitted.content = format!("{preamble}{}", emitted.content);
+            if cruby
+                && let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name)
+                && !tm.top_level_loads.is_empty()
+            {
+                let mut loads_block = String::new();
+                for load_expr in &tm.top_level_loads {
+                    let line = expr::with_emitted_file(&test_rb_path, || {
+                        super::ruby::expr::emit_expr(load_expr)
+                    });
+                    writeln!(loads_block, "{line}").unwrap();
+                }
+                loads_block.push('\n');
+                emitted.content = splice_after_requires(&emitted.content, &loads_block);
+            }
             // A base with no tests of its own is loaded by its subclasses'
             // files; a driver there would report on it once per require.
             let is_bare_base = test_parents.contains(class_name)
                 && lowered.test_class.methods.iter().all(|m| !m.name.as_str().starts_with("test_"));
             if !is_bare_base {
-                emitted.content.push_str(&render_autorun_shim(&lc_for_emit, &reset_lines, cruby));
+                let guard_as_main = cruby && test_required_by_sibling.contains(class_name);
+                emitted.content.push_str(&render_autorun_shim(&lc_for_emit, &reset_lines, cruby, guard_as_main));
             }
             let rbs_path = emitted.path.clone();
             files.push(emitted);
@@ -1662,7 +2235,70 @@ fn rbs_only_from_funcs(
 /// against the test); `teardown` runs outside it so it fires whether
 /// or not the body raised, and a raise from teardown itself still
 /// aborts the file rather than being swallowed.
-fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -> String {
+fn collect_test_extra_requires(
+    lowered: &crate::lower::test_module_to_library::LoweredTestModule,
+    self_class: &str,
+    parent_class: Option<&str>,
+    test_paths: &crate::det::HashMap<&str, PathBuf>,
+    controller_stems: &crate::det::HashMap<&str, String>,
+    sibs: &mut std::collections::BTreeSet<String>,
+    ctls: &mut std::collections::BTreeSet<String>,
+) {
+    fn walk(
+        expr: &crate::expr::Expr,
+        self_class: &str,
+        parent_class: Option<&str>,
+        test_paths: &crate::det::HashMap<&str, PathBuf>,
+        controller_stems: &crate::det::HashMap<&str, String>,
+        include_siblings: bool,
+        sibs: &mut std::collections::BTreeSet<String>,
+        ctls: &mut std::collections::BTreeSet<String>,
+    ) {
+        if let crate::expr::ExprNode::Const { path } = &*expr.node {
+            let segs: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+            let mut prefix = String::new();
+            for (i, seg) in segs.iter().enumerate() {
+                if i > 0 {
+                    prefix.push_str("::");
+                }
+                prefix.push_str(seg);
+                if let Some(stem) = controller_stems.get(prefix.as_str()) {
+                    ctls.insert(stem.clone());
+                }
+                if include_siblings
+                    && prefix.as_str() != self_class
+                    && parent_class != Some(prefix.as_str())
+                    && test_paths.contains_key(prefix.as_str())
+                {
+                    sibs.insert(prefix.clone());
+                }
+            }
+        }
+        expr.node.for_each_child(&mut |c| {
+            walk(c, self_class, parent_class, test_paths, controller_stems, include_siblings, sibs, ctls)
+        });
+    }
+    // Load-time class constants may reference both controllers and sibling split
+    // test classes (`TEMPLATE = BaseTest::TEMPLATE`). Method bodies only add
+    // controller requires so a method-only cross-reference between two test
+    // classes never introduces a load-time require cycle.
+    for (_, value) in &lowered.constants {
+        walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
+    }
+    for m in &lowered.test_class.methods {
+        walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
+    }
+    for inner in &lowered.inner_classes {
+        for (_, value) in &inner.constants {
+            walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
+        }
+        for m in &inner.methods {
+            walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
+        }
+    }
+}
+
+fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, guard_as_main: bool) -> String {
     let class_name = lc.name.0.as_str();
     let test_methods: Vec<&str> = lc
         .methods
@@ -1707,6 +2343,9 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -
             writeln!(s, "  end").unwrap();
         }
         writeln!(s, "end").unwrap();
+    }
+    if guard_as_main {
+        writeln!(s, "unless $__rh_loading_sibling_test").unwrap();
     }
     writeln!(s, "__failed = 0").unwrap();
     writeln!(s, "__skipped = 0").unwrap();
@@ -1844,6 +2483,9 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -
         " tests passed"
     )
     .unwrap();
+    if guard_as_main {
+        writeln!(s, "end").unwrap();
+    }
     s
 }
 
@@ -1998,7 +2640,11 @@ fn fixture_file_stem(class_name: &str) -> String {
 ///   1. the runtime require chain → `require_relative "../main"`
 ///   2. `SchemaSetup.reset!`'s truncate list → the app's own models
 ///   3. `FixtureLoader.load_all!`'s constant scan → explicit calls
-fn render_test_helper(fixture_lcs: &[LibraryClass], truncate_lines: &[String]) -> String {
+fn render_test_helper(
+    fixture_lcs: &[LibraryClass],
+    truncate_lines: &[String],
+    cruby: bool,
+) -> String {
     // (1) The require chain. The source list is a hand-maintained
     // SUBSET that stopped tracking the runtime as it grew: by
     // 2026-08-16 `boot.rb` required 23 files this did not, so a
@@ -2111,7 +2757,64 @@ fn render_test_helper(fixture_lcs: &[LibraryClass], truncate_lines: &[String]) -
             .collect::<Vec<_>>()
             .join("\n")
     };
-    out.replace(SCAN_BLOCK, &explicit)
+    let mut out = out.replace(SCAN_BLOCK, &explicit);
+    if cruby {
+        out.push_str(
+            r#"
+# Minitest::Mock's `Object#stub` for CRuby test suites (`require "minitest/mock"`).
+# Defined test-only on the CRuby harness (never in production `boot.rb` or Spinel AOT).
+unless Object.method_defined?(:stub)
+  class Object
+    def stub(name, val_or_callable, *block_args, **block_kwargs, &block)
+      $__minitest_stub_seq = ($__minitest_stub_seq || 0) + 1
+      new_name = :"__minitest_stub__#{name}_#{$__minitest_stub_seq}"
+      metaclass = singleton_class
+      was_private = metaclass.private_method_defined?(name, false)
+      was_protected = metaclass.protected_method_defined?(name, false)
+      owns_method = metaclass.method_defined?(name, false) || was_private
+      aliased = false
+      defined = false
+      if owns_method
+        metaclass.send(:alias_method, new_name, name)
+        aliased = true
+      end
+      metaclass.send(:define_method, name) do |*args, **kwargs, &blk|
+        if val_or_callable.respond_to?(:call)
+          if kwargs.empty?
+            val_or_callable.call(*args, &blk)
+          else
+            val_or_callable.call(*args, **kwargs, &blk)
+          end
+        else
+          if blk
+            if block_kwargs.empty?
+              blk.call(*block_args)
+            else
+              blk.call(*block_args, **block_kwargs)
+            end
+          end
+          val_or_callable
+        end
+      end
+      defined = true
+      yield self
+    ensure
+      if defined && metaclass && (metaclass.method_defined?(name, false) || metaclass.private_method_defined?(name, false))
+        metaclass.send(:remove_method, name)
+      end
+      if aliased
+        metaclass.send(:alias_method, name, new_name)
+        metaclass.send(:private, name) if was_private
+        metaclass.send(:protected, name) if was_protected
+        metaclass.send(:remove_method, new_name)
+      end
+    end
+  end
+end
+"#,
+        );
+    }
+    out
 }
 
 /// `ArticleTest` → `article`, `ArticlesControllerTest` →

@@ -4,6 +4,8 @@
 //! check (`Cable.identify`, whose nil `config.ru` answers with 401). The
 //! native twin is `spinel_toolchain/encrypted_session_cookie.rs`.
 
+#[path = "../support/prerequisite.rs"]
+mod prerequisite;
 use super::encrypted_session_cookie_contract as contract;
 
 /// A sign-in-like action writes the session, an Action Cable connection
@@ -21,7 +23,7 @@ fn the_session_cookie_is_rails_encrypted_cookie_store() {
         .unwrap_or_else(|| panic!("no RAW= line\nstdout:\n{}\nstderr:\n{}", run.stdout, run.stderr));
     assert_eq!(transcript, contract::EXPECTED, "stderr:\n{}", run.stderr);
     if !contract::rails_available() {
-        eprintln!("skipping the Rails read: ruby with railties and actionpack not available");
+        prerequisite::missing("ruby with railties and actionpack 8.1, for the Rails read");
         return;
     }
     let rails = contract::rails_reads(written.trim());

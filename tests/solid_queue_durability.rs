@@ -43,11 +43,13 @@ fn solid_queue_refuses_untyped_payloads() {
         && d.message.contains("PayloadJob") && d.message.contains("no codec for")), "{diags:#?}");
 }
 
+/// A task whose schedule isn't run in process (`every day`) is no call
+/// site, so its job's arguments have no types to plan a payload from.
 #[test]
 fn a_recurring_job_without_call_site_types_is_refused_at_its_declaration() {
     for class in ["PayloadJob", "'::PayloadJob'", "\"PayloadJob\""] {
         let (_, app, diags) = app("nil")
-            .write("config/recurring.yml", &format!("# PayloadJob in a comment is not a declaration {}\nproduction:\n  tick:\n    class: {class}\n    args: [9]\n    schedule: every hour\n", "☃".repeat(50)))
+            .write("config/recurring.yml", &format!("# PayloadJob in a comment is not a declaration {}\nproduction:\n  tick:\n    class: {class}\n    args: [9]\n    schedule: every day\n", "☃".repeat(50)))
             .emit_with_app(BuildTarget::Ruby);
         let refusal = diags.iter().find(|d| d.severity == Severity::Error
             && d.message.contains("PayloadJob") && d.message.contains("no call site"))
@@ -56,6 +58,18 @@ fn a_recurring_job_without_call_site_types_is_refused_at_its_declaration() {
         assert!(source.path.ends_with("config/recurring.yml"), "{source:?}: {refusal:?}");
         assert_eq!(source.line_col(refusal.span.start).0, 4, "{refusal:?}");
     }
+}
+
+/// A task run in process is a call site: the synthesized
+/// `start_recurring_tasks` enqueues `PayloadJob.perform_later(9)`, whose
+/// argument types plan the payload.
+#[test]
+fn a_recurring_task_run_in_process_types_its_jobs_payload() {
+    let (_, _, diags) = app("nil")
+        .write("config/recurring.yml", "production:\n  tick:\n    class: PayloadJob\n    args: [9]\n    schedule: every hour\n")
+        .emit_with_app(BuildTarget::Ruby);
+    let errors: Vec<_> = diags.iter().filter(|d| d.severity == Severity::Error).collect();
+    assert!(errors.is_empty(), "{errors:#?}");
 }
 
 #[test]
@@ -361,7 +375,7 @@ fn a_compact_jobs_bare_setter_does_not_exempt_the_job() {
 #[test]
 fn unknown_receiver_reports_once_at_its_own_site_and_keeps_all_jobs_fail_closed() {
     let overlay = || solid_queue_worker::app()
-        .write("app/jobs/retry_job.rb", "class RetryJob < ApplicationJob\n  def perform(id)\n    self.class.set(wait: 5.minutes).perform_later(id - 1) if id > 1\n  end\nend\n")
+        .write("app/jobs/retry_job.rb", "class RetryJob < ApplicationJob\n  def perform(id)\n    klass = self.class; klass.set(wait: 5.minutes).perform_later(id - 1) if id > 1\n  end\nend\n")
         .write("app/jobs/greeting_job.rb", "class GreetingJob < ApplicationJob\n  def perform(name)\n    Rails.logger.info(name)\n  end\nend\n")
         .write("app/jobs/count_job.rb", "class CountJob < ApplicationJob\n  def perform(n)\n    Rails.logger.info(n.to_s)\n  end\nend\n")
         .write("app/models/enqueues.rb", "class Enqueues\n  def self.submit\n    RetryJob.perform_later(2)\n    GreetingJob.perform_later(\"world\")\n    CountJob.perform_later(7)\n  end\nend\n");

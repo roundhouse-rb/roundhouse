@@ -448,6 +448,8 @@ fn actions_without_db_calls_stay_pure() {
             layout: Default::default(),
             sibling_classes: Vec::new(),
             csp_header: false,
+            enclosing_nesting: Vec::new(),
+            scope_const_barriers: Vec::new(),
         });
         analyzer.analyze(&mut app);
         app.controllers[0].actions().next().unwrap().effects.clone()
@@ -692,7 +694,7 @@ fn action_aggregate_equals_subtree_fold() {
             }
             ExprNode::Raise { value } => fold(value, acc),
             ExprNode::Return { value } => fold(value, acc),
-            ExprNode::Super { args } => {
+            ExprNode::Super { args, .. } => {
                 if let Some(args) = args {
                     for a in args {
                         fold(a, acc);
@@ -782,6 +784,8 @@ fn analyze_action_body(body: roundhouse::expr::Expr) -> roundhouse::expr::Expr {
         layout: Default::default(),
         sibling_classes: Vec::new(),
         csp_header: false,
+        enclosing_nesting: Vec::new(),
+        scope_const_barriers: Vec::new(),
     });
     let mut analyzer = Analyzer::new(&app);
     analyzer.analyze(&mut app);
@@ -1099,7 +1103,7 @@ fn collect_ivar_reads(expr: &roundhouse::expr::Expr, out: &mut Vec<(Symbol, Opti
         }
         ExprNode::Raise { value } => collect_ivar_reads(value, out),
         ExprNode::Return { value } => collect_ivar_reads(value, out),
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, .. } => {
             if let Some(args) = args {
                 for a in args {
                     collect_ivar_reads(a, out);
@@ -1310,7 +1314,7 @@ fn collect_bare_name_sends(
         }
         ExprNode::Raise { value } => collect_bare_name_sends(value, out),
         ExprNode::Return { value } => collect_bare_name_sends(value, out),
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, .. } => {
             if let Some(args) = args {
                 for a in args {
                     collect_bare_name_sends(a, out);
@@ -3889,7 +3893,9 @@ end
     let mut consts = Vec::new();
     collect_const_paths(&spliced.body, &mut consts);
     assert!(
-        consts.iter().any(|p| p == &["IntervalConcern", "TIME_INTERVALS"]),
+        // Rooted (`::IntervalConcern::TIME_INTERVALS`): the includer's own
+        // constant named like the module doesn't answer (#2614).
+        consts.iter().any(|p| p == &["", "IntervalConcern", "TIME_INTERVALS"]),
         "the module's own constant is qualified to it; got {consts:?}"
     );
     assert!(

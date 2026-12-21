@@ -20,6 +20,12 @@ module FixtureLoader
   def self.load_all!: () -> void
 end
 
+module ActiveRecord
+  class FixtureSet
+    def self.reset_cache: () -> nil
+  end
+end
+
 # Dom primitive surface — the cross-target contract `assert_select`
 # lowers to (mirrored by the per-target test runtimes: TS `Dom`,
 # Python `Dom`, Rust `dom_*`, Elixir `Dom`, …). `parse` yields an
@@ -33,9 +39,13 @@ module Dom
   def self.parse: (String html) -> String
   def self.select: (String root, String selector) -> Array[String]
   def self.text: (String node) -> String
+  def self.inner_text: (String node) -> String
+  def self.raw_text_end: (String node, Integer from, String name) -> Integer
   def self.unescape: (String s) -> String
   def self.fragment_for: (String selector) -> String
   def self.selector_attrs: (String chunk) -> Array[String]
+  def self.attr_value: (String tag, String name) -> String?
+  def self.html_space?: (String c) -> bool
   def self.selector_value: (String raw) -> String
   def self.selector_base: (String chunk) -> String
   def self.selector_preds: (String chunk) -> Array[String]
@@ -72,7 +82,7 @@ module ActiveJob
     # divergence is stated in the .rb beside it. A signature that
     # dropped the parameter would stop the call sites compiling rather
     # than make the divergence visible.
-    def assert_enqueued_with: (?job: String, ?args: untyped) { () -> void } -> void
+    def assert_enqueued_with: (?job: String, ?args: untyped, ?at: untyped) ?{ () -> void } -> void
   end
 end
 
@@ -84,6 +94,7 @@ module ActionCable
     def capture_broadcasts_on: (String stream) { () -> void } -> Array[Hash[Symbol, untyped]]
     def assert_broadcasts: (String stream, Integer count) { () -> void } -> void
     def assert_no_broadcasts: (String stream) { () -> void } -> void
+    def broadcasts: (String stream) -> Array[String]
     def assert_broadcast_on: (String stream, untyped data) ?{ () -> void } -> void
   end
 end
@@ -295,6 +306,11 @@ module ActionView
   end
 end
 
+module ActiveJob
+  class TestCase < TestBase
+  end
+end
+
 module ActionCable
   module Channel
     # The channel harness (see the .rb). `subscribe_to` is what
@@ -308,6 +324,8 @@ module ActionCable
       def subscription: () -> ActionCable::Channel::Base
       def unsubscribe: () -> void
       def assert_has_stream: (untyped stream) -> void
+      def assert_has_no_stream: (untyped stream) -> void
+      def assert_no_streams: () -> void
     end
   end
 
@@ -384,9 +402,10 @@ module RequestDispatch
   # call in `v.is_a?(Hash) ? stringify_keys(v) : v`). Return value
   # type is `Hash[String, untyped]` — keys always String via `k.to_s`,
   # values are recursive Hash | original-leaf, both unified as untyped.
-  def stringify_keys: (Hash[untyped, untyped] hash) -> Hash[String, untyped]
+  def stringify_keys: (Hash[untyped, untyped] hash, ?bool stringify_scalars) -> Hash[String, untyped]
   # `stringify_keys` for an Array value, at any depth of nesting.
-  def stringify_list: (Array[untyped] list) -> Array[untyped]
+  def stringify_list: (Array[untyped] list, ?bool stringify_scalars) -> Array[untyped]
+  def stringify_scalar: (untyped v) -> untyped
 
   def assert_response: (Symbol | Integer expected, ?String? message) -> void
   def assert_redirected_to: (String expected_path, ?ActionResponse response) -> void

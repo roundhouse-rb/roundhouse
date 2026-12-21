@@ -134,3 +134,18 @@ fn several_includers_that_disagree_lend_nothing() {
     );
     assert!(!found.iter().any(|d| d.starts_with("error")), "{found:#?}");
 }
+
+/// 4. **Several includers whose superclass defines the method** (a mailer's `message`, ActionMailer::Base's): each
+///    answers it through its parent, so they agree and the module is lent it.
+#[test]
+fn several_includers_answer_through_their_superclass() {
+    let found = diagnostics(&[
+        (
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\n  private\n\n  def resume_comment\n    Comment.find_by(id: 1)\n  end\nend\n",
+        ),
+        ("app/controllers/notes_controller.rb", &NOTES.replacen("ApplicationController\n", "ApplicationController\n  include Impersonation\n\n", 1)),
+        ("app/controllers/api/base_controller.rb", "class Api::BaseController < ApplicationController\n  include Impersonation\nend\n"),
+    ]);
+    assert!(found.is_empty(), "{found:#?}");
+}

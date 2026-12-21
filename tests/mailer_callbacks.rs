@@ -366,7 +366,7 @@ puts "shadow passed"
 #[test]
 fn a_destructured_action_is_reported_alone() {
     let mut files = app_files();
-    let d = "class DestructMailer < ApplicationMailer\n  def pair((a, b))\n    mail(to: \"a@example.com\", subject: a.to_s + b.to_s, body: \"p\")\n  end\nend\n";
+    let d = "class DestructMailer < ApplicationMailer\n  def pair(a, b, **nil)\n    mail(to: \"a@example.com\", subject: a.to_s + b.to_s, body: \"p\")\n  end\nend\n";
     files.push(("app/mailers/destruct_mailer.rb", d));
     let warnings = lowered_warnings(&files, BuildTarget::Ruby);
     assert!(warnings.iter().any(|w| w.contains("mailer action `pair`") && w.contains("gets no callback chain")), "{warnings:#?}");

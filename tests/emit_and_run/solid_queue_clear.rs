@@ -57,6 +57,37 @@ fn a_queue_clear_drops_that_queues_waiting_jobs() {
     assert!(run.stdout.contains("solid queue clear passed"), "{}", run.stdout);
 }
 
+/// A job scheduled for later on the queue is cleared with it, as Rails'
+/// clear discards a queue's scheduled executions: it does not come back
+/// and run when its time arrives.
+#[test]
+fn a_queue_clear_drops_that_queues_scheduled_jobs() {
+    let run = app()
+        .edit("config/application.rb", "    config.load_defaults 8.1\n", ADAPTER)
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true\n",
+            "  validates :title, presence: true\n\n  def self.schedule_labels\n    LabelJob.set(queue: :beta, wait: 1.hour).perform_later(\"b-later\")\n    LabelJob.set(wait: 1.hour).perform_later(\"a-later\")\n  end\n",
+        )
+        .run_ruby(
+            r#"ActiveJob.register_drain
+# No background drain: this script promotes and drains by hand.
+ActiveJob.start_drainer { |_work| nil }
+Article.schedule_labels
+raise "queued #{ActiveJob.pending_count}" unless ActiveJob.pending_count == 0
+raise "cleared beta" unless SolidQueue::Queue.find_by_name(:beta).clear == 1
+ActiveSupport.travel(7200)
+raise "promoted" unless ActiveJob.promote_due == 1
+ActiveJob.drain
+puts "scheduled clear passed"
+"#,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("performed a-later"), "{}", run.stdout);
+    assert!(!run.stdout.contains("performed b-later"), "{}", run.stdout);
+    assert!(run.stdout.contains("scheduled clear passed"), "{}", run.stdout);
+}
+
 #[test]
 fn under_another_adapter_a_clear_drops_nothing() {
     let run = app()

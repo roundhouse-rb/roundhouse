@@ -123,6 +123,12 @@ module ActiveRecord
     end
   end
 
+  module NestedAttributes
+    # Rails raises it from `<association>_attributes=` when more entries arrive than the declaration's `limit:`.
+    class TooManyRecords < ActiveRecordError
+    end
+  end
+
   class RecordNotFound < ActiveRecordError
     # Rails' readers (activerecord 8.1.4): the model's class name, its
     # primary key and the id that was looked up, as passed. `find` sets

@@ -642,8 +642,8 @@ fn chained_keyword_splat_calls_report_one_refusal_per_site() {
     // when the selectors have an unsafe in-app callee (unrepresented formals).
     let unsafe_chain = concat!(
         "class UnsafeFormals\n",
-        "  def foo((a, b)); self; end\n",
-        "  def bar((a, b)); :bar; end\n",
+        "  def foo(**nil); self; end\n",
+        "  def bar(**nil); :bar; end\n",
         "end\n",
     );
     for (target, src) in [
@@ -727,7 +727,7 @@ fn source_archive_copies_unrepresented_formals_without_a_transpile_error() {
     use roundhouse::diagnostic::DiagnosticKind;
     use roundhouse::project::{BuildTarget, target_files};
 
-    for formal in ["(a,b)", "**nil"] {
+    for formal in ["(a,b), ...", "**nil"] {
         let source = format!("class Probe; def call({formal}); 7; end; end\n");
         let app = analyzed(&source);
         let fixture = scratch::dir(&format!("roundhouse-source-archive-{}", formal.len()));
@@ -812,11 +812,6 @@ fn anonymous_keyword_forwarding_refuses_unverified_keyword_abis() {
 #[test]
 fn unrepresented_formals_never_admit_a_forwarding_contract() {
     for (source, call, expected) in [
-        (
-            "class Probe; def target((a,b)); 7; end; def call(...); target(...); end; end",
-            "Probe.new.call([11,4])",
-            "7",
-        ),
         (
             "class Probe; def target(**nil); 7; end; def call(...); target(...); end; end",
             "Probe.new.call",
@@ -1143,7 +1138,7 @@ fn runtime_source_retains_unrepresented_declaration_facts() {
 fn source_adapter_and_association_extension_retain_formal_facts() {
     use roundhouse::dialect::UnsupportedFormal;
     let source = roundhouse::ingest::ingest_library_class(
-        b"class Probe; def self.call((a,b)); 7; end; end",
+        b"class Probe; def self.call(**nil); 7; end; end",
         "probe.rb",
     )
     .unwrap()
@@ -1152,11 +1147,11 @@ fn source_adapter_and_association_extension_retain_formal_facts() {
     let restored = roundhouse::lower::module_funcs_to_library_class("Probe", &functions);
     assert_eq!(
         restored.methods[0].unsupported_formals,
-        Some(UnsupportedFormal::Destructured)
+        Some(UnsupportedFormal::NoKeywords)
     );
 
     let app = ingest_app_from_tree(HashMap::from([
-        (PathBuf::from("app/models/article.rb"), b"class Article < ApplicationRecord; has_many :comments do; def unpack((a,b)); 7; end; end; end".to_vec()),
+        (PathBuf::from("app/models/article.rb"), b"class Article < ApplicationRecord; has_many :comments do; def unpack(**nil); 7; end; end; end".to_vec()),
         (PathBuf::from("app/models/comment.rb"), b"class Comment < ApplicationRecord; end".to_vec()),
     ])).unwrap();
     let model = app
@@ -1172,7 +1167,7 @@ fn source_adapter_and_association_extension_retain_formal_facts() {
         .unwrap();
     assert_eq!(
         method.unsupported_formals,
-        Some(UnsupportedFormal::Destructured)
+        Some(UnsupportedFormal::NoKeywords)
     );
     let (_, emitted) = roundhouse::emit::diagnostics::scope(|| {
         roundhouse::project::target_files(

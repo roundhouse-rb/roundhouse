@@ -418,28 +418,52 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                                 ));
                             }
                         }
+                        // Left out, with the warning `relation_residue::uniqueness_gaps_for_target` gives: without its
+                        // condition the check would reject records Rails keeps.
+                        ValidationRule::Uniqueness { conditions: Some(_), .. } => {}
                         ValidationRule::Uniqueness { .. } => {
                             validate_lines.push(format!(
                                 "    validates_unique :{}{custom}",
                                 validation.attribute
                             ));
                         }
-                        ValidationRule::Format { pattern, flags, allow_nil, allow_blank } => {
+                        ValidationRule::Format { pattern, flags, without, allow_nil, allow_blank } => {
                             let body = crate::emit::shared::regex_literal::escape_regex_delimiters(pattern);
-                            // Sequel's `allow_nil:` / `allow_blank:` (its
-                            // `blank_object?` is Rails' `blank?`), as on the
-                            // numericality helpers below.
-                            let mut opts = String::new();
-                            if *allow_nil == Some(true) {
-                                opts.push_str(", allow_nil: true");
+                            if *without {
+                                let attr = validation.attribute.as_str();
+                                let msg = validation
+                                    .message
+                                    .as_deref()
+                                    .map(|m| crate::emit::ruby::expr::ruby_str_literal(&m.replace("%%", "%")))
+                                    .unwrap_or_else(|| "\"is invalid\"".to_string());
+                                let mut guards = Vec::new();
+                                if *allow_nil == Some(true) {
+                                    guards.push("!__val.nil?".to_string());
+                                }
+                                if *allow_blank == Some(true) {
+                                    guards.push("!db.send(:blank_object?, __val)".to_string());
+                                }
+                                guards.push(format!("/{body}/{flags}.match?(__val.to_s)"));
+                                validate_lines.push(format!(
+                                    "    __val = send(:{attr}); errors.add(:{attr}, {msg}) if {}",
+                                    guards.join(" && ")
+                                ));
+                            } else {
+                                // Sequel's `allow_nil:` / `allow_blank:` (its
+                                // `blank_object?` is Rails' `blank?`), as on the
+                                // numericality helpers below.
+                                let mut opts = String::new();
+                                if *allow_nil == Some(true) {
+                                    opts.push_str(", allow_nil: true");
+                                }
+                                if *allow_blank == Some(true) {
+                                    opts.push_str(", allow_blank: true");
+                                }
+                                validate_lines.push(format!(
+                                    "    validates_format /{body}/{flags}, :{}{opts}{custom}",
+                                    validation.attribute
+                                ));
                             }
-                            if *allow_blank == Some(true) {
-                                opts.push_str(", allow_blank: true");
-                            }
-                            validate_lines.push(format!(
-                                "    validates_format /{body}/{flags}, :{}{opts}{custom}",
-                                validation.attribute
-                            ));
                         }
                         ValidationRule::Numericality { only_integer, gt, lt, gte, lte, allow_nil, allow_blank, .. } => {
                             let helper =
@@ -562,6 +586,12 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                 }
             }
         }
+    }
+    // `attribute :col, default:` declarations ingest lifted out of the body
+    // (`Model::attribute_defaults`): Sequel has no counterpart emitted here,
+    // so each stays a TODO rather than vanishing with the body item.
+    for (name, default) in &model.attribute_defaults {
+        lines.push(format!("  # ROUNDHOUSE-TODO: unconverted: attribute :{name}, default: {}", emit_expr(default).replace('\n', " ")));
     }
 
     if !presence.is_empty() {

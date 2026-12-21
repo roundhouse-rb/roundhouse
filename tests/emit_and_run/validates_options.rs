@@ -36,7 +36,7 @@ const MODEL: &str = r#"class Article < ApplicationRecord
   validates :label, presence: true, if: :live?
   validates :extra, presence: true, unless: :draft?
   validates :note, presence: true, if: -> { status == "live" }
-  validates :title, uniqueness: { conditions: -> { where(published: true) } }
+  validates :title, uniqueness: { conditions: :published }
   validates :level, comparison: { less_than_or_equal_to: :cap }
   validates :tag, length: { maximum: 4, is: 2 }
 

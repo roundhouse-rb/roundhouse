@@ -355,6 +355,78 @@ module Dom
     node
   end
 
+  # The node's text as Nokogiri reads it for assert_select's content
+  # check: the markup dropped, so a pattern spans inline elements
+  # (auction-rails' `/High bid 25 credits by Carol/` over
+  # `High bid <strong>25 credits</strong> by Carol`).
+  # Where a raw-text element's content ends: its `</name` end tag, the
+  # name compared case-insensitively and ending at a delimiter. Offsets are
+  # the original string's (a downcased copy can differ in length).
+  def self.raw_text_end(node, from, name)
+    n = node.length
+    k = node.index("</", from)
+    while !k.nil?
+      after = k + 2 + name.length
+      if node[k + 2, name.length].to_s.downcase == name && (after >= n || node[after, 1].to_s.match?(/[\s\/>]/))
+        return k
+      end
+      k = node.index("</", k + 2)
+    end
+    n
+  end
+
+  def self.inner_text(node)
+    out = +""
+    i = 0
+    n = node.length
+    while i < n
+      c = node[i, 1].to_s
+      after = node[i + 1, 1].to_s
+      if c == "<" && node[i, 4].to_s == "<!--"
+        # A comment is no text, through its `-->`.
+        close = node.index("-->", i + 4)
+        i = close.nil? ? n : close + 3
+      elsif c == "<" && after.match?(/[A-Za-z\/!?]/)
+        # A tag opens only where HTML's does: `<` before a letter, `/`, `!`
+        # or `?` (a bare `<`, `2 < 3`, is text). It runs to its `>`, past
+        # one inside a quoted attribute value.
+        name = +""
+        j = i + 1
+        while j < n && node[j, 1].to_s.match?(/[A-Za-z0-9]/)
+          name << node[j, 1].to_s.downcase
+          j += 1
+        end
+        # A whole name only (`<script-x>` is a custom element, not a script).
+        name = "" unless j >= n || node[j, 1].to_s.match?(/[\s\/>]/)
+        i += 1
+        quote = ""
+        while i < n
+          ch = node[i, 1].to_s
+          if quote != ""
+            quote = "" if ch == quote
+          elsif ch == "\"" || ch == "'"
+            quote = ch
+          elsif ch == ">"
+            break
+          end
+          i += 1
+        end
+        i += 1
+        # A raw-text element's content is text through its end tag, with
+        # no tags or comments inside (`<script>… "<!--" …</script>`).
+        if name == "script" || name == "style" || name == "textarea" || name == "title"
+          stop = Dom.raw_text_end(node, i, name)
+          out << node[i, stop - i].to_s
+          i = stop
+        end
+      else
+        out << c
+        i += 1
+      end
+    end
+    out
+  end
+
   # The text as the browser reads it (Rails compares Nokogiri's decoded
   # text): `&lt;rails&gt;` in the source is `<rails>`.
   def self.unescape(s)
@@ -470,7 +542,21 @@ module Dom
     elsif classes.length > 0
       classes[0]
     else
-      ""
+      # A compound of attribute predicates alone (`[data-controller=
+      # countdown]`) anchors on its first one's NAME, which sits mid-tag
+      # as a class does, after whatever whitespace: not the predicate, whose operator (`src*=edge`)
+      # or unescaped value (`change->form#submit`) the markup never
+      # spells. The walk back to `<` recovers the tag and every part,
+      # value included, is checked there.
+      attrs = selector_attrs(without_negations(target_chunk(selector)))
+      return "" if attrs.empty?
+      first = attrs[0]
+      cut = first.length
+      ["=", "*", "^", "$"].each do |op|
+        at = first.index(op)
+        cut = at if !at.nil? && at < cut
+      end
+      first[0, cut].to_s
     end
   end
 
@@ -523,13 +609,9 @@ module Dom
     ["*=", "^=", "$="].each do |op|
       at = pred.index(op)
       next if at.nil? || pred.include?("=\"")
-      name = pred[0, at].to_s
+      value = attr_value(tag, pred[0, at].to_s)
+      return false if value.nil?
       want = pred[at + 2, pred.length].to_s
-      start = tag.index(" #{name}=\"")
-      return false if start.nil?
-      rest = tag[start + name.length + 3, tag.length].to_s
-      close = rest.index("\"")
-      value = close.nil? ? rest : rest[0, close].to_s
       escaped = want.gsub(">", "&gt;").gsub("<", "&lt;")
       return case op
              when "*=" then value.include?(want) || value.include?(escaped)
@@ -537,15 +619,65 @@ module Dom
              else value.end_with?(want) || value.end_with?(escaped)
              end
     end
-    tag.include?(pred) || tag.include?(pred.gsub(">", "&gt;").gsub("<", "&lt;").gsub("'", "&#39;"))
+    eq = pred.index("=\"")
+    return !attr_value(tag, pred).nil? if eq.nil?
+    value = attr_value(tag, pred[0, eq].to_s)
+    return false if value.nil?
+    want = pred[eq + 2, pred.length - eq - 3].to_s
+    value == want || value == want.gsub(">", "&gt;").gsub("<", "&lt;").gsub("'", "&#39;")
   end
 
-  # Whether a start tag carries the attribute a predicate names: a
-  # `name="value"` predicate is matched whole, a bare name at a word
-  # boundary, so `checked` does not hold on `data-checked-by`.
+  # Whether a start tag carries the attribute a predicate names, with the
+  # value it names if any, so `checked` does not hold on `data-checked-by`.
   def self.attr_present?(tag, pred)
-    return tag.include?(pred) if pred.include?("=")
-    [" #{pred}=", " #{pred} ", " #{pred}>", " #{pred}/"].any? { |form| tag.include?(form) }
+    attr_matches?(tag, pred)
+  end
+
+  # The value of attribute `name` in a start tag: "" for a bare one, nil
+  # when absent. The tag is read token by token, as an HTML tokenizer
+  # reads it: names are separated by HTML whitespace (space, tab, LF, FF,
+  # CR) and a quoted value is skipped whole, so `disabled` is not in
+  # `data-disabled` and `value` is not inside `title="a value"`.
+  def self.attr_value(tag, name)
+    return nil if name == ""
+    i = 0
+    n = tag.length
+    # Past `<tagname`.
+    i += 1 while i < n && !html_space?(tag[i, 1].to_s) && tag[i, 1] != ">"
+    while i < n
+      c = tag[i, 1].to_s
+      if html_space?(c) || c == "/"
+        i += 1
+        next
+      end
+      break if c == ">"
+      start = i
+      i += 1 while i < n && !html_space?(tag[i, 1].to_s) && tag[i, 1] != "=" && tag[i, 1] != ">" && tag[i, 1] != "/"
+      attr = tag[start, i - start].to_s
+      i += 1 while i < n && html_space?(tag[i, 1].to_s)
+      value = ""
+      if i < n && tag[i, 1] == "="
+        i += 1
+        i += 1 while i < n && html_space?(tag[i, 1].to_s)
+        q = tag[i, 1].to_s
+        if q == "\"" || q == "'"
+          close = tag.index(q, i + 1)
+          close = n if close.nil?
+          value = tag[i + 1, close - i - 1].to_s
+          i = close + 1
+        else
+          from = i
+          i += 1 while i < n && !html_space?(tag[i, 1].to_s) && tag[i, 1] != ">"
+          value = tag[from, i - from].to_s
+        end
+      end
+      return value if attr == name
+    end
+    nil
+  end
+
+  def self.html_space?(c)
+    c == " " || c == "\t" || c == "\n" || c == "\f" || c == "\r"
   end
 
   def self.selector_attrs(chunk)
@@ -771,10 +903,33 @@ module ActiveJob
     # the controller's freshly-loaded row would never be equal. A check
     # that fails for the wrong reason is worse than a narrower one that
     # says so. Recorded in docs/pipeline/runtime.md.
-    def assert_enqueued_with(job: "", args: nil, &block)
+    #
+    # `at:` IS checked, against the jobs the `:test` adapter holds: a job
+    # `set(wait:/wait_until:)` scheduled is held with its time, and one
+    # within a second of `at` matches, as Rails' `at_range` does. A job
+    # held without a time never matches an `at:`, as in Rails, where its
+    # `at` is nil. With a block, the holds the block made are read off the
+    # append-only log (a job the block runs leaves it, and may hold itself
+    # again); without one, the jobs held now, as Rails reads its adapter's
+    # `enqueued_jobs`, so a job already performed does not match.
+    def assert_enqueued_with(job: "", args: nil, at: nil, &block)
+      held_from = block ? ActiveJob::HOLD_LOG_AT.length : 0
       actual = capture_enqueued_jobs(job.empty? ? [] : [job], &block).length
-      return if actual > 0
-      raise("assert_enqueued_with failed: no #{job} was enqueued")
+      raise("assert_enqueued_with failed: no #{job} was enqueued") if actual == 0
+      return if at.nil?
+      want = at.to_f
+      names = block ? ActiveJob::HOLD_LOG_NAMES : ActiveJob::HELD_NAMES
+      times = block ? ActiveJob::HOLD_LOG_AT : ActiveJob::HELD_AT
+      i = held_from
+      while i < times.length
+        name = names[i]
+        scheduled = times[i]
+        if (job.empty? || name == job) && scheduled > 0.0 && scheduled >= want - 1.0 && scheduled <= want + 1.0
+          return
+        end
+        i += 1
+      end
+      raise("assert_enqueued_with failed: no #{job} was enqueued at #{at}")
     end
   end
 end
@@ -816,6 +971,13 @@ module ActionCable
 
     def assert_no_broadcasts(stream, &block)
       assert_broadcasts(stream, 0, &block)
+    end
+
+    # Rails' `broadcasts(stream)`: every message published to `stream` so
+    # far in this test (the log starts each test empty, as Rails' test
+    # adapter does), each as the text it went out as.
+    def broadcasts(stream)
+      ActionCable.server.pubsub.broadcasts(stream)
     end
 
     # `assert_broadcast_on stream, data`: some broadcast to `stream` —
@@ -904,7 +1066,9 @@ class ActionResponse
     @location = location
     @flash    = flash
     @cookies  = cookies
-    @content_type = content_type
+    # Not the rendered type alone: a `headers["Content-Type"]` the action set is what the dispatcher sends, as in Rails.
+    set = headers.find { |k, _| k.to_s.downcase == "content-type" }
+    @content_type = set.nil? || set[1].nil? ? content_type : set[1].to_s
     @cache_control_max_age = cache_control_max_age
     @cache_control_public = cache_control_public
     # The full typed store, when the caller has one — `cache_control`
@@ -937,8 +1101,8 @@ class ActionResponse
 
   def headers
     out = {}
-    @extra_headers.each { |k, v| out[k.to_s.downcase] = v }
     out["content-type"] = @content_type
+    @extra_headers.each { |k, v| out[k.to_s.downcase] = v unless k.to_s.downcase == "content-type" }
     out["location"] = @location unless @location.nil?
     out
   end
@@ -1068,6 +1232,17 @@ ActionController::Base.perform_caching = false
 # log directly and skip schema statements.
 
 module ActiveRecord
+  # Rails caches the fixture rows it inserted so a test that wrote
+  # without a transaction around it (`use_transactional_tests = false`)
+  # calls `reset_cache` to have the next test insert them again. This
+  # harness empties every table and inserts the fixtures before each
+  # test, cached or not, so there is nothing to drop.
+  class FixtureSet
+    def self.reset_cache
+      nil
+    end
+  end
+
   module Assertions
     module QueryAssertions
       # Statements the block issued. Schema introspection is left out,
@@ -1165,6 +1340,7 @@ class TestBase
     # callbacks enqueue.
     if defined?(ActiveJob)
       ActiveJob.clear_held
+      ActiveJob.reset_hold_log
       @__jobs_from = ActiveJob.performed.length
     end
     # Rails' integration test clears the :test delivery log around every
@@ -1255,7 +1431,7 @@ class TestBase
   # Taking no block here dropped it unrun — a test whose body sat in the
   # block passed without executing a line of it.
   def travel(duration)
-    travel_to(Time.now + duration.to_i)
+    travel_to(ActiveSupport.now + duration.to_i)
     return unless block_given?
     begin
       yield
@@ -1318,7 +1494,8 @@ class TestBase
   # re-enables; for now this works under CRuby.
   def assert_match(pattern, value, msg = nil)
     raise(msg || "assert_match: expected non-nil") if value.nil?
-    return if value =~ pattern
+    matcher = pattern.is_a?(String) ? Regexp.new(Regexp.escape(pattern)) : pattern
+    return if value =~ matcher
     raise(msg || "assert_match failed: expected #{value.inspect} to match #{pattern.inspect}")
   end
 
@@ -1328,7 +1505,8 @@ class TestBase
   # asserts a link preview's off-host image is NOT on the page.
   def assert_no_match(pattern, value, msg = nil)
     raise(msg || "assert_no_match: expected non-nil") if value.nil?
-    return unless value =~ pattern
+    matcher = pattern.is_a?(String) ? Regexp.new(Regexp.escape(pattern)) : pattern
+    return unless value =~ matcher
     raise(msg || "assert_no_match failed: expected #{value.inspect} not to match #{pattern.inspect}")
   end
 
@@ -1425,10 +1603,16 @@ class TestBase
   # which turbo-rails JSON-decodes and parses, answering every
   # `<turbo-stream>` element in it.
   def capture_turbo_stream_broadcasts(streamables, &block)
+    from = block && Rails.application.config_turbo_broadcast_delta ? Broadcasts.log.length : 0
     block.call if block
     stream = turbo_stream_name(streamables)
     elements = []
-    Broadcasts.log.each do |entry|
+    log = Broadcasts.log
+    from = 0 if from > log.length
+    i = from
+    while i < log.length
+      entry = log[i]
+      i += 1
       next unless entry[:stream] == stream
       if entry[:action] == :message
         payload = entry[:payload].to_s
@@ -1436,7 +1620,7 @@ class TestBase
         TurboStreamElement.scan(html, elements)
       else
         action = entry[:action].to_s
-        elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s)
+        elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s, entry[:html].to_s)
       end
     end
     elements
@@ -1459,9 +1643,10 @@ class TestBase
   # render_fragment` writes `action` always and `target` for every
   # action but `refresh`.
   class TurboStreamElement
-    def initialize(action, target)
+    def initialize(action, target, html = "")
       @action = action
       @target = target
+      @html = html
     end
 
     # Each `<turbo-stream …>` start tag in `html`, appended to `into`.
@@ -2005,6 +2190,13 @@ module ActionView
   end
 end
 
+# `ActiveJob::TestCase` is `ActiveSupport::TestCase` with
+# `ActiveJob::TestHelper`, which TestBase already includes.
+module ActiveJob
+  class TestCase < TestBase
+  end
+end
+
 module ActionCable
   module Channel
     # `ActionCable::Channel::TestCase` — Rails' way of exercising a
@@ -2118,6 +2310,23 @@ module ActionCable
         name = stream.to_s
         if !subscription.streams.include?(name)
           raise "Stream #{name} has not been started"
+        end
+        nil
+      end
+
+      def assert_has_no_stream(stream)
+        name = stream.to_s
+        if subscription.streams.include?(name)
+          raise "Stream #{name} has been started"
+        end
+        nil
+      end
+
+      # Rails' `assert_no_streams`: the subscription started none.
+      def assert_no_streams
+        count = subscription.streams.length
+        if count > 0
+          raise "No streams started was expected, but #{count} found"
         end
         nil
       end
@@ -2449,6 +2658,9 @@ module RequestDispatch
   # `request_parameters` (body alone) the encoder would; a controller
   # that reads the raw body sees an empty one. campfire's direct-upload
   # tests are the corpus's use.
+  #
+  # `as: :turbo_stream` is turbo-rails' encoder: params unchanged, the
+  # Accept header naming a stream then HTML (`dispatch_request`).
   def get(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
     dispatch_request("GET", path, params, xhr_headers(headers.merge(env), xhr), as)
   end
@@ -2617,8 +2829,28 @@ module RequestDispatch
     nil
   end
 
+  # Does the request declare a form-urlencoded body (with or without a
+  # charset), under either spelling of the header?
+  # Overridden in test_support_cruby.rb to serialize `as: :json` Hash params
+  # into `request.body` / `RAW_POST_DATA` for controllers reading `raw_post`.
+  def encode_json_request_body(_body_params)
+    ""
+  end
+
+  def form_body?(headers)
+    type = +""
+    headers.each { |k, v| type = v.to_s if env_key(k.to_s) == "CONTENT_TYPE" }
+    type.split(";").first.to_s.strip.downcase == "application/x-www-form-urlencoded"
+  end
+
   def dispatch_request(method, path, params, headers = {}, as = nil)
     path = integration_request_path(path)
+    # turbo-rails' `as: :turbo_stream` encoder: the params travel as
+    # they are, and the request accepts a stream first, then HTML,
+    # unless the test names its own Accept.
+    if as == :turbo_stream && headers.keys.none? { |k| env_key(k.to_s) == "HTTP_ACCEPT" }
+      headers = headers.merge("HTTP_ACCEPT" => "text/vnd.turbo-stream.html,text/html")
+    end
     require_relative "../config/routes"
     # Controllers load on demand (the CRuby target's routes.rb no longer
     # eager-requires them; they're lazy-loaded at dispatch). The blog's
@@ -2655,6 +2887,12 @@ module RequestDispatch
     wire_method = method
     if method == "POST" && params.is_a?(Hash)
       override = (params[:_method] || params["_method"]).to_s.upcase
+      method = override if override == "PUT" || override == "PATCH" || override == "DELETE"
+    elsif method == "POST" && params.is_a?(String) && form_body?(headers)
+      # The same override read from a form-encoded String body.
+      body_params = stringify_keys({})
+      CgiIo.parse_form_into(params.to_s, body_params)
+      override = body_params.fetch("_method", "").to_s.upcase
       method = override if override == "PUT" || override == "PATCH" || override == "DELETE"
     end
     # What a request constraint asks before its route is chosen (`RouteTable.match_asking`).
@@ -2752,14 +2990,39 @@ module RequestDispatch
     CgiIo.parse_form_into(query, from_query) unless query.empty?
     from_caller = stringify_keys({})
     request_body = +""
+    stringify_scalars = as != :json || wire_method == "GET"
     if params.is_a?(String)
       request_body = params.to_s
+      # Rack parses a form-urlencoded String body into the params, as
+      # it does a browser's form post: auction-rails' `submit_form`
+      # posts `URI.encode_www_form(pairs)` under that content type.
+      CgiIo.parse_form_into(request_body, from_caller) if form_body?(headers)
     else
       params.each do |k, v|
+        key = k.to_s
         if v.is_a?(Hash)
-          from_caller[k.to_s] = stringify_keys(v)
+          nested = stringify_keys(v, stringify_scalars)
+          if stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, nested)
+          else
+            from_caller[key] = nested
+          end
+        elsif v.is_a?(Array)
+          list = stringify_list(v, stringify_scalars)
+          if stringify_scalars && key.end_with?("[]")
+            list.each { |item| CgiIo.assign_form_pair(from_caller, key, item) }
+          elsif stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, list)
+          else
+            from_caller[key] = list
+          end
         else
-          from_caller[k.to_s] = v
+          scalar = stringify_scalars ? stringify_scalar(v) : v
+          if stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, scalar)
+          else
+            from_caller[key] = scalar
+          end
         end
       end
     end
@@ -2809,6 +3072,18 @@ module RequestDispatch
       controller.request_format = :rss if req_format == :rss
     end
     controller.request_format = :json if as == :json
+    # The Accept header, read as both production dispatchers read it
+    # (main.rb): a turbo-stream request answers as a stream unless the
+    # URL pinned a format, and `respond_to` / an implicit render
+    # negotiate over the header's formats, the path's extension first.
+    accept = ""
+    headers.each { |k, v| accept = v.to_s if env_key(k.to_s) == "HTTP_ACCEPT" }
+    controller.request_format = :turbo_stream if path_format.empty? && controller.request_format == :html && accept.include?("text/vnd.turbo-stream.html")
+    controller.accepts_any_format = !accept.include?(",") && accept.split(";", 2)[0].to_s.strip == "*/*"
+    controller.accept_header = accept
+    controller.accepted_format_names = ActionDispatch::MimeNegotiation.accepted_formats(accept)
+    controller.explicit_format = path_format
+    controller.explicit_format_registered = path_format.empty? || !Mime[path_format].nil?
     # The request object, built the way the dispatcher builds it (see
     # `main.rb`'s `controller.request = ActionDispatch::Request.new(...)`).
     # Without it `controller.request` was nil and any filter touching it
@@ -2837,6 +3112,35 @@ module RequestDispatch
     env["PATH_INFO"]      = request_path
     env["QUERY_STRING"]   = request_query
     controller.request = ActionDispatch::Request.for(env, merged)
+    req_ext = if !path_format.empty?
+      path_format
+    elsif !req_format.nil?
+      req_format.to_s
+    elsif as == :json
+      "json"
+    elsif as == :turbo_stream
+      "turbo_stream"
+    else
+      ""
+    end
+    xhr = env.fetch("HTTP_X_REQUESTED_WITH", "").to_s
+    req_ct = env.fetch("CONTENT_TYPE", "").to_s
+    accept_hdr = env.fetch("HTTP_ACCEPT", "").to_s
+    negotiated_format = if req_ext.empty? && accept_hdr.empty? && xhr.empty? && req_ct.empty?
+      "html"
+    else
+      ActionDispatch::MimeNegotiation.format_name(req_ext, accept_hdr, xhr, req_ct)
+    end
+    controller.request.format = negotiated_format
+    if path_format.empty? && req_format.nil? && as.nil? && negotiated_format != "html" &&
+       controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
+       controller.request_format == :html
+      controller.request_format = :json if negotiated_format == "json"
+      controller.request_format = :turbo_stream if negotiated_format == "turbo_stream"
+      controller.request_format = :rss if negotiated_format == "rss"
+      controller.request_format = :xml if negotiated_format == "xml"
+      controller.request_format = :js if negotiated_format == "js"
+    end
     controller.request.session = controller.session
     # What the gem middleware set in the Rack env (`env["warden"]`), the controller's request env too.
     @__rack_env&.each { |k, v| controller.request.env[k] = v unless controller.request.env.key?(k) }
@@ -2855,7 +3159,18 @@ module RequestDispatch
         end
       end
       controller.request.request_parameters = body_params
+      if request_body.empty? && wire_method != "GET"
+        raw_json = encode_json_request_body(body_params)
+        unless raw_json.empty?
+          controller.request.body = raw_json
+          controller.request.env["RAW_POST_DATA"] = raw_json
+          controller.request.env["CONTENT_LENGTH"] = raw_json.bytesize.to_s
+        end
+      end
     end
+    # A form-encoded String body is the body's params too, as the
+    # production dispatcher records its parsed body (main.rb).
+    controller.request.request_parameters = from_caller if params.is_a?(String) && form_body?(headers)
     # The query string's params alone (`request.query_parameters`), by the
     # parser the merge above already used.
     CgiIo.parse_form_into(request_query, controller.request.query_parameters) unless request_query.empty?
@@ -2893,28 +3208,59 @@ module RequestDispatch
     # Restored to what it found, so a request inside a test's own cached
     # block leaves that block cached.
     snapshot = method == "GET" || method == "HEAD"
-    if Db.in_lease?
-      cached = Db.query_cache_enabled?
-      Db.query_cache_begin unless cached
-      Db.read_snapshot_begin if snapshot
-      begin
-        controller.process_action(action)
-      ensure
-        Db.read_snapshot_end if snapshot
-        Db.query_cache_end unless cached
-      end
-    else
-      Db.with_connection do
+    # `config.action_dispatch.show_exceptions` (Rails' generated
+    # config/environments/test.rb sets `:rescuable`): unless it is
+    # `:none`, an exception the app did not rescue that Rails'
+    # `rescue_responses` maps to a status is answered with that status,
+    # as the production dispatchers answer it (main.rb). Anything else
+    # raises into the test, as does every exception under `:none`
+    # (campfire's setting). `:all`'s 500 page is not modeled.
+    rescues = Rails.application.config_test_show_exceptions != "none"
+    handled_error = false
+    begin
+      if Db.in_lease?
         cached = Db.query_cache_enabled?
         Db.query_cache_begin unless cached
         Db.read_snapshot_begin if snapshot
         begin
-          controller.process_action(action)
+          dispatch_controller_action(controller, action)
         ensure
           Db.read_snapshot_end if snapshot
           Db.query_cache_end unless cached
         end
+      else
+        Db.with_connection do
+          cached = Db.query_cache_enabled?
+          Db.query_cache_begin unless cached
+          Db.read_snapshot_begin if snapshot
+          begin
+            dispatch_controller_action(controller, action)
+          ensure
+            Db.read_snapshot_end if snapshot
+            Db.query_cache_end unless cached
+          end
+        end
       end
+    rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound => e
+      raise e unless rescues
+      handled_error = true
+      if controller.request_format == :json
+        controller.render(%({"status":404,"error":"Not Found"}), status: 404, content_type: "application/json; charset=UTF-8")
+      else
+        controller.render("<h1>404 Not Found</h1>", status: 404, content_type: "text/html; charset=utf-8")
+      end
+    rescue ActionController::ParameterMissing, ActionController::BadRequest => e
+      raise e unless rescues
+      handled_error = true
+      controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
+    rescue ActionController::UnknownFormat => e
+      raise e unless rescues
+      handled_error = true
+      controller.render(controller.unacceptable_body, status: 406, content_type: controller.unacceptable_content_type)
+    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidCrossOriginRequest => e
+      raise e unless rescues
+      handled_error = true
+      controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
     end
     @__flash = controller.flash
     # Fold this response's Set-Cookie writes back into the browser.
@@ -2929,15 +3275,19 @@ module RequestDispatch
     hi = 0
     hn = controller.headers.size
     while hi < hn
-      copied_headers[controller.headers.key_at(hi)] = controller.headers.val_at(hi)
+      key = controller.headers.key_at(hi)
+      # Not kept for a rescued error: its page answers its own type, as the dispatcher sends it with no extra headers.
+      copied_headers[key] = controller.headers.val_at(hi) unless handled_error && key.to_s.downcase == "content-type"
       hi += 1
     end
+    response_cookies = ActionController::CookieJar.new(controller.cookies.pending)
+    controller.cookies.pending.each { |k, _v| response_cookies.delete(k) if controller.cookies.deleted?(k) }
     @__response = ActionResponse.new(
       status:   controller.status,
-      body:     controller.body,
+      body:     controller.__rh_response_body,
       location: controller.location,
       flash:    controller.flash,
-      cookies:  ActionController::CookieJar.new(controller.cookies.pending),
+      cookies:  response_cookies,
       content_type: controller.content_type,
       cache_control_max_age: controller.cache_control_max_age,
       cache_control_public: controller.cache_control_public,
@@ -2955,6 +3305,10 @@ module RequestDispatch
     @request = @__request
     @response = @__response
     @__response
+  end
+
+  def dispatch_controller_action(controller, action)
+    controller.process_action(action)
   end
 
   # A `headers:` key as the env spells it — Rails' `Http::Headers#
@@ -2999,31 +3353,39 @@ module RequestDispatch
   # the spinel #585 early-return-vs-Hash-build unification gap, and
   # the Rust/Crystal/Kotlin equivalent of "force the whole signature
   # to Value-everywhere").
-  def stringify_keys(hash)
+  def stringify_keys(hash, stringify_scalars = false)
     out = {}
     hash.each do |k, v|
       if v.is_a?(Hash)
-        out[k.to_s] = stringify_keys(v)
+        out[k.to_s] = stringify_keys(v, stringify_scalars)
       elsif v.is_a?(Array)
         # A form's `items[][name]` arrives as String-keyed hashes too,
         # at any depth of nesting.
-        out[k.to_s] = stringify_list(v)
+        out[k.to_s] = stringify_list(v, stringify_scalars)
       else
-        out[k.to_s] = v
+        out[k.to_s] = stringify_scalars ? stringify_scalar(v) : v
       end
     end
     out
   end
 
-  def stringify_list(list)
+  def stringify_list(list, stringify_scalars = false)
     list.map do |item|
       if item.is_a?(Hash)
-        stringify_keys(item)
+        stringify_keys(item, stringify_scalars)
       elsif item.is_a?(Array)
-        stringify_list(item)
+        stringify_list(item, stringify_scalars)
       else
-        item
+        stringify_scalars ? stringify_scalar(item) : item
       end
+    end
+  end
+
+  def stringify_scalar(v)
+    if v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(Symbol) || v == true || v == false
+      v.to_s
+    else
+      v
     end
   end
 
@@ -3227,7 +3589,7 @@ module RequestDispatch
     content = content_or_opts.is_a?(Hash) ? nil : content_or_opts
     if content.is_a?(String)
       needle  = content
-      matched = nodes.any? { |n| Dom.text(n).include?(needle) || Dom.unescape(Dom.text(n)).include?(needle) }
+      matched = nodes.any? { |n| Dom.text(n).include?(needle) || Dom.unescape(Dom.text(n)).include?(needle) || Dom.unescape(Dom.inner_text(n)).include?(needle) }
       raise "expected #{selector.inspect} containing #{content.inspect} in response body" unless matched
     elsif content.is_a?(Regexp)
       # Rails' `assert_select "h1", /Upgrade…/`: the equality test is a
@@ -3241,7 +3603,7 @@ module RequestDispatch
       # bare `content` compiled to a NoMethodError. `.to_s` on the
       # text for the same reason on the other side of the call.
       pattern = Regexp.new(content.to_s)
-      matched = nodes.any? { |n| Dom.text(n).to_s.match?(pattern) }
+      matched = nodes.any? { |n| Dom.text(n).to_s.match?(pattern) || Dom.unescape(Dom.inner_text(n)).match?(pattern) }
       raise "expected #{selector.inspect} matching #{content.inspect} in response body" unless matched
     end
     yield if block

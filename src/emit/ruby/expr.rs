@@ -37,6 +37,11 @@ thread_local! {
     /// Spinel tree, which keeps those constants on the class and drops
     /// the statements.
     static BODY_STATEMENTS: Cell<bool> = const { Cell::new(false) };
+    /// True while emitting a Spinel application tree (`BuildTarget::Spinel` or
+    /// direct `emit_spinel`). Off for CRuby/JRuby trees (where `BODY_STATEMENTS`
+    /// is set) and off for standalone expression round-trip emission
+    /// (`roundhouse-ast --round-trip`).
+    static SPINEL_APP_EMIT: Cell<bool> = const { Cell::new(false) };
     /// Direct, locked unknown-gem namespaces admitted by the Ruby project
     /// emitter. Other targets retain their constant refusal.
     static EXTERNAL_GEM_NAMESPACES: RefCell<std::collections::BTreeSet<String>> = const {
@@ -65,6 +70,7 @@ pub(super) struct Settings {
     core_class_reopen: bool,
     futamura_box: bool,
     body_statements: bool,
+    spinel_app_emit: bool,
     external_gem_namespaces: std::collections::BTreeSet<String>,
     external_includes: std::collections::BTreeMap<String, Vec<String>>,
     emitted_file: Option<std::path::PathBuf>,
@@ -76,6 +82,7 @@ impl Settings {
             core_class_reopen: IN_CORE_CLASS_REOPEN.with(Cell::get),
             futamura_box: FUTAMURA_BOX.with(Cell::get),
             body_statements: BODY_STATEMENTS.with(Cell::get),
+            spinel_app_emit: SPINEL_APP_EMIT.with(Cell::get),
             external_gem_namespaces: EXTERNAL_GEM_NAMESPACES.with(|c| c.borrow().clone()),
             external_includes: EXTERNAL_INCLUDES.with(|c| c.borrow().clone()),
             emitted_file: EMITTED_FILE.with(|c| c.borrow().clone()),
@@ -88,6 +95,7 @@ impl Settings {
         IN_CORE_CLASS_REOPEN.with(|c| c.set(self.core_class_reopen));
         FUTAMURA_BOX.with(|c| c.set(self.futamura_box));
         BODY_STATEMENTS.with(|c| c.set(self.body_statements));
+        SPINEL_APP_EMIT.with(|c| c.set(self.spinel_app_emit));
         EXTERNAL_GEM_NAMESPACES.with(|c| *c.borrow_mut() = self.external_gem_namespaces.clone());
         EXTERNAL_ROOT_INDEX.with(|c| *c.borrow_mut() = crate::gems::ExternalRootIndex::new(&self.external_gem_namespaces));
         EXTERNAL_INCLUDES.with(|c| *c.borrow_mut() = self.external_includes.clone());
@@ -163,6 +171,23 @@ pub(crate) fn with_body_statements<R>(f: impl FnOnce() -> R) -> R {
 
 pub(crate) fn carries_body_statements() -> bool {
     BODY_STATEMENTS.with(Cell::get)
+}
+
+/// Run `f` with `SPINEL_APP_EMIT` set to `yes`, restoring the previous value.
+pub(crate) fn with_spinel_app_emit<R>(yes: bool, f: impl FnOnce() -> R) -> R {
+    // Not a set after `f()`: a panic the test harness catches would leave the flag on for the thread's next emit.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPINEL_APP_EMIT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SPINEL_APP_EMIT.with(|c| c.replace(yes)));
+    f()
+}
+
+fn spinel_app_emit_enabled() -> bool {
+    SPINEL_APP_EMIT.with(Cell::get) && !BODY_STATEMENTS.with(Cell::get)
 }
 
 pub(super) fn with_external_gem_namespaces<R>(
@@ -401,6 +426,16 @@ fn emit_node(n: &ExprNode) -> String {
                 let base = format!("{}.[]({})", emit_postfix_recv(r), args_s.join(", "));
                 return emit_do_block(&base, b);
             }
+            // A block (`RSA.new(pem) { passphrase }`) cannot follow the parenthesized `PKey.read` rewrite.
+            if let (Some(r), Some(b)) = (recv.as_ref(), block.as_ref())
+                && method.as_str() == "new"
+                && matches!(&*r.node, ExprNode::Const { path }
+                    if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["OpenSSL", "PKey", "RSA"]))
+            {
+                let args_s: Vec<String> = args.iter().map(emit_arg).collect();
+                let base = format!("{}.new({})", emit_postfix_recv(r), args_s.join(", "));
+                return emit_do_block(&base, b);
+            }
             let base = emit_send_base(recv.as_ref(), method, args, *parenthesized || (brace && !args.is_empty()));
             match block {
                 None => base,
@@ -513,7 +548,11 @@ fn emit_node(n: &ExprNode) -> String {
             let rhs = emit_expr(value);
             // `x = (y if c)`: bare, `x = y if c` assigns only when `c`
             // holds, where the `if` without an else gives nil.
-            let rhs = if is_multi_seq(value) || assigns_as_modifier_if(value) {
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
                 format!("({rhs})")
             } else {
                 rhs
@@ -527,7 +566,15 @@ fn emit_node(n: &ExprNode) -> String {
             // `x ||= (y if c)`, every form below: bare, the modifier
             // guards the assignment.
             let rhs = emit_expr(value);
-            let rhs = if assigns_as_modifier_if(value) { format!("({rhs})") } else { rhs };
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
             // `ENV[k] ||= v`: spinel models ENV only as a call receiver,
             // and an op-assign target reads it as a value. Expand to the
             // read-then-write Ruby defines it as.
@@ -593,13 +640,19 @@ fn emit_node(n: &ExprNode) -> String {
                 format!("return {}", paren_multiline(emit_expr(value)))
             }
         }
-        ExprNode::Super { args } => match args {
-            None => "super".to_string(),
-            Some(args) => {
-                let args_s: Vec<String> = args.iter().map(emit_keyword_forward_arg).collect();
-                format!("super({})", args_s.join(", "))
+        ExprNode::Super { args, block } => {
+            let base = match args {
+                None => "super".to_string(),
+                Some(args) => {
+                    let args_s: Vec<String> = args.iter().map(emit_keyword_forward_arg).collect();
+                    format!("super({})", args_s.join(", "))
+                }
+            };
+            match block {
+                None => base,
+                Some(b) => emit_do_block(&base, b),
             }
-        },
+        }
         ExprNode::Next { value } => match value {
             None => "next".to_string(),
             Some(v) => format!("next {}", paren_multiline(emit_expr(v))),
@@ -635,7 +688,24 @@ fn emit_node(n: &ExprNode) -> String {
         ExprNode::KeywordSplat { value } => format!("**{}", paren_multiline(emit_arg(value))),
         ExprNode::MultiAssign { targets, value } => {
             let lhs: Vec<String> = targets.iter().map(emit_lvalue).collect();
-            format!("{} = {}", lhs.join(", "), emit_expr(value))
+            let rhs = emit_expr(value);
+            // Group multi-statement Seq / Let / modifier-if / word-bool RHS
+            // identically to Assign: bare newlines otherwise assign the first
+            // statement to the targets and discard the rest (e.g. `a, b = Current.set(...) { ... }`).
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
+            if lhs.len() == 1 {
+                format!("{}, = {rhs}", lhs[0])
+            } else {
+                format!("{} = {rhs}", lhs.join(", "))
+            }
         }
         ExprNode::While { cond, body, until_form } => {
             let kw = if *until_form { "until" } else { "while" };
@@ -953,6 +1023,9 @@ fn emit_bool_op_operand(
         ExprNode::Seq { exprs } if exprs.len() > 1 => {
             return format!("({s})");
         }
+        ExprNode::Let { .. } => {
+            return format!("({s})");
+        }
         // `..`/`...` bind looser than `&&`/`||`: `r || a..b` is
         // `(r || a)..b`.
         ExprNode::Range { .. } => {
@@ -1035,52 +1108,63 @@ fn emit_string_interp(parts: &[crate::expr::InterpPart]) -> String {
 
 fn emit_array(elements: &[Expr], style: &crate::expr::ArrayStyle) -> String {
     use crate::expr::ArrayStyle;
-    match style {
-        ArrayStyle::Brackets => {
-            let parts: Vec<String> = elements.iter().map(emit_arg).collect();
-            format!("[{}]", parts.join(", "))
-        }
-        ArrayStyle::BracketsSpaced => {
-            let parts: Vec<String> = elements.iter().map(emit_arg).collect();
-            if parts.is_empty() {
-                "[]".to_string()
-            } else {
-                format!("[ {} ]", parts.join(", "))
+    if matches!(style, ArrayStyle::PercentI | ArrayStyle::PercentW)
+        && let Some(array) = emit_percent_array(elements, *style == ArrayStyle::PercentI)
+    {
+        return array;
+    }
+    let parts: Vec<String> = elements.iter().map(emit_arg).collect();
+    if *style == ArrayStyle::BracketsSpaced && !parts.is_empty() {
+        format!("[ {} ]", parts.join(", "))
+    } else {
+        format!("[{}]", parts.join(", "))
+    }
+}
+
+/// Use element literals for interpolation and empty words. A newline in
+/// a percent word would need a physical line break that later passes
+/// could indent or discard as a require.
+fn emit_percent_array(elements: &[Expr], symbols: bool) -> Option<String> {
+    let mut words = Vec::with_capacity(elements.len());
+    for e in elements {
+        let word = match &*e.node {
+            ExprNode::Lit { value: Literal::Sym { value } } if symbols => value.as_str(),
+            ExprNode::Lit { value: Literal::Str { value } } if !symbols => value.as_str(),
+            _ => return None,
+        };
+        if word.is_empty() || word.contains('\n') { return None; }
+        words.push(word);
+    }
+    let special = |c| matches!(c, '\\' | '[' | ']' | ' ' | '\t' | '\r' | '\x0b' | '\x0c');
+    // Keep %w's bare spelling where it reads back unchanged. Brackets
+    // can balance across words and a backslash before ordinary text stays.
+    let mut depth = 0;
+    let bare = !symbols && words.iter().all(|word| {
+        let mut chars = word.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '[' => depth += 1,
+                ']' if depth > 0 => depth -= 1,
+                '\\' if chars.next().is_some_and(|next| !special(next)) => {}
+                c if special(c) => return false,
+                _ => {}
             }
         }
-        ArrayStyle::PercentI => {
-            // Symbol values are decoded. Protect word separators and the
-            // canonical bracket delimiter when rebuilding their source.
-            let parts: Vec<String> = elements
-                .iter()
-                .map(|e| match &*e.node {
-                    ExprNode::Lit { value: Literal::Sym { value } } => {
-                        let mut escaped = String::new();
-                        for c in value.as_str().chars() {
-                            if matches!(c, '\\' | '[' | ']' | ' ' | '\t' | '\n' | '\r' | '\u{000b}' | '\u{000c}') {
-                                escaped.push('\\');
-                            }
-                            escaped.push(c);
-                        }
-                        escaped
-                    }
-                    _ => emit_expr(e),
-                })
-                .collect();
-            format!("%i[{}]", parts.join(" "))
-        }
-        ArrayStyle::PercentW => {
-            // Word list: elements must be string literals. Emit without quotes.
-            let parts: Vec<String> = elements
-                .iter()
-                .map(|e| match &*e.node {
-                    ExprNode::Lit { value: Literal::Str { value } } => value.to_string(),
-                    _ => emit_expr(e),
-                })
-                .collect();
-            format!("%w[{}]", parts.join(" "))
+        true
+    });
+    if bare && depth == 0 {
+        return Some(format!("%w[{}]", words.join(" ")));
+    }
+    let mut out = String::from(if symbols { "%i[" } else { "%w[" });
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 { out.push(' '); }
+        for c in word.chars() {
+            if special(c) { out.push('\\'); }
+            out.push(c);
         }
     }
+    out.push(']');
+    Some(out)
 }
 
 fn emit_hash(entries: &[(Expr, Expr)], kwargs: bool) -> String {
@@ -1236,6 +1320,11 @@ fn renders_as_trailing_modifier(e: &Expr) -> bool {
     }
 }
 
+/// `x = (a or b)`: bare, `or` binds looser than `=`, so `x = a or b` assigns `a`.
+fn is_word_bool_op(value: &Expr) -> bool {
+    matches!(&*value.node, ExprNode::BoolOp { surface: crate::expr::BoolOpSurface::Word, .. })
+}
+
 /// Does `e` emit as a modifier `if`? On an assignment's right it would
 /// guard the assignment itself (`x = y if c`); `rescue` does not, Ruby
 /// binds it to the value.
@@ -1269,6 +1358,7 @@ fn recv_needs_parens(r: &Expr) -> bool {
     }
     match &*r.node {
         ExprNode::Seq { exprs } if exprs.len() > 1 => true,
+        ExprNode::Let { .. } => true,
         ExprNode::BoolOp { .. } | ExprNode::Range { .. } | ExprNode::RescueModifier { .. } => true,
         // `raise E.new(m).f` raises `E.new(m).f`: the call would bind inside the raise's argument.
         ExprNode::Raise { .. } | ExprNode::Return { .. } => true,
@@ -1462,6 +1552,42 @@ pub(super) fn emit_send_base(
                     && path.iter().rev().skip(1).all(|s| s.as_str().is_empty()))
             {
                 return format!("{}.now.utc", emit_expr(r));
+            }
+        }
+    }
+    // `OpenSSL::PKey::RSA.new(pem_or_der)` (or `RSA.new(pem, "")` with empty
+    // passphrase): Spinel's `packages/openssl` parses PEM/DER keys via
+    // `OpenSSL::PKey.read(pem_or_der)` (its `RSA#initialize` takes raw
+    // modulus/exponent bytes). Only rewrite during Spinel application emission:
+    // CRuby/JRuby handle `RSA.new(pem[, ""])` natively (preserving RSAError for
+    // non-RSA keys and non-prompting empty passphrases on encrypted PEMs), and
+    // expression round-trip (`roundhouse-ast --round-trip`) must preserve IR.
+    // Also restrict to String-typed / String-literal arg 0 so integer bit-length
+    // generation (`RSA.new(2048)` or `RSA.new(ENV.fetch("RSA_BITS", 2048))`)
+    // stays untouched, and verify the decoded key is actually an RSA key.
+    let rsa_pem_arg = spinel_app_emit_enabled()
+        && (args.len() == 1
+            || (args.len() == 2
+                && matches!(&*args[1].node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty())))
+        && (matches!(args[0].ty, Some(Ty::Str))
+            || matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } }));
+    if m == "new" && rsa_pem_arg {
+        if let Some(r) = recv {
+            if let ExprNode::Const { path } = &*r.node
+                && {
+                    let mut segs = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty());
+                    segs.next() == Some("OpenSSL")
+                        && segs.next() == Some("PKey")
+                        && segs.next() == Some("RSA")
+                        && segs.next().is_none()
+                }
+            {
+                // A rooted receiver (`::OpenSSL`) stays rooted: an app module's own `OpenSSL` would take a bare one.
+                let o = if path.first().is_some_and(|s| s.as_str().is_empty()) { "::OpenSSL" } else { "OpenSSL" };
+                return format!(
+                    "({o}::PKey.read({}).tap {{ |_rh_k| raise(defined?({o}::PKey::RSAError) ? {o}::PKey::RSAError : {o}::PKey::PKeyError, \"Neither PUB key nor PRIV key: not an RSA key\") unless _rh_k.is_a?({o}::PKey::RSA) }})",
+                    args_s[0]
+                );
             }
         }
     }
@@ -1805,7 +1931,7 @@ fn with_block_locals(ps: Vec<String>, block_locals: &[Symbol]) -> String {
 /// body; `do … end` spans multiple lines when the body has newlines.
 pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
     use crate::expr::BlockStyle;
-    let ExprNode::Lambda { params, rest_param, extra_params, block_locals, body, block_style, .. } = &*block.node else {
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, block_style, .. } = &*block.node else {
         // A non-Lambda block expression is a Proc FORWARD (`&block` —
         // ingest lowers the block-pass arg to a bare Var in the block
         // slot). Rendering it as a literal `{ block }` block made the
@@ -1829,7 +1955,10 @@ pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
     // The splat has to survive to the emitted source: the body reads
     // `args`, and an emitted module answers a bare name from its own
     // functions when no local binds it.
-    let ps = lambda_params(params, extra_params, rest_param.as_ref());
+    let mut ps = lambda_params(params, extra_params, rest_param.as_ref());
+    if let Some(b) = block_param {
+        ps.push(format!("&{b}"));
+    }
     let params_str = if ps.is_empty() && block_locals.is_empty() {
         String::new()
     } else {
@@ -2250,14 +2379,16 @@ mod tests {
         )
     }
 
+    fn parse_expr(source: &str) -> Expr {
+        let parsed = ruby_prism::parse(source.as_bytes());
+        assert!(parsed.errors().next().is_none(), "invalid Ruby: {source}");
+        let statements = parsed.node().as_program_node().unwrap().statements().as_node();
+        crate::ingest::ingest_expr(&statements, "<array>").unwrap()
+    }
+
     #[test]
     fn percent_symbol_arrays_preserve_decoded_values() {
-        let ingest = |source: &str| {
-            let parsed = ruby_prism::parse(source.as_bytes());
-            assert!(parsed.errors().next().is_none(), "invalid Ruby: {source}");
-            let statements = parsed.node().as_program_node().unwrap().statements().as_node();
-            crate::ingest::ingest_expr(&statements, "<symbols>").unwrap()
-        };
+        use crate::expr::ArrayStyle;
         for (source, expected) in [
             (r"%i[foo\ bar]", vec!["foo bar"]),
             (r"%i[foo\]bar]", vec!["foo]bar"]),
@@ -2267,12 +2398,16 @@ mod tests {
             ("%i[a\\\rb b\\\u{000b}c c\\\u{000c}d]", vec!["a\rb", "b\u{000b}c", "c\u{000c}d"]),
             (r"%i[plain other]", vec!["plain", "other"]),
         ] {
-            let emitted = emit_expr(&ingest(source));
-            for expression in [ingest(source), ingest(&emitted)] {
+            let emitted = emit_expr(&parse_expr(source));
+            let emitted_style = if source.contains('\n') { ArrayStyle::Brackets } else { ArrayStyle::PercentI };
+            for (expression, expected_style) in [
+                (parse_expr(source), ArrayStyle::PercentI),
+                (parse_expr(&emitted), emitted_style),
+            ] {
                 let ExprNode::Array { elements, style } = &*expression.node else {
                     panic!("not an array: {source}");
                 };
-                assert_eq!(*style, crate::expr::ArrayStyle::PercentI);
+                assert_eq!(*style, expected_style);
                 let values: Vec<_> = elements.iter().map(|element| {
                     let ExprNode::Lit { value: Literal::Sym { value } } = &*element.node else {
                         panic!("not a symbol: {source}");
@@ -2288,6 +2423,80 @@ mod tests {
             let values: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(values, expected, "native Ruby: {emitted}");
         }
+    }
+
+    #[test]
+    fn percent_word_arrays_preserve_decoded_values() {
+        assert_literals_read_back(
+            &[
+                (r"%w[two\ words other]", r"%w[two\ words other]"),
+                (r"%w(a[b)", r"%w[a\[b]"),
+                (r"%w(a]b)", r"%w[a\]b]"),
+                (r"%w[a\\\\b tail\\]", r"%w[a\\\\b tail\\]"),
+                (r"%W[a\tb]", "%w[a\\\tb]"),
+                (r"%W[a\rb b\vc c\fd]", "%w[a\\\rb b\\\x0bc c\\\x0cd]"),
+                // Balanced brackets and a backslash before an ordinary
+                // character already read back as written, even across words.
+                (r"%w(a[b] x[ y] c\d)", r"%w[a[b] x[ y] c\d]"),
+                (r"%W[one \x42]", "%w[one B]"),
+                (r"%I[one two\ words]", r"%i[one two\ words]"),
+                (r"%W[A\0001 B]", "%w[A\x001 B]"),
+                (r"%I[A\0001 B]", "%i[A\x001 B]"),
+                ("%w[]", "%w[]"),
+                ("%i[]", "%i[]"),
+            ],
+            "v",
+        );
+    }
+
+    #[test]
+    fn percent_arrays_that_need_element_literals_use_brackets() {
+        for source in [
+            r"%W[A\0001 B\0007#{value}Z]",
+            r"%I[A\0001 B\x007#{value}]",
+            r"%W[one two\ words #{value}]",
+            r"%I[one two\ words foo-bar #{value}]",
+            r"%W[\u{} end]",
+            r"%I[\u{} end]",
+            r"%W[a\tb c\nd]",
+            r"%I[one\n two\n]",
+            "%w[one\\\ntwo three]",
+            "%i[one\\\ttwo three\\\nfour]",
+        ] {
+            let mut expr = parse_expr(source);
+            let emitted = emit_expr(&expr);
+            let ExprNode::Array { style, .. } = &mut *expr.node else { panic!("not an array: {source}") };
+            *style = crate::expr::ArrayStyle::Brackets;
+            assert_eq!(emitted, emit_expr(&expr), "{source}");
+            assert!(parse_expr(&emitted) == expr, "{source} emitted as {emitted}");
+        }
+    }
+
+    #[test]
+    fn indented_percent_arrays_quote_newlines() {
+        let source = "if true\n  %i[one\\\ntwo three]\nelse\n  %w[one\\\ntwo three]\nend";
+        let expected = r#"if true
+  [:"one\ntwo", :three]
+else
+  ["one\ntwo", "three"]
+end"#;
+        assert_eq!(emit_expr(&parse_expr(source)), expected);
+    }
+
+    #[test]
+    fn nested_class_keeps_a_percent_word_containing_required() {
+        let source = br#"class Export
+  class Sheet
+    def self.headers
+      %W[Name Email\nrequired City]
+    end
+  end
+end"#;
+        let mut app = crate::App::new();
+        app.library_classes = crate::ingest::ingest_library_classes(source, "app/models/export.rb").unwrap();
+        let files = crate::emit::ruby::emit_library(&app);
+        let export = files.iter().find(|f| f.path.ends_with("export.rb")).unwrap();
+        assert!(export.content.contains(r#"["Name", "Email\nrequired", "City"]"#), "{}", export.content);
     }
 
     #[test]

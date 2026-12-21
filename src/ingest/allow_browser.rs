@@ -81,7 +81,7 @@ pub fn lower_allow_browser(app: &mut crate::App) {
             continue;
         }
         let Some(gate) = take_from_included_block(lc) else { continue };
-        let src = format!("module {}\n{}end\n", lc.name.0.as_str(), method_source(&gate));
+        let src = format!("module {}\n{}end\n", lc.name.0.as_str(), method_source(&gate, "allow_browser"));
         // Isolated in its own `prism::scope` — never the outer one
         // that spans the whole app's ingest — so a bug in the gate's
         // rendered method source can't render its parse errors against
@@ -107,7 +107,7 @@ pub fn lower_allow_browser(app: &mut crate::App) {
             }
         };
         generated.push((i, methods));
-        concern_filters.push((lc.name.clone(), filter(&gate)));
+        concern_filters.push((lc.name.clone(), filter(&gate, "allow_browser")));
     }
     for (i, methods) in generated {
         app.library_classes[i].methods.extend(methods);
@@ -116,45 +116,60 @@ pub fn lower_allow_browser(app: &mut crate::App) {
         app.concern_filters.entry(module).or_default().push(f);
     }
 
-    // Controllers: the macro in the class body. Off until every target's
-    // request answers `user_agent` — see the module doc.
-    const GENERATOR_FORM: bool = false;
-    if !GENERATOR_FORM {
-        return;
-    }
-    for controller in &mut app.controllers {
-        let Some(gate) = take_from_controller_body(controller) else { continue };
-        let src = format!(
-            "class {} < ApplicationController\n  private\n{}end\n",
-            controller.name.0.as_str(),
-            method_source(&gate)
-        );
-        // Isolated in its own `prism::scope` — see the concern-form
-        // call above for why.
-        let (result, diags) = crate::ingest::prism::scope(|| {
-            crate::ingest::controller::ingest_controller(src.as_bytes(), "<allow_browser>")
-        });
-        let parsed = match (result, diags.is_empty()) {
-            (Ok(Some(c)), true) => c,
-            (Ok(None), true) => continue,
-            (Ok(_), false) => {
-                super::survey::record_synthesis_failure(
-                    "<allow_browser>",
-                    &format!("allow_browser gate for `{}`", controller.name.0.as_str()),
-                    &diags,
-                );
-                continue;
-            }
-            (Err(err), _) => {
-                super::survey::record(&err);
-                continue;
-            }
-        };
-        let action = parsed.body.into_iter().find_map(|item| match item {
-            ControllerBodyItem::Action { action, .. } => Some(action),
-            _ => None,
-        });
-        let Some(action) = action else { continue };
+    // Controllers: the macro in the class body stays off during shared ingest
+    // until every target's request answers `user_agent` — see the module doc.
+    // The CRuby/JRuby controller emitter invokes `lower_controller_allow_browser`
+    // directly on its controller slice.
+}
+
+/// Lower all controller-body `allow_browser` declarations (including multiple
+/// declarations in one controller, e.g. `:modern` plus tighter version floors)
+/// into `before_action` filters + private gate methods. Invoked for targets
+/// whose request carries `user_agent` (CRuby / JRuby).
+pub fn lower_controller_allow_browser(controllers: &mut [Controller]) {
+    for controller in controllers {
+        let gates = take_all_from_controller_body(controller);
+        if gates.is_empty() {
+            continue;
+        }
+        // Parse each gate in isolation so a failure on one declaration never
+        // drops sibling gates in the same controller.
+        let mut actions = Vec::new();
+        for (method_name, gate) in &gates {
+            let src = format!(
+                "class {} < ApplicationController\n  private\n{}end\n",
+                controller.name.0.as_str(),
+                method_source(gate, method_name)
+            );
+            // Isolated in its own `prism::scope` — see the concern-form
+            // call above for why.
+            let (result, diags) = crate::ingest::prism::scope(|| {
+                crate::ingest::controller::ingest_controller(src.as_bytes(), "<allow_browser>")
+            });
+            let parsed = match (result, diags.is_empty()) {
+                (Ok(Some(c)), true) => c,
+                (Ok(None), true) => continue,
+                (Ok(_), false) => {
+                    super::survey::record_synthesis_failure(
+                        "<allow_browser>",
+                        &format!("allow_browser gate for `{}`", controller.name.0.as_str()),
+                        &diags,
+                    );
+                    continue;
+                }
+                (Err(err), _) => {
+                    super::survey::record(&err);
+                    continue;
+                }
+            };
+            actions.extend(parsed.body.into_iter().filter_map(|item| match item {
+                ControllerBodyItem::Action { action, .. } => Some(action),
+                _ => None,
+            }));
+        }
+        if actions.is_empty() {
+            continue;
+        }
         let has_private_marker = controller
             .body
             .iter()
@@ -165,33 +180,35 @@ pub fn lower_allow_browser(app: &mut crate::App) {
                 leading_blank_line: true,
             });
         }
-        controller.body.push(ControllerBodyItem::Action {
-            action,
-            leading_comments: Vec::new(),
-            leading_blank_line: true,
-        });
+        for action in actions {
+            controller.body.push(ControllerBodyItem::Action {
+                action,
+                leading_comments: Vec::new(),
+                leading_blank_line: true,
+            });
+        }
     }
 }
 
 /// ```ruby
-///   def allow_browser
+///   def <method_name>
 ///     if ActionController::BrowserBlocker.blocked?(request.user_agent, <floors>)
 ///       <fallback>
 ///     end
 ///   end
 /// ```
-fn method_source(gate: &Gate) -> String {
+fn method_source(gate: &Gate, method_name: &str) -> String {
     format!(
-        "  def allow_browser\n    if ActionController::BrowserBlocker.blocked?(request.user_agent, {})\n      {}\n    end\n  end\n",
+        "  def {method_name}\n    return if request.nil?\n    if ActionController::BrowserBlocker.blocked?(request.user_agent, {})\n      {}\n    end\n  end\n",
         gate.floors_src, gate.fallback_src
     )
 }
 
-fn filter(gate: &Gate) -> Filter {
+fn filter(gate: &Gate, method_name: &str) -> Filter {
     Filter {
         target_span: crate::span::Span::synthetic(),
         kind: FilterKind::Before,
-        target: Symbol::from("allow_browser"),
+        target: Symbol::from(method_name),
         from_concern: None,
         only: gate.only.clone(),
         except: gate.except.clone(),
@@ -253,25 +270,47 @@ fn take_from_included_block(lc: &mut LibraryClass) -> Option<Gate> {
     found
 }
 
-/// Replace the macro in a controller's body with its `before_action`.
-fn take_from_controller_body(controller: &mut Controller) -> Option<Gate> {
+/// Replace every `allow_browser` macro in a controller's body with its `before_action`.
+fn take_all_from_controller_body(controller: &mut Controller) -> Vec<(String, Gate)> {
     let constants: Vec<(Symbol, Expr)> = Vec::new();
-    let mut found: Option<Gate> = None;
+    let existing_names: std::collections::HashSet<String> = controller
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ControllerBodyItem::Action { action, .. } => Some(action.name.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    // Hierarchy-safe gate method prefix so a subclass's `allow_browser`
+    // declaration never shadows an inherited parent controller's gate method.
+    let controller_slug = crate::naming::underscore(controller.name.0.as_str()).replace('/', "__");
+    let base_name = format!("__rh_allow_browser_{controller_slug}");
+    let mut found: Vec<(String, Gate)> = Vec::new();
+    let mut index = 0usize;
     for item in controller.body.iter_mut() {
-        if found.is_some() {
-            break;
-        }
         let ControllerBodyItem::Unknown { expr, leading_comments, leading_blank_line } = item else {
             continue;
         };
         let Some(gate) = gate_from_call(expr, &constants) else { continue };
-        let f = filter(&gate);
+        let mut method_name = if index == 0 {
+            base_name.clone()
+        } else {
+            format!("{base_name}_{}", index + 1)
+        };
+        while existing_names.contains(&method_name)
+            || found.iter().any(|(n, _)| n == &method_name)
+        {
+            index += 1;
+            method_name = format!("{base_name}_{}", index + 1);
+        }
+        index += 1;
+        let f = filter(&gate, &method_name);
         *item = ControllerBodyItem::Filter {
             filter: f,
             leading_comments: std::mem::take(leading_comments),
             leading_blank_line: *leading_blank_line,
         };
-        found = Some(gate);
+        found.push((method_name, gate));
     }
     found
 }
@@ -297,7 +336,9 @@ fn gate_from_call(call: &Expr, constants: &[(Symbol, Expr)]) -> Option<Gate> {
             "versions" => floors_src = Some(floors_source(v, constants)?),
             "block" => {
                 let ExprNode::Lambda { body, .. } = &*v.node else { return None };
-                fallback_src = Some(crate::emit::ruby::expr::emit_expr(body));
+                let mut rewritten = body.clone();
+                rewrite_top_level_next_to_return(&mut rewritten);
+                fallback_src = Some(crate::emit::ruby::expr::emit_expr(&rewritten));
             }
             "only" => only = symbol_list(v)?,
             "except" => except = symbol_list(v)?,
@@ -313,6 +354,31 @@ fn gate_from_call(call: &Expr, constants: &[(Symbol, Expr)]) -> Option<Gate> {
         only,
         except,
     })
+}
+
+/// Rewrite top-level `next` inside a `block: -> { ... }` fallback into `return`
+/// so the lowered `def` gate method stays valid Ruby while leaving `next`
+/// inside nested blocks and loops untouched.
+fn rewrite_top_level_next_to_return(expr: &mut Expr) {
+    match &mut *expr.node {
+        ExprNode::Lambda { .. } => return,
+        ExprNode::While { cond, .. } => {
+            rewrite_top_level_next_to_return(cond);
+            return;
+        }
+        ExprNode::Next { value } => {
+            if let Some(v) = value {
+                rewrite_top_level_next_to_return(v);
+            }
+            let ret_val = value
+                .take()
+                .unwrap_or_else(|| Expr::new(expr.span, ExprNode::Lit { value: Literal::Nil }));
+            *expr.node = ExprNode::Return { value: ret_val };
+            return;
+        }
+        _ => {}
+    }
+    expr.node.for_each_child_mut(&mut rewrite_top_level_next_to_return);
 }
 
 /// The `versions:` value as the runtime's `Hash[String, String]`

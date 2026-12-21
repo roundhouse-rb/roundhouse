@@ -165,7 +165,18 @@ pub fn options(app: &App, lc: &LibraryClass) -> (Vec<(String, String)>, Vec<Diag
                 let key = match &*k.node {
                     ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_string(),
                     ExprNode::Lit { value: Literal::Str { value } } => value.clone(),
-                    _ => continue,
+                    _ => {
+                        // Not skipped: a computed key may name `queue` or `retry`, and the push would write the default.
+                        diags.push(error(
+                            k.span,
+                            "worker-options",
+                            "not a literal option",
+                            format!(
+                                "sidekiq_native: `{worker}`'s sidekiq_options{whose} has a key that is not a literal Symbol or String, so it may name the queue or retry; under queue_adapter :sidekiq the push writes them into the envelope"
+                            ),
+                        ));
+                        continue;
+                    }
                 };
                 let Some(json) = literal_json(v) else {
                     if HONORED_KEYS.contains(&key.as_str()) {
@@ -260,6 +271,8 @@ fn ancestry<'a>(app: &'a App, lc: &'a LibraryClass) -> Vec<&'a LibraryClass> {
 pub struct OwnAsync {
     pub span: Span,
     pub module: Option<String>,
+    /// `perform_async_with` rather than `perform_async`: the name the native push generates.
+    pub reserved: bool,
 }
 
 /// The workers in `workers` that have a class-side `perform_async` of
@@ -271,6 +284,12 @@ pub struct OwnAsync {
 pub fn own_perform_async(app: &App, workers: &BTreeSet<String>) -> std::collections::BTreeMap<String, OwnAsync> {
     let defined = |c: &LibraryClass, receiver: MethodReceiver| {
         c.methods.iter().find(|m| m.receiver == receiver && m.name.as_str() == "perform_async").map(|m| m.name_span)
+    };
+    let reserved = |c: &LibraryClass| {
+        c.methods
+            .iter()
+            .find(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "perform_async_with")
+            .map(|m| m.name_span)
     };
     // As Ruby resolves a constant in a class body: nested in the class,
     // then in each enclosing namespace, innermost first, then at the top
@@ -297,7 +316,10 @@ pub fn own_perform_async(app: &App, workers: &BTreeSet<String>) -> std::collecti
         .filter_map(|lc| {
             let found = ancestry(app, lc).into_iter().find_map(|c| {
                 if let Some(span) = defined(c, MethodReceiver::Class) {
-                    return Some(OwnAsync { span, module: None });
+                    return Some(OwnAsync { span, module: None, reserved: false });
+                }
+                if let Some(span) = reserved(c) {
+                    return Some(OwnAsync { span, module: None, reserved: true });
                 }
                 c.unknown_calls.iter().rev().find_map(|call| {
                     let ExprNode::Send { recv: None, method, args, .. } = &*call.node else { return None };
@@ -308,7 +330,7 @@ pub fn own_perform_async(app: &App, workers: &BTreeSet<String>) -> std::collecti
                         let ExprNode::Const { path } = &*a.node else { return None };
                         let module = module_named(c.name.0.as_str(), path)?;
                         let span = defined(module, MethodReceiver::Instance)?;
-                        Some(OwnAsync { span, module: Some(module.name.0.as_str().to_string()) })
+                        Some(OwnAsync { span, module: Some(module.name.0.as_str().to_string()), reserved: false })
                     })
                 })
             })?;
@@ -321,6 +343,7 @@ pub fn own_perform_async(app: &App, workers: &BTreeSet<String>) -> std::collecti
 /// jobs would run where that method sends them, not in Redis.
 pub fn own_perform_async_error(worker: &str, own: &OwnAsync) -> Diagnostic {
     let has = match &own.module {
+        None if own.reserved => "defines its own `perform_async_with`, the name the native push generates,".to_string(),
         None => "defines its own `perform_async`".to_string(),
         Some(module) => format!("gets its own `perform_async` from `{module}`"),
     };
@@ -378,6 +401,8 @@ pub struct NativeFolds {
     pub bulk: BTreeSet<String>,
     pub rejected: Vec<Span>,
     pub rejected_bulk: Vec<Span>,
+    /// The workers an enqueue that splats its arguments names: not folded, but still a call of the worker's.
+    pub splatted: BTreeSet<String>,
 }
 
 fn typed(span: Span, node: ExprNode, ty: Ty) -> Expr {
@@ -422,6 +447,13 @@ fn seconds(v: &Expr) -> Expr {
     }
 }
 
+/// `SidekiqPush.later_at(held, at)`: Sidekiq's `Setter#at`, which takes a later delay only when it lands in the future.
+fn later_at(held: Expr, at: Expr) -> Expr {
+    let span = at.span;
+    let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("SidekiqPush")] });
+    send(span, recv, "later_at", vec![held, at], Ty::Float)
+}
+
 /// The options a chain of `set(...)` calls leaves, later ones winning as
 /// Sidekiq's `Setter` merges them.
 struct SetOptions {
@@ -462,7 +494,10 @@ fn set_options(sets: &[&[Expr]]) -> Option<SetOptions> {
         // `wait_until:` wins over `wait:` in one `set`: the Setter reads
         // `wait_until` first.
         if let Some(at) = wait_until.or(wait) {
-            out.at = Some(at);
+            out.at = Some(match out.at.take() {
+                None => at,
+                Some(held) => later_at(held, at),
+            });
         }
     }
     Some(out)
@@ -528,7 +563,7 @@ fn list_model(list: &Expr, models: &NativeModels, env: &[(Symbol, String)]) -> O
         _ => {}
     }
     match &*list.node {
-        ExprNode::Var { name, .. } => env.iter().rev().find(|(n, _)| n == name).map(|(_, m)| m.clone()),
+        ExprNode::Var { name, .. } => env.iter().rev().find(|(n, _)| n == name).map(|(_, m)| m.clone()).filter(|m| !m.is_empty()),
         ExprNode::Const { path } => {
             let name = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
             known(name.trim_start_matches("::"))
@@ -536,6 +571,15 @@ fn list_model(list: &Expr, models: &NativeModels, env: &[(Symbol, String)]) -> O
         ExprNode::Send { recv: Some(r), method, .. } if MODEL_CHAIN.contains(&method.as_str()) => list_model(r, models, env),
         _ => None,
     }
+}
+
+fn assigned_locals(e: &Expr, out: &mut Vec<Symbol>) {
+    if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. }
+    | ExprNode::OpAssign { target: crate::expr::LValue::Var { name, .. }, .. } = &*e.node
+    {
+        out.push(name.clone());
+    }
+    e.node.for_each_child(&mut |c| assigned_locals(c, out));
 }
 
 fn fold_in(
@@ -563,6 +607,20 @@ fn fold_in(
         set.contains(&name).then_some(name)
     };
     let mut replacement: Option<Expr> = fold_bulk(e, async_workers, folds, models, env);
+    if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+        && matches!(method.as_str(), "perform_async" | "perform_in" | "perform_at")
+        && args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. }))
+    {
+        let mut base = recv;
+        while let ExprNode::Send { recv: Some(inner), method: m, .. } = &*base.node
+            && m.as_str() == "set"
+        {
+            base = inner;
+        }
+        if let Some(worker) = worker_of(base, async_workers).or_else(|| worker_of(base, delay_workers)) {
+            folds.splatted.insert(worker);
+        }
+    }
     if replacement.is_none()
         && let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node
         && matches!(method.as_str(), "perform_async" | "perform_in" | "perform_at")
@@ -595,7 +653,15 @@ fn fold_in(
                 None => folds.rejected.push(recv.span),
                 Some(opts) => {
                     let mut own: Vec<Expr> = args.clone();
-                    let at = if delayed { Some(seconds(&own.remove(0))) } else { opts.at };
+                    let at = if delayed {
+                        let delay = seconds(&own.remove(0));
+                        Some(match opts.at {
+                            None => delay,
+                            Some(held) => later_at(held, delay),
+                        })
+                    } else {
+                        opts.at
+                    };
                     let at = at.unwrap_or_else(|| float_lit(span, 0.0));
                     let queue = opts.queue.unwrap_or_else(|| str_lit(span, ""));
                     let retry = str_lit(span, opts.retry.as_deref().unwrap_or(""));
@@ -625,6 +691,15 @@ fn fold_in(
     }
     e.node.for_each_child_mut(&mut |c| fold_in(c, async_workers, delay_workers, folds, models, env));
     env.truncate(mark);
+    // A local assigned inside (an `if` branch, a block) may hold another model's records after it, or none: its
+    // earlier model no longer stands.
+    let mut assigned = Vec::new();
+    e.node.for_each_child(&mut |c| assigned_locals(c, &mut assigned));
+    for name in assigned {
+        if env.iter().any(|(n, _)| *n == name) {
+            env.push((name, String::new()));
+        }
+    }
     // `kept = Status.where(…).reject { … }`: later reads of `kept` hold
     // the same model's records.
     if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } = &*e.node
@@ -687,6 +762,45 @@ fn bulk_limit(args: &mut Vec<Expr>, name: &str) -> Result<Option<i64>, ()> {
 /// On a target without the push the jobs run one by one, inline.
 /// Anything else is left as written and filed as an error
 /// (`rejected_bulk`): Sidekiq would push those jobs.
+/// A bare method call, `self` or an ivar: what only a worker instance answers.
+fn reads_instance(e: &Expr) -> bool {
+    fn walk(e: &Expr, hit: &mut bool) {
+        if matches!(&*e.node, ExprNode::Send { recv: None, .. } | ExprNode::SelfRef | ExprNode::Ivar { .. }) {
+            *hit = true;
+        }
+        e.node.for_each_child(&mut |c| walk(c, hit));
+    }
+    let mut hit = false;
+    walk(e, &mut hit);
+    hit
+}
+
+/// A `next` or `break` in a block body, outside any block nested in it.
+fn leaves_block(e: &Expr) -> bool {
+    fn walk(e: &Expr, hit: &mut bool) {
+        match &*e.node {
+            ExprNode::Next { .. } | ExprNode::Break { .. } => *hit = true,
+            // Not a loop's own `next` or `break`: it stays in the loop, and the block still reaches its row.
+            ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
+            _ => e.node.for_each_child(&mut |c| walk(c, hit)),
+        }
+    }
+    let mut hit = false;
+    walk(e, &mut hit);
+    hit
+}
+
+/// A value read without running anything that could raise: a literal, a local, an ivar, a constant, `self`, or an
+/// Array or Hash of those.
+fn settled(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::SelfRef => true,
+        ExprNode::Array { elements, .. } => elements.iter().all(settled),
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| settled(k) && settled(v)),
+        _ => false,
+    }
+}
+
 fn fold_bulk(
     e: &Expr,
     workers: &BTreeSet<String>,
@@ -770,6 +884,10 @@ fn fold_bulk(
                         }
                     }
                 }
+                // Not lowered: a `next` row skips the push the loop makes at the block's end, where the gem keeps it.
+                if leaves_block(&body) {
+                    return reject(folds);
+                }
                 let mut stmts: Vec<Expr> = match &*body.node {
                     ExprNode::Seq { exprs } => exprs.clone(),
                     _ => vec![body.clone()],
@@ -820,7 +938,9 @@ fn fold_bulk(
         let mut calls = Vec::new();
         for row in rows {
             let ExprNode::Array { elements, .. } = &*row.node else { return reject(folds) };
-            if elements.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
+            // Not a row that computes: each row is pushed as it comes, and a later row that raises would leave the
+            // earlier ones queued, where Sidekiq evaluates every row before pushing any.
+            if !elements.iter().all(settled) {
                 return reject(folds);
             }
             calls.push(async_with_call(row.span, base, queue(), &retry, elements.clone()));
@@ -964,8 +1084,9 @@ pub fn rejected_diagnostics(folds: &NativeFolds) -> Vec<Diagnostic> {
             "job-bulk-push",
             "bulk push not lowered",
             "under queue_adapter :sidekiq a bulk push must be `W.push_bulk(items, limit: N) { |item| …; [args] }` \
-             (or with no block), or `W.perform_bulk([[args], …], batch_size: N)` with a literal list and \
-             literal `set(queue:, retry:)` options; this one isn't lowered, so its jobs would not be pushed"
+             (or with no block; no `next` or `break` in the block), or `W.perform_bulk([[args], …], batch_size: N)` \
+             with a literal list whose rows hold literals or locals, and literal `set(queue:, retry:)` options; \
+             this one isn't lowered, so its jobs would not be pushed"
                 .to_string(),
         )
     }));
@@ -1127,8 +1248,25 @@ fn plan_params(params: &[crate::dialect::Param], sites: &[Site]) -> Result<Vec<N
     if params.iter().any(|p| p.rest || p.keyword || p.forwarding) {
         return Err(("perform takes a rest, keyword or forwarding parameter".to_string(), None));
     }
-    if sites.is_empty() && !params.is_empty() {
+    // Not only a perform with parameters: a zero-argument one no site enqueues would still turn Redis on for nothing.
+    if sites.is_empty() {
         return Err((NO_SITES.to_string(), None));
+    }
+    // Not matched by position: Ruby fills a required parameter after an optional one first, so the arguments shift.
+    if params.iter().skip_while(|p| p.default.is_none()).skip_while(|p| p.default.is_some()).next().is_some() {
+        return Err(("perform takes a required parameter after an optional one".to_string(), Some(sites[0].span)));
+    }
+    // Not evaluated where Sidekiq evaluates it: for a call that leaves it out, the enqueue wrapper copies the default
+    // onto the class, where a read of the worker instance fails before anything is pushed.
+    for (i, p) in params.iter().enumerate() {
+        if p.default.as_ref().is_some_and(reads_instance)
+            && let Some(site) = sites.iter().find(|s| s.args.len() <= i)
+        {
+            return Err((
+                format!("`{}`'s default reads the worker instance, which the enqueue would evaluate on the class", p.name.as_str()),
+                Some(site.span),
+            ));
+        }
     }
     let required = params.iter().filter(|p| p.default.is_none()).count();
     for site in sites {

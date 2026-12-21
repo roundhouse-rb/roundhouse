@@ -166,62 +166,102 @@ pub fn ingest_template(
 /// optional, just mis-defaulted — no caller in the corpus hits it).
 fn parse_strict_locals(source: &str) -> Option<Vec<crate::dialect::Param>> {
     use crate::dialect::Param;
-    // The magic comment must be a `<%# … locals: ( … ) … %>` tag. Anchor
-    // on `locals:` and require an enclosing `<%#` comment opener with no
-    // intervening tag close (so a stray `locals:` in body text is ignored).
-    let kw = source.find("locals:")?;
-    let open = source[..kw].rfind("<%#")?;
-    if source[open..kw].contains("%>") {
-        return None;
-    }
-    // Bound the header to THIS comment's close: `%>` after `locals:` ends
-    // the tag (we already know there's none before it). Without this bound
-    // the `(`/`)` scan runs past the comment into unrelated template code,
-    // where a stray paren would hijack the signature (finding: phantom
-    // header). No `%>` after `locals:` at all → not a real header.
-    let close = kw + source[kw..].find("%>")?;
-    let after = &source[kw + "locals:".len()..close];
-    let lp = after.find('(')?;
-    let rest = &after[lp + 1..];
-    let mut depth = 1usize;
-    let mut end = None;
-    for (i, c) in rest.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(i);
-                    break;
+    // Rails ActionView strict locals must be an ERB comment whose body
+    // consists solely of `locals: (...)` (optional whitespace and optional
+    // trimming `-` before `%>`). Scan `<%# ... %>` tags in order so a
+    // prose comment mentioning `locals:` (e.g. documenting partial arguments
+    // like `locals: period (LeadTime::Period)`) is ignored and never
+    // prevents a real `<%# locals: (...) %>` directive later in the file.
+    let mut cursor = 0usize;
+    while let Some(rel_open) = source[cursor..].find("<%#") {
+        let open = cursor + rel_open;
+        let body_start = open + "<%#".len();
+        let Some(rel_close) = source[body_start..].find("%>") else {
+            break;
+        };
+        let close = body_start + rel_close;
+        cursor = close + "%>".len();
+
+        let body = source[body_start..close].trim();
+        let body = body.strip_suffix('-').map_or(body, str::trim_end);
+        let Some(after_kw) = body.strip_prefix("locals:") else {
+            continue;
+        };
+        let after_kw = after_kw.trim_start();
+        let Some(rest) = after_kw.strip_prefix('(') else {
+            continue;
+        };
+        let mut depth = 1usize;
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let mut end = None;
+        for (i, c) in rest.char_indices() {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
                 }
+                continue;
             }
-            _ => {}
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
         }
-    }
-    let inner = &rest[..end?];
-    let mut params = Vec::new();
-    for entry in split_top_level_commas(inner) {
-        let entry = entry.trim();
-        if entry.is_empty() {
+        let Some(end_idx) = end else { continue };
+        // Trailing non-whitespace after `)` means this is prose, not a
+        // strict-locals signature.
+        if !rest[end_idx + 1..].trim().is_empty() {
             continue;
         }
-        // `name:` (required) or `name: <default>` (optional). A colon-less
-        // entry (`**attrs`, or a splat) isn't a plain local — SKIP it, don't
-        // abort the whole header (a `?` here dropped every declared local).
-        let Some(colon) = entry.find(':') else { continue };
-        let name = entry[..colon].trim();
-        if name.is_empty() {
-            continue;
+        let inner = &rest[..end_idx];
+        let mut params = Vec::new();
+        for entry in split_top_level_commas(inner) {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            // `name:` (required) or `name: <default>` (optional). A colon-less
+            // entry (`**attrs`, or a splat) isn't a plain local — SKIP it, don't
+            // abort the whole header (a `?` here dropped every declared local).
+            let Some(colon) = entry.find(':') else { continue };
+            // `Foo::Bar` is a constant path, not a keyword parameter.
+            if entry[colon + 1..].starts_with(':') {
+                continue;
+            }
+            let name = entry[..colon].trim();
+            if !is_ruby_local_ident(name) {
+                continue;
+            }
+            let default_src = entry[colon + 1..].trim();
+            let sym = Symbol::from(name);
+            if default_src.is_empty() {
+                params.push(Param::keyword(sym, None));
+            } else {
+                params.push(Param::keyword(sym, Some(parse_default_literal(default_src))));
+            }
         }
-        let default_src = entry[colon + 1..].trim();
-        let sym = Symbol::from(name);
-        if default_src.is_empty() {
-            params.push(Param::keyword(sym, None));
-        } else {
-            params.push(Param::keyword(sym, Some(parse_default_literal(default_src))));
-        }
+        return (!params.is_empty()).then_some(params);
     }
-    (!params.is_empty()).then_some(params)
+    None
+}
+
+fn is_ruby_local_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_ascii_lowercase() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Split on commas that aren't nested inside `()`/`[]`/`{}` or a string
@@ -265,9 +305,10 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
     out
 }
 
-/// Parse a strict-locals default's source into a literal `Expr`. Covers
-/// the literals a header default realistically uses; anything else
-/// degrades to `nil`.
+/// Parse a strict-locals default's source into an `Expr`. Handles the common
+/// literals directly and falls back to full Ruby expression ingest for
+/// computed defaults (e.g. `persist: kind.to_s == "alert"`), degrading to
+/// `nil` only when parsing fails.
 fn parse_default_literal(s: &str) -> Expr {
     use crate::expr::{ArrayStyle, ExprNode, Literal};
     use crate::span::Span;
@@ -280,20 +321,48 @@ fn parse_default_literal(s: &str) -> Expr {
             ExprNode::Array { elements: Vec::new(), style: ArrayStyle::default() },
         );
     }
+    if s == "{}" {
+        return Expr::new(
+            Span::synthetic(),
+            ExprNode::Hash { entries: Vec::new(), kwargs: false },
+        );
+    }
     let lit = match s {
         "true" => Literal::Bool { value: true },
         "false" => Literal::Bool { value: false },
         "nil" => Literal::Nil,
-        _ if s.starts_with(':') => Literal::Sym { value: Symbol::from(&s[1..]) },
-        _ if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
-            || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2) =>
+        _ if s.starts_with(':')
+            && s.len() > 1
+            && s[1..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'?' || b == b'!') =>
+        {
+            Literal::Sym { value: Symbol::from(&s[1..]) }
+        }
+        _ if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2 && !s[1..s.len() - 1].contains(['"', '\\', '#']))
+            || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 && !s[1..s.len() - 1].contains(['\'', '\\'])) =>
         {
             Literal::Str { value: s[1..s.len() - 1].to_string() }
         }
         _ if s.parse::<i64>().is_ok() => Literal::Int { value: s.parse().unwrap() },
         // Float before the nil fallback (`1.5` fails i64 but parses f64).
         _ if s.parse::<f64>().is_ok() => Literal::Float { value: s.parse().unwrap() },
-        _ => Literal::Nil,
+        _ => {
+            let parsed = ruby_prism::parse(s.as_bytes());
+            if parsed.errors().next().is_none()
+                && let Some(prog) = parsed.node().as_program_node()
+            {
+                let mut stmts = prog.statements().body().iter();
+                if let (Some(stmt), None) = (stmts.next(), stmts.next()) {
+                    let (res, unsupported) =
+                        super::prism::scope(|| super::expr::ingest_expr(&stmt, "<strict_locals>"));
+                    if unsupported.is_empty()
+                        && let Ok(expr) = res
+                    {
+                        return expr;
+                    }
+                }
+            }
+            Literal::Nil
+        }
     };
     Expr::new(Span::synthetic(), ExprNode::Lit { value: lit })
 }
@@ -430,5 +499,35 @@ mod tests {
     #[test]
     fn strict_locals_absent_returns_none() {
         assert_eq!(parse_strict_locals("<div>plain view</div>"), None);
+    }
+
+    #[test]
+    fn strict_locals_ignores_prose_comments_mentioning_locals() {
+        // Documentation comment describing partial arguments with `locals:`
+        // mid-prose and parenthetical Ruby constant types must not be
+        // misparsed as a Rails strict-locals header.
+        let prose = "<%# Period selector. locals: period (LeadTime::Period, active), url (proc) %>\n<div>";
+        assert_eq!(parse_strict_locals(prose), None);
+
+        // Even when `locals:` starts the comment, text between `locals:` and `(`
+        // disqualifies it as a strict-locals magic comment.
+        let prose_head = "<%# locals: period (LeadTime::Period) %>\n<div>";
+        assert_eq!(parse_strict_locals(prose_head), None);
+
+        // Trailing prose after `)` also disqualifies it.
+        let trailing = "<%# locals: (period: nil) are optional %>\n<div>";
+        assert_eq!(parse_strict_locals(trailing), None);
+    }
+
+    #[test]
+    fn strict_locals_finds_real_directive_after_prose_comment() {
+        let src = "<%# See locals: period (LeadTime::Period) %>\n<%# locals: (period:, active: false) -%>\n<div>";
+        assert_eq!(locals_names(src), vec!["period", "active"]);
+    }
+
+    #[test]
+    fn strict_locals_handles_closing_paren_in_string_default() {
+        let src = "<%# locals: (label: \"a)b\", count: 1) -%>";
+        assert_eq!(locals_names(src), vec!["label", "count"]);
     }
 }

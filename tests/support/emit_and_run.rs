@@ -75,21 +75,21 @@ fn to_completion(script: &str) -> String {
 
 /// Start from `fixtures/real-blog`.
 pub fn real_blog() -> Overlay {
-    Overlay { base: roundhouse::fixtures::real_blog().to_path_buf(), scratch_base: false, edits: Vec::new(), observe_boot: false }
+    Overlay { base: roundhouse::fixtures::real_blog().to_path_buf(), scratch_base: false, edits: Vec::new(), observe_boot: false, rbs: true }
 }
 
 /// Start from `fixtures/tiny-blog-uuid`: `posts.id` a uuid and
 /// `comments.post_id` a uuid foreign key.
 pub fn tiny_blog_uuid() -> Overlay {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/tiny-blog-uuid");
-    Overlay { base, scratch_base: false, edits: Vec::new(), observe_boot: false }
+    Overlay { base, scratch_base: false, edits: Vec::new(), observe_boot: false, rbs: true }
 }
 
 /// Start from an empty tree and `write` the app file by file, for a
 /// shape the blog cannot be edited into, such as an app with no views.
 pub fn empty_app() -> Overlay {
     let base = scratch_dir();
-    Overlay { base, scratch_base: true, edits: Vec::new(), observe_boot: false }
+    Overlay { base, scratch_base: true, edits: Vec::new(), observe_boot: false, rbs: true }
 }
 
 pub struct Overlay {
@@ -99,6 +99,8 @@ pub struct Overlay {
     edits: Vec<Edit>,
     /// Ingest with what the gems do to the app's classes as the app itself boots (`check`'s observation).
     observe_boot: bool,
+    /// Compile with the emitted RBS sidecars, as the shipped Makefile does.
+    rbs: bool,
 }
 
 enum Edit {
@@ -113,6 +115,18 @@ impl Overlay {
     pub fn with_observed_boot(mut self) -> Self {
         self.observe_boot = true;
         self
+    }
+
+    /// Compile without the emitted RBS sidecars the shipped Makefile passes: a known gap, named by `why`, to fix.
+    #[allow(dead_code)]
+    pub fn without_rbs(mut self, why: &str) -> Self {
+        assert!(!why.is_empty(), "without_rbs needs the reason the sidecars do not hold yet");
+        self.rbs = false;
+        self
+    }
+
+    fn rbs_flags(&self) -> &'static [&'static str] {
+        if self.rbs { &["--rbs", "."] } else { &[] }
     }
 
     /// Add a file, or replace one outright.
@@ -306,9 +320,10 @@ impl Overlay {
         self.run_spinel_env(&script, env)
     }
 
-    /// Also enforce the emitted sidecars, as the shipped Makefile does.
+    /// `run_spinel`, which enforces the emitted sidecars itself unless the overlay opts out with `without_rbs`.
     pub fn run_spinel_with_rbs(self, script: &str) -> Run {
-        self.run_spinel_with_flags(script, &["--rbs", "."])
+        assert!(self.rbs, "run_spinel_with_rbs on an overlay built `without_rbs`");
+        self.run_spinel(script)
     }
 
     /// [`Overlay::run_spinel`] with more environment for the native consumer (`RAILS_ENV`, a port it reads): its own
@@ -316,13 +331,16 @@ impl Overlay {
     #[allow(dead_code)]
     pub fn run_spinel_env(self, script: &str, env: &[(&str, &str)]) -> Run {
         let script = &to_completion(script);
+        let flags = self.rbs_flags();
         let (emitted, errors) = self.emit_tree(BuildTarget::Spinel);
         std::fs::write(emitted.join("contract.rb"), format!("require_relative \"boot\"\n{script}"))
             .expect("write native consumer");
-        compile_and_run_contract_env(emitted, errors, &[], env).expecting_completion()
+        compile_and_run_contract_env(emitted, errors, flags, env).expecting_completion()
     }
 
-    fn run_spinel_with_flags(self, script: &str, flags: &[&str]) -> Run {
+    fn run_spinel_with_flags(self, script: &str, extra: &[&str]) -> Run {
+        let flags: Vec<&str> = self.rbs_flags().iter().chain(extra).copied().collect();
+        let flags = flags.as_slice();
         // Before the bundle's key: a recorded case and its lookup hash the same script.
         let script = &to_completion(script);
         // Not bundled when the boot is observed: the shared build ingests without the observation.
@@ -351,6 +369,7 @@ impl Overlay {
     /// as warnings, and the second writes the tree (the observation is cached by then).
     #[allow(dead_code)]
     pub fn run_spinel_observed(self, script: &str) -> Run {
+        let flags = self.rbs_flags();
         let (scratch, source) = self.materialize();
         let build = |allow: bool, out: &Path| {
             let mut command = Command::new(env!("CARGO_BIN_EXE_roundhouse"));
@@ -370,7 +389,7 @@ impl Overlay {
         assert!(built.status.success(), "roundhouse --target spinel failed:\n{}", String::from_utf8_lossy(&built.stderr));
         std::fs::write(emitted.join("contract.rb"), format!("require_relative \"boot\"\n{}", to_completion(script)))
             .expect("write native consumer");
-        compile_and_run_contract(emitted, errors, &[]).expecting_completion()
+        compile_and_run_contract(emitted, errors, flags).expecting_completion()
     }
 
     /// `run_spinel` for a probe that does not need the app: compile only the
@@ -408,6 +427,7 @@ impl Overlay {
             })
             .collect();
         assert!(!written.is_empty(), "run_spinel_slim needs a written probe file");
+        let flags = self.rbs_flags();
         let (emitted, errors) = self.emit_tree(BuildTarget::Spinel);
         let mut requires = Vec::new();
         for entry in runtime {
@@ -425,7 +445,7 @@ impl Overlay {
             requires.iter().map(|r| format!("require_relative {r:?}\n")).collect();
         contract.push_str(&to_completion(script));
         std::fs::write(emitted.join("contract.rb"), contract).expect("write native consumer");
-        compile_and_run_contract(emitted, errors, &[]).expecting_completion()
+        compile_and_run_contract(emitted, errors, flags).expecting_completion()
     }
 }
 
@@ -649,6 +669,19 @@ impl Overlay {
         let diags = roundhouse::session::analyze_and_lower_for(&mut app, target);
         let _ = std::fs::remove_dir_all(&scratch);
         diags.into_iter().filter(|d| d.severity == Severity::Warning).collect()
+    }
+
+    /// The analyze warnings the CLI lists for `target` (`--allow-unsupported`):
+    /// what `diagnose` reports on the app the target-aware lowering left,
+    /// the lowering's own warnings included.
+    pub fn analyze_warnings(self, target: BuildTarget) -> Vec<Diagnostic> {
+        let (scratch, source) = self.materialize();
+        let (app, _) = roundhouse::ingest::prism::scope(|| ingest_app(&source));
+        let mut app = app.expect("ingest the overlaid fixture");
+        let lower_diags = roundhouse::session::analyze_and_lower_for(&mut app, target);
+        let found: Vec<_> = diagnose(&app).into_iter().chain(lower_diags).collect();
+        let _ = std::fs::remove_dir_all(&scratch);
+        found.into_iter().filter(|d| d.severity == Severity::Warning).collect()
     }
 
     fn emit_app_tree(self, target: BuildTarget) -> (PathBuf, roundhouse::App, Vec<Diagnostic>) {
@@ -1198,7 +1231,7 @@ pub mod bundle {
     fn build_http(cases: &[&Case]) -> Option<PathBuf> {
         let edits = merged_edits(cases)?;
         let empty = cases[0].base.as_os_str() == EMPTY;
-        let overlay = Overlay { base: if empty { scratch_dir() } else { cases[0].base.clone() }, scratch_base: empty, edits, observe_boot: false };
+        let overlay = Overlay { base: if empty { scratch_dir() } else { cases[0].base.clone() }, scratch_base: empty, edits, observe_boot: false, rbs: true };
         let (emitted, errors) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlay.emit_tree(BuildTarget::Spinel))).ok()?;
         if !errors.is_empty() || spin_build(&emitted).is_err() {
             remove_scratch(&emitted);
@@ -1353,7 +1386,7 @@ pub mod bundle {
         // Not merged blindly: two cases writing one path differently would leave only the last (`merged_edits`).
         let edits = merged_edits(cases)?;
         let empty = cases[0].base.as_os_str() == EMPTY;
-        Some(Overlay { base: if empty { scratch_dir() } else { cases[0].base.clone() }, scratch_base: empty, edits, observe_boot: false })
+        Some(Overlay { base: if empty { scratch_dir() } else { cases[0].base.clone() }, scratch_base: empty, edits, observe_boot: false, rbs: true })
     }
 
     fn build(cases: &[&Case]) -> Built {

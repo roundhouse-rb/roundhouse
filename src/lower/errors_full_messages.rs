@@ -38,7 +38,11 @@ use crate::ident::{ClassId, Symbol};
 use crate::det::HashSet;
 
 pub fn apply_errors_full_messages_lowering(app: &mut App) {
-    let fold = Fold::of(app);
+    apply_errors_full_messages_lowering_for(app, crate::build_target::BuildTarget::Spinel);
+}
+
+pub fn apply_errors_full_messages_lowering_for(app: &mut App, target: crate::build_target::BuildTarget) {
+    let fold = Fold::of(app, target == crate::build_target::BuildTarget::Ruby);
     super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, &(owner, &fold)));
     super::for_each_test_body(app, &mut |body| rewrite(body, &(None, &fold)));
     for view in &mut app.views {
@@ -52,6 +56,11 @@ pub(crate) struct Fold {
     /// may be a call on the app's own collection, so only a model's own
     /// accumulator folds.
     stands_down: bool,
+    /// On CRuby (`BuildTarget::Ruby`), `ErrorMessages` iterates `ErrorEntry`
+    /// objects on `each`/`map`/`select` while `to_a` returns `Array[String]`
+    /// (and plain `Array#to_a` is identity on tableless models). Rewriting
+    /// `errors.full_messages` to `errors.to_a` preserves String iteration.
+    to_a_on_ruby: bool,
     /// The tableless models (no superclass) whose `errors` is the plain
     /// accumulator: none defines `errors`. An ActiveRecord model's is
     /// extended at run time to answer `full_messages` itself.
@@ -59,7 +68,7 @@ pub(crate) struct Fold {
 }
 
 impl Fold {
-    pub(crate) fn of(app: &App) -> Self {
+    pub(crate) fn of(app: &App, to_a_on_ruby: bool) -> Self {
         let defines_errors = |m: &crate::dialect::Model| {
             m.body.iter().any(|item| {
                 matches!(item, crate::dialect::ModelBodyItem::Method { method, .. }
@@ -68,6 +77,7 @@ impl Fold {
         };
         Fold {
             stands_down: app_defines_full_messages(app),
+            to_a_on_ruby,
             models: app
                 .models
                 .iter()
@@ -129,7 +139,17 @@ pub(crate) fn rewrite_node(expr: &mut Expr, &(owner, fold): &Site<'_>) {
                 )
                 && (!fold.stands_down || fold.accumulator(r, owner)) =>
         {
-            Some((*r.node).clone())
+            if fold.to_a_on_ruby {
+                Some(ExprNode::Send {
+                    recv: Some(r.clone()),
+                    method: Symbol::from("to_a"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                })
+            } else {
+                Some((*r.node).clone())
+            }
         }
         _ => None,
     };
@@ -168,7 +188,15 @@ fn fold_safe_nav(expr: &mut Expr, owner: Option<&ClassId>, fold: &Fold) {
         _ => return,
     };
     if !fold.stands_down || fold.accumulator(errors, owner) {
-        let value = value.clone();
-        *expr = value;
+        if fold.to_a_on_ruby {
+            if let ExprNode::BoolOp { right, .. } = &mut *expr.node {
+                if let ExprNode::Send { method, .. } = &mut *right.node {
+                    *method = Symbol::from("to_a");
+                }
+            }
+        } else {
+            let value = value.clone();
+            *expr = value;
+        }
     }
 }

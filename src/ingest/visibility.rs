@@ -712,6 +712,12 @@ impl Visibility {
         }
     }
 
+    /// Whether a named marker of the body (`private :name`) changes an instance method `name` the body does not
+    /// define itself.
+    pub(super) fn changes_undefined(&self, name: &str) -> bool {
+        self.inherited.iter().any(|(class_side, n, _)| !*class_side && n == name)
+    }
+
     /// Whether any name a statement declares was given a visibility other than public.
     pub(super) fn restricted_at(&self, statement: &Node<'_>) -> bool {
         let offset = statement.location().start_offset();

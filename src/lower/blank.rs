@@ -74,7 +74,7 @@ use crate::app::App;
 use crate::build_target::BuildTarget;
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
-use crate::ident::{Symbol, VarId};
+use crate::ident::{ClassId, Symbol, VarId};
 use crate::ty::Ty;
 use crate::det::HashSet;
 
@@ -98,28 +98,17 @@ pub(crate) fn apply_blank_lowering_for(app: &mut App, target: BuildTarget) -> Ve
     // rewriting under them breaks the ones with closed vocabularies
     // (python's unemittable-cond fallback is a silent `False`; the
     // flash-notice smoke caught it).
-    super::for_each_hook_body(app, &mut |body| {
-        walk(body, &received_vars(body), &defs, &mut diags);
+    super::for_each_sided_hook_body(app, &mut |owner, side, body| {
+        let instance_owner = if side == Some(crate::dialect::MethodReceiver::Class) {
+            None
+        } else {
+            owner
+        };
+        walk(body, instance_owner, &received_vars(body), &defs, &mut diags);
     });
 
-    // TEST BODIES TOO, asked for by name — the widening
-    // `for_each_test_body` exists to make reviewable.
-    //
-    // campfire's `sign_in` helper ends
-    // `assert cookies[:session_token].present?`, and that site reaches
-    // roughly twenty controller test files through their `setup`. Left
-    // dynamic it is `undefined method 'present?' for an instance of
-    // String` on every one of them — 58 of the spinel suite lane's 288
-    // tests, all inside the helper that gates every authenticated
-    // request, so the tests behind it had never run at all.
-    //
-    // The receiver types in a test body are the ones the analyzer
-    // already stamped, so this grounds through exactly the same rules as
-    // an app body; there is no test-specific vocabulary here. On CRuby
-    // the overlay served these already and the rewrite is neutral — it
-    // is the AOT and strict targets that could not dispatch them.
     super::for_each_test_body(app, &mut |body| {
-        walk(body, &received_vars(body), &defs, &mut diags);
+        walk(body, None, &received_vars(body), &defs, &mut diags);
     });
 
     diags
@@ -141,7 +130,7 @@ pub(crate) fn apply_blank_lowering_for(app: &mut App, target: BuildTarget) -> Ve
 /// `view_to_library`).
 pub(crate) fn ground_body(body: &mut Expr, defs: &AppDefinitions) -> bool {
     let mut diags = Vec::new();
-    let changed = walk(body, &received_vars(body), defs, &mut diags);
+    let changed = walk(body, None, &received_vars(body), defs, &mut diags);
     for d in diags {
         crate::emit::diagnostics::push(d);
     }
@@ -199,7 +188,7 @@ pub(crate) fn ground_jbuilder_values(body: &mut Expr, defs: &AppDefinitions) -> 
                 changed = true;
             }
         });
-        if try_rewrite(expr, received, defs, diags) {
+        if try_rewrite(expr, None, received, defs, diags) {
             changed = true;
         }
         changed
@@ -220,6 +209,12 @@ pub(crate) fn ground_jbuilder_values(body: &mut Expr, defs: &AppDefinitions) -> 
 pub(crate) struct AppDefinitions {
     own_predicate: HashSet<String>,
     own_empty: HashSet<String>,
+    /// `(Model, column)` pairs held nilable at `@<col>_raw` for a presence
+    /// check (`validations::hold_unset_presence_columns`), whose public getter
+    /// returns a non-nil fallback (`0`). `blank?` / `present?` / `presence`
+    /// on such a column must inspect `<col>_raw` instead of constant-folding
+    /// against the non-nil `Int`/`Float` getter type.
+    held_unset: HashSet<(ClassId, Symbol)>,
     runtime_strings: bool,
 }
 
@@ -250,7 +245,7 @@ impl AppDefinitions {
                 }
             }
         }
-        Self { own_predicate, own_empty, runtime_strings: true }
+        Self { own_predicate, own_empty, held_unset: HashSet::default(), runtime_strings: true }
     }
 
     pub(crate) fn collect(app: &App, runtime_strings: bool) -> Self {
@@ -278,7 +273,11 @@ impl AppDefinitions {
                 note(lc.name.0.as_str(), method.name.as_str());
             }
         }
-        Self { own_predicate, own_empty, runtime_strings }
+        let held_unset: HashSet<(ClassId, Symbol)> =
+            super::validations::held_unset_columns(&app.models, &app.schema)
+                .into_iter()
+                .collect();
+        Self { own_predicate, own_empty, held_unset, runtime_strings }
     }
 }
 
@@ -352,13 +351,17 @@ fn classify(ty: Option<&Ty>, defs: &AppDefinitions) -> Grounding {
         Ty::Class { id, .. } => {
             let raw = id.0.as_str();
             let last = raw.rsplit("::").next().unwrap_or(raw);
-            if defs.own_predicate.contains(last) || raw == "ActionText::Content" {
-                // `ActionText::Content#blank?` is a RUNTIME method that
-                // tracks plain text, not markup. The app's class
-                // registry often misses it when a single runtime file
-                // is the fixture under test (framework_tests_ruby), and
-                // folding to NeverBlank made `content.blank?` emit as
-                // `false` — wrong for an empty `<div></div>` body.
+            let trimmed = raw.trim_start_matches("::");
+            if defs.own_predicate.contains(last)
+                || matches!(trimmed, "ActionText::Content" | "ActionText::RichText" | "ActionText::EncryptedRichText")
+            {
+                // `ActionText::Content#blank?` and `ActionText::RichText#blank?`
+                // are RUNTIME methods that track plain text / attachments, not
+                // object non-nilness. The app's class registry often misses
+                // them when a single runtime file is the fixture under test
+                // (framework_tests_ruby), and folding to NeverBlank made
+                // `rich_text.blank?` / `content.blank?` emit as `false` — wrong
+                // for an empty body.
                 OwnDispatch
             } else if last == "Relation" || last == "Errors" || defs.own_empty.contains(last) {
                 // Registry classes the analyzer types but the app
@@ -474,14 +477,20 @@ fn received_vars(body: &Expr) -> HashSet<VarId> {
     out
 }
 
-fn walk(expr: &mut Expr, received: &HashSet<VarId>, defs: &AppDefinitions, diags: &mut Vec<Diagnostic>) -> bool {
+fn walk(
+    expr: &mut Expr,
+    owner: Option<&ClassId>,
+    received: &HashSet<VarId>,
+    defs: &AppDefinitions,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
     let mut changed = false;
     expr.node.for_each_child_mut(&mut |c| {
-        if walk(c, received, defs, diags) {
+        if walk(c, owner, received, defs, diags) {
             changed = true;
         }
     });
-    if try_rewrite(expr, received, defs, diags) {
+    if try_rewrite(expr, owner, received, defs, diags) {
         changed = true;
     }
     if try_rewrite_compact_blank(expr, defs, diags) {
@@ -499,8 +508,50 @@ enum Pred {
     Presence,
 }
 
-fn try_rewrite(expr: &mut Expr, received: &HashSet<VarId>, defs: &AppDefinitions, diags: &mut Vec<Diagnostic>) -> bool {
+fn try_rewrite(
+    expr: &mut Expr,
+    owner: Option<&ClassId>,
+    received: &HashSet<VarId>,
+    defs: &AppDefinitions,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
     use Grounding::*;
+
+    // If the receiver reads a column held nilable in `@<col>_raw` for a
+    // presence validation (`unset_until_assigned`), redirect the read to
+    // `<col>_raw` (typed `T | Nil`) before classifying so `position.blank?`
+    // grounds to `position_raw.nil?` instead of folding to `false`.
+    if !defs.held_unset.is_empty()
+        && let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node
+        && matches!(method.as_str(), "blank?" | "present?" | "presence")
+        && args.is_empty()
+        && let ExprNode::Send { recv: inner_recv, method: col, args: inner_args, block: None, .. } = &mut *r.node
+        && inner_args.is_empty()
+    {
+        let recv_owner: Option<&ClassId> = match inner_recv.as_ref() {
+            None => owner,
+            Some(ir) if matches!(&*ir.node, ExprNode::SelfRef) => owner,
+            Some(ir) => match ir.ty.as_ref() {
+                Some(Ty::Class { id, .. }) => Some(id),
+                _ => None,
+            },
+        };
+        if recv_owner.is_some_and(|o| defs.held_unset.contains(&(o.clone(), col.clone()))) {
+            *col = Symbol::from(format!("{}_raw", col.as_str()));
+            if let Some(ty) = r.ty.take() {
+                r.ty = Some(match ty {
+                    Ty::Union { mut variants } => {
+                        if !variants.iter().any(|v| matches!(v, Ty::Nil)) {
+                            variants.push(Ty::Nil);
+                        }
+                        Ty::Union { variants }
+                    }
+                    Ty::Nil => Ty::Nil,
+                    other => Ty::Union { variants: vec![other, Ty::Nil].into() },
+                });
+            }
+        }
+    }
 
     // Decision phase: everything read out of the node is owned before
     // any mutation.
@@ -547,12 +598,17 @@ fn try_rewrite(expr: &mut Expr, received: &HashSet<VarId>, defs: &AppDefinitions
         // sites, and an argument it could not type adds nothing to it: when
         // one caller passes `Array(x)` and another passes `body["errors"]`,
         // the parameter is `Array`, and `raw.present?` folded to
-        // `!raw.empty?` raises on the nil the second hands in.
+        // `!raw.empty?` raises on the nil the second hands in. Likewise,
+        // narrowing a call-site-inferred `User | Nil` in the `else` of
+        // `person.is_a?(User)` yields `AlwaysNil` even when a dynamic/test
+        // caller passes a `String`; keep runtime dispatch rather than
+        // folding `person.present?` to constant `false`.
         let received_var = matches!(&*r.node, ExprNode::Var { id, .. } if received.contains(id));
         let grounding = match (grounding, received_var) {
             (Grounding::Container { nilable: false, whitespace }, true) => {
                 Grounding::Container { nilable: true, whitespace }
             }
+            (Grounding::AlwaysNil, true) => Grounding::Runtime,
             (g, _) => g,
         };
         (pred, grounding, r.ty.clone(), is_effect_free_reader(r))

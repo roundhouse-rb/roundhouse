@@ -81,22 +81,19 @@ module Rails
       s = shard_of(k)
       entries = SHARD_ENTRIES[s]
       hit = nil
-      expired = false
       SHARD_LOCKS[s].synchronize do
         if entries.key?(k)
           due = SHARD_EXPIRES[s][k]
-          if due == 0 || due > Time.now.to_i
+          if due == 0.0 || due > Time.now.to_f
             hit = entries[k]
           else
-            expired = true
+            # Evicted under this lock, not by `forget` after it: a conditional write in between stored a live value
+            # that a later `forget` deleted. Not `forget` here either: a nested `synchronize` on this Mutex deadlocks.
+            entries.delete(k)
+            SHARD_EXPIRES[s].delete(k)
           end
         end
       end
-      # The eviction of an expired entry takes the lock again rather
-      # than upgrading inside the read: `forget` takes it itself, and a
-      # nested `synchronize` on a non-reentrant Mutex is a deadlock, not
-      # a slow path.
-      forget(k) if expired
       hit
     end
 
@@ -105,13 +102,76 @@ module Rails
       s = shard_of(k)
       entries = SHARD_ENTRIES[s]
       expires = SHARD_EXPIRES[s]
+      ttl_f = ttl.to_f
       SHARD_LOCKS[s].synchronize do
-        entries[k] = value
-        expires[k] = ttl > 0 ? Time.now.to_i + ttl : 0
-        if entries.size > SHARD_MAX
+        # Cleared before the insert, not after: clearing after dropped the value just written.
+        if entries.size >= SHARD_MAX && !entries.key?(k)
           entries.clear
           expires.clear
         end
+        entries[k] = value
+        expires[k] = ttl_f > 0.0 ? Time.now.to_f + ttl_f : 0.0
+      end
+      value
+    end
+
+    # Thread-safe atomic compare-and-set for `write(..., unless_exist: true, expires_in:)`.
+    def write_if_absent_str(key, value, ttl)
+      k = key.to_s
+      s = shard_of(k)
+      entries = SHARD_ENTRIES[s]
+      expires = SHARD_EXPIRES[s]
+      ttl_f = ttl.to_f
+      stored = false
+      SHARD_LOCKS[s].synchronize do
+        hit = entries[k]
+        due = expires[k]
+        now = Time.now.to_f
+        if hit.nil? || due.nil? || (due != 0.0 && due <= now)
+          # Cleared before the insert, not after: a true answer must mean the entry is held.
+          if entries.size >= SHARD_MAX && !entries.key?(k)
+            entries.clear
+            expires.clear
+          end
+          entries[k] = value
+          expires[k] = ttl_f > 0.0 ? now + ttl_f : 0.0
+          stored = true
+        end
+      end
+      stored
+    end
+
+    def read(key, opts = {})
+      read_str(key.to_s)
+    end
+
+    def exist?(key, opts = {})
+      !read_str(key.to_s).nil?
+    end
+
+    def write(key, value, opts = {})
+      ttl_present = false
+      ttl = 0.0
+      unless_exist = false
+      if opts.is_a?(Hash)
+        if opts.key?(:expires_in) && !opts[:expires_in].nil?
+          ttl_present = true
+          ttl = opts[:expires_in].to_f
+        end
+        unless_exist = !!opts[:unless_exist]
+      end
+      if unless_exist
+        # Rails stores an entry that is already expired: true when nothing live held the key, false otherwise.
+        return read_str(key.to_s).nil? if ttl_present && ttl <= 0.0
+        return write_if_absent_str(key.to_s, value.to_s, ttl)
+      end
+      if ttl_present && ttl <= 0.0
+        forget(key.to_s)
+        return true
+      end
+      if value.is_a?(String)
+        write_str(key.to_s, value, ttl)
+        return true
       end
       value
     end
@@ -125,18 +185,20 @@ module Rails
       s = shard_of(k)
       entries = SHARD_ENTRIES[s]
       expires = SHARD_EXPIRES[s]
+      ttl_f = ttl.to_f
       n = 0
       SHARD_LOCKS[s].synchronize do
         hit = entries[k]
         due = expires[k]
-        if hit.nil? || due.nil? || (due != 0 && due <= Time.now.to_i)
+        now = Time.now.to_f
+        if hit.nil? || due.nil? || (due != 0.0 && due <= now)
           n = amount
-          entries[k] = amount.to_s
-          expires[k] = ttl > 0 ? Time.now.to_i + ttl : 0
-          if entries.size > SHARD_MAX
+          if entries.size >= SHARD_MAX && !entries.key?(k)
             entries.clear
             expires.clear
           end
+          entries[k] = amount.to_s
+          expires[k] = ttl_f > 0.0 ? now + ttl_f : 0.0
         else
           n = hit.to_i + amount
           entries[k] = n.to_s

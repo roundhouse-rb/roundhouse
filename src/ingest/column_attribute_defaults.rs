@@ -27,7 +27,7 @@ pub(super) fn apply(app: &mut App) {
         let mut taken = Vec::new();
         for (i, item) in model.body.iter().enumerate() {
             let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-            let Some((name, default)) = column_default(expr, &model.body, table, &model.enums, &class_methods) else { continue };
+            let Some((name, default)) = column_default(expr, &model.body, table, &model.enums, &class_methods, true) else { continue };
             taken.push((i, name, as_class_body(default, &owner)));
         }
         for (i, _, _) in taken.iter().rev() {
@@ -44,6 +44,7 @@ pub(crate) fn column_default(
     table: &crate::schema::Table,
     enums: &indexmap::IndexMap<Symbol, Vec<(String, crate::expr::Literal)>>,
     class_methods: &crate::det::HashSet<Symbol>,
+    temporal_ok: bool,
 ) -> Option<(Symbol, Expr)> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { return None };
     if method.as_str() != "attribute" || markers::default_beside_source_writer(body, args) {
@@ -61,9 +62,10 @@ pub(crate) fn column_default(
         },
     };
     let column = table.columns.iter().find(|c| c.name == name)?;
-    // Not a temporal column: the constructor stores its raw text, and a default would reach it unformatted.
+    // A temporal column only where the caller formats the default (the model's own constructor,
+    // `temporal_ok`): the STI subclass path stores it raw, where it would reach the column unformatted.
     let temporal = matches!(column.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time);
-    if temporal || enums.contains_key(&name) || ty.is_some_and(|ty| !markers::attribute_matches_column(ty.as_str(), column)) {
+    if (temporal && !temporal_ok) || enums.contains_key(&name) || ty.is_some_and(|ty| !markers::attribute_matches_column(ty.as_str(), column)) {
         return None;
     }
     let default = markers::attribute_api_default(options)??;

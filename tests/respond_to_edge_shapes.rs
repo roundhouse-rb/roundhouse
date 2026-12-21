@@ -36,12 +36,12 @@ const ROUTES: &[(&str, &str)] = &[
     ("h_side", "probes"), ("h_side_json", "probes"), ("h_multi", "probes"), ("h_other", "probes"),
     ("h_redirect", "probes"), ("h_bare_noview", "probes"), ("any_bare", "probes"),
     ("mixed", "probes"), ("pin", "probes"), ("semi", "probes"), ("h_cond", "probes"),
-    ("any_multi", "probes"),
+    ("any_multi", "probes"), ("cond_arm", "probes"),
 ];
 
 const REFUSED_ROUTES: &[(&str, &str)] = &[
     ("force_json", "refused_probes"), ("force_turbo", "refused_probes"),
-    ("force_plain", "refused_probes"), ("cond_arm", "refused_probes"), ("helper_resp", "refused_probes"),
+    ("force_plain", "refused_probes"), ("helper_resp", "refused_probes"),
     ("assign_param", "refused_probes"),
 ];
 
@@ -153,12 +153,14 @@ fn request_format_assignment_is_an_error() {
     assert_eq!(n, 3, "force_json, force_turbo and force_plain: {errors:?}");
 }
 
-/// A conditional arm registration (`format.json { } if cond`) would be
-/// emitted verbatim with `format` unbound.
+/// `format.json { } if params[:j]`: the json arm exists only on the
+/// requests that registered it, so without `j` a json request is 406.
 #[test]
-fn conditional_arm_registration_is_an_error() {
-    let errors = refused_errors();
-    assert!(errors.iter().any(|e| e.contains("registered conditionally")), "{errors:?}");
+fn a_conditionally_registered_arm_answers_only_where_it_registered() {
+    replay(&[
+        "cond_arm json", "cond_arm html", "cond_arm turbo", "cond_arm j json", "cond_arm j html",
+        "cond_arm j turbo", "cond_arm star", "cond_arm none", "cond_arm html_turbo", "cond_arm png", "cond_arm browser",
+    ]);
 }
 
 /// `format.any(:json, :turbo_stream) { }` registers each named format with

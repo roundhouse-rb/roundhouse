@@ -457,13 +457,13 @@ raise unless Widget.where(number: "1suffix").pluck(:id) == []
 }
 
 // A `t.references` column loses an explicit `type:` in the schema IR,
-// so the cast cannot tell an integer key from a uuid or String one; it
-// keeps the uncast path. A dumped schema's
+// so the cast cannot tell its key's type; it keeps the uncast path (a
+// `type: :uuid` one is refused at ingest). A dumped schema's
 // `t.bigint "owner_id"` is an ordinary integer column.
 #[test]
 fn reference_columns_keep_their_query_path() {
     let (emitted, errors) = app()
-        .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table(:owners, id: :uuid)\n  create_table(:widgets) do |t|\n    t.references :owner, type: :uuid\n    t.references :account\n    t.bigint :dumped_id\n  end\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table(:owners)\n  create_table(:widgets) do |t|\n    t.references :owner, type: :bigint\n    t.references :account\n    t.bigint :dumped_id\n  end\nend\n")
         .write("app/models/widget.rb", "class Widget < ApplicationRecord; end\n")
         .write("app/models/owner.rb", "class Owner < ApplicationRecord; end\n")
         .emit(roundhouse::project::BuildTarget::Ruby);

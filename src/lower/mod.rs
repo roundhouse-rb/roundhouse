@@ -59,6 +59,7 @@ mod as_json_record;
 pub use as_json_writer::WRITER_METHOD as JSON_WRITER_METHOD;
 mod as_json_value;
 pub mod active_model_model;
+pub mod encrypts;
 pub mod enumerable_ext;
 mod fused;
 pub mod time_calendar;
@@ -106,6 +107,7 @@ pub mod errors_safe_nav;
 pub mod human_attribute_name;
 pub mod i18n_translate;
 pub mod assoc_attr_key;
+pub mod record_validate;
 pub mod attachable;
 pub mod attachables_grep;
 pub mod errors_index;
@@ -113,6 +115,7 @@ pub mod job_class_side;
 pub mod transaction_after_commit;
 pub mod module_mattr_storage;
 pub mod job_payload;
+mod recurring_tasks;
 pub mod sidekiq_native;
 pub mod broadcast_job;
 pub mod mailer_class_side;
@@ -137,6 +140,7 @@ pub mod method_missing_calls;
 pub mod dynamic_try;
 pub mod primary_key_send;
 pub(crate) mod active_record_instance_methods;
+pub(crate) mod active_support_instance_methods;
 pub mod route_param_recall;
 pub mod expect_string_key;
 pub mod defined_ivar_memo;
@@ -171,6 +175,7 @@ pub mod view_test_case;
 pub mod controller_test_case;
 pub mod current_set;
 pub mod update_writer_check;
+pub mod uploaded_copy_stream;
 pub mod unscope_check;
 pub mod route_format_suffix;
 pub mod route_url_options;
@@ -225,6 +230,7 @@ pub mod column_ops;
 pub mod generated_write_guard;
 pub mod signed_id;
 pub(crate) mod secure_token;
+mod active_model_name;
 pub mod rich_text;
 pub mod known_super_forwarding;
 pub mod plain_text_attr;
@@ -413,6 +419,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // calls `where_range_split` later consumes. Empty runs_after of its
     // own — the dependent is the later pass.
     ("time_calendar", &[]),
+    // Reads a class's `include ActiveModel::Model`, which the
+    // `active_model_model` pass below drops.
+    ("active_model_name", &[]),
     ("route_param_recall", &[]),
     ("expect_string_key", &[]),
     ("blank", &[]),
@@ -513,6 +522,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Last in the fused pre-tag walk so new `to_a`/`sum` children are
     // not fed to the other fused rewrites.
     ("sum_symbol", &[]),
+    // `IO.copy_stream(src, dst)` → `ActionDispatch::Http::UploadedFile.copy_stream(src, dst)`
+    // on Ruby-family targets (splat-free 2-arg calls only).
+    ("uploaded_copy_stream", &[]),
     // `tag.div(…)` → the HTML string it builds. BEFORE `html_safe`
     // (whose fold would erase the `.html_safe` marker it reads on
     // content, and which must SEE the marker this pass writes so the
@@ -672,8 +684,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // `include ActiveModel::Model` on a library class → a synthesized
     // `initialize(attributes = {})` / `valid?` / `persisted?`, and the
     // include dropped. Reads only the class's own writer surface and
-    // writes only new methods, so no ordering constraints.
-    ("active_model_model", &[]),
+    // writes only new methods; `active_model_name` must have read the
+    // include first.
+    ("active_model_model", &["active_model_name"]),
     ("update_kwargs", &["generated_write_guard"]),
     // `record.update!(creator: user)` -> `update!(creator_id: user.id)`.
     // AFTER `update_kwargs`, which INLINES the same shape into typed
@@ -684,6 +697,10 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // running second leaves exactly the sites it declined, which is the
     // division of labour intended.
     ("assoc_attr_key", &["update_kwargs"]),
+    // `record.validate` -> `record.valid?`, ActiveModel's alias. Reads
+    // a receiver typed as a model, which analysis left; produces a
+    // `valid?` no pass reads specially. No constraints.
+    ("record_validate", &[]),
     // `obj.extend Mod` on an instance -> a raise stub with the report.
     // Consumes a shape no pass produces or reads; no constraints.
     ("object_extend", &[]),
@@ -849,6 +866,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
             table.remove(name);
         }
     }
+    crate::ingest::class_new_factory::restore_runtime_fallbacks(app, target);
+    // The restored bodies are from before target preparation, where JRuby's `Ractor.make_shareable` was rewritten.
+    if target == crate::build_target::BuildTarget::Jruby {
+        crate::lower::ractor_shareable::lower(app);
+    }
     debug_assert!(
         post_analyze_pass_order_is_sound(),
         "POST_ANALYZE_PASS_ORDER violates a declared runs_after constraint",
@@ -911,7 +933,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
     arel_attribute::apply_arel_attribute_lowering(app);
     crate::timings::phase("post-analyze: fused send rewrites", || {
-        fused::apply_fused_independent_rewrites(app);
+        fused::apply_fused_independent_rewrites(app, target);
     });
     save_without_validation::apply_bare_model_saves(app);
     defined_ivar_read::apply_defined_ivar_read_lowering(app);
@@ -946,6 +968,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("errors_full_messages");
     ran!("each_with_index");
     ran!("time_calendar");
+    active_model_name::lower_active_model_name(app);
+    ran!("active_model_name");
     route_param_recall::apply_route_param_recall(app);
     ran!("route_param_recall");
     expect_string_key::apply_expect_string_keys(app);
@@ -1011,6 +1035,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("test_cookie_jar");
     ran!("controller_class_render");
     ran!("sum_symbol");
+    ran!("uploaded_copy_stream");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
@@ -1097,7 +1122,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("dead_default");
     diags.extend(errors_add::apply_errors_add_lowering(app));
     ran!("errors_add");
-    diags.extend(errors_index::apply_errors_index_lowering(app));
+    diags.extend(errors_index::apply_errors_index_lowering_for(app, target));
     ran!("errors_index");
     human_attribute_name::apply_human_attribute_name_lowering(app);
     ran!("human_attribute_name");
@@ -1116,9 +1141,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("active_model_model");
     diags.extend(update_kwargs::apply_update_kwargs_inline(app));
     ran!("update_kwargs");
-    diags.extend(assoc_attr_key::apply_assoc_attr_key_lowering(app));
+    diags.extend(assoc_attr_key::apply_assoc_attr_key_lowering(app, target.has_runtime_relation()));
     ran!("assoc_attr_key");
-    diags.extend(object_extend::apply_object_extend_stub(app));
+    record_validate::apply_record_validate_lowering(app);
+    ran!("record_validate");
+    diags.extend(object_extend::apply_object_extend_stub_for(app, target));
     ran!("object_extend");
     diags.extend(nested_def::apply_nested_def_test_stub(app));
     ran!("nested_def");
@@ -1136,7 +1163,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("mailer_class_side");
     diags.extend(mailer_templates::apply_mailer_templates_for(app, target));
     ran!("mailer_templates");
-    diags.extend(job_class_side::apply_job_class_side(app));
+    diags.extend(job_class_side::apply_job_class_side_for(app, target.has_runtime_relation()));
     ran!("job_class_side");
     transaction_after_commit::apply_transaction_after_commit(app);
     ran!("transaction_after_commit");
@@ -1309,6 +1336,11 @@ pub(crate) fn for_each_test_body(
             f(&mut t.body);
         }
         for h in &mut tm.helpers {
+            for p in &mut h.params {
+                if let Some(default) = &mut p.default {
+                    f(default);
+                }
+            }
             f(&mut h.body);
         }
     }
@@ -1412,6 +1444,15 @@ pub(crate) fn for_each_sided_hook_body(
                     }
                     if let Some(cond) = &mut validation.unless_cond {
                         f(cond);
+                    }
+                    for rule in &mut validation.rules {
+                        if let crate::dialect::ValidationRule::Uniqueness {
+                            conditions: Some(cond),
+                            ..
+                        } = rule
+                        {
+                            f(&mut cond.body);
+                        }
                     }
                 }
                 // Unrecognized class-body exprs (constant procs and
@@ -1592,6 +1633,15 @@ pub(crate) fn for_each_sided_hook_body_ref(
                     }
                     if let Some(cond) = &validation.unless_cond {
                         f(cond);
+                    }
+                    for rule in &validation.rules {
+                        if let crate::dialect::ValidationRule::Uniqueness {
+                            conditions: Some(cond),
+                            ..
+                        } = rule
+                        {
+                            f(&cond.body);
+                        }
                     }
                 }
                 crate::dialect::ModelBodyItem::Unknown { expr, .. } => f(expr),
@@ -1937,7 +1987,7 @@ pub use importmap_to_library::lower_importmap_to_library_functions;
 pub use library_extras::{extras_from_funcs, extras_from_lcs};
 pub use routes_to_library::{
     lower_routes_to_dispatch_functions, lower_routes_to_library_functions,
-    lower_routes_to_library_functions_without_hash_query, lower_ruby_family_route_helpers, url_options_helper_name,
+    lower_cruby_route_helpers, lower_routes_to_library_functions_without_hash_query, lower_ruby_family_route_helpers, url_options_helper_name,
 };
 pub use schema_to_library::{lower_schema_module_functions, lower_schema_to_library_functions};
 pub use migrations_to_library::lower_migrations_module_functions;

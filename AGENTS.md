@@ -20,6 +20,7 @@ the [bench page](https://roundhouse-rb.dev/bench/) carries measurements.
 | Set up a checkout | [`docs/development/README.md`](docs/development/README.md) |
 | Choose tests or use `bin/rh verify` | [`docs/development/testing.md`](docs/development/testing.md) |
 | Inspect AST, IR, or emitted output | [`docs/development/debugging.md`](docs/development/debugging.md) |
+| Find emitted calls that would fail at run time, before running anything | `roundhouse --target ruby --audit APP`: [`debugging.md`](docs/development/debugging.md#find-calls-the-emitted-ruby-cannot-answer) |
 | Change IR, lowering, runtime, or an emitter | [`docs/development/compiler-changes.md`](docs/development/compiler-changes.md) |
 | Read/request hosted checks | [`docs/ci/README.md`](docs/ci/README.md) |
 | Pipeline internals (analyze / lower / specialization / emit / runtime / verification) | [`docs/pipeline/`](docs/pipeline/) — architecture, not status |

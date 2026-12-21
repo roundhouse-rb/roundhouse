@@ -26,6 +26,23 @@ module Inflector
     text.gsub(pattern, "")
   end
 
+  # Count-labeling `pluralize(count, singular, plural)` on Ruby-family
+  # targets: nil or false falls back to the runtime's default Rails
+  # inflection rules (`pluralize_word`), while explicit strings (including
+  # `""`, which is truthy in Ruby) pass through unchanged.
+  def self.pluralize_formatted_with(count, singular, plural)
+    singular_lines = count.split("\n").map do |line|
+      line == "1" || (line.start_with?("1.") && line.length > 2 && line.split("0").join("") == "1.")
+    end
+    if singular_lines.include?(true)
+      "#{count} #{singular}"
+    elsif plural.nil? || plural == false
+      "#{count} #{pluralize_word(singular, 2)}"
+    else
+      "#{count} #{plural}"
+    end
+  end
+
   # AS `String#pluralize(count)`: count-aware inflection of the string
   # itself, singular when `count == 1`, else the plural (NOT the
   # count-labeling `pluralize(count, word)` in inflector.rb). Rails'

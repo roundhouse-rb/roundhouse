@@ -2094,6 +2094,16 @@ pub(super) fn emit_send(
             }
             let pattern = emit_expr(ctx, &args[0]);
             let replacement = emit_expr(ctx, &args[1]);
+            // A String pattern is a needle, not a regexp; a backslash in the replacement is a Ruby back-reference
+            // that `strings.ReplaceAll` would write literally.
+            let string_pattern = matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } })
+                || matches!(args[0].ty, Some(crate::ty::Ty::Str));
+            if string_pattern
+                && let ExprNode::Lit { value: Literal::Str { value: repl } } = &*args[1].node
+                && !repl.contains('\\')
+            {
+                return format!("strings.ReplaceAll({recv_s}, {pattern}, {replacement})");
+            }
             let is_string_repl = matches!(
                 &*args[1].node,
                 ExprNode::Lit { value: Literal::Str { .. } }
@@ -3796,6 +3806,8 @@ fn is_known_class_method(name: &str) -> bool {
         // `self_methods` set — without parens, `go vet` flags
         // `self.VerifyAuthenticityToken` as an unused method value.
         | "verify_authenticity_token"
+        // The after callback the same macro appends, inherited the same way.
+        | "verify_same_origin_request"
         // NOTE: do NOT force-parens `performed?` — Base emits it as the
         // `Performed` struct field (trivial ivar reader), so the call
         // site must stay a bare field read (`self.Performed`), not
@@ -4462,8 +4474,40 @@ fn emit_return_at(ctx: &EmitCtx, e: &Expr, out: &mut String, depth: usize) {
             // `nil`. Ruby's implicit-nil tail must not turn into
             // `return nil` against a Go void function.
             if ctx.void_method {
-                if is_nil_lit(e) {
-                    // No-op trailing nil.
+                // Not a statement: Go rejects a bare value (`1`, `x`) where a void method's Ruby tail answers one.
+                if is_nil_lit(e)
+                    || matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::SelfRef)
+                {
+                    return;
+                }
+                // Not dropped nor bare: a local read only here is still declared, and Go rejects `x + 1` as a statement.
+                let computed = match &*e.node {
+                    ExprNode::Send { method, .. } => matches!(
+                        method.as_str(),
+                        "+" | "-" | "*" | "/" | "%" | "**" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "<=>" | "!" | "[]"
+                    ),
+                    ExprNode::BoolOp { .. } | ExprNode::StringInterp { .. } => true,
+                    _ => false,
+                };
+                if let ExprNode::Assign { target: crate::expr::LValue::Var { .. }, .. } = &*e.node {
+                    let v = emit_stmt(ctx, e);
+                    indent(out, depth);
+                    out.push_str(&v);
+                    out.push('\n');
+                    if let ExprNode::Assign { target: crate::expr::LValue::Var { name, id }, .. } = &*e.node
+                        && name.as_str() != "_"
+                    {
+                        let read = Expr::new(e.span, ExprNode::Var { id: *id, name: name.clone() });
+                        let local = emit_expr(ctx, &read);
+                        indent(out, depth);
+                        out.push_str(&format!("_ = {local}\n"));
+                    }
+                    return;
+                }
+                if computed || matches!(&*e.node, ExprNode::Var { .. }) {
+                    let local = emit_expr(ctx, e);
+                    indent(out, depth);
+                    out.push_str(&format!("_ = {local}\n"));
                     return;
                 }
                 let v = emit_stmt(ctx, e);

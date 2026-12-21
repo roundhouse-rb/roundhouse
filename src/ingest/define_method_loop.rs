@@ -91,7 +91,9 @@ impl ConstTable {
             let Some(write) = stmt.as_constant_write_node() else { continue };
             let name = constant_id_str(&write.name()).to_string();
             *written.entry(name.clone()).or_default() += 1;
-            if let Some(entries) = literal_entries(&write.value()) {
+            if let Some(entries) = literal_entries(&write.value())
+                .or_else(|| written_path(&write.value()).and_then(|p| qualified_lookup(&p.join("::"))))
+            {
                 map.insert(name, entries);
             }
         }
@@ -173,7 +175,12 @@ pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::P
     let has = |text: &[u8], needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
     // Only paths a loop reads: the rest of the tree is not parsed twice.
     let mut wanted: HashSet<String> = HashSet::default();
-    for (_, text) in files.iter().filter(|(_, t)| has(t, b"define_method") && has(t, b"::")) {
+    for (_, text) in files.iter().filter(|(_, t)| {
+        has(t, b"::")
+            && (has(t, b"define_method")
+                || (has(t, b".each")
+                    && (has(t, b"belongs_to") || has(t, b"has_many") || has(t, b"has_one") || has(t, b"scope"))))
+    }) {
         let parsed = super::prism::parse_silent(text);
         let mut loops = QualifiedLoops(&mut wanted);
         ruby_prism::Visit::visit(&mut loops, &parsed.node());
@@ -269,6 +276,13 @@ impl<'pr> ruby_prism::Visit<'pr> for QualifiedLoops<'_> {
             self.0.insert(path.join("::"));
         }
         ruby_prism::visit_call_node(self, node);
+    }
+
+    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        if let Some(path) = written_path(&node.value()) {
+            self.0.insert(path.join("::"));
+        }
+        ruby_prism::visit_constant_write_node(self, node);
     }
 }
 
@@ -481,7 +495,7 @@ fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros
             return None;
         }
     }
-    if defines.is_empty() && !macros.iter().any(is_scope) {
+    if defines.is_empty() && !macros.iter().any(|m| is_scope(m) || is_assoc_macro(m)) {
         return None;
     }
     let plan = Plan { constant, entries, key_param, value_param, defines, macros };
@@ -489,6 +503,9 @@ fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros
     let macros_ok = plan.macros.iter().all(|m| {
         if is_scope(m) {
             return scope_ok(m, &plan, &loop_params);
+        }
+        if is_assoc_macro(m) {
+            return assoc_macro_ok(m, &plan, &loop_params);
         }
         let mut check = MacroCheck { loop_params: &loop_params, ok: true };
         ruby_prism::Visit::visit(&mut check, &m.as_node());
@@ -499,6 +516,32 @@ fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros
 
 fn is_scope(call: &CallNode<'_>) -> bool {
     constant_id_str(&call.name()) == "scope"
+}
+
+fn is_assoc_macro(call: &CallNode<'_>) -> bool {
+    matches!(constant_id_str(&call.name()), "belongs_to" | "has_one" | "has_many")
+}
+
+/// `belongs_to :"#{kind}_connector", class_name: "Connector", optional: true`
+/// (and `has_one` / `has_many`): the association name is decided distinctly per
+/// element and all arguments pass `MacroCheck`.
+fn assoc_macro_ok(call: &CallNode<'_>, plan: &Plan<'_>, loop_params: &[&str]) -> bool {
+    let Some(args) = call.arguments() else { return false };
+    let args: Vec<Node<'_>> = args.arguments().iter().collect();
+    let Some(name) = args.first() else { return false };
+    let keys = match &plan.entries {
+        Entries::Array(k) | Entries::Hash(k) => k,
+    };
+    let mut names: Vec<String> = Vec::new();
+    for key in keys {
+        match name_for(name, &plan.key_param, key.text()) {
+            Some(n) if !names.contains(&n) => names.push(n),
+            _ => return false,
+        }
+    }
+    let mut check = MacroCheck { loop_params, ok: true };
+    ruby_prism::Visit::visit(&mut check, &call.as_node());
+    check.ok
 }
 
 /// `scope kind, -> { where(kind: kind) }` (or `"#{kind}_ones"`): a name

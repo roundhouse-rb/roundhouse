@@ -95,11 +95,18 @@ fn a_set_chain_folds_and_a_kept_set_is_synthesized() {
         .unwrap();
     let body = format!("{:?}", go.body);
     assert!(!body.contains("\"set\""), "the chain folds: {body}");
+    // The in-process queue holds a job until its time, so a literal
+    // `wait:` is kept, as `perform_later_with`, not dropped.
+    assert!(body.contains("perform_later_with"), "a literal wait is kept: {body}");
+    // Only `OtherJob`'s kept `set` (a proxy, not a chain) still drops.
+    let dropped: Vec<_> = diags
+        .iter()
+        .filter(|d| d.message.contains("dropped"))
+        .map(|d| app.sources[d.span.file.0 as usize - 1].path.clone())
+        .collect();
     assert!(
-        diags
-            .iter()
-            .any(|d| d.message.contains("dropped under inline")),
-        "dropped set-options must be ledgered: {diags:?}"
+        dropped.iter().all(|p| p.ends_with("app/jobs/other_job.rb")),
+        "a kept wait is not ledgered as dropped: {diags:?}"
     );
     assert!(
         !class("NotifyJob")
@@ -429,5 +436,93 @@ fn a_worker_with_an_unresolved_superclass_is_refused_not_stripped() {
     assert!(
         !worker.methods.iter().any(|m| m.name.as_str() == "perform_async"),
         "no wrapper is generated for a refused worker"
+    );
+}
+
+fn scheduling_app(adapter: Option<&str>) -> roundhouse::App {
+    let mut files = vec![
+        ("app/jobs/application_job.rb", "class ApplicationJob < ActiveJob::Base\nend\n".to_string()),
+        ("app/jobs/notify_job.rb", "class NotifyJob < ApplicationJob\n  def perform(thing)\n    thing\n  end\nend\n".to_string()),
+        ("app/models/caller.rb", "class Caller\n  def go\n    NotifyJob.set(wait: 5).perform_later(1)\n  end\nend\n".to_string()),
+    ];
+    if let Some(a) = adapter {
+        files.push((
+            "config/application.rb",
+            format!("module Blog\n  class Application < Rails::Application\n    config.active_job.queue_adapter = :{a}\n  end\nend\n"),
+        ));
+    }
+    app_from(files.iter().map(|(p, c)| (*p, c.as_str())).collect())
+}
+
+fn go_body(app: &roundhouse::App) -> String {
+    let caller = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Caller").expect("Caller");
+    format!("{:?}", caller.methods.iter().find(|m| m.name.as_str() == "go").unwrap().body)
+}
+
+/// An explicit `:test` adapter keeps the job's time, for the test
+/// adapter to hold it with (`assert_enqueued_with(at:)`); `:inline`,
+/// which has no later, folds it away.
+#[test]
+fn an_explicit_test_adapter_keeps_the_wait() {
+    let mut app = scheduling_app(Some("test"));
+    assert_eq!(app.queue_adapter.as_deref(), Some("test"), "the fixture sets the adapter");
+    roundhouse::lower::job_class_side::apply_job_class_side(&mut app);
+    assert!(go_body(&app).contains("perform_later_with"), "{}", go_body(&app));
+    let mut inline = scheduling_app(Some("inline"));
+    roundhouse::lower::job_class_side::apply_job_class_side(&mut inline);
+    assert!(!go_body(&inline).contains("perform_later_with"), "{}", go_body(&inline));
+}
+
+/// A job's own `self.queue_adapter` decides, over the app's: `:test` on
+/// an `:inline` app keeps the wait, `:inline` on a `:test` app drops it.
+#[test]
+fn a_jobs_own_adapter_decides_the_wait() {
+    let body = |app_adapter: &str, own: &str| {
+        let files = [
+            ("app/jobs/application_job.rb", "class ApplicationJob < ActiveJob::Base\nend\n".to_string()),
+            (
+                "app/jobs/notify_job.rb",
+                format!("class NotifyJob < ApplicationJob\n  self.queue_adapter = :{own}\n  def perform(thing)\n    thing\n  end\nend\n"),
+            ),
+            ("app/models/caller.rb", "class Caller\n  def go\n    NotifyJob.set(wait: 5).perform_later(1)\n  end\nend\n".to_string()),
+            (
+                "config/application.rb",
+                format!("module Blog\n  class Application < Rails::Application\n    config.active_job.queue_adapter = :{app_adapter}\n  end\nend\n"),
+            ),
+        ];
+        let mut app = app_from(files.iter().map(|(p, c)| (*p, c.as_str())).collect());
+        roundhouse::lower::job_class_side::apply_job_class_side(&mut app);
+        go_body(&app)
+    };
+    assert!(body("inline", "test").contains("perform_later_with"), "{}", body("inline", "test"));
+    assert!(!body("test", "inline").contains("perform_later_with"), "{}", body("test", "inline"));
+}
+
+/// On a target whose server drains no queue the job runs inline, at
+/// once, so the kept wait is ledgered as dropped there, and only there.
+#[test]
+fn a_target_with_no_drain_ledgers_the_wait() {
+    let dropped = |drains: bool| {
+        let mut app = scheduling_app(None);
+        roundhouse::lower::job_class_side::apply_job_class_side_for(&mut app, drains)
+            .iter()
+            .any(|d| d.message.contains("no server drains its job queue"))
+    };
+    assert!(dropped(false), "a target with no drain must ledger the wait");
+    assert!(!dropped(true), "the Ruby family holds the job until its time");
+}
+
+/// The recurring-task ledger reads config/recurring.yml alone: an app
+/// with no job class still hears that its `command:` task is not run.
+#[test]
+fn an_app_with_no_jobs_still_ledgers_its_recurring_tasks() {
+    let mut app = app_from(vec![
+        ("app/models/caller.rb", "class Caller\nend\n"),
+        ("config/recurring.yml", "production:\n  clean:\n    command: \"Caller.new\"\n    schedule: every hour\n"),
+    ]);
+    let diags = roundhouse::lower::job_class_side::apply_job_class_side_for(&mut app, true);
+    assert!(
+        diags.iter().any(|d| d.message.contains("recurring task `clean`") && d.message.contains("SolidQueue::RecurringJob")),
+        "{diags:#?}"
     );
 }

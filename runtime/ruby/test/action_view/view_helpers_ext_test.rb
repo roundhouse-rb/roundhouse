@@ -36,12 +36,18 @@ class ViewHelpersExtTest < Minitest::Test
   end
 
   # The plain form. Note the closing ` />`: `hidden_field_tag` goes
-  # through Rails' legacy `tag()` spelling, unlike `image_tag` beside it
-  # in the runtime, which closes `>`. The id is the NAME sanitized —
+  # through Rails' legacy `tag()` spelling, as `image_tag` beside it in
+  # the runtime does. The id is the NAME sanitized —
   # `boost[content]` loses its `]` and its `[` becomes `_`.
   def test_hidden_field_tag_derives_its_id_from_the_name
     assert_equal %(<input type="hidden" name="boost[content]" id="boost_content" value="x" />),
                  ViewHelpers.hidden_field_tag("boost[content]", "x")
+  end
+
+  # `image_tag` closes its `<img>` the same way, the caller's options ahead of `src`. Here, not in
+  # `view_helpers_test.rb`: the Crystal lane that runs that file does not compile `image_tag` yet.
+  def test_image_tag_closes_the_img
+    assert_equal %(<img alt="a" src="https://h/x.png" />), ViewHelpers.image_tag("https://h/x.png", alt: "a")
   end
 
   # A Symbol name is as ordinary as a String one — campfire writes both,
@@ -90,6 +96,72 @@ class ViewHelpersExtTest < Minitest::Test
     assert_equal "tags_foo", ViewHelpers.sanitize_to_id("tags[foo]")
     assert_equal "a-b:c.d", ViewHelpers.sanitize_to_id("a-b:c.d")
     assert_equal "a_b", ViewHelpers.sanitize_to_id("a b")
+    assert_equal "_", ViewHelpers.sanitize_to_id("🍎")
+    assert_equal "caf_", ViewHelpers.sanitize_to_id("café")
+  end
+
+  def test_radio_button_tag_arity_nil_name_and_boolean_truthiness
+    # 3-arg trailing Hash is options; 4-arg with explicit nil treats 3rd arg as truthy checked.
+    assert_equal %(<input type="radio" name="color" id="custom" value="blue">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { id: "custom" })
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" checked="checked">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { id: "custom" }, nil)
+
+    # Nil name omits name attribute while empty string keeps name="".
+    assert_equal %(<input type="radio" id="_blue" value="blue">),
+                 ViewHelpers.radio_button_tag(nil, "blue")
+    assert_equal %(<input type="radio" name="" id="_blue" value="blue">),
+                 ViewHelpers.radio_button_tag("", "blue")
+
+    # String "false" and Symbols :false / :FALSE are truthy in Ruby/Rails; false/nil are falsy.
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" checked="checked">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { checked: "false" })
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" checked="checked">),
+                 ViewHelpers.radio_button_tag(:color, "blue", :false)
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" checked="checked">),
+                 ViewHelpers.radio_button_tag(:color, "blue", :FALSE)
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" checked="checked">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { checked: :false })
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { checked: false })
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { :disabled => true, "disabled" => false })
+    assert_equal %(<input type="radio" name="color" id="color_blue" value="blue" x_y="v">),
+                 ViewHelpers.radio_button_tag(:color, "blue", { " " => "v", "x\"y" => "v" })
+  end
+
+  def test_options_for_select_pairs_selection_and_escaping
+    html = ViewHelpers.options_for_select([["Editor & <Admin>", "editor"], ["Reader", "reader"]], "reader")
+    assert_equal %(<option value="editor">Editor &amp; &lt;Admin&gt;</option>\n<option selected="selected" value="reader">Reader</option>), html.to_s
+  end
+
+  def test_options_for_select_scalars_disabled_and_string_escaping
+    assert_equal %(&lt;script&gt;alert(1)&lt;/script&gt;), ViewHelpers.options_for_select("<script>alert(1)</script>").to_s
+    html = ViewHelpers.options_for_select(["a", "b"], selected: "a", disabled: "b")
+    assert_equal %(<option selected="selected" value="a">a</option>\n<option disabled="disabled" value="b">b</option>), html.to_s
+  end
+
+  def test_select_tag_renders_select_with_options_prompt_blank_and_multiple
+    opts = ViewHelpers.options_for_select([["Editor", "editor"], ["Reader", "reader"]], "editor")
+    assert_equal %(<select name="degree" id="db-degree"><option selected="selected" value="editor">Editor</option>\n<option value="reader">Reader</option></select>),
+                 ViewHelpers.select_tag("degree", opts, id: "db-degree").to_s
+    assert_raises(NoMethodError) { opts << "</select><script>alert(1)</script>" }
+    assert_equal %(<select name="x" id="x">&lt;option selected=&quot;selected&quot; value=&quot;editor&quot;&gt;Editor&lt;/option&gt;\n&lt;option value=&quot;reader&quot;&gt;Reader&lt;/option&gt;&lt;script&gt;alert(1)&lt;/script&gt;</select>),
+                 ViewHelpers.select_tag("x", opts + "<script>alert(1)</script>").to_s
+    assert_equal %(<select name="degree" id="db-degree"><option selected="selected" value="editor">Editor</option>\n<option value="reader">Reader</option></select>),
+                 ViewHelpers.select_tag_html("degree", opts, id: "db-degree").to_s
+    assert_equal %(<select name="x" id="x">&lt;b&gt;</select>),
+                 ViewHelpers.select_tag("x", ViewHelpers.options_for_select("<b>")).to_s
+    assert_equal %(<select name="x" id="x">&lt;/select&gt;&lt;script&gt;alert(1)&lt;/script&gt;</select>),
+                 ViewHelpers.select_tag("x", "</select><script>alert(1)</script>").to_s
+    assert_equal %(<select name="role" id="role"><option value="">Choose</option><option value="" label=" "></option></select>),
+                 ViewHelpers.select_tag("role", nil, prompt: "Choose", include_blank: true).to_s
+    assert_equal %(<select name="tags[]" id="tags" multiple="multiple"></select>),
+                 ViewHelpers.select_tag("tags", nil, multiple: true).to_s
+    assert_equal %(<select name="tags" id="tags"></select>),
+                 ViewHelpers.select_tag("tags", nil, { :multiple => true, "multiple" => false }).to_s
+    assert_equal %(<select name="tags" id="tags"></select>),
+                 ViewHelpers.select_tag("tags", { :multiple => true, "multiple" => false }).to_s
   end
   # `capture` answers the block's own value — Rails' `buffer.presence ||
   # value`, and the only half an emitted block can reach (a `concat`

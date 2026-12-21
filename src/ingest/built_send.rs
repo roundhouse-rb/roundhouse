@@ -264,19 +264,19 @@ fn built(name: &Expr) -> Option<(String, Expr, String)> {
 pub(super) fn devirtualize_param_sends(app: &mut App) {
     let mut passed: crate::det::HashMap<(Symbol, usize), Option<std::collections::BTreeSet<String>>> = crate::det::HashMap::default();
     let mut walk = |e: &Expr| collect_passed(e, &mut passed);
-    for lc in &app.library_classes {
-        for m in &lc.methods {
-            walk(&m.body);
-        }
+    crate::lower::for_each_hook_body_ref(app, &mut walk);
+    for view in &app.views {
+        walk(&view.body);
     }
-    for model in &app.models {
-        for m in model.methods() {
-            walk(&m.body);
+    for tm in &app.test_modules {
+        if let Some(setup) = &tm.setup {
+            walk(setup);
         }
-    }
-    for c in &app.controllers {
-        for a in c.actions() {
-            walk(&a.body);
+        for t in &tm.tests {
+            walk(&t.body);
+        }
+        for h in &tm.helpers {
+            walk(&h.body);
         }
     }
     let rewrite_def = |m: &mut crate::dialect::MethodDef| {

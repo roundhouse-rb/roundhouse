@@ -103,4 +103,13 @@ class ProbesController < ApplicationController
       format.any(:json, :turbo_stream) { render plain: "multi" }
     end
   end
+
+  # a conditional arm registration
+  def cond_arm
+    @who = "cond_arm"
+    respond_to do |format|
+      format.html { render html: "h" }
+      format.json { render json: { a: 1 } } if params[:j]
+    end
+  end
 end

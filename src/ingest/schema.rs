@@ -2892,6 +2892,17 @@ fn reference_definition(
 ) -> IngestResult<(Vec<Column>, Vec<Index>)> {
     let truthy = |n: &Node<'_>| n.as_nil_node().is_none() && bool_value(n) != Some(false);
     let name = id.name.as_str().to_string();
+    // Not folded as an integer reference: Rails stores `type: :uuid` (or `:string`) as that type, which the Reference
+    // column cannot carry, so its foreign key would not hold the target's key.
+    if let Some(ty) = foreign_key_option(options, "type") {
+        let written = String::from_utf8_lossy(ty.location().as_slice()).to_string();
+        if !matches!(name_value(&ty).as_deref(), Some("integer" | "bigint")) {
+            return Err(IngestError::Unsupported {
+                file: file.into(),
+                message: format!("the `{name}` reference's `type: {written}` is not supported: its `{name}_id` would be folded as an integer"),
+            });
+        }
+    }
     let polymorphic_option = foreign_key_option(options, "polymorphic");
     let polymorphic = polymorphic_option.as_ref().is_some_and(|n| truthy(n));
     let id_name = format!("{name}_id");
@@ -3667,6 +3678,7 @@ pub fn record_migration(source: &[u8], file: &str, fold: &mut MigrationFold) -> 
         }
     }
     let Some(body) = change_body.or(up_body) else { return migration };
+    let surveyed = super::survey::recorded().len();
     let gap = |m: &mut Migration, why: String| {
         if m.not_renderable.is_none() {
             m.not_renderable = Some(why);
@@ -3789,6 +3801,11 @@ pub fn record_migration(source: &[u8], file: &str, fold: &mut MigrationFold) -> 
                 });
             }
         }
+    }
+    // Not runnable when survey mode kept going past part of it (a refused SQL default): the steps would build a
+    // schema other than the source's.
+    if super::survey::recorded().len() > surveyed {
+        gap(&mut migration, "survey mode dropped part of its effect".into());
     }
     migration
 }
@@ -4064,6 +4081,19 @@ mod tests {
             .iter()
             .find(|c| c.name.as_str() == name)
             .unwrap_or_else(|| panic!("{table}.{name}"))
+    }
+
+    /// `type: :uuid` on a reference is refused, not folded as an integer `account_id`; `type: :bigint` folds as before.
+    #[test]
+    fn a_reference_of_another_type_is_refused() {
+        let mut schema = fold(&[CREATE_POSTS]);
+        for (i, (ty, refused)) in [(":uuid", true), (":string", true), ("\"uuid\"", true), (":bigint", false), (":'integer'", false), ("'bigint'", false)].into_iter().enumerate() {
+            let src = format!(
+                "class AddAccount < ActiveRecord::Migration[8.1]\n  def change\n    add_reference :posts, :account{i}, type: {ty}\n  end\nend\n"
+            );
+            let got = ingest_migration(src.as_bytes(), "9_migration.rb", &mut schema);
+            assert_eq!(got.is_err(), refused, "{ty}: {got:?}");
+        }
     }
 
     const CREATE_POSTS: &str = r#"
@@ -5200,6 +5230,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(col_names(&schema, "articles"), ["id", "title", "created_at"]);
+    }
+
+    /// A migration whose SQL default survey mode dropped is not runnable: its steps would build a different schema.
+    #[test]
+    fn survey_marks_a_migration_it_dropped_part_of_not_renderable() {
+        let source = "class CreateItems < ActiveRecord::Migration[8.1]\n  def change\n    create_table :record_items do |t|\n      t.string :token, default: -> { \"random()\" }, null: false\n    end\n  end\nend\n";
+        crate::ingest::survey::activate();
+        let mut fold = MigrationFold::default();
+        let migration = record_migration(source.as_bytes(), "20261101000000_create_items.rb", &mut fold);
+        let gaps = crate::ingest::survey::drain();
+        assert!(!gaps.is_empty(), "the default is a recorded gap");
+        assert!(migration.not_renderable.is_some(), "{:?}", migration.steps);
     }
 
     /// Strict ingest refuses a SQL default it cannot carry. Survey records

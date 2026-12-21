@@ -234,6 +234,20 @@ fn a_configure_block_runs_as_written_for_the_setting_it_assigns() {
 }
 
 #[test]
+fn a_configure_block_does_not_see_a_sibling_block_s_locals() {
+    // Each configure block is a block of its own: `delivery` of the first is not defined in the second.
+    let run = app()
+        .edit(
+            "config/environments/production.rb",
+            "  config.action_mailer.delivery_method = :smtp\n",
+            "end\n\nRails.application.configure do\n  delivery = :smtp\nend\n\nRails.application.configure do\n  config.action_mailer.delivery_method = defined?(delivery) ? delivery : :test\n",
+        )
+        .run_ruby_env(COLLECTS, &[("RAILS_ENV", "production"), ("SMTP_SINK_PORT", "1")]);
+    run.assert_passes();
+    assert!(run.stdout.contains("collected"), "{}", run.stdout);
+}
+
+#[test]
 fn each_config_file_keeps_its_own_locals_and_a_body_reads_the_setting_it_builds() {
     // `defined?(delivery)` in production.rb does not see application.rb's local, as Rails loads each file in a scope
     // of its own; a read of the setting being built answers what was assigned so far.
@@ -288,4 +302,162 @@ fn an_initializer_conditioned_on_a_mailer_setting_runs_at_boot() {
         .run_ruby_env(COLLECTS, &[("RAILS_ENV", "production"), ("SMTP_SINK_PORT", "1")]);
     run.assert_passes();
     assert!(run.stdout.contains("collected"), "{}", run.stdout);
+}
+
+#[test]
+fn a_message_id_list_through_headers_folds_and_a_quoted_bare_id_stays_as_written() {
+    let run = super::action_mailer_smtp_app::file_app()
+        .write(
+            "app/mailers/ref_mailer.rb",
+            "class RefMailer < ApplicationMailer\n  default from: \"bot@blog.example\"\n\n  def reply\n    headers(\"References\" => [\"<a1@blog.example>\", \"b2@blog.example\"])\n    headers[\"In-Reply-To\"] = \"\\\"a b\\\"@blog.example\"\n    mail(to: \"ann@blog.example\", subject: \"s\", body: \"x\")\n  end\nend\n",
+        )
+        .run_ruby_env(
+            "require \"fileutils\"\nFileUtils.rm_rf(\"tmp/mails\")\nRefMailer.reply.deliver_now\nprint File.read(\"tmp/mails/ann@blog.example\")\n",
+            &[("RAILS_ENV", "production")],
+        );
+    run.assert_passes();
+    let message: String =
+        run.stdout.split_inclusive("\r\n").filter(|l| !l.starts_with("Date: ") && !l.starts_with("Message-ID: ")).collect();
+    // What Rails 8.1.4.1 (Mail 2.9.1) writes for the same mailer: Mail does not read `"a b"@x` as an id.
+    assert_eq!(
+        message,
+        "From: bot@blog.example\r\nTo: ann@blog.example\r\nIn-Reply-To: \"a b\"@blog.example\r\nReferences: <a1@blog.example>\r\n <b2@blog.example>\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain;\r\n charset=UTF-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\nx\r\n\r\n"
+    );
+}
+
+#[test]
+fn quotes_inside_a_comment_leave_the_id_bracketed() {
+    let run = super::action_mailer_smtp_app::file_app()
+        .write(
+            "app/mailers/ref_mailer.rb",
+            "class RefMailer < ApplicationMailer\n  default from: \"bot@blog.example\"\n\n  def reply\n    headers[\"In-Reply-To\"] = 'c3@blog.example (\"parent\")'\n    mail(to: \"ann@blog.example\", subject: \"s\", body: \"x\")\n  end\nend\n",
+        )
+        .run_ruby_env(
+            "require \"fileutils\"\nFileUtils.rm_rf(\"tmp/mails\")\nRefMailer.reply.deliver_now\nprint File.read(\"tmp/mails/ann@blog.example\")\n",
+            &[("RAILS_ENV", "production")],
+        );
+    run.assert_passes();
+    // Mail 2.9.1 drops the comment and brackets the id.
+    assert!(run.stdout.contains("In-Reply-To: <c3@blog.example>\r\n"), "{}", run.stdout);
+}
+
+/// `mail(delivery_method_options:)` goes over the class's settings for that mail, as Rails' `wrap_delivery_behavior!`
+/// merges them: the environment's port is a dead one, the mail's own reaches the sink, and the domain stays the class's.
+#[test]
+fn a_mail_s_own_delivery_options_go_over_the_class_settings() {
+    let dir = super::scratch::dir("roundhouse-smtp-sink-options");
+    let (port, out, mut sink) = start_sink(&dir);
+    let port = port.to_string();
+    let run = app()
+        .edit("app/mailers/notice_mailer.rb", "body: \"Bonjour\\nle monde\")", "body: \"Bonjour\\nle monde\", delivery_method_options: { port: Integer(ENV.fetch(\"SMTP_SINK_PORT\")) })")
+        .edit("config/environments/production.rb", "port: Integer(ENV.fetch(\"SMTP_SINK_PORT\"))", "port: 1")
+        .run_ruby_env(SCRIPT, &[("RAILS_ENV", "production"), ("SMTP_SINK_PORT", &port)]);
+    for _ in 0..100 {
+        if sink.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = sink.kill();
+    run.assert_passes();
+    let (commands, message) = read_session(&out);
+    assert_eq!(commands, RAILS_COMMANDS);
+    assert_eq!(message, RAILS_MESSAGE);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A mail's own `delivery_method: :file` writes it where the environment collects, and a mailer's
+/// `self.perform_deliveries = false` turns delivery off for every mailer, as Rails' `cattr_accessor` does
+/// (ActionMailer 8.1.4.1 answers 0 deliveries for both mails).
+#[test]
+fn a_mail_s_own_delivery_method_and_an_instance_perform_deliveries() {
+    let run = super::emit_and_run::real_blog()
+        .write(
+            "app/mailers/file_mailer.rb",
+            "class FileMailer < ApplicationMailer\n  def note\n    mail(from: \"bot@blog.example\", to: \"filed@blog.example\", subject: \"s\", body: \"x\", delivery_method: :file)\n  end\n\n  def located\n    options = { location: \"tmp/custom\" }\n    built = mail(from: \"bot@blog.example\", to: \"located@blog.example\", subject: \"s\", body: \"x\", delivery_method: :file, delivery_method_options: options)\n    options[:location] = \"tmp/elsewhere\"\n    built\n  end\nend\n",
+        )
+        .write(
+            "app/mailers/quiet_mailer.rb",
+            "class QuietMailer < ApplicationMailer\n  before_action :quiet\n\n  def note\n    mail(from: \"bot@blog.example\", to: \"quiet@blog.example\", subject: \"s\", body: \"x\")\n  end\n\n  private\n\n  def quiet\n    self.perform_deliveries = false\n  end\nend\n",
+        )
+        .run_ruby_env(
+            "require \"fileutils\"\nFileUtils.rm_rf(\"tmp/mails\")\nFileMailer.note.deliver_now\nputs \"filed #{File.exist?(\"tmp/mails/filed@blog.example\")} #{ActionMailer::Base.deliveries.size}\"\nFileUtils.rm_rf(\"tmp/custom\")\nFileMailer.located.deliver_now\nputs \"located #{File.exist?(\"tmp/custom/located@blog.example\")} #{File.exist?(\"tmp/elsewhere\")}\"\nQuietMailer.note.deliver_now\nFileMailer.note.deliver_now\nputs \"quiet #{ActionMailer::Base.deliveries.size} #{ActionMailer::Base.perform_deliveries}\"\n",
+            &[("RAILS_ENV", "test")],
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("filed true 0"), "{}", run.stdout);
+    assert!(run.stdout.contains("quiet 0 false"), "{}", run.stdout);
+    assert!(run.stdout.contains("located true false"), "{}", run.stdout);
+}
+
+/// [`delivery_class_app`](super::action_mailer_smtp_app::delivery_class_app): a concern chooses the app's delivery
+/// class and changes the settings in place, as Rails does.
+#[test]
+fn a_concern_chooses_the_app_s_delivery_class_and_changes_the_settings_in_place() {
+    let run = super::action_mailer_smtp_app::delivery_class_app().run_ruby_env("MailProbe.run\n", &[("RAILS_ENV", "test")]);
+    run.assert_passes();
+    for line in super::action_mailer_smtp_app::DELIVERY_CLASS_LINES {
+        assert!(run.stdout.contains(&format!("{line}\n")), "{line}\n{}", run.stdout);
+    }
+}
+
+
+/// A nil choice reads the mail's delivery, as Mail's `delivery_method(nil, …)` does, so the mail goes out by the
+/// configured `:file` method; an app's own `delivery_method` on another receiver is its own method, left as written.
+#[test]
+fn a_nil_delivery_choice_reads_the_mail_s_delivery_and_another_receiver_keeps_its_method() {
+    let run = super::action_mailer_smtp_app::delivery_class_app()
+        .edit(
+            "app/mailers/concerns/deliverable.rb",
+            "      klass = params[:via] == \"event\" ? DeliveryMethods::Event : DeliveryMethods::Api\n      message.delivery_method(klass, { tag: params[:via] })\n",
+            "      message.delivery_method(params[:via] == \"api\" ? DeliveryMethods::Api : nil, { tag: params[:via] })\n      Router.new.delivery_method(DeliveryMethods::Event)\n",
+        )
+        .edit(
+            "app/mailers/note_mailer.rb",
+            "  def skipped\n    nil\n  end\n",
+            "  def skipped\n    nil\n  end\n\n  def rerouted\n    m = mail(from: \"from@example.com\", to: \"d@example.com\", subject: \"Rerouted\", body: \"w\")\n    m = Router.new\n    m.delivery_method(DeliveryMethods::Api)\n  end\n\n  def aliased\n    m = mail(from: \"from@example.com\", to: \"c@example.com\", subject: \"Aliased\", body: \"z\")\n    held = m\n    held.delivery_method(DeliveryMethods::Event, { tag: \"aliased\" })\n  end\n\n  def direct\n    mail(from: \"from@example.com\", to: \"b@example.com\", subject: \"Direct\", body: \"y\").delivery_method(DeliveryMethods::Event, { tag: \"direct\" })\n  end\n",
+        )
+        .write("app/models/router.rb", "class Router\n  def delivery_method(kind)\n    puts \"router #{kind.name}\"\n  end\nend\n")
+        .write(
+            "app/models/mail_probe.rb",
+            "require \"fileutils\"\n\nclass MailProbe\n  def self.run\n    ActionMailer::Base.delivery_method = :file\n    FileUtils.rm_rf(\"tmp/mails\")\n    NoteMailer.with(via: \"none\", loud: true).note.deliver_now\n    puts \"filed #{File.exist?(\"tmp/mails/a@example.com\")}\"\n    NoteMailer.with(via: \"api\", loud: true).note.deliver_now\n    NoteMailer.with(loud: true).direct.deliver_now\n    NoteMailer.with(loud: true).aliased.deliver_now\n    NoteMailer.with(loud: true).rerouted.deliver_now\n  end\nend\n",
+        )
+        .run_ruby_env("MailProbe.run\n", &[("RAILS_ENV", "test")]);
+    run.assert_passes();
+    for line in ["router DeliveryMethods::Event", "filed true", "api a@example.com Hi api api true from@example.com", "event b@example.com direct y", "event c@example.com aliased z", "router DeliveryMethods::Api"] {
+        assert!(run.stdout.contains(&format!("{line}\n")), "{line}\n{}", run.stdout);
+    }
+}
+
+
+/// A concern's `included do` callbacks run where the mailer includes it: after the callbacks declared above the
+/// `include`, before those below it, and `include A, B` runs B's hook first, as ActionMailer 8.1.4.1 runs them.
+#[test]
+fn a_concern_s_callbacks_run_at_its_include() {
+    let run = super::emit_and_run::real_blog()
+        .write("app/mailers/concerns/tracing.rb", "module Tracing\n  extend ActiveSupport::Concern\n\n  included do\n    before_action :traced\n  end\n\n  def traced\n    puts \"traced #{@who}\"\n  end\nend\n")
+        .write("app/mailers/concerns/marking.rb", "module Marking\n  extend ActiveSupport::Concern\n\n  included do\n    before_action :marked\n  end\n\n  def marked\n    puts \"marked\"\n  end\nend\n")
+        .write(
+            "app/mailers/order_mailer.rb",
+            "class OrderMailer < ApplicationMailer\n  before_action :own\n  include Tracing, Marking\n  before_action :late\n\n  def own\n    @who = \"own\"\n    puts \"own\"\n  end\n\n  def late\n    puts \"late\"\n  end\n\n  def note\n    mail(to: \"a@example.com\", subject: \"Hi\", body: \"x\")\n  end\nend\n",
+        )
+        .run_ruby_env("OrderMailer.note.message\n", &[("RAILS_ENV", "test")]);
+    run.assert_passes();
+    assert!(run.stdout.contains("own\nmarked\ntraced own\nlate\n"), "{}", run.stdout);
+}
+
+
+/// Attachments as Mail 2.9.1 writes them: a type from the filename's extension (base64 for a binary one, 7bit when a
+/// text one can be), a Hash's `mime_type:`, a quoted filename, Mail's part order, and a multipart/alternative body
+/// inside the multipart/mixed. Each file is the one Rails 8.1.4.1 writes.
+#[test]
+fn attachments_are_written_as_mail_writes_them() {
+    let run = super::action_mailer_smtp_app::attachment_app().run_ruby_env("AttachmentProbe.run\n", &[("RAILS_ENV", "production")]);
+    run.assert_passes();
+    assert!(run.stdout.contains(super::action_mailer_smtp_app::ATTACHMENT_LINE), "{}", run.stdout);
+    let files = super::action_mailer_smtp_app::attachment_files(&run.stdout);
+    for (name, want) in super::action_mailer_smtp_app::ATTACHMENT_FILES {
+        let got = files.iter().find(|(n, _)| n == name).map(|(_, t)| t.as_str()).unwrap_or_else(|| panic!("{name}: no file\n{}", run.stdout));
+        assert_eq!(got, want, "{name}");
+    }
 }

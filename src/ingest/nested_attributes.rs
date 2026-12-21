@@ -42,6 +42,10 @@ use crate::ident::Symbol;
 struct Options {
     allow_destroy: bool,
     reject_if: Option<RejectIf>,
+    /// `update_only: true`, which Rails reads for a one-to-one association only.
+    update_only: bool,
+    /// `limit:`: an Integer, a method's name, or an expression the class body evaluates.
+    limit: Option<Expr>,
 }
 
 /// `reject_if:` (Rails 8.1.4): `:all_blank` skips an entry whose values,
@@ -78,6 +82,25 @@ fn declaration(expr: &Expr) -> Option<(Vec<Symbol>, Options)> {
                     let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node else { return None };
                     match (key.as_str(), &*value.node) {
                         ("allow_destroy", ExprNode::Lit { value: Literal::Bool { value } }) => options.allow_destroy = *value,
+                        ("update_only", ExprNode::Lit { value: Literal::Bool { value } }) => options.update_only = *value,
+                        // Rails calls a Symbol's method on the record; a Proc it calls bare, which here would see the
+                        // record as `self`, so it stays reported.
+                        ("limit", ExprNode::Lit { value: Literal::Sym { value: sym } }) => {
+                            options.limit = Some(Expr::new(value.span, ExprNode::Send {
+                                recv: None,
+                                method: sym.clone(),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            }));
+                        }
+                        ("limit", ExprNode::Lit { value: Literal::Int { .. } }) => options.limit = Some(value.clone()),
+                        // Only a call that answers an Integer: a constant may hold a Symbol, which Rails would send.
+                        ("limit", ExprNode::Send { recv: Some(_), method, args, block: None, .. })
+                            if args.is_empty() && matches!(method.as_str(), "size" | "length" | "count") && !reads_implicit_self(value) =>
+                        {
+                            options.limit = Some(value.clone())
+                        }
                         ("reject_if", ExprNode::Lit { value: Literal::Sym { value } }) => {
                             options.reject_if = Some(if value.as_str() == "all_blank" {
                                 RejectIf::AllBlank
@@ -100,9 +123,9 @@ fn declaration(expr: &Expr) -> Option<(Vec<Symbol>, Options)> {
     (!names.is_empty()).then_some((names, options))
 }
 
-/// Whether `e` calls a method without a receiver or reads `self`.
+/// Whether `e` calls a method without a receiver, or reads `self` or an instance variable (the class body's, moved into an instance method).
 fn reads_implicit_self(e: &Expr) -> bool {
-    if matches!(&*e.node, ExprNode::SelfRef | ExprNode::Send { recv: None, .. }) {
+    if matches!(&*e.node, ExprNode::SelfRef | ExprNode::Ivar { .. } | ExprNode::Send { recv: None, .. }) {
         return true;
     }
     let mut found = false;
@@ -151,6 +174,8 @@ struct Target {
     /// has_one: what an entry without an `id` does to the record already
     /// there, by the association's `dependent:`.
     replace: Replace,
+    /// A collection's `limit:` (Rails checks it in the collection writer only).
+    limit: Option<Expr>,
 }
 
 /// Rails' has_one replacement (`HasOneAssociation#remove_target!`).
@@ -165,14 +190,21 @@ enum Replace {
     Nullify,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 enum Kind {
     HasMany,
     HasOne,
     BelongsTo,
 }
 
-fn targets(model: &Model, names: &[Symbol], options: &Options, models: &[Model], sources: &[crate::span::SourceFile]) -> Option<Vec<Target>> {
+fn targets(
+    model: &Model,
+    names: &[Symbol],
+    options: &Options,
+    models: &[Model],
+    sti_bases: &crate::det::HashMap<String, String>,
+    sources: &[crate::span::SourceFile],
+) -> Option<Vec<Target>> {
     // A Symbol `reject_if:` names one of the model's own instance
     // methods; one it doesn't define (inherited, or from a concern not
     // spliced in) keeps the declaration a reported gap.
@@ -209,9 +241,18 @@ fn targets(model: &Model, names: &[Symbol], options: &Options, models: &[Model],
                 }
                 _ => return None,
             };
+            // `update_only:` changes a one-to-one writer (it updates the record there whatever the id), which the
+            // generated source does not do; a collection's writer never reads it.
+            if options.update_only && kind != Kind::HasMany {
+                return None;
+            }
             // The target is one of the app's models (its constructor and
             // `save!` are the ones the generated source calls).
-            let target_model = models.iter().find(|m| &m.name == class)?;
+            // An STI subclass (a library class under a model) is built as itself, keyed and inversed as its base.
+            let target_model = models.iter().find(|m| &m.name == class).or_else(|| {
+                let base = sti_bases.get(class.0.as_str())?;
+                models.iter().find(|m| m.name.0.as_str() == base)
+            })?;
             // A model keyed by another column (`self.primary_key = …`) too.
             let custom_key = |m: &Model| m.primary_key.as_ref().is_some_and(|k| k.as_str() != "id");
             if custom_key(model) || custom_key(target_model) {
@@ -268,6 +309,7 @@ fn targets(model: &Model, names: &[Symbol], options: &Options, models: &[Model],
                 owner: model.name.0.as_str().to_string(),
                 polymorphic_type,
                 replace,
+                limit: if kind == Kind::HasMany { options.limit.clone() } else { None },
             })
         })
         .collect()
@@ -332,7 +374,7 @@ pub(crate) fn autosave_source(name: &str, class: &str, human: &str, skip_inverse
 /// has_many/has_one ones after it, with their foreign key, belongs_to
 /// ones before it, the parent carrying the id.
 fn source(target: &Target) -> String {
-    let Target { name, class, foreign_key, kind, inverse, allow_destroy, owner, reject_if, polymorphic_type, replace } = target;
+    let Target { name, class, foreign_key, kind, inverse, allow_destroy, owner, reject_if, polymorphic_type, replace, limit } = target;
     let ivar = format!("@__nested_{name}");
     let doomed = format!("@__nested_{name}_destroy");
     let replaced = format!("@__nested_{name}_replaced");
@@ -377,9 +419,15 @@ fn source(target: &Target) -> String {
     } else {
         String::new()
     };
+    // Rails' `check_record_limit!`, ahead of any entry.
+    let limit_check = if limit.is_some() {
+        format!("    limit = __nested_{name}_limit\n    raise ActiveRecord::NestedAttributes::TooManyRecords, \"Maximum #{{limit}} records are allowed. Got #{{entries.size}} records instead.\" if limit && entries.size > limit\n")
+    } else {
+        String::new()
+    };
     let writer = if *kind == Kind::HasMany {
         format!(
-            "  def {name}_attributes=(attributes)\n    {ivar} = [] if {ivar}.nil?\n    {doomed} = [] if {doomed}.nil?\n    entries = attributes.is_a?(Hash) ? attributes.values : attributes\n    entries.each do |entry|\n      {decode}      if id.nil? || id.to_s.empty?\n{skip_inner}        unless destroy\n          child = {class}.new(attrs)\n          child.{foreign_key} = self.id unless new_record?\n          {ivar} << child\n        end\n      else\n        existing = nil\n        {name}.each {{ |record| existing = record if record.id.to_s == id.to_s }}\n        {not_found} if existing.nil?\n{skip_inner}        if destroy\n          {doomed} << existing\n        else\n          attrs.each {{ |key, value| existing[key] = value }}\n          {ivar} << existing\n        end\n      end\n    end\n  end\n\n"
+            "  def {name}_attributes=(attributes)\n    {ivar} = [] if {ivar}.nil?\n    {doomed} = [] if {doomed}.nil?\n    entries = attributes.is_a?(Hash) ? attributes.values : attributes\n{limit_check}    entries.each do |entry|\n      {decode}      if id.nil? || id.to_s.empty?\n{skip_inner}        unless destroy\n          child = {class}.new(attrs)\n          child.{foreign_key} = self.id unless new_record?\n          {ivar} << child\n        end\n      else\n        existing = nil\n        {name}.each {{ |record| existing = record if record.id.to_s == id.to_s }}\n        {not_found} if existing.nil?\n{skip_inner}        if destroy\n          {doomed} << existing\n        else\n          attrs.each {{ |key, value| existing[key] = value }}\n          {ivar} << existing\n        end\n      end\n    end\n  end\n\n"
         )
     } else {
         // has_one: the record already there is replaced by the one built.
@@ -460,7 +508,9 @@ fn source(target: &Target) -> String {
     } else {
         String::new()
     };
-    writer + &reject_method + &validate + &save
+    // The declaration's limit replaces this placeholder's body once ingested (`expand`).
+    let limit_method = if limit.is_some() { format!("  def __nested_{name}_limit\n    0\n  end\n\n") } else { String::new() };
+    writer + &reject_method + &limit_method + &validate + &save
 }
 
 /// Expand every reproducible declaration into model source, in place.
@@ -469,6 +519,7 @@ fn source(target: &Target) -> String {
 /// `included do` declaration has been spliced into its includers.
 pub(crate) fn expand(app: &mut App) {
     let snapshot: Vec<Model> = app.models.clone();
+    let sti_bases = sti_bases(app);
     for model in &mut app.models {
         // Each declaration's generated items, keyed by its index: they take
         // its place, as Rails adds the validation and save callbacks where
@@ -478,13 +529,24 @@ pub(crate) fn expand(app: &mut App) {
         for (index, item) in model.body.iter().enumerate() {
             let ModelBodyItem::Unknown { expr, .. } = item else { continue };
             let Some((names, options)) = declaration(expr) else { continue };
-            let Some(targets) = targets(model, &names, &options, &snapshot, &app.sources) else { continue };
+            let Some(targets) = targets(model, &names, &options, &snapshot, &sti_bases, &app.sources) else { continue };
             let src = format!(
                 "class {}\n{}end\n",
                 model.name.0.as_str().replace("::", "__"),
                 targets.iter().map(source).collect::<String>()
             );
             let Some(mut items) = ingest_source(&src, &model.name) else { continue };
+            for target in &targets {
+                let Some(limit) = &target.limit else { continue };
+                let method_name = format!("__nested_{}_limit", target.name);
+                for item in &mut items {
+                    if let ModelBodyItem::Method { method, .. } = item
+                        && method.name.as_str() == method_name
+                    {
+                        method.body = limit.clone();
+                    }
+                }
+            }
             for target in &targets {
                 let Some(RejectIf::Lambda(param, body)) = &target.reject_if else { continue };
                 let method_name = format!("__nested_{}_reject", target.name);
@@ -511,11 +573,41 @@ pub(crate) fn expand(app: &mut App) {
     }
 }
 
-/// `has_many :x, autosave: true` without `accepts_nested_attributes_for`
-/// (which already generates it): the same validation and save of the
-/// loaded children the app changed, after the declaration.
+/// Each library class whose ancestry reaches a model, to that model: an STI subclass and its base.
+fn sti_bases(app: &App) -> crate::det::HashMap<String, String> {
+    let models: crate::det::HashSet<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
+    let parents: crate::det::HashMap<&str, &str> = app
+        .library_classes
+        .iter()
+        .filter(|c| !c.is_module)
+        .filter_map(|c| c.parent.as_ref().map(|p| (c.name.0.as_str(), p.0.as_str())))
+        .collect();
+    let mut out = crate::det::HashMap::default();
+    for (&class, _) in &parents {
+        let mut current = class;
+        let mut steps = 0;
+        while let Some(&parent) = parents.get(current) {
+            if models.contains(parent) {
+                out.insert(class.to_string(), parent.to_string());
+                break;
+            }
+            current = parent;
+            steps += 1;
+            if steps > 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// `has_many :x, autosave: true` (without `accepts_nested_attributes_for`,
+/// which already generates it) and `belongs_to :x, autosave: true`: the
+/// same validation and save of the loaded target the app changed, after
+/// the declaration.
 pub(crate) fn expand_autosave(app: &mut App) {
     let sources = app.sources.clone();
+    let snapshot: Vec<Model> = app.models.clone();
     for model in &mut app.models {
         let body = std::mem::take(&mut model.body);
         let defined: Vec<String> = body
@@ -538,6 +630,27 @@ pub(crate) fn expand_autosave(app: &mut App) {
                     );
                     ingest_source(&src, &model.name)
                 }
+                ModelBodyItem::Association {
+                    assoc: crate::dialect::Association::BelongsTo { name, target, foreign_key, primary_key, polymorphic: false, .. },
+                    ..
+                } if !defined.iter().any(|d| *d == format!("__autosave_{}_save", name.as_str()))
+                    && declares_autosave(&sources, item.span()) =>
+                {
+                    let skip_validate = declared_option(&sources, item.span(), "validate") == Some(false);
+                    let assoc_pk = crate::lower::scope_chain::association_primary_key(&snapshot, target, primary_key.as_ref());
+                    let src = format!(
+                        "class {}\n{}end\n",
+                        model.name.0.as_str().replace("::", "__"),
+                        belongs_to_autosave_source(
+                            name.as_str(),
+                            foreign_key.as_str(),
+                            assoc_pk.as_str(),
+                            &humanize(name.as_str()),
+                            skip_validate,
+                        )
+                    );
+                    ingest_source(&src, &model.name)
+                }
                 _ => None,
             };
             model.body.push(item);
@@ -546,6 +659,25 @@ pub(crate) fn expand_autosave(app: &mut App) {
             }
         }
     }
+}
+
+/// The autosave half of a `belongs_to ..., autosave: true`: a loaded
+/// parent that is new or changed is validated with the owner (unless
+/// `validate: false`) and saved before the owner so the owner carries
+/// its configured association key.
+fn belongs_to_autosave_source(name: &str, foreign_key: &str, assoc_pk: &str, human: &str, skip_validate: bool) -> String {
+    let valid_block = if skip_validate {
+        String::new()
+    } else {
+        let copied = copied_errors(name, human, "");
+        format!(
+            "  def __autosave_{name}_valid\n    return if @__autosave_{name}_validating\n    return unless {name}_loaded?\n    child = {name}\n    return if child.nil?\n    return unless child.new_record? || child.changed?\n    @__autosave_{name}_validating = true\n    begin\n      return if child.valid?\n      added = []\n{copied}    ensure\n      @__autosave_{name}_validating = false\n    end\n  end\n\n  validate :__autosave_{name}_valid\n\n"
+        )
+    };
+    let save_call = if skip_validate { "save!(validate: false)" } else { "save!" };
+    format!(
+        "{valid_block}  def __autosave_{name}_save\n    return unless {name}_loaded?\n    child = {name}\n    return if child.nil?\n    return unless child.new_record? || child.changed?\n    child.{save_call}\n    self.{foreign_key} = child.{assoc_pk} if self.{foreign_key} != child.{assoc_pk}\n  end\n\n  before_save :__autosave_{name}_save\n\n"
+    )
 }
 
 /// Does the declaration at `span` pass `autosave: true`?

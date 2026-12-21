@@ -40,6 +40,49 @@ fn singleton_shaped(ty: &Ty) -> bool {
     }
 }
 
+/// Whether `body` raises `ActiveRecord::Rollback` outside a nested transaction, which would catch it there.
+fn raises_rollback(body: &Expr) -> bool {
+    match &*body.node {
+        ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "raise" => matches!(
+            args.first().map(|a| &*a.node),
+            Some(ExprNode::Const { path })
+                if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>() == ["ActiveRecord", "Rollback"]
+        ),
+        ExprNode::Send { method, block: Some(_), .. } if matches!(method.as_str(), "transaction" | "with_lock") => false,
+        // Not a lambda value's body: making one runs nothing; a call's attached block is walked as its child below.
+        ExprNode::Lambda { .. } => false,
+        ExprNode::Send { recv, args, block, .. } => {
+            recv.iter().chain(args.iter()).any(raises_rollback)
+                || block.as_ref().is_some_and(|b| match &*b.node {
+                    ExprNode::Lambda { body, .. } => raises_rollback(body),
+                    _ => raises_rollback(b),
+                })
+        }
+        _ => {
+            let mut found = false;
+            body.node.for_each_child(&mut |c| found = found || raises_rollback(c));
+            found
+        }
+    }
+}
+
+fn collect_escaping_block_exit_types(e: &Expr, out: &mut Vec<Ty>) {
+    match &*e.node {
+        ExprNode::Break { value } | ExprNode::Next { value } => {
+            out.push(
+                value
+                    .as_ref()
+                    .map(|v| v.ty.clone().unwrap_or(Ty::Untyped))
+                    .unwrap_or(Ty::Nil),
+            );
+        }
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
+        _ => {
+            e.node.for_each_child(&mut |child| collect_escaping_block_exit_types(child, out));
+        }
+    }
+}
+
 fn bytes_block_has_escaping_break(e: &Expr) -> bool {
     match &*e.node {
         ExprNode::Break { .. } => true,
@@ -65,7 +108,7 @@ pub(crate) use session_keys::app_session_key_types;
 pub(crate) use diagnostic::some_operands_take_it;
 mod const_resolution;
 mod lambda_local;
-pub(crate) use const_resolution::{ConstResolver, ConstResolverTask, definition_index, has_ambiguous_namespace, is_core_value_constant, platform_constant_type};
+pub(crate) use const_resolution::{ConstResolver, ConstResolverTask, definition_index, has_ambiguous_namespace, is_core_runtime_namespace, is_core_value_constant, platform_constant_type};
 pub use const_resolution::DefinitionIndex;
 pub use const_resolution::PreparedConstResolver;
 use const_resolution::ResolvedConstant;
@@ -239,6 +282,9 @@ pub struct ClassInfo {
     pub table: Option<crate::ident::TableRef>,
     /// Source ancestry grants ActiveRecord's query API; a table name alone does not.
     pub active_record_model: bool,
+    /// Lowered from `class X < ActiveSupport::CurrentAttributes`: `X.set(k: v) { ... }`
+    /// is lowered at compile time by `lower::current_set`.
+    pub is_current_attributes: bool,
     /// A graphql-ruby input object: `object[:name]` reads its declared argument `name`.
     pub reads_arguments_by_key: bool,
     /// An include already has a load-time refusal; its method ownership is unknown.
@@ -255,6 +301,12 @@ pub struct ClassInfo {
     /// The modules a mixin hook `extend`s this class with (version_gem's `base.extend(Api)`): their methods run
     /// with this class as self. Not in `class_method_extensions`: what the hook installs is `class_side_hook_methods`.
     pub hook_extensions: Vec<ClassId>,
+    /// Explicit and hook-installed class extensions in Ruby execution order (earliest first;
+    /// LIFO lookups pop from the end so later extensions win). Populated when order is known.
+    pub ordered_class_extensions: Vec<ClassId>,
+    /// True when both explicit and hook-installed class extensions exist and their relative
+    /// Ruby execution order cannot be determined from source spans.
+    pub class_extension_order_unknown: bool,
     pub primary_key: Option<Symbol>,
     /// The model declares a `default_scope` the runtime Relation applies
     /// (`lower::default_scope`): a query on it must not be folded to SQL
@@ -431,7 +483,7 @@ impl ClassInfo {
             if methods.contains(method) || (side == Class && class.class_side_hook_methods.contains(method)) { return true; }
             pending.extend(class.parent.iter().map(|id| (id, side)));
             if side == Class {
-                pending.extend(class.class_method_extensions.iter().map(|id| (id, Instance)));
+                pending.extend(class.class_method_extensions.iter().chain(&class.hook_extensions).map(|id| (id, Instance)));
             } else {
                 pending.extend(class.includes.iter().map(|id| (id, Instance)));
             }
@@ -457,7 +509,8 @@ impl ClassInfo {
             if methods.contains(method) { return false; }
             pending.extend(class.parent.iter().map(|id| (id, side)));
             if side == Class {
-                pending.extend(class.class_method_extensions.iter().map(|id| (id, Instance)));
+                if class.class_extension_order_unknown { return true; }
+                pending.extend(class.ordered_class_extensions.iter().map(|id| (id, Instance)));
             } else {
                 pending.extend(class.includes.iter().map(|id| (id, Instance)));
             }
@@ -518,7 +571,8 @@ impl ClassInfo {
             }
             pending.extend(class.parent.iter().map(|id| (id, side)));
             if side == Class {
-                pending.extend(class.class_method_extensions.iter().map(|id| (id, Instance)));
+                if class.class_extension_order_unknown { return None; }
+                pending.extend(class.ordered_class_extensions.iter().map(|id| (id, Instance)));
             } else {
                 pending.extend(class.includes.iter().map(|id| (id, Instance)));
             }
@@ -629,6 +683,10 @@ pub struct BodyTyper<'a> {
     scope_bindings: std::cell::RefCell<Option<active_storage::ScopeBindings>>,
     /// The block parameter a literal symbol list binds (`%i[a b].each { |m| }`), for the Lambda arm.
     block_selector_param: std::cell::RefCell<Option<(Symbol, Vec<Symbol>)>>,
+    /// Constants dynamically brought into scope by an earlier `load ... unless defined?(Const)`
+    /// statement in the enclosing `Seq` (so a subsequent read of `Const` is not stamped as
+    /// `DiagnosticKind::Unsupported { construct: "constant" }`).
+    dynamically_loaded_constants: std::cell::RefCell<crate::det::HashSet<String>>,
 }
 
 impl<'a> BodyTyper<'a> {
@@ -677,6 +735,39 @@ impl<'a> BodyTyper<'a> {
     /// instance methods (own, included, inherited), a class-method body by
     /// class-side ones only, since a class object cannot dispatch an
     /// instance method.
+    /// A constant that names a class the program knows, read as the class itself.
+    fn names_a_class(&self, e: &Expr) -> bool {
+        let ExprNode::Const { path } = &*e.node else { return false };
+        let name = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+        self.classes.contains_key(&ClassId(Symbol::from(name.trim_start_matches("::"))))
+    }
+
+    /// What a class-side call answers from a module the class or an ancestor `extend`s, the last extended first.
+    fn extended_return(&self, self_ty: Option<&Ty>, method: &Symbol) -> Option<Ty> {
+        let Some(Ty::Class { id, .. }) = self_ty else { return None };
+        let mut current = Some(id);
+        let mut seen = crate::det::HashSet::default();
+        while let Some(cid) = current {
+            if !seen.insert(cid) {
+                break;
+            }
+            let cls = self.classes.get(cid)?;
+            if cls.class_methods.contains_key(method) {
+                return None;
+            }
+            for module in cls.class_method_extensions.iter().rev() {
+                if let Some(ty) = self.classes.get(module).and_then(|m| m.instance_methods.get(method)) {
+                    return Some(match ty {
+                        Ty::Fn(fn_ty) => (*fn_ty.ret).clone(),
+                        other => other.clone(),
+                    });
+                }
+            }
+            current = cls.parent.as_ref();
+        }
+        None
+    }
+
     fn app_defines_on_side(&self, self_ty: Option<&Ty>, method: &Symbol, instance: bool) -> bool {
         let Some(Ty::Class { id, .. }) = self_ty else { return false };
         let mut stack = vec![id];
@@ -688,6 +779,10 @@ impl<'a> BodyTyper<'a> {
             let Some(cls) = self.classes.get(cid) else { continue };
             let table = if instance { &cls.instance_methods } else { &cls.class_methods };
             if table.contains_key(method) {
+                return true;
+            }
+            // A module the class `extend`s answers on the class side too, ahead of Kernel's.
+            if !instance && cls.class_method_extensions.iter().any(|m| self.declares_instance_method(m, method)) {
                 return true;
             }
             if instance {
@@ -877,6 +972,7 @@ impl<'a> BodyTyper<'a> {
             block_depth: std::cell::Cell::new(0),
             scope_bindings: std::cell::RefCell::new(None),
             block_selector_param: std::cell::RefCell::new(None),
+            dynamically_loaded_constants: std::cell::RefCell::new(crate::det::HashSet::default()),
         }
     }
 
@@ -1726,12 +1822,24 @@ impl<'a> BodyTyper<'a> {
             self.analyze_expr(r, ctx);
             return match r.ty.as_ref() {
                 // Not past a `respond_to?` of the program's own, which may answer otherwise, nor a class object's, whose class side answers.
+                // Also not when a subclass may define the method (open-world exception/Object subclasses in tests or libraries).
                 Some(t @ Ty::Class { id, .. })
                     if self.is_instance(r, ctx)
                         && self.never_responds(t, &asked)
                         && !self.chain_defines(id, &Symbol::from("respond_to?"))
                         && !self.chain_defines(id, &Symbol::from("respond_to_missing?"))
-                        && self.reaches_object(id) =>
+                        && self.reaches_object(id)
+                        && !matches!(
+                            id.0.as_str(),
+                            "Object"
+                                | "BasicObject"
+                                | "Exception"
+                                | "StandardError"
+                                | "RuntimeError"
+                                | "ScriptError"
+                                | "SystemCallError"
+                        )
+                        && self.descendants_never_answer(id, &asked) =>
                 {
                     Some(false)
                 }
@@ -1990,8 +2098,14 @@ impl<'a> BodyTyper<'a> {
             let Some(cls) = self.classes().get(&id) else { return false };
             if fallbacks.iter().any(|m| cls.class_methods.contains_key(m) || cls.source_class_methods.contains(m))
                 || cls.unknown_class_side_hook
-                || cls.class_side_hook_methods.contains(method)
-                || cls.class_method_extensions.iter().any(|m| self.classes().get(m).is_none() || self.lookup_in_module(m, method).is_some())
+                || fallbacks.iter().any(|m| cls.class_side_hook_methods.contains(m))
+                || cls.class_method_extensions.iter().chain(&cls.hook_extensions).any(|ext| {
+                    self.classes().get(ext).is_none()
+                        || fallbacks.iter().any(|m| {
+                            self.lookup_in_module(ext, m).is_some()
+                                || self.declares_instance_method(ext, m)
+                        })
+                })
             {
                 return false;
             }
@@ -2396,7 +2510,23 @@ impl<'a> BodyTyper<'a> {
                     None if indexed_source
                         && (generated || expr.decisions & crate::expr::UNINDEXED_SCOPE_CONST_REF != 0) =>
                     {
-                        exact_modeled_class(path)
+                        let ty = exact_modeled_class(path);
+                        if !matches!(ty, Ty::Var { .. }) {
+                            ty
+                        } else {
+                            let name = written_class_id(path);
+                            self.typed_constants
+                                .and_then(|values| {
+                                    values.get(&declaration_id_from_lookup_name(name.0.as_str()))
+                                })
+                                .cloned()
+                                .or_else(|| const_resolution::core_value_constant_type(name.0.as_str()))
+                                .or_else(|| {
+                                    const_resolution::is_core_runtime_namespace(name.0.as_str())
+                                        .then(|| Ty::Class { id: name, args: vec![].into() })
+                                })
+                                .unwrap_or(ty)
+                        }
                     }
                     None if indexed_source => self.mixed_in_constant(path, ctx, expr.decisions).unwrap_or_else(unknown),
                     // Views and generated IR have no Rubydex answer. A
@@ -2516,6 +2646,14 @@ impl<'a> BodyTyper<'a> {
                 }
                 let ty = match ty {
                     Ty::Var { .. } if platform_guarded => const_resolution::platform_constant_type(written_class_id(path).0.as_str()).unwrap_or(ty),
+                    Ty::Var { .. }
+                        if self
+                            .dynamically_loaded_constants
+                            .borrow()
+                            .contains(written_class_id(path).0.as_str()) =>
+                    {
+                        Ty::Untyped
+                    }
                     ty => ty,
                 };
                 if indexed_source && matches!(ty, Ty::Var { .. }) {
@@ -2566,11 +2704,14 @@ impl<'a> BodyTyper<'a> {
                 Ty::Bottom
             }
 
-            ExprNode::Super { args } => {
+            ExprNode::Super { args, block } => {
                 if let Some(args) = args {
                     for a in args.iter_mut() {
                         self.analyze_expr(a, ctx);
                     }
+                }
+                if let Some(b) = block {
+                    self.analyze_expr(b, ctx);
                 }
                 // Not resolved where the next method is not a known one: an untyped `super` stays the gradual escape it was.
                 ctx.super_method
@@ -3171,6 +3312,20 @@ impl<'a> BodyTyper<'a> {
                     Some(r) => Some(self.analyze_receiver(r, ctx)),
                     None => ctx.self_ty.clone(),
                 };
+                // `Time.find_zone("UTC").iso8601(…)`: a lookup by a literal Rails zone name, called on
+                // directly with a method only a zone answers, dispatches on the zone. Where no zone
+                // file resolves, the call is on nil and raises the NoMethodError Rails raises, after
+                // its arguments, as CRuby and Spinel both dispatch it. A method nil answers too
+                // (`to_s`, `nil?`, `presence`), and the lookup anywhere else, stays zone-or-nil.
+                let recv_ty = match recv.as_mut() {
+                    Some(r) if crate::lower::time_calendar::zone_only_method(method.as_str())
+                        && crate::lower::time_calendar::literal_zone_lookup(r) => {
+                        let zone = Ty::Class { id: ClassId(Symbol::from("ActiveSupport::TimeZone")), args: vec![].into() };
+                        r.ty = Some(zone.clone());
+                        Some(zone)
+                    }
+                    _ => recv_ty,
+                };
                 // `t("term.js").to_json`: the Hash a key naming a node of Strings answers, written as JSON, which `lower::i18n_translate` folds to its text.
                 if method.as_str() == "to_json" && args.is_empty() && block.is_none()
                     && let Some(r) = recv.as_mut()
@@ -3232,11 +3387,13 @@ impl<'a> BodyTyper<'a> {
                 };
                 // `Parameters` is a Hash-shaped bag: what its own class does
                 // not answer (`fetch`, `each`, `map`, `count`, ...) is the
-                // Hash reading, over Symbol -> param value.
+                // Hash reading, over Symbol -> param value. `tap` hands the
+                // receiver back, so it stays the Parameters (a helper ending
+                // in `.tap { }` keeps the class its `as_json` is read on).
                 let mut recv_ty = match recv_ty {
                     Some(Ty::Class { id, .. })
                         if id.0.as_str() == "ActionController::Parameters"
-                            && method.as_str() != "new"
+                            && !matches!(method.as_str(), "new" | "tap")
                             && !self.classes().get(&id).is_some_and(|c|
                                 c.instance_methods.contains_key(method)
                                     || c.class_methods.contains_key(method)) =>
@@ -3278,7 +3435,7 @@ impl<'a> BodyTyper<'a> {
                     && ((method.as_str() == "new" && !self.has_declared_constructor(recv_ty.as_ref()))
                         || (method.as_str() == "allocate" && args.is_empty() && !self.defines_class_method(recv_ty.as_ref(), "allocate")))
                     && recv.as_ref().map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
-                    && matches!(recv_ty, Some(Ty::Class { .. }))
+                    && matches!(&recv_ty, Some(Ty::Class { id, args }) if !(id.0.as_str() == "Class" && args.len() == 1))
                 {
                     for a in args.iter_mut() {
                         self.analyze_expr(a, ctx);
@@ -3378,6 +3535,7 @@ impl<'a> BodyTyper<'a> {
                 let block_ret = if let Some(b) = block {
                     let mut block_ctx = self.block_ctx_for(
                         ctx,
+                        recv.as_ref(),
                         recv_ty.as_ref(),
                         method,
                         args,
@@ -3454,6 +3612,21 @@ impl<'a> BodyTyper<'a> {
                 } else {
                     None
                 };
+                // `Current.set(attr: val) { |ctx| ... }` is lowered by
+                // `lower::current_set` after analysis, so type the exact
+                // lowered shape here (const receiver, literal keyword hash,
+                // inline block, known attribute writers) rather than reporting
+                // `no known method 'set'` during `check`.
+                if class_object_receiver
+                    && method.as_str() == "set"
+                    && recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. }))
+                    && let Some(block_expr) = block.as_ref()
+                    && let ExprNode::Lambda { body, .. } = &*block_expr.node
+                    && let Some(Ty::Class { id, .. }) = recv_ty.as_ref()
+                    && self.current_set_attrs_valid(id, args)
+                {
+                    return current_set_block_ret(body);
+                }
                 // The runtime's TimeZoneInfo answers only `name`/`identifier` of Rails'
                 // TZInfo::Timezone; any other method (its `to_s` is "Asia - Tokyo") is refused.
                 if matches!(&recv_ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveSupport::TimeZoneInfo")
@@ -3475,6 +3648,26 @@ impl<'a> BodyTyper<'a> {
                             && !self.owns_operator(owner_ty, method, class_object_receiver) =>
                     {
                         filter_map_and_value(body).or(block_ret)
+                    }
+                    Some(ExprNode::Lambda { body, .. })
+                        if method.as_str() == "with_lock"
+                            && !class_object_receiver
+                            && self.is_model_class(owner_ty) =>
+                    {
+                        let mut exits = Vec::new();
+                        collect_escaping_block_exit_types(body, &mut exits);
+                        // Not the block's value alone: `transaction` swallows a raised Rollback and answers nil.
+                        if raises_rollback(body) {
+                            exits.push(Ty::Nil);
+                        }
+                        if exits.is_empty() {
+                            block_ret
+                        } else if exits.iter().any(|t| matches!(t, Ty::Var { .. } | Ty::Untyped)) {
+                            Some(Ty::Untyped)
+                        } else {
+                            let base = block_ret.unwrap_or(Ty::Bottom);
+                            Some(exits.into_iter().fold(base, union_of))
+                        }
                     }
                     _ => block_ret,
                 };
@@ -3763,6 +3956,16 @@ impl<'a> BodyTyper<'a> {
                 ) {
                     return t;
                 }
+                if let Some(t) = self.relation_sum_ty(
+                    recv.as_ref(),
+                    recv_ty.as_ref(),
+                    method,
+                    args,
+                    block.as_ref(),
+                    ctx.instance_body.then_some(ctx.self_ty.as_ref()).flatten(),
+                ) {
+                    return t;
+                }
                 if let Some(t) =
                     self.column_attribute_access_ty(recv_ty.as_ref(), method, args)
                 {
@@ -3791,6 +3994,25 @@ impl<'a> BodyTyper<'a> {
                     && let Some(ty) = hash.ty.as_ref().and_then(|h| crate::analyze::indifferent::reverse_merged(defaults, h))
                 {
                     return ty;
+                }
+                // `<x>.reverse_merge(defaults)`, which ingest swapped to
+                // `defaults.merge(<x>)`, answers `<x>`'s class: a strong-params
+                // chain (`params.require(:r).permit(...)`, gradual here) or a
+                // Parameters stays one, not the Hash a core `Hash#merge` on
+                // the defaults literal makes. Typed as that Hash, `as_json` on
+                // the helper became `ActiveSupport::JSON.jsonable(helper)`
+                // before the params lowering could read it.
+                if expr.decisions & crate::expr::REVERSE_MERGE != 0
+                    && let [hash] = args.as_slice()
+                    && let Some(ty) = hash.ty.as_ref()
+                    && match ty {
+                        Ty::Untyped => matches!(&*hash.node, crate::expr::ExprNode::Send { method, .. }
+                            if matches!(method.as_str(), "permit" | "permit!" | "expect")),
+                        Ty::Class { id, .. } => id.0.as_str() == "ActionController::Parameters",
+                        _ => false,
+                    }
+                {
+                    return ty.clone();
                 }
                 if let (Some(receiver), Some(materialized)) = (recv.as_ref(), self.materialized_associations)
                     && let Some(columns) = super::assoc_pluck::reader_columns(receiver, method, args, block.as_ref(), materialized)
@@ -3976,6 +4198,16 @@ impl<'a> BodyTyper<'a> {
                 // have already dispatched above and must win.
                 // RBS declares it `(untyped) -> Array[untyped]`; the
                 // argument says more.
+                // Not left to dispatch: its ordinary lookup does not search a class's `extend`ed modules, which answer
+                // a class-side Kernel conversion ahead of Kernel's.
+                if recv.is_none()
+                    && !ctx.instance_body
+                    && matches!(method.as_str(), "URI" | "Pathname" | "Rational" | "Integer" | "Float" | "BigDecimal" | "Array")
+                    && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
+                    && let Some(ty) = self.extended_return(ctx.self_ty.as_ref(), method)
+                {
+                    return ty;
+                }
                 // Not a Float argument: CRuby's `BigDecimal(Float)` needs a precision and spinel's package has none.
                 if recv.is_none() && method.as_str() == "BigDecimal" && args.len() == 1 && block.is_none()
                     && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
@@ -3997,6 +4229,8 @@ impl<'a> BodyTyper<'a> {
                 // `packages/uri` defines: a String gives URI::Generic, a URI its own class, unchanged.
                 if recv.is_none() && block.is_none() && method.as_str() == "URI" && args.len() == 1
                     && !matches!(&*args[0].node, ExprNode::Hash { .. })
+                    // Not a class itself (`URI(URI::HTTPS)`): it types as its instances, and uri raises ArgumentError for it.
+                    && !self.names_a_class(&args[0])
                     && !self.app_defines_on_side(ctx.self_ty.as_ref(), method, ctx.instance_body)
                     && (matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
                         || self.app_defines_on_side(ctx.self_ty.as_ref(), method, !ctx.instance_body))
@@ -4612,7 +4846,13 @@ impl<'a> BodyTyper<'a> {
                 // `.call` sites refine their parameter types and the
                 // assignment is retyped. A reassignment drops the entry.
                 let mut lambda_locals: HashMap<Symbol, lambda_local::Stored> = HashMap::default();
+                let mut added_dynamic_consts: Vec<String> = Vec::new();
                 for i in 0..exprs.len() {
+                    collect_dynamically_loaded_consts(
+                        &exprs[i],
+                        &self.dynamically_loaded_constants,
+                        &mut added_dynamic_consts,
+                    );
                     let read_structurally_later = match &*exprs[i].node {
                         ExprNode::Assign { target: LValue::Var { name, .. }, .. } => {
                             exprs[i + 1..].iter().any(|later| reads_structurally(later, name))
@@ -4662,34 +4902,64 @@ impl<'a> BodyTyper<'a> {
                                 local_ctx.lexical_self = local_ctx.self_ty.clone();
                             }
                             local_ctx.self_ty = e.ty.clone();
-                            local_ctx.class_side = e.decisions & crate::expr::SELF_BINDING_CLASS_OBJECT != 0;
+                            local_ctx.class_side = e.decisions & crate::expr::SELF_BINDING_CLASS_OBJECT != 0
+                                || matches!(&e.ty, Some(Ty::Class { id, args }) if id.0.as_str() == "Class" && args.len() == 1);
                             local_ctx.instance_body = !local_ctx.class_side;
                         }
-                        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node {
-                            let proven = self.is_class_object(value, &local_ctx);
-                            let query = !proven && self.each_branch_is_class_object(value, &local_ctx);
-                            let live = self.is_live_class(value, &local_ctx);
-                            forget_class_object_writes(value, &mut local_ctx);
-                            local_ctx.class_objects.remove(name);
-                            local_ctx.query_class_objects.remove(name);
-                            local_ctx.live_class_locals.remove(name);
-                            local_ctx.has_many_locals.remove(name);
-                            // A parked read is seeded from its owner when used, so rebinding the owner drops it.
-                            local_ctx.has_many_locals.retain(|_, owners| !owners.contains(name));
-                            if self.seeded_has_many_read(value, if local_ctx.class_side { None } else { local_ctx.self_ty.as_ref() }) {
-                                local_ctx.has_many_locals.insert(name.clone(), locals_read(value));
+                        if let ExprNode::Assign { .. } = &*e.node {
+                            let mut chained_locals: Vec<Symbol> = Vec::new();
+                            let mut target_exprs: Vec<&Expr> = Vec::new();
+                            let mut rhs: &Expr = e;
+                            while let ExprNode::Assign { target, value } = &*rhs.node {
+                                match target {
+                                    LValue::Var { name, .. } => chained_locals.push(name.clone()),
+                                    LValue::Attr { recv, .. } => target_exprs.push(recv),
+                                    LValue::Index { recv, index } => {
+                                        target_exprs.push(recv);
+                                        target_exprs.push(index);
+                                    }
+                                    _ => {}
+                                }
+                                rhs = value;
                             }
-                            if proven { local_ctx.class_objects.insert(name.clone()); }
-                            // `flag ? A : B` has no single identity to write
-                            // through, but either class answers a Module query.
-                            else if query {
-                                local_ctx.query_class_objects.insert(name.clone());
+                            if !chained_locals.is_empty() {
+                                let proven = self.is_class_object(rhs, &local_ctx);
+                                let query = !proven && self.each_branch_is_class_object(rhs, &local_ctx);
+                                let live = self.is_live_class(rhs, &local_ctx);
+                                let seeded_has_many = self.seeded_has_many_read(
+                                    rhs,
+                                    if local_ctx.class_side { None } else { local_ctx.self_ty.as_ref() },
+                                );
+                                let has_many_owners = if seeded_has_many { locals_read(rhs) } else { Vec::new() };
+                                for te in target_exprs {
+                                    forget_class_object_writes(te, &mut local_ctx);
+                                }
+                                forget_class_object_writes(rhs, &mut local_ctx);
+                                for name in &chained_locals {
+                                    local_ctx.class_objects.remove(name);
+                                    local_ctx.query_class_objects.remove(name);
+                                    local_ctx.live_class_locals.remove(name);
+                                    local_ctx.has_many_locals.remove(name);
+                                    // A parked read is seeded from its owner when used, so rebinding the owner drops it.
+                                    local_ctx.has_many_locals.retain(|_, owners| !owners.contains(name));
+                                    if seeded_has_many {
+                                        local_ctx.has_many_locals.insert(name.clone(), has_many_owners.clone());
+                                    }
+                                    if proven { local_ctx.class_objects.insert(name.clone()); }
+                                    // `flag ? A : B` has no single identity to write
+                                    // through, but either class answers a Module query.
+                                    else if query {
+                                        local_ctx.query_class_objects.insert(name.clone());
+                                    }
+                                    self.prove_selector(name, rhs, &mut local_ctx);
+                                    if live { local_ctx.live_class_locals.insert(name.clone()); }
+                                }
+                                // Before the binding insert below: the lambda body
+                                // was typed in this `local_ctx`, without its own name.
+                                if matches!(&*e.node, ExprNode::Assign { target: LValue::Var { .. }, .. }) {
+                                    lambda_local::remember(&mut lambda_locals, i, e, &local_ctx);
+                                }
                             }
-                            self.prove_selector(name, value, &mut local_ctx);
-                            if live { local_ctx.live_class_locals.insert(name.clone()); }
-                            // Before the binding insert below: the lambda body
-                            // was typed in this `local_ctx`, without its own name.
-                            lambda_local::remember(&mut lambda_locals, i, e, &local_ctx);
                         }
                         match &*e.node {
                             ExprNode::MultiAssign { targets, .. } => {
@@ -4750,29 +5020,38 @@ impl<'a> BodyTyper<'a> {
                         last = unknown();
                     }
                     // Not stripped where a loop reads and writes it: a read there sees an earlier iteration's `Untyped` write.
-                    let looped_read = match &*exprs[i].node {
-                        ExprNode::Assign { target: LValue::Ivar { name } | LValue::Var { name, .. }, .. } => {
-                            exprs[i + 1..].iter().any(|later| read_in_repeated(later, name))
+                    // Every target of a chain (`a = b = []`), not the outer one alone.
+                    let mut looped_read = false;
+                    let mut link = &exprs[i];
+                    while let ExprNode::Assign { target, value } = &*link.node {
+                        if let LValue::Ivar { name } | LValue::Var { name, .. } = target {
+                            looped_read |= exprs[i + 1..].iter().any(|later| read_in_repeated(later, name));
                         }
-                        _ => false,
-                    };
+                        link = value;
+                    }
                     let e = &mut exprs[i];
                     // Not restarted from the bare seed: the writes in a block refine it only after the reads this pass makes.
-                    if let ExprNode::Assign { value, .. } = &*e.node
+                    if let Some(value) = seed_literal(e)
                         && value.decisions & crate::expr::REFINED_EMPTY_SEED != 0
                         && matches!(&*value.node, ExprNode::Hash { entries, .. } if entries.is_empty())
                             | matches!(&*value.node, ExprNode::Array { elements, .. } if elements.is_empty())
                         && let Some(t) = &e.ty
                     {
-                        e.ty = Some(without_unknown_arms(t, !looped_read));
+                        let t = without_unknown_arms(t, !looped_read);
+                        restamp_seed_links(e, &t, false);
                     }
-                    if let ExprNode::Assign { target, value } = &*e.node {
-                        let slot = match target {
-                            LValue::Ivar { name } => Some((true, name.clone())),
-                            LValue::Var { name, .. } => Some((false, name.clone())),
-                            _ => None,
-                        };
-                        if let Some((is_ivar, name)) = slot {
+                    if let ExprNode::Assign { .. } = &*e.node {
+                        let mut targets: Vec<(bool, Symbol)> = Vec::new();
+                        let mut rhs: &Expr = e;
+                        while let ExprNode::Assign { target, value } = &*rhs.node {
+                            match target {
+                                LValue::Ivar { name } => targets.push((true, name.clone())),
+                                LValue::Var { name, .. } => targets.push((false, name.clone())),
+                                _ => {}
+                            }
+                            rhs = value;
+                        }
+                        for (is_ivar, name) in targets {
                             if let Some(ty) = e.ty.clone() {
                                 if is_ivar {
                                     local_ctx.ivar_bindings.insert(name.clone(), ty);
@@ -4782,8 +5061,8 @@ impl<'a> BodyTyper<'a> {
                             }
                             if !is_ivar {
                                 let mark = param_local_mark(&name);
-                                if is_params_rooted(value, &local_ctx.local_bindings)
-                                    || is_ivar_params_rooted(value, &local_ctx.local_bindings)
+                                if is_params_rooted(rhs, &local_ctx.local_bindings)
+                                    || is_ivar_params_rooted(rhs, &local_ctx.local_bindings)
                                 {
                                     local_ctx.local_bindings.insert(mark, Ty::Nil);
                                     // Not per use: a local the rest of the body reads as a hash or an array is one from its assignment on, so its `present?` grounds for that too.
@@ -4795,8 +5074,8 @@ impl<'a> BodyTyper<'a> {
                                 }
                             }
                             // A refined seed too, restarted from its stamp: this pass's writes stamp it again.
-                            let refined_seed = value.decisions & crate::expr::REFINED_EMPTY_SEED != 0;
-                            let empty_seed = matches!(&*value.node,
+                            let refined_seed = rhs.decisions & crate::expr::REFINED_EMPTY_SEED != 0;
+                            let empty_seed = matches!(&*rhs.node,
                                     ExprNode::Array { elements, .. } if elements.is_empty())
                                 && matches!(e.ty.as_ref(),
                                     Some(Ty::Array { elem }) if refined_seed || matches!(&**elem, Ty::Var { .. }));
@@ -4806,7 +5085,7 @@ impl<'a> BodyTyper<'a> {
                                 array_seed_idx.remove(&(is_ivar, name.clone()));
                             }
                             // Same bookkeeping for the `h = {}` seed.
-                            let empty_hash_seed = matches!(&*value.node,
+                            let empty_hash_seed = matches!(&*rhs.node,
                                     ExprNode::Hash { entries, .. } if entries.is_empty())
                                 && matches!(e.ty.as_ref(),
                                     Some(Ty::Hash { value, .. })
@@ -4825,7 +5104,7 @@ impl<'a> BodyTyper<'a> {
                             // subtree, which includes the statement
                             // itself). Only locals participate.
                             if !is_ivar
-                                && matches!(&*value.node,
+                                && matches!(&*rhs.node,
                                     ExprNode::Lit { value: Literal::Nil })
                                 && matches!(e.ty.as_ref(), Some(Ty::Nil))
                                 && !nil_seed.contains_key(&name)
@@ -5040,12 +5319,7 @@ impl<'a> BodyTyper<'a> {
                             };
                             if let Some(&si) = hash_seed_idx.get(&(is_ivar, name)) {
                                 if !nilable {
-                                    let seed = &mut exprs[si];
-                                    if let ExprNode::Assign { value, .. } = &mut *seed.node {
-                                        value.ty = Some(refined.clone());
-                                        value.decisions |= crate::expr::REFINED_EMPTY_SEED;
-                                    }
-                                    seed.ty = Some(refined);
+                                    restamp_seed_links(&mut exprs[si], &refined, true);
                                 }
                             }
                         }
@@ -5072,12 +5346,7 @@ impl<'a> BodyTyper<'a> {
                             // `strings.Join` over it. Each subsequent
                             // push re-stamps with the widened union.
                             if let Some(&si) = array_seed_idx.get(&(is_ivar, name)) {
-                                let seed = &mut exprs[si];
-                                if let ExprNode::Assign { value, .. } = &mut *seed.node {
-                                    value.ty = Some(refined.clone());
-                                    value.decisions |= crate::expr::REFINED_EMPTY_SEED;
-                                }
-                                seed.ty = Some(refined);
+                                restamp_seed_links(&mut exprs[si], &refined, true);
                             }
                         }
                     }
@@ -5230,6 +5499,12 @@ impl<'a> BodyTyper<'a> {
                                 local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, true);
                             }
                         }
+                    }
+                }
+                if !added_dynamic_consts.is_empty() {
+                    let mut set = self.dynamically_loaded_constants.borrow_mut();
+                    for name in added_dynamic_consts {
+                        set.remove(&name);
                     }
                 }
                 last
@@ -5405,21 +5680,31 @@ impl<'a> BodyTyper<'a> {
                 // A class named inside a namespace means the lexically
                 // nearest one (`Capabilities::Charge` in
                 // `Billing::Capability` is
-                // `Billing::Capabilities::Charge`).
-                let resolved = match ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref()) {
-                    Some(Ty::Class { id: scope, .. }) => target_ty.map_class_ids(&|id| {
-                        lexical_class(id, scope.0.as_str(), self.classes).unwrap_or_else(|| id.clone())
-                    }),
-                _ => target_ty.clone(),
+                // `Billing::Capabilities::Charge`). Also lower Tapioca's
+                // per-model relation types (`Model::PrivateRelation`, …)
+                // into `Ty::Relation { of: Model }` and flattened concern
+                // `Concern::ClassMethods` into `Class[Concern]`.
+                let scope = match ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref()) {
+                    Some(Ty::Class { id, args }) if id.0.as_str() == "Class" && args.len() == 1 => match &args[0] {
+                        Ty::Class { id, .. } => Some(id.0.as_str()),
+                        _ => None,
+                    },
+                    Some(Ty::Class { id, .. }) => Some(id.0.as_str()),
+                    _ => None,
                 };
+                let resolved = resolve_declared_type(target_ty, scope, self.classes);
                 let missing = std::cell::RefCell::new(Vec::new());
                 // Lowerers also synthesize casts whose identities were proven
                 // against the full app before a reduced view/runtime registry
                 // retypes them. Resolve source declarations at their boundary.
                 if expr.decisions & crate::expr::SOURCE_TYPE_ASCRIPTION != 0 {
                     resolved.map_class_ids(&|id| {
-                        if !self.classes.contains_key(id) && !RUBY_TOP_LEVEL.contains(&id.0.as_str())
-                            && !self.const_resolver.as_ref().is_some_and(|r| r.has_source_namespace(id.0.as_str())) {
+                        let trimmed = id.0.as_str().trim_start_matches("::");
+                        if !self.classes.contains_key(id)
+                            && !RUBY_TOP_LEVEL.contains(&trimmed)
+                            && !RUBY_CORE_DECLARED_TYPES.contains(&trimmed)
+                            && !self.const_resolver.as_ref().is_some_and(|r| r.has_source_namespace(trimmed))
+                        {
                             missing.borrow_mut().push(id.0.as_str().to_owned());
                         }
                         id.clone()
@@ -5506,6 +5791,56 @@ pub(super) fn lit_ty(lit: &Literal) -> Ty {
 }
 
 /// The class path as written, joined with `::`.
+fn collect_dynamically_loaded_consts(
+    stmt: &Expr,
+    active: &std::cell::RefCell<crate::det::HashSet<String>>,
+    added: &mut Vec<String>,
+) {
+    fn has_load(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Send { recv: None, method, args, .. }
+                if method.as_str() == "load" && !args.is_empty() =>
+            {
+                return true;
+            }
+            ExprNode::Send { recv: Some(r), method, args, .. }
+                if method.as_str() == "load"
+                    && !args.is_empty()
+                    && matches!(&*r.node, ExprNode::Const { path } if path.iter().filter(|s| !s.as_str().is_empty()).map(|s| s.as_str()).eq(["Kernel"])) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found |= has_load(c));
+        found
+    }
+    fn collect_defined_consts(e: &Expr, out: &mut Vec<String>) {
+        if let ExprNode::Defined { operand } = &*e.node
+            && let ExprNode::Const { path } = &*operand.node
+        {
+            out.push(written_class_id(path).0.as_str().to_string());
+            return;
+        }
+        e.node.for_each_child(&mut |c| collect_defined_consts(c, out));
+    }
+    if let ExprNode::If { cond, then_branch, else_branch } = &*stmt.node
+        && (has_load(then_branch) || has_load(else_branch))
+    {
+        let mut names = Vec::new();
+        collect_defined_consts(cond, &mut names);
+        if !names.is_empty() {
+            let mut set = active.borrow_mut();
+            for name in names {
+                if set.insert(name.clone()) {
+                    added.push(name);
+                }
+            }
+        }
+    }
+}
+
 fn written_class_id(path: &[Symbol]) -> ClassId {
     if let [name] = path {
         return ClassId(name.clone());
@@ -6056,9 +6391,32 @@ impl BodyTyper<'_> {
     fn super_return(&self, owner: &ClassId, name: &Symbol, class_side: bool) -> Option<Ty> {
         let classes = self.classes();
         let info = classes.get(owner)?;
+        // `ActiveRecord::Base#reload` and `#lock!` answer `self` in Rails.
+        // When a model overrides `def reload(*); ...; super; end`, keep the
+        // overriding model's own class instead of widening to `ActiveRecord::Base`
+        // (seeded onto included model concerns from `AR_CATALOG`) or a parent
+        // model's seeded self-type.
+        let preserve_model_self = |ancestor: &ClassId, ty: &Ty| -> Option<Ty> {
+            let ancestor_is_catalog_seed = classes
+                .get(ancestor)
+                .is_none_or(|c| !c.source_instance_methods.contains(name));
+            if !class_side
+                && ancestor_is_catalog_seed
+                && matches!(name.as_str(), "reload" | "lock!")
+                && matches!(ty, Ty::Class { id, .. } if id == ancestor || id.0.as_str() == "ActiveRecord::Base")
+                && self.is_model_class(Some(&Ty::Class { id: owner.clone(), args: vec![].into() }))
+            {
+                Some(Ty::Class { id: owner.clone(), args: vec![].into() })
+            } else {
+                None
+            }
+        };
         let modules = if class_side { &info.class_method_extensions } else { &info.includes };
         for module in modules.iter().rev() {
             if let Some(ty) = classes.get(module).and_then(|m| m.instance_methods.get(name)) {
+                if let Some(self_ty) = preserve_model_self(module, ty) {
+                    return Some(self_ty);
+                }
                 return Some(ty.clone()).filter(|t| !t.is_open());
             }
         }
@@ -6085,6 +6443,9 @@ impl BodyTyper<'_> {
             let pinfo = classes.get(&p)?;
             let table = if class_side { &pinfo.class_methods } else { &pinfo.instance_methods };
             if let Some(ty) = table.get(name) {
+                if let Some(self_ty) = preserve_model_self(&p, ty) {
+                    return Some(self_ty);
+                }
                 return Some(ty.clone()).filter(|t| !t.is_open());
             }
             parent = pinfo.parent.clone();
@@ -6264,6 +6625,17 @@ fn flow_locals(
                 _ => { unknown.insert(name.clone()); }
             }
             true
+        }
+        ExprNode::Assign { target: LValue::Ivar { .. } | LValue::Const { .. }, value } => {
+            flow(value, flowed, unknown)
+        }
+        ExprNode::Assign { target: LValue::Attr { recv, .. }, value } => {
+            flow(recv, flowed, unknown) && flow(value, flowed, unknown)
+        }
+        ExprNode::Assign { target: LValue::Index { recv, index }, value } => {
+            flow(recv, flowed, unknown)
+                && flow(index, flowed, unknown)
+                && flow(value, flowed, unknown)
         }
         // The Seq arm's `||=` threading: union with what the name held.
         ExprNode::OpAssign { target: LValue::Var { name, .. }, value, .. } => {
@@ -6900,6 +7272,49 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// `URI(URI::HTTPS)` passes the class, not a URI: uri raises ArgumentError, so the call stays gradual.
+    #[test]
+    fn kernel_uri_does_not_take_a_uri_class_for_an_instance() {
+        let classes = stdlib_classes();
+        let ctx = ctx_with_local("x", Ty::Str);
+        let mut class = Expr::new(crate::span::Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("URI"), Symbol::from("HTTPS")] });
+        class.ty = Some(class_ty("URI::HTTPS"));
+        let mut expr = send(None, "URI", vec![class]);
+        let got = BodyTyper::new(&classes).analyze_expr(&mut expr, &ctx);
+        assert!(!matches!(&got, Ty::Class { id, .. } if id.0.as_str() == "URI::HTTPS"), "{got:?}");
+    }
+
+    /// A class-side `URI` a module the class `extend`s defines is the app's own.
+    #[test]
+    fn kernel_uri_does_not_capture_an_extended_module_method() {
+        let owner = ClassId(Symbol::from("Owner"));
+        let helpers = ClassId(Symbol::from("Helpers"));
+        let mut classes = stdlib_classes();
+        let mut module = ClassInfo::default();
+        module.instance_methods.insert(Symbol::from("URI"), Ty::Int);
+        module.source_instance_methods.insert(Symbol::from("URI"));
+        classes.insert(helpers.clone(), module);
+        let mut info = ClassInfo::default();
+        info.class_method_extensions.push(helpers);
+        classes.insert(owner.clone(), info);
+        let mut ctx = ctx_with_local("x", Ty::Str);
+        ctx.self_ty = Some(Ty::Class { id: owner, args: vec![].into() });
+        ctx.instance_body = false;
+        let mut expr = send(None, "URI", vec![var("x")]);
+        let got = BodyTyper::new(&classes).analyze_expr(&mut expr, &ctx);
+        assert_eq!(got, Ty::Int);
+        // An RBS sidecar's entry is the method's signature: the call answers its return.
+        let sig = Ty::Fn(Box::new(crate::ty::FnTy {
+            params: vec![].into(),
+            block: None,
+            ret: std::sync::Arc::new(Ty::Int),
+            effects: crate::effect::EffectSet::pure(),
+        }));
+        classes.get_mut(&ClassId(Symbol::from("Helpers"))).unwrap().instance_methods.insert(Symbol::from("URI"), sig);
+        let mut expr = send(None, "URI", vec![var("x")]);
+        assert_eq!(BodyTyper::new(&classes).analyze_expr(&mut expr, &ctx), Ty::Int);
     }
 
     /// An app method named `URI` is the app's own, as for `Array`.
@@ -8969,6 +9384,37 @@ fn filter_map_and_value(body: &Expr) -> Option<Ty> {
     yielded.into_iter().reduce(union_of)
 }
 
+/// Return type of a `Current.set(...) { ... }` block: normal body completion
+/// joined with every escaping `next` and `break` value owned by this block
+/// (skipping inner lambdas and loops, which own their own `next`/`break`).
+fn current_set_block_ret(body: &Expr) -> Ty {
+    fn collect_jumps(e: &Expr, out: &mut Vec<Ty>) {
+        match &*e.node {
+            ExprNode::Next { value } | ExprNode::Break { value } => match value {
+                None => out.push(Ty::Nil),
+                Some(v) => {
+                    out.push(super::Analyzer::class_object_expr_ty(v).unwrap_or(Ty::Untyped));
+                    collect_jumps(v, out);
+                }
+            },
+            ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
+            _ => e.node.for_each_child(&mut |child| collect_jumps(child, out)),
+        }
+    }
+    let mut exits = Vec::new();
+    collect_jumps(body, &mut exits);
+    if let Some(ty) = super::Analyzer::class_object_expr_ty(body)
+        && !matches!(ty, Ty::Bottom)
+    {
+        exits.push(ty);
+    }
+    if exits.is_empty() {
+        body.ty.clone().unwrap_or(Ty::Nil)
+    } else {
+        union_many(exits)
+    }
+}
+
 /// Collect this block's `next` values, leaving out inner blocks and loops,
 /// which own their `next`. A bare `next` is nil; only `filter_map` drops
 /// a literal `next false`. `false` on a `break` or an untyped value.
@@ -9103,8 +9549,13 @@ fn never_falsy(ty: &Ty) -> bool {
         | Ty::Tuple { .. }
         | Ty::Record { .. }
         | Ty::Relation { .. }
-        | Ty::Class { .. }
         | Ty::Fn(_) => true,
+        // `Object` and `BasicObject` (and `Kernel`, included in `Object`)
+        // admit `nil` and `false`, as do `NilClass` and `FalseClass`.
+        Ty::Class { id, .. } => !matches!(
+            id.0.as_str().trim_start_matches("::"),
+            "Object" | "BasicObject" | "Kernel" | "NilClass" | "FalseClass"
+        ),
         // `Bool` is the whole point of the exclusion — it is the one
         // scalar that carries `false`.
         Ty::Union { variants } => variants.iter().all(never_falsy),
@@ -9227,27 +9678,37 @@ fn expect_hash_arg_ty(recv: Option<&Expr>, recv_ty: Option<&Ty>, method: &str, a
                             ExprNode::Lit { value: Literal::Sym { value } } => value.clone(),
                             _ => return None,
                         };
-                        let ExprNode::Array { elements: filters, .. } = &*filter.node else { return None };
-                        let ty = if filters.is_empty() {
-                            let elem = if upload_array_fields.is_some_and(|fields| fields.contains(&name)) {
-                                Ty::Union { variants: vec![Ty::Str,
-                                    Ty::Class { id: crate::lower::controller_to_library::params::uploaded_file_class(), args: vec![].into() }
-                                ].into() }
-                            } else { Ty::Str };
-                            Ty::Array { elem: elem.into() }
-                        } else if let [inner] = filters.as_slice()
-                            && let ExprNode::Array { elements: nested, .. } = &*inner.node
-                            && !nested.is_empty()
-                            && nested.iter().all(|f| matches!(&*f.node, ExprNode::Lit { value: Literal::Sym { .. } }))
-                        {
-                            let record = Ty::Hash { key: Ty::Str.into(), value: send::param_value_ty().into() };
-                            Ty::Union { variants: vec![
-                                Ty::Array { elem: record.clone().into() },
-                                Ty::Hash { key: Ty::Str.into(), value: record.into() },
-                                Ty::Nil,
-                            ].into() }
-                        } else {
-                            return None;
+                        let record = || Ty::Hash { key: Ty::Str.into(), value: send::param_value_ty().into() };
+                        let ty = match &*filter.node {
+                            ExprNode::Hash { entries, .. } if entries.is_empty() => {
+                                Ty::Union { variants: vec![record(), Ty::Nil].into() }
+                            }
+                            ExprNode::Array { elements: filters, .. } => {
+                                if filters.is_empty() {
+                                    let elem = if upload_array_fields.is_some_and(|fields| fields.contains(&name)) {
+                                        Ty::Union { variants: vec![Ty::Str,
+                                            Ty::Class { id: crate::lower::controller_to_library::params::uploaded_file_class(), args: vec![].into() }
+                                        ].into() }
+                                    } else { Ty::Str };
+                                    Ty::Array { elem: elem.into() }
+                                } else if filters.iter().all(|f| matches!(&*f.node, ExprNode::Lit { value: Literal::Sym { .. } })) {
+                                    Ty::Union { variants: vec![record(), Ty::Nil].into() }
+                                } else if let [inner] = filters.as_slice()
+                                    && let ExprNode::Array { elements: nested, .. } = &*inner.node
+                                    && !nested.is_empty()
+                                    && nested.iter().all(|f| matches!(&*f.node, ExprNode::Lit { value: Literal::Sym { .. } }))
+                                {
+                                    let rec = record();
+                                    Ty::Union { variants: vec![
+                                        Ty::Array { elem: rec.clone().into() },
+                                        Ty::Hash { key: Ty::Str.into(), value: rec.into() },
+                                        Ty::Nil,
+                                    ].into() }
+                                } else {
+                                    return None;
+                                }
+                            }
+                            _ => return None,
                         };
                         fields.insert(name, ty);
                     }
@@ -9256,12 +9717,11 @@ fn expect_hash_arg_ty(recv: Option<&Expr>, recv_ty: Option<&Ty>, method: &str, a
             }
         }
         return Some(Ty::Record { row: Row { fields: fields.into(), rest: None } });
-
     }
     if elements.is_empty() || !elements.iter().all(|e| matches!(&*e.node, ExprNode::Lit { value: crate::expr::Literal::Sym { .. } })) {
         return None;
     }
-    Some(Ty::Hash { key: key.clone(), value: value.clone() })
+    Some(Ty::Hash { key, value })
 }
 
 // Not every `params[...]` read: a scalar read stays a String, and only a call no String answers (or a Symbol-keyed index) reads the request's nested shape.
@@ -9437,6 +9897,127 @@ pub(super) const RUBY_TOP_LEVEL: &[&str] = &[
     "Socket", "StringIO", "Struct", "Tempfile", "Thread", "Time", "Timeout", "URI", "YAML",
     "Zlib",
 ];
+
+// Ruby core classes accepted in source type declarations (`#: Object`,
+// `T.let(x, Numeric)`). Kept separate from `RUBY_TOP_LEVEL` because `include`
+// validation also consults `RUBY_TOP_LEVEL` and these are classes, not modules.
+const RUBY_CORE_DECLARED_TYPES: &[&str] = &[
+    "BasicObject", "Binding", "Class", "Data", "Enumerator",
+    "Method", "Module", "Numeric", "Object", "UnboundMethod",
+];
+
+/// Resolve lexical class names in a declared type (`ExprNode::Cast`, RBS/Sorbet
+/// signatures) and lower two synthetic spellings that have no separate entry in
+/// `classes`:
+/// - Tapioca per-model relation types (`Model::PrivateRelation`,
+///   `Model::PrivateAssociationRelation`, `Model::PrivateCollectionProxy`) →
+///   `Ty::Relation { of: Model }` when `Model` is an indexed ActiveRecord model.
+/// - Flattened `ActiveSupport::Concern` class-method modules
+///   (`Concern::ClassMethods`) → `Class[Concern]` when `Concern` is an indexed
+///   module and no separate `Concern::ClassMethods` class exists.
+pub(crate) fn resolve_declared_type(
+    ty: &Ty,
+    scope: Option<&str>,
+    classes: &HashMap<ClassId, ClassInfo>,
+) -> Ty {
+    let resolve_id = |id: &ClassId| -> Option<ClassId> {
+        let trimmed = id.0.as_str().trim_start_matches("::");
+        let normalized = ClassId(Symbol::from(trimmed));
+        match scope {
+            Some(s) if !id.0.as_str().starts_with("::") => lexical_class(&normalized, s, classes),
+            _ => classes.contains_key(&normalized).then_some(normalized),
+        }
+    };
+    let go = |inner: &Ty| resolve_declared_type(inner, scope, classes);
+    match ty {
+        Ty::Class { id, args } => {
+            if args.is_empty() {
+                let raw = id.0.as_str();
+                let rooted = raw.starts_with("::");
+                let trimmed = raw.trim_start_matches("::");
+                for suffix in ["::PrivateRelation", "::PrivateAssociationRelation", "::PrivateCollectionProxy"] {
+                    if let Some(owner_str) = trimmed.strip_suffix(suffix)
+                        && !owner_str.is_empty()
+                    {
+                        let owner_raw = if rooted {
+                            ClassId(Symbol::from(format!("::{owner_str}").as_str()))
+                        } else {
+                            ClassId(Symbol::from(owner_str))
+                        };
+                        if let Some(owner) = resolve_id(&owner_raw)
+                            && classes.get(&owner).is_some_and(|info| info.active_record_model)
+                        {
+                            let concrete = ClassId(Symbol::from(
+                                format!("{}{suffix}", owner.0.as_str()).as_str(),
+                            ));
+                            if !classes.contains_key(&concrete) {
+                                return Ty::Relation { of: owner };
+                            }
+                        }
+                    }
+                }
+                if let Some(owner_str) = trimmed.strip_suffix("::ClassMethods")
+                    && !owner_str.is_empty()
+                {
+                    let owner_raw = if rooted {
+                        ClassId(Symbol::from(format!("::{owner_str}").as_str()))
+                    } else {
+                        ClassId(Symbol::from(owner_str))
+                    };
+                    if let Some(owner) = resolve_id(&owner_raw)
+                        && classes.get(&owner).is_some_and(|info| info.is_module)
+                    {
+                        let concrete = ClassId(Symbol::from(
+                            format!("{}::ClassMethods", owner.0.as_str()).as_str(),
+                        ));
+                        if !classes.contains_key(&concrete) {
+                            return Ty::Class {
+                                id: ClassId(Symbol::from("Class")),
+                                args: vec![Ty::Class { id: owner, args: vec![].into() }].into(),
+                            };
+                        }
+                        return Ty::Class { id: concrete, args: vec![].into() };
+                    }
+                }
+            }
+            let resolved_id = resolve_id(id).unwrap_or_else(|| id.clone());
+            Ty::Class {
+                id: resolved_id,
+                args: args.iter().map(go).collect(),
+            }
+        }
+        Ty::Array { elem } => Ty::Array { elem: std::sync::Arc::new(go(elem)) },
+        Ty::Hash { key, value } => Ty::Hash {
+            key: std::sync::Arc::new(go(key)),
+            value: std::sync::Arc::new(go(value)),
+        },
+        Ty::Tuple { elems } => Ty::Tuple { elems: elems.iter().map(go).collect() },
+        Ty::Record { row } => Ty::Record {
+            row: crate::ty::Row {
+                fields: row.fields.iter().map(|(k, v)| (k.clone(), go(v))).collect::<indexmap::IndexMap<_, _>>().into(),
+                rest: row.rest,
+            },
+        },
+        Ty::Union { variants } => Ty::Union { variants: variants.iter().map(go).collect() },
+        Ty::Fn(fn_ty) => {
+            let crate::ty::FnTy { params, block, ret, effects } = &**fn_ty;
+            Ty::Fn(Box::new(crate::ty::FnTy {
+                params: params
+                    .iter()
+                    .map(|p| crate::ty::Param {
+                        name: p.name.clone(),
+                        ty: go(&p.ty).into(),
+                        kind: p.kind.clone(),
+                    })
+                    .collect(),
+                block: block.as_ref().map(|b| std::sync::Arc::new(go(b))),
+                ret: std::sync::Arc::new(go(ret)),
+                effects: effects.clone(),
+            }))
+        }
+        other => other.clone(),
+    }
+}
 
 /// A value the program drops: the expression itself and, through an `if`'s
 /// branches and a sequence's last statement, the one that would have
@@ -9624,4 +10205,30 @@ fn multi_json_dump_refusal(
             ty.map_or("untyped".to_string(), crate::rbs::print_ty)
         ),
     })
+}
+
+fn seed_literal(e: &Expr) -> Option<&Expr> {
+    let ExprNode::Assign { value, .. } = &*e.node else { return None };
+    let mut value = value;
+    while let ExprNode::Assign { value: inner, .. } = &*value.node {
+        value = inner;
+    }
+    Some(value)
+}
+
+// Not the statement and its direct child alone: in `a = b = []` that child is `b = []`, and the literal kept its bare type.
+fn restamp_seed_links(seed: &mut Expr, ty: &Ty, literal: bool) {
+    seed.ty = Some(ty.clone());
+    let mut link = seed;
+    while let ExprNode::Assign { value, .. } = &mut *link.node {
+        let is_literal = !matches!(&*value.node, ExprNode::Assign { .. });
+        if is_literal && !literal {
+            break;
+        }
+        value.ty = Some(ty.clone());
+        if is_literal {
+            value.decisions |= crate::expr::REFINED_EMPTY_SEED;
+        }
+        link = value;
+    }
 }

@@ -754,6 +754,40 @@ fn rewrite_arel_inner(
         }
         return changed;
     }
+    // Conditional expressions mixing a liftable query (`Card.all`) with an
+    // unlifted relation (`Card.where(board_id: accessible_boards.select(:id))`):
+    // materializing only the liftable branch turns the `if`/`case` into an
+    // `Array | ActiveRecord::Relation` mix, breaking downstream relation
+    // refiners (`Tag.catalog(visible_cards)` → `cards.where.not(...)`).
+    // Keep multi-row Selects in sibling branches on the runtime Relation path
+    // whenever any branch stays an unlifted relation.
+    if let ExprNode::If { cond, then_branch, else_branch } = &mut *expr.node {
+        let mixed = branch_is_unlifted_relation(then_branch, schema, registry, assocs, scopes)
+            || branch_is_unlifted_relation(else_branch, schema, registry, assocs, scopes);
+        if mixed {
+            let mut changed = normalized;
+            changed |= rewrite_arel_inner(cond, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+            changed |= rewrite_arel_branch_keeping_relation(then_branch, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+            changed |= rewrite_arel_branch_keeping_relation(else_branch, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+            return changed;
+        }
+    }
+    if let ExprNode::Case { scrutinee, arms } = &mut *expr.node {
+        let mixed = arms
+            .iter()
+            .any(|arm| branch_is_unlifted_relation(&arm.body, schema, registry, assocs, scopes));
+        if mixed {
+            let mut changed = normalized;
+            changed |= rewrite_arel_inner(scrutinee, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+            for arm in arms {
+                if let Some(g) = arm.guard.as_mut() {
+                    changed |= rewrite_arel_inner(g, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+                }
+                changed |= rewrite_arel_branch_keeping_relation(&mut arm.body, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+            }
+            return changed;
+        }
+    }
     let mut changed = normalized;
     walk_subexprs_mut(expr, &mut |e| {
         changed |= rewrite_arel_inner(e, schema, registry, assocs, refined, ruby_read_values, scopes, visitor)
@@ -772,6 +806,99 @@ fn rewrite_arel_inner(
         changed |= hoist_value_seqs_in_stmts(exprs);
     }
     changed
+}
+
+fn branch_is_unlifted_relation(
+    expr: &Expr,
+    schema: &Schema,
+    registry: &HashMap<ClassId, ClassInfo>,
+    assocs: &[crate::lower::model_associations::AssociationEdge],
+    scopes: &crate::det::HashSet<crate::ident::Symbol>,
+) -> bool {
+    let tail = match &*expr.node {
+        ExprNode::Seq { exprs } => match exprs.last() {
+            Some(last) => last,
+            None => return false,
+        },
+        _ => expr,
+    };
+    if let ExprNode::If { then_branch, else_branch, .. } = &*tail.node {
+        return branch_is_unlifted_relation(then_branch, schema, registry, assocs, scopes)
+            || branch_is_unlifted_relation(else_branch, schema, registry, assocs, scopes);
+    }
+    if let ExprNode::Case { arms, .. } = &*tail.node {
+        return arms.iter().any(|arm| branch_is_unlifted_relation(&arm.body, schema, registry, assocs, scopes));
+    }
+    if build::try_build_arel_with_assocs(tail, schema, registry, assocs).is_some() {
+        return false;
+    }
+    if matches!(tail.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Relation { .. })) {
+        return true;
+    }
+    match &*tail.node {
+        ExprNode::Send { recv: Some(_), method, block: None, .. } => {
+            is_relation_refiner(method.as_str())
+                || matches!(method.as_str(), "all" | "none")
+                || (chain_root_class(tail, registry).is_some() && scopes.contains(method))
+        }
+        _ => false,
+    }
+}
+
+fn is_liftable_multi_row_select(
+    expr: &Expr,
+    schema: &Schema,
+    registry: &HashMap<ClassId, ClassInfo>,
+    assocs: &[crate::lower::model_associations::AssociationEdge],
+) -> bool {
+    matches!(
+        build::try_build_arel_with_assocs(expr, schema, registry, assocs),
+        Some((ArelOp::Select(sel), _)) if matches!(sel.columns, ColumnSpec::All) && !sel.single_record
+    )
+}
+
+fn rewrite_arel_branch_keeping_relation(
+    expr: &mut Expr,
+    schema: &Schema,
+    registry: &HashMap<ClassId, ClassInfo>,
+    assocs: &[crate::lower::model_associations::AssociationEdge],
+    refined: &RefinedNames,
+    ruby_read_values: Option<&StringEnums>,
+    scopes: &crate::det::HashSet<crate::ident::Symbol>,
+    visitor: SqliteVisitor,
+) -> bool {
+    if let ExprNode::Seq { exprs } = &mut *expr.node {
+        let mut changed = false;
+        if let Some((last, leading)) = exprs.split_last_mut() {
+            for stmt in leading {
+                changed |= rewrite_arel_inner(stmt, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+            }
+            changed |= rewrite_arel_branch_keeping_relation(last, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+        }
+        changed |= hoist_value_seqs_in_stmts(exprs);
+        return changed;
+    }
+    if let ExprNode::If { cond, then_branch, else_branch } = &mut *expr.node {
+        let mut changed = false;
+        changed |= rewrite_arel_inner(cond, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+        changed |= rewrite_arel_branch_keeping_relation(then_branch, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+        changed |= rewrite_arel_branch_keeping_relation(else_branch, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+        return changed;
+    }
+    if let ExprNode::Case { scrutinee, arms } = &mut *expr.node {
+        let mut changed = rewrite_arel_inner(scrutinee, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+        for arm in arms {
+            if let Some(guard) = arm.guard.as_mut() {
+                changed |= rewrite_arel_inner(guard, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+            }
+            changed |= rewrite_arel_branch_keeping_relation(&mut arm.body, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+        }
+        return changed;
+    }
+    if is_liftable_multi_row_select(expr, schema, registry, assocs) {
+        return rewrite_arel_spine_args(expr, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+    }
+    rewrite_arel_inner(expr, schema, registry, assocs, refined, ruby_read_values, scopes, visitor)
 }
 
 /// Rewrite value positions inside a chain-receiver spine WITHOUT
@@ -1068,7 +1195,7 @@ pub(crate) fn walk_subexprs_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             f(fallback);
         }
         ExprNode::Return { value } => f(value),
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, .. } => {
             if let Some(args) = args {
                 for a in args {
                     f(a);

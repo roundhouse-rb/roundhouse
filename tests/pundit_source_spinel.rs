@@ -15,16 +15,17 @@ mod pundit_app;
 fn policy_scope_and_authorize_run_from_the_gem_source_in_the_spinel_binary() {
     pundit_app::app()
         .run_spinel_with_db(
+            // Not `query: :edit?`: the sidecar types `query` from the app's own String calls, and this unanalysed script may not widen it.
             r#"published = Article.create!(title: "Published", body: "body number one is long enough")
 Article.create!(title: "Hidden draft", body: "body number two is long enough")
 got = [
   Pundit::Context.new(user: "admin").policy_scope!(Article).count,
   Pundit::Context.new(user: "bob").policy_scope!(Article).map(&:title),
   Pundit::Context.new(user: "nobody").policy_scope!(Article).count,
-  Pundit::Context.new(user: "admin").authorize(published, query: :edit?, policy_class: nil).title,
+  Pundit::Context.new(user: "admin").authorize(published, query: "edit?", policy_class: nil).title,
 ]
 denied = begin
-  Pundit::Context.new(user: "bob").authorize(published, query: :edit?, policy_class: nil)
+  Pundit::Context.new(user: "bob").authorize(published, query: "edit?", policy_class: nil)
   "allowed"
 rescue Pundit::NotAuthorizedError => e
   e.message

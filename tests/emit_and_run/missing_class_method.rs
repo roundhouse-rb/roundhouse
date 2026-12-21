@@ -126,3 +126,28 @@ fn a_singleton_method_defined_from_outside_the_class_body_stays_clean() {
         assert!(!errors.iter().any(|e| e.contains(&unwanted)), "{unwanted}:\n{errors:#?}");
     }
 }
+
+/// Still refused: a singleton method an included module's constant defines on the class. The module's constant names
+/// the class that includes it, so the emitted tree, which loads one file before the other, stops on whichever comes
+/// first; Zeitwerk loads the module mid-way through the class body.
+#[test]
+fn a_singleton_method_an_included_module_constant_defines_stays_an_error() {
+    let errors = errors_of(
+        emit_and_run::real_blog()
+            .write("app/models/spelled.rb", "module Spelled\n  WAND = SpelledBox.define_singleton_method(:magic) { \"m\" }\nend\n")
+            .write("app/models/spelled_box.rb", "class SpelledBox\n  include Spelled\n\n  def self.use\n    SpelledBox.magic\n  end\nend\n"),
+    );
+    let want = "no known method `magic` on SpelledBox";
+    assert!(errors.iter().any(|e| e.contains(want)), "{want}:\n{errors:#?}");
+}
+
+/// An extended module's `URI` answers a class-side call ahead of Kernel's.
+#[test]
+fn an_extended_module_s_kernel_named_method_runs() {
+    let run = emit_and_run::real_blog()
+        .write("app/models/uri_helpers.rb", "module UriHelpers\n  def URI(text)\n    text.length\n  end\nend\n")
+        .write("app/models/uri_box.rb", "class UriBox\n  extend UriHelpers\n\n  def self.size_of(text)\n    URI(text) + 1\n  end\nend\n")
+        .run_ruby("puts UriBox.size_of(\"abc\")\n");
+    run.assert_passes();
+    assert_eq!(run.stdout, "4\n", "stderr:\n{}", run.stderr);
+}

@@ -155,6 +155,21 @@ module ActiveSupport
   def self.date_future?(d, current)
     civil_days(d.year, d.month, d.day) > civil_days(current.year, current.month, current.day)
   end
+
+  class TimeZone
+    def today
+      t = now
+      Date.new(t.year, t.month, t.day)
+    end
+
+    def yesterday
+      ActiveSupport.date_yesterday(today)
+    end
+
+    def tomorrow
+      ActiveSupport.date_tomorrow(today)
+    end
+  end
 end
 
 # Here, not in relation.rb: a date-free Spinel app cannot name `parse_db_date`.

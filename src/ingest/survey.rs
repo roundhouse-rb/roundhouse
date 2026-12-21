@@ -61,6 +61,20 @@ pub(super) fn surveying<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
+/// Run `f` with survey mode temporarily off so `ingest_expr` fails closed
+/// instead of substituting `Literal::Nil` placeholders, then restore the
+/// caller's survey state.
+pub(super) fn strictly<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Vec<IngestError>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SURVEY_STATE.with(|s| *s.borrow_mut() = self.0.take());
+        }
+    }
+    let _guard = Restore(SURVEY_STATE.with(|s| s.borrow_mut().take()));
+    f()
+}
+
 /// How many errors are recorded so far, for `rewind`.
 pub(super) fn mark() -> Option<usize> {
     SURVEY_STATE.with(|s| s.borrow().as_ref().map(Vec::len))

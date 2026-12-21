@@ -60,7 +60,7 @@ fn kwrest(p: &Param) -> bool {
 fn rewrite(e: &mut Expr, target: &str, writer: bool, bare: Option<&[Param]>) -> bool {
     let mut rewrote = false;
     e.node.for_each_child_mut(&mut |c| rewrote |= rewrite(c, target, writer, bare));
-    let ExprNode::Super { args } = &*e.node else { return rewrote };
+    let ExprNode::Super { args, .. } = &*e.node else { return rewrote };
     let span = e.span;
     let args = match (args, bare) {
         (Some(args), _) if args.len() == usize::from(writer) => args.clone(),

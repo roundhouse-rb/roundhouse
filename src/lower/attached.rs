@@ -201,25 +201,36 @@ fn rewrite_attach(e: &mut Expr) {
         return;
     }
     let Some(recv_expr) = recv.clone() else { return };
+    let many = recv_expr.ty.as_ref().is_some_and(ty_is_attached_many);
     // `uploads.attach([file, …])` — Rails' array form. Each element is
     // one attachable; ground them into sequential `attach_blob`
     // / `from_attachable` calls so the Many proxy's APPEND semantics
     // run once per element (has_one still replaces via attach_blob).
-    if let ExprNode::Array { elements, .. } = &*args[0].node {
-        let steps: Vec<Expr> = elements
-            .iter()
-            .map(|attachable| {
-                let mut step = Expr::new(
-                    e.span,
-                    attach_blob_from_attachable(recv_expr.clone(), attachable.clone()),
-                );
-                step.ty = Some(Ty::Nil);
-                step
-            })
-            .collect();
+    // One that can be a list itself (`[*files]`, `[cover, extras]`) makes
+    // the whole one to flatten, below.
+    let one_each = |elements: &[Expr]| {
+        !many || !elements.iter().any(|e| matches!(&*e.node, ExprNode::Splat { .. }) || e.ty.as_ref().is_some_and(may_be_a_list))
+    };
+    if let ExprNode::Array { elements, .. } = &*args[0].node
+        && one_each(elements)
+    {
+        let (bind, proxy) = bind_proxy(recv_expr);
+        let mut exprs = vec![bind];
+        exprs.extend(elements.iter().flat_map(|attachable| attach_one(proxy.clone(), attachable.clone())));
         e.set_diagnostic(None);
         e.ty = Some(Ty::Nil);
-        *e.node = ExprNode::Seq { exprs: steps };
+        *e.node = ExprNode::Seq { exprs };
+        return;
+    }
+    // `attach(*files)` and `attach(blobs)`, a list the source holds in a
+    // value: Rails attaches each of them. `from_attachable` takes one and
+    // answers nil to an Array, so the call attached nothing, silently.
+    if many
+        && let Some(list) = attachable_list(&args[0])
+    {
+        e.set_diagnostic(None);
+        e.ty = Some(Ty::Nil);
+        *e.node = attach_each(recv_expr, list);
         return;
     }
     let attachable = args[0].clone();
@@ -330,8 +341,140 @@ fn grounded_io_call(
     }
 }
 
+/// What a `has_many_attached` proxy's `attach` goes over when its argument
+/// can be a list: Rails takes `attach(*attachables)` and flattens them. An
+/// Array of what cannot be lists is gone over as it is, any other Array
+/// flattened; a splat as `[*files].flatten` (nil is none, one file is one);
+/// a value that may be a list or not, a params read or an untyped
+/// parameter, as `[files].flatten`.
+fn attachable_list(arg: &Expr) -> Option<Expr> {
+    let is_array = |e: &Expr| matches!(e.ty, Some(Ty::Array { .. }));
+    let is_flat = |e: &Expr| matches!(&e.ty, Some(Ty::Array { elem }) if !may_be_a_list(elem));
+    let list_of = |arg: Expr| {
+        let span = arg.span;
+        Expr::new(span, ExprNode::Array { elements: vec![arg], style: Default::default() })
+    };
+    let flattened = |mut list: Expr| {
+        let ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) });
+        list.ty = ty.clone();
+        let mut flat = Expr::new(
+            list.span,
+            ExprNode::Send {
+                recv: Some(list),
+                method: Symbol::from("flatten"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        flat.ty = ty;
+        flat
+    };
+    match &*arg.node {
+        ExprNode::Splat { value } if is_flat(value) => Some(value.clone()),
+        ExprNode::Splat { .. } => Some(flattened(list_of(arg.clone()))),
+        ExprNode::Array { .. } => Some(flattened(arg.clone())),
+        _ if is_flat(arg) => Some(arg.clone()),
+        _ if is_array(arg) => Some(flattened(arg.clone())),
+        _ if arg.ty.as_ref().is_none_or(may_be_a_list) => Some(flattened(list_of(arg.clone()))),
+        _ => None,
+    }
+}
+
+/// A read below the top of `params` (`params[:doc][:photos]`) has a class
+/// of its own that says a scalar, a Hash or an Array.
+fn may_be_a_list(ty: &Ty) -> bool {
+    match ty {
+        Ty::Array { .. } | Ty::Untyped | Ty::Var { .. } => true,
+        Ty::Class { id, .. } => id.0.as_str() == crate::analyze::PARAM_VALUE,
+        Ty::Union { variants } => variants.iter().any(may_be_a_list),
+        _ => false,
+    }
+}
+
+/// `list.each { |x| recv.attach(x) }`, each through `from_attachable`, with
+/// `recv` read once, ahead of the list.
+fn attach_each(recv: Expr, list: Expr) -> ExprNode {
+    let span = list.span;
+    let name = Symbol::from("_attachable");
+    let list_ty = list.ty.clone();
+    let mut attachable = Expr::new(
+        span,
+        ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() },
+    );
+    attachable.ty = match &list_ty {
+        Some(Ty::Array { elem }) => Some((**elem).clone()),
+        _ => None,
+    };
+    let (bind, proxy) = bind_proxy(recv);
+    let mut body = Expr::new(span, ExprNode::Seq { exprs: attach_one(proxy, attachable) });
+    body.ty = Some(Ty::Nil);
+    let block = Expr::new(
+        span,
+        ExprNode::Lambda {
+            params: vec![name],
+            extra_params: vec![],
+            rest_param: None,
+            block_param: None,
+            block_locals: vec![],
+            body,
+            block_style: crate::expr::BlockStyle::Brace,
+        },
+    );
+    let mut each = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(list),
+            method: Symbol::from("each"),
+            args: vec![],
+            block: Some(block),
+            parenthesized: false,
+        },
+    );
+    each.ty = list_ty;
+    let mut nothing = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+    nothing.ty = Some(Ty::Nil);
+    ExprNode::Seq { exprs: vec![bind, each, nothing] }
+}
+
 fn attach_blob_from_attachable(recv: Expr, attachable: Expr) -> ExprNode {
+    let (bind, proxy) = bind_proxy(recv);
+    let mut exprs = vec![bind];
+    exprs.extend(attach_one(proxy, attachable));
+    ExprNode::Seq { exprs }
+}
+
+/// `_attach_recv_N = recv`, and a read of it. Underscored so a caller's
+/// locals are not shadowed, and numbered by its place, because a list's own
+/// block may attach something too: with one name for both, the list went to
+/// the block's record. Bound ahead of the attachable: Ruby evaluates
+/// `recv.attach(x)` left-to-right, and coercing before `recv` would upload
+/// an orphaned blob if `recv` then raised. Preserve One vs Many typing from
+/// the call site when present.
+fn bind_proxy(recv: Expr) -> (Expr, Expr) {
     let span = recv.span;
+    let name = Symbol::from(format!("_attach_recv_{}", span.start));
+    let ty = recv.ty.clone().unwrap_or_else(|| Ty::Class {
+        id: ClassId(Symbol::from("ActiveStorage::Attached")),
+        args: vec![].into(),
+    });
+    let mut proxy = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
+    proxy.ty = Some(ty);
+    let mut bind = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name },
+            value: recv,
+        },
+    );
+    bind.ty = Some(Ty::Nil);
+    (bind, proxy)
+}
+
+/// `blob = Blob.from_attachable(attachable)`, attached to the bound proxy
+/// unless there is none.
+fn attach_one(proxy: Expr, attachable: Expr) -> Vec<Expr> {
+    let span = proxy.span;
     let syn = |node: ExprNode| {
         let mut e = Expr::new(span, node);
         e.ty = Some(Ty::Nil);
@@ -342,24 +485,10 @@ fn attach_blob_from_attachable(recv: Expr, attachable: Expr) -> ExprNode {
         e.ty = Some(ty);
         e
     };
-    // Underscored so a caller's locals are not shadowed. Bind the
-    // receiver first: Ruby evaluates `recv.attach(x)` left-to-right,
-    // and coercing before `recv` would upload an orphaned blob if
-    // `recv` then raised. Preserve One vs Many typing from the call
-    // site when present.
-    let recv_name = Symbol::from("_attach_recv");
     let blob = Symbol::from("_attachable_blob");
     let blob_ty = Ty::Union {
         variants: vec![blob_class_ty(), Ty::Nil].into(),
     };
-    let recv_ty = recv.ty.clone().unwrap_or_else(|| Ty::Class {
-        id: ClassId(Symbol::from("ActiveStorage::Attached")),
-        args: vec![].into(),
-    });
-    let recv_var = || typed(
-        ExprNode::Var { id: crate::ident::VarId(0), name: recv_name.clone() },
-        recv_ty.clone(),
-    );
     let var = || typed(
         ExprNode::Var { id: crate::ident::VarId(0), name: blob.clone() },
         blob_ty.clone(),
@@ -379,41 +508,35 @@ fn attach_blob_from_attachable(recv: Expr, attachable: Expr) -> ExprNode {
         },
         blob_ty.clone(),
     );
-    ExprNode::Seq {
-        exprs: vec![
-            syn(ExprNode::Assign {
-                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: recv_name.clone() },
-                value: recv,
-            }),
-            syn(ExprNode::Assign {
-                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: blob.clone() },
-                value: coerce,
-            }),
-            typed(
-                ExprNode::If {
-                    cond: typed(
-                        ExprNode::Send {
-                            recv: Some(var()),
-                            method: Symbol::from("nil?"),
-                            args: vec![],
-                            block: None,
-                            parenthesized: false,
-                        },
-                        Ty::Bool,
-                    ),
-                    then_branch: syn(ExprNode::Lit { value: Literal::Nil }),
-                    else_branch: syn(ExprNode::Send {
-                        recv: Some(recv_var()),
-                        method: Symbol::from("attach_blob"),
-                        args: vec![var()],
+    vec![
+        syn(ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: blob.clone() },
+            value: coerce,
+        }),
+        typed(
+            ExprNode::If {
+                cond: typed(
+                    ExprNode::Send {
+                        recv: Some(var()),
+                        method: Symbol::from("nil?"),
+                        args: vec![],
                         block: None,
-                        parenthesized: true,
-                    }),
-                },
-                Ty::Nil,
-            ),
-        ],
-    }
+                        parenthesized: false,
+                    },
+                    Ty::Bool,
+                ),
+                then_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+                else_branch: syn(ExprNode::Send {
+                    recv: Some(proxy),
+                    method: Symbol::from("attach_blob"),
+                    args: vec![var()],
+                    block: None,
+                    parenthesized: true,
+                }),
+            },
+            Ty::Nil,
+        ),
+    ]
 }
 
 fn blob_class_ty() -> Ty {
@@ -570,6 +693,14 @@ fn ty_is_attached(ty: &Ty) -> bool {
     }
 }
 
+fn ty_is_attached_many(ty: &Ty) -> bool {
+    match ty {
+        Ty::Class { id, .. } => matches!(id.0.as_str(), "ActiveStorage::AttachedMany" | "AttachedMany"),
+        Ty::Union { variants } => variants.iter().any(ty_is_attached_many),
+        _ => false,
+    }
+}
+
 fn ty_is_blob_class(ty: &Ty) -> bool {
     match ty {
         Ty::Class { id, .. } => {
@@ -620,6 +751,13 @@ pub fn reload_resets(model: &Model) -> Vec<Expr> {
     for (_span, attr) in attached_attrs(model) {
         out.push(nil_assign(format!("{}_cache", attr.as_str())));
         out.push(nil_assign(format!("{}_pending", attr.as_str())));
+        out.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: crate::expr::LValue::Ivar { name: Symbol::from(format!("{}_purge", attr.as_str())) },
+                value: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: false } }),
+            },
+        ));
     }
     for (_span, attr) in many_attached_attrs(model) {
         out.push(nil_assign(format!("{}_cache", attr.as_str())));
@@ -925,7 +1063,12 @@ fn push_purge_on_destroy(methods: &mut Vec<MethodDef>, model: &Model) {
 /// The type of `attachment_changes`: attribute name -> the blob the
 /// writer staged.
 pub fn attachment_changes_ty() -> Ty {
-    Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(blob_class_ty()) }
+    Ty::Hash {
+        key: std::sync::Arc::new(Ty::Str),
+        value: std::sync::Arc::new(Ty::Union {
+            variants: vec![blob_class_ty(), Ty::Nil].into(),
+        }),
+    }
 }
 
 /// ```ruby
@@ -963,6 +1106,8 @@ fn push_attachment_changes(methods: &mut Vec<MethodDef>, model: &Model) {
     })];
     for (_span, attr) in &attrs {
         let pending = || syn(ExprNode::Ivar { name: Symbol::from(format!("{}_pending", attr.as_str())) });
+        let purge = || syn(ExprNode::Ivar { name: Symbol::from(format!("{}_purge", attr.as_str())) });
+        let key = || syn(ExprNode::Lit { value: Literal::Str { value: attr.as_str().to_string() } });
         exprs.push(syn(ExprNode::If {
             cond: syn(ExprNode::Send {
                 recv: Some(pending()),
@@ -971,11 +1116,21 @@ fn push_attachment_changes(methods: &mut Vec<MethodDef>, model: &Model) {
                 block: None,
                 parenthesized: false,
             }),
-            then_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+            then_branch: syn(ExprNode::If {
+                cond: purge(),
+                then_branch: syn(ExprNode::Send {
+                    recv: Some(var()),
+                    method: Symbol::from("[]="),
+                    args: vec![key(), syn(ExprNode::Lit { value: Literal::Nil })],
+                    block: None,
+                    parenthesized: false,
+                }),
+                else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+            }),
             else_branch: syn(ExprNode::Send {
                 recv: Some(var()),
                 method: Symbol::from("[]="),
-                args: vec![syn(ExprNode::Lit { value: Literal::Str { value: attr.as_str().to_string() } }), pending()],
+                args: vec![key(), pending()],
                 block: None,
                 parenthesized: false,
             }),
@@ -1230,6 +1385,7 @@ pub fn attachment_loaded_name(attr: &Symbol) -> Symbol {
 fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol) {
     let syn = |node: ExprNode| Expr::new(Span::synthetic(), node);
     let pending = Symbol::from(format!("{}_pending", attr.as_str()));
+    let purge = Symbol::from(format!("{}_purge", attr.as_str()));
     let value = Symbol::from("value");
     let local = Symbol::from("pending");
     let cache = Symbol::from(format!("{}_cache", attr.as_str()));
@@ -1238,6 +1394,7 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
     let var = |name: &Symbol| syn(ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
     let ivar = |name: &Symbol| syn(ExprNode::Ivar { name: name.clone() });
     let nil_lit = || syn(ExprNode::Lit { value: Literal::Nil });
+    let bool_lit = |b: bool| syn(ExprNode::Lit { value: Literal::Bool { value: b } });
 
     let coerce = syn(ExprNode::Send {
         recv: Some(syn(ExprNode::Const {
@@ -1248,6 +1405,24 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
         block: None,
         parenthesized: true,
     });
+    let is_clear = syn(ExprNode::BoolOp {
+        op: crate::expr::BoolOpKind::Or,
+        surface: crate::expr::BoolOpSurface::Symbol,
+        left: syn(ExprNode::Send {
+            recv: Some(var(&value)),
+            method: Symbol::from("nil?"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        }),
+        right: syn(ExprNode::Send {
+            recv: Some(var(&value)),
+            method: Symbol::from("=="),
+            args: vec![syn(ExprNode::Lit { value: Literal::Str { value: String::new() } })],
+            block: None,
+            parenthesized: false,
+        }),
+    });
     super::model_to_library::push_synth_instance_method(
         methods,
         model,
@@ -1255,9 +1430,32 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
         vec![crate::dialect::Param::positional(value.clone())],
         syn(ExprNode::Seq {
             exprs: vec![
-                syn(ExprNode::Assign {
-                    target: crate::expr::LValue::Ivar { name: pending.clone() },
-                    value: coerce,
+                syn(ExprNode::If {
+                    cond: is_clear,
+                    then_branch: syn(ExprNode::Seq {
+                        exprs: vec![
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Ivar { name: pending.clone() },
+                                value: nil_lit(),
+                            }),
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Ivar { name: purge.clone() },
+                                value: bool_lit(true),
+                            }),
+                        ],
+                    }),
+                    else_branch: syn(ExprNode::Seq {
+                        exprs: vec![
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Ivar { name: pending.clone() },
+                                value: coerce,
+                            }),
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Ivar { name: purge.clone() },
+                                value: bool_lit(false),
+                            }),
+                        ],
+                    }),
                 }),
                 syn(ExprNode::Assign {
                     target: crate::expr::LValue::Ivar { name: cache.clone() },
@@ -1284,6 +1482,19 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
         args: vec![var(&local)],
         block: None,
         parenthesized: true,
+    });
+    let do_purge = syn(ExprNode::Send {
+        recv: Some(syn(ExprNode::Send {
+            recv: None,
+            method: attr.clone(),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        })),
+        method: Symbol::from("purge"),
+        args: vec![],
+        block: None,
+        parenthesized: false,
     });
     super::model_to_library::push_synth_instance_method(
         methods,
@@ -1324,21 +1535,43 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
                             }),
                             syn(ExprNode::If {
                                 cond: syn(ExprNode::Send {
-                        recv: Some(syn(ExprNode::Send {
-                            recv: Some(var(&staged)),
-                            method: Symbol::from("nil?"),
-                            args: vec![],
-                            block: None,
-                            parenthesized: false,
-                        })),
-                        method: Symbol::from("!"),
-                        args: vec![],
-                        block: None,
-                        parenthesized: false,
-                    }),
+                                    recv: Some(syn(ExprNode::Send {
+                                        recv: Some(var(&staged)),
+                                        method: Symbol::from("nil?"),
+                                        args: vec![],
+                                        block: None,
+                                        parenthesized: false,
+                                    })),
+                                    method: Symbol::from("!"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                }),
+                                then_branch: syn(ExprNode::Seq {
+                                    exprs: vec![
+                                        syn(ExprNode::Assign {
+                                            target: crate::expr::LValue::Ivar { name: pending.clone() },
+                                            value: var(&staged),
+                                        }),
+                                        syn(ExprNode::Assign {
+                                            target: crate::expr::LValue::Ivar { name: purge.clone() },
+                                            value: bool_lit(false),
+                                        }),
+                                    ],
+                                }),
+                                else_branch: nil_lit(),
+                            }),
+                            syn(ExprNode::If {
+                                cond: syn(ExprNode::Send {
+                                    recv: Some(var(&cached)),
+                                    method: Symbol::from("take_replaced"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                }),
                                 then_branch: syn(ExprNode::Assign {
-                                    target: crate::expr::LValue::Ivar { name: pending.clone() },
-                                    value: var(&staged),
+                                    target: crate::expr::LValue::Ivar { name: purge.clone() },
+                                    value: bool_lit(false),
                                 }),
                                 else_branch: nil_lit(),
                             }),
@@ -1346,26 +1579,50 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
                     }),
                     else_branch: nil_lit(),
                 }),
-                syn(ExprNode::Assign {
-                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: local.clone() },
-                    value: ivar(&pending),
-                }),
                 syn(ExprNode::If {
-                    cond: syn(ExprNode::Send {
-                        recv: Some(var(&local)),
-                        method: Symbol::from("nil?"),
-                        args: vec![],
-                        block: None,
-                        parenthesized: false,
-                    }),
-                    then_branch: nil_lit(),
-                    else_branch: syn(ExprNode::Seq {
+                    cond: ivar(&purge),
+                    then_branch: syn(ExprNode::Seq {
                         exprs: vec![
+                            do_purge,
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Ivar { name: purge.clone() },
+                                value: bool_lit(false),
+                            }),
                             syn(ExprNode::Assign {
                                 target: crate::expr::LValue::Ivar { name: pending.clone() },
                                 value: nil_lit(),
                             }),
-                            attach,
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Ivar { name: cache.clone() },
+                                value: nil_lit(),
+                            }),
+                        ],
+                    }),
+                    else_branch: syn(ExprNode::Seq {
+                        exprs: vec![
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: local.clone() },
+                                value: ivar(&pending),
+                            }),
+                            syn(ExprNode::If {
+                                cond: syn(ExprNode::Send {
+                                    recv: Some(var(&local)),
+                                    method: Symbol::from("nil?"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                }),
+                                then_branch: nil_lit(),
+                                else_branch: syn(ExprNode::Seq {
+                                    exprs: vec![
+                                        syn(ExprNode::Assign {
+                                            target: crate::expr::LValue::Ivar { name: pending.clone() },
+                                            value: nil_lit(),
+                                        }),
+                                        attach,
+                                    ],
+                                }),
+                            }),
                         ],
                     }),
                 }),
@@ -1401,6 +1658,12 @@ pub fn attachment_assoc_name(attr: &Symbol) -> Symbol {
 /// Rails' name behind `has_many_attached :<attr>`: `<attr>_attachments`.
 pub fn many_attachments_assoc_name(attr: &Symbol) -> Symbol {
     Symbol::from(format!("{}_attachments", attr.as_str()))
+}
+
+/// `<attr>_attachments_loaded?` — the flat loaded flag of a
+/// `has_many_attached :<attr>`.
+pub fn many_attachments_loaded_name(attr: &Symbol) -> Symbol {
+    Symbol::from(format!("{}_loaded?", many_attachments_assoc_name(attr).as_str()))
 }
 
 /// `_preload_<attr>_attachment` — the setter the batch loader calls.
@@ -1524,13 +1787,13 @@ fn push_many_reader(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol) 
         body: syn(ExprNode::Seq {
             exprs: vec![
                 syn(ExprNode::Assign {
-                    target: crate::expr::LValue::Ivar { name: cache },
+                    target: crate::expr::LValue::Ivar { name: cache.clone() },
                     value: var_att(&att),
                 }),
                 syn(ExprNode::Lit { value: Literal::Nil }),
             ],
         }),
-        signature: Some(super::model_to_library::fn_sig(vec![(att, many_ty)], Ty::Nil)),
+        signature: Some(super::model_to_library::fn_sig(vec![(att, many_ty.clone())], Ty::Nil)),
         effects: EffectSet::default(),
         enclosing_class: Some(model.name.0.clone()),
         kind: AccessorKind::Method,
@@ -1538,6 +1801,122 @@ fn push_many_reader(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol) 
         mutates_self: true,
         block_param: None,
     });
+
+    // Rails' `has_many :<attr>_attachments` reader (e.g.
+    // `ActionText::RichText#embeds_attachments` or `doc.uploads_attachments`).
+    // Delegates to the memoized `ActiveStorage::AttachedMany` proxy so
+    // `.loaded?`, `.includes(:blob)`, and Enumerable reads observe the
+    // batch-preloaded rows installed by `_preload_<attr>_attachments`.
+    let attachments_name = many_attachments_assoc_name(attr);
+    if !super::model_to_library::model_defines_instance_method(model, &attachments_name)
+        && !methods
+            .iter()
+            .any(|m| m.name == attachments_name && m.receiver == MethodReceiver::Instance)
+    {
+        methods.push(MethodDef {
+            visibility: crate::dialect::MethodVisibility::Public,
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: crate::span::Span::synthetic(),
+            name: attachments_name,
+            receiver: MethodReceiver::Instance,
+            params: Vec::new(),
+            body: syn(ExprNode::Send {
+                recv: Some(syn(ExprNode::SelfRef)),
+                method: attr.clone(),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            }),
+            signature: Some(super::model_to_library::fn_sig(vec![], many_ty)),
+            effects: EffectSet::default(),
+            enclosing_class: Some(model.name.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: false,
+            block_param: None,
+        });
+    }
+
+    // `def <attr>_attachments_loaded?` — flat predicate `lower::assoc_loaded`
+    // rewrites `association(:<attr>_attachments).loaded?` onto.
+    let loaded_name = many_attachments_loaded_name(attr);
+    if !super::model_to_library::model_defines_instance_method(model, &loaded_name)
+        && !methods
+            .iter()
+            .any(|m| m.name == loaded_name && m.receiver == MethodReceiver::Instance)
+    {
+        methods.push(MethodDef {
+            visibility: crate::dialect::MethodVisibility::Public,
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: crate::span::Span::synthetic(),
+            name: loaded_name,
+            receiver: MethodReceiver::Instance,
+            params: Vec::new(),
+            body: syn(ExprNode::Seq {
+                exprs: vec![
+                    syn(ExprNode::Assign {
+                        target: crate::expr::LValue::Var {
+                            id: crate::ident::VarId(0),
+                            name: cached.clone(),
+                        },
+                        value: syn(ExprNode::Ivar { name: cache }),
+                    }),
+                    syn(ExprNode::If {
+                        cond: syn(ExprNode::Send {
+                            recv: Some(syn(ExprNode::Send {
+                                recv: Some(var(&cached)),
+                                method: Symbol::from("nil?"),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            })),
+                            method: Symbol::from("!"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: false,
+                        }),
+                        then_branch: syn(ExprNode::If {
+                            cond: syn(ExprNode::Send {
+                                recv: Some(syn(ExprNode::Send {
+                                    recv: Some(var(&cached)),
+                                    method: Symbol::from("record_id"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                })),
+                                method: Symbol::from("=="),
+                                args: vec![syn(ExprNode::Ivar { name: Symbol::from("id") })],
+                                block: None,
+                                parenthesized: false,
+                            }),
+                            then_branch: syn(ExprNode::Send {
+                                recv: Some(var(&cached)),
+                                method: Symbol::from("loaded?"),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            }),
+                            else_branch: syn(ExprNode::Lit {
+                                value: Literal::Bool { value: false },
+                            }),
+                        }),
+                        else_branch: syn(ExprNode::Lit {
+                            value: Literal::Bool { value: false },
+                        }),
+                    }),
+                ],
+            }),
+            signature: Some(super::model_to_library::fn_sig(vec![], Ty::Bool)),
+            effects: EffectSet::default(),
+            enclosing_class: Some(model.name.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: false,
+            block_param: None,
+        });
+    }
 }
 
 // ── the preload scope ──────────────────────────────────────────

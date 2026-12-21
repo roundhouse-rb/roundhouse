@@ -1402,7 +1402,6 @@ refused	i:super-inline(i)#||=
 build	i:sym-hash-nested(i)#block
 refused	i:sym-hash-nested(i)#case
 panic	i:yield-self(i)#and
-dropped	i:yield-self(i)#block
 refused	i:yield-self(i)#case
 panic	i:yield-self(i)#cond
 panic	i:yield-self(i)#each-acc

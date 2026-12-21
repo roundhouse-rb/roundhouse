@@ -873,3 +873,398 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "const_set rebinding a constant read for truthiness must invalidate validation: {gaps_truth_const_set:?}"
     );
 }
+
+/// Interpolating another owner's constant into a constant description or schema
+/// (while calling methods on the owner class in the same file) must neither
+/// treat the namespace prefix (`Rule`) as an alias nor propagate mutations of
+/// the derived string backwards to `Rule::TEXT_SIZE_LIMIT`.
+#[test]
+fn namespace_prefix_and_derived_strings_do_not_taint_source_constants() {
+    let (app, gaps) = ingest(&[
+        ("app/models/rule.rb", RULE),
+        ("app/models/fasp.rb", FASP),
+        (
+            "app/services/describe_tool.rb",
+            "class DescribeTool
+  DESCRIPTION = \"up to #{Rule::TEXT_SIZE_LIMIT} chars, categories: #{Fasp::DATA_CATEGORIES.join(', ')}\".freeze
+  MUTATED = \"limit is #{Rule::TEXT_SIZE_LIMIT}\"
+  INPUT_SCHEMA = { description: \"max #{Rule::TEXT_SIZE_LIMIT}\" }.freeze
+
+  def call
+    MUTATED << '!'
+    schema = INPUT_SCHEMA
+    Rule.where(text: schema[:description]).first
+  end
+end
+",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord
+  validates :text, length: { maximum: Rule::TEXT_SIZE_LIMIT }
+  validates :category, inclusion: { in: Fasp::DATA_CATEGORIES }
+end
+",
+        ),
+    ]);
+    assert!(matches!(rules(&app, "Widget", "text").as_slice(), [ValidationRule::Length { max: Some(300), .. }]), "{gaps:?}");
+    assert!(matches!(rules(&app, "Widget", "category").as_slice(), [ValidationRule::Inclusion { .. }]), "{gaps:?}");
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+}
+
+/// Forward propagation through derived constants still holds: if `Kinds::ALL`
+/// is mutated, a derived constant built from it is also tainted.
+#[test]
+fn taint_still_propagates_forward_through_derived_constants() {
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/kinds.rb",
+            "module Kinds
+  PAT = '[a-z]+'
+  RE = /\\A#{PAT}\\z/
+  def self.break_it
+    PAT << '0-9'
+  end
+end
+",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord
+  validates :name, format: { with: Kinds::RE }
+end
+",
+        ),
+    ]);
+    assert!(rules(&app, "Widget", "name").is_empty(), "{:?}", rules(&app, "Widget", "name"));
+    assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":name,")), "{gaps:?}");
+}
+
+/// Non-reflecting `public_send` / `send` calls on an owner (literal non-reflection
+/// target, interpolated setter `:"#{k}="`, or 1-arg blockless `public_send(field)`
+/// inside a class's instance method) do not mark the owner as reflected, while
+/// dynamic multi-arg `send`/`public_send` or module-level `public_send` still do.
+#[test]
+fn safe_send_calls_keep_owner_constants_folding_while_dynamic_reflection_blocks() {
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/safe_owner.rb",
+            "class SafeOwner
+  LIMIT = 42
+  FIELDS = %w[a b].freeze
+
+  def snapshot
+    FIELDS.index_with { |f| public_send(f) }
+  end
+
+  def assign(key, value)
+    public_send(:\"#{key}=\", value)
+    send(:helper_only)
+  end
+
+  private
+
+  def helper_only; end
+end
+",
+        ),
+        (
+            "app/models/risky_class_method.rb",
+            "class RiskyClassMethod
+  LIMIT = 10
+  def self.dispatch(name, *args)
+    send(name, *args)
+  end
+end
+",
+        ),
+        (
+            "app/models/risky_module.rb",
+            "module RiskyModule
+  LIMIT = 10
+  def read_field(name)
+    public_send(name)
+  end
+end
+",
+        ),
+        (
+            "app/models/risky_instance_multi_arg.rb",
+            "class RiskyInstanceMultiArg
+  LIMIT = 10
+  def call_it(name, code)
+    public_send(name, code)
+  end
+end
+",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord
+  validates :text, length: { maximum: SafeOwner::LIMIT }
+  validates :name, length: { maximum: RiskyClassMethod::LIMIT }
+  validates :kind, length: { maximum: RiskyModule::LIMIT }
+  validates :mode, length: { maximum: RiskyInstanceMultiArg::LIMIT }
+end
+",
+        ),
+    ]);
+    assert!(
+        matches!(rules(&app, "Widget", "text").as_slice(), [ValidationRule::Length { max: Some(42), .. }]),
+        "SafeOwner::LIMIT must fold: {gaps:?}"
+    );
+    for attr in ["name", "kind", "mode"] {
+        assert!(rules(&app, "Widget", attr).is_empty(), "{attr} must stay refused: {:?}", rules(&app, "Widget", attr));
+        assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(&format!(":{attr},"))), "{attr}: {gaps:?}");
+    }
+}
+
+#[test]
+fn const_taint_review_regressions_preserve_soundness() {
+    // 1. String#to_s returns self, so mutating COPY = PAT.to_s must taint PAT.
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/kinds.rb",
+            "module Kinds\n  PAT = '[a-z]+'\n  COPY = PAT.to_s\n  def self.mutate\n    COPY << '0-9'\n  end\nend\n",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  validates :name, format: { with: /\\A#{Kinds::PAT}\\z/ }\nend\n",
+        ),
+    ]);
+    assert!(rules(&app, "Widget", "name").is_empty(), "to_s alias must taint PAT: {gaps:?}");
+
+    // 2. Reflective callable acquisition via send(:method, :const_set).call(...) must mark owner reflected.
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/owner.rb",
+            "class Owner\n  LIMIT = 42\nend\nOwner.send(:method, :const_set).call(:LIMIT, 7)\n",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  validates :text, length: { maximum: Owner::LIMIT }\nend\n",
+        ),
+    ]);
+    assert!(rules(&app, "Widget", "text").is_empty(), "send(:method, :const_set) must reflect Owner: {gaps:?}");
+
+    // 3. Side-effecting call inside string interpolation (`"#{BOX << PAT}"`) must keep alias edge.
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/interp_box.rb",
+            "module InterpBox\n  PAT = '[a-z]+'\n  BOX = []\n  DESCRIPTION = \"#{BOX << PAT}\"\n  def self.mutate\n    BOX.first << '0-9'\n  end\nend\n",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  validates :name, format: { with: /\\A#{InterpBox::PAT}\\z/ }\nend\n",
+        ),
+    ]);
+    assert!(rules(&app, "Widget", "name").is_empty(), "side-effecting call inside interpolation must alias operands: {gaps:?}");
+
+    // 4. Receiverless public_send(field) whose result is mutated must keep owner reflected.
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/mutated_send.rb",
+            "class MutatedSend\n  PAT = '[a-z]+'\n  def pat; PAT; end\n  def tweak(field)\n    public_send(field) << '0-9'\n  end\nend\n",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  validates :name, format: { with: /\\A#{MutatedSend::PAT}\\z/ }\nend\n",
+        ),
+    ]);
+    assert!(rules(&app, "Widget", "name").is_empty(), "mutated public_send result must keep owner reflected: {gaps:?}");
+}
+
+#[test]
+fn chained_cross_owner_aliases_list_concat_splat_ranges_and_interpolated_regex_fold() {
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/base_limits.rb",
+            "class BaseLimits
+  SESSION_ID = /\\A[a-z0-9-]{1,32}\\z/
+  NAME_MAX = 120
+  RECIPE_SIZE = 12
+  AUTHOR_KINDS = %w[user agent].freeze
+  SAMPLE_RANGE = (0..100)
+  MONITOR_MODE = 'monitor'.freeze
+  SCRIPT_MODES = %w[once each].freeze
+end
+",
+        ),
+        (
+            "app/models/mid_limits.rb",
+            "class MidLimits
+  SESSION_ID = BaseLimits::SESSION_ID
+  NAME_MAX = BaseLimits::NAME_MAX
+  ACTOR_KINDS = (BaseLimits::AUTHOR_KINDS + %w[system]).freeze
+  RECIPE = /\\A[a-f0-9]{#{BaseLimits::RECIPE_SIZE}}\\z/
+  RUN_MODES = [ *BaseLimits::SCRIPT_MODES, BaseLimits::MONITOR_MODE ].freeze
+end
+",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord
+  LOCAL_SESSION_ID = MidLimits::SESSION_ID
+  LOCAL_NAME_MAX = MidLimits::NAME_MAX
+  ARMED = %w[pending].freeze
+  DEPLOY_STATES = [ *ARMED, 'failed', 'live' ].freeze
+  SYM_A = :alpha
+  SYM_LIST = [ *%i[beta], SYM_A ].freeze
+
+  validates :slug, format: { with: LOCAL_SESSION_ID }
+  validates :text, length: { maximum: LOCAL_NAME_MAX }
+  validates :category, inclusion: { in: MidLimits::ACTOR_KINDS }
+  validates :code, format: { with: MidLimits::RECIPE }
+  validates :mode, inclusion: { in: MidLimits::RUN_MODES }
+  validates :kind, inclusion: { in: DEPLOY_STATES }
+  validates :label, inclusion: { in: SYM_LIST }
+  validates :name, numericality: { only_integer: true, in: BaseLimits::SAMPLE_RANGE }
+end
+",
+        ),
+    ]);
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+    assert!(matches!(
+        rules(&app, "Widget", "slug").as_slice(),
+        [ValidationRule::Format { pattern, .. }] if pattern == r"\A[a-z0-9-]{1,32}\z"
+    ));
+    assert!(matches!(
+        rules(&app, "Widget", "text").as_slice(),
+        [ValidationRule::Length { max: Some(120), .. }]
+    ));
+    assert!(matches!(
+        rules(&app, "Widget", "category").as_slice(),
+        [ValidationRule::Inclusion { values, .. }] if values == &vec![
+            Literal::Str { value: "user".into() },
+            Literal::Str { value: "agent".into() },
+            Literal::Str { value: "system".into() },
+        ]
+    ));
+    assert!(matches!(
+        rules(&app, "Widget", "code").as_slice(),
+        [ValidationRule::Format { pattern, .. }] if pattern == r"\A[a-f0-9]{12}\z"
+    ));
+    assert!(matches!(
+        rules(&app, "Widget", "mode").as_slice(),
+        [ValidationRule::Inclusion { values, .. }] if values == &vec![
+            Literal::Str { value: "once".into() },
+            Literal::Str { value: "each".into() },
+            Literal::Str { value: "monitor".into() },
+        ]
+    ));
+    assert!(matches!(
+        rules(&app, "Widget", "kind").as_slice(),
+        [ValidationRule::Inclusion { values, .. }] if values == &vec![
+            Literal::Str { value: "pending".into() },
+            Literal::Str { value: "failed".into() },
+            Literal::Str { value: "live".into() },
+        ]
+    ));
+    // Symbol atoms preserve their Symbol kind (not coerced to String).
+    assert!(matches!(
+        rules(&app, "Widget", "label").as_slice(),
+        [ValidationRule::Inclusion { values, .. }] if values == &vec![
+            Literal::Sym { value: roundhouse::Symbol::from("beta") },
+            Literal::Sym { value: roundhouse::Symbol::from("alpha") },
+        ]
+    ));
+    assert!(matches!(
+        rules(&app, "Widget", "name").as_slice(),
+        [ValidationRule::Numericality { in_range: Some(r), .. }] if r.begin == 0.0 && r.end == 100.0 && !r.exclusive
+    ));
+}
+
+#[test]
+fn cyclic_cross_owner_aliases_terminate_and_stay_a_gap() {
+    let (app, gaps) = ingest(&[
+        ("app/models/loop_a.rb", "module LoopA\n  LIMIT = LoopB::LIMIT\nend\n"),
+        ("app/models/loop_b.rb", "module LoopB\n  LIMIT = LoopA::LIMIT\nend\n"),
+        ("app/models/widget.rb", "class Widget < ApplicationRecord\n  validates :text, length: { maximum: LoopA::LIMIT }\nend\n"),
+    ]);
+    assert!(rules(&app, "Widget", "text").is_empty());
+    assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":text,")), "{gaps:?}");
+}
+
+#[test]
+fn recipe_does_not_capture_later_local_constant_over_enclosing_module() {
+    let other = "module Other\n  LIST = %w[x].freeze\nend\n";
+    let widget = "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Outer::Limits::ALL }\nend\n";
+
+    // Forward local `LIMIT = 9` defined AFTER `ALL = [*Other::LIST, LIMIT]` must not
+    // replace enclosing `Outer::LIMIT = 3` with `9`.
+    let forward_shadow = r#"
+module Outer
+  LIMIT = 3
+  module Limits
+    ALL = [*Other::LIST, LIMIT]
+    LIMIT = 9
+  end
+end
+"#;
+    let (app, gaps) = ingest(&[
+        ("app/models/other.rb", other),
+        ("app/models/outer.rb", forward_shadow),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert!(
+        rules(&app, "Widget", "kind").is_empty(),
+        "must not fold wrong later local value into ALL: {:?}",
+        rules(&app, "Widget", "kind")
+    );
+    assert!(gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+
+    // A local constant defined BEFORE `ALL` still folds cleanly.
+    let prior_local = r#"
+module Outer
+  LIMIT = 3
+  module Limits
+    LIMIT = 9
+    ALL = [*Other::LIST, LIMIT]
+  end
+end
+"#;
+    let (app, gaps) = ingest(&[
+        ("app/models/other.rb", other),
+        ("app/models/outer.rb", prior_local),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+    assert!(
+        matches!(
+            rules(&app, "Widget", "kind").as_slice(),
+            [ValidationRule::Inclusion { values, .. }]
+                if values.len() == 2
+                    && matches!(&values[0], Literal::Str { value } if value == "x")
+                    && matches!(&values[1], Literal::Int { value } if *value == 9)
+        ),
+        "expected [\"x\", 9], got: {:?}",
+        rules(&app, "Widget", "kind")
+    );
+
+    // Enclosing `Outer::LIMIT = 3` without a shadowing local folds to `["x", 3]`.
+    let enclosing_only = r#"
+module Outer
+  LIMIT = 3
+  module Limits
+    ALL = [*Other::LIST, LIMIT]
+  end
+end
+"#;
+    let (app, gaps) = ingest(&[
+        ("app/models/other.rb", other),
+        ("app/models/outer.rb", enclosing_only),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+    assert!(
+        matches!(
+            rules(&app, "Widget", "kind").as_slice(),
+            [ValidationRule::Inclusion { values, .. }]
+                if values.len() == 2
+                    && matches!(&values[0], Literal::Str { value } if value == "x")
+                    && matches!(&values[1], Literal::Int { value } if *value == 3)
+        ),
+        "expected [\"x\", 3], got: {:?}",
+        rules(&app, "Widget", "kind")
+    );
+}

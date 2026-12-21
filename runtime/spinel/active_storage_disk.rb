@@ -65,6 +65,10 @@ module ActiveStorage
   end
 
   class Blob
+    def self.compute_checksum(data)
+      Digest::MD5.base64digest(data)
+    end
+
     # Rails' `ActiveStorage::Blob` is an `ActionText::Attachable`: the
     # sgid a rich-text `<action-text-attachment>` node carries for an
     # uploaded file (campfire's helper tests embed one). Here, not in
@@ -598,7 +602,7 @@ module ActionView
   module ViewHelpers
     def self.polymorphic_url(record, only_path: false)
       if record.is_a?(ActiveStorage::Attached)
-        record.url
+        record.route_url
       elsif record.is_a?(ActiveStorage::VariantWithRecord)
         record.url
       else

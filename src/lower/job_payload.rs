@@ -1062,7 +1062,10 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
         let own_name = lc.name.0.as_str().to_string();
         if matches!(job_adapter(app, &own_name).as_deref(), Some("inline" | "test")) { continue; }
         let Some(plan) = app.job_plans.iter().find(|p| p.job == own_name) else { continue };
-        if (sidekiq || solid_queue) && plan.is_payload() {
+        // Under every adapter that queues (`:inline`/`:test` left above):
+        // a scheduled payload job is reloaded and held to COMMIT as an
+        // unscheduled one is.
+        if plan.is_payload() {
             if let Some(with) = lc.methods.iter_mut().find(|m| {
                 m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "perform_later_with"
             }) {
@@ -1296,13 +1299,17 @@ fn rewrite_enqueue(body: &mut Expr, plan: &JobPlan, args: Vec<Expr>, sidekiq: Op
         if !is_active_job_call(cond, "drain_registered") {
             continue;
         }
-        if !is_active_job_call(enqueue, "enqueue_on") {
+        // `enqueue_at_on(at, queue, work)` is `perform_later_with`'s: a
+        // job for later, written with its time.
+        let scheduled = is_active_job_call(enqueue, "enqueue_at_on");
+        if !scheduled && !is_active_job_call(enqueue, "enqueue_on") {
             continue;
         }
         let span = enqueue.span;
-        let queue = match &*enqueue.node {
-            ExprNode::Send { args, .. } => args.first().cloned(),
-            _ => None,
+        let (at, queue) = match &*enqueue.node {
+            ExprNode::Send { args, .. } if scheduled => (args.first().cloned(), args.get(1).cloned()),
+            ExprNode::Send { args, .. } => (None, args.first().cloned()),
+            _ => (None, None),
         };
         let Some(queue) = queue else { continue };
         if let Some(mut push_args) = sidekiq {
@@ -1338,12 +1345,13 @@ fn rewrite_enqueue(body: &mut Expr, plan: &JobPlan, args: Vec<Expr>, sidekiq: Op
                 recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveJob")] })),
                 // `enqueue_payload_after_commit` holds it while a
                 // transaction is open (`runtime/job_registry.rb`).
-                method: Symbol::from(if plan.enqueue_after_commit {
-                    "enqueue_payload_after_commit_on"
-                } else {
-                    "enqueue_payload_on"
+                method: Symbol::from(match (plan.enqueue_after_commit, at.is_some()) {
+                    (true, false) => "enqueue_payload_after_commit_on",
+                    (false, false) => "enqueue_payload_on",
+                    (true, true) => "enqueue_payload_after_commit_at_on",
+                    (false, true) => "enqueue_payload_at_on",
                 }),
-                args: vec![queue, payload],
+                args: at.into_iter().chain([queue, payload]).collect(),
                 block: None,
                 parenthesized: true,
             },

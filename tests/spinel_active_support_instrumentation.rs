@@ -32,7 +32,7 @@ Db.with_connection do
   Article.all.to_a
   Views::Articles.article(article)
 end
-raise "no select: #{sqls}" unless sqls.any? { |s| s.include?("FROM articles") }
+raise "no select: #{sqls}" unless sqls.any? { |s| s.include?("FROM articles") || s.include?("FROM \"articles\"") }
 raise "no cache hit: #{cached}" unless cached.include?(true)
 raise "a negative span: #{spans}" if spans.any? { |s| s < 0.0 }
 raise "every span is zero: #{spans}" unless spans.any? { |s| s > 0.0 }

@@ -1080,7 +1080,12 @@ fn render_params(m: &MethodDef) -> (Vec<String>, Vec<String>) {
                 decls.push(format!("{nty} {pn} = null"));
                 prelude.push(format!("{pn} ??= {ctor};"));
             }
-            Some(d) if is_constant(d) => {
+            // C# takes only null or a string as an `object` parameter's default (CS1763): `checked = false`
+            // there goes through the coalesce below.
+            Some(d) if is_constant(d)
+                && !(ty.trim_end_matches('?') == "object"
+                    && !matches!(&*d.node, ExprNode::Lit { value: Literal::Nil | Literal::Str { .. } })) =>
+            {
                 decls.push(format!("{ty} {pn} = {}", emit_expr(d)));
             }
             Some(d) => {
@@ -1259,7 +1264,7 @@ fn body_has_yield(e: &Expr) -> bool {
 }
 
 fn find_super_args(e: &Expr) -> Option<Vec<String>> {
-    if let ExprNode::Super { args } = &*e.node {
+    if let ExprNode::Super { args, .. } = &*e.node {
         return Some(
             args.as_ref().map(|a| a.iter().map(emit_expr).collect()).unwrap_or_default(),
         );

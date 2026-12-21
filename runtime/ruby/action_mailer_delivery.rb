@@ -14,20 +14,22 @@ end
 
 module ActionMailer
   module Delivery
-    def self.deliver(method, mail, smtp_settings)
+    def self.deliver(method, mail, settings)
       date = Time.now.strftime("%a, %d %b %Y %H:%M:%S %z")
       host = Socket.gethostname
       message_id = SecureRandom.hex(7) + "_" + Process.pid.to_s + "@" + host + ".mail"
       boundary = "--==_mimepart_" + SecureRandom.hex(7) + "_" + Process.pid.to_s
-      text = mail.encoded(date, message_id, boundary)
+      inner = "--==_mimepart_" + SecureRandom.hex(7) + "_" + Process.pid.to_s
+      text = mail.encoded(date, message_id, boundary, inner)
       from = (mail.from || []).first.to_s
       to = mail.envelope_to
       if method == :smtp
-        Delivery.smtp(smtp_settings, text, from, to)
+        Delivery.smtp(settings, text, from, to)
       elsif method == :sendmail
         Delivery.sendmail(text, from, to)
       elsif method == :file
-        Delivery.file(text, to)
+        location = settings[:location]
+        Delivery.file(text, to, location.nil? ? nil : location.to_s)
       else
         raise ArgumentError, "Invalid delivery method #{method.inspect}"
       end
@@ -125,9 +127,8 @@ module ActionMailer
 
     # Mail's file delivery: the message, then a blank line, appended to `tmp/mails/<address>` under the app's root
     # for each distinct recipient.
-    def self.file(text, to)
-      tmp = File.join(Rails.root.to_s, "tmp")
-      dir = File.join(tmp, "mails")
+    def self.file(text, to, location)
+      dir = location.nil? ? File.join(File.join(Rails.root.to_s, "tmp"), "mails") : location
       # Not `Dir.mkdir` after `Dir.exist?`: another process delivering at once may create it in between.
       FileUtils.mkdir_p(dir)
       to.uniq.each { |address| File.write(File.join(dir, File.basename(address)), text + "\r\n\r\n", mode: "a") }

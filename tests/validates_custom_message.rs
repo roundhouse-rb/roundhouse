@@ -79,3 +79,63 @@ fn other_messages_stay_the_gap_with_the_default_message() {
         );
     }
 }
+
+#[test]
+fn interpolated_constant_and_joined_list_messages_fold_while_symbol_const_stays_gap() {
+    let src = r#"class Widget < ApplicationRecord
+  NAME_MAX = 60
+  EFFORTS = %w[low medium high].freeze
+  TRANSPORTS = { "stdio" => "Stdio", "http" => "HTTP" }.freeze
+  STATIC_MSG = "cannot be blank".freeze
+  SYM_KEY = :custom_key
+
+  validates :name, length: { maximum: NAME_MAX, message: "at most #{NAME_MAX} chars" }
+  validates :effort, inclusion: { in: EFFORTS, message: "must be one of: #{EFFORTS.join(', ')}" }
+  validates :transport, inclusion: { in: TRANSPORTS.keys, message: "use #{TRANSPORTS.keys.join(' / ')}" }
+  validates :title, presence: { message: STATIC_MSG }
+  validates :keyed, presence: { message: SYM_KEY }
+end
+"#;
+    roundhouse::ingest::survey::activate();
+    let (model, diags) = roundhouse::ingest::prism::scope(|| {
+        roundhouse::ingest::ingest_model(
+            src.as_bytes(),
+            "app/models/widget.rb",
+            &roundhouse::schema::Schema::default(),
+            &Default::default(),
+        )
+        .unwrap()
+        .unwrap()
+    });
+    let _ = roundhouse::ingest::survey::drain();
+    let warnings: Vec<String> = diags
+        .into_iter()
+        .filter(|d| d.severity == roundhouse::diagnostic::Severity::Warning)
+        .map(|d| d.message)
+        .collect();
+    let find_msg = |attr: &str| -> Option<String> {
+        model.body.iter().find_map(|item| match item {
+            roundhouse::dialect::ModelBodyItem::Validation { validation, .. }
+                if validation.attribute.as_str() == attr =>
+            {
+                validation.message.clone().or_else(|| {
+                    validation.rules.iter().find_map(|r| match r {
+                        roundhouse::dialect::ValidationRule::Length { message, .. } => message.clone(),
+                        _ => None,
+                    })
+                })
+            }
+            _ => None,
+        })
+    };
+    assert_eq!(find_msg("name").as_deref(), Some("at most 60 chars"), "{warnings:?}");
+    assert_eq!(find_msg("effort").as_deref(), Some("must be one of: low, medium, high"), "{warnings:?}");
+    assert_eq!(find_msg("transport").as_deref(), Some("use stdio / http"), "{warnings:?}");
+    assert_eq!(find_msg("title").as_deref(), Some("cannot be blank"), "{warnings:?}");
+    for attr in ["name", "effort", "transport", "title"] {
+        assert!(!warnings.iter().any(|w| w.contains(&format!("validates :{attr},"))), "{attr}: {warnings:?}");
+    }
+    // A Symbol constant is an I18n key in Rails, never a literal message string.
+    assert!(find_msg("keyed").is_none());
+    assert!(warnings.iter().any(|w| w.contains("validates :keyed,") && w.contains("message")), "{warnings:?}");
+}

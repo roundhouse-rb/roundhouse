@@ -3,8 +3,8 @@
 //! `ViewHelpers.*` / `RouteHelpers.*` / `Inflector.*` Sends, and
 //! handles URL-position argument lowering.
 
-use crate::expr::{Expr, ExprNode, InterpPart, Literal};
-use crate::ident::Symbol;
+use crate::expr::{Expr, ExprNode, InterpPart, LValue, Literal};
+use crate::ident::{Symbol, VarId};
 use crate::naming::{singularize, snake_case};
 use crate::span::Span;
 use crate::ty::Ty;
@@ -228,11 +228,41 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         // Rails' `pluralize` returns a String that isn't html-safe (the
         // word is the caller's), so the template escapes it, as it does
         // `truncate`'s.
-        Pluralize { count, word } => {
+        Pluralize { count, word, plural } => {
+            let count = rewrite_helpers_in_expr(*count, ctx);
+            let word = rewrite_helpers_in_expr(*word, ctx);
+            let plural = plural.cloned().map(|p| rewrite_helpers_in_expr(&p, ctx));
             let pluralized = crate::lower::view::pluralize_helper_call(
-                (*count).clone(), (*word).clone(),
+                count, word, plural,
             );
             Some(view_helpers_call("html_escape", vec![pluralized]))
+        }
+        // Rails' `escape_javascript` answers an html-safe String only for an html-safe text; `<%= %>` escapes the rest.
+        EscapeJavascript { text } => {
+            // A receiverless helper (`content_tag`, `link_to`, `raw`) answers markup Rails marks html-safe.
+            // Not every helper: one answering plain text (`dom_id`, `pluralize`) is unsafe in Rails and escaped by `<%= %>`.
+            let markup = is_markup_helper_call(text, ctx)
+                || matches!(&*text.node, ExprNode::Send { recv: None, method, args, .. }
+                    if matches!(method.as_str(), "raw" | "h" | "html_escape") && args.len() == 1 && !ctx.is_local(method.as_str()));
+            // Not the text as written: a helper inside it (`j truncate(…)`) lowers first, as at the top of `<%= %>`.
+            let text = rewrite_helpers_in_expr(text, ctx);
+            let raw_arg = |e: &Expr| match &*e.node {
+                ExprNode::Send { recv, method, args, .. }
+                    if method.as_str() == "raw" && args.len() == 1
+                        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|p| p.as_str() == "ViewHelpers"))) =>
+                {
+                    Some(args[0].clone())
+                }
+                _ => None,
+            };
+            let js = |e: Expr| view_helpers_call("escape_javascript", vec![lit_str_coerce(e)]);
+            if let Some(safe) = raw_arg(&text).or_else(|| super::walker::safe_buffer_value(&text, ctx)) {
+                Some(js(safe))
+            } else if markup {
+                Some(js(text))
+            } else {
+                Some(view_helpers_call("html_escape", vec![js(text)]))
+            }
         }
         Truncate { text, opts } => {
             // Spinel-blog convention: `truncate` returns a plain
@@ -474,7 +504,25 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                 },
             ))
         }
-        ButtonTo { text, target, opts } => emit_button_to_inline(text, target, *opts, ctx),
+        ButtonTo { text, target, opts } => emit_button_to_inline(text, target, *opts, ctx).or_else(|| {
+            // The inline form declines a label and a url computed as a
+            // String that both run code (its markup writes the url first).
+            // The runtime `button_to_raw` takes them in Ruby's order, the
+            // label escaped once as the inline form escapes it; without
+            // this the call stayed bare and the view module raised
+            // NoMethodError.
+            if !matches!(target.ty, Some(crate::ty::Ty::Str)) {
+                return None;
+            }
+            // The options are lowered as the url is: a helper in them (`form_class: truncate(x, length: 4)`) is no
+            // method of the view module, and the call that wraps it is not walked again. The runtime escapes each
+            // value it writes, so a value already escaped is passed unescaped (`attr_option_values`).
+            let mut args = vec![escaped_label(text, ctx), rewrite_helpers_in_expr(target, ctx)];
+            if let Some(o) = opts {
+                args.push(attr_option_values(o, ctx));
+            }
+            Some(view_helpers_call("button_to_raw", args))
+        }),
         // Layout-`<head>` helpers — bare zero-arg ViewHelpers calls.
         CsrfMetaTags => Some(view_helpers_call("csrf_meta_tags", Vec::new())),
         CspMetaTag => Some(view_helpers_call("csp_meta_tag", Vec::new())),
@@ -683,14 +731,28 @@ fn str_lit(value: String) -> Expr {
 
 fn view_stream_name(streamables: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
     use crate::lower::broadcasts::Streamable;
-    // ONE streamable that is not a bare record name is the app spelling
-    // the stream itself — `turbo_stream_from "article_#{@article.id}
-    // _comments"` is the blog's, and the name it builds is already the
-    // whole convention. Pass it through untouched; only the multi-part
-    // form needs a spelling, because only it has parts to join. A sole
-    // String-typed value is that too; a Symbol-typed one is not, since
-    // the name is its text (`turbo_stream_from Broadcasts::PUBLIC_INDEX`).
-    if let [only] = streamables {
+    // Strip trailing options hashes (`channel: ...`) before checking the
+    // streamable operands: `turbo_stream_from *parts, channel: Foo` still has
+    // a single splatted streamable list.
+    let non_hash: Vec<&Expr> = streamables
+        .iter()
+        .filter(|arg| !matches!(&*arg.node, ExprNode::Hash { .. }))
+        .collect();
+    if let [only] = non_hash.as_slice() {
+        // `turbo_stream_from *expr`: unwrap the splat so `expr` (an Array of
+        // streamables) passes as the single `stream` argument to
+        // `ActionView::ViewHelpers.turbo_stream_from(stream, channel)` instead
+        // of splatting multiple positional args before `channel`.
+        if let ExprNode::Splat { value } = &*only.node {
+            return Some(value.clone());
+        }
+        // ONE streamable that is not a bare record name is the app spelling
+        // the stream itself — `turbo_stream_from "article_#{@article.id}
+        // _comments"` is the blog's, and the name it builds is already the
+        // whole convention. Pass it through untouched; only the multi-part
+        // form needs a spelling, because only it has parts to join. A sole
+        // String-typed value is that too; a Symbol-typed one is not, since
+        // the name is its text (`turbo_stream_from Broadcasts::PUBLIC_INDEX`).
         let bare = matches!(&*only.node,
             ExprNode::Lit { value: Literal::Sym { .. } })
             || streamable_record_name(only).is_some_and(|n| ctx.model_singulars.contains(&n))
@@ -699,6 +761,18 @@ fn view_stream_name(streamables: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
         if !bare {
             return Some((*only).clone());
         }
+    }
+    // Mixed splat + other streamables (`turbo_stream_from *parts, :extra`):
+    // pack them into a single Array so runtime `stream_name_from` flattens
+    // and encodes them with the right `:`-joined stream name.
+    if non_hash.iter().any(|arg| matches!(&*arg.node, ExprNode::Splat { .. })) {
+        return Some(Expr::new(
+            crate::span::Span::synthetic(),
+            ExprNode::Array {
+                elements: non_hash.into_iter().cloned().collect(),
+                style: crate::expr::ArrayStyle::Brackets,
+            },
+        ));
     }
     let mut parts = Vec::new();
     for arg in streamables {
@@ -726,7 +800,26 @@ fn view_stream_name(streamables: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
                     // Rails' `to_param` of a Symbol or String is its text.
                     parts.push(Streamable::Text { value: arg.clone() });
                 } else {
-                    return None;
+                    // Arbitrary streamable expression (e.g. `row.container, :heartbeat`
+                    // where `container` is an association whose model class has a
+                    // different name): pack all non-option streamables into an Array so
+                    // runtime `Turbo::Streams::StreamName.stream_name_from` resolves
+                    // each element (`to_gid_param` for records, `to_s` otherwise).
+                    let elems: Vec<Expr> = streamables
+                        .iter()
+                        .filter(|a| !matches!(&*a.node, ExprNode::Hash { .. }))
+                        .map(|a| rewrite_helpers_in_expr(a, ctx))
+                        .collect();
+                    if elems.is_empty() {
+                        return None;
+                    }
+                    return Some(Expr::new(
+                        elems[0].span,
+                        ExprNode::Array {
+                            elements: elems,
+                            style: crate::expr::ArrayStyle::Brackets,
+                        },
+                    ));
                 }
             }
         }
@@ -797,7 +890,29 @@ fn escaped_label(text: &Expr, ctx: &ViewCtx) -> Expr {
     // An escape the template applied (`h(x)`, `ERB::Util.html_escape(x)`)
     // is html-safe in Rails: escaped here once, before the rewrite folds a
     // literal one to text that no longer looks escaped.
-    let escaped_arg = match &*text.node {
+    if let Some(arg) = template_escape_arg(text, ctx) {
+        let lowered = rewrite_helpers_in_expr(arg, ctx);
+        // `h` hands an html-safe value back as it is: escaping `h(truncate(x))` again wrote `&amp;lt;`.
+        if super::walker::safe_buffer_value(&lowered, ctx).is_some() {
+            return escaped_label(arg, ctx);
+        }
+        return view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]);
+    }
+    // A label Rails holds as an html-safe buffer (an escape the view helpers
+    // applied, `truncate(x) + "!"`, `x.html_safe`) is written as it is.
+    let lowered = rewrite_helpers_in_expr(text, ctx);
+    match super::walker::safe_buffer_value(&lowered, ctx) {
+        // The view helpers' escape and a `+` of buffers are Strings already.
+        Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "+")) => safe,
+        Some(safe) => lit_str_coerce(safe),
+        None => view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]),
+    }
+}
+
+/// The argument of an escape the template applied (`h(x)`, `ERB::Util.html_escape(x)`, `ERB::Util.h(x)`), read
+/// before the rewrite, which folds a literal one to text that no longer looks escaped.
+fn template_escape_arg<'a>(e: &'a Expr, ctx: &ViewCtx) -> Option<&'a Expr> {
+    match &*e.node {
         ExprNode::Send { recv: None, method, args, block: None, .. }
             if method.as_str() == "h" && args.len() == 1 && !ctx.is_local("h") =>
         {
@@ -811,19 +926,42 @@ fn escaped_label(text: &Expr, ctx: &ViewCtx) -> Expr {
             Some(&args[0])
         }
         _ => None,
+    }
+}
+
+/// The options of the runtime `button_to_raw`, lowered as the template's own expressions are. The runtime escapes
+/// every value it writes (the form's class, the button's attributes, a `data:` value), so a whole value Rails holds
+/// html-safe, an escape the template applied or a helper the rewrite lowers to the view helpers' escape
+/// (`truncate(…)`), goes in unescaped: the runtime's escape is then the only one, as Rails writes an html-safe value
+/// as it is. A safe value joined with other text is left as it is.
+fn attr_option_values(opts: &Expr, ctx: &ViewCtx) -> Expr {
+    let ExprNode::Hash { entries, kwargs } = &*opts.node else {
+        return rewrite_helpers_in_expr(opts, ctx);
     };
-    if let Some(arg) = escaped_arg {
-        return view_helpers_call("html_escape", vec![lit_str_coerce(rewrite_helpers_in_expr(arg, ctx))]);
-    }
-    // A label Rails holds as an html-safe buffer (an escape the view helpers
-    // applied, `truncate(x) + "!"`, `x.html_safe`) is written as it is.
-    let lowered = rewrite_helpers_in_expr(text, ctx);
-    match super::walker::safe_buffer_value(&lowered, ctx) {
-        // The view helpers' escape and a `+` of buffers are Strings already.
-        Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "+")) => safe,
-        Some(safe) => lit_str_coerce(safe),
-        None => view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]),
-    }
+    let entries = entries
+        .iter()
+        .map(|(k, v)| {
+            let value = if matches!(&*v.node, ExprNode::Hash { .. }) {
+                attr_option_values(v, ctx)
+            } else if let Some(arg) = template_escape_arg(v, ctx) {
+                lit_str_coerce(rewrite_helpers_in_expr(arg, ctx))
+            } else {
+                let lowered = rewrite_helpers_in_expr(v, ctx);
+                match &*lowered.node {
+                    ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                        if method.as_str() == "html_escape"
+                            && args.len() == 1
+                            && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) =>
+                    {
+                        args[0].clone()
+                    }
+                    _ => lowered,
+                }
+            };
+            (rewrite_helpers_in_expr(k, ctx), value)
+        })
+        .collect();
+    Expr { node: Box::new(ExprNode::Hash { entries, kwargs: *kwargs }), ..opts.clone() }
 }
 
 /// The anchor both spellings share, split where the link's CONTENT
@@ -873,7 +1011,9 @@ pub(crate) fn link_to_wrapper_markup(
 }
 
 /// Inline-expand `button_to text, url, opts` into the wrapping
-/// `<form action="..." method="post" class="<form_class>">...</form>`
+/// `<form class="<form_class>" method="post" action="...">...</form>`
+/// (`action` first when both the class and the url run code: see
+/// [`button_to_wrapper_markup`])
 /// + method override hidden input + `<button>` + CSRF token hidden
 /// input shape Rails' runtime button_to produces. `method:` and
 /// `form_class:` are peeled off `opts` at lower time; the rest
@@ -885,7 +1025,7 @@ fn emit_button_to_inline(
     opts: Option<&Expr>,
     ctx: &ViewCtx,
 ) -> Option<Expr> {
-    let (prefix, suffix) = button_to_wrapper_parts(url, opts, ctx, inert_label(text, ctx))?;
+    let (_prelude, prefix, suffix) = button_to_wrapper_parts(url, opts, ctx, inert_label(text, ctx), false)?;
     let mut parts = prefix;
     parts.push(InterpPart::Expr { expr: escaped_label(text, ctx) });
     parts.extend(suffix);
@@ -920,14 +1060,18 @@ pub(super) fn emit_inline_helper_block(
     // second; the block replaces the positional form's leading label.
     let url = args.first()?;
     let opts = args.get(1);
-    let (prefix, suffix) = match method {
-        // The url is evaluated before the block's content, as the
-        // markup writes them.
-        "button_to" => button_to_wrapper_parts(url, opts, ctx, true)?,
-        "link_to" => link_to_wrapper_parts(url, opts, ctx, true)?,
+    let (prelude, prefix, suffix) = match method {
+        // The url and options (including `params:`) are evaluated before the
+        // block's content, matching Ruby call argument order.
+        "button_to" => button_to_wrapper_parts(url, opts, ctx, true, true)?,
+        "link_to" => {
+            let (p, s) = link_to_wrapper_parts(url, opts, ctx, true)?;
+            (Vec::new(), p, s)
+        }
         _ => return None,
     };
-    let mut out = vec![super::accumulator_append_call(string_interp(prefix), ctx)];
+    let mut out = prelude;
+    out.push(super::accumulator_append_call(string_interp(prefix), ctx));
     let inner_ctx = ctx.with_locals(block_params.iter().map(|p| p.as_str().to_string()));
     out.extend(super::walker::walk_body(body, &inner_ctx));
     out.push(super::accumulator_append_call(string_interp(suffix), ctx));
@@ -943,9 +1087,10 @@ fn button_to_wrapper_parts(
     opts: Option<&Expr>,
     ctx: &ViewCtx,
     string_ok: bool,
-) -> Option<(Vec<InterpPart>, Vec<InterpPart>)> {
+    bind_params_before_block: bool,
+) -> Option<(Vec<Expr>, Vec<InterpPart>, Vec<InterpPart>)> {
     let url_expr = emit_url_arg(url, ctx, string_ok)?;
-    Some(button_to_wrapper_markup(url_expr, hash_entries(opts)))
+    Some(button_to_wrapper_markup(url_expr, hash_entries(opts), bind_params_before_block))
 }
 
 /// The markup itself, with the URL already resolved — everything in
@@ -958,34 +1103,164 @@ fn button_to_wrapper_parts(
 /// the markup, so a `<form>` shape measured against Rails once cannot
 /// drift between the two spellings.
 pub(crate) fn button_to_wrapper_markup(
-    url_expr: Expr,
+    mut url_expr: Expr,
     mut opts_entries: Vec<(Expr, Expr)>,
-) -> (Vec<InterpPart>, Vec<InterpPart>) {
+    bind_params_before_block: bool,
+) -> (Vec<Expr>, Vec<InterpPart>, Vec<InterpPart>) {
+    fn is_lit_only(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. } => true,
+            ExprNode::Hash { entries, .. } => {
+                entries.iter().all(|(k, v)| is_lit_only(k) && is_lit_only(v))
+            }
+            ExprNode::Array { elements, .. } => elements.iter().all(is_lit_only),
+            _ => false,
+        }
+    }
+    fn is_lit_or_var(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. } | ExprNode::Var { .. } => true,
+            ExprNode::Hash { entries, .. } => {
+                entries.iter().all(|(k, v)| is_lit_or_var(k) && is_lit_or_var(v))
+            }
+            ExprNode::Array { elements, .. } => elements.iter().all(is_lit_or_var),
+            _ => false,
+        }
+    }
+    fn is_sym_key(k: &Expr, want: &str) -> bool {
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == want)
+    }
+    fn bind_in_order(
+        e: Expr,
+        prelude: &mut Vec<Expr>,
+        counter: &mut usize,
+        recurse_hash: bool,
+        preserve_array: bool,
+    ) -> Expr {
+        if preserve_array && let ExprNode::Array { elements, style } = &*e.node {
+            let new_elements = elements
+                .iter()
+                .map(|el| match &*el.node {
+                    ExprNode::Splat { value } => Expr::new(
+                        el.span,
+                        ExprNode::Splat {
+                            value: bind_in_order(value.clone(), prelude, counter, false, false),
+                        },
+                    ),
+                    _ => bind_in_order(el.clone(), prelude, counter, true, true),
+                })
+                .collect();
+            return Expr::new(e.span, ExprNode::Array { elements: new_elements, style: *style });
+        }
+        if recurse_hash && let ExprNode::Hash { entries, kwargs } = &*e.node {
+            let new_entries = entries
+                .iter()
+                .map(|(k, v)| {
+                    let is_class = is_sym_key(k, "class");
+                    (
+                        bind_in_order(k.clone(), prelude, counter, false, false),
+                        bind_in_order(v.clone(), prelude, counter, true, is_class),
+                    )
+                })
+                .collect();
+            return Expr::new(e.span, ExprNode::Hash { entries: new_entries, kwargs: *kwargs });
+        }
+        if matches!(&*e.node, ExprNode::Lit { .. }) {
+            return e;
+        }
+        let idx = *counter;
+        *counter += 1;
+        let tmp = Symbol::from(format!("__rh_bt_opt_{}_{idx}", e.span.start));
+        prelude.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: tmp.clone() },
+                value: e,
+            },
+        ));
+        Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: tmp })
+    }
+
+    let mut prelude = Vec::new();
+    let has_non_lit_params = opts_entries
+        .iter()
+        .any(|(k, v)| is_sym_key(k, "params") && !is_lit_only(v));
+    let non_lit_count = usize::from(!is_lit_only(&url_expr))
+        + opts_entries.iter().filter(|(_, v)| !is_lit_only(v)).count();
+    let has_impure_arg = !is_lit_or_var(&url_expr)
+        || opts_entries.iter().any(|(_, v)| !is_lit_or_var(v));
+    if bind_params_before_block && (has_non_lit_params || (has_impure_arg && non_lit_count > 1)) {
+        let mut counter = 0usize;
+        url_expr = bind_in_order(url_expr, &mut prelude, &mut counter, false, false);
+        for (k, v) in &mut opts_entries {
+            let is_params = is_sym_key(k, "params");
+            let is_class = is_sym_key(k, "class");
+            let orig = std::mem::replace(
+                v,
+                Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+            );
+            *v = bind_in_order(orig, &mut prelude, &mut counter, !is_params, is_class);
+        }
+    }
+
     let method_expr = take_opt(&mut opts_entries, "method").unwrap_or_else(default_method_sym);
-    let form_class_expr =
-        take_opt(&mut opts_entries, "form_class").unwrap_or_else(default_form_class);
+    // `form:` — the `<form>`'s own attributes (`form: { data: { turbo:
+    // false } }`); a `class:` among them is the form's class, and then
+    // Rails leaves `form_class:` in the button's options. A computed
+    // Hash renders through `render_attrs`.
+    let form_opts = take_opt(&mut opts_entries, "form");
+    let mut form_entries: Vec<(Expr, Expr)> = Vec::new();
+    let mut form_computed: Option<Expr> = None;
+    match form_opts {
+        Some(f) => match &*f.node {
+            ExprNode::Hash { entries, .. } => form_entries = entries.clone(),
+            _ => form_computed = Some(f),
+        },
+        None => {}
+    }
+    let form_class_expr = match take_opt(&mut form_entries, "class") {
+        Some(class) => class,
+        None => take_opt(&mut opts_entries, "form_class").unwrap_or_else(default_form_class),
+    };
+    // `params:` — hidden inputs after the button and the token
+    // (`ViewHelpers.button_to_params`, Rails' `to_form_params`).
+    let params_expr = take_opt(&mut opts_entries, "params");
     // Remaining entries become `<button>` attributes.
     let button_opts = opts_entries;
 
     // Rails' GET form carries neither a method override nor the token (`button_to_html` reads a computed one).
     let get = super::form_with::is_get(&method_expr);
     let token_input = super::form_with::csrf_token_input_for(&url_expr, &method_expr);
+    let form_method = if get { "get" } else { "post" };
+    let literal = |e: &Expr| matches!(&*e.node, ExprNode::Lit { .. });
+    let class_first = literal(&form_class_expr) || literal(&url_expr);
+    let class_part = InterpPart::Expr { expr: view_helpers_call("html_escape", vec![form_class_expr]) };
+    let url_part = InterpPart::Expr { expr: view_helpers_call("html_escape", vec![url_expr]) };
     let mut parts: Vec<InterpPart> = Vec::new();
-    // <form action="<href>" method="post" class="<form_class>">
+    if class_first {
+        // <form class="<form_class>" method="post" action="<href>">, the order of Rails' `form_options`. Only where
+        // a literal class (the default `button_to` among them) or a literal url makes the order unobservable: the
+        // markup evaluates what it writes in that order, and Ruby evaluates the url, an argument, before the options.
+        parts.push(InterpPart::Text { value: "<form class=\"".to_string() });
+        parts.push(class_part);
+        parts.push(InterpPart::Text { value: format!("\" method=\"{form_method}\" action=\"") });
+        parts.push(url_part);
+    } else {
+        // A computed `form_class:` with a computed url stays after the url it follows in the call: `action` first.
+        parts.push(InterpPart::Text { value: "<form action=\"".to_string() });
+        parts.push(url_part);
+        parts.push(InterpPart::Text { value: format!("\" method=\"{form_method}\" class=\"") });
+        parts.push(class_part);
+    }
     parts.push(InterpPart::Text {
-        value: "<form action=\"".to_string(),
+        value: "\"".to_string(),
     });
-    parts.push(InterpPart::Expr {
-        expr: view_helpers_call("html_escape", vec![url_expr]),
-    });
+    append_attr_parts(&mut parts, &form_entries);
+    if let Some(computed) = form_computed {
+        parts.push(InterpPart::Expr { expr: view_helpers_call("render_attrs", vec![computed]) });
+    }
     parts.push(InterpPart::Text {
-        value: format!("\" method=\"{}\" class=\"", if get { "get" } else { "post" }),
-    });
-    parts.push(InterpPart::Expr {
-        expr: view_helpers_call("html_escape", vec![form_class_expr]),
-    });
-    parts.push(InterpPart::Text {
-        value: "\">".to_string(),
+        value: ">".to_string(),
     });
     // _method hidden input (empty string when method is :get/:post).
     parts.push(InterpPart::Expr {
@@ -1001,10 +1276,18 @@ pub(crate) fn button_to_wrapper_markup(
     });
     let mut suffix = vec![InterpPart::Text { value: "</button>".to_string() }];
     if !get {
+        // CSRF authenticity_token hidden input.
         suffix.push(InterpPart::Expr { expr: token_input });
     }
+    // Hidden `<input>` fields from `button_to ..., params: { ... }`, matching
+    // Rails' `UrlHelper#to_form_params`.
+    if let Some(params_expr) = params_expr {
+        suffix.push(InterpPart::Expr {
+            expr: view_helpers_call("button_to_params", vec![params_expr]),
+        });
+    }
     suffix.push(InterpPart::Text { value: "</form>".to_string() });
-    (parts, suffix)
+    (prelude, parts, suffix)
 }
 
 /// Extract the entries Vec from a `Hash` literal opts arg, or empty
@@ -1394,14 +1677,34 @@ pub(super) fn rewrite_path_args(helper: &str, args: &[Expr], ctx: &ViewCtx) -> V
     let resource = resource.strip_prefix("edit_").unwrap_or(resource);
     let param = if args.len() == 1 && ctx.slug_models.iter().any(|m| m == resource) { "to_param" } else { "id" };
     let typed = !(ctx.app_helper_names.contains(helper) || ctx.direct_route_helpers.contains(helper));
-    args.iter().map(|a| project_path_arg(a, ctx, param, typed)).collect()
+    args.iter().map(|a| project_path_arg(a, resource, ctx, param, typed)).collect()
 }
 
 pub(super) fn rewrite_path_arg(arg: &Expr, ctx: &ViewCtx) -> Expr {
-    project_path_arg(arg, ctx, "id", false)
+    project_path_arg(arg, "", ctx, "id", false)
 }
 
-fn project_path_arg(arg: &Expr, ctx: &ViewCtx, param: &str, typed: bool) -> Expr {
+fn is_scalar_param_local(name: &str) -> bool {
+    matches!(name, "id" | "name" | "slug" | "key")
+        || name.ends_with("_id")
+        || name.ends_with("_name")
+        || name.ends_with("_slug")
+        || name.ends_with("_key")
+}
+
+fn resource_names_model(resource: &str, model_singulars: &crate::det::HashSet<String>) -> bool {
+    if resource.is_empty() {
+        return true;
+    }
+    if model_singulars.contains(resource) || model_singulars.contains(&singularize(resource)) {
+        return true;
+    }
+    model_singulars.iter().any(|m| {
+        resource.starts_with(&format!("{m}_")) || resource.ends_with(&format!("_{m}"))
+    })
+}
+
+fn project_path_arg(arg: &Expr, resource: &str, ctx: &ViewCtx, param: &str, typed: bool) -> Expr {
     let local_name = match &*arg.node {
         ExprNode::Var { name, .. } if ctx.is_local(name.as_str()) => Some(name.clone()),
         ExprNode::Send {
@@ -1415,8 +1718,32 @@ fn project_path_arg(arg: &Expr, ctx: &ViewCtx, param: &str, typed: bool) -> Expr
     };
     match local_name {
         Some(name) => {
+            if ctx.non_model_locals.iter().any(|l| l == name.as_str()) {
+                return match super::walker::record_segment_method(arg, ctx) {
+                    Some(method) => send(Some(var_ref(name)), method, Vec::new(), None, false),
+                    None => arg.clone(),
+                };
+            }
+            if let Some(ty) = arg.ty.as_ref().map(Ty::peel_nilable) {
+                if matches!(ty, Ty::Str | Ty::Int | Ty::Float | Ty::Sym | Ty::Bool) {
+                    return arg.clone();
+                }
+                if matches!(ty, Ty::Class { .. }) {
+                    return match super::walker::record_segment_method(arg, ctx) {
+                        Some(method) => send(Some(var_ref(name)), method, Vec::new(), None, false),
+                        None => arg.clone(),
+                    };
+                }
+            }
+            if is_scalar_param_local(name.as_str()) {
+                return arg.clone();
+            }
+            let singular = singularize(name.as_str());
+            if !ctx.model_singulars.contains(&singular) && !resource_names_model(resource, &ctx.model_singulars) {
+                return arg.clone();
+            }
             // The record's own `to_param` whatever the helper (`edit_mod_domain_path(domain)` is a domain name).
-            let own = ctx.slug_models.iter().any(|m| *m == singularize(name.as_str()));
+            let own = ctx.slug_models.iter().any(|m| *m == singular);
             send(Some(var_ref(name)), if own { "to_param" } else { param }, Vec::new(), None, false)
         }
         None if typed => match super::walker::record_segment_method(arg, ctx) {

@@ -107,7 +107,7 @@ fn restate_method(m: &mut MethodDef, names: &[&str]) {
 fn forwards_only_to_super(e: &Expr) -> bool {
     match &*e.node {
         ExprNode::ForwardArgs => false,
-        ExprNode::Super { args: Some(args) }
+        ExprNode::Super { args: Some(args), .. }
             if args.len() == 1 && matches!(&*args[0].node, ExprNode::ForwardArgs) =>
         {
             true
@@ -122,19 +122,23 @@ fn forwards_only_to_super(e: &Expr) -> bool {
 
 fn rewrite_supers(e: &mut Expr, names: &[&str]) {
     let forwarded = match &*e.node {
-        ExprNode::Super { args: None } => true,
-        ExprNode::Super { args: Some(args) } => {
+        ExprNode::Super { args: None, .. } => true,
+        ExprNode::Super { args: Some(args), .. } => {
             args.len() == 1 && matches!(&*args[0].node, ExprNode::ForwardArgs)
         }
         _ => false,
     };
     if forwarded {
         let span = e.span;
+        let existing_block = match &mut *e.node {
+            ExprNode::Super { block, .. } => block.take(),
+            _ => None,
+        };
         let args = names
             .iter()
             .map(|n| Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from(*n) }))
             .collect();
-        *e.node = ExprNode::Super { args: Some(args) };
+        *e.node = ExprNode::Super { args: Some(args), block: existing_block };
         return;
     }
     e.node.for_each_child_mut(&mut |c| rewrite_supers(c, names));

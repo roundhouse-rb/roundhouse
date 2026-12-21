@@ -120,8 +120,9 @@ pub(super) fn try_recv_typed_method(
                     } else {
                         super::super::emit_send_recv(r)
                     };
+                    // `.clone()`: a block parameter of `iter()`/`iter_mut()` is a reference, which `as` cannot cast.
                     return Some(format!(
-                        "{recv_s}[({}) as usize]{}",
+                        "{recv_s}[({}).clone() as usize]{}",
                         emit_expr(&args[0]),
                         suffix
                     ));
@@ -351,13 +352,24 @@ pub(super) fn try_recv_typed_method(
             // str_color's Hash-recv coloring doesn't fire and the args
             // arrive un-coerced. Append `.to_string()` per arg whose
             // K/V slot is String-shaped. Idempotent for already-String.
-            let recv_hash_kv = recv_var_back_propagated_hash_kv(r).or_else(|| match &*r.node {
-                ExprNode::Ivar { name } => match ivar_field_ty(name.as_str()).as_ref().map(peel_nil) {
-                    Some(crate::ty::Ty::Hash { key, value }) => Some((key.as_ref().clone(), value.as_ref().clone())),
+            let recv_hash_kv = recv_var_back_propagated_hash_kv(r)
+                .or_else(|| match &*r.node {
+                    ExprNode::Ivar { name } => match ivar_field_ty(name.as_str()).as_ref().map(peel_nil) {
+                        Some(crate::ty::Ty::Hash { key, value }) => Some((key.as_ref().clone(), value.as_ref().clone())),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
-            });
+                })
+                // A local seeded by a call declared `Hash[Symbol, untyped]` has no `{}` to back-propagate from.
+                .or_else(|| {
+                    let ExprNode::Var { name, .. } = &*r.node else { return None };
+                    match super::super::local_var_ty(name.as_str()).or_else(|| r.ty.clone()) {
+                        Some(crate::ty::Ty::Hash { key, value }) if matches!(value.as_ref(), crate::ty::Ty::Untyped) => {
+                            Some((key.as_ref().clone(), value.as_ref().clone()))
+                        }
+                        _ => None,
+                    }
+                });
             let is_hash_recv =
                 matches!(r.ty.as_ref(), Some(crate::ty::Ty::Hash { .. }))
                     || recv_hash_kv.is_some();

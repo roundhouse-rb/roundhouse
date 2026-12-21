@@ -439,17 +439,22 @@ fn comment_broadcasts_compose_with_block_form_callback() {
     let create_block = src
         .split("def after_create_commit").nth(1).unwrap()
         .split("def ").next().unwrap();
+    // The block is its own method: its `return if parent.nil?` must not skip the hook's later callbacks.
+    let helper = src
+        .split("def __commit_callback_comment_0").nth(1).unwrap()
+        .split("def ").next().unwrap();
     assert!(
         create_block.contains("Broadcasts.append")
-            && create_block.contains("parent = self.article")
-            && create_block.contains("Broadcasts.replace(stream: \"articles\""),
-        "expected composed body; got:\n{create_block}",
+            && create_block.contains("__commit_callback_comment_0")
+            && helper.contains("parent = self.article")
+            && helper.contains("Broadcasts.replace(stream: \"articles\""),
+        "expected composed body; got:\n{create_block}\n{helper}",
     );
     // The original broadcasts_to-derived Broadcasts.append appears
     // BEFORE the rewritten parent-cascade — composition order matches
     // source-order semantics.
     let pos_append = create_block.find("Broadcasts.append").unwrap();
-    let pos_parent = create_block.find("parent = self.article").unwrap();
+    let pos_parent = create_block.find("__commit_callback_comment_0").unwrap();
     assert!(pos_append < pos_parent, "{create_block}");
 }
 
@@ -1590,8 +1595,8 @@ fn lowered_article_partial_button_to_record_with_options() {
         "ViewHelpers.button_to runtime call should be retired; got:\n{src}",
     );
     assert!(
-        src.contains("<form action=\\\""),
-        "expected inline <form action=...> wrapper; got:\n{src}",
+        src.contains("<form class=\\\""),
+        "expected inline <form class=... method=... action=...> wrapper; got:\n{src}",
     );
     assert!(
         src.contains("ActionView::ViewHelpers.html_escape(RouteHelpers.article_path(article.id))"),
@@ -1829,7 +1834,8 @@ fn lowered_form_partial_pluralize_count_uses_inflector() {
     // blog uses `.length` instead of `.count` — both work in Ruby;
     // size/length/count normalization is a future slice.)
     assert!(
-        src.contains("Inflector.pluralize_formatted(article.errors.count.to_s, \"error\")"),
+        src.contains("Inflector.pluralize_formatted(article.errors.count.to_s, \"error\")")
+            || src.contains("Inflector.pluralize_formatted(article.errors.count.to_s, \"error\".freeze)"),
         "expected Inflector.pluralize on errors.count; got:\n{src}",
     );
 }

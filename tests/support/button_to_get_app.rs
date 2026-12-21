@@ -22,8 +22,8 @@ class SkipButtonsControllerTest < ActionDispatch::IntegrationTest
   test "a GET button_to is a GET form without the token" do
     get "/skip_buttons"
     assert_response :success
-    assert_includes response.body, %(<form action="/" method="get" class="button_to"><button type="submit">Skip</button></form>)
-    assert_includes response.body, %(<form action="/articles/1" method="post" class="button_to"><input type="hidden" name="_method" value="delete")
+    assert_includes response.body, %(<form class="button_to" method="get" action="/"><button type="submit">Skip</button></form>)
+    assert_includes response.body, %(<form class="button_to" method="post" action="/articles/1"><input type="hidden" name="_method" value="delete")
   end
 end
 "#,

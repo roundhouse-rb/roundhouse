@@ -64,19 +64,21 @@ pub fn inline_assertions(body: &Expr, own: &dyn Fn(&str) -> bool) -> Expr {
 /// nested Seq flattened as a rewrite's result) so the test lowerer
 /// can skip a follow-up typing pass.
 pub fn inline_assertions_in_place(body: &mut Expr, own: &dyn Fn(&str) -> bool) -> bool {
-    walk_inline(body, own)
+    walk_inline(body, own, false)
 }
 
-fn walk_inline(e: &mut Expr, own: &dyn Fn(&str) -> bool) -> bool {
+fn walk_inline(e: &mut Expr, own: &dyn Fn(&str) -> bool, needs_value: bool) -> bool {
     if matches!(&*e.node, ExprNode::Seq { .. }) {
         let exprs = match &mut *e.node {
             ExprNode::Seq { exprs } => std::mem::take(exprs),
             _ => unreachable!(),
         };
-        let mut out: Vec<Expr> = Vec::with_capacity(exprs.len());
+        let len = exprs.len();
+        let mut out: Vec<Expr> = Vec::with_capacity(len);
         let mut changed = false;
-        for mut child in exprs {
-            if walk_inline(&mut child, own) {
+        for (idx, mut child) in exprs.into_iter().enumerate() {
+            let child_needs_value = needs_value && idx + 1 == len;
+            if walk_inline(&mut child, own, child_needs_value) {
                 changed = true;
             }
             let node = std::mem::replace(&mut *child.node, ExprNode::SelfRef);
@@ -96,12 +98,54 @@ fn walk_inline(e: &mut Expr, own: &dyn Fn(&str) -> bool) -> bool {
         return changed;
     }
     let mut changed = false;
-    e.node.for_each_child_mut(&mut |c| {
-        if walk_inline(c, own) {
-            changed = true;
+    match &mut *e.node {
+        ExprNode::If { cond, then_branch, else_branch } => {
+            changed |= walk_inline(cond, own, true);
+            changed |= walk_inline(then_branch, own, needs_value);
+            changed |= walk_inline(else_branch, own, needs_value);
         }
-    });
-    if let Some(replacement) = rewrite_send(e, own) {
+        ExprNode::While { cond, body, .. } => {
+            changed |= walk_inline(cond, own, true);
+            changed |= walk_inline(body, own, false);
+        }
+        ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+            changed |= walk_inline(body, own, needs_value && else_branch.is_none());
+            for clause in rescues {
+                for cls in &mut clause.classes {
+                    changed |= walk_inline(cls, own, true);
+                }
+                changed |= walk_inline(&mut clause.body, own, needs_value);
+            }
+            if let Some(el) = else_branch {
+                changed |= walk_inline(el, own, needs_value);
+            }
+            if let Some(ens) = ensure {
+                changed |= walk_inline(ens, own, false);
+            }
+        }
+        ExprNode::Send { recv, args, block, .. } => {
+            if let Some(r) = recv {
+                changed |= walk_inline(r, own, true);
+            }
+            for a in args {
+                changed |= walk_inline(a, own, true);
+            }
+            if let Some(b) = block {
+                changed |= walk_inline(b, own, needs_value);
+            }
+        }
+        ExprNode::Lambda { body, .. } => {
+            changed |= walk_inline(body, own, needs_value);
+        }
+        _ => {
+            e.node.for_each_child_mut(&mut |c| {
+                if walk_inline(c, own, true) {
+                    changed = true;
+                }
+            });
+        }
+    }
+    if let Some(replacement) = rewrite_send(e, own, needs_value) {
         *e = replacement;
         return true;
     }
@@ -111,7 +155,7 @@ fn walk_inline(e: &mut Expr, own: &dyn Fn(&str) -> bool) -> bool {
 /// Rewrite a bare-receiver `assert_*`/`refute_*` Send into an inline
 /// raise expression. Returns None for non-assertion Sends so the
 /// caller passes them through unchanged.
-fn rewrite_send(e: &Expr, own: &dyn Fn(&str) -> bool) -> Option<Expr> {
+fn rewrite_send(e: &Expr, own: &dyn Fn(&str) -> bool, needs_value: bool) -> Option<Expr> {
     let ExprNode::Send { recv, method, args, block, .. } = &*e.node else {
         return None;
     };
@@ -403,7 +447,7 @@ fn rewrite_send(e: &Expr, own: &dyn Fn(&str) -> bool) -> Option<Expr> {
             lower_assert_throws(span, &args[0], block.as_ref())
         }
         "assert_difference" | "assert_no_difference" => {
-            lower_difference(span, method.as_str(), args, block.as_ref())
+            lower_difference(span, method.as_str(), args, block.as_ref(), needs_value)
         }
         _ => None,
     }
@@ -433,8 +477,33 @@ fn lower_assert_raises(span: Span, args: &[Expr], block: Option<&Expr>) -> Optio
     let caught_name = Symbol::from("__caught");
     // `assert_raises(K, match: "text")` (core's helper): the kwargs hash is
     // not a rescue class. A String or Regex `match:` becomes a message check.
-    let classes: Vec<Expr> =
+    // Minitest's `assert_raises(*exp, msg)` also takes an optional trailing
+    // failure-message String (literal or dynamic, e.g. `assert_raises(E, path)`),
+    // which must not be emitted into `rescue E, msg => __caught`.
+    let mut classes: Vec<Expr> =
         args.iter().filter(|a| !matches!(&*a.node, ExprNode::Hash { .. })).cloned().collect();
+    if classes.len() >= 2 {
+        let last = classes.last().unwrap();
+        let clearly_string = matches!(
+            &*last.node,
+            ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. }
+        ) || matches!(last.ty.as_ref().map(crate::ty::Ty::peel_nilable), Some(crate::ty::Ty::Str));
+        let non_const_after_consts = !matches!(
+            &*last.node,
+            ExprNode::Const { .. } | ExprNode::Splat { .. }
+        ) && !matches!(
+            &*last.node,
+            ExprNode::Send { method, .. } if matches!(method.as_str(), "class" | "const_get")
+        ) && !matches!(
+            last.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+            Some(crate::ty::Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module")
+        ) && classes[..classes.len() - 1]
+            .iter()
+            .all(|c| matches!(&*c.node, ExprNode::Const { .. }));
+        if clearly_string || non_const_after_consts {
+            classes.pop();
+        }
+    }
     let matcher = args.iter().find_map(|a| match &*a.node {
         ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| match &*k.node {
             ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "match" => Some(v.clone()),
@@ -647,6 +716,7 @@ fn lower_difference(
     method: &str,
     args: &[Expr],
     block: Option<&Expr>,
+    needs_value: bool,
 ) -> Option<Expr> {
     if args.is_empty() {
         return None;
@@ -748,10 +818,45 @@ fn lower_difference(
         .map(|(i, (probe, _, _))| assign(name("before", i), probe.clone()))
         .collect();
     // Inline block body — flatten if it's already a Seq so the
-    // outer Seq stays single-level.
+    // outer Seq stays single-level. When the caller uses the return
+    // value (`res = assert_no_difference(...) { ... }`), bind the last
+    // expression to `<prefix>_result` and evaluate it after the checks,
+    // matching Rails' `assert_difference` returning the block's value.
+    let result_var = Symbol::from(format!("{prefix}_result"));
+    let mut captured_result = false;
+    let is_control_jump = |expr: &Expr| {
+        matches!(
+            &*expr.node,
+            ExprNode::Return { .. } | ExprNode::Break { .. } | ExprNode::Next { .. } | ExprNode::Raise { .. }
+        )
+    };
     match &*block_body.node {
-        ExprNode::Seq { exprs } => stmts.extend(exprs.iter().cloned()),
-        _ => stmts.push(block_body.clone()),
+        ExprNode::Seq { exprs } => {
+            if needs_value {
+                if let Some((last, head)) = exprs.split_last() {
+                    stmts.extend(head.iter().cloned());
+                    if is_control_jump(last) {
+                        stmts.push(last.clone());
+                    } else {
+                        stmts.push(assign(result_var.clone(), last.clone()));
+                        captured_result = true;
+                    }
+                } else {
+                    stmts.push(assign(result_var.clone(), Expr::new(span, ExprNode::Lit { value: Literal::Nil })));
+                    captured_result = true;
+                }
+            } else {
+                stmts.extend(exprs.iter().cloned());
+            }
+        }
+        _ => {
+            if needs_value && !is_control_jump(&block_body) {
+                stmts.push(assign(result_var.clone(), block_body.clone()));
+                captured_result = true;
+            } else {
+                stmts.push(block_body.clone());
+            }
+        }
     }
     for (i, (probe, _, _)) in probes.iter().enumerate() {
         stmts.push(assign(name("after", i), probe.clone()));
@@ -765,6 +870,9 @@ fn lower_difference(
             vec![Expr::new(span, ExprNode::Lit { value: Literal::Int { value: *delta } })],
         );
         stmts.push(raise_if(span, mismatch, format!("{label} didn't change by {delta}")));
+    }
+    if captured_result {
+        stmts.push(var(result_var));
     }
     Some(Expr::new(span, ExprNode::Seq { exprs: stmts }))
 }

@@ -29,6 +29,7 @@ module I18nHost
   end
 
   def self.table_text
-    File.read(File.join(Rails.root.to_s, "config", "i18n_translations"))
+    path = File.join(Rails.root.to_s, "config", "i18n_translations")
+    File.exist?(path) ? File.read(path) : ""
   end
 end

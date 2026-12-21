@@ -588,7 +588,7 @@ fn super_in_a_block(e: &Expr, in_block: bool) -> bool {
 fn super_to_helper(e: &mut Expr, helper: &Symbol, params: &[Symbol]) -> usize {
     let mut count = 0;
     e.node.for_each_child_mut(&mut |c| count += super_to_helper(c, helper, params));
-    let ExprNode::Super { args } = &*e.node else { return count };
+    let ExprNode::Super { args, .. } = &*e.node else { return count };
     // A bare `super` forwards the writer's parameter, which the helper
     // takes as its String plaintext.
     let args = args.clone().unwrap_or_else(|| {

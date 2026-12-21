@@ -281,13 +281,14 @@ fn reset_counters_recounts_into_the_counter_column() {
     assert!(origin.contains("update_all(stories_count:"), "{origin}");
 }
 
-/// The bulk enqueue becomes one class-side enqueue per element.
+/// The bulk enqueue becomes one class-side enqueue per element; its
+/// literal `set(queue:)` is kept, for the in-process queue to honor.
 #[test]
 fn perform_all_later_over_a_map_enqueues_each() {
     let tree = emitted();
     let prefill = file(&tree, "app/models/prefill_job.rb");
     assert!(!prefill.contains("perform_all_later"), "{prefill}");
-    assert!(prefill.contains("WarmJob.perform_later(path)"), "{prefill}");
+    assert!(prefill.contains("WarmJob.perform_later_with(0.0, :default.to_s, path)"), "{prefill}");
 }
 
 /// `exception: true` is expressed without the options Hash.

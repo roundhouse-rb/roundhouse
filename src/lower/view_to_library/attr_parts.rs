@@ -22,8 +22,10 @@ use super::{lit_str, send, view_helpers_call};
 /// `build_tag_values` does.
 pub(crate) fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr)]) {
     for (k, v) in opts {
-        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
-            continue;
+        let key_str: &str = match &*k.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+            ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+            _ => continue,
         };
         // Nested `data: { turbo_confirm: "..." }` / `aria: { ... }`
         // hashes flatten to `data-turbo-confirm="..."`. Inner keys
@@ -41,7 +43,7 @@ pub(crate) fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr
         // `foo="a 1"` spelling itself stays unmodeled — the generic
         // branch below renders Ruby's `to_s` — because no corpus app
         // writes a non-data/aria hash attribute.)
-        let flattens = matches!(key.as_str(), "data" | "aria");
+        let flattens = matches!(key_str, "data" | "aria");
         if let (true, ExprNode::Hash { entries: inner, .. }) = (flattens, &*v.node) {
             for (ik, iv) in inner {
                 let inner_key = match &*ik.node {
@@ -59,7 +61,7 @@ pub(crate) fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr
                     continue;
                 }
                 let kebab = inner_key.replace('_', "-");
-                push_escaped_attr(parts, &format!("{}-{}", key.as_str(), kebab), iv);
+                push_escaped_attr(parts, &format!("{}-{}", key_str, kebab), iv);
             }
             continue;
         }
@@ -88,16 +90,16 @@ pub(crate) fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr
             });
             continue;
         }
-        if let Some(decided) = tag_option_parts(key.as_str(), v) {
+        if let Some(decided) = tag_option_parts(key_str, v) {
             parts.extend(decided);
             continue;
         }
-        let simplified = if key.as_str() == "class" {
+        let simplified = if key_str == "class" {
             super::form_builder::simplify_class_array_pub(v)
         } else {
             v.clone()
         };
-        push_escaped_attr(parts, key.as_str(), &simplified);
+        push_escaped_attr(parts, key_str, &simplified);
     }
 }
 

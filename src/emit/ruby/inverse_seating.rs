@@ -19,7 +19,7 @@ use crate::App;
 use crate::dialect::{Association, LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, LValue};
 use crate::ident::{ClassId, Symbol, VarId};
-use crate::lower::scope_chain::{automatic_inverse, belongs_to_inverse};
+use crate::lower::scope_chain::{automatic_inverse, belongs_to_inverse, explicit_inverse};
 
 /// How many records the seated method hands over.
 #[derive(Clone, Copy)]
@@ -114,12 +114,18 @@ fn inverses(app: &App) -> Vec<Inverse> {
             }
             names.push(assoc.name());
             let (target, foreign_key, inverse, arity) = match assoc {
-                Association::HasMany { target, foreign_key, .. } => {
-                    (target, foreign_key, automatic_inverse(&app.models, model, assoc), Arity::Many)
-                }
-                Association::HasOne { target, foreign_key, .. } => {
-                    (target, foreign_key, automatic_inverse(&app.models, model, assoc), Arity::One)
-                }
+                Association::HasMany { target, foreign_key, .. } => (
+                    target,
+                    foreign_key,
+                    explicit_inverse(&app.models, model, assoc).or_else(|| automatic_inverse(&app.models, model, assoc)),
+                    Arity::Many,
+                ),
+                Association::HasOne { target, foreign_key, .. } => (
+                    target,
+                    foreign_key,
+                    explicit_inverse(&app.models, model, assoc).or_else(|| automatic_inverse(&app.models, model, assoc)),
+                    Arity::One,
+                ),
                 Association::BelongsTo { target, foreign_key, .. } => {
                     (target, foreign_key, belongs_to_inverse(&app.models, model, assoc), Arity::One)
                 }

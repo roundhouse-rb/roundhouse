@@ -617,11 +617,67 @@ fn lit(like: &Expr, value: Literal, ty: Ty) -> Expr {
     out
 }
 
+/// True when `e` contains a `Kernel.load` / bare `load(...)` call.
+/// Used to avoid folding away `defined?(Const)` guards that lazily load a
+/// standalone script (`load HOOK unless defined?(::HookModule)`), since the
+/// constant is brought into scope dynamically at runtime rather than at
+/// compile time.
+fn calls_kernel_load(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Send { recv: None, method, args, .. }
+            if method.as_str() == "load" && !args.is_empty() =>
+        {
+            return true;
+        }
+        ExprNode::Send { recv: Some(r), method, args, .. }
+            if method.as_str() == "load"
+                && !args.is_empty()
+                && matches!(&*r.node, ExprNode::Const { path } if path.iter().filter(|s| !s.as_str().is_empty()).map(|s| s.as_str()).eq(["Kernel"])) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found |= calls_kernel_load(c));
+    found
+}
+
+fn is_empty_expr(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Lit { value: Literal::Nil })
+        || matches!(&*e.node, ExprNode::Seq { exprs } if exprs.is_empty())
+}
+
+fn is_negated_defined(cond: &Expr) -> bool {
+    matches!(
+        &*cond.node,
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "!" && args.is_empty() && matches!(&*r.node, ExprNode::Defined { .. })
+    )
+}
+
 /// Fold `e` in place; true when anything under it changed. `cond`:
 /// only `e`'s truthiness is read (an `if`/`while` condition, the left
 /// of `&&`/`||`, the operand of `!`, or the right of a `&&`/`||` that
 /// is itself one).
 fn walk(e: &mut Expr, owner: Option<&ClassId>, facts: &Facts, lt: bool, cond: bool) -> bool {
+    if let ExprNode::If { cond: if_cond, then_branch, else_branch } = &mut *e.node {
+        // Only preserve `load ... unless defined?(Const)` (and `if !defined?(Const); load ...; end`)
+        // so lazy script loading keeps its guard at runtime, while dead positive
+        // guards (`load "opt.rb" if defined?(AbsentGem)`) still fold to `nil` on every target.
+        let is_unless_defined_load = (matches!(&*if_cond.node, ExprNode::Defined { .. })
+            && is_empty_expr(then_branch)
+            && calls_kernel_load(else_branch))
+            || (is_negated_defined(if_cond)
+                && calls_kernel_load(then_branch)
+                && is_empty_expr(else_branch));
+        if is_unless_defined_load {
+            let mut changed = false;
+            changed |= walk(then_branch, owner, facts, lt, false);
+            changed |= walk(else_branch, owner, facts, lt, false);
+            return changed;
+        }
+    }
     let child_cond: &[bool] = match &*e.node {
         ExprNode::If { .. } | ExprNode::While { .. } => &[true],
         ExprNode::BoolOp { .. } => &[true, cond],

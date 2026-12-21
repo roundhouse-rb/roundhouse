@@ -27,6 +27,7 @@ const GEMS: &[(&str, &str, &str)] = &[
 /// As [`GEMS`], for the gems spinel also ships, as a spin package.
 const SPIN_PACKAGED: &[(&str, &str, &str)] = &[
     ("WebAuthn", "webauthn", "a missing passkey verifier"),
+    ("RailsPulse", "rails_pulse", "a missing RailsPulse telemetry package"),
 ];
 
 /// Targets that run the real gem: Ruby and JRuby load it via

@@ -33,22 +33,17 @@ fn commands<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Option<Vec<Str
     if text.contains("<%") {
         return Ok(None);
     }
-    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).map_err(|e| IngestError::Unsupported {
+    let mut doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).map_err(|e| IngestError::Unsupported {
         file: "config/recurring.yml".to_string(),
         message: format!("does not parse as YAML: {e}"),
     })?;
-    let mut out: Vec<String> = Vec::new();
-    let Some(envs) = doc.as_mapping() else { return Ok(Some(out)) };
-    for tasks in envs.values() {
-        let Some(tasks) = tasks.as_mapping() else { continue };
-        for task in tasks.values() {
-            let Some(command) = task.get("command").and_then(|c| c.as_str()) else { continue };
-            if !out.iter().any(|c| c == command) {
-                out.push(command.to_string());
-            }
-        }
-    }
-    Ok(Some(out))
+    doc.apply_merge().map_err(|e| IngestError::Unsupported {
+        file: "config/recurring.yml".to_string(),
+        message: format!("merge keys do not resolve: {e}"),
+    })?;
+    // The tasks `recurring_schedule` enqueues: an environment's section's
+    // and the whole file's, merge keys resolved.
+    Ok(Some(super::recurring_schedule::commands(&doc)))
 }
 
 /// The `perform` that runs each known command as code.

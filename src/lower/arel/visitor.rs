@@ -956,18 +956,18 @@ fn insert_sql(ins: &Insert, schema: &Schema) -> Expr {
     let sql = if ins.assignments.is_empty() {
         lit_str(format!(
             "INSERT INTO {} DEFAULT VALUES",
-            crate::naming::sql_ident(ins.table.0.as_str())
+            crate::naming::quoted_sql_ident(ins.table.0.as_str())
         ))
     } else {
         let cols_csv = ins
             .assignments
             .iter()
-            .map(|a| crate::naming::sql_ident(a.column.as_str()))
+            .map(|a| crate::naming::quoted_sql_ident(a.column.as_str()))
             .collect::<Vec<_>>()
             .join(", ");
         let mut segments = vec![lit_str(format!(
             "INSERT INTO {} ({}) VALUES (",
-            crate::naming::sql_ident(ins.table.0.as_str()),
+            crate::naming::quoted_sql_ident(ins.table.0.as_str()),
             cols_csv
         ))];
         for (idx, a) in ins.assignments.iter().enumerate() {
@@ -1769,7 +1769,7 @@ mod tests {
             assert_eq!(method.as_str(), "exec");
             assert!(matches!(args[0].node.as_ref(),
                 ExprNode::Lit { value: Literal::Str { value } }
-                    if value == "INSERT INTO articles DEFAULT VALUES"));
+                    if value == "INSERT INTO \"articles\" DEFAULT VALUES"));
         }
     }
 

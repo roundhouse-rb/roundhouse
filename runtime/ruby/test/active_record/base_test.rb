@@ -404,7 +404,7 @@ class BaseTest < Minitest::Test
     rel = ActiveRecord::Relation.new(Item).where(title: "o'k")
     log = Db.capture_sql { assert_equal ["o'k"], rel.to_a.map(&:title) }
     assert_equal 1, log.length
-    assert_match(/items\."title" = \?/, log[0])
+    assert_match(/"items"\."title" = \?/, log[0])
     refute_match(/o''k/, log[0])
     assert_equal [], ActiveRecord::Relation.new(Item).where(id: -1).to_a
   end
@@ -414,8 +414,8 @@ class BaseTest < Minitest::Test
   def test_hash_condition_values_inline_outside_reads
     rel = ActiveRecord::Relation.new(Item).where(title: "o'k", id: 7)
     [rel.to_sql, rel.count_sql, rel.exists_sql(1), rel.arel.to_sql].each do |sql|
-      assert_match(/items\."title" = 'o''k'/, sql)
-      assert_match(/items\."id" = 7/, sql)
+      assert_match(/"items"\."title" = 'o''k'/, sql)
+      assert_match(/"items"\."id" = 7/, sql)
       refute sql.include?("\x01"), sql.inspect
     end
   end
@@ -502,7 +502,7 @@ class BaseTest < Minitest::Test
 
   def test_relation_exists_sql_selects_one_with_limit
     sql = ActiveRecord::Relation.new(Item).where(title: "A").exists_sql(1)
-    assert_match(/SELECT 1 AS one FROM items/, sql)
+    assert_match(/SELECT 1 AS one FROM "items"/, sql)
     assert_match(/LIMIT 1/, sql)
     refute_match(/COUNT\(\*\)/, sql)
     refute_match(/ORDER BY/, sql)
@@ -668,6 +668,37 @@ class BaseTest < Minitest::Test
     assert_match(/FROM parents/, sql)
     refute_match(/items\.id/, sql)
     assert_match(/DISTINCT id/, sql)
+  end
+
+  # A distinct relation sums each value once, as Rails writes
+  # `SUM(DISTINCT "items"."title")`.
+  def test_distinct_sum_sums_each_value_once
+    ["2", "2", "3"].each { |t| it = Item.new; it.title = t; it.save() }
+    rel = ActiveRecord::Relation.new(Item).distinct
+    log = Db.capture_sql { assert_equal 5, rel.sum_integer(:title) }
+    assert_match(/SUM\(DISTINCT "items"\."title"\)/, log[0])
+    assert_equal 7, ActiveRecord::Relation.new(Item).sum_integer(:title)
+  end
+
+  # The window stays on the aggregate, as Rails writes it: `LIMIT 0`, or
+  # an OFFSET past the one row, sums nothing; a LIMIT of one or more
+  # still sums every row.
+  def test_sum_keeps_the_relations_window
+    ["2", "3"].each { |t| it = Item.new; it.title = t; it.save() }
+    assert_equal 0, ActiveRecord::Relation.new(Item).limit(0).sum_integer(:title)
+    assert_equal 0, ActiveRecord::Relation.new(Item).offset(1).sum_integer(:title)
+    assert_equal 5, ActiveRecord::Relation.new(Item).limit(1).sum_integer(:title)
+    assert_equal 0.0, ActiveRecord::Relation.new(Item).limit(0).sum(:title)
+  end
+
+  # An ordered column is qualified by the table only when the FROM
+  # source is that table: a subquery source has only its own alias.
+  def test_order_hash_over_a_subquery_source_is_not_qualified
+    ["a", "b"].each { |t| it = Item.new; it.title = t; it.save() }
+    rel = ActiveRecord::Relation.new(Item).from("(SELECT * FROM items) AS ranked").select("ranked.*").order(title: :desc)
+    refute_match(/"items"\."title"/, rel.to_sql)
+    assert_equal ["b", "a"], rel.to_a.map(&:title)
+    assert_match(/ORDER BY "items"\."title" DESC/, ActiveRecord::Relation.new(Item).order(title: :desc).to_sql)
   end
 
   def test_relation_from_joined_distinct_count_qualifies_primary_key

@@ -359,6 +359,17 @@ pub(crate) fn regexp_call_on_ruby_family_only(expr: &Expr) -> Option<&'static st
     args.iter().any(|a| matches!(&a.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Regexp")).then_some(rule.name)
 }
 
+/// Whether [`ground_in_place`] grounds `expr` (a call) once its
+/// receiver is typed `String`: one of the String rows, at its arity.
+pub(crate) fn grounds_on_a_string(expr: &Expr) -> bool {
+    let mut typed = expr.clone();
+    let ExprNode::Send { recv: Some(receiver), .. } = &mut *typed.node else {
+        return false;
+    };
+    receiver.ty = Some(Ty::Str);
+    match_rule(&typed, Site::Fused).is_some()
+}
+
 fn match_rule(expr: &Expr, site: Site) -> Option<Matched> {
     let ExprNode::Send {
         recv: Some(receiver),

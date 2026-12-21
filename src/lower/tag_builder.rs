@@ -413,6 +413,28 @@ fn is_html_element(name: &str) -> bool {
                 | "ul"
                 | "var"
                 | "video"
+                // SVG elements (e.g. `tag.svg`, `tag.circle`, `tag.path`, `tag.text`)
+                | "circle"
+                | "clipPath"
+                | "defs"
+                | "desc"
+                | "ellipse"
+                | "foreignObject"
+                | "g"
+                | "line"
+                | "linearGradient"
+                | "mask"
+                | "path"
+                | "polygon"
+                | "polyline"
+                | "radialGradient"
+                | "rect"
+                | "stop"
+                | "svg"
+                | "symbol"
+                | "text"
+                | "tspan"
+                | "use"
         )
 }
 
@@ -737,8 +759,8 @@ fn rewrite_button_to_block(expr: &mut Expr) -> bool {
         Some(_) => return false,
     };
     let block = block.clone();
-    let (mut parts, suffix) =
-        crate::lower::view_to_library::helpers::button_to_wrapper_markup(url.clone(), opts);
+    let (prelude, mut parts, suffix) =
+        crate::lower::view_to_library::helpers::button_to_wrapper_markup(url.clone(), opts, true);
     // Rails treats what the block yields as the button's HTML content,
     // so it is CAPTURED, not escaped — campfire's blocks are an
     // `image_tag` plus a `<span>`, already markup.
@@ -746,7 +768,18 @@ fn rewrite_button_to_block(expr: &mut Expr) -> bool {
     parts.extend(suffix);
     let mut built = string_interp(parts);
     qualify_view_helpers(&mut built);
-    *expr = html_safe(built, span);
+    let rendered = html_safe(built, span);
+    if prelude.is_empty() {
+        *expr = rendered;
+    } else {
+        let mut seq = Vec::with_capacity(prelude.len() + 1);
+        for mut stmt in prelude {
+            qualify_view_helpers(&mut stmt);
+            seq.push(stmt);
+        }
+        seq.push(rendered);
+        *expr = Expr::new(span, ExprNode::Seq { exprs: seq });
+    }
     true
 }
 

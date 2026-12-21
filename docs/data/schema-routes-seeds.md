@@ -663,7 +663,11 @@ and the schema changes it makes, in order (`MigrationStep` in
 (`src/emit/shared/schema_sql.rs`) turns each step into the statements
 Rails' SQLite adapter issues:
 
-- `add_column`, `rename_column`, `rename_table`: `ALTER TABLE` in place;
+- `add_column`, `rename_column`, `rename_table`: `ALTER TABLE` in place,
+  except an added column SQLite cannot add that way (a stored generated
+  column, `NOT NULL` with no default, or an expression default), which
+  takes the table rebuild below, as Rails' adapter does
+  (`invalid_alter_table_type?`): existing rows are copied;
 - `remove_column`, `change_column`, `change_column_null`,
   `change_column_default`, foreign-key changes: SQLite's table rebuild
   (new definition, rows copied, old table dropped, new one renamed into
@@ -699,6 +703,12 @@ keeps Rails' bookkeeping, `schema_migrations` and `ar_internal_metadata`:
   migrate) and names the pending migrations on stderr. A database an
   earlier build created (tables, no `schema_migrations`) keeps the old
   behaviour: missing tables are created, nothing is recorded.
+- Such a database (tables, no `schema_migrations`) predates migration
+  tracking, so which migrations it has is unknown: `db:migrate` and
+  `db:prepare` both refuse it with that reason, and a column a newer
+  schema adds to an existing table stays missing until the database is
+  set up again (or `schema_migrations` is created with the versions it
+  has).
 
 The Ruby target has the same commands as `rake db:migrate` and
 `rake db:prepare`. `db/seed.sql` records the same versions, so a

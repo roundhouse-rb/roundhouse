@@ -85,6 +85,7 @@ module SQL
   # from disk while every log line says it opened the one that was asked for.
   ffi_func :sqlite3_open_v2,           [:str, :ptr, :int, :str],              :int
   ffi_func :sqlite3_close,             [:ptr],                                :int
+  ffi_func :sqlite3_close_v2,          [:ptr],                                :int
   # Online backup — copies one open database over another at the PAGE level.
   # Used to seed an in-memory database from a file: it replaces the whole
   # destination, so schema DDL already run against the empty destination is
@@ -352,7 +353,7 @@ class QcEntry
         @texts.push("")
       elsif t == SQL::INTEGER_TYPE
         @kinds.push(1)
-        @ints.push(SQL.sqlite3_column_int(stmt, i))
+        @ints.push(SQL.sqlite3_column_int64(stmt, i))
         @floats.push(0.0)
         @texts.push("")
       elsif t == SQL::FLOAT_TYPE
@@ -2119,6 +2120,13 @@ module Db
     "sqlite3"
   end
 
+  # Whether this thread is being killed: its `ensure` clauses run with
+  # status "aborting". Rails' `within_new_transaction` rolls back then,
+  # rather than committing a block that never finished.
+  def self.thread_aborting?
+    Thread.current.status == "aborting"
+  end
+
   def self.transaction_open?
     conn = current_conn
     conn.in_txn? && conn.snap != 2
@@ -2925,7 +2933,15 @@ module Db
 
   # Funnel hook: record one SQL string into the active capture, if any.
   # No-op (single nil check) when no capture is installed.
+  # Transaction control as Rails' SQLite adapter logs it (activerecord 8,
+  # `SQLite3::DatabaseStatements`: `"BEGIN #{mode} TRANSACTION"`, and every
+  # transaction here begins IMMEDIATE, as Rails 8's do), for what a
+  # `sql.active_record` subscriber or a query capture sees. The statement
+  # run is the bare word.
+  LOGGED_TRANSACTION_SQL = { "BEGIN" => "BEGIN immediate TRANSACTION", "COMMIT" => "COMMIT TRANSACTION", "ROLLBACK" => "ROLLBACK TRANSACTION" }.freeze
+
   def self.record_query(sql)
+    sql = LOGGED_TRANSACTION_SQL.fetch(sql, sql)
     @query_log.push(sql) unless @query_log.nil?
     ActiveSupport::Notifications.sql_open(sql) if sql_events?
     if @sql_trace
@@ -2973,7 +2989,7 @@ module Db
       return current_conn.qc_int(stmt, i) if p.nil?
       stmt = p
     end
-    SQL.sqlite3_column_int(stmt, i)
+    SQL.sqlite3_column_int64(stmt, i)
   end
 
   def self.column_float(stmt, i)
@@ -3024,11 +3040,11 @@ module Db
   # `pluck(:thread_id)` handed back `"19948"` where the model attribute
   # held `19948` and every Hash lookup between them missed.
   #
-  # Integers read through `sqlite3_column_int` (32-bit), matching
-  # `column_int` and the `from_stmt` hydration path; a corpus with keys
-  # past 2^31 would need `sqlite3_column_int64` wired for all of them
-  # together, not just here. BLOB falls to the text read — no corpus
-  # caller stores one, and text is a more useful stand-in than raising.
+  # Integers read through `sqlite3_column_int64` (64-bit), matching
+  # `column_int`, `column_int_opt`, and `QueryCacheEntry#record_row` so
+  # bigint columns and sums past 2^31 keep their full value. BLOB falls
+  # to the text read — no corpus caller stores one, and text is a more
+  # useful stand-in than raising.
   def self.column_value(stmt, i)
     if stmt.is_a?(Integer)
       p = Db.replay_ptr(stmt)
@@ -3046,7 +3062,7 @@ module Db
     if t == SQL::NULL_TYPE
       nil
     elsif t == SQL::INTEGER_TYPE
-      SQL.sqlite3_column_int(stmt, i)
+      SQL.sqlite3_column_int64(stmt, i)
     elsif t == SQL::FLOAT_TYPE
       SQL.sqlite3_column_double(stmt, i)
     else
@@ -3076,7 +3092,7 @@ module Db
     if SQL.sqlite3_column_type(stmt, i) == SQL::NULL_TYPE
       nil
     else
-      SQL.sqlite3_column_int(stmt, i)
+      SQL.sqlite3_column_int64(stmt, i)
     end
   end
 
@@ -3123,7 +3139,7 @@ module Db
     if SQL.sqlite3_column_type(stmt, i) == SQL::NULL_TYPE
       nil
     else
-      SQL.sqlite3_column_int(stmt, i) != 0
+      SQL.sqlite3_column_int64(stmt, i) != 0
     end
   end
 

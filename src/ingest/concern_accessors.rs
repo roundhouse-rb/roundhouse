@@ -135,6 +135,15 @@ pub(crate) fn library_classes_by_name(app: &App) -> LibraryClassesByName<'_> {
 }
 
 pub(crate) fn unconsumed_class_side_hook(includes: &[ClassId], app: &App, by_name: &LibraryClassesByName) -> Option<ClassId> {
+    unconsumed_class_side_hook_excluding(includes, app, by_name, &HashSet::default())
+}
+
+pub(crate) fn unconsumed_class_side_hook_excluding(
+    includes: &[ClassId],
+    app: &App,
+    by_name: &LibraryClassesByName,
+    resolved_hooks: &HashSet<(ClassId, crate::span::Span)>,
+) -> Option<ClassId> {
     fn inert(expr: &Expr) -> bool {
         match &*expr.node {
             ExprNode::Lit { .. } => true,
@@ -158,7 +167,10 @@ pub(crate) fn unconsumed_class_side_hook(includes: &[ClassId], app: &App, by_nam
                             && (method.name_span.file != expr.span.file
                                 || method.name_span.start < expr.span.start))
                     });
+                let resolved_mixin = !intercepts_registration
+                    && resolved_hooks.contains(&(id.clone(), method.name_span));
                 if super::class_configuration::overrides_framework_api(method)
+                    && !resolved_mixin
                     && (method.name.as_str() != "included"
                         || intercepts_registration
                         || !inert(&method.body)

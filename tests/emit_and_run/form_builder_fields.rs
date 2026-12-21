@@ -137,6 +137,7 @@ class DatetimeLocalFieldsControllerTest < ActionDispatch::IntegrationTest
     assert_select "input.none#article_created_at[type=datetime-local]"
     assert_select "input.none#article_created_at[value]", count: 0
     assert_select "input.text#article_title[type=datetime-local][value='Getting Started with Rails']"
+    assert_select "input.alias#article_created_at[type=datetime-local][value='2026-11-01T09:30:15']"
   end
 
   test "a new record's datetime-local field carries no value" do
@@ -151,7 +152,7 @@ end
 /// `Tags::DatetimeLocalField` (actionview 8.1.4) formats a time as
 /// `%Y-%m-%dT%T`: the zone's wall time, its fraction dropped. A String
 /// (an explicit `value:`, or a string column's value) is written as
-/// given, and `value: nil` writes no value.
+/// given, and `value: nil` writes no value. `datetime_field` is its alias.
 #[test]
 fn a_datetime_local_field_renders_rails_value() {
     app(concat!(
@@ -159,6 +160,7 @@ fn a_datetime_local_field_renders_rails_value() {
         "    <%= form.datetime_local_field :created_at, class: \"given\", value: \"2026-01-01T00:00\" %>\n",
         "    <%= form.datetime_local_field :created_at, class: \"none\", value: nil %>\n",
         "    <%= form.datetime_local_field :title, class: \"text\" %>\n",
+        "    <%= form.datetime_field :created_at, class: \"alias\" %>\n",
     ))
     .edit(
         "test/fixtures/articles.yml",
@@ -181,6 +183,10 @@ fn a_datetime_local_field_rails_reformats_is_refused() {
         "<%= form.datetime_local_field :created_at, include_seconds: false %>",
         "<%= form.datetime_local_field :created_at, value: Time.current %>",
         "<%= form.datetime_local_field :id %>",
+        "<% field = :created_at %><%= form.datetime_field field %>",
+        "<%= form.datetime_field :title, \"value\" => \"fixed\" %>",
+        "<% key = :value %><%= form.datetime_field :title, key => \"fixed\" %>",
+        "<%= form.datetime_field :title, { value: \"fixed\" }.merge({ class: \"x\" }) %>",
     ] {
         let errors = app(&format!("    {field}\n")).check_errors();
         assert!(
@@ -224,6 +230,19 @@ fn a_datetime_local_field_on_a_time_column_is_refused_where_unmeasured() {
     let (_, errors) = app("    <%= form.datetime_local_field :created_at, value: \"2026-01-01T00:00\" %>\n")
         .emit(BuildTarget::Typescript);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// The same read through the app's own builder subclass, whose stock fields expand as Rails' builder's.
+#[test]
+fn a_subclass_builder_s_datetime_field_on_a_time_column_is_refused_where_unmeasured() {
+    let (_, errors) = emit_and_run::real_blog()
+        .write("app/helpers/plain_form_builder.rb", "class PlainFormBuilder < ActionView::Helpers::FormBuilder\nend\n")
+        .write(
+            "app/views/articles/_form.html.erb",
+            "<%= form_with(model: article, builder: PlainFormBuilder) do |form| %>\n<%= form.datetime_field :created_at %>\n<% end %>\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("form builder field not supported")), "{errors:?}");
 }
 
 const DATE_COLUMN_TEST: &str = r#"require "test_helper"

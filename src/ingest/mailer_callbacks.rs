@@ -350,11 +350,115 @@ fn parse_class(lc: &LibraryClass, counter: &mut usize) -> Result<Parsed, String>
 
 /// The ruby family: each mailer's actions gain their chains. Returns
 /// the warnings for the chains it doesn't take.
+/// A module's `included do … end` runs on the mailer that includes it, so the callbacks it declares are the mailer's,
+/// ahead of the mailer's own (forem's `Deliverable`). Taken out of a module only mailers include: another includer
+/// still reads the block as before.
+fn carry_included_callbacks(app: &mut App, mailers: &BTreeSet<String>) {
+    let mut carried: HashMap<String, Vec<Expr>> = HashMap::default();
+    for lc in app.library_classes.iter().filter(|lc| lc.is_module) {
+        let calls: Vec<Expr> = lc
+            .unknown_calls
+            .iter()
+            .filter_map(|call| match &*call.node {
+                ExprNode::Send { recv: None, method, block: Some(block), .. } if method.as_str() == "included" => match &*block.node {
+                    ExprNode::Lambda { body, .. } => Some(body),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .flat_map(|body| match &*body.node {
+                ExprNode::Seq { exprs } => exprs.clone(),
+                _ => vec![body.clone()],
+            })
+            .filter(declares_callbacks)
+            .collect();
+        if !calls.is_empty() {
+            carried.insert(lc.name.0.as_str().to_string(), calls);
+        }
+    }
+    if carried.is_empty() {
+        return;
+    }
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    for module in carried.keys() {
+        let includers: Vec<&str> = app
+            .library_classes
+            .iter()
+            .filter(|lc| lc.includes.iter().any(|i| i.0.as_str() == module))
+            .map(|lc| lc.name.0.as_str())
+            .collect();
+        if !includers.is_empty() && includers.iter().all(|n| mailers.contains(*n)) {
+            taken.insert(module.clone());
+        }
+    }
+    for lc in app.library_classes.iter_mut() {
+        if !mailers.contains(lc.name.0.as_str()) {
+            continue;
+        }
+        let sites: Vec<(String, Option<crate::span::Span>)> = lc
+            .includes
+            .iter()
+            .enumerate()
+            .map(|(i, module)| (module.0.as_str().to_string(), lc.include_spans.get(i).copied().filter(|s| !s.is_synthetic())))
+            .collect();
+        // Not as listed within one statement: `include A, B` includes B first, so B's `included do` runs first.
+        let mut sites = sites;
+        let mut start = 0;
+        while start < sites.len() {
+            let mut end = start + 1;
+            while end < sites.len() && sites[start].1.is_some() && sites[end].1 == sites[start].1 {
+                end += 1;
+            }
+            sites[start..end].reverse();
+            start = end;
+        }
+        let mut ahead = 0;
+        for (module, site) in sites {
+            let Some(calls) = carried.get(&module) else { continue };
+            // Not ahead of the class's own: Rails runs `included do` at the `include`, after the callbacks above it.
+            let at = match site {
+                Some(site) => lc
+                    .unknown_calls
+                    .iter()
+                    .position(|c| c.span.file == site.file && c.span.start > site.start)
+                    .unwrap_or(lc.unknown_calls.len()),
+                None => ahead,
+            };
+            lc.unknown_calls.splice(at..at, calls.iter().cloned());
+            if site.is_none() {
+                ahead += calls.len();
+            }
+        }
+    }
+    for lc in app.library_classes.iter_mut().filter(|lc| lc.is_module && taken.contains(lc.name.0.as_str())) {
+        for call in lc.unknown_calls.iter_mut() {
+            let ExprNode::Send { recv: None, method, block: Some(block), .. } = &mut *call.node else { continue };
+            if method.as_str() != "included" {
+                continue;
+            }
+            let ExprNode::Lambda { body, .. } = &mut *block.node else { continue };
+            let kept: Vec<Expr> = match &*body.node {
+                ExprNode::Seq { exprs } => exprs.iter().filter(|e| !declares_callbacks(e)).cloned().collect(),
+                _ if declares_callbacks(body) => Vec::new(),
+                _ => vec![body.clone()],
+            };
+            let span = body.span;
+            *body = Expr::new(span, ExprNode::Seq { exprs: kept });
+        }
+        lc.unknown_calls.retain(|call| {
+            !matches!(&*call.node, ExprNode::Send { recv: None, method, block: Some(block), .. }
+                if method.as_str() == "included"
+                    && matches!(&*block.node, ExprNode::Lambda { body, .. } if matches!(&*body.node, ExprNode::Seq { exprs } if exprs.is_empty())))
+        });
+    }
+}
+
 pub(crate) fn expand(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
     let mailers = crate::lower::mailer_class_side::mailer_names(app);
     if mailers.is_empty() {
         return Vec::new();
     }
+    carry_included_callbacks(app, &mailers);
     let parents: HashMap<String, String> = app
         .library_classes
         .iter()
@@ -482,6 +586,7 @@ pub(crate) fn expand(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diag
 /// its action runs without it, as before.
 pub(crate) fn refuse(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
     let mailers = crate::lower::mailer_class_side::mailer_names(app);
+    carry_included_callbacks(app, &mailers);
     let mut gaps: Vec<(Span, String)> = Vec::new();
     let mut rescues: Vec<(Span, String)> = Vec::new();
     for lc in &app.library_classes {
@@ -833,10 +938,10 @@ fn generated_methods(
         let body = if handlers.is_empty() {
             body
         } else {
-            format!("      begin\n{body}      rescue => __error\n        raise unless __rescue(__error)\n        return self.message || self.__null_mail\n      end\n")
+            format!("      begin\n{body}      rescue => __error\n        raise unless __rescue(__error)\n        return self.__mail_or_null\n      end\n")
         };
         text.push_str(&format!(
-            "  def {action}({formals})\n    return {called} unless self.__start_action(\"{action}\")\n    begin\n{body}      self.message || self.__null_mail\n    ensure\n      self.__end_action\n    end\n  end\n\n"
+            "  def {action}({formals})\n    return {called} unless self.__start_action(\"{action}\")\n    begin\n{body}      self.__mail_or_null\n    ensure\n      self.__end_action\n    end\n  end\n\n"
         ));
     }
     // The handlers, last declared first (an ancestor's before this

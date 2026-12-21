@@ -190,8 +190,12 @@ console.log("baseline:", baseDiag.length,
 // response shape — the API-contract seam, not noise). Anything error-severity
 // or any other warning code appearing here is a regression. The live
 // diagnostics pipeline is exercised by the `title + 1` error edit below.
+// One more warning is expected: the Rails 8 default config/recurring.yml's
+// production `command:` task (clear_solid_queue_finished_jobs) is not run
+// (lower::recurring_tasks), which Rails would run.
+const recurringNotRun = (d) => d.code === "lower_residue" && /recurring task `clear_solid_queue_finished_jobs`/.test(d.message ?? "");
 const baseErrors = baseDiag.filter((d) => d.severity === "error");
-const baseOther = baseDiag.filter((d) => d.code !== "gradual_untyped");
+const baseOther = baseDiag.filter((d) => d.code !== "gradual_untyped" && !recurringNotRun(d));
 if (baseErrors.length)
   fail(`expected 0 baseline errors, got ${baseErrors.length}: ${[...new Set(baseErrors.map((d) => d.code))].join(", ")}`);
 if (baseOther.length)

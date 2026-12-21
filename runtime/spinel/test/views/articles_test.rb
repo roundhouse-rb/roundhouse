@@ -44,7 +44,7 @@ class ViewsArticlesTest < Minitest::Test
 
   def test_article_partial_destroy_button
     html = Views::Articles.article(@article)
-    assert_includes html, %(<input type="hidden" name="_method" value="delete">)
+    assert_includes html, %(<input type="hidden" name="_method" value="delete" />)
     assert_includes html, %(data-turbo-confirm="Are you sure?")
   end
 
@@ -144,7 +144,7 @@ class ViewsArticlesTest < Minitest::Test
 
   def test_show_includes_destroy_button
     html = Views::Articles.show(@article)
-    assert_includes html, %(<input type="hidden" name="_method" value="delete">)
+    assert_includes html, %(<input type="hidden" name="_method" value="delete" />)
   end
 
   def test_show_subscribes_to_comments_stream
@@ -196,7 +196,7 @@ class ViewsArticlesTest < Minitest::Test
     html = Views::Articles.edit(@article)
     assert_includes html, ">Editing article</h1>"
     assert_includes html, %(action="/articles/#{@article.id}")
-    assert_includes html, %(<input type="hidden" name="_method" value="patch">)
+    assert_includes html, %(<input type="hidden" name="_method" value="patch" />)
   end
 
   def test_edit_form_prefills_values

@@ -6,9 +6,9 @@
 # Input: {"helpers": <Ruby source of the encoders>, "probes": [{"id", "ret", "src", "tuples"}]}, where
 # `src` is `def self.fz_<id>(...)`, `ret` its declared type code, and each tuple a list of Ruby literals.
 # Each probe runs on each tuple in a module of its own, with all of ActiveSupport loaded, as a Rails app has it.
-# A tuple on which the probe raises, or answers outside its declared type, is dropped; the kept tuples
-# then run again, in order, in a fresh module (a memoizing probe carries state from call to call, so a
-# dropped call must not have run before a kept one). Answers are encoded by the same encoder methods
+# A tuple on which the probe raises, or answers outside its declared type, after the tuples kept before it,
+# is dropped: each candidate runs with the kept ones, in order, in a fresh module (a memoizing probe carries
+# state from call to call, so a dropped call must not have run before a kept one). Answers are encoded by the same encoder methods
 # the emitted program runs.
 #
 # Output, one JSON document on stdout: {"<id>": {"tuples": [...], "answers": [...]}} for the probes kept.
@@ -59,22 +59,21 @@ TYPE_OK = {
 
 HELPERS = input.fetch("helpers")
 
-# [[tuple, encoded answer]...] for the tuples that answer in type; nil when `strict` and one does not.
+# [[tuple, encoded answer]...] when every tuple answers in type; nil when one does not.
 # The tuples are Ruby literals the test generated from its own tables, so `eval` reads only those.
-def run_tuples(probe, tuples, strict:)
+def run_tuples(probe, tuples)
   mod = Module.new
   mod.module_eval(HELPERS)
   mod.module_eval(probe.fetch("src"))
   name = probe.fetch("src")[/def self\.(\w+)/, 1]
   check = TYPE_OK.fetch(probe.fetch("ret"))
   encoder = "fz_enc_#{probe.fetch('ret')}"
-  tuples.filter_map do |tuple|
+  tuples.map do |tuple|
     value = mod.public_send(name, *tuple.map { |literal| eval(literal) })
     raise TypeError, "answered #{value.inspect}" unless check.call(value)
     [tuple, mod.public_send(encoder, value)]
   rescue StandardError
-    return nil if strict
-    nil
+    return nil
   end
 rescue StandardError, SyntaxError
   nil
@@ -82,10 +81,13 @@ end
 
 out = {}
 input.fetch("probes").each do |probe|
-  first = run_tuples(probe, probe.fetch("tuples"), strict: false)
-  next if first.nil? || first.empty?
-  kept = run_tuples(probe, first.map(&:first), strict: true)
-  next if kept.nil?
+  # Each tuple joins the kept ones in a fresh module, so a dropped call never runs before a later kept one.
+  kept = []
+  probe.fetch("tuples").each do |tuple|
+    run = run_tuples(probe, kept.map(&:first) + [tuple])
+    kept = run if run
+  end
+  next if kept.empty?
   out[probe.fetch("id").to_s] = { "tuples" => kept.map(&:first), "answers" => kept.map(&:last) }
 end
 puts JSON.generate(out)

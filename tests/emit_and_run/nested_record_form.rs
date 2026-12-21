@@ -32,7 +32,7 @@ class NestedRecordFormsControllerTest < ActionDispatch::IntegrationTest
     comment = comments(:one)
     get article_url(article)
     assert_response :success
-    assert_includes response.body, "<form class=\"nested-record\" action=\"/articles/#{article.id}/comments/#{comment.id}\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"_method\" value=\"patch\">"
+    assert_includes response.body, "<form class=\"nested-record\" action=\"/articles/#{article.id}/comments/#{comment.id}\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"_method\" value=\"patch\" />"
     assert_includes response.body, "value=\"#{comment.body}\" name=\"comment[body]\" id=\"comment_body\""
   end
 
@@ -40,7 +40,7 @@ class NestedRecordFormsControllerTest < ActionDispatch::IntegrationTest
     article = articles(:one)
     get article_url(article)
     assert_response :success
-    assert_includes response.body, "<form class=\"nested-url\" action=\"/articles/#{article.id}\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"_method\" value=\"patch\">"
+    assert_includes response.body, "<form class=\"nested-url\" action=\"/articles/#{article.id}\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"_method\" value=\"patch\" />"
   end
 
   test "an html: action or enctype keeps its slot and takes the form's own value" do
@@ -97,7 +97,7 @@ class AdminNestedFormsControllerTest < ActionDispatch::IntegrationTest
     get article_url(article)
     assert_response :success
     assert_includes response.body, "<form class=\"admin-form\" action=\"/admin/articles/#{article.id}/comments\" accept-charset=\"UTF-8\" method=\"post\">\n  <input type=\"text\""
-    assert_includes response.body, "<form class=\"admin-form\" action=\"/admin/articles/#{article.id}/comments/#{comment.id}\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"_method\" value=\"patch\">"
+    assert_includes response.body, "<form class=\"admin-form\" action=\"/admin/articles/#{article.id}/comments/#{comment.id}\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"_method\" value=\"patch\" />"
   end
 end
 "##,

@@ -239,6 +239,9 @@ fn uninstalled_in_repo_engine_dependency_stays_refused_on_spinel() {
     let ruby_files = ruby_res.expect("ruby target emits");
     let gemfile = ruby_files.iter().find(|(p, _)| p == "Gemfile").map(|(_, c)| c.as_str()).unwrap();
     assert!(gemfile.contains("gem \"uninstalled_kit\", \"= 1.0.0\""), "missing uninstalled_kit in Gemfile:\n{gemfile}");
+    // The Gemfile wires the engine's gem, so its constant is the gem's own once installed, not a raise stub.
+    let formatter = ruby_files.iter().find(|(p, _)| p.ends_with("formatter.rb")).map(|(_, c)| c.as_str()).expect("formatter emitted");
+    assert!(formatter.contains("UninstalledKit.format(name)"), "{formatter}");
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -6,6 +6,20 @@ use std::path::Path;
 use std::process::Command;
 
 #[test]
+fn admission_precedes_the_drain_cache_and_lease() {
+    let out = Command::new("ruby")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tep_request_admission.rb"))
+        .output()
+        .expect("ruby is on PATH");
+    assert!(
+        out.status.success() && out.stdout.ends_with(b"done\n"),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn pipelined_requests_keep_their_byte_boundaries() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = Command::new("ruby")

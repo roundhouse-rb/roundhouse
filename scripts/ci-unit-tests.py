@@ -192,17 +192,17 @@ def list_tests(args: list[str], *, env: dict | None = None) -> dict:
 def build(args: argparse.Namespace) -> int:
     validate_shard(0, args.shard_count)
     target = target_directory()
-    env = dict(os.environ, ROUNDHOUSE_TEST_BUNDLE_ROOT=str(ROOT), CARGO_TARGET_DIR=str(target))
+    env = dict(os.environ, ROUNDHOUSE_TEST_BUNDLE_ROOT=str(ROOT), CARGO_TARGET_DIR=str(target),
+               RUSTC_WORKSPACE_WRAPPER=str(ROOT / "scripts" / "ci-rustc-test-opt0"))
     if env.get("CARGO_PROFILE_TEST_SPLIT_DEBUGINFO", "off") != "off":
         raise ContractError("CI archives require test split-debuginfo=off for embedded backtrace line data")
     env.setdefault("CARGO_PROFILE_TEST_SPLIT_DEBUGINFO", "off")
     archive = args.archive.resolve()
     inventory = args.inventory.resolve()
     archive.parent.mkdir(parents=True, exist_ok=True)
-    # Reduce the serial project build while keeping dependencies optimized.
+    # Not the library at opt-level 0: the slowest tests (a devise gem ingested from source) ran several times longer.
     selectors = [
         "--locked", "--lib", "--bins", "--test", "all_tests",
-        "--config", "profile.test.package.roundhouse.opt-level=0",
     ]
     command = nextest("archive", *selectors, "--profile", "ci", "--archive-file", str(archive))
     if args.timings:

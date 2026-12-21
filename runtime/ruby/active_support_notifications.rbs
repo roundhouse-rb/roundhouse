@@ -41,14 +41,18 @@ module ActiveSupport
       @transaction_id: String?
       @payload: Hash[Symbol, untyped]
       @span: Float
+      @cpu_time: Float
+      @gc_time: Float
 
       def name: () -> String
       def time: () -> Time
       def end: () -> Time
       def transaction_id: () -> String?
       def payload: () -> Hash[Symbol, untyped]
+      def cpu_time: () -> Float
+      def gc_time: () -> Float
       def duration: () -> Float
-      def initialize: (String name, untyped start, untyped ending, String? transaction_id, Hash[Symbol, untyped] payload, ?Float? span) -> void
+      def initialize: (String name, untyped start, untyped ending, String? transaction_id, Hash[Symbol, untyped] payload, ?Float? span, ?Float cpu_time, ?Float gc_time) -> void
     end
   end
 end

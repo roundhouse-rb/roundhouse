@@ -60,13 +60,15 @@ module ActiveStorage
     @content_type: String
     @byte_size: Integer
     @metadata: ActiveStorage::BlobMetadata
-    def initialize: (Integer id, String key, String filename, String content_type, Integer byte_size, ActiveStorage::BlobMetadata metadata) -> void
+    @checksum: String
+    def initialize: (Integer id, String key, String filename, String content_type, Integer byte_size, ActiveStorage::BlobMetadata metadata, String checksum) -> void
     def id: () -> Integer
     def key: () -> String
     def filename: () -> ActiveStorage::Filename
     def content_type: () -> String
     def byte_size: () -> Integer
     def metadata: () -> ActiveStorage::BlobMetadata
+    def checksum: () -> String
     def self.columns: (String alias_prefix) -> String
     def self.from_row: (Hash[String, untyped] row) -> ActiveStorage::Blob
     def self.find: (Integer id) -> ActiveStorage::Blob?
@@ -75,6 +77,7 @@ module ActiveStorage
     def signed_id: () -> String
     def self.service: () -> ActiveStorage::Service
     def self.generate_key: (String filename, Integer byte_size) -> String
+    def self.compute_checksum: (String data) -> String
     # `data` is the file's CONTENTS — the lowering reads the io at the
     # call site so nothing here has to name a File.
     def self.create_and_upload!: (String data, String filename, String content_type) -> ActiveStorage::Blob
@@ -99,6 +102,7 @@ module ActiveStorage
     def content_type_for_serving: () -> String
     def forced_disposition_for_serving: () -> String
     def url: (?String disposition) -> String
+    def route_url: () -> String
   end
 
   def self.content_types_to_serve_as_binary: () -> Array[String]
@@ -201,6 +205,7 @@ module ActiveStorage
     def key: () -> String
     def filename: () -> String
     def url: () -> String
+    def route_url: () -> String
   end
 
   class Processor
@@ -243,6 +248,7 @@ module ActiveStorage
     def key: () -> String
     def filename: () -> String
     def url: () -> String
+    def route_url: () -> String
   end
 
   class Attached
@@ -256,10 +262,12 @@ module ActiveStorage
     @variations: Array[ActiveStorage::Variation]
     # The blob that `attach` keeps for a record that is not saved yet.
     @staged: ActiveStorage::Blob?
+    @replaced: bool
     def initialize: (String record_type, Integer? record_id, String name, Array[ActiveStorage::Variation] variations) -> void
     def variations: () -> Array[ActiveStorage::Variation]
     def record_id: () -> Integer?
     def take_staged: () -> ActiveStorage::Blob?
+    def take_replaced: () -> bool
     def load_row: () -> nil
     def _preload_row: (Integer attachment_id, ActiveStorage::Blob? blob) -> nil
     def attached?: () -> bool
@@ -284,7 +292,10 @@ module ActiveStorage
     def representation: (Symbol | Hash[Symbol, untyped] transformations) -> ActiveStorage::VariantWithRecord
     def find_variation: (Symbol | Hash[Symbol, untyped] | ActiveStorage::Variation | nil transformations) -> ActiveStorage::Variation?
     def preview: (Symbol | ActiveStorage::Variation | nil transformations) -> ActiveStorage::Preview
-    def url: () -> String
+    # nil when nothing is attached, as Rails' delegate does.
+    def url: () -> String?
+    # The String a URL position (`image_tag`, `url_for`) takes.
+    def route_url: () -> String
     def attach_blob: (ActiveStorage::Blob blob) -> nil
     def attach: (String data, String filename, String content_type) -> nil
     def purge: () -> nil
@@ -305,6 +316,7 @@ module ActiveStorage
     def filename: () -> ActiveStorage::Filename?
     def content_type: () -> String?
     def url: () -> String
+    def route_url: () -> String
   end
 
   # `has_many_attached` proxy — always non-nil; `attach_blob` appends.
@@ -318,14 +330,31 @@ module ActiveStorage
     def record_id: () -> Integer?
     def attached?: () -> bool
     def attachments: () -> Array[ActiveStorage::ManyAttachment]
+    def loaded?: () -> bool
+    def includes: (*(Symbol | String | Hash[Symbol, Symbol]) _names) -> ActiveStorage::AttachedMany
+    def preload: (*(Symbol | String | Hash[Symbol, Symbol]) _names) -> ActiveStorage::AttachedMany
+    def to_a: () -> Array[ActiveStorage::ManyAttachment]
     def first: () -> ActiveStorage::ManyAttachment?
+    def last: () -> ActiveStorage::ManyAttachment?
     def _preload_rows: (Array[ActiveStorage::ManyAttachment] rows) -> nil
     def each: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[ActiveStorage::ManyAttachment]
     def map: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[untyped]
+    def select: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[ActiveStorage::ManyAttachment]
+    def reject: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[ActiveStorage::ManyAttachment]
+    def find: () { (ActiveStorage::ManyAttachment) -> untyped } -> ActiveStorage::ManyAttachment?
+    def filter_map: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[untyped]
     def size: () -> Integer
+    def length: () -> Integer
+    def count: () -> Integer
     def empty?: () -> bool
+    def any?: () -> bool
+    def present?: () -> bool
+    def blank?: () -> bool
+    def blobs: () -> Array[ActiveStorage::Blob]
     def _sync_blob_ids: (Array[Integer] blob_ids) -> nil
     def attach_blob: (ActiveStorage::Blob blob) -> nil
+    def _attached_already?: (ActiveStorage::Blob blob) -> bool
+    def _insert_attachment: (ActiveStorage::Blob blob) -> nil
     def attach: (String data, String filename, String content_type) -> nil
     def purge: () -> nil
     def purge_later: () -> nil

@@ -79,7 +79,63 @@ fn is_array_and_relation(ty: &Ty) -> bool {
         && variants.iter().any(|v| matches!(v, Ty::Relation { .. }))
 }
 
+/// Whether `expr` reads `@name` (e.g. `@comments = @comments.where(...)` or
+/// `@comments = @comments.with_rich_text_content_and_embeds.to_a`).
+fn reads_ivar(expr: &Expr, name: &Symbol) -> bool {
+    if matches!(&*expr.node, ExprNode::Ivar { name: n } if n == name) {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| {
+        if !found && reads_ivar(c, name) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether `expr` contains a subsequent assignment to `@name` whose RHS reads
+/// `@name` (an incremental Relation chain built on an ivar before a final
+/// `.to_a`, which must NOT be materialized early).
+fn later_chains_ivar(expr: &Expr, name: &Symbol) -> bool {
+    if let ExprNode::Assign { target: LValue::Ivar { name: n }, value } = &*expr.node {
+        if n == name && reads_ivar(value, name) {
+            return true;
+        }
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| {
+        if !found && later_chains_ivar(c, name) {
+            found = true;
+        }
+    });
+    found
+}
+
 fn rewrite(expr: &mut Expr, mixed: &[Symbol]) {
+    if let ExprNode::Seq { exprs } = &mut *expr.node {
+        for i in 0..exprs.len() {
+            // If a later statement in this block chains off `@x` to reassign
+            // `@x` (e.g. `@comments = @comments.where(...)` followed by
+            // `@comments = @comments.to_a`), do not materialize this earlier
+            // Relation assignment into an Array.
+            let skip: Vec<Symbol> = mixed
+                .iter()
+                .filter(|name| exprs[i + 1..].iter().any(|later| later_chains_ivar(later, name)))
+                .cloned()
+                .collect();
+            if skip.is_empty() {
+                rewrite(&mut exprs[i], mixed);
+            } else {
+                let allowed: Vec<Symbol> =
+                    mixed.iter().filter(|name| !skip.contains(name)).cloned().collect();
+                if !allowed.is_empty() {
+                    rewrite(&mut exprs[i], &allowed);
+                }
+            }
+        }
+        return;
+    }
     expr.node.for_each_child_mut(&mut |child| rewrite(child, mixed));
     let span = expr.span;
     if let ExprNode::Assign { target: LValue::Ivar { name }, value } = &mut *expr.node {

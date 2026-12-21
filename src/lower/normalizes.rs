@@ -145,7 +145,11 @@ pub(crate) fn push_normalize_methods(
         };
         let lambda_with = |input: Expr| {
             let mut normalized = body.clone();
-            crate::lower::case_lambda::subst(&mut normalized, &param, &input);
+            if let ExprNode::Var { name: target, .. } = &*input.node {
+                rename_param(&mut normalized, &param, target);
+            } else {
+                crate::lower::case_lambda::subst(&mut normalized, &param, &input);
+            }
             normalized
         };
         let nil_lit = || synthetic(ExprNode::Lit { value: Literal::Nil });
@@ -468,6 +472,66 @@ fn normalize_condition(model: &ClassId, method: &Symbol, value: Expr) -> Expr {
     );
     map.ty = ty;
     map
+}
+
+fn rename_param(e: &mut Expr, param: &Symbol, target: &Symbol) {
+    if param == target {
+        return;
+    }
+    fn rename_lvalue(lv: &mut crate::expr::LValue, param: &Symbol, target: &Symbol) {
+        match lv {
+            crate::expr::LValue::Var { name, .. } if name == param => *name = target.clone(),
+            crate::expr::LValue::Attr { recv, .. } => rename_param(recv, param, target),
+            crate::expr::LValue::Index { recv, index } => {
+                rename_param(recv, param, target);
+                rename_param(index, param, target);
+            }
+            _ => {}
+        }
+    }
+    match &mut *e.node {
+        ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
+            let shadowed = params.contains(param)
+                || rest_param.as_ref() == Some(param)
+                || extra_params.iter().any(|p| &p.name == param)
+                || block_param.as_ref() == Some(param)
+                || block_locals.contains(param);
+            if !shadowed {
+                for p in extra_params.iter_mut() {
+                    if let Some(d) = &mut p.default {
+                        rename_param(d, param, target);
+                    }
+                }
+                rename_param(body, param, target);
+            }
+            return;
+        }
+        ExprNode::Let { name, value, body, .. } => {
+            rename_param(value, param, target);
+            if name != param {
+                rename_param(body, param, target);
+            }
+            return;
+        }
+        ExprNode::Var { name, .. } if name == param => {
+            *name = target.clone();
+            return;
+        }
+        ExprNode::Assign { target: lv, value } | ExprNode::OpAssign { target: lv, value, .. } => {
+            rename_param(value, param, target);
+            rename_lvalue(lv, param, target);
+            return;
+        }
+        ExprNode::MultiAssign { targets, value } => {
+            rename_param(value, param, target);
+            for lv in targets {
+                rename_lvalue(lv, param, target);
+            }
+            return;
+        }
+        _ => {}
+    }
+    e.node.for_each_child_mut(&mut |c| rename_param(c, param, target));
 }
 
 fn is_normalizer_call(e: &Expr) -> bool {

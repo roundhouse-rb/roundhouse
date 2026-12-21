@@ -19,6 +19,9 @@ explain what each kind of evidence proves.
 | CI implementation | The owning [CI contract tests](../ci/README.md#changing-ci) |
 | Documentation references | `tests/docs_references.rs` |
 
+Before a slow executed test, [`--audit`](debugging.md#find-calls-the-emitted-ruby-cannot-answer)
+lists calls the emitted Ruby cannot answer, by reading it.
+
 A diagnostic-count test does not prove runtime support. Fixture lanes cannot
 exercise constructs absent from their inputs; add a targeted emitted regression.
 Framework suites may cover only a named subset (Rust CI uses the inflector

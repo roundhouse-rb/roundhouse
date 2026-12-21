@@ -38,10 +38,201 @@ require "nokogiri"
 # HTML4 where it does not, which is JRuby.
 HTML_FRAGMENT_PARSER = defined?(Nokogiri::HTML5) ? Nokogiri::HTML5 : Nokogiri::HTML4
 
-class TestBase
-  def css_select(selector)
-    HTML_FRAGMENT_PARSER.fragment(@__response.body.to_s).css(selector).to_a
+# Nokogiri-backed `css_select` and `assert_select` / `assert_dom` matching
+# rails-dom-testing: full CSS selectors (descendants, combinators, attribute
+# operators, `:not(...)`, `:match`), unquoted `?` substitutions, `text:` /
+# `html:` whitespace-normalized filtering before `count:` / `minimum:` /
+# `maximum:`, nested block scoping, and `@html_document` reuse.
+module RoundhouseSelectorAssertions
+  NO_STRIP = %w[pre script style textarea].freeze
+
+  class SubstitutionContext
+    def substitute!(selector, values)
+      out = +""
+      i = 0
+      n = selector.length
+      quote = nil
+      while i < n
+        ch = selector[i]
+        if quote
+          out << ch
+          if ch == "\\" && i + 1 < n
+            i += 1
+            out << selector[i]
+          elsif ch == quote
+            quote = nil
+          end
+        elsif ch == "'" || ch == '"'
+          quote = ch
+          out << ch
+        elsif ch == "?" && !values.empty? && substitutable?(values.first)
+          val = values.shift
+          out << val.to_s.inspect
+        else
+          out << ch
+        end
+        i += 1
+      end
+      out
+    end
+
+    def match(matches, attribute, matcher)
+      re = Regexp.new(matcher)
+      matches.find_all { |node| node[attribute] =~ re }
+    end
+
+    private
+
+    def substitutable?(value)
+      value.is_a?(Symbol) || value.is_a?(Numeric) || value.is_a?(String) || value.is_a?(Regexp)
+    end
   end
+
+  def _parse_select_html(html)
+    str = html.to_s
+    if str.match?(/\A\s*(?:<!doctype\b|<html\b)/i)
+      HTML_FRAGMENT_PARSER.parse(str)
+    else
+      HTML_FRAGMENT_PARSER.fragment(str)
+    end
+  end
+
+  def document_root_element
+    if defined?(@html_document) && !@html_document.nil?
+      doc = @html_document
+      return doc.respond_to?(:root) && doc.root ? doc.root : doc
+    end
+    body = if defined?(@__response) && !@__response.nil?
+      @__response.body.to_s
+    elsif defined?(@rendered) && !@rendered.nil?
+      @rendered.to_s
+    else
+      ""
+    end
+    @html_document = _parse_select_html(body)
+    @html_document.respond_to?(:root) && @html_document.root ? @html_document.root : @html_document
+  end
+
+  def _select_nodeset(node)
+    case node
+    when Nokogiri::XML::NodeSet, Nokogiri::XML::DocumentFragment
+      node
+    when Nokogiri::XML::Document
+      node.root ? Nokogiri::XML::NodeSet.new(node, [node.root]) : node
+    when Nokogiri::XML::Node
+      Nokogiri::XML::NodeSet.new(node.document, [node])
+    when Array
+      first = node.first
+      if first.is_a?(Nokogiri::XML::Node)
+        Nokogiri::XML::NodeSet.new(first.document, node)
+      else
+        _parse_select_html(node.map(&:to_s).join)
+      end
+    else
+      _parse_select_html(node.to_s)
+    end
+  end
+
+  def css_select(*args)
+    raise ArgumentError, "you at least need a selector argument" if args.empty?
+    values = args.dup
+    root = values.first.is_a?(String) ? (@__select_root || document_root_element) : values.shift
+    selector = values.shift.to_s
+    ctx = SubstitutionContext.new
+    selector = ctx.substitute!(selector, values)
+    _select_nodeset(root).css(selector, ctx)
+  end
+
+  def assert_select(*args, &block)
+    raise ArgumentError, "you at least need a selector argument" if args.empty?
+    values = args.dup
+    if values.first.nil?
+      raise ArgumentError, "First argument is either selector or element to select, but nil found."
+    end
+    root = values.first.is_a?(String) ? (@__select_root || document_root_element) : values.shift
+    selector_arg = values.shift
+    raise ArgumentError, "Expecting a selector as the first argument" unless selector_arg.is_a?(String)
+
+    ctx = SubstitutionContext.new
+    selector = ctx.substitute!(selector_arg, values)
+
+    tests = {}
+    comparator = values.shift
+    case comparator
+    when Hash
+      tests = comparator.dup
+    when String, Regexp
+      tests[:text] = comparator
+    when Integer
+      tests[:count] = comparator
+    when Range
+      tests[:minimum] = comparator.begin
+      tests[:maximum] = comparator.end
+    when FalseClass
+      tests[:count] = 0
+    when NilClass, TrueClass
+      tests[:minimum] = 1
+    else
+      raise ArgumentError, "I don't understand what you're trying to match: #{comparator.inspect}"
+    end
+    if values.first.is_a?(Hash) && !comparator.is_a?(Hash)
+      tests = tests.merge(values.shift)
+    end
+    message = values.shift
+
+    if tests.key?(:count) && !tests[:count].nil?
+      tests[:minimum] = tests[:maximum] = tests[:count]
+    else
+      tests[:minimum] ||= 1
+    end
+
+    matches = _select_nodeset(root).css(selector, ctx)
+    match_with = tests[:text] || tests[:html]
+    if match_with && !matches.empty?
+      text_matches = tests.key?(:text)
+      html_matches = tests.key?(:html)
+      regex_matching = match_with.is_a?(Regexp)
+      remaining = matches.reject do |node|
+        content = text_matches ? node.text.dup : node.inner_html.dup
+        unless NO_STRIP.include?(node.name)
+          content.strip!
+          content.gsub!(/\s+/, " ") unless html_matches
+        end
+        content.delete_prefix!("\n") if text_matches && node.name == "textarea"
+        next if regex_matching ? (content =~ match_with) : (content == match_with)
+        true
+      end
+      matches = Nokogiri::XML::NodeSet.new(matches.document, remaining)
+    end
+
+    count = matches.size
+    if tests[:minimum] && count < tests[:minimum]
+      detail = message ? "#{message}. " : ""
+      raise "#{detail}expected at least #{tests[:minimum]} element(s) matching #{selector.inspect}" \
+            "#{match_with ? " with #{match_with.inspect}" : ""}, found #{count}"
+    end
+    if tests[:maximum] && count > tests[:maximum]
+      detail = message ? "#{message}. " : ""
+      raise "#{detail}expected at most #{tests[:maximum]} element(s) matching #{selector.inspect}" \
+            "#{match_with ? " with #{match_with.inspect}" : ""}, found #{count}"
+    end
+
+    if block
+      prev = @__select_root
+      @__select_root = matches
+      begin
+        yield matches
+      ensure
+        @__select_root = prev
+      end
+    end
+    matches
+  end
+  alias_method :assert_dom, :assert_select
+end
+
+class TestBase
+  include RoundhouseSelectorAssertions
 end
 
 # ActionCable::TestHelper#assert_broadcast_on: some broadcast to
@@ -187,31 +378,36 @@ module RequestDispatch
   prepend NilCookieReads
 end
 
-# rails-dom-testing's `assert_select` hands its block the matched
-# elements; the shared harness's string scanner has no elements to
-# hand. Here they are Nokogiri's, selected from the same root.
+# CRuby selector assertions and `process_action.action_controller`
+# instrumentation on every request dispatched through `RequestDispatch`.
 module RequestDispatch
-  module SelectedElements
-    def assert_select(selector_or_root, content_or_opts = nil, opts = nil, &block)
-      return super unless block
-      super(selector_or_root, content_or_opts, opts, &nil)
-      if selector_or_root.is_a?(String)
-        root = HTML_FRAGMENT_PARSER.fragment(@__response.body.to_s)
-        selector = selector_or_root
-        substitute = content_or_opts
-      else
-        root = selector_or_root
-        root = HTML_FRAGMENT_PARSER.fragment(root.to_s) if root.is_a?(String)
-        selector = content_or_opts
-        substitute = opts
+  prepend RoundhouseSelectorAssertions
+
+  module CrubyControllerInstrumentation
+    def dispatch_controller_action(controller, action)
+      @html_document = nil
+      @__select_root = nil
+      begin
+        if ActiveSupport::Notifications.process_listening?
+          processing = ActiveSupport::Notifications.start_processing(controller.class.name, action.to_s)
+          action_exception = nil
+          begin
+            super
+          rescue Exception => ex
+            action_exception = ex
+            raise
+          ensure
+            ActiveSupport::Notifications.process_action(controller.class.name, action.to_s, processing, controller, action_exception) unless processing == 0.0
+          end
+        else
+          super
+        end
+      ensure
+        ActiveSupport.reset_current_attributes!
       end
-      if selector.include?("?") && (substitute.is_a?(String) || substitute.is_a?(Numeric))
-        selector = selector.sub("?", substitute.to_s.inspect)
-      end
-      block.call(root.css(selector))
     end
   end
-  prepend SelectedElements
+  prepend CrubyControllerInstrumentation
 end
 
 module Rails
@@ -250,19 +446,134 @@ require_relative "../runtime/active_support_testing_time_helpers"
 # once that teardown returns or raises, so a stub cannot outlive its
 # test into the next one's fixture reset (which runs before `setup`).
 module RoundhouseAfterTeardown
+  def setup
+    ActiveSupport.reset_current_attributes!
+    super
+  end
+
   def teardown
     super
   ensure
+    @html_document = nil
+    @__select_root = nil
+    ActiveSupport.reset_current_attributes!
     after_teardown
   end
 end
 
 class TestBase
+  # CRuby Nokogiri-backed `TurboStreamElement` so `capture_turbo_stream_broadcasts`
+  # entries answer `at_css`, `css`, `text`, `inner_html`, `to_html`, and attribute
+  # reads on `<template>` payloads and extra `<turbo-stream>` attributes (such as
+  # `targets="..."` and `request-id="..."`) just like turbo-rails.
+  class TurboStreamElement
+    def initialize(action, target, html = "", node = nil, attributes: "")
+      @action = action
+      @target = target
+      @html = html.to_s
+      @node = node
+      @attributes = attributes.to_s
+    end
+
+    def self.scan(html, into)
+      Nokogiri::HTML::DocumentFragment.parse(html.to_s).css("turbo-stream").each do |el|
+        into << new(el["action"], el["target"], "", el)
+      end
+      into
+    end
+
+    def [](name)
+      key = name.to_s
+      return @node[key] if @node
+      case key
+      when "action" then @action
+      when "target" then @target
+      else
+        dom_node[key]
+      end
+    end
+
+    def at_css(*args)
+      dom_node.at_css(*args)
+    end
+
+    def css(*args)
+      dom_node.css(*args)
+    end
+
+    def text
+      dom_node.text
+    end
+
+    def inner_html
+      dom_node.inner_html
+    end
+
+    def to_html
+      dom_node.to_html
+    end
+
+    def to_s
+      to_html
+    end
+
+    private
+
+    def dom_node
+      @node ||= begin
+        markup = if defined?(Broadcasts) && Broadcasts.respond_to?(:render_fragment)
+          Broadcasts.render_fragment(action: @action.to_s.to_sym, target: @target.to_s, html: @html, attributes: @attributes)
+        else
+          target_attr = @target.nil? || @target.to_s.empty? ? "" : %( target="#{CGI.escapeHTML(@target.to_s)}")
+          body = @action.to_s == "refresh" || @action.to_s == "remove" ? "" : "<template>#{@html}</template>"
+          %(<turbo-stream#{@attributes} action="#{CGI.escapeHTML(@action.to_s)}"#{target_attr}>#{body}</turbo-stream>)
+        end
+        Nokogiri::HTML::DocumentFragment.parse(markup).at_css("turbo-stream")
+      end
+    end
+  end
+
+  def capture_turbo_stream_broadcasts(streamables, &block)
+    from = block && Rails.application.config_turbo_broadcast_delta ? Broadcasts.log.length : 0
+    block.call if block
+    stream = turbo_stream_name(streamables)
+    elements = []
+    log = Broadcasts.log
+    from = 0 if from > log.length
+    i = from
+    while i < log.length
+      entry = log[i]
+      i += 1
+      next unless entry[:stream] == stream
+      if entry[:action] == :message
+        payload = entry[:payload].to_s
+        html = payload.start_with?("\"") ? JSON.parse(payload).to_s : payload
+        TurboStreamElement.scan(html, elements)
+      else
+        action = entry[:action].to_s
+        target = action == "refresh" || (entry[:target].to_s.empty? && entry[:attributes].to_s.include?("targets=")) ? nil : entry[:target].to_s
+        elements << TurboStreamElement.new(action, target, entry[:html].to_s, nil, attributes: entry[:attributes].to_s)
+      end
+    end
+    elements
+  end
+
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
 
   def self.inherited(subclass)
     super
     subclass.prepend(RoundhouseAfterTeardown)
+  end
+end
+
+# Populate `request.raw_post` / `RAW_POST_DATA` / `CONTENT_LENGTH` for
+# integration test requests sent with `as: :json` and a Hash `params:`,
+# matching Rails' `ActionDispatch::Integration::RequestHelpers`.
+if defined?(RequestDispatch)
+  module RequestDispatch
+    def encode_json_request_body(body_params)
+      JSON.generate(body_params)
+    end
   end
 end

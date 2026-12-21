@@ -69,7 +69,7 @@ const QUERY_METHODS: &[&str] = &[
 
 pub fn apply_errors_safe_nav_lowering(app: &mut App) {
     let models: Models = super::assoc_loaded::has_many_by_model(app);
-    let assocs = super::scope_chain::build_assoc_registry(&app.models);
+    let assocs = super::scope_chain::build_assoc_registry_for_app(app);
     let known = Known { models: &models, assocs: &assocs };
     let rewrite = &mut |e: &mut Expr| rewrite(e, &known);
     super::for_each_hook_body(app, rewrite);

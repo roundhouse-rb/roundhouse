@@ -121,6 +121,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         app.native_library_keywords = true;
         app.partial_rows = true;
         app.native_data_super_keywords = matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby);
+        app.native_object_extend = matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby);
         app.pins_unresolved_params = true;
         for class in &mut app.library_classes {
             for method in &mut class.methods {
@@ -143,6 +144,9 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     if target != crate::build_target::BuildTarget::Ruby {
         crate::lower::ractor_shareable::lower(app);
     }
+    if !matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby) {
+        crate::ingest::class_new_factory::install_aot_base_attrs(app);
+    }
     if target.stores_array_columns() {
         crate::lower::array_columns::store_arrays(app);
     }
@@ -160,6 +164,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::ingest::each_validator::expand(app, target.as_str()));
         found.extend(crate::ingest::mailer_helpers::apply(app, target.as_str()));
         found.extend(crate::ingest::mailer_callbacks::expand(app, target.as_str()));
+        crate::ingest::mail_delivery_classes::expand(app);
         found
     } else {
         let mut found = crate::ingest::each_validator::refuse(app, target.as_str());
@@ -168,6 +173,9 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::ingest::mailer_callbacks::refuse(app, target.as_str()));
         found.extend(crate::ingest::has_one_write::refuse(app, false));
         found.extend(crate::ingest::validate_block::refuse(app, target.as_str()));
+        if !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura) {
+            found.extend(crate::lower::encrypts::refuse_non_ruby(app, target.as_str()));
+        }
         found
     };
     if !target.parses_numericality_input() {
@@ -175,6 +183,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     if !target.has_runtime_relation() {
         refused.extend(crate::lower::untyped_subclass_diagnostics(app));
+        refused.extend(crate::lower::model_to_library::schema::temporal_attribute_default_diagnostics(app, target.as_str()));
     }
     refused.extend(analyze_and_lower_with_target(app, target));
     refused

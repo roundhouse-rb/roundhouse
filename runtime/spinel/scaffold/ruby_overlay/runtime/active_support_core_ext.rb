@@ -218,6 +218,18 @@ class String
     end
   end
 
+  # AS `upcase_first` / `downcase_first` for receivers inference could not
+  # prove a String; typed String calls lower directly to `ActiveSupport.upcase_first`.
+  def upcase_first
+    return +"" if empty?
+    self[0].upcase + self[1..].to_s
+  end
+
+  def downcase_first
+    return +"" if empty?
+    self[0].downcase + self[1..].to_s
+  end
+
   # AS `parameterize`: downcase, squash non-alphanumerics to the
   # separator, collapse runs, trim edges. (No transliteration pass —
   # the corpus titles are ASCII; non-ASCII chars drop like Rails'
@@ -757,5 +769,258 @@ unless ERB::Util.respond_to?(:json_escape)
     def self.json_escape(s)
       ActiveSupport.json_escape(s.to_s)
     end
+  end
+end
+
+# CRuby controller instrumentation for `process_action.action_controller`:
+# populates Rails 8.1's `db_runtime`, `queries_count`, `view_runtime` (only
+# when a view rendered), `status` / `exception`, `Event#cpu_time` and
+# `Event#gc_time`, and calls `controller.send(:append_info_to_payload, payload)`.
+if defined?(ActiveSupport::Notifications)
+  module ActiveSupport
+    module Notifications
+      class Subscriber
+        def notify(name, start, finish, wall, payload)
+          if @monotonic
+            @listener.call(name, start, finish, nil, payload)
+          elsif @listener.arity == 1
+            cpu_ms = Thread.current[:active_support_event_cpu_ms] || 0.0
+            gc_ms = Thread.current[:active_support_event_gc_ms] || 0.0
+            @listener.call(Event.new(name, Time.at(wall + start), Time.at(wall + finish), nil, payload, finish - start, cpu_ms, gc_ms))
+          else
+            @listener.call(name, Time.at(wall + start), Time.at(wall + finish), nil, payload)
+          end
+          nil
+        end
+      end
+
+      def self.sql(statement)
+        return nil unless @process_listening || @sql_listening || listening?("sql.active_record")
+        return nil if Thread.current[:active_support_publishing_sql] == true
+        stack = Thread.current[:active_support_process_stack]
+        frame = stack && !stack.empty? ? stack.last : nil
+        frame[:queries] += 1 if frame
+        if @sql_listening || listening?("sql.active_record")
+          Thread.current[:active_support_publishing_sql] = true
+          begin
+            start = monotonic_now
+            finish = monotonic_now
+            frame[:db_ms] += (finish - start) * 1000.0 if frame
+            publish("sql.active_record", start, finish, { sql: statement, name: "SQL" })
+          ensure
+            Thread.current[:active_support_publishing_sql] = false
+          end
+        end
+        nil
+      end
+
+      def self.render_start
+        return 0.0 unless @render_listening || @process_listening
+        depth = Thread.current[:active_support_render_depth]
+        Thread.current[:active_support_render_depth] = (depth.nil? ? 0 : depth) + 1
+        monotonic_now
+      end
+
+      def self.render_finish(name, identifier, started)
+        return nil if started == 0.0
+        depth = Thread.current[:active_support_render_depth]
+        depth = depth.nil? ? 1 : depth
+        Thread.current[:active_support_render_depth] = depth - 1
+        finish = monotonic_now
+        if depth == 1 && @process_listening
+          stack = Thread.current[:active_support_process_stack]
+          if stack && !stack.empty?
+            frame = stack.last
+            frame[:view_ms] += (finish - started) * 1000.0
+            frame[:rendered_view] = true
+          end
+        end
+        return nil unless @render_listening
+        items = Thread.current[:active_support_render_collection_depths]
+        if !items.nil? && !items.empty? && items[items.length - 1] == depth
+          counts = Thread.current[:active_support_render_collection_counts]
+          counts[counts.length - 1] = counts[counts.length - 1] + 1
+          return nil
+        end
+        publish(name, started, finish, { identifier: identifier })
+      end
+
+      def self.start_processing(controller, action, route_pattern = "")
+        Thread.current[:active_support_render_depth] = 0
+        return 0.0 unless @process_listening
+        cpu_start = begin
+          Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID, :float_millisecond)
+        rescue StandardError
+          0.0
+        end
+        gc_start = GC.respond_to?(:total_time) ? (GC.total_time / 1_000_000.0) : 0.0
+        stack = (Thread.current[:active_support_process_stack] ||= [])
+        stack.push({ db_ms: 0.0, queries: 0, view_ms: 0.0, rendered_view: false, cpu_start: cpu_start, gc_start: gc_start })
+        now = monotonic_now
+        payload = route_pattern.empty? ? { controller: controller, action: action } : { controller: controller, action: action, route_pattern: route_pattern }
+        publish("start_processing.action_controller", now, now, payload)
+        now
+      end
+
+      class Event
+        def initialize(name, start, ending, transaction_id, payload, span = nil, cpu_time = 0.0, gc_time = 0.0)
+          @name = name
+          @time = start
+          @end = ending
+          @transaction_id = transaction_id
+          @payload = payload
+          @span = if !span.nil?
+            span.to_f
+          elsif !start.nil? && !ending.nil? && ending.respond_to?(:-)
+            (ending - start).to_f
+          else
+            0.0
+          end
+          @cpu_time = cpu_time
+          @gc_time = gc_time
+        end
+      end
+
+      EXCEPTION_STATUS_CODES = {
+        "ActiveRecord::RecordNotFound" => 404,
+        "ActionController::RoutingError" => 404,
+        "AbstractController::ActionNotFound" => 404,
+        "ActionController::ParameterMissing" => 400,
+        "ActionController::BadRequest" => 400,
+        "ActionController::UnknownFormat" => 406,
+        "ActionController::MissingExactTemplate" => 406,
+        "ActiveRecord::RecordInvalid" => 422,
+        "ActiveRecord::RecordNotSaved" => 422,
+        "ActionController::InvalidAuthenticityToken" => 422,
+        "ActionController::InvalidCrossOriginRequest" => 422,
+        "ActiveRecord::StaleObjectError" => 409
+      }.freeze
+
+      def self.process_action(controller, action, started, controller_obj = nil, exception = nil)
+        return nil if started == 0.0
+        stack = Thread.current[:active_support_process_stack]
+        frame = stack && !stack.empty? ? stack.pop : nil
+        finish = monotonic_now
+        cpu_ms = if frame
+          now_cpu = begin
+            Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID, :float_millisecond)
+          rescue StandardError
+            frame[:cpu_start]
+          end
+          d = now_cpu - frame[:cpu_start]
+          d > 0.0 ? d : 0.0
+        else
+          0.0
+        end
+        gc_ms = if frame && GC.respond_to?(:total_time)
+          d = (GC.total_time / 1_000_000.0) - frame[:gc_start]
+          d > 0.0 ? d : 0.0
+        else
+          0.0
+        end
+        payload = {
+          controller: controller,
+          action: action,
+          db_runtime: frame ? frame[:db_ms] : 0.0,
+          queries_count: frame ? frame[:queries] : 0
+        }
+        payload[:view_runtime] = frame[:view_ms] if frame && frame[:rendered_view]
+        if exception
+          payload[:exception] = [exception.class.name, exception.message]
+          payload[:exception_object] = exception
+          mapped = EXCEPTION_STATUS_CODES[exception.class.name]
+          payload[:status] = mapped if mapped
+        elsif !controller_obj.nil?
+          payload[:status] = controller_obj.status
+        end
+        if !controller_obj.nil? && controller_obj.respond_to?(:append_info_to_payload, true)
+          controller_obj.send(:append_info_to_payload, payload)
+        end
+        prev_cpu = Thread.current[:active_support_event_cpu_ms]
+        prev_gc = Thread.current[:active_support_event_gc_ms]
+        Thread.current[:active_support_event_cpu_ms] = cpu_ms
+        Thread.current[:active_support_event_gc_ms] = gc_ms
+        begin
+          publish("process_action.action_controller", started, finish, payload)
+        ensure
+          Thread.current[:active_support_event_cpu_ms] = prev_cpu
+          Thread.current[:active_support_event_gc_ms] = prev_gc
+        end
+      end
+    end
+  end
+end
+
+# Rails' `ActionText::Content#attachables`: resolve each `<action-text-attachment>`
+# node back to its attachable record in document order, batching `ActiveStorage::Blob`
+# lookups into a single query.
+if defined?(ActionText::Content)
+  module ActionText
+    class Content
+      def attachables
+        nodes = attachments
+        return [] if nodes.empty?
+
+        pre_resolved = []
+        blob_ids = []
+        nodes.each do |att|
+          built = ActionText::Content.content_type_attachable(att)
+          if !built.nil?
+            pre_resolved << built
+          else
+            pre_resolved << nil
+            if att.resolved_model_name == "ActiveStorage::Blob"
+              id = att.resolved_id
+              blob_ids << id if id && id != 0
+            end
+          end
+        end
+        blob_ids.uniq!
+
+        blobs_by_id = if !blob_ids.empty? && defined?(ActiveStorage::Blob)
+          sql = "SELECT #{ActiveStorage::Blob.columns("b")} FROM active_storage_blobs b WHERE b.id IN (#{blob_ids.map(&:to_i).join(",")})"
+          ActiveRecord.adapter.select_rows(sql).each_with_object({}) do |row, h|
+            blob = ActiveStorage::Blob.from_row(row)
+            h[blob.id] = blob
+          end
+        else
+          {}
+        end
+
+        out = []
+        nodes.each_with_index do |att, idx|
+          rec = pre_resolved[idx]
+          if rec.nil?
+            model_name = att.resolved_model_name
+            rec = if model_name == "ActiveStorage::Blob"
+              blobs_by_id[att.resolved_id] || ActionText::Attachables::MissingAttachable.new(att["sgid"])
+            else
+              att.attachable
+            end
+          end
+          out << rec unless rec.nil?
+        end
+        out
+      end
+    end
+  end
+end
+
+module ActiveSupport
+  # Rails' `ActiveSupport::CurrentAttributes.reset_all`: reset every
+  # thread-local CurrentAttributes instance (stored by `ingest::current_attributes`
+  # under `:__current_attrs_*`) after each request and around each test.
+  def self.reset_current_attributes!
+    thread = Thread.current
+    thread.keys.each do |key|
+      next unless key.to_s.start_with?("__current_attrs_")
+      instance = thread[key]
+      if instance.respond_to?(:reset)
+        instance.reset
+      else
+        thread[key] = nil
+      end
+    end
+    nil
   end
 end

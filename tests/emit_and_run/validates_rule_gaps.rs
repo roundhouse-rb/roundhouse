@@ -50,7 +50,7 @@ end
 "#;
 
 const COMMENT: &str = r#"class Comment < ApplicationRecord
-  BODY_RANGE = 1..20
+  BODY_RANGE = Range.new(1, 20)
 
   validates :body, presence: true, length: { in: BODY_RANGE }
   validates :author, presence: true, length: { in: 1..20, too_long: "is long", too_short: "is short" }
@@ -171,10 +171,14 @@ fn the_warnings_say_what_is_dropped() {
         )
     };
     let kept = "only the `{}:` rule is dropped, the call keeps `presence:`";
+    for construct in [
+        "validates :title, uniqueness: conditions:",
+        "validates :name, uniqueness: conditions:",
+        "validates :slug, uniqueness: conditions:",
+    ] {
+        assert!(!warnings.iter().any(|w| w.contains(construct)), "{construct} should lower cleanly: {warnings:#?}");
+    }
     for (construct, rule) in [
-        ("validates :title, uniqueness: conditions:", "uniqueness"),
-        ("validates :name, uniqueness: conditions:", "uniqueness"),
-        ("validates :slug, uniqueness: conditions:", "uniqueness"),
         ("validates :body, length: in:", "length"),
         ("validates :signature, length: maximum:", "length"),
         ("validates :rank, numericality: other_than:", "numericality"),

@@ -24,6 +24,45 @@ thread_local! {
     /// How the declaration of the method being rendered spelled its
     /// class names. `type_name` keeps an author's spelling.
     static WRITTEN: RefCell<Option<crate::rbs::Spellings>> = const { RefCell::new(None) };
+    /// The ivars the class being rendered assigns anywhere in its own body.
+    static ASSIGNED_IVARS: RefCell<Option<[std::collections::BTreeSet<String>; 2]>> = const { RefCell::new(None) };
+    /// The class's methods whose return is widened to `untyped` (`widened_returns`).
+    static WIDENED_RETURNS: RefCell<Option<std::collections::BTreeSet<(bool, String)>>> = const { RefCell::new(None) };
+}
+
+/// The ivars the class assigns, `[instance side, class side]`: a class-body `@x = …` sets the class object's.
+fn assigned_ivars(lc: &LibraryClass) -> [std::collections::BTreeSet<String>; 2] {
+    fn walk(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
+        match &*e.node {
+            ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, .. }
+            | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name }, .. } => {
+                out.insert(name.as_str().to_string());
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let crate::expr::LValue::Ivar { name } = t {
+                        out.insert(name.as_str().to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = [std::collections::BTreeSet::new(), std::collections::BTreeSet::new()];
+    for m in &lc.methods {
+        let side = &mut out[(m.receiver == MethodReceiver::Class) as usize];
+        walk(&m.body, side);
+        for p in &m.params {
+            if let Some(default) = &p.default {
+                walk(default, side);
+            }
+        }
+    }
+    for init in &lc.class_ivar_initializers {
+        walk(init, &mut out[1]);
+    }
+    out
 }
 
 /// Sets [`CLASS_SIDE_SIG`] for its scope and restores the previous value
@@ -172,12 +211,16 @@ fn render_class(
         render_data_factory(&mut s, lc, name.as_str(), value, &body_pad, factory);
     }
 
+    let previous = ASSIGNED_IVARS.with(|a| a.replace(Some(assigned_ivars(lc))));
+    let previous_widened = WIDENED_RETURNS.with(|w| w.replace(Some(widened_returns(lc))));
     for (index, m) in lc.methods.iter().enumerate() {
         if lc.data_define().is_some() && lc.methods[index + 1..].iter().any(|later| later.name == m.name && later.receiver == m.receiver) { continue; }
         let line = render_method(m, &segments);
         let visibility = if lc.data_define().is_some() && m.visibility != MethodVisibility::Public { "private " } else { "" };
         writeln!(s, "{body_pad}{visibility}{line}").unwrap();
     }
+    ASSIGNED_IVARS.with(|a| a.replace(previous));
+    WIDENED_RETURNS.with(|w| w.replace(previous_widened));
 
     for i in (0..depth).rev() {
         writeln!(s, "{}end", "  ".repeat(i)).unwrap();
@@ -281,8 +324,147 @@ fn plain_writer(m: &MethodDef) -> bool {
                 && matches!(&*accessor_body(value).node, ExprNode::Var { name, .. } if name == &param.name))
 }
 
+/// A body answering an ivar typed only `nil`: the class itself never assigns it, and a subclass that does
+/// (`Dry::Monads::Result#dry_monads_value` reads the `@value` `Success` sets) would be answered nil by the seed.
+fn reads_unassigned_ivar(m: &MethodDef, ret: &Ty) -> bool {
+    let widened = WIDENED_RETURNS.with(|w| {
+        w.borrow().as_ref().is_some_and(|set| set.contains(&(m.receiver == MethodReceiver::Class, m.name.as_str().to_string())))
+    });
+    if widened && !matches!(ret, Ty::Untyped) {
+        return true;
+    }
+    if !matches!(ret, Ty::Nil) {
+        return false;
+    }
+    match &*accessor_body(&m.body).node {
+        ExprNode::Ivar { name } => ASSIGNED_IVARS.with(|a| a.borrow().as_ref().is_some_and(|sides| {
+            !sides[(m.receiver == MethodReceiver::Class) as usize].contains(name.as_str())
+        })),
+        _ => false,
+    }
+}
+
+/// Whether some exit of `body` answers an expression `hit` accepts: the tail, a `return`, a branch or a rescue's value.
+fn some_exit_answers(body: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
+    fn tail_answers(e: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
+        match &*e.node {
+            ExprNode::Seq { exprs } => exprs.last().is_some_and(|x| tail_answers(x, hit)),
+            ExprNode::If { then_branch, else_branch, .. } => tail_answers(then_branch, hit) || tail_answers(else_branch, hit),
+            ExprNode::Case { arms, .. } => arms.iter().any(|a| tail_answers(&a.body, hit)),
+            ExprNode::BeginRescue { body, rescues, else_branch, .. } => {
+                (else_branch.is_none() && tail_answers(body, hit))
+                    || else_branch.as_ref().is_some_and(|x| tail_answers(x, hit))
+                    || rescues.iter().any(|r| tail_answers(&r.body, hit))
+            }
+            ExprNode::Return { value } => tail_answers(value, hit),
+            ExprNode::RescueModifier { expr, fallback } => tail_answers(expr, hit) || tail_answers(fallback, hit),
+            // `copy = size` answers what it assigns.
+            ExprNode::Assign { target: crate::expr::LValue::Var { .. } | crate::expr::LValue::Ivar { .. }, value } => tail_answers(value, hit),
+            ExprNode::BoolOp { left, right, .. } => tail_answers(left, hit) || tail_answers(right, hit),
+            ExprNode::CaseMatch { arms, else_body, .. } => {
+                arms.iter().any(|a| tail_answers(&a.body, hit)) || else_body.as_ref().is_some_and(|x| tail_answers(x, hit))
+            }
+            _ => hit(e),
+        }
+    }
+    fn returns_answer(e: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
+        if let ExprNode::Return { value } = &*e.node
+            && tail_answers(value, hit)
+        {
+            return true;
+        }
+        // An attached block's `return` leaves the method; a `->` lambda elsewhere answers its own call.
+        if let ExprNode::Send { recv, args, block, .. } = &*e.node {
+            let in_block = block.as_ref().is_some_and(|b| match &*b.node {
+                ExprNode::Lambda { body, .. } => returns_answer(body, hit),
+                _ => returns_answer(b, hit),
+            });
+            return in_block
+                || recv.as_ref().is_some_and(|r| returns_answer(r, hit))
+                || args.iter().any(|a| returns_answer(a, hit));
+        }
+        if matches!(&*e.node, ExprNode::Lambda { .. }) {
+            return false;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found = found || returns_answer(c, hit));
+        found
+    }
+    tail_answers(body, hit) || returns_answer(body, hit)
+}
+
+/// Some exit answers an untyped parameter as it came. Its return is then whatever a caller passes, which no
+/// narrower declaration covers (dry-struct's `To.dry_struct_keys(attributes)` typed nil, dry-schema's
+/// `json_date(value)` typed `Date?`).
+fn answers_an_untyped_parameter(m: &MethodDef) -> bool {
+    // Not by name alone: an RBS-declared positional parameter is named `arg0`; it sits at the same position.
+    let untyped_param = |name: &crate::ident::Symbol| {
+        let Some(index) = m.params.iter().position(|p| p.name == *name) else { return false };
+        let param = &m.params[index];
+        let declared = match &m.signature {
+            Some(Ty::Fn(fn_ty)) => if param.keyword {
+                fn_ty.params.iter().find(|p| p.name == *name)
+            } else {
+                let position = m.params[..index].iter().filter(|p| !p.keyword).count();
+                fn_ty.params.iter().filter(|p| matches!(p.kind, ParamKind::Required | ParamKind::Optional | ParamKind::Rest)).nth(position)
+            }
+            .map(|p| (*p.ty).clone()),
+            _ => None,
+        };
+        // A nil-only parameter is written `untyped` too (`render_typed_params`), and so is one typed only from its
+        // literal default (`with_defaults_covered`).
+        let literal_default_alone = param.default.as_ref().is_some_and(|e| {
+            matches!(&*e.node, ExprNode::Lit { value } if !matches!(value, crate::expr::Literal::Nil))
+                && declared.as_ref().is_some_and(|t| e.ty.as_ref() == Some(t))
+        });
+        literal_default_alone || declared.is_none_or(|t| matches!(t, Ty::Untyped | Ty::Var { .. } | Ty::Nil))
+    };
+    some_exit_answers(&m.body, &|e| matches!(&*e.node, ExprNode::Var { name, .. } if untyped_param(name)))
+}
+
+/// The class's methods whose return is a caller's untyped value, `(class side?, name)`: those answering an untyped
+/// parameter, and those answering a call to one on the same receiver (`params_date(value) = json_date(value)`).
+fn widened_returns(lc: &LibraryClass) -> std::collections::BTreeSet<(bool, String)> {
+    let side = |m: &MethodDef| m.receiver == MethodReceiver::Class;
+    let mut out: std::collections::BTreeSet<(bool, String)> = lc
+        .methods
+        .iter()
+        .filter(|m| answers_an_untyped_parameter(m))
+        .map(|m| (side(m), m.name.as_str().to_string()))
+        .collect();
+    loop {
+        let mut grew = false;
+        for m in &lc.methods {
+            let key = (side(m), m.name.as_str().to_string());
+            if out.contains(&key) {
+                continue;
+            }
+            let calls_widened = |e: &Expr| match &*e.node {
+                ExprNode::Send { recv, method, .. } => {
+                    let own = recv.as_ref().is_none_or(|r| match &*r.node {
+                        ExprNode::SelfRef => true,
+                        ExprNode::Const { path } => side(m) && path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::") == lc.name.0.as_str(),
+                        _ => false,
+                    });
+                    own && out.contains(&(side(m), method.as_str().to_string()))
+                }
+                _ => false,
+            };
+            if some_exit_answers(&m.body, &calls_widened) {
+                out.insert(key);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    out
+}
+
 fn render_attr_reader(m: &MethodDef, enclosing: &[&str]) -> String {
     let ty = match &m.signature {
+        Some(Ty::Fn(fn_ty)) if reads_unassigned_ivar(m, &fn_ty.ret) => "untyped".to_string(),
         Some(Ty::Fn(fn_ty)) => ty_to_rbs_in(&fn_ty.ret, enclosing),
         _ => "untyped".to_string(),
     };
@@ -313,12 +495,13 @@ fn render_def(m: &MethodDef, enclosing: &[&str]) -> String {
     let sig = match &m.signature {
         Some(Ty::Fn(fn_ty)) if !m.params.iter().any(|p| p.forwarding) => {
             let FnTy { params, block, ret, .. } = &**fn_ty;
-            let params_str = render_typed_params(params, enclosing);
+            let params = with_defaults_covered(params, &m.params);
+            let params_str = render_typed_params(&params, enclosing);
             let block_str = match block.as_deref() {
                 Some(b) => format!(" {{ {} }}", render_block_ty(b, enclosing)),
                 None => String::new(),
             };
-            let ret_str = ty_to_rbs_in(ret, enclosing);
+            let ret_str = if reads_unassigned_ivar(m, ret) { "untyped".to_string() } else { ty_to_rbs_in(ret, enclosing) };
             format!("({}){} -> {}", params_str, block_str, ret_str)
         }
         _ => render_untyped_fallback(m),
@@ -354,6 +537,60 @@ fn render_untyped_fallback(m: &MethodDef) -> String {
         " ?{ (*untyped, **untyped) -> untyped }"
     } else { "" };
     format!("({}){block} -> untyped", parts.join(", "))
+}
+
+/// An optional parameter's declared type widened to `untyped` where it does not cover its own default: view_component's
+/// `render(options = {}, …)` typed `Ui::Button` from its calls, and Spinel refuses the `{}` in that slot.
+fn with_defaults_covered(params: &[Param], defs: &[crate::dialect::Param]) -> Vec<Param> {
+    fn covers(declared: &Ty, default: &Ty) -> bool {
+        let same_kind = |a: &Ty, b: &Ty| {
+            a == b
+                || matches!((a, b), (Ty::Hash { .. }, Ty::Hash { .. }) | (Ty::Array { .. }, Ty::Array { .. }))
+                || matches!((a, b), (Ty::Class { id: x, .. }, Ty::Class { id: y, .. }) if x == y)
+        };
+        match declared {
+            Ty::Untyped | Ty::Var { .. } => true,
+            Ty::Union { variants } => variants.iter().any(|v| same_kind(v, default) || matches!(v, Ty::Untyped)),
+            d => same_kind(d, default),
+        }
+    }
+    let positional: Vec<&crate::dialect::Param> = defs.iter().filter(|d| !d.keyword && !d.rest && !d.forwarding).collect();
+    let mut position = 0;
+    params
+        .iter()
+        .map(|p| {
+            let def = match p.kind {
+                ParamKind::Required | ParamKind::Optional => {
+                    let d = positional.get(position).copied();
+                    position += 1;
+                    d
+                }
+                ParamKind::Keyword { .. } => defs.iter().find(|d| d.keyword && d.name == p.name),
+                _ => None,
+            };
+            let default_ty = def.and_then(|d| d.default.as_ref()).and_then(|e| e.ty.clone());
+            // A type no wider than its literal default says only what the default is, not what callers pass:
+            // view_component's `icon(key, size: "md")` declared `?size: String`, and `icon(…, size: :sm)` handed a Symbol.
+            let from_default_alone = def
+                .and_then(|d| d.default.as_ref())
+                .is_some_and(|e| matches!(&*e.node, ExprNode::Lit { value } if !matches!(value, crate::expr::Literal::Nil)))
+                && default_ty.as_ref() == Some(&*p.ty);
+            if from_default_alone {
+                let mut widened = p.clone();
+                widened.ty = std::sync::Arc::new(Ty::Untyped);
+                return widened;
+            }
+            match default_ty {
+                // Not for a nil default: Spinel keeps nil in an optional parameter's slot, as the lanes have run it.
+                Some(t) if !matches!(t, Ty::Untyped | Ty::Var { .. } | Ty::Nil) && !covers(&p.ty, &t) => {
+                    let mut widened = p.clone();
+                    widened.ty = std::sync::Arc::new(Ty::Untyped);
+                    widened
+                }
+                _ => p.clone(),
+            }
+        })
+        .collect()
 }
 
 fn render_typed_params(params: &[Param], enclosing: &[&str]) -> String {

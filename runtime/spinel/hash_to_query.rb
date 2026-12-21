@@ -11,7 +11,9 @@
 # shapes every strict target's emit answers, and the other families'
 # routers do not read brackets anyway.
 #
-# Two methods reopened, the pair the shared file splits `to_query` into.
+# Two methods reopened, the pair the shared file splits `to_query` into,
+# and `button_to_params`, which the shared file writes flat for the same
+# reason; this family's needs `button_to_param_entry` behind it.
 # Each value's rendering is ONE string, and `to_query_pairs` orders the
 # strings at its level — so `{a: [2, 1]}` keeps its array order inside
 # the one string and `{b: …, a: …}` puts `a` first, as Rails does.
@@ -48,6 +50,52 @@ module ActionView
       else
         "#{url_encode(name)}=#{url_encode(value.to_s)}"
       end
+    end
+
+    # Rails' `to_form_params`: a nested Hash's keys `outer[inner]`, an
+    # Array's elements `name[]`, each value's `to_param`, a nil value's
+    # attribute omitted, and the pairs sorted by name. Three levels (a
+    # Hash or Array value, and an Array inside that Hash), the forms
+    # written in the corpus; a deeper value is written as its string.
+    def self.button_to_params(params)
+      # Each input behind its name and its position, NUL-separated, so
+      # sorting the strings sorts by name and keeps an Array's elements in
+      # their order (a Range, a `sort_by` block and a `while` are not every
+      # target's).
+      entries = [""].drop(1)
+      return "" unless params.is_a?(Hash)
+      params.each do |key, value|
+        if value.is_a?(Hash)
+          value.each do |inner_key, inner|
+            if inner.is_a?(Array)
+              inner.each do |element|
+                entries << button_to_param_entry("#{key}[#{inner_key}][]", entries.length, element)
+              end
+            else
+              entries << button_to_param_entry("#{key}[#{inner_key}]", entries.length, inner)
+            end
+          end
+        elsif value.is_a?(Array)
+          value.each do |inner|
+            entries << button_to_param_entry("#{key}[]", entries.length, inner)
+          end
+        else
+          entries << button_to_param_entry(key.to_s, entries.length, value)
+        end
+      end
+      entries.sort.map { |entry| entry.split("\u0000", 3).last.to_s }.join
+    end
+
+    def self.button_to_param_entry(name, position, value)
+      param_val = if value.nil?
+        nil
+      elsif value.respond_to?(:to_param)
+        value.to_param
+      else
+        ActiveSupport.to_param(value)
+      end
+      value_attr = param_val.nil? ? "" : %( value="#{button_to_attr_escape(param_val.to_s)}")
+      "#{name.split("\u0000").join}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
     end
   end
 end

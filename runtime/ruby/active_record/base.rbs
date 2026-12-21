@@ -62,6 +62,9 @@ module ActiveRecord
   def self.enum_int_or_nil: (String text, Array[String] labels, Array[Integer] values, Array[String] texts, String attr) -> Integer?
   def self.enum_str: (String text, Array[String] labels, Array[String] values, String attr) -> String
   def self.enum_str_or_nil: (String text, Array[String] labels, Array[String] values, String attr) -> String?
+  def self.enum_str_kept: (String text, Array[String] labels, Array[String] values, String attr) -> String
+  def self.enum_int_kept: (String text, Array[String] labels, Array[Integer] values, Array[String] texts, String attr) -> Integer?
+  def self.enum_str_kept_or_nil: (String text, Array[String] labels, Array[String] values, String attr) -> String?
   def self.enum_label_str: (String value, Array[String] labels, Array[String] values) -> String?
   def self.enum_label: (Integer value, Array[String] labels, Array[Integer] values) -> String?
 
@@ -179,13 +182,14 @@ module ActiveRecord
     def self.schema_attribute_api_names: () -> Array[Symbol]
     def _attribute_api_read: (Symbol name) -> untyped
     def self.schema_columns: () -> Array[Symbol]
+    def self._resolve_attribute_alias: (String name) -> String
     def self.schema_time_columns: () -> Array[Symbol]
     def self.schema_date_columns: () -> Array[Symbol]
     def self.schema_boolean_columns: () -> Array[Symbol]
     def self.schema_decimal_columns: () -> Array[Symbol]
     def self.schema_enum_columns: () -> Array[Symbol]
     def self.schema_coded_columns: () -> Array[Symbol]
-    def self._coded_where_value: (String col, untyped value) -> String?
+    def self._coded_where_values: (String col, untyped value) -> Array[String]
     def self._coded_forces_equality: (String col, untyped value) -> bool
     def self._enum_where_value: (String _col, Integer | Float | bool | Symbol | String | nil _value) -> (Integer | String)?
     def self.instantiate: (Hash[String, untyped] _row) -> Base

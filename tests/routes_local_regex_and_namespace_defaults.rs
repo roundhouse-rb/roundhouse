@@ -216,6 +216,13 @@ fn local_regex_with_modifiers_or_reassigned_dynamic_value_stays_refused() {
     .expect_err("symbol lookup against string-keyed hash must return nil and stay refused");
     assert!(err.to_string().contains("is not a literal regex or a plain name"), "{err}");
 
+    // A Hash written after it was bound no longer answers its old value: Ruby reads the new one.
+    let err = ingest_routes(
+        "Rails.application.routes.draw do\n  patterns = { slug: /[a-z]+/ }\n  patterns[:slug] = /[0-9]+/\n  get \"tags/:id\", to: \"sites#show\", constraints: { id: patterns[:slug] }\nend\n",
+    )
+    .expect_err("a mutated hash's stale value must not reach the constraint");
+    assert!(err.to_string().contains("is not a literal regex or a plain name"), "{err}");
+
     let app = ingest_routes(
         "Rails.application.routes.draw do\n  re = /(?!admin)[a-z]+/\n  scope \"codes/:code\", code: re do\n    get \"ping\", to: \"sites#show\"\n  end\nend\n",
     )

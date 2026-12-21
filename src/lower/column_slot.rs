@@ -22,7 +22,7 @@ use crate::ty::Ty;
 
 use super::typing::with_ty;
 
-/// How a temporal or JSON column crosses the storage boundary.
+/// How a temporal, JSON, or encrypted column crosses the storage boundary.
 #[derive(Clone, Copy)]
 enum Codec {
     /// `@<col>_raw`. Date and time store ISO text. An interval stores
@@ -33,6 +33,8 @@ enum Codec {
     Temporal { logical: Logical },
     /// Serialized text in `@<col>`. The public value is untyped.
     Json,
+    /// ActiveRecord::Encryption ciphertext envelope in `@<col>`.
+    Encrypted(super::encrypts::EncryptedOpts),
 }
 
 #[derive(Clone, Copy)]
@@ -110,7 +112,17 @@ impl<'a> ColumnSlot<'a> {
     /// accessors, so a `json`/`jsonb` type there is not this codec.
     pub fn classify(col: &'a Column, model: &Model) -> Self {
         let coded = super::serialize::coded_serialize_decls(model).into_iter().find(|d| d.column == col.name);
-        let codec = if coded.is_some() { Some(Codec::Json) } else { codec_for(&col.col_type, is_generic_json(col, model)) };
+        let encrypted = if super::encrypts::is_encryptable_column(col) {
+            super::encrypts::encrypts_decls(model).into_iter().find(|d| d.column == col.name)
+        } else {
+            None
+        };
+        let codec = if coded.is_some() {
+            Some(Codec::Json)
+        } else {
+            codec_for(&col.col_type, is_generic_json(col, model))
+                .or_else(|| encrypted.map(|d| Codec::Encrypted(d.opts)))
+        };
         let store = matches!(codec, Some(Codec::Json)) && super::serialize::json_store_columns(model).contains(&col.name);
         let serialized = matches!(codec, Some(Codec::Json)) && super::serialize::json_serialize_columns(model).contains(&col.name);
         Self { col, codec, store, serialized, coded }
@@ -142,6 +154,10 @@ impl<'a> ColumnSlot<'a> {
         self.serialized
     }
 
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self.codec, Some(Codec::Encrypted(_)))
+    }
+
     pub fn storage_name(&self) -> Symbol {
         storage_name(self.col)
     }
@@ -164,26 +180,33 @@ impl<'a> ColumnSlot<'a> {
                 Some((self.temporal_reader(logical), ret))
             }
             Codec::Json => Some((self.json_load(), Ty::Untyped)),
+            Codec::Encrypted(opts) => {
+                let ret = super::model_to_library::ty_of_column_slot(self.col);
+                Some((self.encrypted_load(opts), ret))
+            }
         }
     }
 
     /// `[]` / `read_attribute`, when it is not the storage ivar.
-    /// Timestamps stay on stored text; `date` and JSON return the
-    /// coerced value.
+    /// Timestamps stay on stored text; `date`, JSON, and encrypted columns
+    /// return the coerced value.
     pub fn index_read(&self) -> Option<Expr> {
         match self.codec? {
             Codec::Temporal { logical } if logical.index_reads_logical() => Some(self.temporal_reader(logical)),
             Codec::Json => Some(self.json_load()),
+            Codec::Encrypted(opts) => Some(self.encrypted_load(opts)),
             Codec::Temporal { .. } => None,
         }
     }
 
-    /// `attributes` decodes JSON. Date and timestamp entries stay stored
-    /// text. An interval entry is the duration Rails casts into the hash.
+    /// `attributes` decodes JSON and decrypts encrypted columns. Date and
+    /// timestamp entries stay stored text. An interval entry is the duration
+    /// Rails casts into the hash.
     pub fn attributes_read(&self) -> Option<Expr> {
         match self.codec? {
             // Not the record's held value: `attributes` is the baseline dirty tracking compares against.
             Codec::Json => Some(self.json_load_detached()),
+            Codec::Encrypted(opts) => Some(self.encrypted_load(opts)),
             Codec::Temporal { logical } if logical.attributes_read_logical() => {
                 Some(self.temporal_reader(logical))
             }
@@ -270,20 +293,55 @@ impl<'a> ColumnSlot<'a> {
         Some(json_column(value.span, dump, vec![value], slot_ty))
     }
 
-    /// Method hydration calls. JSON skips `dump`. A temporal column
-    /// writes `<col>_raw=` even when the model defines `<col>=`. A
-    /// scalar whose model defines the writer goes through
-    /// `_write_<col>_raw` so the model's method is not the load path.
+    /// `ActiveRecord::Encryption.encrypt_column`, typed as the string slot.
+    /// `None` for every column that is not declared with `encrypts`.
+    pub fn encrypt_value(&self, value: Expr) -> Option<Expr> {
+        let Codec::Encrypted(opts) = self.codec? else {
+            return None;
+        };
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        Some(encrypt_column_call(value.span, value, opts, slot_ty))
+    }
+
+    /// Method hydration calls. JSON skips `dump`, encrypted columns skip
+    /// `encrypt_column`. A temporal column writes `<col>_raw=` even when the
+    /// model defines `<col>=`. A scalar whose model defines the writer goes
+    /// through `_write_<col>_raw` so the model's method is not the load path.
     /// Enum columns are decided before this and never reach it.
     pub fn hydration_method(&self, model_defines_writer: bool) -> Symbol {
         match self.codec {
             Some(Codec::Json) => json_hydration_method(self.col),
+            Some(Codec::Encrypted(_)) => encrypted_hydration_method(self.col),
             Some(Codec::Temporal { .. }) => Symbol::from(format!("{}=", self.storage_name().as_str())),
             None if model_defines_writer => {
                 Symbol::from(format!("_write_{}_raw", self.col.name.as_str()))
             }
             None => Symbol::from(format!("{}=", self.col.name.as_str())),
         }
+    }
+
+    fn encrypted_load(&self, opts: super::encrypts::EncryptedOpts) -> Expr {
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        let det = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Bool { value: opts.deterministic } }),
+            Ty::Bool,
+        );
+        let support_unencrypted = match opts.support_unencrypted_data {
+            Some(b) => with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Bool { value: b } }),
+                Ty::Bool,
+            ),
+            None => with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Nil }),
+                Ty::Nil,
+            ),
+        };
+        ar_encryption(
+            Span::synthetic(),
+            "decrypt_column",
+            vec![self.stored(), det, support_unencrypted],
+            slot_ty,
+        )
     }
 
     fn temporal_reader(&self, logical: Logical) -> Expr {
@@ -399,6 +457,81 @@ fn held_ty() -> Ty {
 /// Hydration writer for a JSON column: stored text, no `RoundhouseJsonColumn.dump`.
 pub fn json_hydration_method(col: &Column) -> Symbol {
     Symbol::from(format!("_write_{}_json_raw", col.name.as_str()))
+}
+
+/// Hydration writer for an encrypted column: stored ciphertext, no re-encryption.
+pub fn encrypted_hydration_method(col: &Column) -> Symbol {
+    Symbol::from(format!("_write_{}_encrypted_raw", col.name.as_str()))
+}
+
+/// `ActiveRecord::Encryption.encrypt_column(value, deterministic, downcase, compress, compression_threshold)`
+pub(crate) fn encrypt_column_call(
+    span: Span,
+    value: Expr,
+    opts: super::encrypts::EncryptedOpts,
+    ty: Ty,
+) -> Expr {
+    let lit_bool = |b| with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Bool { value: b } }), Ty::Bool);
+    let lit_int = |n| with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Int { value: n } }), Ty::Int);
+    ar_encryption(
+        span,
+        "encrypt_column",
+        vec![
+            value,
+            lit_bool(opts.deterministic),
+            lit_bool(opts.downcase),
+            lit_bool(opts.compress),
+            lit_int(opts.compression_threshold),
+        ],
+        ty,
+    )
+}
+
+/// `ActiveRecord::Encryption.encrypt_query_values(value, downcase, compress, compression_threshold, support_unencrypted)`
+pub(crate) fn encrypt_query_values_call(
+    span: Span,
+    value: Expr,
+    opts: super::encrypts::EncryptedOpts,
+) -> Expr {
+    let lit_bool = |b| with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Bool { value: b } }), Ty::Bool);
+    let lit_int = |n| with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Int { value: n } }), Ty::Int);
+    let support_unencrypted = match opts.support_unencrypted_data {
+        Some(b) => lit_bool(b),
+        None => with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }), Ty::Nil),
+    };
+    ar_encryption(
+        span,
+        "encrypt_query_values",
+        vec![
+            value,
+            lit_bool(opts.downcase),
+            lit_bool(opts.compress),
+            lit_int(opts.compression_threshold),
+            support_unencrypted,
+        ],
+        Ty::Array { elem: Ty::Str.into() },
+    )
+}
+
+fn ar_encryption(span: Span, method: &str, args: Vec<Expr>, ty: Ty) -> Expr {
+    with_ty(
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    span,
+                    ExprNode::Const {
+                        path: vec![Symbol::from("ActiveRecord"), Symbol::from("Encryption")],
+                    },
+                )),
+                method: Symbol::from(method),
+                args,
+                block: None,
+                parenthesized: true,
+            },
+        ),
+        ty,
+    )
 }
 
 /// The ivar a column is stored in. Temporal text lives at `<col>_raw`,

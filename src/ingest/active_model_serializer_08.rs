@@ -2291,7 +2291,7 @@ fn install(class: &mut LibraryClass, src: &str, span: Span, root: bool, inherits
     for method in class.methods.iter_mut().filter(|m| !inherits_initialize && m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance) {
         let params: Vec<Symbol> = method.params.iter().map(|p| p.name.clone()).collect();
         fn bare_super(e: &Expr) -> bool {
-            let mut found = matches!(&*e.node, ExprNode::Super { args: None });
+            let mut found = matches!(&*e.node, ExprNode::Super { args: None, .. });
             e.node.for_each_child(&mut |c| found |= bare_super(c));
             found
         }
@@ -2304,7 +2304,7 @@ fn install(class: &mut LibraryClass, src: &str, span: Span, root: bool, inherits
         }
         fn rewrite(e: &mut Expr, params: &[Symbol]) {
             e.node.for_each_child_mut(&mut |c| rewrite(c, params));
-            if let ExprNode::Super { args } = &*e.node {
+            if let ExprNode::Super { args, .. } = &*e.node {
                 let args = args.clone().unwrap_or_else(|| {
                     params
                         .iter()

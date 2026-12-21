@@ -54,6 +54,10 @@ module ActionText
     def resolved_id: () -> Integer
     def sgid: () -> String
     def content_type: () -> String
+    def image?: () -> bool
+    def audio?: () -> bool
+    def video?: () -> bool
+    def text?: () -> bool
     def caption: () -> String?
     def filename: () -> ActiveStorage::Filename
     def byte_size: () -> Integer
@@ -207,6 +211,8 @@ module ActionText
     def self.allowed_tags: () -> Array[String]
     def self.app_allowed_tags: () -> Array[String]
     def self.sanitize_action_text_content: (String html) -> String
+    def sanitizer_allowed_tags: () -> Array[String]
+    def sanitizer_allowed_attributes: () -> Array[String]
   end
 
   class SafeListSanitizer

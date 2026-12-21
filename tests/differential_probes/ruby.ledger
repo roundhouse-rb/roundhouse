@@ -22,7 +22,6 @@ refused	i:super-inline(i)#tail
 refused	i:super-inline(i)#to_s+
 refused	i:super-inline(i)#unless-cond
 refused	i:super-inline(i)#||=
-dropped	i:yield-self(i)#block
 panic	s:Time.to_fs(:epoch)(i)#and
 panic	s:Time.to_fs(:epoch)(i)#block
 panic	s:Time.to_fs(:epoch)(i)#case
@@ -39,22 +38,6 @@ panic	s:Time.to_fs(:epoch)(i)#tail
 panic	s:Time.to_fs(:epoch)(i)#to_s+
 panic	s:Time.to_fs(:epoch)(i)#unless-cond
 panic	s:Time.to_fs(:epoch)(i)#||=
-panic	s:Time.to_fs(i)#and
-panic	s:Time.to_fs(i)#block
-panic	s:Time.to_fs(i)#case
-panic	s:Time.to_fs(i)#cond
-panic	s:Time.to_fs(i)#if-cond
-panic	s:Time.to_fs(i)#if-else
-panic	s:Time.to_fs(i)#if-no-else
-panic	s:Time.to_fs(i)#interp
-panic	s:Time.to_fs(i)#local
-panic	s:Time.to_fs(i)#memo
-panic	s:Time.to_fs(i)#or
-panic	s:Time.to_fs(i)#return-if
-panic	s:Time.to_fs(i)#tail
-panic	s:Time.to_fs(i)#to_s+
-panic	s:Time.to_fs(i)#unless-cond
-panic	s:Time.to_fs(i)#||=
 panic	s:h.concat(s)#and
 panic	s:h.concat(s)#block
 panic	s:h.concat(s)#case
@@ -82,17 +65,6 @@ wrong	s:h.concat-rescued(s)#return-if	("", true) | ("a", true) | ("0", true) | (
 wrong	s:h.concat-rescued(s)#tail	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
 wrong	s:h.concat-rescued(s)#to_s+	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
 wrong	s:h.concat-rescued(s)#||=	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	s:h.image_tag(s)#block	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	s:h.image_tag(s)#if-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
-wrong	s:h.image_tag(s)#if-no-else	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
-wrong	s:h.image_tag(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	s:h.image_tag(s)#local	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	s:h.image_tag(s)#memo	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	s:h.image_tag(s)#or	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	s:h.image_tag(s)#return-if	("", true) | ("a", true) | ("0", true) | (" x ", true) | ("aB", true) | ("a,b", true) | ("12abc", true) | ("  ", true) | (" ", true)
-wrong	s:h.image_tag(s)#tail	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	s:h.image_tag(s)#to_s+	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
-wrong	s:h.image_tag(s)#||=	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
 panic	s:h.render(s)#and
 panic	s:h.render(s)#block
 panic	s:h.render(s)#case

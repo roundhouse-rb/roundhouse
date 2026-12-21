@@ -38,7 +38,7 @@ mod class_new;
 pub(crate) use body::{creates_rows, indexed_pluck, string_answers};
 #[cfg(test)]
 pub(crate) use body::counted_first_last;
-pub(crate) use body::{ConstResolver, ConstResolverTask, definition_index, has_ambiguous_namespace, is_core_value_constant, platform_constant_type};
+pub(crate) use body::{ConstResolver, ConstResolverTask, definition_index, has_ambiguous_namespace, is_core_runtime_namespace, is_core_value_constant, platform_constant_type};
 pub use body::DefinitionIndex;
 pub use body::PreparedConstResolver;
 pub mod async_color;
@@ -819,10 +819,17 @@ impl Analyzer {
                     .or_insert_with(crate::lower::attached::attachment_changes_ty);
             }
             for (_span, attr) in crate::lower::attached::many_attached_attrs(model) {
-                cls.instance_methods.entry(attr).or_insert(Ty::Class {
+                let many_ty = Ty::Class {
                     id: ClassId(Symbol::from("ActiveStorage::AttachedMany")),
                     args: vec![].into(),
-                });
+                };
+                cls.instance_methods.entry(attr.clone()).or_insert(many_ty.clone());
+                cls.instance_methods
+                    .entry(crate::lower::attached::many_attachments_assoc_name(&attr))
+                    .or_insert(many_ty);
+                cls.instance_methods
+                    .entry(crate::lower::attached::many_attachments_loaded_name(&attr))
+                    .or_insert(Ty::Bool);
             }
             // `ActiveStorage::Attachment` helpers synthesized by
             // `lower::attachment_model::push_attachment_record_methods`
@@ -846,6 +853,9 @@ impl Analyzer {
                     .or_insert(nilable(blob));
                 cls.instance_methods
                     .entry(Symbol::from("url"))
+                    .or_insert(Ty::Str);
+                cls.instance_methods
+                    .entry(Symbol::from("route_url"))
                     .or_insert(Ty::Str);
                 cls.instance_methods
                     .entry(Symbol::from("filename"))
@@ -1397,6 +1407,9 @@ impl Analyzer {
         }
 
         registry::class_side::mark(&mut classes, app, &catalog_classes);
+        for id in &app.current_attribute_classes {
+            classes.entry(id.clone()).or_default().is_current_attributes = true;
+        }
 
         for (id, method) in app.models.iter()
             .flat_map(|model| model.methods().map(move |method| (&model.name, method)))
@@ -1485,18 +1498,31 @@ impl Analyzer {
             }
         }
 
+        // Mark module declarations before resolving signatures so
+        // `body::resolve_declared_type` sees `is_module` for application
+        // concern `::ClassMethods` types in RBS/Sorbet method signatures.
+        for declaration in &app.library_classes {
+            if let Some(info) = classes.get_mut(&declaration.name) {
+                info.is_module = declaration.is_module;
+            }
+        }
+
         // A class named in a signature means the lexically nearest one
         // (`Capabilities::Charge` inside `ShopifyPayments::Capability`),
-        // which is only knowable once every class is registered.
+        // which is only knowable once every class is registered. Also resolve
+        // bare `HashWithIndifferentAccess` in nested scopes to the top-level
+        // indifferent type when no enclosing scope defines one of its own.
         let resolved: Vec<(ClassId, Symbol, Ty, Ty)> = app
             .rbs_signatures
             .iter()
             .flat_map(|(class_id, methods)| {
                 methods.iter().map(|(name, ty)| {
-                    let scoped = ty.map_class_ids(&|id| {
-                        body::lexical_class(id, class_id.0.as_str(), &classes)
-                            .unwrap_or_else(|| id.clone())
-                    });
+                    // main's lexical resolution first, then a nested scope's bare HashWithIndifferentAccess.
+                    let scoped = resolve_rbs_declared_ty(
+                        &body::resolve_declared_type(ty, Some(class_id.0.as_str()), &classes),
+                        class_id.0.as_str(),
+                        &classes,
+                    );
                     (class_id.clone(), name.clone(), ty.clone(), scoped)
                 })
             })
@@ -1517,9 +1543,6 @@ impl Analyzer {
         // source typing; inferred returns converge in the same registry as
         // ordinary application methods.
         test_module::register(&mut classes, app);
-        for declaration in &app.library_classes {
-            if let Some(info) = classes.get_mut(&declaration.name) { info.is_module = declaration.is_module; }
-        }
 
 
         assert!(
@@ -2209,8 +2232,8 @@ impl Analyzer {
         for (partial, locals) in helper_sites {
             let entry = app.partial_local_types.entry(partial).or_default();
             for (k, ty) in locals {
-                if !ty.is_unknown() {
-                    entry.entry(k).or_insert(ty);
+                if !ty.is_unknown() && entry.get(&k).is_none_or(|prev| prev.is_unknown()) {
+                    entry.insert(k, ty);
                 }
             }
         }
@@ -2427,10 +2450,12 @@ impl Analyzer {
     fn stamp_inferred_method_signatures(&self, app: &mut App) {
         let declared_sigs = app.rbs_signatures.clone();
         let declared = |owner: &ClassId, method: &crate::dialect::MethodDef| -> Option<Ty> {
-            let sig @ Ty::Fn(fn_ty) = declared_sigs.get(owner)?.get(&method.name)? else { return None };
+            let sig = declared_sigs.get(owner)?.get(&method.name)?;
+            let sig = resolve_bare_indifferent_ty(sig, owner.0.as_str(), &self.classes);
+            let Ty::Fn(fn_ty) = &sig else { return None };
             let FnTy { params, .. } = &**fn_ty;
             (params.len() == method.params.len() && params.iter().zip(&method.params).all(|(d, p)| d.kind == p.ty_kind()))
-                .then(|| sig.clone())
+                .then_some(sig)
         };
         // Not left to the model lowering, which types only a method's return: an author's `sig/` declaration of a model method names its parameters too.
         for model in &mut app.models {
@@ -4035,6 +4060,26 @@ impl Analyzer {
                     let mut queue: std::collections::VecDeque<(&Expr, &ClassId, usize)> =
                         std::collections::VecDeque::new();
                     queue.push_back((root_body, root_owner, 0));
+                    let callee = |method: &Symbol| -> Option<&Expr> {
+                        own_bodies.get(method).copied().or_else(|| chained_bodies.get(method).copied())
+                    };
+                    // The helpers every run of the action reaches, through calls no branch, block or earlier `return` can skip.
+                    let mut must: BTreeSet<Symbol> = BTreeSet::new();
+                    // Breadth first: a helper is expanded at its shallowest depth, which a deeper path seen first would cap.
+                    let mut must_queue: std::collections::VecDeque<(&Expr, usize)> = std::collections::VecDeque::from([(root_body, 0)]);
+                    while let Some((body, depth)) = must_queue.pop_front() {
+                        let mut calls: BTreeSet<Symbol> = BTreeSet::new();
+                        must_self_calls(body, &mut calls);
+                        for method in calls {
+                            if method == *root_name || !must.insert(method.clone()) || depth + 1 >= MAX_HELPER_CALL_DEPTH {
+                                continue;
+                            }
+                            if let Some(callee_body) = callee(&method) {
+                                must_queue.push_back((callee_body, depth + 1));
+                            }
+                        }
+                    }
+                    let mut assigned_on_every_run: BTreeSet<Symbol> = BTreeSet::new();
                     let mut helper_ivars: HashMap<Symbol, Ty> = HashMap::default();
                     while let Some((body, owner, depth)) = queue.pop_front() {
                         let mut sites: Vec<SendSite> = Vec::new();
@@ -4047,9 +4092,10 @@ impl Analyzer {
                             false,
                             &HashMap::default(),
                             &[],
+                            None,
                             &mut sites,
                         );
-                        for (class_id, method, _, _, _) in sites {
+                        for (class_id, method, _, _, _, _) in sites {
                             if class_id != *owner || !visited.insert(method.clone()) {
                                 continue;
                             }
@@ -4057,6 +4103,9 @@ impl Analyzer {
                                 for (k, v) in hivars {
                                     if v.is_open() {
                                         continue;
+                                    }
+                                    if must.contains(&method) {
+                                        assigned_on_every_run.insert(k.clone());
                                     }
                                     let merged = match helper_ivars.remove(k) {
                                         Some(prev) => crate::analyze::body::union_of(prev, v.clone()),
@@ -4078,6 +4127,11 @@ impl Analyzer {
                         }
                     }
                     for (k, v) in helper_ivars {
+                        let v = if assigned_on_every_run.contains(&k) {
+                            v
+                        } else {
+                            crate::analyze::body::union_of(v, Ty::Nil)
+                        };
                         ivars.entry(k).or_insert(v);
                     }
                 };
@@ -4681,13 +4735,26 @@ impl Analyzer {
             // Kept current whether or not this pass reads it, so a later
             // pass can trust what it reuses.
             let all: crate::det::HashSet<&ClassId> = app.current_attribute_classes.iter().collect();
+            let custom_set: crate::det::HashSet<&ClassId> = app
+                .library_classes
+                .iter()
+                .filter(|lc| {
+                    all.contains(&lc.name)
+                        && lc.methods.iter().any(|m| {
+                            m.receiver == MethodReceiver::Class
+                                && m.name.as_str() == "set"
+                                && !m.name_span.is_synthetic()
+                        })
+                })
+                .map(|lc| &lc.name)
+                .collect();
             if !all.is_empty() {
-                self.surveys.attr_writes(app, &all, stale.as_ref());
+                self.surveys.attr_writes(app, &all, &custom_set, stale.as_ref());
             }
             if !targets.is_empty() {
                 let mut views = Vec::new();
                 for view in &app.views {
-                    collect_const_attr_writes(&view.body, &all, &mut views);
+                    collect_const_attr_writes(&view.body, &all, &custom_set, &mut views);
                 }
                 for (target, name, ty) in self.surveys.attr_writes.iter().flatten().chain(&views) {
                     if !targets.contains(target) {
@@ -4852,8 +4919,17 @@ impl Analyzer {
                 }
             }
 
+            let mut class_body_ivars: HashMap<Symbol, Ty> = HashMap::default();
+            for initializer in &lc.class_ivar_initializers {
+                extract_ivar_assignments_in(initializer, &mut class_body_ivars, &ivar_set::IvarNameEnv::NONE);
+            }
             let mut flow_ivars: HashMap<Symbol, Ty> = HashMap::default();
             extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut flow_ivars);
+            // Not started empty: a reader's index write (`stores[k] = v`) would type `@stores = Concurrent::Map.new` as a Hash.
+            // Only the class side reads it: an instance's ivar of the name is another variable.
+            let mut class_side_flow = class_body_ivars.clone();
+            extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut class_side_flow);
+            class_side_flow.retain(|name, _| class_body_ivars.contains_key(name));
             if mailer_names.contains(&lc_name) {
                 let mut pending: Vec<ClassId> = lc.includes.clone();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
@@ -4966,9 +5042,13 @@ impl Analyzer {
             }
 
             let initialized = ivars_initialized_by(lc.methods.iter());
-            if retype && !flow_ivars.is_empty() {
+            if retype && (!flow_ivars.is_empty() || !class_side_flow.is_empty()) {
+                let mut class_flow = flow_ivars.clone();
+                class_flow.extend(class_side_flow);
                 let mut reseeded: HashMap<Symbol, Ty> = HashMap::default();
-                for (name, ty) in flow_ivars {
+                let mut class_reseeded: HashMap<Symbol, Ty> = HashMap::default();
+                for (side_flow, out) in [(flow_ivars, &mut reseeded), (class_flow, &mut class_reseeded)] {
+                for (name, ty) in side_flow {
                     // Nil-widening is right for a class whose ivars are
                     // set by SOME path through its own methods; it is
                     // wrong for CurrentAttributes, where the writes are
@@ -4988,7 +5068,8 @@ impl Analyzer {
                     } else {
                         crate::analyze::body::union_of(ty, Ty::Nil)
                     };
-                    reseeded.insert(name, seeded);
+                    out.insert(name, seeded);
+                }
                 }
                 let reseeded_ctx = Ctx {
                     self_ty: class_ctx.self_ty.clone(),
@@ -5001,8 +5082,11 @@ impl Analyzer {
                     unseen_params: Default::default(),
                     constants: global_constants.clone(), annotate_self_dispatch: false, in_view: false, view_name: None, class_side: false, claimed_macro_template: false, instance_body: false, method_body: false, building_self: false, live_class_locals: Default::default(), has_many_locals: Default::default(), super_method: None, helper_body: class_ctx.helper_body,
                 };
+                let mut class_side_ctx = reseeded_ctx.clone();
+                class_side_ctx.ivar_bindings = class_reseeded;
                 for method in &mut lc.methods {
-                    let mctx = self.seed_method_params(&reseeded_ctx, &lc_name, method, true);
+                    let side = if method.receiver == crate::dialect::MethodReceiver::Class { &class_side_ctx } else { &reseeded_ctx };
+                    let mctx = self.seed_method_params(side, &lc_name, method, true);
                     self.body_typer().analyze_method_body(&mut method.body, &mctx);
                 }
             }
@@ -5373,6 +5457,15 @@ impl Analyzer {
                     .entry(Symbol::from(binding.local.as_str()))
                     .or_insert(Ty::Class { id: binding.class.clone(), args: vec![].into() });
             }
+            // Strict locals (`<%# locals: (notice:, index: 0) -%>`) are always
+            // lexical locals inside the partial and shadow ActionView helpers
+            // (`notice`, `alert`, `request`, …) even when neither callers nor
+            // framework bindings typed them.
+            if let Some(strict) = &view.strict_locals {
+                for param in strict {
+                    view_ctx.local_bindings.entry(param.name.clone()).or_insert(Ty::Untyped);
+                }
+            }
             if let Some(ivars) = partial_ivars_by_name.get(&view.name) {
                 view_ctx.ivar_bindings = ivars.clone();
             }
@@ -5406,7 +5499,17 @@ impl Analyzer {
                     // out the `Array[Article]` a later round reads. A seed
                     // that is itself `Array[unknown]` (`items: []`) gives way
                     // to a known one; once known, a local is never refilled.
-                    if ty.mentions_unknown() || entry.get(&local).is_some_and(|prev| !prev.mentions_unknown()) {
+                    // Still bind an absent local as Untyped when a render site
+                    // passes it with an unknown type so it shadows ActionView
+                    // helpers of the same name (`alert`, `notice`, `request`).
+                    if ty.mentions_unknown() {
+                        if !entry.contains_key(&local) {
+                            entry.insert(local, Ty::Untyped);
+                            seeded.insert(partial.clone());
+                        }
+                        continue;
+                    }
+                    if entry.get(&local).is_some_and(|prev| !prev.mentions_unknown()) {
                         continue;
                     }
                     entry.insert(local, ty);
@@ -6714,11 +6817,29 @@ impl Analyzer {
                     {
                         continue; // the module's own answer
                     }
+                    // Not the includer's own table alone: a method its superclass defines answers it too (a mailer's
+                    // `message`, ActionMailer::Base's).
                     let answers: Vec<_> = hosts.iter().map(|h| {
-                        self.classes.get(h).and_then(|c| c.instance_methods.get(&name))
+                        let mut at = Some(h);
+                        for _ in 0..32 {
+                            let Some(cls) = at.and_then(|id| self.classes.get(id)) else { return None };
+                            if let Some(ty) = cls.instance_methods.get(&name) {
+                                return Some(ty);
+                            }
+                            // Not the parent's: an override whose return nothing resolved answers nothing yet.
+                            if cls.source_instance_methods.contains(&name) {
+                                return None;
+                            }
+                            at = cls.parent.as_ref();
+                        }
+                        None
                     }).collect();
                     let Some(Some(first)) = answers.first() else { continue };
                     if first.is_unknown() {
+                        continue;
+                    }
+                    // Not a `self`-typed answer: dispatch from the module would read `self` as the module.
+                    if answers.iter().flatten().any(|a| a.subst_self(&Ty::Bottom) != **a) {
                         continue;
                     }
                     if answers.iter().all(|a| *a == Some(*first)) {
@@ -7001,7 +7122,7 @@ impl Analyzer {
         // `def`. campfire's `next_involvement_for` emitted exactly
         // that, and spinel gave the param an `sp_SymPolyHash *`.
         struct Work<'a> {
-            owner: Option<&'a ClassId>, roots: Vec<(&'a Expr, bool)>, params: Vec<Symbol>,
+            owner: Option<&'a ClassId>, roots: Vec<(&'a Expr, bool)>, params: Vec<Symbol>, caller: Option<&'a Symbol>,
         }
         let mut work = Vec::new();
         let tables = self.unify_memo.tables(|| (Self::param_shapes(app), Self::defined_methods(app)));
@@ -7014,11 +7135,11 @@ impl Analyzer {
         for model in &app.models {
             for method in model.methods() {
                 let roots = vec![(&method.body, method.receiver == MethodReceiver::Class)];
-                work.push(Work { owner: Some(&model.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect() });
+                work.push(Work { owner: Some(&model.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect(), caller: Some(&method.name) });
             }
             for scope_item in model.scopes() {
                 let roots = vec![(&scope_item.body, true)];
-                work.push(Work { owner: Some(&model.name), roots, params: Vec::new() });
+                work.push(Work { owner: Some(&model.name), roots, params: Vec::new(), caller: None });
             }
             // A block-form lifecycle hook (`after_create_commit -> {
             // room.receive(self) }`) is a method body that only becomes
@@ -7030,7 +7151,7 @@ impl Analyzer {
                 let ModelBodyItem::Unknown { expr, .. } = item else { continue };
                 if let Some(body) = block_callback_body(expr) {
                     let roots = vec![(body, false)];
-                    work.push(Work { owner: Some(&model.name), roots, params: Vec::new() });
+                    work.push(Work { owner: Some(&model.name), roots, params: Vec::new(), caller: None });
                     continue;
                 }
                 // A class-body call of the model's own class method
@@ -7041,14 +7162,14 @@ impl Analyzer {
                     && model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name == *method)
                 {
                     let roots = vec![(expr, true)];
-                    work.push(Work { owner: Some(&model.name), roots, params: Vec::new() });
+                    work.push(Work { owner: Some(&model.name), roots, params: Vec::new(), caller: None });
                 }
             }
         }
         for lc in &app.library_classes {
             for method in &lc.methods {
                 let roots = vec![(&method.body, method.receiver == MethodReceiver::Class)];
-                work.push(Work { owner: Some(&lc.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect() });
+                work.push(Work { owner: Some(&lc.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect(), caller: Some(&method.name) });
             }
         }
         for controller in &app.controllers {
@@ -7059,7 +7180,7 @@ impl Analyzer {
                     roots.push((body, false));
                 }
                 let params = action.params.fields.iter().map(|(n, _)| n.clone()).chain(action.opt_params.iter().map(|(n, _)| n.clone())).chain(action.kw_params.iter().map(|(n, _)| n.clone())).collect();
-                work.push(Work { owner: Some(&controller.name), roots, params });
+                work.push(Work { owner: Some(&controller.name), roots, params, caller: Some(&action.name) });
             }
             for method in controller.class_methods() {
                 let mut roots = Vec::new();
@@ -7067,28 +7188,28 @@ impl Analyzer {
                     roots.push((default, true));
                 }
                 roots.push((&method.body, true));
-                work.push(Work { owner: Some(&controller.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect() });
+                work.push(Work { owner: Some(&controller.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect(), caller: Some(&method.name) });
             }
             // A class-body macro call (`preload_site_configs %w[a], only:
             // :show`) is the call site that types the class method.
             for item in &controller.body {
                 if let crate::dialect::ControllerBodyItem::ClassIvarInit { expr, .. } = item {
                     let roots = vec![(expr, true)];
-                    work.push(Work { owner: Some(&controller.name), roots, params: Vec::new() });
+                    work.push(Work { owner: Some(&controller.name), roots, params: Vec::new(), caller: None });
                 }
             }
         }
         // WithViews: param sites only — no `called_targets` (no ClassId).
         if matches!(scope, UnifyScope::WithViews) {
             for view in &app.views {
-                work.push(Work { owner: None, roots: vec![(&view.body, false)], params: Vec::new() });
+                work.push(Work { owner: None, roots: vec![(&view.body, false)], params: Vec::new(), caller: None });
             }
             if let Some(seeds) = &app.seeds {
-                work.push(Work { owner: None, roots: vec![(seeds, false)], params: Vec::new() });
+                work.push(Work { owner: None, roots: vec![(seeds, false)], params: Vec::new(), caller: None });
             }
         }
         for stmt in &app.boot_program {
-            work.push(Work { owner: None, roots: vec![(stmt, false)], params: Vec::new() });
+            work.push(Work { owner: None, roots: vec![(stmt, false)], params: Vec::new(), caller: None });
         }
 
         // Class-owned items come first and are the same list in every
@@ -7107,7 +7228,7 @@ impl Analyzer {
         let collect = |item: &Work<'_>| {
             let mut sites = Vec::new();
             for (root, class_body) in &item.roots {
-                self.collect_send_sites(root, item.owner, *class_body, helpers, &item.params, &mut sites);
+                self.collect_send_sites(root, item.owner, *class_body, helpers, &item.params, item.caller, &mut sites);
             }
             let targets = item.owner.map(|owner| called_targets(owner, &sites)).unwrap_or_default();
             OwnedSites { sites, targets }
@@ -7235,20 +7356,20 @@ impl Analyzer {
         let mut test_sites = Vec::new();
         for module in &app.test_modules {
             if let Some(setup) = &module.setup {
-                self.collect_send_sites(setup, Some(&module.name), false, helpers, &[], &mut test_sites);
+                self.collect_send_sites(setup, Some(&module.name), false, helpers, &[], None, &mut test_sites);
             }
             for body in module.helpers.iter().flat_map(|method| {
                 method.params.iter().filter_map(|param| param.default.as_ref())
                     .chain(std::iter::once(&method.body))
             })
                 .chain(module.tests.iter().map(|test| &test.body)) {
-                self.collect_send_sites(body, Some(&module.name), false, helpers, &[], &mut test_sites);
+                self.collect_send_sites(body, Some(&module.name), false, helpers, &[], None, &mut test_sites);
             }
         }
         let helper_names = test_module::test_helper_names(app);
-        test_sites.into_iter().filter_map(|(class, method, args, kwargs, recv)| {
+        test_sites.into_iter().filter_map(|(class, method, args, kwargs, recv, from)| {
             self.test_helper_owner(&helper_names, &class, &method)
-                .map(|owner| (owner, method, args, kwargs, recv))
+                .map(|owner| (owner, method, args, kwargs, recv, from))
         }).collect()
     }
 
@@ -7317,76 +7438,126 @@ impl Analyzer {
         defined: &BTreeSet<ParamKey>,
         open: &mut BTreeSet<(ParamKey, usize)>,
     ) -> Vec<(ParamKey, Vec<Ty>)> {
-        let mut placed: HashMap<(&ClassId, &Symbol, SiteRecv), Option<ParamKey>> = HashMap::default();
+        let mut placed: HashMap<(&ClassId, &Symbol, SiteRecv, Option<&Symbol>), Vec<ParamKey>> = HashMap::default();
+        let mut children: Option<HashMap<&ClassId, Vec<&ClassId>>> = None;
         let mut observations = Vec::new();
-        for &(class_id, (_, method, arg_tys, kw_tys, recv)) in sites {
-            let key = placed
-                .entry((class_id, method, *recv))
-                .or_insert_with(|| self.param_key(defined, class_id.clone(), method.clone(), *recv))
+        for &(class_id, (_, method, arg_tys, kw_tys, recv, from)) in sites {
+            let keys = placed
+                .entry((class_id, method, *recv, from.as_ref()))
+                .or_insert_with(|| {
+                    let Some(key) = self.param_key(defined, class_id.clone(), method.clone(), *recv) else { return Vec::new() };
+                    let children = children.get_or_insert_with(|| self.subclasses_by_parent());
+                    let below = self.overrides_below(children, defined, class_id, &key, from.as_ref());
+                    std::iter::once(key).chain(below).collect()
+                })
                 .clone();
-            let Some(key) = key else { continue };
-            // Not the placed row: keyword placement pads the slots a call leaves to their defaults with the same `Var`.
-            let positional = arg_tys.len().saturating_sub(usize::from(kw_tys.group));
-            let shape = params_by_method.get(&key).or_else(|| {
-                // Not an includer whose own `def`s disagree: Ruby runs those, never the module's.
-                if params_by_method.poisoned.contains(&key) {
-                    return None;
+            for key in keys {
+                // Not the placed row: keyword placement pads the slots a call leaves to their defaults with the same `Var`.
+                let positional = arg_tys.len().saturating_sub(usize::from(kw_tys.group));
+                let shape = params_by_method.get(&key).or_else(|| {
+                    // Not an includer whose own `def`s disagree: Ruby runs those, never the module's.
+                    if params_by_method.poisoned.contains(&key) {
+                        return None;
+                    }
+                    let (shape, keyword_named) = self.included_param_shape(&key, params_by_method)?;
+                    // Not past a `*rest`: a row puts every positional after it in the rest slot,
+                    // so a keyword placed on its own index would read as one more rest element.
+                    if shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::Rest)) {
+                        return None;
+                    }
+                    // The module's shape places a key by name, keyword or not, so
+                    // only where every key names a source keyword: `f(name: x)`
+                    // against `def f(name)` binds the whole Hash, as Ruby does.
+                    // A call with no keyword group places nothing.
+                    let by_keyword = kw_tys.splat.is_none()
+                        && !kw_tys.anonymous_forward
+                        && if kw_tys.keys.is_empty() {
+                            !kw_tys.group
+                        } else {
+                            kw_tys.keys.iter().all(|(k, _)| keyword_named.contains(k))
+                        };
+                    by_keyword.then_some(shape)
+                });
+                for (i, t) in arg_tys.iter().take(positional).enumerate() {
+                    // Not skipped without a shape: a concern's method keys to the includer, which has none, and its row folds into the module's.
+                    let plain = shape.is_none_or(|s| s.slots.get(i).is_some_and(|(_, kind)| matches!(kind, ParamKind::Required | ParamKind::Optional)));
+                    if plain && leaves_unknown(t) {
+                        open.insert((key.clone(), i));
+                    }
                 }
-                let (shape, keyword_named) = self.included_param_shape(&key, params_by_method)?;
-                // Not past a `*rest`: a row puts every positional after it in the rest slot,
-                // so a keyword placed on its own index would read as one more rest element.
-                if shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::Rest)) {
-                    return None;
-                }
-                // The module's shape places a key by name, keyword or not, so
-                // only where every key names a source keyword: `f(name: x)`
-                // against `def f(name)` binds the whole Hash, as Ruby does.
-                // A call with no keyword group places nothing.
-                let by_keyword = kw_tys.splat.is_none()
-                    && !kw_tys.anonymous_forward
-                    && if kw_tys.keys.is_empty() {
-                        !kw_tys.group
-                    } else {
-                        kw_tys.keys.iter().all(|(k, _)| keyword_named.contains(k))
-                    };
-                by_keyword.then_some(shape)
-            });
-            for (i, t) in arg_tys.iter().take(positional).enumerate() {
-                // Not skipped without a shape: a concern's method keys to the includer, which has none, and its row folds into the module's.
-                let plain = shape.is_none_or(|s| s.slots.get(i).is_some_and(|(_, kind)| matches!(kind, ParamKind::Required | ParamKind::Optional)));
-                if plain && leaves_unknown(t) {
-                    open.insert((key.clone(), i));
-                }
-            }
-            let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_tys.clone());
-            {
-                let mut defaulted = self.defaulted_param_slots.lock().unwrap_or_else(|e| e.into_inner());
-                match shape {
-                    Some(shape) => {
-                        // Not a positional argument nobody typed: the join leaves it out (`open_param_slots`), the default unused.
-                        // A module's shape (`included_param_shape`): its flattened keyword a key filled is not left to its default.
-                        let from_module = params_by_method.get(&key).is_none();
-                        for (i, (name, kind)) in shape.slots.iter().enumerate() {
-                            let left = match kind {
-                                ParamKind::Optional => {
-                                    i >= positional && !(from_module && kw_tys.keys.iter().any(|(k, _)| k == name))
+                let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_tys.clone());
+                {
+                    let mut defaulted = self.defaulted_param_slots.lock().unwrap_or_else(|e| e.into_inner());
+                    match shape {
+                        Some(shape) => {
+                            // Not a positional argument nobody typed: the join leaves it out (`open_param_slots`), the default unused.
+                            // A module's shape (`included_param_shape`): its flattened keyword a key filled is not left to its default.
+                            let from_module = params_by_method.get(&key).is_none();
+                            for (i, (name, kind)) in shape.slots.iter().enumerate() {
+                                let left = match kind {
+                                    ParamKind::Optional => {
+                                        i >= positional && !(from_module && kw_tys.keys.iter().any(|(k, _)| k == name))
+                                    }
+                                    // Not only an untyped slot: a `**h` whose keys are unknown may leave the keyword out, as `only: nil` defaults.
+                                    ParamKind::Keyword { required: false } => {
+                                        arg_tys.get(i).is_none_or(|t| t.is_unknown())
+                                            || (kw_tys.splat.is_some() && !kw_tys.keys.iter().any(|(k, _)| k == name))
+                                    }
+                                    _ => false,
+                                };
+                                if left {
+                                    defaulted.insert((key.clone(), i));
                                 }
-                                ParamKind::Keyword { required: false } => arg_tys.get(i).is_none_or(|t| t.is_unknown()),
-                                _ => false,
-                            };
-                            if left {
-                                defaulted.insert((key.clone(), i));
                             }
                         }
-                    }
-                    None => {
-                        defaulted.insert((key.clone(), usize::MAX));
+                        None => {
+                            defaulted.insert((key.clone(), usize::MAX));
+                        }
                     }
                 }
+                observations.push((key, arg_tys));
             }
-            observations.push((key, arg_tys));
         }
         observations
+    }
+
+    fn subclasses_by_parent(&self) -> HashMap<&ClassId, Vec<&ClassId>> {
+        let mut children: HashMap<&ClassId, Vec<&ClassId>> = HashMap::default();
+        for (id, info) in &self.classes {
+            if let Some(parent) = &info.parent {
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        children
+    }
+
+    /// The `def`s of `key`'s method that subclasses of the receiver's class put in front of `key`'s: Ruby runs them when the receiver is one of those subclasses.
+    fn overrides_below(
+        &self,
+        children: &HashMap<&ClassId, Vec<&ClassId>>,
+        defined: &BTreeSet<ParamKey>,
+        receiver: &ClassId,
+        key: &ParamKey,
+        from: Option<&Symbol>,
+    ) -> Vec<ParamKey> {
+        // Not for a call on another object: its static class is a bound, and joining every override's row with it widened the serializers' copies to `untyped`.
+        let Some(from) = from else { return Vec::new() };
+        let (_, method, side) = key;
+        let mut out = Vec::new();
+        let mut seen: crate::det::HashSet<&ClassId> = Default::default();
+        let mut stack: Vec<&ClassId> = children.get(receiver).cloned().unwrap_or_default();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) || defined.contains(&(id.clone(), from.clone(), *side)) {
+                continue;
+            }
+            let own = (id.clone(), method.clone(), *side);
+            if defined.contains(&own) && own != *key {
+                out.push(own);
+            }
+            stack.extend(children.get(id).into_iter().flatten().copied());
+        }
+        out.sort();
+        out
     }
 
     /// The shape of the module `def` a call keyed to an includer reaches.
@@ -8000,6 +8171,7 @@ impl Analyzer {
         class_body: bool,
         helpers: &HashMap<Symbol, ClassId>,
         fwd: &[Symbol],
+        caller: Option<&Symbol>,
         out: &mut Vec<SendSite>,
     ) {
         match &*expr.node {
@@ -8147,22 +8319,21 @@ impl Analyzer {
                     );
                     // The splat merges over the literal, so each literal
                     // key may take the splat's value too.
+                    // Not left uninferred: a packet whose keys are unknown may carry any value (`token: nil`), and a named keyword left at `Var` takes its default's type alone, which the `.rbs` then declares.
                     let (keys, splat) = match args.last().map(|a| &*a.node) {
-                        Some(ExprNode::KeywordSplat { value }) => keyword_splat(value)
-                            .map_or((keys, None), |(pairs, v)| {
+                        Some(ExprNode::KeywordSplat { value }) => match keyword_splat(value) {
+                            Some((pairs, v)) => {
                                 let v = at_caller(v);
                                 let joined = pairs
                                     .into_iter()
                                     .map(|(k, t)| (k, union_of(at_caller(t), v.clone())))
                                     .collect();
                                 (joined, Some(v))
-                            }),
-                        Some(ExprNode::ForwardKeywordsWithPairs { .. }) => {
-                            // The opaque forwarded packet merges after the
-                            // literal entries and can override each key.
-                            // Its values are unavailable, so the signature
-                            // binder leaves named parameters uninferred.
-                            (Vec::new(), None)
+                            }
+                            None => (keys, Some(at_caller(packet_values(value.ty.as_ref())))),
+                        },
+                        Some(ExprNode::ForwardKeywords | ExprNode::ForwardKeywordsWithPairs { .. }) => {
+                            (Vec::new(), Some(Ty::Untyped))
                         }
                         _ => (keys, None),
                     };
@@ -8197,9 +8368,11 @@ impl Analyzer {
                         .as_ref()
                         .and_then(|r| r.ty.as_ref())
                         .is_some_and(|t| !t.is_unknown() && !matches!(t, Ty::SelfInstance) && direct_class_ids(t).is_empty());
+                    let on_self = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef) || matches!(r.ty, Some(Ty::SelfInstance)));
+                    let from = caller.filter(|_| on_self && !via_helper_index).cloned();
                     for class_id in recv_classes {
                         if let Some(sent) = sent.as_ref().filter(|_| !sent_to_elements && !self.defines_source_method(&class_id, method, site_recv)) {
-                            out.push((class_id.clone(), sent.clone(), arg_tys[1..].to_vec(), kw_tys.clone(), site_recv));
+                            out.push((class_id.clone(), sent.clone(), arg_tys[1..].to_vec(), kw_tys.clone(), site_recv, from.clone()));
                         }
                         if record_initialize
                             && !self.data_factories_without_custom_initialize.contains(&class_id)
@@ -8210,130 +8383,131 @@ impl Analyzer {
                                 arg_tys.clone(),
                                 kw_tys.clone(),
                                 SiteRecv::Instance,
+                                None,
                             ));
                         }
-                        out.push((class_id, method.clone(), arg_tys.clone(), kw_tys.clone(), site_recv));
+                        out.push((class_id, method.clone(), arg_tys.clone(), kw_tys.clone(), site_recv, from.clone()));
                     }
                 }
-                if let Some(r) = recv { self.collect_send_sites(r, self_class, class_body, helpers, fwd, out); }
-                for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, out); }
-                if let Some(b) = block { self.collect_send_sites(b, self_class, class_body, helpers, fwd, out); }
+                if let Some(r) = recv { self.collect_send_sites(r, self_class, class_body, helpers, fwd, caller, out); }
+                for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, caller, out); }
+                if let Some(b) = block { self.collect_send_sites(b, self_class, class_body, helpers, fwd, caller, out); }
             }
             ExprNode::Seq { exprs } | ExprNode::Array { elements: exprs, .. } => {
-                for e in exprs { self.collect_send_sites(e, self_class, class_body, helpers, fwd, out); }
+                for e in exprs { self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out); }
             }
             ExprNode::Hash { entries, .. } => {
                 for (k, v) in entries {
-                    self.collect_send_sites(k, self_class, class_body, helpers, fwd, out);
-                    self.collect_send_sites(v, self_class, class_body, helpers, fwd, out);
+                    self.collect_send_sites(k, self_class, class_body, helpers, fwd, caller, out);
+                    self.collect_send_sites(v, self_class, class_body, helpers, fwd, caller, out);
                 }
             }
             ExprNode::ForwardKeywordsWithPairs { entries } => {
                 for (key, value) in entries {
-                    self.collect_send_sites(key, self_class, class_body, helpers, fwd, out);
-                    self.collect_send_sites(value, self_class, class_body, helpers, fwd, out);
+                    self.collect_send_sites(key, self_class, class_body, helpers, fwd, caller, out);
+                    self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out);
                 }
             }
             ExprNode::If { cond, then_branch, else_branch } => {
-                self.collect_send_sites(cond, self_class, class_body, helpers, fwd, out);
-                self.collect_send_sites(then_branch, self_class, class_body, helpers, fwd, out);
-                self.collect_send_sites(else_branch, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(cond, self_class, class_body, helpers, fwd, caller, out);
+                self.collect_send_sites(then_branch, self_class, class_body, helpers, fwd, caller, out);
+                self.collect_send_sites(else_branch, self_class, class_body, helpers, fwd, caller, out);
             }
             ExprNode::Case { scrutinee, arms } => {
-                self.collect_send_sites(scrutinee, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(scrutinee, self_class, class_body, helpers, fwd, caller, out);
                 for arm in arms {
-                    if let Some(g) = &arm.guard { self.collect_send_sites(g, self_class, class_body, helpers, fwd, out); }
-                    self.collect_send_sites(&arm.body, self_class, class_body, helpers, fwd, out);
+                    if let Some(g) = &arm.guard { self.collect_send_sites(g, self_class, class_body, helpers, fwd, caller, out); }
+                    self.collect_send_sites(&arm.body, self_class, class_body, helpers, fwd, caller, out);
                 }
             }
             ExprNode::CaseMatch { scrutinee, arms, else_body } => {
-                self.collect_send_sites(scrutinee, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(scrutinee, self_class, class_body, helpers, fwd, caller, out);
                 for arm in arms {
-                    arm.pattern.for_each_expr(&mut |e| self.collect_send_sites(e, self_class, class_body, helpers, fwd, out));
-                    if let Some((_, g)) = &arm.guard { self.collect_send_sites(g, self_class, class_body, helpers, fwd, out); }
-                    self.collect_send_sites(&arm.body, self_class, class_body, helpers, fwd, out);
+                    arm.pattern.for_each_expr(&mut |e| self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out));
+                    if let Some((_, g)) = &arm.guard { self.collect_send_sites(g, self_class, class_body, helpers, fwd, caller, out); }
+                    self.collect_send_sites(&arm.body, self_class, class_body, helpers, fwd, caller, out);
                 }
-                if let Some(e) = else_body { self.collect_send_sites(e, self_class, class_body, helpers, fwd, out); }
+                if let Some(e) = else_body { self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out); }
             }
             ExprNode::MatchPredicate { value, pattern } | ExprNode::MatchRequired { value, pattern } => {
-                self.collect_send_sites(value, self_class, class_body, helpers, fwd, out);
-                pattern.for_each_expr(&mut |e| self.collect_send_sites(e, self_class, class_body, helpers, fwd, out));
+                self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out);
+                pattern.for_each_expr(&mut |e| self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out));
             }
             ExprNode::BoolOp { left, right, .. }
             | ExprNode::RescueModifier { expr: left, fallback: right } => {
-                self.collect_send_sites(left, self_class, class_body, helpers, fwd, out);
-                self.collect_send_sites(right, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(left, self_class, class_body, helpers, fwd, caller, out);
+                self.collect_send_sites(right, self_class, class_body, helpers, fwd, caller, out);
             }
             ExprNode::Let { value, body, .. } => {
-                self.collect_send_sites(value, self_class, class_body, helpers, fwd, out);
-                self.collect_send_sites(body, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out);
+                self.collect_send_sites(body, self_class, class_body, helpers, fwd, caller, out);
             }
-            ExprNode::Lambda { body, .. } => self.collect_send_sites(body, self_class, class_body, helpers, fwd, out),
+            ExprNode::Lambda { body, .. } => self.collect_send_sites(body, self_class, class_body, helpers, fwd, caller, out),
             ExprNode::MethodRef { recv, .. } => {
                 if let Some(r) = recv {
-                    self.collect_send_sites(r, self_class, class_body, helpers, fwd, out);
+                    self.collect_send_sites(r, self_class, class_body, helpers, fwd, caller, out);
                 }
             }
             ExprNode::Apply { fun, args, block } => {
-                self.collect_send_sites(fun, self_class, class_body, helpers, fwd, out);
-                for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, out); }
-                if let Some(b) = block { self.collect_send_sites(b, self_class, class_body, helpers, fwd, out); }
+                self.collect_send_sites(fun, self_class, class_body, helpers, fwd, caller, out);
+                for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, caller, out); }
+                if let Some(b) = block { self.collect_send_sites(b, self_class, class_body, helpers, fwd, caller, out); }
             }
             ExprNode::Assign { target, value }
             | ExprNode::OpAssign { target, value, .. } => {
-                self.collect_send_sites(value, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out);
                 if let LValue::Attr { recv, .. } = target {
-                    self.collect_send_sites(recv, self_class, class_body, helpers, fwd, out);
+                    self.collect_send_sites(recv, self_class, class_body, helpers, fwd, caller, out);
                 }
                 if let LValue::Index { recv, index } = target {
-                    self.collect_send_sites(recv, self_class, class_body, helpers, fwd, out);
-                    self.collect_send_sites(index, self_class, class_body, helpers, fwd, out);
+                    self.collect_send_sites(recv, self_class, class_body, helpers, fwd, caller, out);
+                    self.collect_send_sites(index, self_class, class_body, helpers, fwd, caller, out);
                 }
             }
             ExprNode::StringInterp { parts } => {
                 for p in parts {
                     if let crate::expr::InterpPart::Expr { expr } = p {
-                        self.collect_send_sites(expr, self_class, class_body, helpers, fwd, out);
+                        self.collect_send_sites(expr, self_class, class_body, helpers, fwd, caller, out);
                     }
                 }
             }
             ExprNode::Yield { args } => {
-                for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, out); }
+                for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, caller, out); }
             }
-            ExprNode::Raise { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, out),
-            ExprNode::Return { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, out),
-            ExprNode::Super { args } => {
+            ExprNode::Raise { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out),
+            ExprNode::Return { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out),
+            ExprNode::Super { args, .. } => {
                 if let Some(args) = args {
-                    for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, out); }
+                    for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, caller, out); }
                 }
             }
             ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
-                self.collect_send_sites(body, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(body, self_class, class_body, helpers, fwd, caller, out);
                 for rc in rescues {
-                    for c in &rc.classes { self.collect_send_sites(c, self_class, class_body, helpers, fwd, out); }
-                    self.collect_send_sites(&rc.body, self_class, class_body, helpers, fwd, out);
+                    for c in &rc.classes { self.collect_send_sites(c, self_class, class_body, helpers, fwd, caller, out); }
+                    self.collect_send_sites(&rc.body, self_class, class_body, helpers, fwd, caller, out);
                 }
-                if let Some(e) = else_branch { self.collect_send_sites(e, self_class, class_body, helpers, fwd, out); }
-                if let Some(e) = ensure { self.collect_send_sites(e, self_class, class_body, helpers, fwd, out); }
+                if let Some(e) = else_branch { self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out); }
+                if let Some(e) = ensure { self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out); }
             }
             ExprNode::Next { value } | ExprNode::Break { value } => {
-                if let Some(v) = value { self.collect_send_sites(v, self_class, class_body, helpers, fwd, out); }
+                if let Some(v) = value { self.collect_send_sites(v, self_class, class_body, helpers, fwd, caller, out); }
             }
             ExprNode::Splat { value } | ExprNode::KeywordSplat { value } => {
-                self.collect_send_sites(value, self_class, class_body, helpers, fwd, out)
+                self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out)
             }
             ExprNode::MultiAssign { value, .. } => {
-                self.collect_send_sites(value, self_class, class_body, helpers, fwd, out)
+                self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out)
             }
             ExprNode::While { cond, body, .. } => {
-                self.collect_send_sites(cond, self_class, class_body, helpers, fwd, out);
-                self.collect_send_sites(body, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(cond, self_class, class_body, helpers, fwd, caller, out);
+                self.collect_send_sites(body, self_class, class_body, helpers, fwd, caller, out);
             }
             ExprNode::Range { begin, end, .. } => {
-                if let Some(b) = begin { self.collect_send_sites(b, self_class, class_body, helpers, fwd, out); }
-                if let Some(e) = end { self.collect_send_sites(e, self_class, class_body, helpers, fwd, out); }
+                if let Some(b) = begin { self.collect_send_sites(b, self_class, class_body, helpers, fwd, caller, out); }
+                if let Some(e) = end { self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out); }
             }
-            ExprNode::Cast { value, .. } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, out),
+            ExprNode::Cast { value, .. } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out),
             ExprNode::Lit { .. }
             | ExprNode::Var { .. }
             | ExprNode::Ivar { .. }
@@ -9692,6 +9866,7 @@ fn build_sourced_filter_chain(
     let mut chain: Vec<(Filter, ClassId)> = Vec::new();
     let mut block_bindings: Vec<(Symbol, HashMap<Symbol, Ty>)> = Vec::new();
 
+    let mut scope_consts = crate::ingest::controller::ScopeConsts::for_controller(controller);
     for (idx, item) in controller.body.iter().enumerate() {
         match item {
             ControllerBodyItem::Filter { filter, .. } => {
@@ -9699,6 +9874,7 @@ fn build_sourced_filter_chain(
                 chain.push((filter.clone(), source));
             }
             ControllerBodyItem::Unknown { expr, .. } => {
+                crate::ingest::controller::record_expr_scope_const(expr, Some(&own_id), &mut scope_consts);
                 let ExprNode::Send { recv: None, method, args: _, block, .. } = &*expr.node
                 else {
                     continue;
@@ -9761,7 +9937,7 @@ fn build_sourced_filter_chain(
                     // / `build_filter_preamble` agree on what counts).
                     "before_action" | "after_action" | "prepend_before_action" => {
                         let Some(target_info) =
-                            crate::ingest::controller::lambda_filter_target(expr)
+                            crate::ingest::controller::lambda_filter_target_with_consts(expr, Some(&own_id), &scope_consts)
                         else {
                             continue;
                         };
@@ -9815,8 +9991,8 @@ fn build_sourced_filter_chain(
 /// or `after_create_commit -> { … }` — on the shape
 /// `model_to_library::block_callback_shape` accepts and lowers to a method.
 fn block_callback_body(expr: &Expr) -> Option<&Expr> {
-    let (callback, _, _) = crate::lower::model_to_library::block_callback_shape(expr)?;
-    match &*callback.node {
+    let shape = crate::lower::model_to_library::block_callback_shape(expr)?;
+    match &*shape.callback.node {
         ExprNode::Lambda { body, .. } => Some(body),
         _ => None,
     }
@@ -10498,23 +10674,95 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
             });
         }
     }
-    fn extensions<'a>(exprs: impl Iterator<Item = &'a Expr>, resolver: &ConstResolver) -> Vec<ClassId> {
+    enum MixinEvent {
+        Include(crate::span::Span, Vec<ClassId>),
+        Extend(crate::span::Span, Vec<ClassId>),
+    }
+    impl MixinEvent {
+        fn span(&self) -> crate::span::Span {
+            match self {
+                MixinEvent::Include(span, _) | MixinEvent::Extend(span, _) => *span,
+            }
+        }
+    }
+    fn extend_events<'a>(exprs: impl Iterator<Item = &'a Expr>, resolver: &ConstResolver) -> Vec<MixinEvent> {
         let mut out = Vec::new();
         for expr in exprs {
             let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
             if method.as_str() != "extend" { continue; }
-            // Ruby gives the first argument precedence within one call;
-            // later calls still outrank earlier calls in the LIFO lookup.
-            for arg in args.iter().rev() {
+            let mut mods = Vec::new();
+            for arg in args {
                 let ExprNode::Const { path } = &*arg.node else { continue };
-                out.push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
+                mods.push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
+            }
+            if !mods.is_empty() {
+                out.push(MixinEvent::Extend(expr.span, mods));
             }
         }
         out
     }
+    fn is_pure_guard_expr(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. }
+            | ExprNode::Var { .. }
+            | ExprNode::Ivar { .. }
+            | ExprNode::Const { .. }
+            | ExprNode::SelfRef => true,
+            ExprNode::BoolOp { left, right, .. } => is_pure_guard_expr(left) && is_pure_guard_expr(right),
+            ExprNode::Defined { operand } => match &*operand.node {
+                ExprNode::Const { .. }
+                | ExprNode::Var { .. }
+                | ExprNode::Ivar { .. }
+                | ExprNode::SelfRef => true,
+                // `defined?(base::VERSION)` ingests as `Defined { operand: Send { recv: Some(base), method: "const_get", args: [Lit(Sym)] } }`.
+                // Ruby evaluates `recv` without calling the outer method; require pure `recv` and `args`.
+                ExprNode::Send { recv, args, block: None, .. } => {
+                    recv.as_ref().is_none_or(is_pure_guard_expr) && args.iter().all(is_pure_guard_expr)
+                }
+                _ => false,
+            },
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if matches!(
+                    method.as_str(),
+                    "!" | "==" | "!=" | "===" | "<" | "<=" | ">" | ">="
+                        | "nil?" | "is_a?" | "kind_of?" | "instance_of?"
+                        | "const_defined?" | "respond_to?" | "method_defined?"
+                        | "include?" | "ancestors" | "class" | "name"
+                ) =>
+            {
+                is_pure_guard_expr(recv) && args.iter().all(is_pure_guard_expr)
+            }
+            _ => false,
+        }
+    }
     // `extended` gathers the modules a hook `extend`s its argument with (version_gem's `base.extend(Api)`).
-    fn hook_methods(includes: &[ClassId], hook: &str, app: &App, by_name: &crate::ingest::LibraryClassesByName, resolver: &ConstResolver, seen: &mut crate::det::HashSet<(ClassId, String)>, extended: &mut Vec<ClassId>) -> crate::det::HashSet<Symbol> {
-        fn body(expr: &Expr, target: &Symbol, app: &App, by_name: &crate::ingest::LibraryClassesByName, resolver: &ConstResolver, seen: &mut crate::det::HashSet<(ClassId, String)>, extended: &mut Vec<ClassId>) -> Option<crate::det::HashSet<Symbol>> {
+    // `resolved` records hook methods whose entire effect is captured by static `extend`/`include`
+    // delegation (no `define_singleton_method`, no unmodeled statements), so ownership can look
+    // through `hook_extensions` instead of flagging them as an unknown class-side hook.
+    #[allow(clippy::too_many_arguments)]
+    fn hook_methods(
+        includes: &[ClassId],
+        hook: &str,
+        app: &App,
+        by_name: &crate::ingest::LibraryClassesByName,
+        resolver: &ConstResolver,
+        seen: &mut HashMap<(ClassId, String), Option<bool>>,
+        extended: &mut Vec<ClassId>,
+        hook_includes: &mut Vec<ClassId>,
+        resolved: &mut crate::det::HashSet<(ClassId, crate::span::Span)>,
+    ) -> (crate::det::HashSet<Symbol>, bool) {
+        #[allow(clippy::too_many_arguments)]
+        fn body(
+            expr: &Expr,
+            target: &Symbol,
+            app: &App,
+            by_name: &crate::ingest::LibraryClassesByName,
+            resolver: &ConstResolver,
+            seen: &mut HashMap<(ClassId, String), Option<bool>>,
+            extended: &mut Vec<ClassId>,
+            hook_includes: &mut Vec<ClassId>,
+            resolved: &mut crate::det::HashSet<(ClassId, crate::span::Span)>,
+        ) -> Option<(crate::det::HashSet<Symbol>, bool)> {
             fn raises_or_nothing(e: &Expr) -> bool {
                 match &*e.node {
                     ExprNode::Raise { .. } | ExprNode::Lit { value: crate::expr::Literal::Nil } => true,
@@ -10524,60 +10772,149 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
                 }
             }
             let mut methods = crate::det::HashSet::default();
+            let mut pure_mixin = true;
             match &*expr.node {
                 ExprNode::Seq { exprs } => for expr in exprs {
-                    methods.extend(body(expr, target, app, by_name, resolver, seen, extended)?);
+                    let (m, p) = body(expr, target, app, by_name, resolver, seen, extended, hook_includes, resolved)?;
+                    methods.extend(m);
+                    pure_mixin &= p;
                     if matches!(&*expr.node, ExprNode::Return { .. }) { break; }
                 },
-                ExprNode::Return { value } => return body(value, target, app, by_name, resolver, seen, extended),
+                ExprNode::Return { value } => return body(value, target, app, by_name, resolver, seen, extended, hook_includes, resolved),
                 ExprNode::Lit { .. } => {},
-                // `raise Error, "…" unless defined?(base::VERSION)`: a guard installs nothing on the paths that go on.
-                ExprNode::If { then_branch, else_branch, .. } if raises_or_nothing(then_branch) && raises_or_nothing(else_branch) => {},
+                // `raise Error, "…" unless defined?(base::VERSION)`: a guard installs nothing on the paths that go on,
+                // provided the predicate itself is side-effect-free.
+                ExprNode::If { cond, then_branch, else_branch }
+                    if raises_or_nothing(then_branch) && raises_or_nothing(else_branch) =>
+                {
+                    if !is_pure_guard_expr(cond) {
+                        return None;
+                    }
+                },
                 ExprNode::Send { recv: Some(recv), method, args, block, .. }
                     if matches!(&*recv.node, ExprNode::Var { name, .. } if name == target) => {
                     if method.as_str() == "define_singleton_method" && block.is_some() && args.len() == 1 {
                         let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*args[0].node else { return None };
                         methods.insert(value.clone());
+                        pure_mixin = false;
                     } else if matches!(method.as_str(), "include" | "extend") && block.is_none() {
                         let mut modules = Vec::new();
                         for arg in args {
                             let ExprNode::Const { path } = &*arg.node else { return None };
                             modules.push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
                         }
-                        if method.as_str() == "extend" { extended.extend(modules.iter().cloned()); }
-                        methods.extend(hook_methods(&modules, if method.as_str() == "include" { "included" } else { "extended" }, app, by_name, resolver, seen, extended));
+                        // Ruby runs `extend A, B` and `include A, B` right-to-left (`B` first, then `A`),
+                        // so `A` ends up ahead of `B` in the singleton ancestor chain (last pushed wins LIFO).
+                        let sub_hook = if method.as_str() == "include" { "included" } else { "extended" };
+                        for module in modules.iter().rev() {
+                            if method.as_str() == "extend" {
+                                extended.push(module.clone());
+                            } else {
+                                hook_includes.push(module.clone());
+                            }
+                            let (m, p) = hook_methods(
+                                std::slice::from_ref(module),
+                                sub_hook,
+                                app,
+                                by_name,
+                                resolver,
+                                seen,
+                                extended,
+                                hook_includes,
+                                resolved,
+                            );
+                            methods.extend(m);
+                            pure_mixin &= p;
+                        }
                     } else { return None; }
                 },
                 _ => return None,
             }
-            Some(methods)
+            Some((methods, pure_mixin))
         }
         let mut methods = crate::det::HashSet::default();
+        let mut all_pure = true;
         for id in includes {
-            if !seen.insert((id.clone(), hook.to_owned())) { continue; }
+            let key = (id.clone(), hook.to_owned());
+            if let Some(prev) = seen.get(&key) {
+                if *prev != Some(true) {
+                    all_pure = false;
+                }
+                continue;
+            }
+            seen.insert(key.clone(), None);
             // A plain inclusion does not copy another module's singleton
             // hook. Follow only explicit registration on the hook target.
-            if let Some(method) = by_name.get(id).into_iter().flatten().rev()
-                .flat_map(|class| class.methods.iter().rev())
-                .find(|method| method.receiver == MethodReceiver::Class && method.name.as_str() == hook && method.params.len() == 1)
-            {
-                let mut found = Vec::new();
-                if let Some(installed) = body(&method.body, &method.params[0].name, app, by_name, resolver, seen, &mut found) {
-                    methods.extend(installed);
-                    extended.extend(found);
+            let Some(defs) = by_name.get(id) else {
+                // An unavailable module (e.g. `base.include External`) may define
+                // an `included`/`extended` hook installing class methods. Keep the
+                // enclosing hook unresolved unless it is an explicit inert SDK module.
+                let known_inert = matches!(id.0.as_str(), "Forwardable" | "T::Sig")
+                    && !resolver.has_source_namespace(id.0.as_str());
+                seen.insert(key, Some(known_inert));
+                if !known_inert {
+                    all_pure = false;
                 }
+                continue;
+            };
+            let matching: Vec<_> = defs.iter().rev()
+                .flat_map(|class| class.methods.iter().rev())
+                .filter(|method| method.receiver == MethodReceiver::Class && method.name.as_str() == hook)
+                .collect();
+            let Some(&method) = matching.first() else {
+                seen.insert(key, Some(true));
+                continue;
+            };
+            // Require a single positional, non-rest, non-keyword, non-forwarding target parameter:
+            // `def self.included(*base)` binds an Array, not the including class.
+            let positional_target = method.params.len() == 1
+                && !method.params[0].rest
+                && !method.params[0].keyword
+                && !method.params[0].forwarding
+                && !method.params[0].name.as_str().is_empty();
+            if positional_target {
+                let mut found = Vec::new();
+                let mut found_inc = Vec::new();
+                let mut sub_resolved = crate::det::HashSet::default();
+                if let Some((installed, body_pure)) = body(
+                    &method.body,
+                    &method.params[0].name,
+                    app,
+                    by_name,
+                    resolver,
+                    seen,
+                    &mut found,
+                    &mut found_inc,
+                    &mut sub_resolved,
+                ) {
+                    methods.extend(installed.iter().cloned());
+                    extended.extend(found);
+                    hook_includes.extend(found_inc);
+                    resolved.extend(sub_resolved);
+                    let simple_sig = matching.len() == 1
+                        && method.params[0].default.is_none()
+                        && method.block_param.is_none();
+                    let this_pure = body_pure && installed.is_empty() && simple_sig;
+                    seen.insert(key, Some(this_pure));
+                    if this_pure {
+                        resolved.insert((id.clone(), method.name_span));
+                    } else {
+                        all_pure = false;
+                    }
+                } else {
+                    seen.insert(key, Some(false));
+                    all_pure = false;
+                }
+            } else {
+                seen.insert(key, Some(false));
+                all_pure = false;
             }
         }
-        methods
+        (methods, all_pure)
     }
-    let declarations = app.models.iter().map(|model| {
-        let exprs = model.body.iter().filter_map(|item| match item { ModelBodyItem::Unknown { expr, .. } => Some(expr), _ => None });
-        (model.name.clone(), model_includes(model), extensions(exprs, resolver))
-    }).chain(app.library_classes.iter().map(|class|
-        (class.name.clone(), class.includes.clone(), extensions(class.unknown_calls.iter(), resolver))));
     // `Pinned::Version.extend(Pinned::Basic)` as a gem file loads (version_gem's pinning, its `class_eval` block
     // as calls): the receiver's own extension, as the statement in its body would be.
-    let mut loaded: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
+    let mut loaded: HashMap<ClassId, Vec<MixinEvent>> = HashMap::default();
     for program in &app.file_programs {
         for item in &program.items {
             let crate::app::ProgramItem::Statement(e) = item else { continue };
@@ -10585,29 +10922,256 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
             let ExprNode::Const { path } = &*recv.node else { continue };
             if method.as_str() != "extend" { continue; }
             let Some(owner) = resolver.namespace(recv.span, path).cloned() else { continue };
-            for arg in args.iter().rev() {
+            let mut mods = Vec::new();
+            for arg in args {
                 let ExprNode::Const { path } = &*arg.node else { continue };
-                loaded.entry(owner.clone()).or_default().push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
+                mods.push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
+            }
+            if !mods.is_empty() {
+                loaded.entry(owner).or_default().push(MixinEvent::Extend(e.span, mods));
             }
         }
     }
-    let declarations: Vec<_> = declarations.map(|(id, includes, mut extensions)| {
-        if let Some(more) = loaded.get(&id) { extensions.extend(more.iter().cloned()); }
-        (id, includes, extensions)
-    }).collect();
     let by_name = crate::ingest::library_classes_by_name(app);
-    for (id, mut includes, extensions) in declarations {
+    let push_unique = |list: &mut Vec<ClassId>, module: ClassId| {
+        if !list.contains(&module) {
+            list.push(module);
+        }
+    };
+    let replay_events = |events: &[MixinEvent],
+                         explicit: &mut Vec<ClassId>,
+                         hooked: &mut Vec<ClassId>,
+                         ordered: &mut Vec<ClassId>,
+                         hook_inc: &mut Vec<ClassId>,
+                         installed: &mut crate::det::HashSet<Symbol>,
+                         resolved: &mut crate::det::HashSet<(ClassId, crate::span::Span)>| {
+        let mut seen: HashMap<(ClassId, String), Option<bool>> = HashMap::default();
+        for event in events {
+            match event {
+                MixinEvent::Include(_, mods) => {
+                    for module in mods.iter().rev() {
+                        let mut step_hooked = Vec::new();
+                        let (m, _) = hook_methods(
+                            std::slice::from_ref(module),
+                            "included",
+                            app,
+                            &by_name,
+                            resolver,
+                            &mut seen,
+                            &mut step_hooked,
+                            hook_inc,
+                            resolved,
+                        );
+                        installed.extend(m);
+                        for ext in step_hooked {
+                            push_unique(hooked, ext.clone());
+                            push_unique(ordered, ext);
+                        }
+                    }
+                }
+                MixinEvent::Extend(_, mods) => {
+                    for module in mods.iter().rev() {
+                        explicit.push(module.clone());
+                        push_unique(ordered, module.clone());
+                        let mut step_hooked = Vec::new();
+                        let (m, _) = hook_methods(
+                            std::slice::from_ref(module),
+                            "extended",
+                            app,
+                            &by_name,
+                            resolver,
+                            &mut seen,
+                            &mut step_hooked,
+                            hook_inc,
+                            resolved,
+                        );
+                        installed.extend(m);
+                        for ext in step_hooked {
+                            push_unique(hooked, ext.clone());
+                            push_unique(ordered, ext);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Models: `model.body` carries `include` and `extend` statements in exact source execution order.
+    for model in &app.models {
+        let mut body_events = Vec::new();
+        let mut includes = Vec::new();
+        for item in &model.body {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            if method.as_str() == "include" {
+                let mut mods = Vec::new();
+                for arg in args {
+                    let ExprNode::Const { path } = &*arg.node else { continue };
+                    let id = mixin_path_id(path);
+                    let segs: Vec<&str> = id.0.as_str().split("::").collect();
+                    if crate::ingest::util::is_active_model_marker_include(&segs)
+                        || crate::ingest::util::is_view_helper_marker_include(&segs)
+                    {
+                        continue;
+                    }
+                    let resolved_id = resolver.namespace(arg.span, path).cloned().unwrap_or(id);
+                    includes.push(resolved_id.clone());
+                    mods.push(resolved_id);
+                }
+                if !mods.is_empty() {
+                    body_events.push(MixinEvent::Include(expr.span, mods));
+                }
+            } else if method.as_str() == "extend" {
+                let mut mods = Vec::new();
+                for arg in args {
+                    let ExprNode::Const { path } = &*arg.node else { continue };
+                    mods.push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
+                }
+                if !mods.is_empty() {
+                    body_events.push(MixinEvent::Extend(expr.span, mods));
+                }
+            }
+        }
+        let loaded_events = loaded.get(&model.name).map(|v| v.as_slice()).unwrap_or(&[]);
+        let mut explicit = Vec::new();
         let mut hooked = Vec::new();
-        let mut installed = hook_methods(&includes, "included", app, &by_name, resolver, &mut crate::det::HashSet::default(), &mut hooked);
-        installed.extend(hook_methods(&extensions, "extended", app, &by_name, resolver, &mut crate::det::HashSet::default(), &mut hooked));
-        includes.extend(extensions.iter().cloned());
-        let info = classes.entry(id).or_default();
-        info.class_method_extensions.extend(extensions);
+        let mut ordered = Vec::new();
+        let mut hook_inc = Vec::new();
+        let mut installed = crate::det::HashSet::default();
+        let mut resolved = crate::det::HashSet::default();
+        replay_events(&body_events, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
+        let body_had_hooks = !hooked.is_empty();
+        let mut order_unknown = false;
+        if !loaded_events.is_empty() {
+            if body_had_hooks {
+                let body_file = body_events.iter().map(MixinEvent::span).find(|s| !s.is_synthetic()).map(|s| s.file);
+                let last_body_start = body_events.iter().map(MixinEvent::span).filter(|s| !s.is_synthetic()).map(|s| s.start).max();
+                let loaded_after_body = body_file.is_some()
+                    && loaded_events.iter().all(|ev| {
+                        let s = ev.span();
+                        !s.is_synthetic() && Some(s.file) == body_file && last_body_start.is_some_and(|last| s.start > last)
+                    });
+                if !loaded_after_body {
+                    order_unknown = true;
+                }
+            }
+            replay_events(loaded_events, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
+        }
+        includes.extend(explicit.iter().cloned());
+        includes.extend(hooked.iter().cloned());
+        includes.extend(hook_inc.iter().cloned());
+        let info = classes.entry(model.name.clone()).or_default();
+        info.class_method_extensions.extend(explicit);
         for module in hooked {
-            if !info.hook_extensions.contains(&module) { info.hook_extensions.push(module); }
+            push_unique(&mut info.hook_extensions, module);
+        }
+        if order_unknown {
+            info.class_extension_order_unknown = true;
+        } else {
+            for module in ordered {
+                push_unique(&mut info.ordered_class_extensions, module);
+            }
         }
         info.class_side_hook_methods.extend(installed);
-        info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook(&includes, app, &by_name).is_some();
+        info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook_excluding(&includes, app, &by_name, &resolved).is_some();
+    }
+
+    // Library classes: group `includes` by statement span and merge with `unknown_calls` + `loaded` `extend`s.
+    for class in &app.library_classes {
+        let spans_complete = class.include_spans.len() == class.includes.len();
+        let has_stmt_ids = class.include_statements.len() == class.includes.len() && !class.include_statements.is_empty();
+        let mut include_events: Vec<MixinEvent> = Vec::new();
+        let mut i = 0;
+        while i < class.includes.len() {
+            let span = if spans_complete { class.include_spans[i] } else { crate::span::Span::synthetic() };
+            let mut mods = vec![class.includes[i].clone()];
+            let mut j = i + 1;
+            while j < class.includes.len() {
+                let same_stmt = if has_stmt_ids {
+                    class.include_statements[j] == class.include_statements[i]
+                } else if spans_complete && !span.is_synthetic() {
+                    class.include_spans[j] == span
+                } else {
+                    false
+                };
+                if !same_stmt { break; }
+                mods.push(class.includes[j].clone());
+                j += 1;
+            }
+            include_events.push(MixinEvent::Include(span, mods));
+            i = j;
+        }
+        let mut all_extends = extend_events(class.unknown_calls.iter(), resolver);
+        if let Some(more) = loaded.get(&class.name) {
+            for ev in more {
+                match ev {
+                    MixinEvent::Extend(span, mods) => all_extends.push(MixinEvent::Extend(*span, mods.clone())),
+                    MixinEvent::Include(_, _) => {}
+                }
+            }
+        }
+        let mut explicit = Vec::new();
+        let mut hooked = Vec::new();
+        let mut ordered = Vec::new();
+        let mut hook_inc = Vec::new();
+        let mut installed = crate::det::HashSet::default();
+        let mut resolved = crate::det::HashSet::default();
+        let mut order_unknown = false;
+        if all_extends.is_empty() {
+            replay_events(&include_events, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
+        } else if include_events.is_empty() {
+            replay_events(&all_extends, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
+        } else {
+            let can_order_by_span = spans_complete
+                && include_events.iter().chain(&all_extends).all(|ev| !ev.span().is_synthetic())
+                && {
+                    let first_file = include_events[0].span().file;
+                    include_events.iter().chain(&all_extends).all(|ev| ev.span().file == first_file)
+                }
+                && !include_events.iter().any(|inc| {
+                    all_extends.iter().any(|ext| inc.span().start == ext.span().start)
+                });
+            if can_order_by_span {
+                let mut merged: Vec<MixinEvent> = Vec::with_capacity(include_events.len() + all_extends.len());
+                merged.extend(include_events);
+                merged.extend(all_extends);
+                merged.sort_by_key(|ev| ev.span().start);
+                replay_events(&merged, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
+            } else {
+                let mut inc_hooked = Vec::new();
+                let mut inc_ordered = Vec::new();
+                replay_events(&include_events, &mut explicit, &mut inc_hooked, &mut inc_ordered, &mut hook_inc, &mut installed, &mut resolved);
+                let mut ext_hooked = Vec::new();
+                let mut ext_ordered = Vec::new();
+                replay_events(&all_extends, &mut explicit, &mut ext_hooked, &mut ext_ordered, &mut hook_inc, &mut installed, &mut resolved);
+                if inc_hooked.is_empty() {
+                    ordered = ext_ordered;
+                } else {
+                    order_unknown = true;
+                }
+                for m in inc_hooked.into_iter().chain(ext_hooked) {
+                    push_unique(&mut hooked, m);
+                }
+            }
+        }
+        let mut includes = class.includes.clone();
+        includes.extend(explicit.iter().cloned());
+        includes.extend(hooked.iter().cloned());
+        includes.extend(hook_inc.iter().cloned());
+        let info = classes.entry(class.name.clone()).or_default();
+        info.class_method_extensions.extend(explicit);
+        for module in hooked {
+            push_unique(&mut info.hook_extensions, module);
+        }
+        if order_unknown {
+            info.class_extension_order_unknown = true;
+        } else {
+            for module in ordered {
+                push_unique(&mut info.ordered_class_extensions, module);
+            }
+        }
+        info.class_side_hook_methods.extend(installed);
+        info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook_excluding(&includes, app, &by_name, &resolved).is_some();
     }
 }
 
@@ -11105,6 +11669,15 @@ fn stored_target(scope: &ClassId, written: &ClassId, classes: &HashMap<ClassId, 
     }
 }
 
+/// What each key of a bare `**h` may hold: `V` of a `Hash[Symbol, V]`, nothing yet while `h` is pending, anything otherwise.
+fn packet_values(ty: Option<&Ty>) -> Ty {
+    match ty {
+        Some(Ty::Hash { value, .. }) => (**value).clone(),
+        None | Some(Ty::Var { .. }) => Ty::Var { var: crate::ident::TyVar(0) },
+        Some(_) => Ty::Untyped,
+    }
+}
+
 /// `**{k: v, …}.merge(h)`, `h` a `Hash[Symbol, V]` and the literal's
 /// keys all symbols: the literal's pairs, and `V`. Ingest writes
 /// `f(k: v, **h)` this way. A bare `**h` stays unplaced, as before: its
@@ -11143,7 +11716,8 @@ enum SiteRecv {
     DotClass,
 }
 
-type SendSite = (ClassId, Symbol, Vec<Ty>, SiteKeywords, SiteRecv);
+/// The last field names the enclosing `def` of a call on its own `self`: a subclass that redefines it never runs this call.
+type SendSite = (ClassId, Symbol, Vec<Ty>, SiteKeywords, SiteRecv, Option<Symbol>);
 
 /// One unification work item's send sites, and the targets it calls
 /// ([`called_targets`]).
@@ -11170,7 +11744,7 @@ struct OwnedSites {
 fn called_targets(caller: &ClassId, sites: &[SendSite]) -> Vec<(ClassId, Symbol)> {
     let mut seen: crate::det::HashSet<(&ClassId, &Symbol)> = crate::det::HashSet::default();
     let mut targets = Vec::new();
-    for (class_id, method, _, _, _) in sites {
+    for (class_id, method, _, _, _, _) in sites {
         if class_id == caller || *class_id == unknown_receiver() || !seen.insert((class_id, method)) {
             continue;
         }
@@ -11761,6 +12335,133 @@ fn bind_framework_assigned_ivars(body: &Expr, ivars: &mut HashMap<Symbol, Ty>) {
     walk(body, ivars);
 }
 
+fn resolve_bare_indifferent_ty(ty: &Ty, scope: &str, classes: &HashMap<ClassId, ClassInfo>) -> Ty {
+    match ty {
+        Ty::Class { id, args } => {
+            let new_args: Vec<Ty> = args.iter().map(|t| resolve_bare_indifferent_ty(t, scope, classes)).collect();
+            if let Some(prefix) = scope.rsplit_once("::").map(|(p, _)| p)
+                && id.0.as_str().strip_suffix("::HashWithIndifferentAccess") == Some(prefix)
+                && new_args.len() <= 2
+            {
+                let bare = ClassId(Symbol::from("HashWithIndifferentAccess"));
+                if let Some(outer) = body::lexical_class(&bare, scope, classes) {
+                    return Ty::Class { id: outer, args: new_args.into() };
+                }
+                return match new_args.as_slice() {
+                    [] => indifferent::of(Ty::Untyped),
+                    [value] | [_, value] => indifferent::of(value.clone()),
+                    _ => unreachable!(),
+                };
+            }
+            Ty::Class { id: id.clone(), args: new_args.into() }
+        }
+        Ty::Array { elem } => Ty::Array {
+            elem: std::sync::Arc::new(resolve_bare_indifferent_ty(elem, scope, classes)),
+        },
+        Ty::Hash { key, value } => Ty::Hash {
+            key: std::sync::Arc::new(resolve_bare_indifferent_ty(key, scope, classes)),
+            value: std::sync::Arc::new(resolve_bare_indifferent_ty(value, scope, classes)),
+        },
+        Ty::Tuple { elems } => Ty::Tuple {
+            elems: elems.iter().map(|t| resolve_bare_indifferent_ty(t, scope, classes)).collect(),
+        },
+        Ty::Union { variants } => Ty::Union {
+            variants: variants.iter().map(|t| resolve_bare_indifferent_ty(t, scope, classes)).collect(),
+        },
+        Ty::Fn(fn_ty) => {
+            let FnTy { params, block, ret, effects } = &**fn_ty;
+            Ty::Fn(Box::new(FnTy {
+                params: params
+                    .iter()
+                    .map(|p| crate::ty::Param {
+                        name: p.name.clone(),
+                        ty: resolve_bare_indifferent_ty(&p.ty, scope, classes).into(),
+                        kind: p.kind.clone(),
+                    })
+                    .collect(),
+                block: block.as_ref().map(|b| std::sync::Arc::new(resolve_bare_indifferent_ty(b, scope, classes))),
+                ret: std::sync::Arc::new(resolve_bare_indifferent_ty(ret, scope, classes)),
+                effects: effects.clone(),
+            }))
+        }
+        other => other.clone(),
+    }
+}
+
+fn resolve_rbs_declared_ty(ty: &Ty, scope: &str, classes: &HashMap<ClassId, ClassInfo>) -> Ty {
+    match ty {
+        Ty::Class { id, args } => {
+            let new_args: Vec<Ty> = args.iter().map(|t| resolve_rbs_declared_ty(t, scope, classes)).collect();
+            if let Some(resolved) = body::lexical_class(id, scope, classes) {
+                return Ty::Class { id: resolved, args: new_args.into() };
+            }
+            // In nested scope `Reports::Reader`, a bare `HashWithIndifferentAccess`
+            // was scope-prefixed by `rbs.rs` to `Reports::HashWithIndifferentAccess`.
+            // When no enclosing scope defines a class of that name, map it to the
+            // top-level ActiveSupport::HashWithIndifferentAccess type.
+            if let Some(prefix) = scope.rsplit_once("::").map(|(p, _)| p)
+                && id.0.as_str().strip_suffix("::HashWithIndifferentAccess") == Some(prefix)
+                && new_args.len() <= 2
+            {
+                let bare = ClassId(Symbol::from("HashWithIndifferentAccess"));
+                if let Some(outer) = body::lexical_class(&bare, scope, classes) {
+                    return Ty::Class { id: outer, args: new_args.into() };
+                }
+                return match new_args.as_slice() {
+                    [] => indifferent::of(Ty::Untyped),
+                    [value] | [_, value] => indifferent::of(value.clone()),
+                    _ => unreachable!(),
+                };
+            }
+            Ty::Class { id: id.clone(), args: new_args.into() }
+        }
+        Ty::Array { elem } => Ty::Array {
+            elem: std::sync::Arc::new(resolve_rbs_declared_ty(elem, scope, classes)),
+        },
+        Ty::Hash { key, value } => Ty::Hash {
+            key: std::sync::Arc::new(resolve_rbs_declared_ty(key, scope, classes)),
+            value: std::sync::Arc::new(resolve_rbs_declared_ty(value, scope, classes)),
+        },
+        Ty::Tuple { elems } => Ty::Tuple {
+            elems: elems.iter().map(|t| resolve_rbs_declared_ty(t, scope, classes)).collect(),
+        },
+        Ty::Union { variants } => Ty::Union {
+            variants: variants.iter().map(|t| resolve_rbs_declared_ty(t, scope, classes)).collect(),
+        },
+        Ty::Fn(fn_ty) => {
+            let FnTy { params, block, ret, effects } = &**fn_ty;
+            Ty::Fn(Box::new(FnTy {
+                params: params
+                    .iter()
+                    .map(|p| crate::ty::Param {
+                        name: p.name.clone(),
+                        ty: resolve_rbs_declared_ty(&p.ty, scope, classes).into(),
+                        kind: p.kind.clone(),
+                    })
+                    .collect(),
+                block: block.as_ref().map(|b| std::sync::Arc::new(resolve_rbs_declared_ty(b, scope, classes))),
+                ret: std::sync::Arc::new(resolve_rbs_declared_ty(ret, scope, classes)),
+                effects: effects.clone(),
+            }))
+        }
+        other => other.clone(),
+    }
+}
+
+/// The one of `targets` a constant receiver names: the class it was typed
+/// as, or its path as written, `::Current` the same as `Current`.
+fn named_target(recv: &crate::expr::Expr, targets: &crate::det::HashSet<&ClassId>) -> Option<ClassId> {
+    let ExprNode::Const { path } = &*recv.node else { return None };
+    if let Some(Ty::Class { id, .. }) = &recv.ty
+        && targets.contains(id)
+    {
+        return Some(id.clone());
+    }
+    let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+    let candidate = ClassId(Symbol::from(written.as_str()));
+    targets.contains(&candidate).then_some(candidate)
+}
+
 /// Each `<Const>.<name> = <value>` where `<Const>` is one of `targets`,
 /// in tree order: the class, the attribute and the value's type. A
 /// write whose value carries no shape is left out, so one untyped
@@ -11769,26 +12470,54 @@ fn bind_framework_assigned_ivars(body: &Expr, ivars: &mut HashMap<Symbol, Ty>) {
 fn collect_const_attr_writes(
     expr: &crate::expr::Expr,
     targets: &crate::det::HashSet<&ClassId>,
+    custom_set: &crate::det::HashSet<&ClassId>,
     out: &mut Vec<(ClassId, Symbol, Ty)>,
 ) {
     // `Current.user = bot` arrives as a SEND of `user=`, not as an
     // `Assign` — prism spells a receiver-ful attribute write as a call,
     // and only the compound forms (`||=`) become `LValue::Attr`.
-    if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node {
-        if let (Some(attr), 1, ExprNode::Const { path }) =
-            (method.as_str().strip_suffix('='), args.len(), &*recv.node)
-        {
-            let id = ClassId(Symbol::from(
-                path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::").as_str(),
-            ));
-            if let Some(target) = targets.get(&id) {
-                if let Some(ty) = args[0].ty.as_ref().filter(|t| !t.is_open()) {
-                    out.push(((*target).clone(), Symbol::from(attr), ty.clone()));
+    // Also harvest `Current.set(user: bot) { ... }` literal keyword pairs
+    // so attributes assigned only through scoped `set` still seed their types,
+    // skipping any class with a hand-written `def self.set`.
+    if let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node {
+        if let Some(target) = named_target(recv, targets) {
+            if block.is_none()
+                && let (Some(attr), [value]) = (method.as_str().strip_suffix('='), args.as_slice())
+            {
+                if let Some(ty) = value.ty.as_ref().filter(|t| !t.is_open()) {
+                    out.push((target, Symbol::from(attr), ty.clone()));
+                }
+            } else if method.as_str() == "set"
+                && !custom_set.contains(&target)
+                && block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. }))
+                && let [opts] = args.as_slice()
+                && let ExprNode::Hash { entries, .. } = &*opts.node
+            {
+                for (k, v) in entries {
+                    let attr = match &*k.node {
+                        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
+                        ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
+                        _ => None,
+                    };
+                    if let (Some(attr), Some(ty)) = (attr, Analyzer::class_object_expr_ty(v).filter(|t| !t.is_open())) {
+                        out.push((target.clone(), Symbol::from(attr), ty));
+                    }
                 }
             }
         }
     }
-    expr.node.for_each_child(&mut |c| collect_const_attr_writes(c, targets, out));
+    // `||=` and `&&=` write what is on their right, or leave the attribute as it was.
+    if let ExprNode::OpAssign {
+        target: LValue::Attr { recv, name },
+        op: crate::expr::OpAssignOp::OrOr | crate::expr::OpAssignOp::AndAnd,
+        value,
+    } = &*expr.node
+        && let Some(target) = named_target(recv, targets)
+        && let Some(ty) = value.ty.as_ref().filter(|t| !t.is_open())
+    {
+        out.push((target, name.clone(), ty.clone()));
+    }
+    expr.node.for_each_child(&mut |c| collect_const_attr_writes(c, targets, custom_set, out));
 }
 
 /// What each body contributed, the last time it was read, to the two
@@ -11910,7 +12639,13 @@ impl BodySurveys {
         out
     }
 
-    fn attr_writes(&mut self, app: &App, targets: &crate::det::HashSet<&ClassId>, stale: Option<&crate::det::HashSet<ClassId>>) {
+    fn attr_writes(
+        &mut self,
+        app: &App,
+        targets: &crate::det::HashSet<&ClassId>,
+        custom_set: &crate::det::HashSet<&ClassId>,
+        stale: Option<&crate::det::HashSet<ClassId>>,
+    ) {
         let mut keys: Vec<ClassId> = targets.iter().map(|id| (*id).clone()).collect();
         keys.sort();
         let mut bodies = 0usize;
@@ -11929,14 +12664,14 @@ impl BodySurveys {
                 return;
             }
             cache[i].clear();
-            collect_const_attr_writes(body, targets, &mut cache[i]);
+            collect_const_attr_writes(body, targets, custom_set, &mut cache[i]);
         });
         #[cfg(debug_assertions)]
         {
             let mut at = 0usize;
             crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| {
                 let mut walked = Vec::new();
-                collect_const_attr_writes(body, targets, &mut walked);
+                collect_const_attr_writes(body, targets, custom_set, &mut walked);
                 assert_eq!(walked, self.attr_writes[at], "kept attribute writes of {owner:?} are stale");
                 at += 1;
             });
@@ -13575,6 +14310,120 @@ mod keyword_splat_tests {
 }
 
 /// Does `body` call `super` anywhere (bare or with arguments)?
+/// The implicit-self calls `expr` makes on every run: not under a branch, a block, the right of `&&`/`||`, a
+/// `rescue`d body or past a statement that may `return`. A call both branches of an `if` make counts.
+fn must_self_calls(expr: &Expr, out: &mut BTreeSet<Symbol>) {
+    match &*expr.node {
+        // A `respond_to` arm runs on every render of its format's view: the view is rendered from that arm.
+        ExprNode::Send { recv: None, method, block: Some(block), .. } if method.as_str() == "respond_to" => {
+            if let ExprNode::Lambda { body, params, .. } = &*block.node {
+                for arm in format_arms(body, params.first()) {
+                    must_self_calls(arm, out);
+                }
+            }
+        }
+        ExprNode::Send { recv, method, args, .. } => {
+            match recv {
+                None => {
+                    out.insert(method.clone());
+                }
+                Some(r) if matches!(&*r.node, ExprNode::SelfRef) => {
+                    out.insert(method.clone());
+                }
+                Some(r) => must_self_calls(r, out),
+            }
+            must_in_order(args.iter(), out);
+        }
+        ExprNode::Seq { exprs } => {
+            for e in exprs {
+                must_self_calls(e, out);
+                if may_return(e) {
+                    break;
+                }
+            }
+        }
+        ExprNode::If { cond, then_branch, else_branch } => {
+            must_self_calls(cond, out);
+            let (mut then_calls, mut else_calls) = (BTreeSet::new(), BTreeSet::new());
+            must_self_calls(then_branch, &mut then_calls);
+            must_self_calls(else_branch, &mut else_calls);
+            out.extend(then_calls.intersection(&else_calls).cloned());
+        }
+        ExprNode::BoolOp { left, .. } => must_self_calls(left, out),
+        ExprNode::Assign { value, .. } | ExprNode::Return { value } | ExprNode::Cast { value, .. } => {
+            must_self_calls(value, out)
+        }
+        ExprNode::Let { value, body, .. } => {
+            must_self_calls(value, out);
+            if !may_return(value) {
+                must_self_calls(body, out);
+            }
+        }
+        ExprNode::Array { elements, .. } => must_in_order(elements.iter(), out),
+        ExprNode::Hash { entries, .. } => must_in_order(entries.iter().flat_map(|(k, v)| [k, v]), out),
+        ExprNode::StringInterp { parts } => must_in_order(
+            parts.iter().filter_map(|part| match part {
+                crate::expr::InterpPart::Expr { expr } => Some(expr),
+                _ => None,
+            }),
+            out,
+        ),
+        ExprNode::MultiAssign { value, .. } => must_self_calls(value, out),
+        ExprNode::OpAssign { op, value, .. }
+            if !matches!(op, crate::expr::OpAssignOp::OrOr | crate::expr::OpAssignOp::AndAnd) =>
+        {
+            must_self_calls(value, out)
+        }
+        _ => {}
+    }
+}
+
+/// Eagerly evaluated children, in order, up to one that may `return`: what follows it may not run.
+fn must_in_order<'a>(children: impl Iterator<Item = &'a Expr>, out: &mut BTreeSet<Symbol>) {
+    for child in children {
+        must_self_calls(child, out);
+        if may_return(child) {
+            break;
+        }
+    }
+}
+
+/// The bodies of a `respond_to` block's `format.<type> { … }` arms.
+fn format_arms<'a>(body: &'a Expr, collector: Option<&Symbol>) -> Vec<&'a Expr> {
+    let stmts: Vec<&Expr> = match &*body.node {
+        ExprNode::Seq { exprs } => exprs.iter().collect(),
+        _ => vec![body],
+    };
+    stmts
+        .into_iter()
+        .filter_map(|stmt| match &*stmt.node {
+            // Only the collector's own arms: another block in the respond_to body (`[].each { … }`) may never run.
+            ExprNode::Send { recv: Some(recv), block: Some(block), .. }
+                if matches!(&*recv.node, ExprNode::Var { name, .. } if Some(name) == collector) =>
+            {
+                match &*block.node {
+                    ExprNode::Lambda { body, .. } => Some(body),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `expr` holds a `return` outside any block or lambda, which may end the method before what follows it.
+fn may_return(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Return { .. } => true,
+        ExprNode::Lambda { .. } => false,
+        _ => {
+            let mut found = false;
+            expr.node.for_each_child(&mut |child| found = found || may_return(child));
+            found
+        }
+    }
+}
+
 fn expr_calls_super(body: &Expr) -> bool {
     let mut found = matches!(&*body.node, ExprNode::Super { .. });
     body.node.for_each_child(&mut |c| found = found || expr_calls_super(c));
@@ -13660,6 +14509,8 @@ mod concern_method_snapshot_tests {
             layout: crate::dialect::LayoutDecl::Inherit,
             sibling_classes: vec![],
             csp_header: false,
+            enclosing_nesting: vec![],
+            scope_const_barriers: vec![],
         }
     }
 
@@ -13730,7 +14581,7 @@ mod guessed_receiver_site_tests {
     use super::*;
 
     fn unknown_site(name: &str, args: Vec<Ty>, recv: SiteRecv) -> SendSite {
-        (unknown_receiver(), Symbol::from(name), args, SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false }, recv)
+        (unknown_receiver(), Symbol::from(name), args, SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false }, recv, None)
     }
 
     #[test]
@@ -13967,10 +14818,10 @@ mod site_cache_tests {
     #[test]
     fn called_targets_skips_self_unknown_and_repeats() {
         let site = |class: &str, method: &str| -> SendSite {
-            (ClassId(Symbol::from(class)), Symbol::from(method), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false }, SiteRecv::Instance)
+            (ClassId(Symbol::from(class)), Symbol::from(method), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false }, SiteRecv::Instance, None)
         };
         let caller = ClassId(Symbol::from("A"));
-        let sites = vec![site("A", "own"), site("B", "go"), site("B", "go"), site("C", "go"), (unknown_receiver(), Symbol::from("x"), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false }, SiteRecv::Instance)];
+        let sites = vec![site("A", "own"), site("B", "go"), site("B", "go"), site("C", "go"), (unknown_receiver(), Symbol::from("x"), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false }, SiteRecv::Instance, None)];
         let targets = called_targets(&caller, &sites);
         assert_eq!(targets, [(ClassId(Symbol::from("B")), Symbol::from("go")), (ClassId(Symbol::from("C")), Symbol::from("go"))]);
     }

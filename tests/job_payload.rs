@@ -394,7 +394,8 @@ fn a_nested_exception_class_and_the_base_jitter_spelling() {
     assert!(diagnostics.is_empty(), "{diagnostics:#?}");
 }
 
-/// A job that enqueues itself without naming its class, and a job that
+/// A job that enqueues itself without naming its class (and is
+/// subclassed, so `self.class` can't be resolved to it), and a job that
 /// takes a class with no table, keep their Procs.
 #[test]
 fn unattributable_calls_and_tableless_models_keep_the_proc() {
@@ -418,6 +419,8 @@ fn unattributable_calls_and_tableless_models_keep_the_proc() {
             "app/jobs/retry_job.rb",
             "class RetryJob < ApplicationJob\n  def perform(user)\n    self.class.perform_later(user)\n  end\nend\n",
         ),
+        // A subclass makes `self.class` either job, so it stays unnamed.
+        ("app/jobs/urgent_retry_job.rb", "class UrgentRetryJob < RetryJob\nend\n"),
     ]))
     .expect("ingest job app");
     roundhouse::session::analyze_and_lower(&mut app);

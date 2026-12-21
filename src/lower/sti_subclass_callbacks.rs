@@ -98,10 +98,18 @@ pub fn apply_sti_subclass_callbacks(app: &mut App) {
             }
             None => true,
         });
+        let base = lc.parent.as_ref().and_then(|p| app.models.iter().find(|m| &m.name == p));
+        let reversed = base.is_some_and(|m| m.commit_callbacks_reversed);
         for (hook, targets) in folds {
             for target in targets {
-                fold(lc, hook, &target);
+                for lifecycle in crate::lower::model_to_library::lifecycle_hooks(hook) {
+                    fold(lc, lifecycle, &target, reversed);
+                }
             }
+        }
+        if let Some(parent) = lc.parent.clone() {
+            let models = &app.models;
+            chain_parent(lc, reversed, |hook| crate::lower::model_to_library::model_chain_defines_hook(models, &parent, hook));
         }
         let mut defaults: Vec<(Symbol, Expr)> = Vec::new();
         if let Some(base) = tables.get(&lc.name) {
@@ -183,7 +191,7 @@ fn subclass_column_default(call: &Expr, methods: &[crate::dialect::MethodDef], b
         return None;
     }
     let class_methods = crate::ingest::column_attribute_defaults::public_class_methods(methods.iter());
-    let (name, default) = crate::ingest::column_attribute_defaults::column_default(call, &[], &base.table, &base.enums, &class_methods)?;
+    let (name, default) = crate::ingest::column_attribute_defaults::column_default(call, &[], &base.table, &base.enums, &class_methods, false)?;
     let setter = format!("{}=", name.as_str());
     let writes_it = methods.iter().any(|m| m.name.as_str() == setter && m.receiver == crate::dialect::MethodReceiver::Instance)
         || base.base_writers.contains(&setter);
@@ -270,7 +278,7 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
     let send = |recv: Expr, method: &str, args: Vec<Expr>| {
         syn(ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true })
     };
-    let mut exprs = vec![syn(ExprNode::Super { args: Some(vec![attrs_ref()]) })];
+    let mut exprs = vec![syn(ExprNode::Super { args: Some(vec![attrs_ref()]), block: None })];
     if stamp_type {
         exprs.push(syn(ExprNode::If {
             cond: unset,
@@ -333,7 +341,7 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
 /// Append `<target>` to the class's `<hook>` method, creating it when
 /// absent. Same shape as `model_to_library::markers::fold_into_or_push`,
 /// against a `LibraryClass` instead of a `Model`.
-fn fold(lc: &mut crate::dialect::LibraryClass, hook: &str, target: &Symbol) {
+fn fold(lc: &mut crate::dialect::LibraryClass, hook: &str, target: &Symbol, reversed: bool) {
     let span = crate::span::Span::synthetic();
     let call = Expr::new(
         span,
@@ -353,7 +361,11 @@ fn fold(lc: &mut crate::dialect::LibraryClass, hook: &str, target: &Symbol) {
             ExprNode::Seq { exprs } => exprs.clone(),
             _ => vec![existing.body.clone()],
         };
-        stmts.push(call);
+        if reversed && is_transaction_hook(hook.as_str()) {
+            stmts.insert(0, call);
+        } else {
+            stmts.push(call);
+        }
         existing.body = Expr::new(span, ExprNode::Seq { exprs: stmts });
         return;
     }
@@ -374,4 +386,34 @@ fn fold(lc: &mut crate::dialect::LibraryClass, hook: &str, target: &Symbol) {
         mutates_self: true,
         block_param: None,
     });
+}
+
+fn is_transaction_hook(hook: &str) -> bool {
+    matches!(hook, "after_create_commit" | "after_update_commit" | "after_destroy_commit" | "after_rollback")
+}
+
+/// `super()` in each hook the subclass folded and its base also defines, as the model path chains a model's.
+fn chain_parent(lc: &mut crate::dialect::LibraryClass, reversed: bool, parent_defines: impl Fn(&str) -> bool) {
+    for method in lc.methods.iter_mut() {
+        let name = method.name.as_str();
+        if method.receiver != crate::dialect::MethodReceiver::Instance
+            || !method.name_span.is_synthetic()
+            || hook_method(name) != Some(name)
+            || !parent_defines(name)
+        {
+            continue;
+        }
+        let span = crate::span::Span::synthetic();
+        let call = Expr::new(span, ExprNode::Super { args: Some(Vec::new()), block: None });
+        let mut stmts = match &*method.body.node {
+            ExprNode::Seq { exprs } => exprs.clone(),
+            _ => vec![method.body.clone()],
+        };
+        if reversed && is_transaction_hook(name) {
+            stmts.push(call);
+        } else {
+            stmts.insert(0, call);
+        }
+        method.body = Expr::new(span, ExprNode::Seq { exprs: stmts });
+    }
 }

@@ -24,6 +24,7 @@ module ActiveRecord
     def self.boot: (Array[String] schema_statements, Array[String] schema_versions, Array[Array[String]] migrations, String environment) -> Array[String]
     def self.load_schema: (Array[String] schema_statements, Array[String] schema_versions, String environment) -> void
     def self.record_environment: (String environment) -> void
+    def self.run_migration: (String version, Array[String] statements) -> bool
     def self.run_in_transaction: (Array[String] statements) -> void
   end
 end

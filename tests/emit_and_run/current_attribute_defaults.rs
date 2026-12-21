@@ -85,3 +85,23 @@ fn a_default_capturing_a_class_body_local_is_reported() {
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(!errors.is_empty(), "a captured local must be reported");
 }
+
+/// `Current.article ||= …` is a write of the attribute, and here the only
+/// one: the attribute was typed `nil`, and what is read through it was
+/// untyped.
+#[test]
+fn an_attribute_written_only_by_or_assign_takes_the_written_type() {
+    let run = emit_and_run::real_blog()
+        .write("app/models/current.rb", "class Current < ActiveSupport::CurrentAttributes\n  attribute :article, :first\n\n  def title = article&.title\nend\n")
+        .write(
+            "app/models/reader.rb",
+            "class Reader\n  def self.open(title)\n    Current.article ||= Article.find_by(title: title)\n    Current.article&.body\n  end\n\n  def self.first_title\n    ::Current.first ||= Article.order(:id).first\n    ::Current.first&.title\n  end\n\n  def self.shout = Current.title&.upcase\nend\n",
+        )
+        .run_ruby(
+            "Article.destroy_all\nArticle.create!(title: \"one\", body: \"the first body\")\nArticle.create!(title: \"two\", body: \"the second body\")\ngot = [Reader.shout, Reader.open(\"none\"), Reader.open(\"one\"), Reader.open(\"two\"), Reader.shout, Reader.first_title]\nraise got.inspect unless got == [nil, nil, \"the first body\", \"the first body\", \"ONE\", \"one\"]\nputs \"or-assigned attribute passed\"\n",
+        );
+    run.assert_passes();
+    let current = std::fs::read_to_string(run.emitted.join("sig/app/models/current.rbs")).expect("current.rbs");
+    assert!(current.contains("def article: () -> Article?"), "{current}");
+    assert!(current.contains("def first: () -> Article?"), "a rooted `::Current` is the same class:\n{current}");
+}

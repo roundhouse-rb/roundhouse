@@ -30,4 +30,10 @@ module ActiveSupport
   def self.date_tomorrow?: (Date d, Date current) -> bool
   def self.date_past?: (Date d, Date current) -> bool
   def self.date_future?: (Date d, Date current) -> bool
+
+  class TimeZone
+    def today: () -> Date
+    def yesterday: () -> Date
+    def tomorrow: () -> Date
+  end
 end

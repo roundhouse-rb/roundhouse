@@ -602,3 +602,123 @@ fn a_reject_if_method_the_model_lacks_stays_reported() {
     );
     assert!(stderr.contains("accepts_nested_attributes_for not supported"), "{stderr}");
 }
+
+/// An association whose `class_name:` is an STI subclass (oracle `nested_attributes_sti/oracle.rb`): the writer
+/// builds that subclass, its `type` written, and updates and destroys among the subclass's records. The target
+/// used to be no model of the app, and the declaration was refused.
+fn sti_app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit("db/schema.rb", "    t.string \"commenter\"\n", "    t.string \"commenter\"\n    t.string \"type\"\n")
+        .edit(
+            "app/models/article.rb",
+            "  has_many :comments, dependent: :destroy\n",
+            "  has_many :comments, dependent: :destroy\n  has_many :special_comments, class_name: \"SpecialComment\"\n  has_one :pinned_comment, class_name: \"PinnedComment\", dependent: :destroy\n  accepts_nested_attributes_for :special_comments, allow_destroy: true\n  accepts_nested_attributes_for :pinned_comment\n",
+        )
+        .write("app/models/special_comment.rb", "class SpecialComment < Comment\nend\n")
+        .write("app/models/pinned_comment.rb", "class PinnedComment < Comment\nend\n")
+}
+
+#[test]
+fn nested_attributes_over_sti_targets_on_ruby() {
+    let run = sti_app().run_ruby(include_str!("support/nested_attributes_sti/script.rb"));
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), include_str!("support/nested_attributes_sti/expected.txt").trim());
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn nested_attributes_over_sti_targets_on_spinel() {
+    let run = sti_app().run_spinel_with_db(include_str!("support/nested_attributes_sti/script.rb"));
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), include_str!("support/nested_attributes_sti/expected.txt").trim());
+}
+
+/// `class_name: :Comment` (a Symbol, which Rails' reflection reads with `to_s`) names the target as the String
+/// does; it used to be ignored, and the association named a `Remark` that does not exist.
+#[test]
+fn a_symbol_class_name_names_the_target() {
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "  has_many :comments, dependent: :destroy\n",
+            "  has_many :comments, dependent: :destroy\n  has_many :remarks, class_name: :Comment\n  accepts_nested_attributes_for :remarks\n",
+        )
+        .run_ruby(
+            r##"a = Article.create!(title: "t", body: "A body long enough to validate.", remarks_attributes: [{ commenter: "c", body: "x" }])
+p [Article.find(a.id).remarks.map(&:body), Comment.where(article_id: a.id).count]
+"##,
+        );
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), r#"[["x"], 1]"#);
+}
+
+/// `update_only: true` is read for a one-to-one association only: on a has_many, activerecord 8.1.4 builds an
+/// entry without an id and updates one with an id, as without the option.
+#[test]
+fn update_only_on_a_has_many_is_ignored_as_rails_ignores_it() {
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "  has_many :comments, dependent: :destroy\n",
+            "  has_many :comments, dependent: :destroy\n  accepts_nested_attributes_for :comments, update_only: true\n",
+        )
+        .run_ruby(
+            r##"a = Article.create!(title: "t", body: "A body long enough to validate.", comments_attributes: [{ commenter: "c", body: "x" }])
+p a.comments.map(&:body)
+a.update(comments_attributes: [{ commenter: "c", body: "y" }, { id: a.comments.first.id, body: "x2" }])
+p Article.find(a.id).comments.map(&:body).sort
+"##,
+        );
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), "[\"x\"]\n[\"x2\", \"y\"]");
+}
+
+/// On a one-to-one association `update_only: true` updates the record there whatever the id, which the generated
+/// writer does not do, so the declaration stays reported.
+#[test]
+fn update_only_on_a_belongs_to_stays_reported() {
+    let (_, errors) = emit_and_run::real_blog()
+        .edit("app/models/comment.rb", "  belongs_to :article\n", "  belongs_to :article\n  accepts_nested_attributes_for :article, update_only: true\n")
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("accepts_nested_attributes_for")), "{errors:#?}");
+}
+
+/// `limit:` (oracle `nested_attributes_limit/oracle.rb`): an expression the class body evaluates or a method's
+/// name, checked before any entry; more entries raise `TooManyRecords` with Rails' message, a Hash of hashes counts
+/// its entries.
+fn limit_app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog().edit(
+        "app/models/article.rb",
+        "  has_many :comments, dependent: :destroy\n",
+        "  COMMENT_LIMITS = [1, 2]\n  has_many :comments, dependent: :destroy\n  has_many :notes, class_name: \"Comment\"\n  accepts_nested_attributes_for :comments, limit: COMMENT_LIMITS.size\n  accepts_nested_attributes_for :notes, limit: :note_limit\n\n  def note_limit\n    1\n  end\n",
+    )
+}
+
+#[test]
+fn nested_attributes_limit_on_ruby() {
+    let run = limit_app().run_ruby(include_str!("support/nested_attributes_limit/script.rb"));
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), include_str!("support/nested_attributes_limit/expected.txt").trim());
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn nested_attributes_limit_on_spinel() {
+    let run = limit_app().run_spinel_with_db(include_str!("support/nested_attributes_limit/script.rb"));
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), include_str!("support/nested_attributes_limit/expected.txt").trim());
+}
+
+/// An instance variable in `limit:` is the class body's, which the generated instance method would read as the
+/// record's own (nil), so the declaration stays reported.
+#[test]
+fn a_limit_reading_an_instance_variable_stays_reported() {
+    let (_, errors) = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "  has_many :comments, dependent: :destroy\n",
+            "  @limits = [1, 2]\n  has_many :comments, dependent: :destroy\n  accepts_nested_attributes_for :comments, limit: @limits.size\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("accepts_nested_attributes_for")), "{errors:#?}");
+}

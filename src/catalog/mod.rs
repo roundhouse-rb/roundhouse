@@ -761,25 +761,18 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         chain: ChainKind::NotApplicable,
         return_kind: Some(ReturnKind::ClassRef("ActiveRecord::Result")),
     },
-    // The one bulk write with a return type, because it is the one
-    // with a LOWERING: `scope_chain` inlines `Model.insert_all(rows)`
-    // to `rows.each { … }`, whose value is `rows` — an Array of
-    // attribute hashes. Rails answers an `ActiveRecord::Result`
-    // instead; every corpus site discards the value, and the
-    // divergence is ledgered in docs/pipeline/runtime.md. Saying
-    // nothing here was not neutral: a catalog entry with no return
-    // kind falls through to the same place an UNKNOWN name does, so
-    // campfire's `Membership.insert_all(…)` reported `no known method
-    // insert_all` while the emitted code was the inlined loop.
+    // Inlined by `scope_chain` to `ActiveRecord::Result.new(rows.map { … })`,
+    // the Result Rails answers; a call it declines reaches the runtime's
+    // `insert_all`, which answers the same class. Saying nothing here was
+    // not neutral: a catalog entry with no return kind falls through to
+    // the same place an UNKNOWN name does.
     CatalogedMethod {
         name: "insert_all",
         receiver: ReceiverContext::Class,
         effect: EffectClass::DbWrite,
         chain: ChainKind::NotApplicable,
-        return_kind: Some(ReturnKind::ArrayOfUntyped),
+        return_kind: Some(ReturnKind::ClassRef("ActiveRecord::Result")),
     },
-    // The raising twin, inlined beside it to `ActiveRecord::Result
-    // .new(rows.map { … })` — Rails answers the same class.
     CatalogedMethod {
         name: "insert_all!",
         receiver: ReceiverContext::Class,
@@ -1436,6 +1429,13 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         name: "reload",
         receiver: ReceiverContext::Relation,
         effect: EffectClass::DbRead,
+        chain: ChainKind::Builder,
+        return_kind: Some(ReturnKind::RelationOfSelf),
+    },
+    CatalogedMethod {
+        name: "reset",
+        receiver: ReceiverContext::Relation,
+        effect: EffectClass::Pure,
         chain: ChainKind::Builder,
         return_kind: Some(ReturnKind::RelationOfSelf),
     },

@@ -538,11 +538,96 @@ pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool) {
             call.ty = Some(Ty::Str);
             Some(call)
         }
+        // Active Support's `Hash#extract!`: `ActiveSupport.hash_extract!(h,
+        // keys)`, which removes the named keys present in `h` and answers
+        // them as a new Hash in argument order. A receiver typed as a
+        // Hash always qualifies; one with no static type
+        // (`model.attributes.extract!(*fields)` with `model` untyped) only
+        // on the targets that ship the helper, which sends any value
+        // other than a plain Hash its own `extract!`. Strong params'
+        // `extract!` (`lower::params_permit`) and Jbuilder's
+        // `json.extract!` are other methods and keep their calls.
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "extract!"
+                && !refused
+                && !args.iter().any(keyword_shaped)
+                && !rooted_in_params(r)
+                && !matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == "json")
+                && (hash_ty_of(r.ty.as_ref()).is_some() || (untyped_guard && is_open(r.ty.as_ref()))) =>
+        {
+            let keys = extract_keys(args);
+            let mut call = active_support_call(expr.span, "hash_extract!", r.clone());
+            if let ExprNode::Send { args: slot, .. } = &mut *call.node {
+                slot.push(keys);
+            }
+            call.ty = match hash_ty_of(r.ty.as_ref()) {
+                Some(hash) => Some(hash.clone()),
+                None => expr.ty.clone(),
+            };
+            Some(call)
+        }
         _ => None,
     };
     if let Some(mut r) = replacement {
         r.decisions |= splat;
         *expr = r;
+    }
+}
+
+/// The keys an `extract!` call names, as the one Array the helper takes,
+/// written with the call's own arguments: `extract!("a", *fields)` passes
+/// `["a", *fields]`. The splats stay splats, so a splatted nil names no key
+/// and a splatted String one, as they do in the call.
+fn extract_keys(args: &[Expr]) -> Expr {
+    let span = args.first().map_or_else(crate::span::Span::synthetic, |a| a.span);
+    let elem = match args.first().and_then(|a| a.ty.clone()) {
+        Some(first)
+            if args.iter().all(|a| a.ty.as_ref() == Some(&first) && !matches!(&*a.node, ExprNode::Splat { .. })) =>
+        {
+            first
+        }
+        _ => Ty::Untyped,
+    };
+    let mut list = Expr::new(span, ExprNode::Array { elements: args.to_vec(), style: Default::default() });
+    list.ty = Some(Ty::Array { elem: std::sync::Arc::new(elem) });
+    list
+}
+
+/// A keyword argument, or a `**h` that `lower::forwarding` made positional:
+/// `extract!(**opts)` passes no key for an empty `opts`, which an Array
+/// of the arguments cannot say, so such a call keeps its own form.
+fn keyword_shaped(arg: &Expr) -> bool {
+    matches!(&*arg.node, ExprNode::KeywordSplat { .. } | ExprNode::Hash { kwargs: true, .. })
+        || arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0
+}
+
+/// A receiver read from the request's params (`params`, `@params`,
+/// `params.require(:a)`, `params[:a]`): strong params' `extract!`, which
+/// `lower::params_permit` owns.
+fn rooted_in_params(e: &Expr) -> bool {
+    if matches!(e.ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActionController::Parameters") {
+        return true;
+    }
+    match &*e.node {
+        ExprNode::Send { recv: None, method, args, .. } => method.as_str() == "params" && args.is_empty(),
+        ExprNode::Ivar { name } => name.as_str() == "params",
+        ExprNode::Send { recv: Some(r), .. } => rooted_in_params(r),
+        _ => false,
+    }
+}
+
+/// The Hash a receiver is typed as, alone or beside nil.
+fn hash_ty_of(ty: Option<&Ty>) -> Option<&Ty> {
+    match ty {
+        Some(hash @ Ty::Hash { .. }) => Some(hash),
+        Some(Ty::Union { variants }) => {
+            let mut non_nil = variants.iter().filter(|v| **v != Ty::Nil);
+            match (non_nil.next(), non_nil.next()) {
+                (Some(hash @ Ty::Hash { .. }), None) => Some(hash),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

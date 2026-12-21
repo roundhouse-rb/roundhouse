@@ -64,6 +64,18 @@ mod haml_class_shortcut_merge;
 mod haml_class_shortcut_merge_native;
 #[path = "spinel_toolchain/lobsters_zero.rs"]
 mod lobsters_zero;
+#[path = "support/loaded_framework_branch_app.rs"]
+mod loaded_framework_branch_app;
+#[path = "spinel_toolchain/loaded_framework_branch.rs"]
+mod loaded_framework_branch;
+#[path = "support/alias_delegated_method_app.rs"]
+mod alias_delegated_method_app;
+#[path = "spinel_toolchain/alias_delegated_method.rs"]
+mod alias_delegated_method;
+#[path = "support/class_variable_beside_class_attribute_app.rs"]
+mod class_variable_beside_class_attribute_app;
+#[path = "spinel_toolchain/class_variable_beside_class_attribute.rs"]
+mod class_variable_beside_class_attribute;
 #[path = "support/module_conditional_constant_app.rs"]
 mod module_conditional_constant_app;
 #[path = "spinel_toolchain/module_conditional_constant.rs"]
@@ -186,6 +198,10 @@ mod service_params_class;
 mod class_configuration;
 #[path = "support/class_body_calls.rs"]
 mod class_body_calls_contract;
+#[path = "support/class_new_self_subclass_factory_app.rs"]
+mod class_new_self_subclass_factory_app;
+#[path = "spinel_toolchain/class_new_self_subclass_factory.rs"]
+mod class_new_self_subclass_factory;
 
 #[test]
 #[ignore = "requires the Spinel toolchain"]
@@ -292,6 +308,10 @@ mod send_data_filename;
 mod vary_accept_contract;
 #[path = "spinel_toolchain/vary_accept.rs"]
 mod vary_accept;
+#[path = "support/respond_to_nested.rs"]
+mod respond_to_nested_contract;
+#[path = "spinel_toolchain/respond_to_nested.rs"]
+mod respond_to_nested;
 #[path = "support/erb_template.rs"]
 mod erb_template_contract;
 #[path = "support/bare_permit.rs"]
@@ -328,6 +348,14 @@ mod action_dispatch_request_put;
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
 mod action_mailer_smtp_app;
+#[path = "spinel_toolchain/after_commit_on_list.rs"]
+mod after_commit_on_list;
+#[path = "support/after_commit_on_list_app.rs"]
+mod after_commit_on_list_app;
+#[path = "spinel_toolchain/attributes_writer.rs"]
+mod attributes_writer;
+#[path = "support/attributes_writer_app.rs"]
+mod attributes_writer_app;
 #[path = "spinel_toolchain/after_rollback.rs"]
 mod after_rollback;
 #[path = "support/after_rollback_app.rs"]
@@ -348,6 +376,10 @@ mod multipart_file_parts;
 mod default_format_dispatch;
 #[path = "spinel_toolchain/route_default_format.rs"]
 mod route_default_format;
+#[path = "support/route_files.rs"]
+mod route_files_contract;
+#[path = "spinel_toolchain/route_files.rs"]
+mod route_files;
 #[path = "support/route_request_defaults.rs"]
 mod route_request_defaults_contract;
 #[path = "spinel_toolchain/route_request_defaults.rs"]
@@ -490,6 +522,14 @@ mod gem_reopen_source;
 mod gem_nested_once_contract;
 #[path = "spinel_toolchain/gem_nested_once.rs"]
 mod gem_nested_once;
+#[path = "support/string_in_time_zone_app.rs"]
+mod string_in_time_zone_app;
+#[path = "spinel_toolchain/string_in_time_zone.rs"]
+mod string_in_time_zone;
+#[path = "support/inserted_rows_result_app.rs"]
+mod inserted_rows_result_app;
+#[path = "spinel_toolchain/inserted_rows_result.rs"]
+mod inserted_rows_result;
 #[path = "support/stdlib_singleton.rs"]
 mod stdlib_singleton_contract;
 #[path = "spinel_toolchain/sti_has_many.rs"]
@@ -498,10 +538,22 @@ mod sti_has_many;
 mod sti_has_many_app;
 #[path = "spinel_toolchain/stdlib_singleton.rs"]
 mod stdlib_singleton;
+#[path = "support/format_js_app.rs"]
+mod format_js_app;
+#[path = "spinel_toolchain/format_js.rs"]
+mod format_js;
+#[path = "support/job_literal_defaults_app.rs"]
+mod job_literal_defaults_app;
+#[path = "spinel_toolchain/job_literal_defaults.rs"]
+mod job_literal_defaults;
 #[path = "support/mutable_literals.rs"]
 mod mutable_literals_contract;
 #[path = "spinel_toolchain/mutable_literals.rs"]
 mod mutable_literals;
+#[path = "support/time_select_app.rs"]
+mod time_select_app;
+#[path = "spinel_toolchain/time_select.rs"]
+mod time_select;
 #[path = "support/auto_source_gem.rs"]
 mod auto_source_gem_contract;
 #[path = "spinel_toolchain/auto_source_gem.rs"]

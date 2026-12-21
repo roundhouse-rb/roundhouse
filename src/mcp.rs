@@ -1315,7 +1315,7 @@ mod tests {
         // and Spinel keep both chained refusals separate as well.
         std::fs::write(
             root.join("app/lib/a_chain.rb"),
-            format!("{source}class UnsafeFormals\n  def foo((a, b)); self; end\n  def bar((a, b)); :bar; end\nend\n"),
+            format!("{source}class UnsafeFormals\n  def foo(**nil); self; end\n  def bar(**nil); :bar; end\nend\n"),
         )
         .unwrap();
         for target in ["ruby", "spinel"] {

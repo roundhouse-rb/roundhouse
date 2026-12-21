@@ -110,6 +110,31 @@ Puma retains its own socket lifecycle and `puma.socket` env value. These
 mode bits control pathname-socket connections on Linux; abstract sockets
 are not supported.
 
+A native package can refuse a request before Tep reads the rest of its
+body. Register the hook at boot, before `Main.start`, for example
+
+```ruby
+class UploadGate < RequestHooks::Hook
+  def admit(view)
+    return 403 if view.path == "/uploads" && view.listener_transport == "tcp"
+    0
+  end
+end
+
+RequestHooks.register(UploadGate.new, admission: true)
+```
+
+After checking the headers, Tep runs `admit` in registration order.
+Return `0` to continue or `400`–`599` to send an empty response and close
+the connection. The read-only view exposes the wire `request_method`,
+`path` without the query, case-insensitive `header(name)` (empty if absent),
+`listener_transport` from the socket and `request_id`. It has no body or
+session readers.
+
+The order is **admit → body read → response cache → database lease →
+request_begin**. A cache hit skips the lease and every later hook.
+Ordinary `RequestHooks.register(hook)` leaves admission off.
+
 Literal `after_booted` and `on_booted` blocks in `config/puma.rb` run after
 the native server starts its accept threads. Registration follows the source
 order, including `if`/`unless` conditions, before any callback runs. Loading

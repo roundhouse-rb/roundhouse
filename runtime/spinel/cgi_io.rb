@@ -61,19 +61,28 @@ module CgiIo
     raw_body = ""
     # Not for every method: a declined request's env goes on to the host Rails app, which must still find its body unread.
     if method == "POST" || method == "PATCH" || method == "PUT"
-      length = (env["CONTENT_LENGTH"] || "0").to_i
+      raw_length = env["CONTENT_LENGTH"]
+      length = (raw_length || "0").to_i
       ctype  = env["CONTENT_TYPE"] || ""
-      raw_body = stdin.read(length).to_s if length > 0
-      if length > 0 && ctype.start_with?("application/x-www-form-urlencoded")
+      raw_body = if length > 0
+        stdin.read(length).to_s
+      elsif raw_length.nil? && stdin && !stdin.equal?($stdin) &&
+            env["HTTP_TRANSFER_ENCODING"].to_s.downcase.include?("chunked")
+        stdin.read.to_s
+      else
+        ""
+      end
+      body_len = raw_body.bytesize
+      if body_len > 0 && ctype.start_with?("application/x-www-form-urlencoded")
         parse_form_into(raw_body, body_params)
-      elsif length > 0 && ctype.start_with?("multipart/form-data")
+      elsif body_len > 0 && ctype.start_with?("multipart/form-data")
         # File parts land in the params tree as UploadedFile objects
         # under their bracket-nested name, the way Rack nests them; see
         # runtime/multipart.rb.
         form = ActionDispatch::Http::Multipart.parse(raw_body, ctype)
         form.fields.each { |k, v| assign_form_pair(body_params, k, v) }
         form.file_parts.each { |part| assign_form_pair(body_params, part.name, part.file) }
-      elsif length > 0 && ctype.start_with?("application/json")
+      elsif body_len > 0 && ctype.start_with?("application/json")
         # `@rails/request.js` with `contentType: "application/json"`
         # (campfire's link unfurl): Rails parses the object into params,
         # keeping its nesting and its types; a body that is not an object

@@ -574,7 +574,9 @@ jobs:
   unit:
     needs: [generate-fixture, unit-build]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Not 30: the hash partition sometimes puts devise, routes_scope_constraints and insert_all_check (each over two
+    # minutes) in one shard, which then hit 30 minutes on a slow runner with every test it reached passing.
+    timeout-minutes: 40
     strategy:
       # A failed partition must not cancel the remaining coverage.
       fail-fast: false

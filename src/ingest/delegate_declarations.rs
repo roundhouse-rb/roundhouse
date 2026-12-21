@@ -16,6 +16,8 @@ pub(super) struct Delegation {
     pub(super) file: String,
     pub(super) declaration_span: crate::span::Span,
     pub(super) visibility: MethodVisibility,
+    /// The visibility at the declaration, before any later marker: what an alias of it copies as of its own line.
+    pub(super) base_visibility: MethodVisibility,
     /// `allow_nil: true`: the forwarder answers nil for a nil target
     /// (`delegate::synthesized_source`).
     pub(super) allow_nil: bool,
@@ -60,6 +62,7 @@ pub(super) struct DelegateEligibility<'a> {
     /// `supported_target_methods`, which knows association targets only.
     method_targets: &'a HashSet<String>,
     sources: &'a [crate::span::SourceFile],
+    class_shapes: Option<&'a HashMap<String, Option<usize>>>,
     visibility_cache: HashMap<crate::span::FileId, HashMap<usize, MethodVisibility>>,
 }
 
@@ -79,8 +82,66 @@ impl<'a> DelegateEligibility<'a> {
             supported_target_methods,
             method_targets,
             sources,
+            class_shapes: None,
             visibility_cache: HashMap::default(),
         }
+    }
+
+    pub(super) fn with_class_shapes(mut self, class_shapes: Option<&'a HashMap<String, Option<usize>>>) -> Self {
+        self.class_shapes = class_shapes;
+        self
+    }
+
+    /// Whether the class defines an instance method `name` between `after` and `before` in the same file.
+    fn defines_between(&self, name: &str, after: crate::span::Span, before: crate::span::Span) -> bool {
+        self.methods.iter().any(|m| {
+            m.receiver == MethodReceiver::Instance
+                && m.name.as_str() == name
+                && m.name_span.file == before.file
+                && m.name_span.start > after.start
+                && m.name_span.start < before.start
+        })
+    }
+
+    /// Whether the class defines an instance method `name` above `at` in the same file.
+    fn defines_before(&self, name: &str, at: crate::span::Span) -> bool {
+        self.methods.iter().any(|m| {
+            m.receiver == MethodReceiver::Instance && m.name.as_str() == name && m.name_span.file == at.file && m.name_span.start < at.start
+        })
+    }
+
+    /// How a forwarder named `name` for `method` is called: `(block, arity)`, from the calls of `name` the class
+    /// makes, or `None` where those calls take no one shape a forwarder hands on.
+    fn call_shape(&self, name: &str, method: &str) -> Option<(bool, usize)> {
+        let mut block = false;
+        let mut arity = 0;
+        if !method.ends_with('=') {
+            if let Some(calls) = self.called_with_args.get(name) {
+                let block_only = calls.has_block
+                    && calls.positional_arities.iter().all(|arity| *arity == 0)
+                    && super::operator_forwarder("", method).is_none();
+                let forwardable_operator = super::operator_forwarder("", method)
+                    .map(|(params, _)| params.split(", ").count())
+                    .is_some_and(|arity| {
+                        !calls.has_block
+                            && calls
+                                .positional_arities
+                                .iter()
+                                .all(|call_arity| *call_arity == arity)
+                    });
+                let fixed = (!calls.has_block && !calls.keywords && super::operator_forwarder("", method).is_none() && calls.positional_arities.len() == 1)
+                    .then(|| calls.positional_arities.iter().copied().next())
+                    .flatten();
+                if block_only {
+                    block = true;
+                } else if let Some(n) = fixed {
+                    arity = n;
+                } else if !forwardable_operator {
+                    return None;
+                }
+            }
+        }
+        Some((block, arity))
     }
 
     fn eligible_entries(
@@ -171,34 +232,18 @@ impl<'a> DelegateEligibility<'a> {
             if matches!(method.as_str(), "[]" | "[]=") && !self.hash_backed(declaration.target.as_str()) {
                 return None;
             }
-            let mut block = false;
-            let mut arity = 0;
-            if !method.as_str().ends_with('=') {
-                if let Some(calls) = self.called_with_args.get(&name) {
-                    let block_only = calls.has_block
-                        && calls.positional_arities.iter().all(|arity| *arity == 0)
-                        && super::operator_forwarder("", method.as_str()).is_none();
-                    let forwardable_operator = super::operator_forwarder("", method.as_str())
-                        .map(|(params, _)| params.split(", ").count())
-                        .is_some_and(|arity| {
-                            !calls.has_block
-                                && calls
-                                    .positional_arities
-                                    .iter()
-                                    .all(|call_arity| *call_arity == arity)
-                        });
-                    let fixed = (!calls.has_block && !calls.keywords && super::operator_forwarder("", method.as_str()).is_none() && calls.positional_arities.len() == 1)
-                        .then(|| calls.positional_arities.iter().copied().next())
-                        .flatten();
-                    if block_only {
-                        block = true;
-                    } else if let Some(n) = fixed {
-                        arity = n;
-                    } else if !forwardable_operator {
-                        return None;
-                    }
+            // Not the declaring class's call sites: a class method called only from outside would read as zero-arg.
+            let class_shape = matches!(declaration.target.as_str(), "class" | "self.class")
+                .then(|| self.class_shapes.and_then(|shapes| shapes.get(method.as_str())))
+                .flatten();
+            let Some((block, arity)) = (match class_shape {
+                // Not the class method's own arity for an operator or a setter: their forwarder's signature is fixed.
+                Some(shape) if super::operator_forwarder("", method.as_str()).is_some() || method.as_str().ends_with('=') => {
+                    (*shape == Some(synthesized_arity(method.as_str()))).then_some((false, 0))
                 }
-            }
+                Some(shape) => shape.map(|arity| (false, arity)),
+                None => self.call_shape(&name, method.as_str()),
+            }) else { return None };
             entries.push(Delegation {
                 method: method.clone(),
                 target: declaration.target.clone(),
@@ -207,6 +252,7 @@ impl<'a> DelegateEligibility<'a> {
                 declaration_span: call.span,
                 // Not the body's `private` in effect: Rails defines the forwarders through `module_eval`, which starts public.
                 visibility: if declaration.private == Some(true) { MethodVisibility::Private } else { MethodVisibility::Public },
+                base_visibility: if declaration.private == Some(true) { MethodVisibility::Private } else { MethodVisibility::Public },
                 allow_nil: declaration.allow_nil,
                 block,
                 arity,
@@ -235,7 +281,79 @@ pub(super) fn take_delegate_decls_from_calls(
     eligibility: &mut DelegateEligibility<'_>,
 ) -> Vec<Delegation> {
     let mut out: Vec<Delegation> = Vec::new();
+    // The visibility a body-level `private :x` / `protected :x` / `public :x` marker of these calls gives a name, with
+    // where it stands: an `alias_method` forwarder above it takes it, as Ruby's marker changes the alias.
+    let markers: Vec<(String, MethodVisibility, u32)> = unknown_calls
+        .iter()
+        .filter_map(|call| match &*call.node {
+            ExprNode::Send { recv: None, method, args, block: None, .. } => {
+                let visibility = match method.as_str() {
+                    "private" => MethodVisibility::Private,
+                    "protected" => MethodVisibility::Protected,
+                    "public" => MethodVisibility::Public,
+                    _ => return None,
+                };
+                Some(args.iter().filter_map(move |arg| match &*arg.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => Some((value.as_str().to_string(), visibility, call.span.start)),
+                    ExprNode::Lit { value: Literal::Str { value } } => Some((value.clone(), visibility, call.span.start)),
+                    _ => None,
+                }))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
     unknown_calls.retain(|call| {
+        // `alias find_each each` after `delegate :each, to: :records`: Ruby's alias copies the forwarder in force at
+        // its line (`library_class` keeps such an alias as this `alias_method`), so the alias forwards too.
+        if let Some((to, from)) = alias_of_forwarder(call) {
+            let Some(source) = out.iter().find(|d| d.name == from.as_str()) else { return true };
+            // Not a name no `def` can spell (`alias_method :"foo-bar", :size`): the synthesized source would not parse,
+            // and every forwarder of the class would go with it.
+            if !valid_delegate_method(to.as_str()) {
+                return true;
+            }
+            // Not over a definition of the name above it (`library_class` refuses that alias, whose marker lands on
+            // the definition), nor where a `def` after the `delegate` replaced the forwarder (the alias copies it).
+            if eligibility.defines_before(to.as_str(), call.span)
+                || eligibility.defines_between(from.as_str(), source.declaration_span, call.span)
+            {
+                return true;
+            }
+            // In source order, as Ruby applies them: the source's visibility as it stands at this line, then the
+            // markers on the alias's own name below it.
+            let marked = |name: &str, after: u32, before: u32| {
+                markers
+                    .iter()
+                    .filter(|(n, _, at)| n == name && *at > after && *at < before)
+                    .map(|(_, visibility, _)| *visibility)
+                    .last()
+            };
+            let source_now = marked(from.as_str(), source.declaration_span.start, call.span.start).unwrap_or(source.base_visibility);
+            let visibility = marked(to.as_str(), call.span.start, u32::MAX).unwrap_or(source_now);
+            // Not the source's call shape where the alias is called itself: its own calls decide its parameters.
+            let shape = if eligibility.called_with_args.contains_key(to.as_str()) {
+                eligibility.call_shape(to.as_str(), source.method.as_str())
+            } else {
+                Some((source.block, source.arity))
+            };
+            let Some((block, arity)) = shape else { return true };
+            let aliased = Delegation {
+                method: source.method.clone(),
+                target: source.target.clone(),
+                name: to.as_str().to_string(),
+                file: source.file.clone(),
+                declaration_span: call.span,
+                visibility,
+                base_visibility: source_now,
+                allow_nil: source.allow_nil,
+                block,
+                arity,
+            };
+            out.retain(|d| d.name != aliased.name);
+            out.push(aliased);
+            return false;
+        }
         let Some(parsed) = parse_declaration(call) else {
             return true;
         };
@@ -281,6 +399,24 @@ pub(super) fn take_delegate_decls_from_calls(
         false
     });
     out
+}
+
+/// `alias_method :to, :from` of two literal symbols: `(to, from)`.
+fn alias_of_forwarder(call: &Expr) -> Option<(Symbol, Symbol)> {
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { return None };
+    let sym = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+        _ => None,
+    };
+    match args.as_slice() {
+        [to, from] if method.as_str() == "alias_method" => Some((sym(to)?, sym(from)?)),
+        _ => None,
+    }
+}
+
+/// Whether `call` is a `delegate` whose forwarders include one named `name`.
+pub(crate) fn declares_forwarder(call: &Expr, name: &str) -> bool {
+    parse_declaration(call).is_some_and(|d| d.names.iter().any(|m| generated_name(m.as_str(), &d.prefix, d.target.as_str()) == name))
 }
 
 pub(super) fn declares_query_override(call: &Expr) -> bool {

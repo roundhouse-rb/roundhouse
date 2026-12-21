@@ -153,7 +153,7 @@ fn a_controller_formal_without_a_slot_is_refused_rather_than_dropped() {
     for (def, message) in [
         ("def pick(first, *rest, last)", "required parameters after a positional rest on a controller method"),
         ("def pick(*)\n    Array(*)", "anonymous positional rest is not retained"),
-        ("def pick((a, b))", "destructured positional parameters are not retained"),
+        ("def pick(**nil)", "the no-keywords constraint is not retained"),
     ] {
         let controller = format!(
             "class GaugesController < ApplicationController\n  def index\n    @out = pick(:a, :b, :c)\n  end\n\n  private\n\n  {def}\n    \"picked\"\n  end\nend\n"

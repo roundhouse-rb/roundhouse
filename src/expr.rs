@@ -418,17 +418,24 @@ pub struct ExprCold {
     /// this is that same parse, so a hoist does not read the source again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_def: Option<crate::dialect::MethodDef>,
+    /// The source wrote this call's last argument as `**value`, set where
+    /// `lower::forwarding` erases the splat of a callee it can't resolve.
+    /// `ERASED_KEYWORD_SPLAT` says so on the argument, which a later pass
+    /// may replace (`**coins.presence`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keyword_splat: bool,
 }
 
 static EMPTY_COLD: ExprCold = ExprCold {
     diagnostic: None,
     hint: None,
     nested_def: None,
+    keyword_splat: false,
 };
 
 impl ExprCold {
     fn is_empty(&self) -> bool {
-        self.diagnostic.is_none() && self.hint.is_none() && self.nested_def.is_none()
+        self.diagnostic.is_none() && self.hint.is_none() && self.nested_def.is_none() && !self.keyword_splat
     }
 
     /// Apply `f` to the annotations in `slot` (an [`Expr::cold`] field),
@@ -871,6 +878,8 @@ pub enum ExprNode {
     /// class's method, not the current one.
     Super {
         args: Option<Vec<Expr>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<Expr>,
     },
     /// `next` inside an iterator block. `value` is `None` for bare
     /// `next`, `Some(expr)` for `next val`. Divergent control flow
@@ -1202,11 +1211,14 @@ impl ExprNode {
                 f(fallback);
             }
             ExprNode::Return { value } => f(value),
-            ExprNode::Super { args } => {
+            ExprNode::Super { args, block } => {
                 if let Some(args) = args {
                     for a in args {
                         f(a);
                     }
+                }
+                if let Some(b) = block {
+                    f(b);
                 }
             }
             ExprNode::Next { value } | ExprNode::Break { value } => {
@@ -1419,11 +1431,14 @@ impl ExprNode {
                 f(fallback);
             }
             ExprNode::Return { value } => f(value),
-            ExprNode::Super { args } => {
+            ExprNode::Super { args, block } => {
                 if let Some(args) = args {
                     for a in args {
                         f(a);
                     }
+                }
+                if let Some(b) = block {
+                    f(b);
                 }
             }
             ExprNode::Next { value } | ExprNode::Break { value } => {

@@ -205,16 +205,34 @@ module ActiveJob
     held
   end
 
+  # When each held payload is scheduled for (0.0 for at once), beside it.
+  def self.__held_at_until_commit
+    held = Thread.current[:aj_held_at_until_commit]
+    if held.nil?
+      held = [0.0]
+      held.clear
+      Thread.current[:aj_held_at_until_commit] = held
+    end
+    held
+  end
+
   def self.in_transaction
     Thread.current[:aj_in_transaction] == true
   end
 
   def self.enqueue_payload_after_commit_on(queue, json)
+    enqueue_payload_after_commit_at_on(0.0, queue, json)
+  end
+
+  # Held to the COMMIT like the rest, then scheduled: Rails enqueues a
+  # `wait_until:` job after commit with its time.
+  def self.enqueue_payload_after_commit_at_on(at, queue, json)
     if in_transaction
+      __held_at_until_commit << at
       __held_queues_until_commit << queue
       __held_until_commit << json
     else
-      enqueue_payload_on(queue, json)
+      enqueue_payload_at_on(at, queue, json)
     end
     nil
   end
@@ -228,8 +246,10 @@ module ActiveJob
     Thread.current[:aj_in_transaction] = false
     held = __held_until_commit
     queues = __held_queues_until_commit
+    ats = __held_at_until_commit
     while held.length > 0
-      enqueue_payload_on(queues.shift.to_s, held.shift.to_s)
+      at = ats.length > 0 ? ats.shift.to_f : 0.0
+      enqueue_payload_at_on(at, queues.shift.to_s, held.shift.to_s)
     end
     SidekiqPush.flush_held
   end
@@ -238,6 +258,7 @@ module ActiveJob
     Thread.current[:aj_in_transaction] = false
     __held_until_commit.clear
     __held_queues_until_commit.clear
+    __held_at_until_commit.clear
     SidekiqPush.drop_held
   end
 

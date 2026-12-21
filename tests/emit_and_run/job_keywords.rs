@@ -114,6 +114,16 @@ fn a_keyword_job_round_trips_through_the_drain() {
     assert!(job.contains("JobRegistry.payload_gadget_job(article, count, label)"), "{job}");
 }
 
+/// A keyword default that is an Array or Hash of literals gets its wrapper (`support/job_literal_defaults_app.rs`).
+#[test]
+fn a_keyword_default_of_literals_gets_a_wrapper() {
+    let run = super::job_literal_defaults_app::app().run_ruby(super::job_literal_defaults_app::SCRIPT);
+    run.assert_passes();
+    for line in super::job_literal_defaults_app::LINES {
+        assert!(run.stdout.contains(line), "missing `{line}`:\n{}", run.stdout);
+    }
+}
+
 const SIDEKIQ: &str = "  config.active_job.queue_adapter = :sidekiq\n";
 /// The Redis an app on `:sidekiq` must name.
 const REDIS_CLIENT: &str =

@@ -8,11 +8,10 @@ use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 use crate::ty::Ty;
 
-pub(crate) fn rewrite_node(expr: &mut Expr) {
-    // Crystal prints these names literally. The rewrite used to live in
-    // `emit/crystal/expr.rs`. `time_current` calls the same function on
-    // the node it just built (`Time.current`, `to_fs(:iso8601)`).
-    ground_crystal_time_bridge(expr);
+/// `Time.find_zone(name)` → `ActiveSupport::TimeZone.lookup(name)`, the
+/// runtime port's zone-or-nil. Test bodies take this one rewrite too
+/// (`fused::rewrite_test_node`): a test reads a zone as the app does.
+pub(crate) fn rewrite_find_zone(expr: &mut Expr) -> bool {
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node {
         let time_class = matches!(&*r.node, ExprNode::Const { path }
             if path.last().is_some_and(|s| s.as_str() == "Time")
@@ -22,8 +21,19 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
                 path: vec![Symbol::from("ActiveSupport"), Symbol::from("TimeZone")],
             });
             *method = Symbol::from("lookup");
-            return;
+            return true;
         }
+    }
+    false
+}
+
+pub(crate) fn rewrite_node(expr: &mut Expr) {
+    // Crystal prints these names literally. The rewrite used to live in
+    // `emit/crystal/expr.rs`. `time_current` calls the same function on
+    // the node it just built (`Time.current`, `to_fs(:iso8601)`).
+    ground_crystal_time_bridge(expr);
+    if rewrite_find_zone(expr) {
+        return;
     }
     // Not `TimeZone[name]`: a class-side index is an operator on the strict targets; the runtime port answers it as `lookup`.
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node {
@@ -114,6 +124,14 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         && let Some(usec) = change_usec_arg(args)
     {
         *expr.node = active_support_call("change_time_usec", vec![r.clone(), usec]);
+        expr.ty = Some(Ty::Time);
+        return;
+    }
+    if method.as_str() == "change"
+        && matches!(r.ty, Some(Ty::Time))
+        && let Some(parts) = change_time_args(args)
+    {
+        *expr.node = active_support_call("change_time", std::iter::once(r.clone()).chain(parts).collect());
         expr.ty = Some(Ty::Time);
         return;
     }
@@ -473,6 +491,50 @@ fn change_usec_arg(args: &[Expr]) -> Option<Expr> {
     }
 }
 
+/// `change(...)`'s options as `ActiveSupport.change_time`'s positional
+/// arguments (year, month, day, hour, min, sec, usec, nsec), nil for an
+/// option not given. Only a literal options Hash of those keys with
+/// Integer values: `:offset` / `:zone` and a computed Hash keep the call.
+fn change_time_args(args: &[Expr]) -> Option<Vec<Expr>> {
+    const KEYS: [&str; 8] = ["year", "month", "day", "hour", "min", "sec", "usec", "nsec"];
+    let [options] = args else { return None };
+    let ExprNode::Hash { entries, .. } = &*options.node else { return None };
+    if entries.is_empty() {
+        return None;
+    }
+    let mut out: Vec<Option<Expr>> = vec![None; KEYS.len()];
+    // The positional call evaluates the values in slot order. When that is
+    // not the order written, only values whose reading has no effect may
+    // move (`change(sec: shift, min: shift)` must shift for `sec` first).
+    let mut in_order = true;
+    let mut last_slot = 0;
+    for (key, value) in entries {
+        let ExprNode::Lit { value: Literal::Sym { value: name } } = &*key.node else { return None };
+        let slot = KEYS.iter().position(|k| *k == name.as_str())?;
+        if !matches!(value.ty, Some(Ty::Int)) || out[slot].is_some() {
+            return None;
+        }
+        in_order &= slot >= last_slot;
+        last_slot = slot;
+        out[slot] = Some(value.clone());
+    }
+    let effect_free = |e: &Expr| matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. });
+    if !in_order && !entries.iter().all(|(_, value)| effect_free(value)) {
+        return None;
+    }
+    Some(
+        out.into_iter()
+            .map(|v| {
+                v.unwrap_or_else(|| {
+                    let mut nil = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
+                    nil.ty = Some(Ty::Nil);
+                    nil
+                })
+            })
+            .collect(),
+    )
+}
+
 fn active_support_call(method: &str, args: Vec<Expr>) -> ExprNode {
     let mut recv = Expr::new(
         Span::synthetic(),
@@ -584,7 +646,8 @@ fn is_date_const(e: &Expr) -> bool {
         && path.iter().rev().skip(1).all(|s| s.as_str().is_empty()))
 }
 
-/// Every `tz.tzinfo` and `Time.zone.tzinfo` the app makes, in its views,
+/// Every `tz.tzinfo`, `Time.zone.tzinfo` and zone lookup by name
+/// (`Time.find_zone(…)`, `ActiveSupport::TimeZone[…]`) the app makes, in its views,
 /// controllers, models and library classes. `ActiveSupport::TimeZone`
 /// and `TimeZoneInfo` are ruby-family runtime classes, so
 /// `project::report_tzinfo_reads` refuses these on the other targets.
@@ -597,6 +660,10 @@ pub(crate) fn tzinfo_reads(app: &App) -> Vec<Span> {
                     // A lookup's zone-or-nil too (`Time.find_zone(…)`).
                     || matches!(r.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveSupport::TimeZone")))
                 // `Time.zone.tzinfo` as this pass grounds it, which keeps the call's span.
+                // A zone looked up by name (`Time.find_zone(…)`, `TimeZone[…]`, as this pass grounds them).
+                || (matches!(method.as_str(), "lookup" | "find_zone" | "[]")
+                    && args.len() == 1
+                    && (is_time_zone_class(r) || (method.as_str() == "find_zone" && is_root_time_const(r))))
                 || (method.as_str() == "current_tzinfo"
                     && args.is_empty()
                     && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport")))
@@ -675,4 +742,47 @@ fn is_int_value(e: &Expr) -> bool {
         Some(t) => is_int(t),
         None => false,
     }
+}
+
+/// A method `ActiveSupport::TimeZone` answers and nil does not: a call
+/// of one on a lookup by name dispatches on the zone, or raises
+/// NoMethodError on nil. `to_s` is nil's too, so it reads the lookup as
+/// the zone-or-nil it is.
+pub(crate) fn zone_only_method(method: &str) -> bool {
+    matches!(method, "name" | "utc_offset" | "formatted_offset" | "now" | "iso8601" | "tzinfo")
+}
+
+/// `Time.find_zone("<name>")` (or the `TimeZone.lookup` this pass
+/// grounds it to) with a String literal that Rails' MAPPING names, or the
+/// IANA identifier it maps one to. Only such a lookup that is called on
+/// directly with a `zone_only_method` is typed as a zone: elsewhere it
+/// stays the zone-or-nil it is in Rails, which answers nil where the
+/// host has no zone file for the name.
+pub(crate) fn literal_zone_lookup(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+        if ((method.as_str() == "find_zone" && is_root_time_const(r))
+            || (method.as_str() == "lookup" && is_time_zone_class(r)))
+            && matches!(args.as_slice(), [name] if matches!(&*name.node,
+                ExprNode::Lit { value: Literal::Str { value } } if rails_zone_name(value))))
+}
+
+/// A name Rails' `ActiveSupport::TimeZone::MAPPING` lists, or the IANA
+/// identifier it maps one to. Read from the runtime's own table
+/// (`ZONE_NAMES` in runtime/ruby/active_support_ext.rb), so the two
+/// cannot drift.
+pub(crate) fn rails_zone_name(name: &str) -> bool {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            let src = include_str!("../../runtime/ruby/active_support_ext.rb");
+            let start = src.find("ZONE_NAMES = {").expect("ZONE_NAMES table");
+            let end = start + src[start..].find("}.freeze").expect("end of ZONE_NAMES");
+            src[start..end]
+                .lines()
+                .filter_map(|line| line.trim().strip_suffix(',').unwrap_or(line.trim()).split_once(" => "))
+                .flat_map(|(k, v)| [k, v])
+                .map(|q| q.trim().trim_matches('"').to_string())
+                .collect()
+        })
+        .contains(name)
 }

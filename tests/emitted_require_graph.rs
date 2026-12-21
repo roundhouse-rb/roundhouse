@@ -257,6 +257,7 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
     raise ActionController::ParameterMissing.new("page") if params[:page] == "2"
     raise ActionController::BadRequest.new("bad page") if params[:page] == "3"
     raise ActionController::InvalidAuthenticityToken if params[:page] == "4"
+    raise ActionController::InvalidCrossOriginRequest if params[:page] == "5"
     head :ok
   end
 
@@ -276,8 +277,13 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveRecord::ConnectionFailed, ActiveRecord::ConnectionTimeoutError,
      ActiveRecord::NoDatabaseError,
      ActiveRecord::StaleObjectError,
+     ActiveRecord::Encryption,
+     ActiveRecord::Encryption::Config,
+     ActiveRecord::Encryption::Errors::Base,
      ActiveRecord::Encryption::Errors::Decryption,
      ActiveRecord::Encryption::Errors::Configuration,
+     ActiveRecord::Encryption::Errors::EncryptedContentIntegrity,
+     ActiveRecord::Encryption::Errors::KeyProvider,
      ActiveRecord::Associations::Preloader,
      ActiveRecord::Type::String, ActiveRecord::Type::Integer, ActiveRecord::Type::Value,
      ActiveSupport::IsolatedExecutionState, ActiveSupport::Notifications,

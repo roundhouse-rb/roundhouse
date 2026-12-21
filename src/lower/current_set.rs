@@ -63,16 +63,40 @@ use crate::span::Span;
 use std::collections::BTreeSet;
 
 pub fn apply_current_set_lowering(app: &mut App) -> Vec<Diagnostic> {
+    let custom_set: BTreeSet<String> = app
+        .library_classes
+        .iter()
+        .filter(|lc| {
+            lc.methods.iter().any(|m| {
+                m.receiver == crate::dialect::MethodReceiver::Class
+                    && m.name.as_str() == "set"
+                    && !m.name_span.is_synthetic()
+            })
+        })
+        .map(|lc| lc.name.0.as_str().to_string())
+        .collect();
     let classes: BTreeSet<String> = app
         .current_attribute_classes
         .iter()
         .map(|c| c.0.as_str().to_string())
+        .filter(|name| !custom_set.contains(name))
         .collect();
     if classes.is_empty() {
         return Vec::new();
     }
     let mut diags = Vec::new();
     let mut sites = 0;
+    // The class's own methods write `set(a: 1) { … }` bare: on the
+    // instance it is the same `with`.
+    for lc in app.library_classes.iter_mut().filter(|lc| classes.contains(lc.name.0.as_str())) {
+        let name = lc.name.0.as_str().to_string();
+        if lc.methods.iter().any(|m| m.name.as_str() == "set") {
+            continue;
+        }
+        for method in &mut lc.methods {
+            name_own_set(&mut method.body, &name);
+        }
+    }
     super::for_each_hook_body(app, &mut |e| rewrite(e, &classes, &mut sites, &mut diags));
     for view in &mut app.views {
         rewrite(&mut view.body, &classes, &mut sites, &mut diags);
@@ -99,24 +123,48 @@ fn rewrite(e: &mut Expr, classes: &BTreeSet<String>, sites: &mut usize, diags: &
         return;
     }
     let ExprNode::Const { path } = &*recv.node else { return };
-    let class = path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::");
+    let was_rooted = path.first().is_some_and(|p| p.as_str().is_empty());
+    // Prefer the analyzer-resolved class id so lexically scoped names
+    // (`Current.set(...)` inside `module Vportal`) and rooted constants
+    // (`::Vportal::Current.set(...)`) both resolve to the registered class.
+    let class = match &recv.ty {
+        Some(crate::ty::Ty::Class { id, .. }) if classes.contains(id.0.as_str()) => {
+            id.0.as_str().to_string()
+        }
+        _ => path
+            .iter()
+            .map(|p| p.as_str())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("::"),
+    };
     if !classes.contains(&class) {
         return;
     }
+    let rooted = was_rooted || class.contains("::");
     let Some(body) = block else {
         report(span, &class, "it takes no block, so there is no scope to restore after", diags);
         return;
     };
-    if !matches!(&*body.node, ExprNode::Lambda { .. }) {
-        report(span, &class, "its block is passed as a value (`&blk`, `&method(:m)`), not written at the call", diags);
-        return;
-    }
     let Some(pairs) = keyword_pairs(args) else {
         report(span, &class, "its argument is not a literal keyword hash", diags);
         return;
     };
-    *e = expand(span, &class, &pairs, body, *sites);
+    let class_ref = if rooted { format!("::{class}") } else { class };
+    *e = expand(span, &class_ref, &pairs, body, *sites);
     *sites += 1;
+}
+
+/// `set(…) { … }` with no receiver, as `Current.set(…) { … }`.
+fn name_own_set(e: &mut Expr, class: &str) {
+    e.node.for_each_child_mut(&mut |c| name_own_set(c, class));
+    let span = e.span;
+    if let ExprNode::Send { recv, method, block: Some(_), .. } = &mut *e.node
+        && method.as_str() == "set"
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    {
+        *recv = Some(const_path(span, class));
+    }
 }
 
 /// `[(attribute, value)]` from the single trailing keyword hash.
@@ -156,6 +204,13 @@ fn expand(span: Span, class: &str, pairs: &[(String, Expr)], body: &Expr, site: 
             values.push((name.clone(), local_read(span, arg)));
         }
     }
+    let block_expr = if matches!(&*body.node, ExprNode::Lambda { .. } | ExprNode::Var { .. }) {
+        body.clone()
+    } else {
+        let blk = Symbol::from(format!("__current_set{level}_blk"));
+        stmts.push(assign_local(span, blk.clone(), body.clone()));
+        local_read(span, blk)
+    };
     // Then Rails' `Object#with`: per attribute in order, save it and
     // assign it, so each save reads after the writes before it; on the
     // way out, restore the attributes saved so far, in order. The count
@@ -197,7 +252,7 @@ fn expand(span: Span, class: &str, pairs: &[(String, Expr)], body: &Expr, site: 
     if values.len() > 1 {
         stmts.push(assign_local(span, count, int(span, 1)));
     }
-    setup.push(run_block(span, class, body));
+    setup.push(run_block(span, class, &block_expr));
     stmts.push(Expr::new(
         span,
         ExprNode::BeginRescue {
@@ -226,10 +281,14 @@ fn int(span: Span, value: i64) -> Expr {
 /// as Rails' `set` does and keeps the block's own `next`, `break` and
 /// parameters.
 fn run_block(span: Span, class: &str, block: &Expr) -> Expr {
-    let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*block.node else {
-        return block.clone();
-    };
-    if params.is_empty() && rest_param.is_none() && extra_params.is_empty() && block_param.is_none() && !jumps_out(body) && !binds_local(body) {
+    if let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*block.node
+        && params.is_empty()
+        && rest_param.is_none()
+        && extra_params.is_empty()
+        && block_param.is_none()
+        && !jumps_out(body)
+        && !binds_local(body)
+    {
         return body.clone();
     }
     let instance = Expr::new(
@@ -345,7 +404,14 @@ fn local_read(span: Span, name: Symbol) -> Expr {
 }
 
 fn const_path(span: Span, class: &str) -> Expr {
-    Expr::new(span, ExprNode::Const { path: class.split("::").map(Symbol::from).collect() })
+    let path = if let Some(rest) = class.strip_prefix("::") {
+        std::iter::once(Symbol::from(""))
+            .chain(rest.split("::").map(Symbol::from))
+            .collect()
+    } else {
+        class.split("::").map(Symbol::from).collect()
+    };
+    Expr::new(span, ExprNode::Const { path })
 }
 
 fn report(span: Span, class: &str, why: &str, diags: &mut Vec<Diagnostic>) {
@@ -463,14 +529,26 @@ mod tests {
         assert!(out.contains("__current_set1_arg0_user = a") && out.contains("__current_set_arg0_user = b"), "{out}");
     }
 
-    /// A block passed as a value has no body to run in place: the call
-    /// is reported and left as written.
+    /// A block passed as a value (`&blk`, `&build_handler`) runs through
+    /// `Current.instance.then(&...)` inside the save/restore `ensure`, evaluating
+    /// any non-variable block expression before mutating `Current`.
     #[test]
-    fn a_block_passed_as_a_value_is_reported_and_left() {
-        let mut app = app_with("Current.set(request: \"r\", &handler)");
+    fn a_block_passed_as_a_value_runs_through_then() {
+        let mut app = app_with("blk = ->(c) { c.request }\n    Current.set(request: \"r\", &blk)");
         let diags = apply_current_set_lowering(&mut app);
-        assert_eq!(diags.len(), 1, "{diags:?}");
-        assert!(lowered(&app).contains("Current.set"), "{}", lowered(&app));
+        assert!(diags.is_empty(), "{diags:?}");
+        let out = lowered(&app);
+        assert!(!out.contains("Current.set"), "{out}");
+        assert!(out.contains("Current.instance.then(&blk)"), "{out}");
+
+        let mut app2 = app_with("Current.set(request: \"r\", &build_handler)");
+        let diags2 = apply_current_set_lowering(&mut app2);
+        assert!(diags2.is_empty(), "{diags2:?}");
+        let out2 = lowered(&app2);
+        let blk_at = out2.find("__current_set_blk = build_handler").expect(&out2);
+        let save_at = out2.find("__current_set_was0_request = Current.request").expect(&out2);
+        assert!(blk_at < save_at, "{out2}");
+        assert!(out2.contains("Current.instance.then(&__current_set_blk)"), "{out2}");
     }
 
     /// The same attribute named twice keeps two locals of its own.
@@ -540,5 +618,39 @@ mod tests {
         let diags = apply_current_set_lowering(&mut app);
         assert!(diags.is_empty(), "{diags:?}");
         assert!(lowered(&app).contains("Cache.set"), "{}", lowered(&app));
+    }
+
+    #[test]
+    fn rooted_namespaced_current_class_lowers() {
+        let src = "class T < ActiveSupport::TestCase\n  test \"t\" do\n    ::Vportal::Current.set(tenant: \"acme\") { work }\n  end\nend\n";
+        let mut app = App::new();
+        app.current_attribute_classes.push(ClassId(Symbol::from("Vportal::Current")));
+        app.test_modules
+            .extend(crate::ingest::test::ingest_test_files(src.as_bytes(), "t.rb").expect("ingest"));
+        let diags = apply_current_set_lowering(&mut app);
+        assert!(diags.is_empty(), "{diags:?}");
+        let out = lowered(&app);
+        assert!(out.contains("__current_set_was0_tenant = ::Vportal::Current.tenant"), "{out}");
+        assert!(out.contains("::Vportal::Current.tenant = \"acme\""), "{out}");
+    }
+
+    #[test]
+    fn custom_set_on_current_attributes_is_preserved() {
+        let src = "class T < ActiveSupport::TestCase\n  test \"t\" do\n    ::Vportal::Current.set(tenant: \"acme\") { work }\n  end\nend\n";
+        let mut app = App::new();
+        app.current_attribute_classes.push(ClassId(Symbol::from("Vportal::Current")));
+        app.library_classes.extend(
+            crate::ingest::library_class::ingest_library_classes(
+                b"module Vportal\n  class Current < ActiveSupport::CurrentAttributes\n    def self.set(tenant:)\n      yield\n    end\n  end\nend\n",
+                "current.rb",
+            )
+            .expect("ingest current"),
+        );
+        app.test_modules
+            .extend(crate::ingest::test::ingest_test_files(src.as_bytes(), "t.rb").expect("ingest"));
+        let diags = apply_current_set_lowering(&mut app);
+        assert!(diags.is_empty(), "{diags:?}");
+        let out = lowered(&app);
+        assert!(out.contains("::Vportal::Current.set(tenant: \"acme\")"), "{out}");
     }
 }

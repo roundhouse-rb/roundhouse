@@ -71,6 +71,7 @@ fn render(e: &Expr) -> String {
         ExprNode::Ivar { name } => format!("@{}", name.as_str()),
         ExprNode::Var { name, .. } => name.as_str().to_string(),
         ExprNode::SelfRef => "self".to_string(),
+        ExprNode::Const { path } => path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"),
         other => format!("{other:?}"),
     }
 }
@@ -242,14 +243,13 @@ fn an_app_definition_overrides_a_builtin_of_the_same_name() {
 /// asked for a format — "we do not know this format" is not the same
 /// fact as "Rails does not know it".
 ///
-/// `:rfc822` is Rails' own, and still declines: its lambda interpolates
-/// `formatted_offset(false)` into the format string, so it is a
-/// rendering to measure rather than a table lookup.
+/// `:long_ordinal` is Rails' own, and still declines: its lambda
+/// interpolates an ordinalized day into the format string.
 #[test]
 fn an_unknown_format_declines_rather_than_falling_back_to_to_s() {
     assert_eq!(
-        stamp("created_at.to_fs(:rfc822)", vec![]),
-        "created_at.to_fs(:rfc822)"
+        stamp("created_at.to_fs(:long_ordinal)", vec![]),
+        "created_at.to_fs(:long_ordinal)"
     );
     assert_eq!(
         stamp("created_at.to_fs(:nope)", vec![]),
@@ -257,10 +257,187 @@ fn an_unknown_format_declines_rather_than_falling_back_to_to_s() {
     );
 }
 
-/// Bare `to_fs` IS `to_s`, which every target answers — nothing to do.
+/// `:rfc822` is a lambda in Rails whose interpolated
+/// `formatted_offset(false)` is what `%z` writes: ActiveSupport 8.1.4.1
+/// gives `"Thu, 01 Jan 1970 00:00:00 +0000"` for `Time.at(0).utc`, the
+/// format `rfc822` itself lowers to (#2709).
 #[test]
-fn the_no_argument_form_is_left_alone() {
-    assert_eq!(stamp("created_at.to_fs", vec![]), "created_at.to_fs");
+fn the_rfc822_format_is_the_strftime_rfc822_lowers_to() {
+    assert_eq!(
+        stamp("created_at.to_fs(:rfc822)", vec![]),
+        "created_at.strftime(\"%a, %d %b %Y %H:%M:%S %z\")"
+    );
+}
+
+/// A bare `to_fs` is `to_fs(:default)`, and with no `:default` of the
+/// app's that is `to_s`, as ActiveSupport answers (#2709).
+#[test]
+fn the_no_argument_form_and_the_default_format_are_to_s() {
+    assert_eq!(stamp("created_at.to_fs", vec![("db/schema.rb", STAMPED)]), "created_at.to_s");
+    assert_eq!(stamp("created_at.to_fs(:default)", vec![("db/schema.rb", STAMPED)]), "created_at.to_s");
+}
+
+/// A `things` table whose `created_at` is a datetime that is never nil.
+const STAMPED: &str = "\
+ActiveRecord::Schema[7.1].define(version: 1) do
+  create_table \"things\", force: :cascade do |t|
+    t.datetime \"created_at\", null: false
+  end
+end
+";
+
+/// An app's `:default` registration is what a bare `to_fs` answers:
+/// with `Time::DATE_FORMATS[:default] = "%Y"`, ActiveSupport 8.1.4.1
+/// gives `"1970"` for `Time.at(0).utc.to_fs` (#2709).
+#[test]
+fn the_no_argument_form_reads_the_apps_default_format() {
+    assert_eq!(
+        stamp(
+            "created_at.to_fs",
+            vec![("db/schema.rb", STAMPED), ("config/initializers/time_formats.rb", "Time::DATE_FORMATS[:default] = \"%Y\"\n")]
+        ),
+        "created_at.strftime(\"%Y\")"
+    );
+}
+
+/// A Date's bare `to_fs` is its `to_s` too: `Date::DATE_FORMATS` has no
+/// `:default`, and ActiveSupport 8.1.4.1 gives `"2026-01-02"` for
+/// `Date.new(2026, 1, 2).to_fs` (#2709).
+#[test]
+fn a_dates_no_argument_form_is_to_s() {
+    let schema = "\
+ActiveRecord::Schema[7.1].define(version: 1) do
+  create_table \"things\", force: :cascade do |t|
+    t.date \"due_on\", null: false
+  end
+end
+";
+    assert_eq!(stamp("due_on.to_fs", vec![("db/schema.rb", schema)]), "due_on.to_s");
+}
+
+/// `Date::DATE_FORMATS` is a registry of its own: an initializer's
+/// `Time::DATE_FORMATS[:default] = "%Y"` leaves a Date's bare `to_fs` its
+/// `to_s` (ActiveSupport 8.1.4.1: `"2026-01-02"`, not `"2026"`).
+#[test]
+fn a_time_registration_leaves_a_dates_default_alone() {
+    let schema = "\
+ActiveRecord::Schema[7.1].define(version: 1) do
+  create_table \"things\", force: :cascade do |t|
+    t.date \"due_on\", null: false
+  end
+end
+";
+    assert_eq!(
+        stamp(
+            "due_on.to_fs",
+            vec![
+                ("db/schema.rb", schema),
+                ("config/initializers/time_formats.rb", "Time::DATE_FORMATS[:default] = \"%Y\"\n"),
+            ]
+        ),
+        "due_on.to_s"
+    );
+}
+
+/// A nullable datetime column may read nil, and `nil.to_fs` raises
+/// (ActiveSupport 8.1.4.1: NoMethodError for both spellings), where
+/// `nil.to_s` answers `""`. Neither form becomes `to_s`.
+#[test]
+fn a_nilable_times_default_is_not_to_s() {
+    let schema = "\
+ActiveRecord::Schema[7.1].define(version: 1) do
+  create_table \"things\", force: :cascade do |t|
+    t.datetime \"ends_at\"
+  end
+end
+";
+    for call in ["ends_at.to_fs", "ends_at.to_fs(:default)", "ends_at.to_formatted_s"] {
+        assert_eq!(stamp(call, vec![("db/schema.rb", schema)]), call);
+    }
+}
+
+/// Fixture ERB is never analyzed, so an untyped receiver not spelled as
+/// a time may have a `to_fs` of its own, and its bare call stays.
+#[test]
+fn an_untyped_fixture_receivers_bare_to_fs_is_left_alone() {
+    let schema = "\
+ActiveRecord::Schema[7.1].define(version: 1) do
+  create_table \"things\", force: :cascade do |t|
+    t.string \"a\"
+    t.string \"b\"
+  end
+end
+";
+    let fixture = "\
+one:
+  a: <%= Badge.new.to_fs %>
+  b: <%= Badge.new.to_formatted_s %>
+";
+    let badge = "class Badge\n  def to_fs\n    \"badge\"\n  end\n  alias to_formatted_s to_fs\nend\n";
+    let app = app_with("1", vec![("db/schema.rb", schema), ("test/fixtures/things.yml", fixture), ("app/models/badge.rb", badge)]);
+    let things = app.fixtures.iter().find(|f| f.name.as_str() == "things").expect("things fixture");
+    let one = &things.records[&roundhouse::ident::Symbol::from("one")];
+    for (column, method) in [("a", "to_fs"), ("b", "to_formatted_s")] {
+        let roundhouse::dialect::FixtureValue::Ruby(e) = &one[&roundhouse::ident::Symbol::from(column)] else {
+            panic!("{column} is not ERB")
+        };
+        assert_eq!(render(e), format!("Badge.new.{method}"));
+    }
+}
+
+/// A bare `to_fs` on `self`, or on a value of another type, is that
+/// class's own `to_fs`, not a time's.
+#[test]
+fn a_bare_to_fs_on_self_or_another_type_is_left_alone() {
+    assert_eq!(stamp("self.to_fs", vec![]), "self.to_fs");
+    assert_eq!(stamp("self.to_formatted_s", vec![]), "self.to_formatted_s");
+    assert_eq!(stamp("Thing.new.to_fs", vec![]), "Thing.new.to_fs");
+}
+
+/// `Date::DATE_FORMATS[:default] = "%Y"` is the Date's own table, which
+/// a Date's `to_fs` reads (ActiveSupport 8.1.4.1: `"2026"`, where `to_s`
+/// is `"2026-01-02"`). It is not lowered, so the call stays as written.
+#[test]
+fn a_date_registry_format_keeps_a_dates_call_as_written() {
+    let schema = "\
+ActiveRecord::Schema[7.1].define(version: 1) do
+  create_table \"things\", force: :cascade do |t|
+    t.date \"due_on\"
+  end
+end
+";
+    let init = ("config/initializers/date_formats.rb", "Date::DATE_FORMATS[:default] = \"%Y\"\n");
+    assert_eq!(stamp("due_on.to_fs", vec![("db/schema.rb", schema), init]), "due_on.to_fs");
+    assert_eq!(stamp("due_on.to_fs(:default)", vec![("db/schema.rb", schema), init]), "due_on.to_fs(:default)");
+    let rooted = ("config/initializers/date_formats.rb", "::Date::DATE_FORMATS[:default] = \"%Y\"\n");
+    assert_eq!(stamp("due_on.to_fs", vec![("db/schema.rb", schema), rooted]), "due_on.to_fs");
+}
+
+/// A `typed_store` attribute declared `date` is typed as a Time, so its
+/// bare `to_fs` stays as written rather than taking the Time table's
+/// `:default` (ActiveSupport 8.1.4.1 gives a Date `"2026-01-02"` with
+/// `Time::DATE_FORMATS[:default] = "%Y"`). One declared `time` still does.
+#[test]
+fn a_typed_store_dates_bare_to_fs_is_kept_as_written() {
+    let schema = "\
+ActiveRecord::Schema[7.1].define(version: 1) do
+  create_table \"things\", force: :cascade do |t|
+    t.text \"settings\"
+  end
+end
+";
+    let model = |body: &str| {
+        format!(
+            "class Thing < ApplicationRecord\n  typed_store :settings do |s|\n    s.date :starts_on\n    s.time :starts_at\n  end\n\n  def stamp\n    {body}\n  end\nend\n"
+        )
+    };
+    let init = ("config/initializers/time_formats.rb", "Time::DATE_FORMATS[:default] = \"%Y\"\n");
+    let date = model("starts_on.to_fs");
+    let time = model("starts_at.to_fs");
+    let on_date = stamp("", vec![("db/schema.rb", schema), ("app/models/thing.rb", &date), init]);
+    let on_time = stamp("", vec![("db/schema.rb", schema), ("app/models/thing.rb", &time), init]);
+    assert!(on_date.ends_with("starts_on.to_fs"), "{on_date}");
+    assert!(on_time.ends_with("starts_at.strftime(\"%Y\")"), "{on_time}");
 }
 
 /// The one place `to_fs` is emitted BY US rather than written by the

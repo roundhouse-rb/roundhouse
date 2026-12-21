@@ -614,6 +614,135 @@
       ]
     },
     {
+      "name": "set_wait_in_zero",
+      "call": "OkWorker.set(wait: 60).perform_in(0, 4)",
+      "returned": "<jid>",
+      "round_trips": [
+        {
+          "kind": "pipelined",
+          "commands": [
+            {
+              "argv": [
+                "zadd",
+                "schedule",
+                "<at as Float#to_s>"
+              ],
+              "at_minus_call_time_s": 60,
+              "envelopes": [
+                {
+                  "keys": [
+                    "retry",
+                    "queue",
+                    "args",
+                    "class",
+                    "jid",
+                    "created_at"
+                  ],
+                  "masked": {
+                    "retry": 5,
+                    "queue": "pull",
+                    "args": [
+                      4
+                    ],
+                    "class": "OkWorker",
+                    "jid": "<jid>",
+                    "created_at": "<ms>"
+                  },
+                  "pinned": "{\"retry\":5,\"queue\":\"pull\",\"args\":[4],\"class\":\"OkWorker\",\"jid\":\"0123456789abcdef01234567\",\"created_at\":1792632730123}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "set_wait_in_later",
+      "call": "OkWorker.set(wait: 60).perform_in(120, 4)",
+      "returned": "<jid>",
+      "round_trips": [
+        {
+          "kind": "pipelined",
+          "commands": [
+            {
+              "argv": [
+                "zadd",
+                "schedule",
+                "<at as Float#to_s>"
+              ],
+              "at_minus_call_time_s": 120,
+              "envelopes": [
+                {
+                  "keys": [
+                    "retry",
+                    "queue",
+                    "args",
+                    "class",
+                    "jid",
+                    "created_at"
+                  ],
+                  "masked": {
+                    "retry": 5,
+                    "queue": "pull",
+                    "args": [
+                      4
+                    ],
+                    "class": "OkWorker",
+                    "jid": "<jid>",
+                    "created_at": "<ms>"
+                  },
+                  "pinned": "{\"retry\":5,\"queue\":\"pull\",\"args\":[4],\"class\":\"OkWorker\",\"jid\":\"0123456789abcdef01234567\",\"created_at\":1792632730123}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "set_wait_then_zero",
+      "call": "OkWorker.set(wait: 60).set(wait: 0).perform_async(4)",
+      "returned": "<jid>",
+      "round_trips": [
+        {
+          "kind": "pipelined",
+          "commands": [
+            {
+              "argv": [
+                "zadd",
+                "schedule",
+                "<at as Float#to_s>"
+              ],
+              "at_minus_call_time_s": 60,
+              "envelopes": [
+                {
+                  "keys": [
+                    "retry",
+                    "queue",
+                    "args",
+                    "class",
+                    "jid",
+                    "created_at"
+                  ],
+                  "masked": {
+                    "retry": 5,
+                    "queue": "pull",
+                    "args": [
+                      4
+                    ],
+                    "class": "OkWorker",
+                    "jid": "<jid>",
+                    "created_at": "<ms>"
+                  },
+                  "pinned": "{\"retry\":5,\"queue\":\"pull\",\"args\":[4],\"class\":\"OkWorker\",\"jid\":\"0123456789abcdef01234567\",\"created_at\":1792632730123}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "in_zero",
       "call": "OkWorker.perform_in(0, 4)",
       "returned": "<jid>",

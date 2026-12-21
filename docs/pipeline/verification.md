@@ -43,8 +43,18 @@ at run time), a view parameter typed by convention, or calls the compiler
 synthesized; those stay warnings. A receiver whose type names a model may hold
 the class itself (`klass = Note`), so a method the class side defines, or may
 define as it runs, answers it too.
-`ROUNDHOUSE_AUDIT=1` lists the warnings, the same check on every other app
-class.
+
+The audit also reads the emitted text itself (`src/emit/audit/written.rs`),
+for calls the renderer rewrites after lowering and calls that need no type: a
+call on a module's constant, a module's own call inside `def self.`, and the
+number of positional arguments passed to one of those, to a class's own
+method or to `X.new`. These are always warnings. It does not check keyword
+names, a call with a splat, or an instance method's arguments, and it does
+not see a wrong result from a call that resolves.
+
+`--audit` lists the warnings about the app's own code, and
+`ROUNDHOUSE_AUDIT=1` those about compiled gem source too. How to use it is in
+[debugging](../development/debugging.md#find-calls-the-emitted-ruby-cannot-answer).
 
 ## Three meanings of round-trip
 

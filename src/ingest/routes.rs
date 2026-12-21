@@ -534,6 +534,9 @@ fn refused_route_diagnostics(entries: &[RouteSpec], source: &[u8], file: &str) -
         for (key, (_, span)) in &route.param_defaults {
             let segment = route.path_params.iter().take(route.required_params).any(|p| p == key);
             let kept = key == crate::lower::routes::FORMAT_REQUIRED_KEY
+                || key == crate::lower::routes::SCOPE_FORMAT_KEY
+                || key == crate::lower::routes::SCOPE_FORMAT_CONSTRAINT_KEY
+                || key == crate::dialect::FORMAT_REQUIREMENT
                 || if key == "format" { route.format.is_some() && !segment } else { segment };
             // A scope's default reaches every route under it; refuse it once at its source.
             if !kept && defaults_seen.insert((*span, key.clone())) {
@@ -622,6 +625,21 @@ fn note_required_format(
         file: file.into(),
         message: format!("route scope option: {detail}"),
     });
+}
+
+/// `namespace :api, format: "json"`: Rails' `match` takes `@scope[:format]`
+/// for a route that names none, so each route inside answers json and holds
+/// an extension to it, as a route's own `format: "json"` does. Recorded on
+/// the scope's defaults: `SCOPE_FORMAT_KEY` for the forced format (an explicit
+/// `defaults: { format: }` wins over it), `(.:format)` for the requirement
+/// (`lower::routes::with_format_requirement`).
+fn note_scope_format(value: &ruby_prism::Node<'_>, file: &str, defaults: &mut IndexMap<Symbol, (String, Span)>) -> bool {
+    let Some(format) = string_value(value) else { return false };
+    let Some(requirement) = plain_literal_source(&format) else { return false };
+    let span = super::util::node_span(value, file);
+    defaults.insert(Symbol::from(crate::lower::routes::SCOPE_FORMAT_KEY), (format, span));
+    defaults.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), (requirement, span));
+    true
 }
 
 /// A route whose endpoint is Ruby the router cannot run (a lambda, a proc,
@@ -1416,7 +1434,20 @@ fn ingest_route_stmts<'pr>(
             continue;
         }
 
-        if call.receiver().is_some_and(|recv| recv.as_local_variable_read_node().is_some()) {
+        if let Some(local) = call.receiver().and_then(|recv| recv.as_local_variable_read_node()) {
+            // Not forgotten like a list: a forgotten String reads as an absent option (`controller: p` defaulted), and
+            // `p.replace("new")` may change the one a later `path: p` reads, an alias of it too.
+            if matches!(eval::get(constant_id_str(&local.name()).as_ref()), Some(eval::RVal::Str(_))) {
+                let err = IngestError::Unsupported {
+                    file: file.into(),
+                    message: format!(
+                        "a call on the String `{}` the routes read may change it in place; the walker reads it as bound",
+                        constant_id_str(&local.name())
+                    ),
+                };
+                // Not recorded and skipped: the statements after it in the loop would read the String as bound.
+                return Err(err);
+            }
             eval::forget_lists();
         }
         if call.receiver().is_some_and(|recv| cx.strict || recv.as_self_node().is_none()) {
@@ -1645,7 +1676,8 @@ fn route_options_kept(call: &ruby_prism::CallNode<'_>, method: &str) -> bool {
             if empty_route_splat(&option) { return true; }
             option.as_assoc_node().is_some_and(|pair| match symbol_value(&pair.key()) {
                 Some(key) if key == "format" => !std::mem::replace(&mut format_seen, true) && literal_format(pair.value())
-                    && (http_method_from(method).is_some() || pair.value().as_true_node().is_some() || pair.value().as_regular_expression_node().is_some()),
+                    && (http_method_from(method).is_some() || pair.value().as_true_node().is_some() || pair.value().as_regular_expression_node().is_some()
+                        || (matches!(method, "scope" | "namespace") && string_value(&pair.value()).is_some_and(|v| plain_literal_source(&v).is_some()))),
                 Some(key) if key != "defaults" && (pair.value().as_regular_expression_node().is_some() || (method == "scope" && eval::regex(&pair.value()).is_some_and(|(rx, unsupported_modifiers)| !unsupported_modifiers && scope_constraint_supported(&rx)))) => true,
                 Some(key) if key == "defaults" => !std::mem::replace(&mut defaults_seen, true)
                     && pair.value().as_hash_node().is_some_and(|hash| hash.elements().iter().all(&default_kept)),
@@ -2833,9 +2865,11 @@ fn request_guard(call: &ruby_prism::CallNode<'_>, file: &str) -> IngestResult<Op
 
 /// The constraint as an expression, or one holding only its place when it does not ingest (`->(req, &block) { … }`):
 /// it is never run, only refused where it is written, so an argument it cannot read still leaves its routes' helpers.
+/// Runs with survey mode off so a failed subexpression fails closed to the `nil` placeholder instead of silently
+/// surviving as a substituted `nil` inside an enforceable-looking lambda.
 fn guard_expr(node: &Node<'_>, file: &str) -> crate::expr::Expr {
     let span = super::util::node_span(node, file);
-    let mut guard = super::survey::without_recording(|| super::expr::ingest_expr(node, file))
+    let mut guard = super::survey::strictly(|| super::expr::ingest_expr(node, file))
         .unwrap_or_else(|_| crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Nil }));
     // A survey pass answers a failed ingest with a synthetic span, which would merge two constraints' refusals.
     guard.span = span;
@@ -3218,6 +3252,9 @@ fn ingest_namespace_route(
                 let Some(key) = symbol_value(&assoc.key()) else { continue };
                 let value = assoc.value();
                 note_required_format(call, file, cx, key.as_str(), &value, &mut defaults);
+                if key == "format" && note_scope_format(&value, file, &mut defaults) {
+                    continue;
+                }
                 if key == "defaults" {
                     parse_scope_defaults(&value, file, &mut defaults);
                     continue;
@@ -3277,6 +3314,7 @@ fn ingest_scope_route(
     let mut frame: IndexMap<Symbol, Option<String>> = IndexMap::new();
     let mut seen_keys: HashSet<String> = HashSet::default();
     let mut mask_all = false;
+    let mut constrained_format: Option<String> = None;
     let guard = request_guard(call, file)?;
     if let Some(args) = call.arguments() {
         for (idx, arg) in args.arguments().iter().enumerate() {
@@ -3304,15 +3342,24 @@ fn ingest_scope_route(
                     // campfire calls `user_profile_url` with no argument.
                     "defaults" => parse_scope_defaults(&value, file, &mut defaults),
                     "constraints" => match value.as_hash_node() {
-                        Some(h) => for el in h.elements().iter() {
-                            let Some(k) = el.as_assoc_node().and_then(|a| symbol_value(&a.key())) else { mask_all = true; continue; };
-                            if !matches!(k.as_str(), "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY) && !k.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&k.as_str()) {
-                                let sym = Symbol::from(k.as_str());
-                                frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| read_scope_constraint(el, &sym, file));
+                        Some(h) => {
+                            let is_format = |e: &ruby_prism::Node<'_>| e.as_assoc_node().and_then(|a| symbol_value(&a.key())).is_some_and(|k| k == "format");
+                            if let Some(found) = read_param_regex_constraints(h.elements().iter().filter(is_format), file, "scope")?
+                                .shift_remove(&Symbol::from(crate::dialect::FORMAT_REQUIREMENT))
+                            {
+                                constrained_format = Some(found);
+                            }
+                            for el in h.elements().iter() {
+                                let Some(k) = el.as_assoc_node().and_then(|a| symbol_value(&a.key())) else { mask_all = true; continue; };
+                                if !matches!(k.as_str(), "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY) && !k.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&k.as_str()) {
+                                    let sym = Symbol::from(k.as_str());
+                                    frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| read_scope_constraint(el, &sym, file));
+                                }
                             }
                         }
                         None => mask_all = true,
                     }
+                    "format" if note_scope_format(&value, file, &mut defaults) => {}
                     // `format:` stays on `note_required_format`; router/lowering internal keys and other scope options are not segment requirements.
                     "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "shallow" | "shallow_path" | "shallow_prefix" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
                     _ if !key.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&key.as_str()) => {
@@ -3323,6 +3370,12 @@ fn ingest_scope_route(
                 }
             }
         }
+    }
+    // After every option, not where it is written: Rails' `constraints: { format: }` replaces the requirement a
+    // `format: "json"` beside it forces, in either order, and leaves that default format in place.
+    if let Some(src) = constrained_format {
+        defaults.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), (src.clone(), Span::synthetic()));
+        defaults.insert(Symbol::from(crate::lower::routes::SCOPE_FORMAT_CONSTRAINT_KEY), (src, Span::synthetic()));
     }
     let entries = cx.push_scope_constraints(false, (!mask_all).then_some(frame), || match controller {
         Some(controller) => cx.with_scope_controller(Some(controller), || block_entries(call, file, None, cx)),
@@ -3692,7 +3745,8 @@ mod eval {
         FRAMES.with(|f| {
             for (frame, copy) in f.borrow_mut().iter_mut().rev().zip(inherited.iter().rev()) {
                 for value in frame.values_mut() {
-                    if matches!(value, RVal::List(_)) {
+                    // Not the lists alone: `patterns[:slug] = /…/` changes a Hash a later constraint reads.
+                    if matches!(value, RVal::List(_) | RVal::Hash(_)) {
                         *value = RVal::Unknown;
                     }
                 }
@@ -3737,8 +3791,7 @@ mod eval {
             return Some(RVal::Str(String::from_utf8_lossy(s.unescaped()).into_owned()));
         }
         if let Some(s) = node.as_symbol_node() {
-            let loc = s.content_loc();
-            return Some(RVal::Sym(String::from_utf8_lossy(loc.as_slice()).into_owned()));
+            return Some(RVal::Sym(String::from_utf8_lossy(s.unescaped()).into_owned()));
         }
         if node.as_nil_node().is_some() {
             return Some(RVal::Nil);
@@ -4372,6 +4425,10 @@ fn ingest_explicit_route(
                                 });
                             }
                             constraints.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), crate::dialect::FORMAT_NONE.to_string());
+                            constraints.insert(Symbol::from(crate::lower::routes::FORMAT_OPTION_GIVEN), String::new());
+                        } else if value.as_nil_node().is_none() {
+                            // Not nil: Rails' `map_match` takes the scope's format for a nil one as for an absent one.
+                            constraints.insert(Symbol::from(crate::lower::routes::FORMAT_OPTION_GIVEN), String::new());
                         }
                     }
                     // `get "login" => "static#show", :id => "login"`: Rails' `normalize_defaults` takes every option that is not a Regexp as a default.
@@ -4801,7 +4858,7 @@ fn ingest_resources_route(
                 // answers them with the human HTML flow.
                 "controller" => controller = rname(&value),
                 "to" => {
-                    let target = string_value(&value).and_then(|to| to.split_once('#').map(|(c, a)| (c.to_string(), a.to_string())));
+                    let target = rstring(&value).and_then(|to| to.split_once('#').map(|(c, a)| (c.to_string(), a.to_string())));
                     let Some((to_controller, action)) = target else {
                         return Err(IngestError::Unsupported {
                             file: file.into(),
@@ -4821,13 +4878,13 @@ fn ingest_resources_route(
                 // path binds `:task_id` and the controller reads
                 // `params[:task_id]`. Dropped, the path bound `:id`
                 // and the lowered action read nil (#84).
-                "param" => param = symbol_or_string_value(&value).map(|s| Symbol::from(s.as_str())),
+                "param" => param = rname(&value).map(|s| Symbol::from(s.as_str())),
                 // `path: "components"` renames the URL SEGMENT and nothing
                 // else (`/components`, still `parts_path` and
                 // `PartsController`). Rails strips the slashes, so
                 // `path: "/components"` is the same segment.
                 "path" => {
-                    let Some(raw) = symbol_or_string_value(&value) else {
+                    let Some(raw) = rname(&value) else {
                         return Err(IngestError::Unsupported {
                             file: file.into(),
                             message: format!(

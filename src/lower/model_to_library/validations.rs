@@ -36,12 +36,14 @@ pub(super) fn push_validate_method(
     // The strict targets' uniqueness probes (`adapter_emit::uniqueness`),
     // added beside `validate`, which calls them.
     let mut probes: Vec<MethodDef> = Vec::new();
+    let mut uniqueness_cond_idx: usize = 0;
     let store_attrs: crate::det::HashSet<Symbol> = crate::lower::typed_store::typed_store_decls(&model.body)
         .into_iter()
         .flat_map(|(_, attrs)| attrs.into_iter().map(|a| a.name))
         .collect();
     let defaulted_attrs: crate::det::HashSet<Symbol> =
         super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
+    let encrypted_attrs: crate::det::HashSet<Symbol> = crate::lower::encrypts::encrypted_columns(model);
 
     // Unprepended validations and belongs_to checks keep declaration order.
     for item in model.validation_order() {
@@ -82,6 +84,21 @@ pub(super) fn push_validate_method(
                     matches!(a, Association::HasMany { name, .. } if name == &v.attribute)
                 });
                 for rule in &v.rules {
+                    // The enum's own `validate: true` check lists the stored values, which is what the slot holds. A reader the
+                    // model writes answers the label, as Rails' enum reader does, and Rails validates through it.
+                    let labels;
+                    let rule = match (rule, model.enums.get(&v.attribute)) {
+                        (ValidationRule::Inclusion { range: None, .. }, Some(mapping))
+                            if own_reader && span.is_synthetic() && model.enum_validated.contains(&v.attribute) =>
+                        {
+                            labels = ValidationRule::Inclusion {
+                                values: mapping.iter().map(|(label, _)| Literal::Str { value: label.clone() }).collect(),
+                                range: None,
+                            };
+                            &labels
+                        }
+                        _ => rule,
+                    };
                     let mut produced = if is_assoc && matches!(rule, ValidationRule::Presence) {
                         let reader = Expr::new(
                             Span::synthetic(),
@@ -133,16 +150,25 @@ pub(super) fn push_validate_method(
                             // `lower::validations::acceptance_gaps_for_target`.
                             super::RuntimeRelation::Absent => Vec::new(),
                         }
-                    } else if let ValidationRule::Uniqueness { scope, case_sensitive, allow_nil, allow_blank } = rule {
+                    } else if let ValidationRule::Uniqueness { scope, case_sensitive, allow_nil, allow_blank, conditions } = rule {
                         match runtime_relation {
-                            super::RuntimeRelation::Present => vec![inline_uniqueness_check(
-                                msgs, model, primary_key, &v.attribute, scope, *case_sensitive, *allow_nil, *allow_blank,
-                            )],
+                            super::RuntimeRelation::Present => {
+                                if conditions.is_some() {
+                                    uniqueness_cond_idx += 1;
+                                }
+                                vec![inline_uniqueness_check(
+                                    msgs, model, primary_key, &v.attribute, scope, *case_sensitive, *allow_nil, *allow_blank, conditions.as_ref(), uniqueness_cond_idx,
+                                )]
+                            }
                             super::RuntimeRelation::Absent => {
-                                match table.and_then(|table| {
-                                    crate::lower::validations::strict_uniqueness_columns(model, table, &v.attribute, scope)
-                                        .map(|columns| (table, columns))
-                                }) {
+                                match if conditions.is_some() {
+                                    None
+                                } else {
+                                    table.and_then(|table| {
+                                        crate::lower::validations::strict_uniqueness_columns(model, table, &v.attribute, scope)
+                                            .map(|columns| (table, columns))
+                                    })
+                                } {
                                     Some((table, (column, scoped))) => {
                                         let name = super::adapter_emit::uniqueness::probe_name(&v.attribute, probes.len());
                                         probes.push(super::adapter_emit::uniqueness::synth_uniqueness_probe(
@@ -168,9 +194,18 @@ pub(super) fn push_validate_method(
                     // Nor for an attribute no column holds (Devise's `password`): Rails validates what its reader answers.
                     let virtual_attr = attr_ty.is_none() && !is_assoc && attachment.is_none() && !is_collection && !own_ivar_accessor(model, &v.attribute);
                     // Nor where the model writes its own reader over the column's or the accessor's: Rails validates what that answers.
-                    if store_attrs.contains(&v.attribute) || defaulted_attrs.contains(&v.attribute) || virtual_attr || own_reader {
+                    if store_attrs.contains(&v.attribute) || defaulted_attrs.contains(&v.attribute) || encrypted_attrs.contains(&v.attribute) || virtual_attr || own_reader {
                         for check in &mut produced {
                             read_through_reader(check, &v.attribute);
+                        }
+                    }
+                    if let ValidationRule::Uniqueness { scope, .. } = rule {
+                        for scope_attr in scope {
+                            if encrypted_attrs.contains(scope_attr) {
+                                for check in &mut produced {
+                                    read_through_reader(check, scope_attr);
+                                }
+                            }
                         }
                     }
                     // A column held unset for its presence check is validated
@@ -802,12 +837,13 @@ fn validation_rule_to_calls(
             attr_ty,
             *allow_nil,
         ),
-        ValidationRule::Format { pattern, flags, allow_nil, allow_blank } => skip_nil_or_blank(
+        ValidationRule::Format { pattern, flags, without, allow_nil, allow_blank } => skip_nil_or_blank(
             vec![inline_format_check(
                 msgs,
                 attr,
                 pattern,
                 flags,
+                *without,
                 attr_ty,
                 *allow_nil == Some(true) || *allow_blank == Some(true),
                 runtime_relation,
@@ -964,6 +1000,8 @@ fn inline_uniqueness_check(
     case_sensitive: bool,
     allow_nil: bool,
     allow_blank: bool,
+    conditions: Option<&crate::dialect::UniquenessConditions>,
+    cond_idx: usize,
 ) -> Expr {
     let sym = |name: &str| {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } })
@@ -1000,7 +1038,16 @@ fn inline_uniqueness_check(
         Some(Ty::Union { variants }) => variants.iter().any(|v| matches!(v, Ty::Str)),
         _ => false,
     };
-    let mut relation = if case_sensitive || (association && !string_key) {
+    // Encrypted columns store ciphertext in SQL, so `LOWER(col) = LOWER(?)`
+    // would compare ciphertext against plaintext. With `deterministic: true,
+    // downcase: true`, encrypted equality already enforces case-insensitive
+    // uniqueness (and respects `extend_queries`). Other encrypted columns with
+    // `case_sensitive: false` are refused by `encrypts_diagnostics` and also
+    // avoid emitting `LOWER(...)` here.
+    let encrypted_decl = crate::lower::encrypts::encrypts_decls(model)
+        .into_iter()
+        .find(|d| d.column == column);
+    let mut relation = if case_sensitive || (association && !string_key) || encrypted_decl.is_some() {
         send(finder, "where", vec![hash(column.as_str(), value.clone())])
     } else {
         let lowered = Expr::new(
@@ -1038,14 +1085,14 @@ fn inline_uniqueness_check(
             relation = send(relation, "where", vec![hash(column.as_str(), ivar(&column))]);
         }
     }
-    let mut taken = send(relation, "exists?", vec![]);
     let not = |e: Expr| {
         Expr::new(
             Span::synthetic(),
             ExprNode::Send { recv: Some(e), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false },
         )
     };
-    if allow_blank {
+    let push_err = errors_push(attr.as_str(), msgs.error(attr.as_str(), "taken", &Default::default()));
+    let skip_guard = if allow_blank {
         // `blank?` spelled out (`nil?` or empty once stripped): the Spinel
         // runtime's String has no ActiveSupport `blank?`.
         let blank = bool_op(
@@ -1053,12 +1100,538 @@ fn inline_uniqueness_check(
             send(value.clone(), "nil?", vec![]),
             send(send(send(value.clone(), "to_s", vec![]), "strip", vec![]), "empty?", vec![]),
         );
-        taken = bool_op(BoolOpKind::And, not(blank), taken);
+        Some(not(blank))
     } else if allow_nil {
-        taken = bool_op(BoolOpKind::And, not(send(value.clone(), "nil?", vec![])), taken);
+        Some(not(send(value.clone(), "nil?", vec![])))
+    } else {
+        None
+    };
+    if let Some(cond) = conditions {
+        let rel_name = Symbol::from(format!("__uniqueness_rel_{cond_idx}"));
+        let rel_var = Expr::new(
+            Span::synthetic(),
+            ExprNode::Var { id: crate::ident::VarId(0), name: rel_name.clone() },
+        );
+        let assign_rel = |rhs: Expr| {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: rel_name.clone() },
+                    value: rhs,
+                },
+            )
+        };
+        let mut stmts = vec![assign_rel(relation)];
+        let renames = collect_uniqueness_condition_renames(&cond.body, cond.param.as_ref(), cond_idx);
+        if let Some(param) = cond.param.as_ref() {
+            let local = renames
+                .get(param)
+                .cloned()
+                .unwrap_or_else(|| Symbol::from(format!("__uniqueness_{cond_idx}_{}", param.as_str())));
+            stmts.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: local },
+                    value: Expr::new(Span::synthetic(), ExprNode::SelfRef),
+                },
+            ));
+        }
+        let scoped = rewrite_uniqueness_conditions(&cond.body, &renames, &rel_name);
+        if let ExprNode::Seq { mut exprs } = *scoped.node {
+            if let Some(last) = exprs.pop() {
+                stmts.extend(exprs);
+                stmts.push(assign_rel(last));
+            }
+        } else {
+            stmts.push(assign_rel(scoped));
+        }
+        stmts.push(if_with_nil_else(send(rel_var, "exists?", vec![]), push_err));
+        let check = seq(stmts);
+        return match skip_guard {
+            Some(guard) => if_with_nil_else(guard, check),
+            None => check,
+        };
     }
-    let push_err = errors_push(attr.as_str(), msgs.error(attr.as_str(), "taken", &Default::default()));
+    let mut taken = send(relation, "exists?", vec![]);
+    if let Some(guard) = skip_guard {
+        taken = bool_op(BoolOpKind::And, guard, taken);
+    }
     if_with_nil_else(taken, push_err)
+}
+
+/// Collect every local variable bound at the condition lambda's own lexical
+/// scope (the optional parameter plus any local bound by assignment, rescue,
+/// or pattern match outside shadowing nested lambdas) and assign each a fresh
+/// per-condition name so multiple uniqueness conditions in the same `validate`
+/// method never share local state.
+fn collect_uniqueness_condition_renames(
+    body: &Expr,
+    param: Option<&Symbol>,
+    cond_idx: usize,
+) -> crate::det::HashMap<Symbol, Symbol> {
+    use crate::det::{HashMap, HashSet};
+    use crate::expr::{HashRest, LValue, MatchPattern, Pattern};
+
+    fn record(name: &Symbol, shadowed: &HashSet<Symbol>, out: &mut HashSet<Symbol>) {
+        if !shadowed.contains(name) {
+            out.insert(name.clone());
+        }
+    }
+    fn collect_lvalue(lv: &LValue, shadowed: &HashSet<Symbol>, out: &mut HashSet<Symbol>) {
+        match lv {
+            LValue::Var { name, .. } => record(name, shadowed, out),
+            LValue::Attr { recv, .. } => collect_expr(recv, shadowed, out),
+            LValue::Index { recv, index } => {
+                collect_expr(recv, shadowed, out);
+                collect_expr(index, shadowed, out);
+            }
+            LValue::Ivar { .. } | LValue::Const { .. } => {}
+        }
+    }
+    fn collect_pattern(pat: &Pattern, shadowed: &HashSet<Symbol>, out: &mut HashSet<Symbol>) {
+        match pat {
+            Pattern::Wildcard | Pattern::Lit { .. } => {}
+            Pattern::Bind { name } => record(name, shadowed, out),
+            Pattern::Array { elems, rest } => {
+                for p in elems {
+                    collect_pattern(p, shadowed, out);
+                }
+                if let Some(r) = rest {
+                    record(r, shadowed, out);
+                }
+            }
+            Pattern::Record { fields, .. } => {
+                for (_, p) in fields {
+                    collect_pattern(p, shadowed, out);
+                }
+            }
+            Pattern::Expr { expr } => collect_expr(expr, shadowed, out),
+        }
+    }
+    fn collect_match_pattern(pat: &MatchPattern, shadowed: &HashSet<Symbol>, out: &mut HashSet<Symbol>) {
+        match pat {
+            MatchPattern::Nil => {}
+            MatchPattern::Value { expr } => collect_expr(expr, shadowed, out),
+            MatchPattern::Bind { name } => record(name, shadowed, out),
+            MatchPattern::Capture { pattern, name } => {
+                collect_match_pattern(pattern, shadowed, out);
+                record(name, shadowed, out);
+            }
+            MatchPattern::Alt { alternatives } => {
+                for a in alternatives {
+                    collect_match_pattern(a, shadowed, out);
+                }
+            }
+            MatchPattern::Array { constant, pre, rest, post } => {
+                if let Some(c) = constant {
+                    collect_expr(c, shadowed, out);
+                }
+                for p in pre.iter().chain(post.iter()) {
+                    collect_match_pattern(p, shadowed, out);
+                }
+                if let Some(Some(r)) = rest {
+                    record(r, shadowed, out);
+                }
+            }
+            MatchPattern::Find { constant, pre_rest, middle, post_rest } => {
+                if let Some(c) = constant {
+                    collect_expr(c, shadowed, out);
+                }
+                if let Some(r) = pre_rest {
+                    record(r, shadowed, out);
+                }
+                for p in middle {
+                    collect_match_pattern(p, shadowed, out);
+                }
+                if let Some(r) = post_rest {
+                    record(r, shadowed, out);
+                }
+            }
+            MatchPattern::Hash { constant, pairs, rest } => {
+                if let Some(c) = constant {
+                    collect_expr(c, shadowed, out);
+                }
+                for (key, val) in pairs {
+                    match val {
+                        Some(p) => collect_match_pattern(p, shadowed, out),
+                        None => record(key, shadowed, out),
+                    }
+                }
+                if let Some(HashRest::Collect { name }) = rest {
+                    record(name, shadowed, out);
+                }
+            }
+        }
+    }
+    fn collect_expr(e: &Expr, shadowed: &HashSet<Symbol>, out: &mut HashSet<Symbol>) {
+        match &*e.node {
+            ExprNode::Assign { target, value } | ExprNode::OpAssign { target, value, .. } => {
+                collect_lvalue(target, shadowed, out);
+                collect_expr(value, shadowed, out);
+            }
+            ExprNode::MultiAssign { targets, value } => {
+                for t in targets {
+                    collect_lvalue(t, shadowed, out);
+                }
+                collect_expr(value, shadowed, out);
+            }
+            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+                collect_expr(body, shadowed, out);
+                for rc in rescues {
+                    for c in &rc.classes {
+                        collect_expr(c, shadowed, out);
+                    }
+                    if let Some(b) = &rc.binding {
+                        record(b, shadowed, out);
+                    }
+                    collect_expr(&rc.body, shadowed, out);
+                }
+                if let Some(eb) = else_branch {
+                    collect_expr(eb, shadowed, out);
+                }
+                if let Some(en) = ensure {
+                    collect_expr(en, shadowed, out);
+                }
+            }
+            ExprNode::Case { scrutinee, arms } => {
+                collect_expr(scrutinee, shadowed, out);
+                for arm in arms {
+                    collect_pattern(&arm.pattern, shadowed, out);
+                    if let Some(g) = &arm.guard {
+                        collect_expr(g, shadowed, out);
+                    }
+                    collect_expr(&arm.body, shadowed, out);
+                }
+            }
+            ExprNode::CaseMatch { scrutinee, arms, else_body } => {
+                collect_expr(scrutinee, shadowed, out);
+                for arm in arms {
+                    collect_match_pattern(&arm.pattern, shadowed, out);
+                    if let Some((_, g)) = &arm.guard {
+                        collect_expr(g, shadowed, out);
+                    }
+                    collect_expr(&arm.body, shadowed, out);
+                }
+                if let Some(eb) = else_body {
+                    collect_expr(eb, shadowed, out);
+                }
+            }
+            ExprNode::MatchPredicate { value, pattern }
+            | ExprNode::MatchRequired { value, pattern } => {
+                collect_expr(value, shadowed, out);
+                collect_match_pattern(pattern, shadowed, out);
+            }
+            ExprNode::Defined { operand } => {
+                collect_expr(operand, shadowed, out);
+            }
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
+                let mut inner_shadowed = shadowed.clone();
+                for p in params {
+                    inner_shadowed.insert(p.clone());
+                }
+                if let Some(r) = rest_param {
+                    inner_shadowed.insert(r.clone());
+                }
+                for ep in extra_params {
+                    if let Some(d) = &ep.default {
+                        collect_expr(d, &inner_shadowed, out);
+                    }
+                    inner_shadowed.insert(ep.name.clone());
+                }
+                if let Some(bp) = block_param {
+                    inner_shadowed.insert(bp.clone());
+                }
+                for bl in block_locals {
+                    inner_shadowed.insert(bl.clone());
+                }
+                collect_expr(body, &inner_shadowed, out);
+            }
+            _ => {
+                e.node.for_each_child(&mut |c| collect_expr(c, shadowed, out));
+            }
+        }
+    }
+
+    let mut locals = HashSet::default();
+    if let Some(p) = param {
+        locals.insert(p.clone());
+    }
+    collect_expr(body, &HashSet::default(), &mut locals);
+    let mut renames = HashMap::default();
+    for name in locals {
+        let renamed = Symbol::from(format!("__uniqueness_{cond_idx}_{}", name.as_str()));
+        renames.insert(name, renamed);
+    }
+    renames
+}
+
+/// Rewrite the body of `uniqueness: { conditions: -> { … } }` / `->(record) { … }`
+/// so implicit-self calls and `self` run on `rel_var` (the uniqueness
+/// `ActiveRecord::Relation`) while condition-local variables (including the
+/// optional parameter) are renamed to fresh per-condition locals so multiple
+/// conditions in `validate` never share local state, and self-rebinding blocks
+/// (`instance_exec`, `instance_eval`, `class_eval`, `module_eval`, etc.)
+/// preserve their nested receiver.
+fn rewrite_uniqueness_conditions(
+    body: &Expr,
+    renames: &crate::det::HashMap<Symbol, Symbol>,
+    rel_var: &Symbol,
+) -> Expr {
+    use crate::det::HashMap;
+    use crate::expr::{HashRest, LValue, MatchPattern, Pattern};
+
+    const KERNEL_HELPERS: &[&str] = &[
+        "Array", "Complex", "Float", "Hash", "Integer", "Rational", "String",
+        "format", "sprintf", "raise", "fail", "puts", "p", "print", "warn",
+        "lambda", "proc", "rand", "sleep", "defined?",
+    ];
+    const SELF_REBINDING_METHODS: &[&str] = &[
+        "instance_eval",
+        "instance_exec",
+        "class_eval",
+        "class_exec",
+        "module_eval",
+        "module_exec",
+        "define_method",
+        "define_singleton_method",
+    ];
+    fn rename_sym(name: &mut Symbol, renames: &HashMap<Symbol, Symbol>) {
+        if let Some(renamed) = renames.get(name) {
+            *name = renamed.clone();
+        }
+    }
+    fn walk_lvalue(
+        lv: &mut LValue,
+        renames: &HashMap<Symbol, Symbol>,
+        rel_var: Option<&Symbol>,
+    ) {
+        match lv {
+            LValue::Var { name, .. } => rename_sym(name, renames),
+            LValue::Attr { recv, .. } => walk(recv, renames, rel_var),
+            LValue::Index { recv, index } => {
+                walk(recv, renames, rel_var);
+                walk(index, renames, rel_var);
+            }
+            LValue::Ivar { .. } | LValue::Const { .. } => {}
+        }
+    }
+    fn walk_pattern(
+        pat: &mut Pattern,
+        renames: &HashMap<Symbol, Symbol>,
+        rel_var: Option<&Symbol>,
+    ) {
+        match pat {
+            Pattern::Wildcard | Pattern::Lit { .. } => {}
+            Pattern::Bind { name } => rename_sym(name, renames),
+            Pattern::Array { elems, rest } => {
+                for p in elems.iter_mut() {
+                    walk_pattern(p, renames, rel_var);
+                }
+                if let Some(r) = rest {
+                    rename_sym(r, renames);
+                }
+            }
+            Pattern::Record { fields, .. } => {
+                for (_, p) in fields.iter_mut() {
+                    walk_pattern(p, renames, rel_var);
+                }
+            }
+            Pattern::Expr { expr } => walk(expr, renames, rel_var),
+        }
+    }
+    fn walk_match_pattern(
+        pat: &mut MatchPattern,
+        renames: &HashMap<Symbol, Symbol>,
+        rel_var: Option<&Symbol>,
+    ) {
+        match pat {
+            MatchPattern::Nil => {}
+            MatchPattern::Value { expr } => walk(expr, renames, rel_var),
+            MatchPattern::Bind { name } => rename_sym(name, renames),
+            MatchPattern::Capture { pattern, name } => {
+                walk_match_pattern(pattern, renames, rel_var);
+                rename_sym(name, renames);
+            }
+            MatchPattern::Alt { alternatives } => {
+                for a in alternatives.iter_mut() {
+                    walk_match_pattern(a, renames, rel_var);
+                }
+            }
+            MatchPattern::Array { constant, pre, rest, post } => {
+                if let Some(c) = constant {
+                    walk(c, renames, rel_var);
+                }
+                for p in pre.iter_mut().chain(post.iter_mut()) {
+                    walk_match_pattern(p, renames, rel_var);
+                }
+                if let Some(Some(r)) = rest {
+                    rename_sym(r, renames);
+                }
+            }
+            MatchPattern::Find { constant, pre_rest, middle, post_rest } => {
+                if let Some(c) = constant {
+                    walk(c, renames, rel_var);
+                }
+                if let Some(r) = pre_rest {
+                    rename_sym(r, renames);
+                }
+                for p in middle.iter_mut() {
+                    walk_match_pattern(p, renames, rel_var);
+                }
+                if let Some(r) = post_rest {
+                    rename_sym(r, renames);
+                }
+            }
+            MatchPattern::Hash { constant, pairs, rest } => {
+                if let Some(c) = constant {
+                    walk(c, renames, rel_var);
+                }
+                for (key, val) in pairs.iter_mut() {
+                    match val {
+                        Some(p) => walk_match_pattern(p, renames, rel_var),
+                        None => {
+                            if let Some(renamed) = renames.get(key) {
+                                *val = Some(MatchPattern::Bind { name: renamed.clone() });
+                            }
+                        }
+                    }
+                }
+                if let Some(HashRest::Collect { name }) = rest {
+                    rename_sym(name, renames);
+                }
+            }
+        }
+    }
+    fn walk(e: &mut Expr, renames: &HashMap<Symbol, Symbol>, rel_var: Option<&Symbol>) {
+        match &mut *e.node {
+            ExprNode::SelfRef => {
+                if let Some(rv) = rel_var {
+                    *e = Expr::new(
+                        e.span,
+                        ExprNode::Var { id: crate::ident::VarId(0), name: rv.clone() },
+                    );
+                }
+            }
+            ExprNode::Var { name, .. } => rename_sym(name, renames),
+            ExprNode::Assign { target, value } => {
+                walk_lvalue(target, renames, rel_var);
+                walk(value, renames, rel_var);
+            }
+            ExprNode::OpAssign { target, value, .. } => {
+                walk_lvalue(target, renames, rel_var);
+                walk(value, renames, rel_var);
+            }
+            ExprNode::MultiAssign { targets, value } => {
+                for target in targets.iter_mut() {
+                    walk_lvalue(target, renames, rel_var);
+                }
+                walk(value, renames, rel_var);
+            }
+            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+                walk(body, renames, rel_var);
+                for rc in rescues.iter_mut() {
+                    for c in rc.classes.iter_mut() {
+                        walk(c, renames, rel_var);
+                    }
+                    if let Some(b) = &mut rc.binding {
+                        rename_sym(b, renames);
+                    }
+                    walk(&mut rc.body, renames, rel_var);
+                }
+                if let Some(eb) = else_branch {
+                    walk(eb, renames, rel_var);
+                }
+                if let Some(en) = ensure {
+                    walk(en, renames, rel_var);
+                }
+            }
+            ExprNode::Case { scrutinee, arms } => {
+                walk(scrutinee, renames, rel_var);
+                for arm in arms.iter_mut() {
+                    walk_pattern(&mut arm.pattern, renames, rel_var);
+                    if let Some(g) = &mut arm.guard {
+                        walk(g, renames, rel_var);
+                    }
+                    walk(&mut arm.body, renames, rel_var);
+                }
+            }
+            ExprNode::CaseMatch { scrutinee, arms, else_body } => {
+                walk(scrutinee, renames, rel_var);
+                for arm in arms.iter_mut() {
+                    walk_match_pattern(&mut arm.pattern, renames, rel_var);
+                    if let Some((_, g)) = &mut arm.guard {
+                        walk(g, renames, rel_var);
+                    }
+                    walk(&mut arm.body, renames, rel_var);
+                }
+                if let Some(eb) = else_body {
+                    walk(eb, renames, rel_var);
+                }
+            }
+            ExprNode::MatchPredicate { value, pattern }
+            | ExprNode::MatchRequired { value, pattern } => {
+                walk(value, renames, rel_var);
+                walk_match_pattern(pattern, renames, rel_var);
+            }
+            ExprNode::Defined { operand } => {
+                walk(operand, renames, rel_var);
+            }
+            ExprNode::Send { recv, method, args, block, .. } => {
+                if let Some(r) = recv {
+                    walk(r, renames, rel_var);
+                }
+                for a in args.iter_mut() {
+                    walk(a, renames, rel_var);
+                }
+                if let Some(b) = block {
+                    if SELF_REBINDING_METHODS.contains(&method.as_str())
+                        && matches!(&*b.node, ExprNode::Lambda { .. })
+                    {
+                        walk(b, renames, None);
+                    } else {
+                        walk(b, renames, rel_var);
+                    }
+                }
+                if recv.is_none()
+                    && !KERNEL_HELPERS.contains(&method.as_str())
+                    && let Some(rv) = rel_var
+                {
+                    *recv = Some(Expr::new(
+                        e.span,
+                        ExprNode::Var { id: crate::ident::VarId(0), name: rv.clone() },
+                    ));
+                }
+            }
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
+                let mut inner_renames = renames.clone();
+                for p in params {
+                    inner_renames.remove(p);
+                }
+                if let Some(r) = rest_param {
+                    inner_renames.remove(r);
+                }
+                for ep in extra_params.iter_mut() {
+                    if let Some(d) = &mut ep.default {
+                        walk(d, &inner_renames, rel_var);
+                    }
+                    inner_renames.remove(&ep.name);
+                }
+                if let Some(bp) = block_param {
+                    inner_renames.remove(bp);
+                }
+                for bl in block_locals {
+                    inner_renames.remove(bl);
+                }
+                walk(body, &inner_renames, rel_var);
+            }
+            _ => {
+                e.node.for_each_child_mut(&mut |c| walk(c, renames, rel_var));
+            }
+        }
+    }
+    let mut out = body.clone();
+    walk(&mut out, renames, Some(rel_var));
+    out
 }
 
 /// What a required `belongs_to`'s presence check can read.
@@ -1926,6 +2499,7 @@ fn inline_format_check(
     attr: &Symbol,
     pattern: &str,
     flags: &str,
+    without: bool,
     attr_ty: Option<&Ty>,
     nil_skipped: bool,
     runtime_relation: super::RuntimeRelation,
@@ -1939,7 +2513,7 @@ fn inline_format_check(
         );
         send(regex_lit, "match?", vec![value])
     };
-    let valid = match runtime_relation {
+    let matched = match runtime_relation {
         super::RuntimeRelation::Present => matches(send(ivar(attr), "to_s", vec![])),
         super::RuntimeRelation::Absent => {
             let (attr_ty, nilable) = peel_nilable(attr_ty);
@@ -1967,16 +2541,20 @@ fn inline_format_check(
             }
         }
     };
-    let invalid = Expr::new(
-        Span::synthetic(),
-        ExprNode::Send {
-            recv: Some(valid),
-            method: Symbol::from("!"),
-            args: vec![],
-            block: None,
-            parenthesized: false,
-        },
-    );
+    let invalid = if without {
+        matched
+    } else {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(matched),
+                method: Symbol::from("!"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        )
+    };
     let push_err = errors_push(attr.as_str(), msgs.error(attr.as_str(), "invalid", &Default::default()));
     if_with_nil_else(invalid, push_err)
 }
@@ -2698,7 +3276,7 @@ mod tests {
 
     #[test]
     fn format_emits_invalid_error() {
-        let expr = inline_format_check(Messages::default(), &attr(), "[A-Z]+", "", None, false, crate::lower::model_to_library::RuntimeRelation::Absent);
+        let expr = inline_format_check(Messages::default(), &attr(), "[A-Z]+", "", false, None, false, crate::lower::model_to_library::RuntimeRelation::Absent);
         assert_eq!(collect_error_messages(&expr), vec!["Title is invalid"]);
     }
 
@@ -2708,7 +3286,7 @@ mod tests {
     /// reached any emit target even once ingest stopped refusing it.
     #[test]
     fn format_check_carries_flags_into_the_regex_literal() {
-        let expr = inline_format_check(Messages::default(), &attr(), "a.b", "im", None, false, crate::lower::model_to_library::RuntimeRelation::Absent);
+        let expr = inline_format_check(Messages::default(), &attr(), "a.b", "im", false, None, false, crate::lower::model_to_library::RuntimeRelation::Absent);
         let flags = find_regex_flags(&expr).expect("expected a Regex literal in the format check");
         assert_eq!(flags, "im");
     }

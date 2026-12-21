@@ -1,0 +1,642 @@
+[
+  {
+    "name": "in_block html",
+    "path": "/probes/in_block",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html inside"
+  },
+  {
+    "name": "in_block json",
+    "path": "/probes/in_block",
+    "accept": "application/json",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"note\":\"inside\"}"
+  },
+  {
+    "name": "in_block star",
+    "path": "/probes/in_block",
+    "accept": "*/*",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html inside"
+  },
+  {
+    "name": "in_block none",
+    "path": "/probes/in_block",
+    "accept": null,
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html inside"
+  },
+  {
+    "name": "in_block json_html",
+    "path": "/probes/in_block",
+    "accept": "application/json, text/html",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"note\":\"inside\"}"
+  },
+  {
+    "name": "in_block png",
+    "path": "/probes/in_block",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "in_block browser",
+    "path": "/probes/in_block",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html inside"
+  },
+  {
+    "name": "rescued html",
+    "path": "/probes/rescued",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html rescued"
+  },
+  {
+    "name": "rescued json",
+    "path": "/probes/rescued",
+    "accept": "application/json",
+    "status": 422,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"error\":\"rescued\"}"
+  },
+  {
+    "name": "rescued star",
+    "path": "/probes/rescued",
+    "accept": "*/*",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html rescued"
+  },
+  {
+    "name": "rescued none",
+    "path": "/probes/rescued",
+    "accept": null,
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html rescued"
+  },
+  {
+    "name": "rescued json_html",
+    "path": "/probes/rescued",
+    "accept": "application/json, text/html",
+    "status": 422,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"error\":\"rescued\"}"
+  },
+  {
+    "name": "rescued png",
+    "path": "/probes/rescued",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "rescued browser",
+    "path": "/probes/rescued",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html rescued"
+  },
+  {
+    "name": "first_wins html",
+    "path": "/probes/first_wins",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "first 2"
+  },
+  {
+    "name": "first_wins json",
+    "path": "/probes/first_wins",
+    "accept": "application/json",
+    "status": 406,
+    "content_type": "application/json; charset=UTF-8",
+    "body": "{\"status\":406,\"error\":\"Not Acceptable\"}"
+  },
+  {
+    "name": "first_wins star",
+    "path": "/probes/first_wins",
+    "accept": "*/*",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "first 2"
+  },
+  {
+    "name": "first_wins none",
+    "path": "/probes/first_wins",
+    "accept": null,
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "first 2"
+  },
+  {
+    "name": "first_wins json_html",
+    "path": "/probes/first_wins",
+    "accept": "application/json, text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "first 2"
+  },
+  {
+    "name": "first_wins png",
+    "path": "/probes/first_wins",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "first_wins browser",
+    "path": "/probes/first_wins",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "first 2"
+  },
+  {
+    "name": "registration_order html",
+    "path": "/probes/registration_order",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html arm"
+  },
+  {
+    "name": "registration_order json",
+    "path": "/probes/registration_order",
+    "accept": "application/json",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"arm\":\"json\"}"
+  },
+  {
+    "name": "registration_order star",
+    "path": "/probes/registration_order",
+    "accept": "*/*",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"arm\":\"json\"}"
+  },
+  {
+    "name": "registration_order none",
+    "path": "/probes/registration_order",
+    "accept": null,
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html arm"
+  },
+  {
+    "name": "registration_order json_html",
+    "path": "/probes/registration_order",
+    "accept": "application/json, text/html",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"arm\":\"json\"}"
+  },
+  {
+    "name": "registration_order png",
+    "path": "/probes/registration_order",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "registration_order browser",
+    "path": "/probes/registration_order",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html arm"
+  },
+  {
+    "name": "conditional html",
+    "path": "/probes/conditional",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html conditional"
+  },
+  {
+    "name": "conditional json",
+    "path": "/probes/conditional",
+    "accept": "application/json",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"kind\":\"conditional\"}"
+  },
+  {
+    "name": "conditional star",
+    "path": "/probes/conditional",
+    "accept": "*/*",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html conditional"
+  },
+  {
+    "name": "conditional none",
+    "path": "/probes/conditional",
+    "accept": null,
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html conditional"
+  },
+  {
+    "name": "conditional json_html",
+    "path": "/probes/conditional",
+    "accept": "application/json, text/html",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"kind\":\"conditional\"}"
+  },
+  {
+    "name": "conditional png",
+    "path": "/probes/conditional",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "conditional browser",
+    "path": "/probes/conditional",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html conditional"
+  },
+  {
+    "name": "branch_beside html",
+    "path": "/probes/branch_beside",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html branch"
+  },
+  {
+    "name": "branch_beside json",
+    "path": "/probes/branch_beside",
+    "accept": "application/json",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"kind\":\"direct\"}"
+  },
+  {
+    "name": "branch_beside star",
+    "path": "/probes/branch_beside",
+    "accept": "*/*",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"kind\":\"direct\"}"
+  },
+  {
+    "name": "branch_beside none",
+    "path": "/probes/branch_beside",
+    "accept": null,
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html branch"
+  },
+  {
+    "name": "branch_beside json_html",
+    "path": "/probes/branch_beside",
+    "accept": "application/json, text/html",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"kind\":\"direct\"}"
+  },
+  {
+    "name": "branch_beside png",
+    "path": "/probes/branch_beside",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "branch_beside browser",
+    "path": "/probes/branch_beside",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html branch"
+  },
+  {
+    "name": "none_registered html",
+    "path": "/probes/none_registered",
+    "accept": "text/html",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "none_registered json",
+    "path": "/probes/none_registered",
+    "accept": "application/json",
+    "status": 406,
+    "content_type": "application/json; charset=UTF-8",
+    "body": "{\"status\":406,\"error\":\"Not Acceptable\"}"
+  },
+  {
+    "name": "none_registered star",
+    "path": "/probes/none_registered",
+    "accept": "*/*",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "none_registered none",
+    "path": "/probes/none_registered",
+    "accept": null,
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "none_registered json_html",
+    "path": "/probes/none_registered",
+    "accept": "application/json, text/html",
+    "status": 406,
+    "content_type": "application/json; charset=UTF-8",
+    "body": "{\"status\":406,\"error\":\"Not Acceptable\"}"
+  },
+  {
+    "name": "none_registered png",
+    "path": "/probes/none_registered",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "none_registered browser",
+    "path": "/probes/none_registered",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "two_conditionals html",
+    "path": "/probes/two_conditionals",
+    "accept": "text/html",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "two_conditionals json",
+    "path": "/probes/two_conditionals",
+    "accept": "application/json",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"from\":\"second\"}"
+  },
+  {
+    "name": "two_conditionals star",
+    "path": "/probes/two_conditionals",
+    "accept": "*/*",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"from\":\"second\"}"
+  },
+  {
+    "name": "two_conditionals none",
+    "path": "/probes/two_conditionals",
+    "accept": null,
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "two_conditionals json_html",
+    "path": "/probes/two_conditionals",
+    "accept": "application/json, text/html",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"from\":\"second\"}"
+  },
+  {
+    "name": "two_conditionals png",
+    "path": "/probes/two_conditionals",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "two_conditionals browser",
+    "path": "/probes/two_conditionals",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "arm_locals html",
+    "path": "/probes/arm_locals",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html 1"
+  },
+  {
+    "name": "arm_locals json",
+    "path": "/probes/arm_locals",
+    "accept": "application/json",
+    "status": 406,
+    "content_type": "application/json; charset=UTF-8",
+    "body": "{\"status\":406,\"error\":\"Not Acceptable\"}"
+  },
+  {
+    "name": "arm_locals star",
+    "path": "/probes/arm_locals",
+    "accept": "*/*",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html 1"
+  },
+  {
+    "name": "arm_locals none",
+    "path": "/probes/arm_locals",
+    "accept": null,
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html 1"
+  },
+  {
+    "name": "arm_locals json_html",
+    "path": "/probes/arm_locals",
+    "accept": "application/json, text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html 1"
+  },
+  {
+    "name": "arm_locals png",
+    "path": "/probes/arm_locals",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "arm_locals browser",
+    "path": "/probes/arm_locals",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html 1"
+  },
+  {
+    "name": "tx_local html",
+    "path": "/probes/tx_local",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "from block"
+  },
+  {
+    "name": "tx_local json",
+    "path": "/probes/tx_local",
+    "accept": "application/json",
+    "status": 406,
+    "content_type": "application/json; charset=UTF-8",
+    "body": "{\"status\":406,\"error\":\"Not Acceptable\"}"
+  },
+  {
+    "name": "tx_local star",
+    "path": "/probes/tx_local",
+    "accept": "*/*",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "from block"
+  },
+  {
+    "name": "tx_local none",
+    "path": "/probes/tx_local",
+    "accept": null,
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "from block"
+  },
+  {
+    "name": "tx_local json_html",
+    "path": "/probes/tx_local",
+    "accept": "application/json, text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "from block"
+  },
+  {
+    "name": "tx_local png",
+    "path": "/probes/tx_local",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "tx_local browser",
+    "path": "/probes/tx_local",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "from block"
+  },
+  {
+    "name": "tx_action_local html",
+    "path": "/probes/tx_action_local",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "before"
+  },
+  {
+    "name": "tx_action_local json",
+    "path": "/probes/tx_action_local",
+    "accept": "application/json",
+    "status": 406,
+    "content_type": "application/json; charset=UTF-8",
+    "body": "{\"status\":406,\"error\":\"Not Acceptable\"}"
+  },
+  {
+    "name": "tx_action_local star",
+    "path": "/probes/tx_action_local",
+    "accept": "*/*",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "before"
+  },
+  {
+    "name": "tx_action_local none",
+    "path": "/probes/tx_action_local",
+    "accept": null,
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "before"
+  },
+  {
+    "name": "tx_action_local json_html",
+    "path": "/probes/tx_action_local",
+    "accept": "application/json, text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "before"
+  },
+  {
+    "name": "tx_action_local png",
+    "path": "/probes/tx_action_local",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "tx_action_local browser",
+    "path": "/probes/tx_action_local",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "before"
+  },
+  {
+    "name": "in_block .json",
+    "path": "/probes/in_block.json",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"note\":\"inside\"}"
+  },
+  {
+    "name": "registration_order .json",
+    "path": "/probes/registration_order.json",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"arm\":\"json\"}"
+  },
+  {
+    "name": "tx_action_local change html",
+    "path": "/probes/tx_action_local?change=1",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "changed"
+  }
+]

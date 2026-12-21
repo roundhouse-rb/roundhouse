@@ -282,6 +282,9 @@ require_relative "runtime/sidekiq_worker"
 # Broadcasts between processes through Redis, for config/cable.yml's
 # `adapter: redis` (a façade unless the tree is on :sidekiq).
 require_relative "runtime/redis_cable"
+# Broadcasts between processes through SQLite, for config/cable.yml's
+# `adapter: solid_cable` (a façade unless the tree names one).
+require_relative "runtime/solid_cable"
 # Per-request state per THREAD -- reopens Current, the view slots, the
 # broadcast log, the job queue and the store memo (see the file).
 require_relative "runtime/thread_state"
@@ -377,13 +380,48 @@ require_relative "runtime/action_controller_head"
 # `Controller.action(name)`, which a gem's middleware calls (Warden's failure app).
 require_relative "runtime/action_controller_endpoint"
 require_relative "runtime/action_controller_render"
+require_relative "runtime/action_controller_render_cruby"
 # Rails' FlashHash keeps any key; the shared Flash keeps notice/alert, which every target can type.
 require_relative "runtime/flash_any_key"
 require_relative "runtime/active_record_attribute_keys"
+require_relative "runtime/active_record_migration_cruby"
 require_relative "runtime/route_helpers_routes"
 # Rails 8.1.4 `send_data(filename:)`: the Content-Disposition escaping
 # works over UTF-8 bytes, so it is a Ruby-family reopen as well.
 require_relative "runtime/action_controller_send_data"
+# Rails 8 defaults `ActiveSupport::Logger.new(io)` to `SimpleFormatter`
+# (plain `"#{msg}\n"` without Ruby `::Logger::Formatter`'s timestamp header),
+# while still honoring custom `logger.formatter = ...`. Loaded after gems so
+# stdlib `logger` does not trigger duplicate-constant warnings, and before
+# `app/models` so subsequent `require_relative "../runtime/logger"` is a no-op.
+begin
+  prev_verbose = $VERBOSE
+  $VERBOSE = nil
+  require_relative "runtime/logger"
+rescue LoadError
+ensure
+  $VERBOSE = prev_verbose
+end
+if defined?(ActiveSupport::Logger)
+  module ActiveSupport
+    class Logger
+      unless const_defined?(:SimpleFormatter, false)
+        class SimpleFormatter < ::Logger::Formatter
+          def call(_severity, _timestamp, _progname, msg)
+            "#{String === msg ? msg : msg.inspect}\n"
+          end
+        end
+      end
+
+      alias_method :_rh_orig_initialize, :initialize unless method_defined?(:_rh_orig_initialize)
+
+      def initialize(io)
+        _rh_orig_initialize(io)
+        @formatter = SimpleFormatter.new
+      end
+    end
+  end
+end
 # The app/models.rb aggregator (generated — see apply_models_aggregator)
 # loads every model/support class. Model files only require their own
 # LOAD-time deps (superclass, class-body consts); method-body references

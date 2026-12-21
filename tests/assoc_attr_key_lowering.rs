@@ -123,3 +123,41 @@ fn an_unrelated_method_is_untouched() {
         "`notify` is not a mass-assignment entry:\n{ir}"
     );
 }
+
+/// A model's own receiverless `update!(creator: best)` over a nilable CALL:
+/// the Ruby family binds it once (`(__assoc_keyN = best) && …id`); a
+/// strict target, whose emitter cannot render that binding inside an
+/// argument, keeps the key and reports it instead of emitting broken code.
+#[test]
+fn a_nilable_call_value_is_bound_on_ruby_and_reported_on_strict_targets() {
+    let room = r#"class Room < ApplicationRecord
+  belongs_to :creator, class_name: "User"
+
+  def hand_over
+    update!(creator: best)
+  end
+
+  def best
+    User.find_by(name: "x")
+  end
+end
+"#;
+    let lowered = |target| {
+        let files = vec![
+            ("db/schema.rb", SCHEMA),
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n"),
+            ("app/models/user.rb", "class User < ApplicationRecord\nend\n"),
+            ("app/models/room.rb", room),
+        ];
+        let mut app = ingest_app_from_tree(tree(&files)).expect("ingest");
+        let diags = roundhouse::session::analyze_and_lower_for(&mut app, target);
+        let model = app.models.iter().find(|m| m.name.0.as_str() == "Room").expect("Room");
+        let body = model.methods().find(|m| m.name.as_str() == "hand_over").map(|m| format!("{:?}", m.body)).unwrap();
+        let reported = diags.iter().any(|d| d.message.contains("bound once only on the Ruby family"));
+        (body, reported)
+    };
+    let (ruby, ruby_reported) = lowered(roundhouse::build_target::BuildTarget::Ruby);
+    assert!(ruby.contains("__assoc_key") && ruby.contains("creator_id") && !ruby_reported, "{ruby}");
+    let (rust, rust_reported) = lowered(roundhouse::build_target::BuildTarget::Rust);
+    assert!(!rust.contains("__assoc_key") && rust.contains("\"creator\"") && rust_reported, "{rust}");
+}

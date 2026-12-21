@@ -20,10 +20,13 @@
 # Nothing is retried and nothing survives a restart: the ledgered limit
 # of the in-process queue (docs/pipeline/runtime.md).
 module ActiveJob
+  # Seconds the drain waits after a pass that raised before it tries again.
+  DRAIN_RETRY_PAUSE = 1.0
   @drain_pid = nil
   @drain_mutex = Mutex.new
   @wake = nil
   @serving = false
+  @recurring_pid = nil
 
   def self.drain_in_background!
     register_drain
@@ -37,6 +40,51 @@ module ActiveJob
   class << self
     alias_method :record_performed_for_tests, :record_performed
     alias_method :enqueue_locked, :enqueue_on
+    alias_method :schedule_locked, :schedule
+    alias_method :recur_in_any_process, :recur
+  end
+
+  # Solid Queue's recurring tasks (config/recurring.yml), started by
+  # config.ru. A clustered Puma or a Falcon loads config.ru in the parent
+  # and forks the workers from it, each with a copy of the schedule; a
+  # task's job is enqueued only in the process that started it, so it
+  # runs once per firing as under Solid Queue's one scheduler.
+  def self.start_recurring_tasks
+    @recurring_pid = Process.pid
+    Rails.application.start_recurring_tasks
+  end
+
+  # Several workers, one owner (config/puma.rb, falcon.rb): the worker
+  # that takes `lock_path` starts the recurring tasks. The others keep
+  # trying in the background, every RECURRING_RETRY seconds, without
+  # holding up their boot, so when the owner goes (a restart that starts
+  # its replacement first, a worker count turned down) a serving worker
+  # takes over. `runner` runs the retry, as `start_drainer`'s does.
+  RECURRING_RETRY = 5.0
+
+  def self.claim_recurring_tasks(lock_path, &runner)
+    return if own_recurring_tasks(lock_path)
+    work = -> { loop { sleep(RECURRING_RETRY); break if own_recurring_tasks(lock_path) } }
+    runner ? runner.call(work) : Thread.new(&work)
+    nil
+  end
+
+  def self.own_recurring_tasks(lock_path)
+    lock = File.open(lock_path, File::RDWR | File::CREAT, 0o600)
+    unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+      lock.close
+      return false
+    end
+    # Held open for as long as this process lives: closing it frees it.
+    @recurring_lock = lock
+    start_recurring_tasks
+    true
+  end
+
+  def self.recur(every, offset, work)
+    pid = @recurring_pid
+    recur_in_any_process(every, offset, -> { work.call if pid.nil? || Process.pid == pid
+    nil })
   end
 
   def self.record_performed(job_name)
@@ -47,6 +95,15 @@ module ActiveJob
   def self.enqueue_on(queue, work)
     start_drainer if @drain_pid != Process.pid
     enqueue_locked(queue, work)
+    @wake << true
+    nil
+  end
+
+  # A job for later wakes the drain too, so it sleeps only until the
+  # soonest one is due.
+  def self.schedule(at, queue, release)
+    start_drainer if @drain_pid != Process.pid
+    schedule_locked(at, queue, release)
     @wake << true
     nil
   end
@@ -72,12 +129,18 @@ module ActiveJob
 
   def self.drain_loop(wake)
     loop do
-      wake.pop
+      # Until something is enqueued, or the soonest scheduled job is due.
+      due_in = next_due_in
+      due_in < 0.0 ? wake.pop : wake.pop(timeout: due_in)
       wake.clear
       begin
+        Db.with_connection { promote_due } if next_due_in == 0.0
         Db.with_connection { drain } while pending_count > 0
       rescue StandardError => e
         warn "[job] drain failed: " + e.message
+        # Not again at once: a job left due (its release could not get a
+        # connection, say) would have the loop retry without a pause.
+        sleep(DRAIN_RETRY_PAUSE)
       end
     end
   end

@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+# Not /bin/sh: dash drops environment names with a hyphen, such as CARGO_BIN_EXE_roundhouse-ast, on exec.
+import os
+import sys
+
+rustc, *args = sys.argv[1:]
+crate = args[args.index("--crate-name") + 1] if "--crate-name" in args else None
+# Not a profile setting: a Cargo profile cannot tell the library from the test crates of the same package.
+if crate == "all_tests" or (crate == "roundhouse" and "--test" in args):
+    args += ["-C", "opt-level=0"]
+os.execvp(rustc, [rustc, *args])

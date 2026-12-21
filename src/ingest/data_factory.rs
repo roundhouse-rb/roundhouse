@@ -175,7 +175,8 @@ pub(super) fn collect(
                     .filter_map(|arg| arg.as_assoc_node()).find(|arg| super::util::symbol_or_string_value(&arg.key()).as_deref() == Some("to"))
                     .and_then(|arg| super::util::symbol_or_string_value(&arg.value()));
                 let members = call.arguments().map(|args| args.arguments().iter().filter_map(|arg| super::util::symbol_or_string_value(&arg)).collect::<Vec<_>>()).unwrap_or_default();
-                if !target.as_ref().is_some_and(|target| members.contains(target)) {
+                // Or a method the block writes: like a member, it is the class's own, so the forwarder's bare read finds it.
+                if !target.as_ref().is_some_and(|target| members.contains(target) || written_reader(block.body(), target)) {
                     return Err(IngestError::Unsupported { file: file.into(), message: "Data delegate constant target or non-member target has unverified lexical lookup".into() });
                 }
                 // The shared delegate pass validates options and expands these forwarders.
@@ -231,6 +232,12 @@ pub(super) fn collect(
         });
     }
     Ok(factories)
+}
+
+/// Whether the block writes `def <name>`, an instance method that takes nothing.
+fn written_reader(body: Option<Node<'_>>, name: &str) -> bool {
+    body.map(flatten_statements).unwrap_or_default().iter().filter_map(visibility::definition)
+        .any(|def| def.receiver().is_none() && def.parameters().is_none() && constant_id_str(&def.name()) == name)
 }
 
 /// `include A, B` of constants, with no receiver or block: each path as written.

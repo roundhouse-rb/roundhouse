@@ -565,6 +565,58 @@ pub(super) fn ingest_empty_modules(source: &[u8], file: &str) -> IngestResult<Ve
     Ok(out)
 }
 
+fn is_marker_concern_module(scope: &[String], module: &ruby_prism::ModuleNode<'_>) -> bool {
+    if !scope.is_empty()
+        && module_name_path(module).as_deref() == Some(&["ClassMethods".to_string()])
+    {
+        return false;
+    }
+    let Some(body) = module.body() else { return false };
+    let statements = flatten_statements(body);
+    !statements.is_empty()
+        && statements.iter().all(|stmt| {
+            stmt.as_call_node().is_some_and(|call| {
+                call.receiver().is_none_or(|r| r.as_self_node().is_some())
+                    && call.block().is_none()
+                    && constant_id_str(&call.name()) == "extend"
+                    && call.arguments().is_some_and(|args| {
+                        !args.arguments().is_empty()
+                            && args.arguments().iter().all(|arg| {
+                                constant_path_of(&arg).is_some_and(|p| {
+                                    p.join("::").trim_start_matches("::") == "ActiveSupport::Concern"
+                                })
+                            })
+                    })
+            })
+        })
+}
+
+fn has_marker_concern(root: &Node<'_>) -> bool {
+    find_all_module_declarations_with_scope(root)
+        .iter()
+        .any(|(scope, module)| is_marker_concern_module(scope, module))
+}
+
+/// Marker `ActiveSupport::Concern` modules (`module Tag; extend ActiveSupport::Concern; end`)
+/// whose body has only `extend ActiveSupport::Concern` (no methods, constants,
+/// includes, or nested declarations). They carry no methods of their own, but
+/// app classes include them as runtime ancestors (`include Tag`, `obj.is_a?(Tag)`,
+/// `Klass < Tag`), so the module constant itself must exist in the app.
+pub(super) fn ingest_marker_concerns(source: &[u8], file: &str) -> IngestResult<Vec<LibraryClass>> {
+    let result = super::prism::parse_silent(source);
+    let root = result.node();
+    let mut out = Vec::new();
+    for (scope, module) in find_all_module_declarations_with_scope(&root) {
+        if !is_marker_concern_module(&scope, &module) {
+            continue;
+        }
+        let mut lc = library_class_from_module_node_with_scope(&module, &scope, file)?;
+        lc.parent_span = super::util::node_span(&module.constant_path(), file);
+        out.push(lc);
+    }
+    Ok(out)
+}
+
 /// `Walk::All` walks every declaration; `NestedIn(outer)` walks only
 /// nested ones and top-level compact names under `outer`; `Beside(model)`
 /// walks every class and module but `model` and the ones under it, and
@@ -788,6 +840,11 @@ fn ingest_library_classes_impl(
                     let Some(name) = path.pop() else { continue };
                     if path.join("::") != class.name.0.as_str()
                         || stmt.location().start_offset() < statement.location().end_offset() { continue; }
+                    // `Loaf::Oven = Data.define(…)` beside `Loaf = Data.define(…)` is a class of its own, made by its own turn here.
+                    if file_data_class(&stmt, file)?.is_some() {
+                        own_constants.insert(stmt.location().start_offset());
+                        continue;
+                    }
                     let mut value = ingest_expr(&write.value(), file)?;
                     file_values.insert(value.span.start);
                     // The RHS is evaluated at file scope, not in the reopened class.
@@ -1035,6 +1092,8 @@ fn data_literal(value: &Expr) -> bool {
         ExprNode::Lit { value } => !matches!(value, Literal::Regex { .. }),
         ExprNode::Array { elements, .. } => elements.iter().all(data_literal),
         ExprNode::Hash { entries, .. } => entries.iter().all(|(key, value)| data_literal(key) && data_literal(value)),
+        // `"this side up".freeze`: a literal's own `freeze` answers the literal.
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if method.as_str() == "freeze" && args.is_empty() => data_literal(recv),
         _ => false,
     }
 }
@@ -2095,12 +2154,12 @@ fn route_super_to_synthesized(
     methods: &mut [MethodDef],
 ) -> Result<(), String> {
     fn contains_super(expr: &Expr, bare_only: bool) -> bool {
-        let mut found = matches!(&*expr.node, ExprNode::Super { args } if !bare_only || args.is_none());
+        let mut found = matches!(&*expr.node, ExprNode::Super { args, .. } if !bare_only || args.is_none());
         expr.node.for_each_child(&mut |child| found |= contains_super(child, bare_only));
         found
     }
     fn rewrite(expr: &mut Expr, target: &Symbol, params: &[Param]) {
-        if let ExprNode::Super { args } = &mut *expr.node {
+        if let ExprNode::Super { args, .. } = &mut *expr.node {
             // Bare `super` passes the method's own arguments on.
             let args = args.take().unwrap_or_else(|| params.iter().map(|p| local(p.name.as_str())).collect());
             *expr.node = ExprNode::Send {
@@ -3453,6 +3512,9 @@ impl DeclBody {
         let mixins_only = self.unknown_calls.iter().all(|call| match &*call.node {
             ExprNode::Send { recv: None, method, .. } if own_class_method(method) => true,
             // `eager_autoload do autoload :X end` (ActiveSupport::Autoload): the names it registers read no class variable.
+            // `[:find, :all].each do |m| define_method(m) do … end end` (active_hash's `ActiveFile::Base`): it defines
+            // methods, whose bodies run when called, and reads no class variable as it loads.
+            _ if defines_over_symbol_list(call) => true,
             ExprNode::Send { recv: None, method, args, block: Some(block), .. } if method.as_str() == "eager_autoload" && args.is_empty() => {
                 matches!(&*block.node, ExprNode::Lambda { params, body, .. } if params.is_empty() && autoload_only(body))
             }
@@ -3467,6 +3529,17 @@ impl DeclBody {
                     || (method.as_str() == "autoload" && matches!(args.as_slice(), [name] if matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { .. } })))
                     || (matches!(method.as_str(), "private_constant" | "public_constant" | "private_class_method" | "public_class_method")
                         && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })))
+                    // `class_attribute :filename, instance_reader: false` (active_hash's `ActiveFile::Base`): names and
+                    // literal options declare accessors and read no class variable; a `default:` is read where it stands.
+                    || (method.as_str() == "class_attribute"
+                        && args.iter().all(|a| match &*a.node {
+                            ExprNode::Lit { value: Literal::Sym { .. } } => true,
+                            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| {
+                                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() != "default")
+                                    && matches!(&*v.node, ExprNode::Lit { .. })
+                            }),
+                            _ => false,
+                        }))
             }
             _ => false,
         });
@@ -3488,6 +3561,28 @@ impl DeclBody {
         }
         Ok(())
     }
+}
+
+/// `[:a, :b].each do |m| define_method(m) do … end end`: a loop over literal Symbols whose body only defines methods
+/// named by its parameter.
+fn defines_over_symbol_list(call: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, args, block: Some(block), .. } = &*call.node else { return false };
+    let ExprNode::Array { elements, .. } = &*recv.node else { return false };
+    let ExprNode::Lambda { params, body, .. } = &*block.node else { return false };
+    let [param] = params.as_slice() else { return false };
+    let statements: Vec<&Expr> = match &*body.node {
+        ExprNode::Seq { exprs } => exprs.iter().collect(),
+        _ => vec![body],
+    };
+    method.as_str() == "each"
+        && args.is_empty()
+        && !elements.is_empty()
+        && elements.iter().all(|e| matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { .. } }))
+        && statements.iter().all(|s| {
+            matches!(&*s.node, ExprNode::Send { recv: None, method, args, block: Some(_), .. }
+                if method.as_str() == "define_method"
+                    && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Var { name, .. } if name == param)))
+        })
 }
 
 /// `@@x << v`, or `self.x = v` through the body's own writer: a call whose arguments are order-safe values.
@@ -4178,6 +4273,10 @@ fn walk_decl_body_hosted<'pr>(
     let mut module_function_named: Vec<String> = Vec::new();
     let mut direct_def_positions: Vec<usize> = Vec::new();
     let mut module_function_copies = Vec::new();
+    // Class-method copies of the instance defs, aliases and attribute accessors an `extend self` reaches.
+    let mut extend_self_copies: Vec<MethodDef> = Vec::new();
+    // Where in `out.methods` an instance method stands that `extend self` keeps in its class-method form alone.
+    let mut extend_self_promoted: Vec<usize> = Vec::new();
 
     let Some(b) = body else {
         return Ok(out);
@@ -4312,6 +4411,20 @@ fn walk_decl_body_hosted<'pr>(
     // A module mixed in before `X = … unless defined?(X)` may hold `X` already.
     let mut mixed_in = false;
     let const_locals = constant_body_locals(&statements);
+    // `extend self` closing the body (auto_html's `TagHelper`) reaches the defs above it: Ruby looks a singleton method up when it is called.
+    // Those defs keep their instance form (the module may be included as well) and gain a class-method copy; the defs
+    // below the line took the class-method form alone before this and still do.
+    let extend_self_ahead = statements.iter().any(|stmt| {
+        stmt.as_call_node().is_some_and(|call| {
+            call.receiver().is_none()
+                && constant_id_str(&call.name()) == "extend"
+                && call.arguments().is_some_and(|a| {
+                    let args: Vec<_> = a.arguments().iter().collect();
+                    args.len() == 1 && args[0].as_self_node().is_some()
+                })
+        })
+    });
+    let class_side = super::multi_constants::ClassSide::of(owner, &statements);
     let mut local_history: Vec<Expr> = Vec::new();
     for statement in statements {
         // Not dropped with the body's other locals: a constant built from them (fugit's `NHOURS = sixties[0, 13]…`) replays their writes ahead of its value.
@@ -4480,7 +4593,7 @@ fn walk_decl_body_hosted<'pr>(
         }
         // `APPROVED, DECLINED = 1, "declined"`: one constant per target, in
         // order, as the single writes above.
-        if let Some(writes) = constant_multi_write(&stmt) {
+        if let Some(writes) = class_side.constant_multi_write(&stmt) {
             for (name, value) in writes {
                 out.constants.push((name, ingest_expr(&value, file)?));
             }
@@ -4579,8 +4692,13 @@ fn walk_decl_body_hosted<'pr>(
                     m.visibility = crate::dialect::MethodVisibility::Public;
                 }
             }
+            let promoted = extend_self_active && !mode.is_class_side() && m.receiver == MethodReceiver::Instance;
             if mode.is_class_side() || module_function_active || extend_self_active {
                 m.receiver = MethodReceiver::Class;
+            } else if extend_self_ahead && m.receiver == MethodReceiver::Instance {
+                // As below: a real `def` replaces the copy of an `attr_*` half of the name.
+                extend_self_copies.retain(|copy| copy.name != m.name || copy.kind == crate::dialect::AccessorKind::Method);
+                extend_self_copies.push(class_side_copy(&m));
             }
             // A real `def` replaces a synthesized attr_* half of the
             // same name (Ruby last-definition-wins for
@@ -4591,7 +4709,7 @@ fn walk_decl_body_hosted<'pr>(
             if let Some(idx) = out
                 .methods
                 .iter()
-                .position(|e| e.name == m.name && e.receiver == m.receiver)
+                .rposition(|e| e.name == m.name && e.receiver == m.receiver)
             {
                 let existing = &out.methods[idx];
                 let existing_is_attr_half = existing.signature.is_none()
@@ -4620,15 +4738,24 @@ fn walk_decl_body_hosted<'pr>(
                     };
                 if existing_is_attr_half {
                     out.methods[idx] = m;
+                    if promoted {
+                        extend_self_promoted.push(idx);
+                    }
                     if !direct_def_positions.iter().any(|p| *p == idx) {
                         direct_def_positions.push(idx);
                     }
                 } else {
                     // Duplicate real `def` — keep both.
+                    if promoted {
+                        extend_self_promoted.push(out.methods.len());
+                    }
                     direct_def_positions.push(out.methods.len());
                     out.methods.push(m);
                 }
             } else {
+                if promoted {
+                    extend_self_promoted.push(out.methods.len());
+                }
                 direct_def_positions.push(out.methods.len());
                 out.methods.push(m);
             }
@@ -4779,13 +4906,11 @@ fn walk_decl_body_hosted<'pr>(
                     out.methods.push(method);
                     continue;
                 }
-                // Under `extend self` a def above is kept in its class-method form alone (chunky_png's
-                // `alias from_hsb from_hsv` in `module Color; extend self`), which the alias copies. Not under
-                // `module_function`, whose includer keeps the private instance alias the class form would lose.
-                let promoted = receiver == MethodReceiver::Instance && extend_self_active;
-                if let Some(source) = out.methods.iter().rposition(|method| {
-                    method.name.as_str() == from && (method.receiver == receiver || (promoted && method.receiver == MethodReceiver::Class))
-                }) {
+                // A def below `extend self` is kept in its class-method form alone (chunky_png's
+                // `alias from_hsb from_hsv` in `module Color; extend self`), which the alias copies; a `def self.` of
+                // the name is another method, which Ruby's alias does not see. Not under `module_function`, whose
+                // includer keeps the private instance alias the class form would lose.
+                if let Some(source) = alias_source_named(&from, &out.methods, receiver, &extend_self_promoted) {
                     let mut copy = copy_aliased_method(&out.methods[source], to.as_str());
                     copy.name_span = Span {
                         file: super::sources::file_id(file),
@@ -4793,7 +4918,38 @@ fn walk_decl_body_hosted<'pr>(
                         end: alias.location().end_offset() as u32,
                     };
                     visibility.apply(&statement, &mut copy);
+                    if extend_self_promoted.contains(&source) {
+                        extend_self_promoted.push(out.methods.len());
+                    } else if extend_self_ahead && copy.receiver == MethodReceiver::Instance {
+                        queue_alias_class_copy(&mut out.methods, &copy, &extend_self_promoted, &mut extend_self_copies);
+                    }
                     out.methods.push(copy);
+                    continue;
+                }
+                // A forwarder an earlier `delegate` of this body declares: `delegate` expands later, and the alias
+                // becomes a forwarder of its own there (`delegate_declarations`).
+                // Not one the body makes private or protected (`private :count_all`): the forwarder `delegate` expands
+                // is public, so such an alias stays refused rather than emitted public.
+                // Nor a name the body defines itself: a marker on it is recorded against that definition, which the
+                // forwarder would not carry.
+                if receiver == MethodReceiver::Instance
+                    && !visibility.changes_undefined(to.as_str())
+                    && !out.methods.iter().any(|method| method.name.as_str() == to && method.receiver == receiver)
+                    && out.unknown_calls.iter().any(|call| super::delegate::declarations::declares_forwarder(call, from.as_str()))
+                {
+                    let span = Span {
+                        file: super::sources::file_id(file),
+                        start: alias.location().start_offset() as u32,
+                        end: alias.location().end_offset() as u32,
+                    };
+                    let sym = |name: &str| crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: Symbol::from(name) } });
+                    out.unknown_calls.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Send {
+                        recv: None,
+                        method: Symbol::from("alias_method"),
+                        args: vec![sym(&to), sym(&from)],
+                        block: None,
+                        parenthesized: false,
+                    }));
                     continue;
                 }
                 // One an ancestor may define: the support walk captures
@@ -4814,6 +4970,25 @@ fn walk_decl_body_hosted<'pr>(
             return Err(super::error_site::at(
                 IngestError::Unsupported { file: file.into(), message: super::inherited_alias::REFUSAL.into() },
                 &alias.as_node(),
+            ));
+        }
+        // `alias_method :name, :forwarded` over a definition of `name` above it: the delegate expansion would add a
+        // forwarder beside that definition, whose markers it would not carry (the keyword `alias` refuses the same).
+        if let Some(call) = stmt.as_call_node()
+            && call.receiver().is_none()
+            && constant_id_str(&call.name()) == "alias_method"
+            && !mode.is_class_side()
+            && let Some(args) = call.arguments()
+            && let [to, from] = args.arguments().iter().collect::<Vec<_>>().as_slice()
+            && let (Some(to), Some(from)) = (symbol_value(to), symbol_value(from))
+            && out.methods.iter().any(|method| method.name.as_str() == to && method.receiver == MethodReceiver::Instance)
+            // Not where a `def` of the source replaced the forwarder: the alias copies that definition, as before.
+            && !out.methods.iter().any(|method| method.name.as_str() == from && method.receiver == MethodReceiver::Instance)
+            && out.unknown_calls.iter().any(|c| super::delegate::declarations::declares_forwarder(c, from.as_str()))
+        {
+            return Err(super::error_site::at(
+                IngestError::Unsupported { file: file.into(), message: super::inherited_alias::REFUSAL.into() },
+                &call.as_node(),
             ));
         }
         if let Some(call) = stmt.as_call_node() {
@@ -5096,17 +5271,20 @@ fn walk_decl_body_hosted<'pr>(
                     }
                     "attr_reader" | "attr_writer" | "attr_accessor"
                     | "cattr_reader" | "cattr_writer" | "cattr_accessor"
-                    | "mattr_reader" | "mattr_writer" | "mattr_accessor" => {
+                    | "mattr_reader" | "mattr_writer" | "mattr_accessor"
+                    | "identified_by" => {
                         // Lower to method definitions at ingest time
                         // (per the YAGNI-on-round-trip decision):
                         //   attr_reader :foo  → def foo; @foo; end
                         //   attr_writer :foo  → def foo=(v); @foo = v; end
                         //   attr_accessor :foo → both
+                        //   identified_by :foo (ActionCable::Connection) → attr_accessor :foo
                         // The `cattr_*` / `mattr_*` (ActiveSupport class- and
                         // module-level attribute accessors) use @@ storage
                         // shared across the class hierarchy. We model the
                         // class form (Rails also makes instance-level
                         // copies; models synthesize those separately).
+                        let is_identified_by = kw == "identified_by";
                         let is_class_attr =
                             kw.starts_with("cattr_") || kw.starts_with("mattr_");
                         let mut names: Vec<Symbol> = Vec::new();
@@ -5115,6 +5293,8 @@ fn walk_decl_body_hosted<'pr>(
                             for arg in args.arguments().iter() {
                                 if let Some(s) = symbol_value(&arg) {
                                     names.push(Symbol::from(s));
+                                } else if is_identified_by {
+                                    unread_splat = true;
                                 } else if let Some(splat) = arg.as_splat_node() {
                                     // `attr_reader *PROPERTIES` (mission_control's JobsRelation): the names a constant of the
                                     // body above holds as a literal list. Not dropped where it holds no such list.
@@ -5136,7 +5316,7 @@ fn walk_decl_body_hosted<'pr>(
                                 }
                             }
                         }
-                        if unread_splat {
+                        if unread_splat || (is_identified_by && names.is_empty()) {
                             if let Ok(e) = ingest_expr(&stmt, file) {
                                 out.unknown_calls.push(e);
                             }
@@ -5177,8 +5357,8 @@ fn walk_decl_body_hosted<'pr>(
                             end: call.location().end_offset() as u32,
                         };
                         for name in &names {
-                            let want_reader = kw.ends_with("_reader") || kw.ends_with("_accessor");
-                            let want_writer = kw.ends_with("_writer") || kw.ends_with("_accessor");
+                            let want_reader = is_identified_by || kw.ends_with("_reader") || kw.ends_with("_accessor");
+                            let want_writer = is_identified_by || kw.ends_with("_writer") || kw.ends_with("_accessor");
                             if want_reader {
                                 let mut method = if is_class_attr {
                                     synth_mattr_reader(owner, name, recv)
@@ -5187,14 +5367,7 @@ fn walk_decl_body_hosted<'pr>(
                                 };
                                 method.name_span = name_span;
                                 visibility.apply(&statement, &mut method);
-                                // Skip when a `def` of this name already
-                                // walked (unusual order); a later `def`
-                                // replaces via the push path above.
-                                if !out.methods.iter().any(|e| {
-                                    e.name == method.name && e.receiver == method.receiver
-                                }) {
-                                    out.methods.push(method);
-                                }
+                                place_accessor(&mut out.methods, method, extend_self_ahead, &extend_self_promoted, &mut extend_self_copies);
                             }
                             if want_writer {
                                 let mut method = if is_class_attr {
@@ -5204,11 +5377,7 @@ fn walk_decl_body_hosted<'pr>(
                                 };
                                 method.name_span = name_span;
                                 visibility.apply(&statement, &mut method);
-                                if !out.methods.iter().any(|e| {
-                                    e.name == method.name && e.receiver == method.receiver
-                                }) {
-                                    out.methods.push(method);
-                                }
+                                place_accessor(&mut out.methods, method, extend_self_ahead, &extend_self_promoted, &mut extend_self_copies);
                             }
                             // Rails' instance copies, which a module's includer or extender calls (Doorkeeper's
                             // `extend Registry` then `register`, which reads `flows`): the owner's value.
@@ -5237,10 +5406,10 @@ fn walk_decl_body_hosted<'pr>(
                     // not define (an inherited or gem method) is still
                     // captured below.
                     "alias_method"
-                        if alias_source(&call, &out.methods, mode.is_class_side()).is_some() =>
+                        if alias_source(&call, &out.methods, mode.is_class_side(), &extend_self_promoted).is_some() =>
                     {
                         let (to, source) =
-                            alias_source(&call, &out.methods, mode.is_class_side()).unwrap();
+                            alias_source(&call, &out.methods, mode.is_class_side(), &extend_self_promoted).unwrap();
                         let mut copy = copy_aliased_method(&out.methods[source], to.as_str());
                         copy.name_span = Span {
                             file: super::sources::file_id(file),
@@ -5248,6 +5417,11 @@ fn walk_decl_body_hosted<'pr>(
                             end: call.location().end_offset() as u32,
                         };
                         visibility.apply(&statement, &mut copy);
+                        if extend_self_promoted.contains(&source) {
+                            extend_self_promoted.push(out.methods.len());
+                        } else if extend_self_ahead && copy.receiver == MethodReceiver::Instance {
+                            queue_alias_class_copy(&mut out.methods, &copy, &extend_self_promoted, &mut extend_self_copies);
+                        }
                         out.methods.push(copy);
                     }
                     // `extend self` — the spelling campfire's
@@ -5418,6 +5592,14 @@ fn walk_decl_body_hosted<'pr>(
             Some(existing) if existing < at => out.methods[existing] = copy,
             Some(_) => {}
             None => out.methods.push(copy),
+        }
+    }
+    // A class-method def of the body's own wins over a copy. Every copy of a name is queued, in order, as a repeated
+    // instance `def` is: the last one is the one Ruby runs.
+    let own_class_side: Vec<_> = out.methods.iter().filter(|e| e.receiver == MethodReceiver::Class).map(|e| e.name.clone()).collect();
+    for copy in extend_self_copies {
+        if !own_class_side.contains(&copy.name) {
+            out.methods.push(copy);
         }
     }
 
@@ -6124,18 +6306,77 @@ pub(super) fn alias_keyword_name(node: &ruby_prism::Node<'_>) -> Option<String> 
         .map(|call| constant_id_str(&call.name()).to_string())
 }
 
+/// The new name an `alias_method` call gives, and where in `methods` the method it copies stands.
+/// `promoted` are the positions `extend self` keeps in class-method form alone: instance methods in Ruby, so an
+/// instance alias copies one.
 pub(super) fn alias_source(
     call: &ruby_prism::CallNode<'_>,
     methods: &[MethodDef],
     class_side: bool,
+    promoted: &[usize],
 ) -> Option<(String, usize)> {
     let args: Vec<String> =
         call.arguments()?.arguments().iter().filter_map(|a| symbol_value(&a)).collect();
     let [to, from] = args.as_slice() else { return None };
     let receiver = if class_side { MethodReceiver::Class } else { MethodReceiver::Instance };
-    let source =
-        methods.iter().rposition(|m| m.name.as_str() == from.as_str() && m.receiver == receiver)?;
+    let source = alias_source_named(from, methods, receiver, promoted)?;
     Some((to.clone(), source))
+}
+
+/// The last definition of `from` an alias on the `receiver` side copies (`alias_source`).
+fn alias_source_named(from: &str, methods: &[MethodDef], receiver: MethodReceiver, promoted: &[usize]) -> Option<usize> {
+    (0..methods.len()).rev().find(|at| {
+        methods[*at].name.as_str() == from && (methods[*at].receiver == receiver || promoted.contains(at))
+    })
+}
+
+fn queue_alias_class_copy(methods: &mut Vec<MethodDef>, copy: &MethodDef, extend_self_promoted: &[usize], extend_self_copies: &mut Vec<MethodDef>) {
+    admit_class_copy(methods, class_side_copy(copy), extend_self_promoted, extend_self_copies);
+}
+
+/// The class-side form `extend self` gives an instance method written after the line.
+fn admit_class_copy(methods: &mut Vec<MethodDef>, copy: MethodDef, extend_self_promoted: &[usize], extend_self_copies: &mut Vec<MethodDef>) {
+    // Not queued behind a def below `extend self` of the name, whose class form the final filter would keep as an explicit `def self.`; nor written over it, which a source-ordered `BEFORE = target` between the two still calls.
+    if extend_self_promoted.iter().any(|at| methods[*at].name == copy.name) {
+        methods.push(copy);
+    } else {
+        extend_self_copies.push(copy);
+    }
+}
+
+fn place_accessor(
+    methods: &mut Vec<MethodDef>,
+    method: MethodDef,
+    extend_self_ahead: bool,
+    extend_self_promoted: &[usize],
+    extend_self_copies: &mut Vec<MethodDef>,
+) {
+    let existing = methods.iter().rposition(|e| e.name == method.name && e.receiver == method.receiver);
+    let queue_copy = extend_self_ahead && method.receiver == MethodReceiver::Instance;
+    match existing {
+        None => {
+            if queue_copy {
+                extend_self_copies.retain(|copy| copy.name != method.name);
+                admit_class_copy(methods, class_side_copy(&method), extend_self_promoted, extend_self_copies);
+            }
+            methods.push(method);
+        }
+        // Not skipped after a real `def`: Ruby's `attr_reader` replaces it. Nor replaced in place: a source-ordered body can call the def between the two (`BEFORE = x`), and `module_function :name` already copied it, so both stay and the later one wins. An accessor half, or a def below `extend self` kept in its class-method form alone, keeps the earlier walk.
+        Some(idx) if methods[idx].kind == crate::dialect::AccessorKind::Method && !extend_self_promoted.contains(&idx) => {
+            if queue_copy {
+                admit_class_copy(methods, class_side_copy(&method), extend_self_promoted, extend_self_copies);
+            }
+            methods.push(method);
+        }
+        Some(_) => {}
+    }
+}
+
+/// The class-method form `extend self` gives an instance method, beside the instance form.
+fn class_side_copy(method: &MethodDef) -> MethodDef {
+    let mut copy = method.clone();
+    copy.receiver = MethodReceiver::Class;
+    copy
 }
 
 /// The method an `alias` or `alias_method` copies: `source` under
@@ -6625,7 +6866,18 @@ pub(super) fn ingest_library_method(
     owner: &ClassId,
     file: &str,
 ) -> IngestResult<crate::dialect::MethodDef> {
-    ingest_library_method_with_keywords(def, owner, file, false)
+    ingest_library_method_inner(def, owner, file, false, false)
+}
+
+/// Ingest a test-class helper method: keeps keywords intact when an optional
+/// keyword before another keyword (or `**rest`) has a non-context-free default
+/// (e.g. `since: NOW - 10_800`) that call-site flattening cannot inline.
+pub(super) fn ingest_test_helper_method(
+    def: &ruby_prism::DefNode<'_>,
+    owner: &ClassId,
+    file: &str,
+) -> IngestResult<crate::dialect::MethodDef> {
+    ingest_library_method_inner(def, owner, file, false, true)
 }
 
 /// Ingest a library method, optionally retaining keyword parameters even where
@@ -6637,9 +6889,26 @@ pub(super) fn ingest_library_method_with_keywords(
     file: &str,
     preserve_keywords: bool,
 ) -> IngestResult<crate::dialect::MethodDef> {
+    ingest_library_method_inner(def, owner, file, preserve_keywords, false)
+}
+
+fn ingest_library_method_inner(
+    def: &ruby_prism::DefNode<'_>,
+    owner: &ClassId,
+    file: &str,
+    preserve_keywords: bool,
+    keep_non_literal_kw_defaults: bool,
+) -> IngestResult<crate::dialect::MethodDef> {
     use crate::dialect::{MethodDef, MethodReceiver};
 
     let formals = super::forwarding::parse(def);
+    // The forwarded `*` is a named rest on library methods: compute the
+    // effective support decision once so positional destructuring temporaries
+    // and body unpacking stay in sync with `unsupported_formals`.
+    let unsupported_formals = match formals.unsupported {
+        Some(crate::dialect::UnsupportedFormal::AnonymousRest) if formals.forwarded_rest_name.is_some() => None,
+        other => other,
+    };
     let name = Symbol::from(constant_id_str(&def.name()));
     let receiver = if def.receiver().is_some() {
         MethodReceiver::Class
@@ -6658,6 +6927,10 @@ pub(super) fn ingest_library_method_with_keywords(
         for req in pn.requireds().iter() {
             if let Some(rp) = req.as_required_parameter_node() {
                 params.push(Param::positional(Symbol::from(constant_id_str(&rp.name()))));
+            } else if unsupported_formals.is_none()
+                && let Some(tmp) = super::expr::destructured_param_temp(&req)
+            {
+                params.push(Param::positional(tmp));
             }
         }
         for opt in pn.optionals().iter() {
@@ -6670,7 +6943,10 @@ pub(super) fn ingest_library_method_with_keywords(
                 // omitting `opts` see `undefined`, breaking
                 // downstream `Object.entries(opts)` /
                 // `opts.merge(...)` chains in framework code.
-                let default = ingest_expr(&op.value(), file)?;
+                let mut default = ingest_expr(&op.value(), file)?;
+                if unsupported_formals.is_none() {
+                    default = super::expr::bind_destructured_locals_in_default(&pn, default);
+                }
                 params.push(Param::with_default(name, default));
             }
         }
@@ -6690,6 +6966,10 @@ pub(super) fn ingest_library_method_with_keywords(
         for post in pn.posts().iter() {
             if let Some(pp) = post.as_required_parameter_node() {
                 params.push(Param::positional(Symbol::from(constant_id_str(&pp.name()))));
+            } else if unsupported_formals.is_none()
+                && let Some(tmp) = super::expr::destructured_param_temp(&post)
+            {
+                params.push(Param::positional(tmp));
             }
         }
         // An optional keyword can only take the positional-with-default
@@ -6710,6 +6990,33 @@ pub(super) fn ingest_library_method_with_keywords(
         // both flattenings are MARKED below: `lower::kwrest_forward`
         // repairs the call, and the marks are the only record that
         // these slots were not positional in the source.
+        fn is_context_free_default(node: &ruby_prism::Node<'_>) -> bool {
+            if node.as_nil_node().is_some()
+                || node.as_true_node().is_some()
+                || node.as_false_node().is_some()
+                || node.as_integer_node().is_some()
+                || node.as_float_node().is_some()
+                || node.as_string_node().is_some()
+                || node.as_symbol_node().is_some()
+                || node.as_constant_read_node().is_some()
+                || node.as_constant_path_node().is_some()
+            {
+                return true;
+            }
+            if let Some(arr) = node.as_array_node() {
+                return arr.elements().iter().all(|e| is_context_free_default(&e));
+            }
+            if let Some(h) = node.as_hash_node() {
+                return h.elements().iter().all(|e| {
+                    e.as_assoc_node().is_some_and(|a| {
+                        is_context_free_default(&a.key()) && is_context_free_default(&a.value())
+                    })
+                });
+            }
+            false
+        }
+        let kw_count = pn.keywords().len();
+        let has_kwrest = pn.keyword_rest().is_some();
         let keeps_keywords = preserve_keywords || params.iter().any(|p| p.rest)
             // Nameless `**` must keep the adjacent keyword group too:
             // a flattened optional would otherwise bind its default
@@ -6728,7 +7035,16 @@ pub(super) fn ingest_library_method_with_keywords(
                 let name = okp.name();
                 std::str::from_utf8(name.as_slice())
                     .is_ok_and(|s| crate::ruby_core::is_keyword(s.trim_end_matches(':')))
-            });
+            })
+            // In test helpers, an optional keyword before another keyword (or
+            // `**rest`) whose default is not context-free (e.g. `since: NOW - 3.hours`)
+            // cannot be inlined at call sites that skip it (`helper_kwargs::respell`),
+            // so keep keyword form rather than flattening to positional slots.
+            || (keep_non_literal_kw_defaults
+                && pn.keywords().iter().enumerate().any(|(idx, kw)| {
+                    let Some(okp) = kw.as_optional_keyword_parameter_node() else { return false };
+                    (idx + 1 < kw_count || has_kwrest) && !is_context_free_default(&okp.value())
+                }));
         for kw in pn.keywords().iter() {
             if let Some(rkp) = kw.as_required_keyword_parameter_node() {
                 if let Ok(s) = std::str::from_utf8(rkp.name().as_slice()) {
@@ -6754,7 +7070,10 @@ pub(super) fn ingest_library_method_with_keywords(
                     // status: :found)` is the load-bearing case —
                     // without the default, every redirect loses
                     // its 302 status and the test client sees 200.
-                    let default = ingest_expr(&okp.value(), file)?;
+                    let mut default = ingest_expr(&okp.value(), file)?;
+                    if unsupported_formals.is_none() {
+                        default = super::expr::bind_destructured_locals_in_default(&pn, default);
+                    }
                     params.push(if keeps_keywords {
                         Param::keyword(Symbol::from(s), Some(default))
                     } else {
@@ -6837,13 +7156,14 @@ pub(super) fn ingest_library_method_with_keywords(
         })?,
         None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
     };
+    let body = match def.parameters() {
+        Some(pn) if unsupported_formals.is_none() => {
+            super::expr::destructure_method_params(&pn, body, file)?
+        }
+        _ => body,
+    };
 
     params.extend(formals.anonymous.map(super::forwarding::AnonymousFormal::into_param));
-    // The forwarded `*` is a named rest now: nothing about it is refused.
-    let unsupported_formals = match formals.unsupported {
-        Some(crate::dialect::UnsupportedFormal::AnonymousRest) if formals.forwarded_rest_name.is_some() => None,
-        other => other,
-    };
 
     Ok(MethodDef {
         name_span: super::util::def_name_span(def, file),
@@ -7367,7 +7687,7 @@ pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKin
         // already descends modules, so a model nested in a namespace
         // module — `module Admin; class User < ApplicationRecord` — is
         // still found above and classified Model.)
-        if !find_all_modules_with_scope(&root).is_empty() {
+        if !find_all_modules_with_scope(&root).is_empty() || has_marker_concern(&root) {
             return Some(ClassKind::LibraryClass);
         }
         // `Breadcrumb = Data.define(:name, :path)`: the file declares a
@@ -7984,6 +8304,8 @@ fn ingest_included_filter_statement(
                 filters.push(f);
             } else if let Some(f) = block_form_concern_filter(inner, file) {
                 filters.push(f);
+            } else if let Some(f) = rescue_from_concern_filter(inner, file) {
+                filters.push(f);
             } else if let Some(name) = callback_macro_name(inner) {
                 // A callback macro `parse_filter_call` does not model
                 // (`append_before_action`, `self.before_action`, a forgery
@@ -8517,6 +8839,40 @@ fn block_form_concern_filter(stmt: &ruby_prism::Node<'_>, file: &str) -> Option<
     Some(Filter {
         target_span: crate::span::Span::synthetic(),
         kind,
+        target: Symbol::from("__block__"),
+        from_concern: None,
+        only: Vec::new(),
+        except: Vec::new(),
+        only_style: crate::expr::ArrayStyle::default(),
+        except_style: crate::expr::ArrayStyle::default(),
+        if_cond: None,
+        unless_cond: None,
+        if_cond_expr: None,
+        unless_cond_expr: None,
+        unread_guard: false,
+        unread_options: false,
+        only_present: false,
+        block: Some(expr),
+        prepend: false,
+        forgery_strategy: None,
+    })
+}
+
+/// A `rescue_from ExceptionClass, with: :handler` (or block-form `rescue_from`)
+/// inside a concern's `included do … end` block. Spliced into every including
+/// controller as a `ControllerBodyItem::Unknown` at the `include` site (just
+/// like `block_form_concern_filter`), where `collect_rescue_handlers` lowers
+/// it identically to a controller-body `rescue_from`.
+fn rescue_from_concern_filter(stmt: &ruby_prism::Node<'_>, file: &str) -> Option<crate::dialect::Filter> {
+    use crate::dialect::{Filter, FilterKind};
+    let call = stmt.as_call_node()?;
+    if call.receiver().is_some() || constant_id_str(&call.name()) != "rescue_from" {
+        return None;
+    }
+    let expr = ingest_expr(stmt, file).ok()?;
+    Some(Filter {
+        target_span: crate::span::Span::synthetic(),
+        kind: FilterKind::Before,
         target: Symbol::from("__block__"),
         from_concern: None,
         only: Vec::new(),
@@ -9170,6 +9526,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                                     column: expanded.column,
                                     mapping,
                                     default: expanded.default,
+                                    validated: expanded.validated,
                                 });
                             }
                             items.extend(expanded.items);
@@ -9810,77 +10167,6 @@ fn computed_constant_multi_write(stmt: &ruby_prism::Node<'_>, file: &str) -> Ing
         out.push((Symbol::from(name.as_str()), Expr::new(span, ExprNode::Seq { exprs })));
     }
     Ok(Some(out))
-}
-
-/// `A, B = x, y` in a class or module body: each target a bare constant,
-/// the value a list of as many elements, each one that runs no code
-/// ([`inert_value`]) and reads no target. Ruby evaluates every element
-/// before it assigns any target; with nothing in the elements able to
-/// observe a target, the pairs written one by one, in order, are the
-/// same writes. Anything else (a splat, a nested target, a value array
-/// computed as a whole, an element that calls a method) is not this shape.
-///
-/// Ported from Shopify/roundhouse-1, by Tobi Lütke.
-fn constant_multi_write<'a>(stmt: &ruby_prism::Node<'a>) -> Option<Vec<(Symbol, ruby_prism::Node<'a>)>> {
-    let write = stmt.as_multi_write_node()?;
-    if write.rest().is_some() || !write.rights().is_empty() {
-        return None;
-    }
-    let names: Vec<String> = write
-        .lefts()
-        .iter()
-        .map(|left| left.as_constant_target_node().map(|target| constant_id_str(&target.name()).to_string()))
-        .collect::<Option<_>>()?;
-    let array = write.value().as_array_node()?;
-    let elements: Vec<ruby_prism::Node<'a>> = array.elements().iter().collect();
-    if elements.len() != names.len() || elements.iter().any(|element| element.as_splat_node().is_some()) {
-        return None;
-    }
-    if !elements.iter().all(|element| inert_value(element, &names)) {
-        return None;
-    }
-    Some(names.into_iter().map(Symbol::from).zip(elements).collect())
-}
-
-/// A value whose evaluation runs no method of the app's: a literal, an
-/// array or hash of them, `.freeze` of one, or a constant read naming
-/// none of `targets`. A method call could look at a target
-/// (`const_defined?(:A)`) before Ruby has assigned any.
-fn inert_value(node: &ruby_prism::Node<'_>, targets: &[String]) -> bool {
-    let names_target = |name: &ruby_prism::ConstantId<'_>| targets.iter().any(|t| t == constant_id_str(name));
-    if node.as_integer_node().is_some()
-        || node.as_float_node().is_some()
-        || node.as_rational_node().is_some()
-        || node.as_imaginary_node().is_some()
-        || node.as_string_node().is_some()
-        || node.as_symbol_node().is_some()
-        || node.as_nil_node().is_some()
-        || node.as_true_node().is_some()
-        || node.as_false_node().is_some()
-    {
-        return true;
-    }
-    if let Some(read) = node.as_constant_read_node() {
-        return !names_target(&read.name());
-    }
-    if let Some(path) = node.as_constant_path_node() {
-        return path.name().is_some_and(|name| !names_target(&name))
-            && path.parent().is_none_or(|parent| inert_value(&parent, targets));
-    }
-    if let Some(array) = node.as_array_node() {
-        return array.elements().iter().all(|e| inert_value(&e, targets));
-    }
-    if let Some(hash) = node.as_hash_node() {
-        return hash.elements().iter().all(|e| {
-            e.as_assoc_node().is_some_and(|pair| inert_value(&pair.key(), targets) && inert_value(&pair.value(), targets))
-        });
-    }
-    node.as_call_node().is_some_and(|call| {
-        constant_id_str(&call.name()) == "freeze"
-            && call.arguments().is_none()
-            && call.block().is_none()
-            && call.receiver().is_some_and(|r| inert_value(&r, targets))
-    })
 }
 
 /// The `LibraryClassOrigin::FileConstants` holder of `file`, named for

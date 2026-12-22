@@ -1105,6 +1105,34 @@ fn a_sorbet_generic_application_checks_clean() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+fn inherited_generic_application_overlay() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write(
+            "app/services/base.rb",
+            "class Base\n  class Box\n    extend T::Generic\n\n    Elem = type_member\n\n    def initialize(value)\n      @value = value\n    end\n\n    attr_reader :value\n  end\nend\n",
+        )
+        .write("app/services/use.rb", "class Use < Base\n  def self.make(v) = Box[Integer].new(v)\nend\n")
+}
+
+/// `Box` is nested in the superclass: Ruby reads it through `Use`'s ancestors before the top level.
+#[test]
+fn a_sorbet_generic_application_through_a_superclass_constructs_its_class() {
+    let run = inherited_generic_application_overlay().run_ruby(
+        r##"raise "make: #{Use.make(7).inspect}" unless Use.make(7).value == 7
+raise "class" unless Use.make(7).is_a?(Base::Box)
+puts "inherited generic application passed"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("inherited generic application passed"), "{}", run.stdout);
+}
+
+#[test]
+fn a_sorbet_generic_application_through_a_superclass_checks_clean() {
+    let errors = inherited_generic_application_overlay().check_errors();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 /// doorkeeper's `Client::Credentials = Struct.new(:uid, :secret) do … end`: the block is the class's
 /// body, with `class << self`, a private class method and a `delegate`, not one the file is dropped for.
 #[test]

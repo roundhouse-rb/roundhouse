@@ -400,3 +400,22 @@ fn a_superclass_two_scopes_could_answer_still_shadows() {
     // `::Base::Holder` through `A::Child`'s ancestors before the top-level generic `Holder`.
     assert!(is_index_send(&method_def(&app, "A::Child", "run").body));
 }
+
+#[test]
+fn a_generic_class_nested_in_a_superclass_is_found_through_the_ancestors() {
+    let files = [
+        (
+            "app/services/base.rb",
+            "class Base\n  class Box\n    extend T::Generic\n    Elem = type_member\n  end\n\n  module Outcome\n    class Holder\n      extend T::Generic\n      Elem = type_member\n    end\n  end\nend\n",
+        ),
+        ("app/services/mid.rb", "class Mid < Base\nend\n"),
+        ("app/services/pkg/use.rb", "class Pkg::Use < Mid\n  def run\n    Box[Integer].new\n  end\n\n  def nested\n    Outcome::Holder[Integer].new\n  end\nend\n"),
+        ("app/services/pkg.rb", "module Pkg\nend\n"),
+    ];
+    // Ruby reads `Box` and `Outcome` through `Pkg::Use`'s ancestors `Mid` and `Base`, before the top level.
+    let out = emitted(&files, "pkg/use.rb");
+    assert!(out.contains("Box.new"), "{out}");
+    assert!(out.contains("Outcome::Holder.new"), "{out}");
+    assert!(!out.contains("Box["), "{out}");
+    assert!(!out.contains("Holder["), "{out}");
+}

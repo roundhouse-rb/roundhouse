@@ -9,17 +9,19 @@
 //! Conservative. The receiver must be a constant that names, by Ruby's
 //! lexical lookup from the call site, exactly one class of the app (a
 //! library class or a model): the calling class's own namespace and each
-//! enclosing one, innermost first, then the top level; a rooted `::Name`
-//! reads the top level only. So inside `module Coll`, `Set[1]` is a generic
-//! `Coll::Set`, while at the top level it is Ruby's own `Set` and stays as
-//! written, as does any name that resolves to no app class. A top-level
-//! match that an ancestor of the calling class could shadow with a nested
-//! class of the same name stays as written too; only ancestors that are app
-//! classes are seen, not those from gems or Rails. A class opened more than
-//! once (in several files, or by a wrapper around a nested class) is one
-//! class: it is generic if any opening says `extend T::Generic`, and any
-//! opening's class-side `[]`, its own or an ancestor's, keeps the send as
-//! written. A `[]` an `extend`ed module contributes is not seen.
+//! enclosing one, innermost first, then the calling class's superclasses,
+//! then the top level; a rooted `::Name` reads the top level only. So a
+//! subclass of `Base` reads the `Box` that `Base` nests, inside
+//! `module Coll`, `Set[1]` is a generic `Coll::Set`, while at the top level
+//! it is Ruby's own `Set` and stays as written, as does any name that
+//! resolves to no app class. A top-level match that a possible ancestor of
+//! the calling class (where a superclass name has two answers) could shadow
+//! with a nested class of the same name stays as written too; only
+//! ancestors that are app classes are seen, not those from gems or Rails.
+//! A class opened more than once (in several files, or by a wrapper around
+//! a nested class) is one class: it is generic if any opening says
+//! `extend T::Generic`, and any opening's class-side `[]`, its own or an
+//! ancestor's, keeps the send as written. A `[]` an `extend`ed module contributes is not seen.
 
 use crate::app::App;
 use crate::det::{HashMap, HashSet};
@@ -27,7 +29,7 @@ use crate::dialect::{MethodDef, MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::Symbol;
 
-use super::lexical_const::resolve;
+use super::lexical_const::{resolve, resolve_in};
 
 pub(super) fn rewrite(app: &mut App) {
     let classes = Classes::of(app);
@@ -65,6 +67,8 @@ pub(super) fn rewrite(app: &mut App) {
 struct Classes {
     /// Every library class, module and model, with what its openings say: (`extend T::Generic`, a class-side `[]`).
     facts: HashMap<String, (bool, bool)>,
+    /// Each class's superclass, where the superclass name has one answer.
+    parents: HashMap<String, String>,
     /// Each class's possible superclasses: the one it names, or both where the namespace and the top level could answer.
     maybe_parents: HashMap<String, Vec<String>>,
     /// The classes `extend T::Generic` makes generic, with their subclasses, minus any with a class-side `[]` in its ancestry.
@@ -126,11 +130,24 @@ impl Classes {
             })
             .cloned()
             .collect();
-        Classes { facts, maybe_parents, generic }
+        Classes { facts, parents, maybe_parents, generic }
     }
 
     fn is_known(&self, name: &str) -> bool {
         self.facts.contains_key(name)
+    }
+
+    /// The superclass chain of `name`, nearest first, as far as each step has one answer.
+    fn ancestors(&self, name: &str) -> Vec<&str> {
+        let mut chain = Vec::new();
+        let mut at = name;
+        while let Some(parent) = self.parents.get(at)
+            && chain.len() < 32
+        {
+            chain.push(parent.as_str());
+            at = parent.as_str();
+        }
+        chain
     }
 
     /// Every class that may be a superclass of `name`, up the whole chain.
@@ -196,10 +213,10 @@ impl Site<'_> {
 
     fn is_generic(&self, path: &[Symbol]) -> bool {
         let classes = self.classes;
-        let Some(class) = resolve(path, self.owner, |n| classes.is_known(n)) else {
+        let Some(class) = resolve_in(path, self.owner, &classes.ancestors(self.owner), |n| classes.is_known(n)) else {
             return false;
         };
-        // Ruby tries the caller's ancestors before the top level, and does not see that nesting here.
+        // `resolve_in` tried the definite superclasses; one whose name has two answers could still shadow a top-level match.
         let written = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
         let top_level = class == written;
         if top_level && classes.maybe_ancestors(self.owner).iter().any(|a| classes.is_known(&format!("{a}::{class}"))) {

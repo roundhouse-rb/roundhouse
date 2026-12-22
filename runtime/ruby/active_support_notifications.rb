@@ -177,9 +177,9 @@ module ActiveSupport
     end
 
     class Event
-      attr_reader :name, :time, :end, :transaction_id, :payload
+      attr_reader :name, :time, :end, :transaction_id, :payload, :cpu_time, :gc_time
 
-      def initialize(name, start, ending, transaction_id, payload, span = nil)
+      def initialize(name, start, ending, transaction_id, payload, span = nil, cpu_time = 0.0, gc_time = 0.0)
         @name = name
         @time = start
         @end = ending
@@ -187,6 +187,8 @@ module ActiveSupport
         @payload = payload
         # Seconds between start and finish, computed by `instrument`.
         @span = span.nil? ? 0.0 : span
+        @cpu_time = cpu_time
+        @gc_time = gc_time
       end
 
       # Milliseconds, Rails' `Event#duration`.

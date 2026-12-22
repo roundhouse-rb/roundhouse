@@ -6,6 +6,9 @@ use crate::ruby_core::instance_methods::object_reaches_with_stdlib;
 use crate::ruby_core::{CLASS_METHODS, CORE_CONSTANTS};
 use crate::ty::Ty;
 
+mod arguments;
+mod written;
+
 #[derive(PartialEq)]
 enum Lookup {
     Defined,
@@ -19,7 +22,11 @@ struct Class {
     namespace: String,
     instance: HashSet<String>,
     singleton: HashSet<String>,
+    instance_signatures: arguments::Signatures,
+    singleton_signatures: arguments::Signatures,
     includes: Vec<String>,
+    /// Those of `includes` that `prepend` named, which answer before the class itself.
+    prepends: Vec<String>,
     extends: Vec<String>,
     /// Methods defined as the program runs, on the instance side.
     open: bool,
@@ -28,6 +35,8 @@ struct Class {
     /// `ActiveRecord::Base` defines its callback macros so.
     open_singleton: bool,
     module: bool,
+    /// `extend self`, or a bare `module_function`: the module answers its instance methods itself.
+    extends_self: bool,
     definers: HashSet<String>,
     body_calls: HashSet<String>,
     /// Constants the class body binds to a literal list of symbols
@@ -38,6 +47,8 @@ struct Class {
 #[derive(Default)]
 pub struct Index {
     classes: HashMap<String, Class>,
+    /// Constants bound to a value (`Image = Struct.new(:url)`), which no class of the same name further out answers for.
+    values: HashSet<String>,
 }
 
 /// Which runtime supplies a method called in a retained model hook.
@@ -126,6 +137,8 @@ impl Index {
             if def.body().is_some_and(|b| defines_at_runtime(&b)) {
                 class.definers.insert(name.clone());
             }
+            let signatures = if on_self { &mut class.singleton_signatures } else { &mut class.instance_signatures };
+            signatures.entry(name.clone()).or_default().push(arguments::Formals::of(&def));
             if on_self { class.singleton.insert(name); } else { class.instance.insert(name); }
         } else if let Some(alias) = stmt.as_alias_method_node() {
             if let Some(sym) = alias.new_name().as_symbol_node() {
@@ -134,6 +147,7 @@ impl Index {
                 if singleton { class.singleton.insert(name); } else { class.instance.insert(name); }
             }
         } else if let Some(write) = stmt.as_constant_write_node() {
+            self.values.insert(qualify(owner, &String::from_utf8_lossy(write.name().as_slice())));
             if let Some(names) = symbol_list(&write.value()) {
                 let name = String::from_utf8_lossy(write.name().as_slice()).to_string();
                 self.classes.entry(owner.to_string()).or_default().symbol_lists.insert(name, names);
@@ -179,9 +193,17 @@ impl Index {
                     }
                 }
                 "define_singleton_method" => class.open_singleton = true,
-                "include" | "prepend" => class.includes.extend(args.iter().filter_map(const_text)),
-                "extend" => class.extends.extend(args.iter().filter_map(const_text)),
-                "module_function" if args.is_empty() => {}
+                "include" => class.includes.extend(args.iter().filter_map(const_text)),
+                "prepend" => {
+                    class.includes.extend(args.iter().filter_map(const_text));
+                    class.prepends.extend(args.iter().filter_map(const_text));
+                }
+                "extend" => {
+                    class.extends_self |= args.iter().any(|a| a.as_self_node().is_some());
+                    class.extends.extend(args.iter().filter_map(const_text));
+                }
+                "module_function" if args.is_empty() => class.extends_self = true,
+                "module_function" => class.singleton.extend(names()),
                 _ => {}
             }
         } else if let Some(begin) = stmt.as_begin_node() {
@@ -278,7 +300,7 @@ impl Index {
         }
         // A method the class lists is defined, whatever else it defines as it runs.
         let own = if class_side { &info.singleton } else { &info.instance };
-        if own.contains(name) {
+        if own.contains(name) || (class_side && info.extends_self && info.instance.contains(name)) {
             return Lookup::Defined;
         }
         let open = if class_side { info.open || info.open_singleton } else { info.open };
@@ -309,7 +331,8 @@ impl Index {
             })
             // Nor what an extended module's `extended` hook adds to the class.
             || info.extends.iter().any(|m| self.resolve(m, &info.namespace).is_some_and(|(_, held)| held.singleton.contains("extended"))));
-        for m in mods {
+        let own_mixins = if class_side && info.extends_self { &info.includes[..] } else { &[] };
+        for m in mods.iter().chain(own_mixins) {
             match self.lookup(m, &info.namespace, name, false, seen, &calls) {
                 Lookup::Defined => return Lookup::Defined,
                 Lookup::Unheld => unknown = true,
@@ -324,7 +347,8 @@ impl Index {
                 Lookup::Missing => {}
             },
             None => {
-                let builtin = if class_side { CLASS_METHODS.contains(&name) } else { object_reaches_with_stdlib(name) };
+                // A class is an object too: `Kernel`'s conversions (`BigDecimal(x)`) answer on both sides.
+                let builtin = object_reaches_with_stdlib(name) || (class_side && CLASS_METHODS.contains(&name));
                 // Nor what the tree's own reopen of `Object` adds (the runtime's `present?`), or
                 // of `Module` and `Class` for a class.
                 let roots: &[&str] = if class_side { &["Object", "Module", "Class"] } else { &["Object"] };
@@ -427,6 +451,20 @@ pub fn gates(target: crate::build_target::BuildTarget) -> bool {
     matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel)
 }
 
+/// Whether a finding is about the app's own code, not a gem's compiled in
+/// beside it. One with no place in any source is the lowering's, and stays.
+pub fn in_app(finding: &Diagnostic, sources: &[crate::span::SourceFile]) -> bool {
+    let file = (finding.span.file.0 as usize).checked_sub(1).and_then(|i| sources.get(i));
+    finding.span.is_synthetic() || file.is_none_or(|f| !of_a_gem(&f.path))
+}
+
+/// Whether `path` is under a directory gems are installed in: the copies
+/// the compiler reads (`.roundhouse/source_gems`) or a Bundler one.
+fn of_a_gem(path: &str) -> bool {
+    let path = format!("/{path}");
+    ["/.roundhouse/source_gems/", "/vendor/bundle/", "/vendor/cache/"].iter().any(|dir| path.contains(dir))
+}
+
 /// mocha's methods on every object, which its lowering (`lower::mocha`)
 /// rewrites where it can and leaves for the gem where it cannot: what
 /// it leaves is that pass's residue, which the Ruby family replays
@@ -441,7 +479,7 @@ const MOCHA_METHODS: &[&str] = &["any_instance", "expects", "mocha", "responds_l
 /// NoMethodError where Rails answers. That is the drift between what
 /// `check` believes and what the lowering wrote (a reader it skipped, a
 /// writer it dropped), which no analysis-time pass can see. The rest stay
-/// warnings, as the opt-in audit (`ROUNDHOUSE_AUDIT`) reports them: a
+/// warnings, as `--audit` and `ROUNDHOUSE_AUDIT` list them: a
 /// library class or a gem's runs into what the tree does not hold.
 pub fn audit(
     classes: &[crate::dialect::LibraryClass],
@@ -482,7 +520,31 @@ pub fn audit(
             d.severity = crate::diagnostic::Severity::Error;
         }
     }
+    // After the errors are picked: what the text alone shows stays a warning.
+    for d in written::findings(&index, classes, files) {
+        if !out.iter().any(|o| o.span == d.span && !d.span.is_synthetic() && same_send(&o.kind, &d.kind)) {
+            out.push(d);
+        }
+    }
     out
+}
+
+/// Whether two findings name the same method, however each spells the receiver.
+fn same_send(a: &crate::diagnostic::DiagnosticKind, b: &crate::diagnostic::DiagnosticKind) -> bool {
+    use crate::diagnostic::DiagnosticKind::SendDispatchFailed;
+    matches!((a, b), (SendDispatchFailed { method: a, .. }, SendDispatchFailed { method: b, .. }) if a == b)
+}
+
+fn warning(span: crate::span::Span, class: &str, method: &str, message: String) -> Diagnostic {
+    Diagnostic {
+        span,
+        severity: crate::diagnostic::Severity::Warning,
+        kind: crate::diagnostic::DiagnosticKind::SendDispatchFailed {
+            method: crate::ident::Symbol::from(method),
+            recv_ty: Ty::Class { id: crate::ident::ClassId(crate::ident::Symbol::from(class)), args: vec![].into() },
+        },
+        message,
+    }
 }
 
 /// Whether the app's source spells the call at `span`: a span of the
@@ -510,6 +572,14 @@ fn receiver_class(ty: Option<&Ty>) -> Option<&crate::ident::ClassId> {
         }
         _ => None,
     }
+}
+
+/// Whether the constant `path` spells the class `id` itself, by its last
+/// segment: its type names the class either way.
+fn names_class(path: &[crate::ident::Symbol], id: &crate::ident::ClassId) -> bool {
+    path.last().is_some_and(|last| {
+        last.as_str().trim_start_matches("::").rsplit("::").next() == id.0.as_str().rsplit("::").next()
+    })
 }
 
 struct Walker<'a> {
@@ -600,7 +670,8 @@ fn walk(&mut self, expr: &Expr, owner: Option<(&str, bool)>) {
             Some(r) => match receiver_class(r.ty.as_ref()) {
                 Some(id) => {
                     let class_side = match &*r.node {
-                        ExprNode::Const { .. } => true,
+                        // Not a constant that holds a record of the class (`FORMAT = Pipeline.new; FORMAT.call(x)`).
+                        ExprNode::Const { path } => names_class(path, id),
                         ExprNode::Send { method, args, .. } => method.as_str() == "class" && args.is_empty(),
                         _ => false,
                     };
@@ -632,20 +703,17 @@ fn walk(&mut self, expr: &Expr, owner: Option<(&str, bool)>) {
             if reads_param {
                 self.unsure.insert(expr.span);
             }
-            self.out.push(Diagnostic {
-                span: expr.span,
-                severity: crate::diagnostic::Severity::Warning,
-                kind: crate::diagnostic::DiagnosticKind::SendDispatchFailed {
-                    method: method.clone(),
-                    recv_ty: Ty::Class { id: crate::ident::ClassId(crate::ident::Symbol::from(class.as_str())), args: vec![].into() },
-                },
-                message: format!(
+            self.out.push(warning(
+                expr.span,
+                &class,
+                method.as_str(),
+                format!(
                     "`{}{}{}` is called, but the emitted Ruby defines no such method",
                     class,
                     if class_side { "." } else { "#" },
                     method.as_str()
                 ),
-            });
+            ));
         }
     }
     expr.node.for_each_child(&mut |child| self.walk(child, owner));
@@ -681,6 +749,26 @@ mod tests {
     fn a_macro_an_ancestors_mixin_supplies_runs_when_a_subclass_calls_it() {
         let found = findings("module Macros\n  def property(name)\n    define_method(name) { 1 }\n  end\nend\n\nclass Base\n  extend Macros\nend\n\nclass Note < Base\n  property :title\n\n  def label\n    title\n  end\nend\n");
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_gems_installed_source_is_not_the_apps() {
+        assert!(super::of_a_gem("/app/.roundhouse/source_gems/auto_html-2.2.1/lib/auto_html.rb"));
+        assert!(super::of_a_gem("vendor/bundle/ruby/4.0.0/gems/a-1.0/lib/a.rb"));
+        assert!(!super::of_a_gem("app/models/post.rb"));
+        assert!(!super::of_a_gem("gems/in_repo/lib/in_repo.rb"));
+    }
+
+    #[test]
+    fn a_constant_spells_a_class_only_by_its_name() {
+        let names = |path: &[&str], id: &str| {
+            let path: Vec<_> = path.iter().map(|s| crate::ident::Symbol::from(*s)).collect();
+            super::names_class(&path, &crate::ident::ClassId(crate::ident::Symbol::from(id)))
+        };
+        assert!(names(&["Pipeline"], "AutoHtml::Pipeline"));
+        assert!(names(&["::AutoHtml", "Pipeline"], "AutoHtml::Pipeline"));
+        assert!(names(&["::Note"], "Note"));
+        assert!(!names(&["Post", "CONTENT_FORMAT"], "AutoHtml::Pipeline"));
     }
 
     #[test]

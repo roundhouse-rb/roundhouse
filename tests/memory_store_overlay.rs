@@ -3,6 +3,10 @@
 use std::path::Path;
 use std::process::Command;
 
+#[allow(dead_code)]
+#[path = "support/prerequisite.rs"]
+mod prerequisite;
+
 #[test]
 fn overlay_read_str_does_not_dup_a_cached_fragment() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -39,12 +43,9 @@ end
 raise "write store corrupted" unless store.read_str("k2") == "plain"
 puts "ALL OK"
 "#;
-    let out = Command::new("ruby")
-        .arg("-e")
-        .arg(script)
-        .current_dir(root)
-        .output()
-        .expect("ruby is on PATH");
+    let Some(out) = prerequisite::output_of(Command::new("ruby").arg("-e").arg(script).current_dir(root)) else {
+        return;
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -169,12 +170,9 @@ raise "clear left rate" unless store.read_str("rate-0").nil?
 
 puts "ALL OK"
 "##;
-    let out = Command::new("ruby")
-        .arg("-e")
-        .arg(script)
-        .current_dir(root)
-        .output()
-        .expect("ruby is on PATH");
+    let Some(out) = prerequisite::output_of(Command::new("ruby").arg("-e").arg(script).current_dir(root)) else {
+        return;
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -200,8 +198,11 @@ Time.define_singleton_method(:now) { Time.at(now) }
 
 begin
   # Explicit expires_in: 0 does not store a permanent sentinel 0.0 entry.
-  raise "zero acquire" unless cache.write("lock/zero", "1", unless_exist: true, expires_in: 0) == false
+  raise "zero acquire" unless cache.write("lock/zero", "1", unless_exist: true, expires_in: 0) == true
   raise "zero should expire" unless cache.read_str("lock/zero").nil?
+  cache.write("lock/zero-live", "1")
+  raise "zero over a live entry" unless cache.write("lock/zero-live", "2", unless_exist: true, expires_in: 0) == false
+  raise "zero kept the live entry" unless cache.read_str("lock/zero-live") == "1"
   raise "zero reacquire" unless cache.write("lock/zero", "2", unless_exist: true, expires_in: 10) == true
   raise "zero live after reacquire" unless cache.read_str("lock/zero") == "2"
 
@@ -225,6 +226,23 @@ begin
   now += 100_000.0
   raise "typed should block" unless cache.write_if_absent_str("lock/typed", "2", 0) == false
   raise "typed still readable" unless cache.read_str("lock/typed") == "1"
+  # A full shard is emptied before the new key goes in, so the key just written is held.
+  cache.clear
+  full = []
+  i = 0
+  while full.length < Rails::Cache::SHARD_MAX
+    k = "fill/#{i}"
+    full << k if cache.shard_of(k) == cache.shard_of("lock/cap")
+    i += 1
+  end
+  full.each { |k| cache.write_str(k, "v", 0) }
+  raise "cap acquire" unless cache.write("lock/cap", "1", unless_exist: true) == true
+  raise "cap entry dropped" unless cache.read_str("lock/cap") == "1"
+  raise "cap reacquired" unless cache.write("lock/cap", "2", unless_exist: true) == false
+  cache.clear
+  full.each { |k| cache.write_str(k, "v", 0) }
+  cache.write_str("lock/cap", "w", 0)
+  raise "cap write dropped" unless cache.read_str("lock/cap") == "w"
 ensure
   Time.singleton_class.alias_method :now, :__fc_orig_now
   Time.singleton_class.remove_method :__fc_orig_now
@@ -232,12 +250,9 @@ end
 
 puts "ALL OK"
 "##;
-    let out = Command::new("ruby")
-        .arg("-e")
-        .arg(script)
-        .current_dir(root)
-        .output()
-        .expect("ruby is on PATH");
+    let Some(out) = prerequisite::output_of(Command::new("ruby").arg("-e").arg(script).current_dir(root)) else {
+        return;
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -280,12 +295,9 @@ raise "perm still readable" unless store.read("lock/perm") == "1"
 
 puts "ALL OK"
 "##;
-    let out = Command::new("ruby")
-        .arg("-e")
-        .arg(script)
-        .current_dir(root)
-        .output()
-        .expect("ruby is on PATH");
+    let Some(out) = prerequisite::output_of(Command::new("ruby").arg("-e").arg(script).current_dir(root)) else {
+        return;
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(

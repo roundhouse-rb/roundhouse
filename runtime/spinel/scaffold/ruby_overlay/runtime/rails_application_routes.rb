@@ -27,8 +27,33 @@ end
 
 module Rails
   class Application
+    MAIN_LOAD_MUTEX = Mutex.new
+
     def routes
       RouteSet
+    end
+
+    # Rack interface (`Puma::Server.new(Rails.application, ...)`): lazily
+    # loads `main.rb` when invoked from a test process that only required
+    # `test_helper.rb`, serves `public/` static files on GET/HEAD, and
+    # dispatches dynamic requests through `Main.run_rack` inside a DB lease.
+    def call(env)
+      unless defined?(::Main) && ::Main.respond_to?(:run_rack)
+        MAIN_LOAD_MUTEX.synchronize do
+          unless defined?(::Main) && ::Main.respond_to?(:run_rack)
+            main_rb = File.join(Rails.root.to_s, "main.rb")
+            require main_rb if File.file?(main_rb)
+          end
+        end
+      end
+      verb = env["REQUEST_METHOD"].to_s
+      if (verb == "GET" || verb == "HEAD") && defined?(ActionController::PublicFiles)
+        file = ActionController::PublicFiles.lookup(env["PATH_INFO"].to_s)
+        if !file.empty? && defined?(Rack::Files)
+          return Rack::Files.new("public").call(env.merge("PATH_INFO" => ActionDispatch::Router.escape_path(file)))
+        end
+      end
+      Db.with_connection { ::Main.run_rack(env) }
     end
 
     module RouteSet

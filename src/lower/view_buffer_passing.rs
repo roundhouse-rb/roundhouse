@@ -170,6 +170,34 @@ fn into_param_ty(ty: &Ty) -> Ty {
     }
 }
 
+/// The wrapper's signature without the view lowerer's `String?` guess for
+/// a partial's extra local: a caller hands `article: @article` to it, and
+/// Spinel trusts the `.rbs` seed (refusing the `Article`). The flash
+/// params keep theirs, which is what a flash holds.
+fn declared_extras_untyped(m: &MethodDef) -> impl Fn(&Ty) -> Ty + '_ {
+    let extras: Vec<String> = m
+        .params
+        .iter()
+        .filter(|p| p.default.as_ref().is_some_and(|d| matches!(&*d.node, ExprNode::Lit { value: Literal::Nil })))
+        .map(|p| p.name.as_str().to_string())
+        .collect();
+    move |sig: &Ty| {
+        let Ty::Fn(fn_ty) = sig else { return sig.clone() };
+        let mut fn_ty = (**fn_ty).clone();
+        fn_ty.params = fn_ty
+            .params
+            .iter()
+            .map(|p| {
+                let guessed = extras.iter().any(|e| e == p.name.as_str())
+                    && crate::lower::view_to_library::flash_slot_of(&extras, p.name.as_str()).is_none()
+                    && matches!(&*p.ty, Ty::Union { variants } if variants.len() == 2 && variants.contains(&Ty::Str) && variants.contains(&Ty::Nil));
+                if guessed { crate::ty::Param { ty: Ty::Untyped.into(), ..p.clone() } } else { p.clone() }
+            })
+            .collect();
+        Ty::Fn(Box::new(fn_ty))
+    }
+}
+
 /// Split one view method into a buffer-taking variant plus a wrapper
 /// that allocates a buffer, calls it and returns the string. The
 /// wrapper keeps the original name, arity and signature, so no call
@@ -279,6 +307,7 @@ fn split(m: &MethodDef, module_path: &[Symbol], acc: &str) -> (MethodDef, Method
     );
     wbody.inherit_span(m.body.span);
     wrapper.body = wbody;
+    wrapper.signature = m.signature.as_ref().map(declared_extras_untyped(m));
 
     (variant, wrapper)
 }

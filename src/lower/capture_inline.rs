@@ -89,20 +89,67 @@ fn to_s_call(e: Expr, span: crate::span::Span) -> Expr {
     )
 }
 
+/// Rewrite `concat(...)` / `ActionView::ViewHelpers.concat(...)` inside a
+/// capture block's `Lambda` body in place using `cap` as the accumulator
+/// variable, returning `true` when at least one `concat` was rewritten.
+/// Leaves the surrounding `ActionView::ViewHelpers.capture { ... }` intact so
+/// the accumulator stays block-scoped and works in expression position.
+pub(crate) fn inline_concats_in_lambda(block: &mut Expr, cap: Symbol) -> bool {
+    let ExprNode::Lambda { body, .. } = &mut *block.node else {
+        return false;
+    };
+    let span = block.span;
+    let mut inner = body.clone();
+    if !rewrite_concats(&mut inner, &cap) {
+        return false;
+    }
+    let init = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: LValue::Var { id: VarId(0), name: cap.clone() },
+            value: Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Str { value: String::new() } }),
+        },
+    );
+    let read = Expr::new(span, ExprNode::Var { id: VarId(0), name: cap });
+    *body = Expr::new(span, ExprNode::Seq { exprs: vec![init, inner, read] });
+    true
+}
+
 /// Answers whether any `concat` was rewritten — the caller needs that
 /// to decide between the buffer and the block's return value.
 fn rewrite_concats(e: &mut Expr, cap: &Symbol) -> bool {
+    // Do not reach into an inner `capture` block: its `concat` belongs to the
+    // inner capture, which rewrites itself bottom-up.
+    if matches!(
+        &*e.node,
+        ExprNode::Send { method, block: Some(_), .. } if method.as_str() == "capture"
+    ) {
+        return false;
+    }
     let mut found = false;
     e.node.for_each_child_mut(&mut |c| {
         if rewrite_concats(c, cap) {
             found = true;
         }
     });
-    let is_concat = matches!(
-        &*e.node,
-        ExprNode::Send { recv: None, method, args, block: None, .. }
-            if method.as_str() == "concat" && args.len() == 1
-    );
+    let is_concat = match &*e.node {
+        ExprNode::Send { recv: None, method, args, block: None, .. } => {
+            method.as_str() == "concat" && args.len() == 1
+        }
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "concat" && args.len() == 1 =>
+        {
+            matches!(
+                &*r.node,
+                ExprNode::Const { path }
+                    if matches!(
+                        path.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice(),
+                        ["ActionView", "ViewHelpers"] | ["ViewHelpers"]
+                    )
+            )
+        }
+        _ => false,
+    };
     if !is_concat {
         return found;
     }

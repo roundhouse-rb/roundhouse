@@ -139,7 +139,9 @@ pub fn ingest_controller(source: &[u8], file: &str) -> IngestResult<Option<Contr
     let mut scope_const_barriers: Vec<crate::dialect::ScopeConstBarrier> = Vec::new();
     if let Some(class_body) = class.body() {
         let mut prev_end: Option<usize> = None;
-        for stmt in flatten_statements(class_body) {
+        let statements = flatten_statements(class_body);
+        let multi_constants = super::multi_constants::ClassSide::of(&owner, &statements);
+        for stmt in statements {
             let barrier_span = super::util::node_span(&stmt, file);
             class_consts.begin_barrier_capture();
             record_prism_scope_const(&stmt, &mut class_consts);
@@ -418,6 +420,25 @@ pub fn ingest_controller(source: &[u8], file: &str) -> IngestResult<Option<Contr
                     .as_constant_write_node()
                     .is_some_and(|cw| super::library_class::is_sorbet_type_alias(&cw.value()))
                 {
+                    break 'stmt;
+                }
+                // `OPENS, CLOSES = 9.hours, 18.hours`: one constant write per target.
+                let writes = match multi_constants.constant_writes(&stmt, file) {
+                    Ok(writes) => writes,
+                    Err(err) if super::survey::is_active() => {
+                        super::survey::record(&err);
+                        break 'stmt;
+                    }
+                    Err(err) => return Err(err),
+                };
+                if let Some(writes) = writes {
+                    for (i, expr) in writes.into_iter().enumerate() {
+                        body_items.push(ControllerBodyItem::Unknown {
+                            expr,
+                            leading_comments: std::mem::take(&mut leading),
+                            leading_blank_line: leading_blank && i == 0,
+                        });
+                    }
                     break 'stmt;
                 }
                 let mut item = match ingest_controller_body_item(&stmt, file, leading) {
@@ -2797,7 +2818,7 @@ pub(super) fn ir_symbol(e: &Expr) -> Option<Symbol> {
 /// (`.each do |x| next if x.odd?; … end`, `while … next if … end`):
 /// those survive emission as real Ruby blocks and loops, so a `next`
 /// inside one was always fine and is left untouched.
-fn restructure_next_in_block(body: &Expr) -> Option<Expr> {
+pub(crate) fn restructure_next_in_block(body: &Expr) -> Option<Expr> {
     if !contains_next_outside_loop_or_block(body) {
         return Some(body.clone());
     }

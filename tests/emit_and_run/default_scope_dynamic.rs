@@ -138,7 +138,8 @@ puts "dynamic default scope unscoped passed"
 }
 
 /// `new` takes the scope's values as they are when it is called; a
-/// given attribute wins, `nil` included (Rails 8.1.4).
+/// given attribute wins, `nil` included, and so does the foreign key's
+/// association (Rails 8.1.4).
 #[test]
 fn new_records_take_the_scope_values_of_the_moment_like_rails() {
     app()
@@ -149,8 +150,10 @@ got = [
   Project.new(account_id: b.id).account_id == b.id,
   Project.new(account_id: nil).account_id,
   Project.new(name: "x").account_id == a.id,
+  Project.new(account: b).account_id == b.id,
+  Project.new(account: nil).account_id,
 ]
-raise "new: #{{got.inspect}}" unless got == [true, true, nil, true]
+raise "new: #{{got.inspect}}" unless got == [true, true, nil, true, true, nil]
 puts "dynamic default scope new passed"
 "#
         ))
@@ -206,9 +209,8 @@ puts "dynamic default scope guards passed"
 
 /// Through the CLI: a target without the runtime Relation reports the
 /// dynamic scope it cannot apply, once per model; a ruby-family target
-/// applies it and reports nothing. A value this does not lower (a bare
-/// method call, whose receiver differs between the block and `new`)
-/// keeps the model-DSL warning on every target.
+/// applies it and reports nothing. A shape this does not lower
+/// (`all_queries:`) keeps the model-DSL warning on every target.
 #[test]
 fn the_cli_reports_a_dynamic_default_scope_only_where_it_is_not_applied() {
     let root = scratch::dir("roundhouse-default-scope-dyn-cli");
@@ -216,7 +218,7 @@ fn the_cli_reports_a_dynamic_default_scope_only_where_it_is_not_applied() {
         ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
         ("app/models/current.rb", "class Current < ActiveSupport::CurrentAttributes\n  attribute :account_id #: Integer\nend\n"),
         ("app/models/project.rb", "class Project < ApplicationRecord\n  default_scope { where(account_id: Current.account_id) if Current.account_id }\nend\n"),
-        ("app/models/shelf.rb", "class Shelf < ApplicationRecord\n  default_scope { where(account_id: current_account_id) }\nend\n"),
+        ("app/models/shelf.rb", "class Shelf < ApplicationRecord\n  default_scope -> { where(account_id: 1) }, all_queries: true\nend\n"),
         (
             "db/schema.rb",
             "ActiveRecord::Schema.define do\n  create_table \"projects\", force: :cascade do |t|\n    t.integer \"account_id\"\n  end\n  create_table \"shelves\", force: :cascade do |t|\n    t.integer \"account_id\"\n  end\nend\n",
@@ -264,26 +266,21 @@ fn the_cli_reports_a_dynamic_default_scope_only_where_it_is_not_applied() {
     assert_eq!(on(&ruby, "shelf.rb"), 1, "an unlowered shape still warns: {ruby:#?}");
 }
 
-/// A `joins` into a model with a dynamic scope is not composed at
-/// transpile time, since no SQL written there can read the scope's
-/// values: it raises when run rather than join the rows the scope hides
-/// (Rails answers 1 under account a; the scope in the join's ON clause
-/// is a later stage).
+/// A `joins` into a model with a dynamic scope reads the scope's values
+/// when the query is built and narrows its ON clause by them (Rails
+/// answers 1 under account a, 2 without one).
 #[test]
-fn joins_into_a_dynamic_scope_refuses_rather_than_leak() {
+fn joins_into_a_dynamic_scope_narrow_by_it() {
     app()
         .write(
             "app/models/account.rb",
             "class Account < ApplicationRecord\n  has_many :projects\n\n  def self.joined_count\n    joins(:projects).count\n  end\nend\n",
         )
         .run_ruby(&format!(
-            r#"{SEED}Current.account = a
-joined = begin
-  Account.joined_count
-rescue RuntimeError
-  "refused"
-end
-raise "joins: #{{joined.inspect}}" unless joined == "refused"
+            r#"{SEED}joined = [Account.joined_count]
+Current.account = a
+joined << Account.joined_count
+raise "joins: #{{joined.inspect}}" unless joined == [2, 1]
 puts "dynamic default scope joins passed"
 "#
         ))

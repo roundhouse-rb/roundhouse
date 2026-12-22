@@ -328,6 +328,9 @@ mod tests {
             super::super::RuntimeRelation::Present,
             &crate::lower::view_to_library::PartialStems::of(&app.views),
             &super::super::hydration_keeps_defaults(app),
+            &crate::lower::arel::collect_relation_arg_callee_slots(app),
+            false,
+            false,
         )
         .0
     }

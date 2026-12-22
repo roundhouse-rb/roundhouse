@@ -39,6 +39,7 @@ pub(super) fn expand(app: &mut App) {
             include_statements: Vec::new(),
             methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),

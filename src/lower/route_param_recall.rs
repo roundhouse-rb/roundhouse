@@ -302,7 +302,7 @@ fn parse_def(def: &Action, parent: &UrlDefaults, segments: &HashSet<String>) -> 
 
 /// Whether `e` has a bare `super`, which passes the method's own arguments.
 fn passes_formals(e: &Expr) -> bool {
-    let mut found = matches!(&*e.node, ExprNode::Super { args: None });
+    let mut found = matches!(&*e.node, ExprNode::Super { args: None, .. });
     e.node.for_each_child(&mut |c| found = found || passes_formals(c));
     found
 }
@@ -400,13 +400,13 @@ fn parse_map(e: &Expr, parent: &UrlDefaults, segments: &HashSet<String>) -> Opti
                 Some((key, Entry::PathParams(pairs)))
             })
             .collect(),
-        ExprNode::Super { args: None } => match parent {
+        ExprNode::Super { args: None, .. } => match parent {
             UrlDefaults::Absent => Some(Vec::new()),
             UrlDefaults::Read { guard: None, map } => Some(map.clone()),
             _ => None,
         },
-        ExprNode::Super { args: Some(args) } if args.is_empty() => {
-            parse_map(&Expr::new(e.span, ExprNode::Super { args: None }), parent, segments)
+        ExprNode::Super { args: Some(args), .. } if args.is_empty() => {
+            parse_map(&Expr::new(e.span, ExprNode::Super { args: None, block: None }), parent, segments)
         }
         ExprNode::Send { recv: Some(base), method, args, block: None, .. } if method.as_str() == "merge" && args.len() == 1 => {
             let mut map = parse_map(base, parent, segments)?;

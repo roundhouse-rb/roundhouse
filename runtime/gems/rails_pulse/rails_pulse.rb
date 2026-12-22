@@ -810,6 +810,14 @@ module RailsPulse
     DEFAULT_RETRY_AFTER = 30.0
     LOG_INTERVAL = 60.0
 
+    def self.enabled?
+      RailsPulse.configuration.remote.enabled?
+    end
+
+    def self.track(_kind, _attrs = {})
+      nil
+    end
+
     def self.hostname
       raw = ENV["HOSTNAME"]
       return raw.strip if !raw.nil? && !raw.strip.empty?
@@ -1412,7 +1420,8 @@ module RailsPulse
     end
   end
 
-  class RequestHook < ::RequestHooks::Hook
+  if defined?(::RequestHooks::Hook)
+    class RequestHook < ::RequestHooks::Hook
     def request_begin(req, _res)
       Thread.current[:rails_pulse_ctx] = nil
       Thread.current[:roundhouse_route_pattern] = ""
@@ -1516,7 +1525,8 @@ module RailsPulse
       out << "]}"
       out
     end
+    end
   end
 end
 
-RequestHooks.register(RailsPulse::RequestHook.new)
+RequestHooks.register(RailsPulse::RequestHook.new) if defined?(::RequestHooks) && defined?(RailsPulse::RequestHook)

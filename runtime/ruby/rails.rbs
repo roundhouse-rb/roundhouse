@@ -35,6 +35,7 @@ module Rails
     def to_path: () -> String
     def readlines: (?chomp: bool) -> Array[String]
     def read: () -> String
+    def binread: () -> String
     def exist?: () -> bool
     def file?: () -> bool
     def directory?: () -> bool
@@ -127,6 +128,7 @@ module Rails
     def env_config: () -> Hash[String, Symbol?]
     def config_time_zone: () -> String
     def config_test_show_exceptions: () -> String
+    def config_turbo_broadcast_delta: () -> bool
     def config_filter_parameters: () -> Array[String | Regexp]
     def active_storage_excluded_content_types: () -> Array[String]
     def active_storage_video_preview_arguments: () -> String

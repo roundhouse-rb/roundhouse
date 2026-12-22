@@ -63,7 +63,8 @@ module ActiveSupport
     # appended to `out`, a nested Array's elements in place: one String
     # for the whole key rather than an Array and a String per level. A
     # cached collection expands one key per element.
-    # (A `while`, not `each_with_index`, which allocates per call.)
+    # (A `while`, not `each_with_index`, which allocates per call; and a
+    # Symbol's own `name`, where `to_s` copies it.)
     def self.append_cache_key(out, key)
       i = 0
       while i < key.length
@@ -73,6 +74,8 @@ module ActiveSupport
           ActiveSupport::Cache.append_cache_key(out, element)
         elsif element.is_a?(String)
           out << element
+        elsif element.is_a?(Symbol)
+          out << element.name
         else
           out << ActiveSupport::Cache.retrieve_cache_key(element)
         end

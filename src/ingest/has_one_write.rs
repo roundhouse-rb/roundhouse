@@ -15,7 +15,8 @@
 //! with the owner's key after the owner saves (`save_has_one_association`).
 //!
 //! On the ruby family, each direct has_one that app code assigns, by
-//! name, gets this model source after its declaration:
+//! name or as an attribute (`Owner.new(profile: record)`), gets this
+//! model source after its declaration:
 //!
 //! ```ruby
 //! def profile=(record)            # Rails' replace
@@ -27,15 +28,15 @@
 //! app code assigns; the strict targets keep the option the warned gap
 //! (`refuse`).
 //!
-//! An `autosave: true` has_one keeps the writer and after_save the shared
-//! lowerer synthesizes (`model_to_library::associations`), and a model
+//! An `autosave: true` has_one gets the writer alone, its after_save being
+//! the shared lowerer's (`model_to_library::associations`), and a model
 //! that defines the writer itself keeps its own.
 
 use std::collections::BTreeSet;
 
 use crate::app::App;
 use crate::dialect::{Association, Dependent, ModelBodyItem};
-use crate::expr::{Expr, ExprNode, LValue};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
 
 /// The names app code (seeds included) assigns through a writer
 /// (`x.profile = v`).
@@ -76,9 +77,55 @@ pub(super) fn assigned_names(app: &App) -> BTreeSet<String> {
     out
 }
 
+/// The has_one names app code gives a value under in a Hash (`Kit.new(box: box)`, `attrs = { box: box }`), which Rails'
+/// mass assignment hands to the writer. Not a Symbol, Array or Hash literal's: that is `includes(box: :lid)`.
+fn attribute_names(app: &App) -> BTreeSet<String> {
+    fn walk(e: &Expr, names: &BTreeSet<&str>, out: &mut BTreeSet<String>) {
+        if let ExprNode::Hash { entries, .. } = &*e.node {
+            for (key, value) in entries {
+                if let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node
+                    && names.contains(key.as_str())
+                    && !matches!(&*value.node, ExprNode::Lit { .. } | ExprNode::Array { .. } | ExprNode::Hash { .. })
+                {
+                    out.insert(key.as_str().to_string());
+                }
+            }
+        }
+        e.node.for_each_child(&mut |c| walk(c, names, out));
+    }
+    let names: BTreeSet<&str> = app
+        .models
+        .iter()
+        .flat_map(|m| m.associations())
+        .filter_map(|a| match a {
+            Association::HasOne { name, through: None, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut out = BTreeSet::new();
+    if names.is_empty() {
+        return out;
+    }
+    let methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| &lc.methods));
+    methods.for_each(|m| walk(&m.body, &names, &mut out));
+    for controller in &app.controllers {
+        controller.actions().for_each(|a| walk(&a.body, &names, &mut out));
+        controller.class_methods().for_each(|m| walk(&m.body, &names, &mut out));
+    }
+    app.views.iter().for_each(|v| walk(&v.body, &names, &mut out));
+    app.seeds.iter().for_each(|s| walk(s, &names, &mut out));
+    for module in &app.test_modules {
+        let bodies = module.setup.iter().chain(module.tests.iter().map(|t| &t.body)).chain(module.helpers.iter().map(|m| &m.body));
+        bodies.for_each(|b| walk(b, &names, &mut out));
+    }
+    out
+}
+
 pub(crate) fn expand(app: &mut App) {
-    let assigned = assigned_names(app);
+    let mut assigned = assigned_names(app);
+    assigned.extend(attribute_names(app));
     let snapshot = app.models.clone();
+    let sources = app.sources.clone();
     for model in &mut app.models {
         let mut inserts: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
         for (index, item) in model.body.iter().enumerate() {
@@ -86,10 +133,22 @@ pub(crate) fn expand(app: &mut App) {
             // `validate: true`: Rails' `validate_single_association` checks
             // the loaded target when it is new or changed, and the owner
             // takes `<name> is invalid`.
-            if let Association::HasOne { name, validate: true, through: None, .. } = assoc {
+            if let Association::HasOne { name, target, foreign_key, as_interface, validate: true, through: None, autosave, .. } = assoc {
                 let n = name.as_str();
+                // An autosaved target's own messages, and none for one marked for destruction.
+                let (loaded, record, skip_marked, report) = if *autosave {
+                    let owner = snapshot.iter().find(|m| m.name == model.name);
+                    let inverse = owner.zip(snapshot.iter().find(|m| &m.name == target)).and_then(|(owner, target)| {
+                        super::nested_attributes::inverse_name(owner, name, foreign_key, as_interface.as_ref(), target, &sources)
+                    });
+                    let skip = inverse.map(|i| format!("        next if attribute == \"{i}\" && error.type.to_s == \"blank\"\n")).unwrap_or_default();
+                    let copied = super::nested_attributes::copied_errors(n, &super::nested_attributes::humanize(n), &skip);
+                    (format!("{n}_loaded?"), format!("self.{n}"), "    return if record.marked_for_destruction?\n", format!("    child = record\n    return if child.valid?\n    added = []\n{copied}"))
+                } else {
+                    (format!("@{n}_loaded"), format!("@{n}_cache"), "", format!("    errors.add(:{n}, :invalid) unless record.valid?\n"))
+                };
                 let src = format!(
-                    "class Generated\n  def __validate_{n}_target\n    return unless @{n}_loaded\n    record = @{n}_cache\n    return if record.nil?\n    return unless record.new_record? || record.changed?\n    errors.add(:{n}, :invalid) unless record.valid?\n  end\n\n  validate :__validate_{n}_target\nend\n"
+                    "class Generated\n  def __validate_{n}_target\n    return unless {loaded}\n    record = {record}\n    return if record.nil?\n{skip_marked}    return unless record.new_record? || record.changed?\n{report}  end\n\n  validate :__validate_{n}_target\nend\n"
                 );
                 if let Some(items) = super::validates_with::ingest_source(&src, &model.name) {
                     inserts.push((index + 1, items));
@@ -102,7 +161,7 @@ pub(crate) fn expand(app: &mut App) {
                 dependent,
                 through: None,
                 as_interface,
-                autosave: false,
+                autosave,
                 primary_key: None,
                 ..
             } = assoc
@@ -170,8 +229,20 @@ pub(crate) fn expand(app: &mut App) {
                     n = name.as_str(),
                 ),
             };
+            // An autosaved one is saved with its owner by `_autosave_<name>` (`model_to_library::associations`).
+            let (hold, save_held) = if *autosave {
+                (String::new(), String::new())
+            } else {
+                (
+                    format!("        @__written_{n} = true\n"),
+                    format!(
+                        "\n  def __written_{n}_save\n    return unless @__written_{n}\n    @__written_{n} = false\n    record = @{n}_cache\n    return if record.nil?\n    record.{fk} = id\n{}    record.save\n  end\n\n  after_save :__written_{n}_save\n",
+                        set_type("          record", &format!("\"{owner}\""))
+                    ),
+                )
+            };
             let src = format!(
-                "class Generated\n  def {n}=(record)\n    old = {n}\n    unless old.equal?(record)\n      if persisted?\n        {owner}.transaction do\n        unless old.nil?\n{remove_old}        end\n        unless record.nil?\n{set_inverse}          record.{fk} = id\n{set_type_rec}          unless record.save\n            record.{fk} = nil\n{set_type_nil}{restore_old}            raise ActiveRecord::RecordNotSaved, \"Failed to save the new associated {n}.\"\n          end\n        end\n        end\n      else\n        unless record.nil?\n{set_inverse}{set_type_rec}        end\n        @__written_{n} = true\n      end\n    end\n    @{n}_cache = record\n    @{n}_loaded = true\n    record\n  end\n\n  def __written_{n}_save\n    return unless @__written_{n}\n    @__written_{n} = false\n    record = @{n}_cache\n    return if record.nil?\n    record.{fk} = id\n{set_type_rec}    record.save\n  end\n\n  after_save :__written_{n}_save\nend\n",
+                "class Generated\n  def {n}=(record)\n    old = self.{n}\n    unless old.equal?(record)\n      if persisted?\n        {owner}.transaction do\n        unless old.nil?\n{remove_old}        end\n        unless record.nil?\n{set_inverse}          record.{fk} = id\n{set_type_rec}          unless record.save\n            record.{fk} = nil\n{set_type_nil}{restore_old}            raise ActiveRecord::RecordNotSaved, \"Failed to save the new associated {n}.\"\n          end\n        end\n        end\n      else\n        unless record.nil?\n{set_inverse}{set_type_rec}        end\n{hold}      end\n    end\n    @{n}_cache = record\n    @{n}_loaded = true\n    record\n  end\n{save_held}end\n",
                 set_type_rec = set_type("          record", &format!("\"{owner}\"")),
                 set_type_nil = set_type("            record", "nil"),
             );

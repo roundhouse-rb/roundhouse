@@ -29,8 +29,11 @@ mod library;
 mod par_render;
 pub(crate) use library::install_lookup_indexes;
 pub(crate) use library::app_presents_time_zoned;
+pub(crate) use library::zoneless_in_time_zone;
+pub(crate) use library::is_time_zone_call;
 pub(crate) use library::{models_class_body_call, replayed_class_body_calls};
 mod rbs;
+mod record_reads;
 /// Host-only, like the `project` tree passes that run it and whose RBS
 /// declaration spans it shares; excluded from the wasm build.
 #[cfg(not(target_arch = "wasm32"))]
@@ -230,6 +233,7 @@ pub(crate) fn materialize_models(
         app,
         materialization,
         crate::build_target::BuildTarget::Ruby.param_binds_enabled(None),
+        false,
     )
 }
 
@@ -237,6 +241,7 @@ fn materialize_models_with_param_binds(
     app: &App,
     materialization: crate::lower::model_to_library::Materialization<'_>,
     param_binds: bool,
+    cruby: bool,
 ) -> (Vec<LibraryClass>, crate::lower::controller_to_library::params::ParamsSpecs) {
     // Collect controller `permit(...)` declarations so the model lowerer
     // can synthesize `from_params(p: <Resource>Params)` factories sized
@@ -271,6 +276,7 @@ fn materialize_models_with_param_binds(
         )
         .0,
     );
+    let relation_arg_slots = crate::lower::arel::collect_relation_arg_callee_slots(app);
     let lcs = crate::lower::model_to_library::lower_models_inner_with_ruby_values(
         &app.models,
         &app.schema,
@@ -285,6 +291,9 @@ fn materialize_models_with_param_binds(
         crate::lower::model_to_library::RuntimeRelation::Present,
         &crate::lower::view_to_library::PartialStems::of(&app.views),
         &crate::lower::model_to_library::hydration_keeps_defaults(app),
+        &relation_arg_slots,
+        cruby,
+        cruby,
     ).0;
     (lcs, params_specs)
 }
@@ -294,8 +303,8 @@ pub fn emit_lowered_models(app: &App) -> Vec<EmittedFile> {
     emit_model_classes(&lcs, app, &params_specs)
 }
 
-fn emit_lowered_models_with_param_binds(app: &App, param_binds: bool) -> Vec<EmittedFile> {
-    let (lcs, params_specs) = lowered_model_lcs_with_param_binds(app, param_binds);
+fn emit_lowered_models_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
+    let (lcs, params_specs) = lowered_model_lcs_with_param_binds(app, param_binds, cruby);
     emit_model_classes(&lcs, app, &params_specs)
 }
 
@@ -307,17 +316,20 @@ pub(crate) fn lowered_model_lcs(
     lowered_model_lcs_with_param_binds(
         app,
         crate::build_target::BuildTarget::Ruby.param_binds_enabled(None),
+        false,
     )
 }
 
 fn lowered_model_lcs_with_param_binds(
     app: &App,
     param_binds: bool,
+    cruby: bool,
 ) -> (Vec<LibraryClass>, crate::lower::controller_to_library::params::ParamsSpecs) {
     let (mut lcs, params_specs) = materialize_models_with_param_binds(
         app,
         crate::lower::model_to_library::Materialization::Emit,
         param_binds,
+        cruby,
     );
     library::preserve_record_receiver_returns(&mut lcs, app);
     // The sqlite statement handle `Db.prepare` returns is a per-target
@@ -334,13 +346,16 @@ fn lowered_model_lcs_with_param_binds(
         relax_from_stmt_handle(lc);
     }
     apply_model_lowering(&mut lcs, app);
+    if cruby {
+        record_reads::apply(&mut lcs);
+    }
     (lcs, params_specs)
 }
 
 /// The existing ordered Ruby IR producers, shared with accessor admission.
 /// Keep their implementations in place: sharing does not require moving
 /// unrelated controller, view and library transformations.
-pub(crate) fn apply_model_lowering(mut lcs: &mut [LibraryClass], app: &App) {
+pub(crate) fn apply_model_lowering(mut lcs: &mut Vec<LibraryClass>, app: &App) {
     // Ruby-family scope lowering: synthesize model scope methods +
     // normalize scope chains before rendering (no-op for scope-free apps).
     library::apply_scope_lowering(&mut lcs, app);
@@ -352,8 +367,14 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut [LibraryClass], app: &App) {
     // writer is saved before validation and its id taken (no-op for
     // models with no belongs_to). Ruby-family only — see the pass.
     library::apply_belongs_to_autosave(&mut lcs, app);
+    // CRuby has_one builders (`build_<x>`, `create_<x>`, `create_<x>!`,
+    // `reload_<x>`), gated on `app.native_library_keywords`.
+    library::apply_has_one_builders(lcs, app);
     // An STI row hydrates as its subclass (no-op for apps with no STI).
     library::apply_sti_hydration(&mut lcs, app);
+    // Rails' `reload` raises `ActiveRecord::RecordNotFound` when the row no
+    // longer exists in the database (after finalizing the statement).
+    library::apply_reload_not_found(&mut lcs, app);
     // belongs_to writers are synthesized by the shared model lowering
     // (lower::model_to_library::associations), alongside the readers.
     // App-helper resolution: bare `avatar_img(...)` → `ApplicationHelper.
@@ -415,6 +436,11 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut [LibraryClass], app: &App) {
     // N+1 lazy reads. Runs last so nothing reprocesses the synthesized
     // bodies (no-op unless the app mentions includes).
     library::apply_preload_lowering(&mut lcs, app);
+    // Runtime association join resolution: per-model `self._join_tail(assoc)`
+    // from `scope_chain::build_assoc_registry`, so dynamic relations (e.g.
+    // `accessible_boards.joins(:cards)`) resolve the exact same join SQL as
+    // static chains.
+    library::apply_join_tail_lowering(&mut lcs, app);
     // A belongs_to reader memoizes, and writing the foreign key or the
     // association invalidates it (no-op for models with no belongs_to). AFTER the
     // preload pass, which is what puts the `return @<name>_cache if
@@ -656,8 +682,21 @@ pub(crate) fn lowered_controller_lcs_with_layout(app: &App) -> Vec<LibraryClass>
 fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bool) -> Vec<LibraryClass> {
     // FULL: the CRuby/JRuby trees ship the overlay (JsonRender) so the
     // widened respond_to arms all resolve; these files dedupe last-wins
-    // over the spinel-shape ones.
-    let mut lcs = lower_controllers_for_spinel(app, FormatBreadth::FULL, param_binds);
+    // over the spinel-shape ones. Controller-body `allow_browser` macros
+    // also lower here (where `request.user_agent` is always available).
+    let lowered_controllers = app.controllers.iter().any(|c| {
+        c.body.iter().any(|item| matches!(
+            item,
+            crate::dialect::ControllerBodyItem::Unknown { expr, .. }
+                if matches!(&*expr.node, crate::expr::ExprNode::Send { recv: None, method, .. } if method.as_str() == "allow_browser")
+        ))
+    }).then(|| {
+        let mut cloned = app.controllers.clone();
+        crate::ingest::allow_browser::lower_controller_allow_browser(&mut cloned);
+        cloned
+    });
+    let controllers_slice = lowered_controllers.as_deref().unwrap_or(&app.controllers);
+    let mut lcs = lower_controllers_for_spinel_slice(app, controllers_slice, FormatBreadth::FULL, param_binds);
     library::apply_scope_lowering(&mut lcs, app);
     library::apply_helper_lowering(&mut lcs, app);
     // A record handed to a path helper becomes its slug here, not
@@ -683,6 +722,15 @@ fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bo
 /// them to resolve `Article.includes(...).order(...)` chain
 /// receivers to a TableRef.
 fn lower_controllers_for_spinel(app: &App, format_breadth: FormatBreadth, param_binds: bool) -> Vec<LibraryClass> {
+    lower_controllers_for_spinel_slice(app, &app.controllers, format_breadth, param_binds)
+}
+
+fn lower_controllers_for_spinel_slice(
+    app: &App,
+    controllers: &[crate::dialect::Controller],
+    format_breadth: FormatBreadth,
+    param_binds: bool,
+) -> Vec<LibraryClass> {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let finder_classes = crate::analyze::source_finder_classes(app, &resolver);
     // Use lower_models_with_registry (not lower_models_to_library_classes
@@ -710,8 +758,9 @@ fn lower_controllers_for_spinel(app: &App, format_breadth: FormatBreadth, param_
         routed.entry(r.controller).or_default().insert(r.action);
     }
     let route_ids = crate::lower::routes::ruby_family_helper_id_segments(app);
-    crate::lower::lower_controllers_with_arel_views_assocs_and_routes(
-        &app.controllers,
+    let relation_arg_slots = crate::lower::arel::collect_relation_arg_callee_slots(app);
+    let mut lcs = crate::lower::controller_to_library::lower_controllers_with_arel_views_assocs_routes_and_relation_slots(
+        controllers,
         model_extras,
         crate::lower::controller_to_library::LowerControllerOptions {
             ruby_read_values: true,
@@ -734,7 +783,10 @@ fn lower_controllers_for_spinel(app: &App, format_breadth: FormatBreadth, param_
                 lock.has("jbuilder") && !lock.gemfile_requires.get("jbuilder").is_some_and(|features| features.is_empty())
             }),
         },
-    )
+        Some(&relation_arg_slots),
+    );
+    crate::lower::forgery_strategy::state_forgery_strategies(&mut lcs, &app.controllers);
+    lcs
 }
 
 /// Render pre-lowered controller `LibraryClass`es to one
@@ -994,6 +1046,7 @@ fn is_safe_view_helper_method(method: &str) -> bool {
             | "image_tag"
             | "stylesheet_link_tag"
             | "javascript_include_tag"
+            | "javascript_tag"
             | "asset_path"
             | "asset_url"
             | "stylesheet_href"
@@ -1016,6 +1069,7 @@ fn is_options_hash_view_helper(method: &str) -> bool {
             | "image_tag"
             | "stylesheet_link_tag"
             | "javascript_include_tag"
+            | "javascript_tag"
             | "simple_format"
             | "truncate"
     )
@@ -1468,12 +1522,16 @@ pub fn emit_spinel(app: &App) -> Vec<EmittedFile> {
 /// Ruby-family emit with the build target's resolved bind policy.
 ///
 /// `cruby` says the tree runs on a real Ruby VM (the ruby and jruby
-/// trees) rather than being compiled by spinel AOT. It reaches exactly
-/// one place — the per-test driver's `FAIL` report, which names the
-/// exception class and raise site only where `Exception#backtrace`
-/// exists (`render_autorun_shim`). The rest of the tree is the same
-/// text for both, which is why this is a flag and not a second emit.
+/// trees) rather than being compiled by spinel AOT. It reaches the
+/// per-test driver's `FAIL` report (`render_autorun_shim`) and gates
+/// Spinel-only lowering such as `OpenSSL::PKey::RSA.new` PEM rewriting.
 pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
+    expr::with_spinel_app_emit(!cruby && !expr::carries_body_statements(), || {
+        emit_spinel_with_param_binds_inner(app, param_binds, cruby)
+    })
+}
+
+fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
     let _indexes = library::install_lookup_indexes(app);
     let mut files = Vec::new();
     files.extend(emit_lowered_schema_pair(app));
@@ -1534,7 +1592,7 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                 .to_string(),
         }),
     }
-    files.extend(emit_lowered_models_with_param_binds(app, param_binds));
+    files.extend(emit_lowered_models_with_param_binds(app, param_binds, cruby));
     if let Some(f) = library::emit_relation_scope_delegates(app) {
         files.push(f);
     }
@@ -1550,8 +1608,12 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     // per named route. Generated from `app.routes`; supersedes the
     // hand-written `runtime/ruby/action_view/route_helpers.rb` (which
     // is being kept for backward compat until callers migrate).
-    let mut route_helper_funcs = crate::lower::lower_ruby_family_route_helpers(app);
-    crate::lower::routes_to_library::guard_required_segments(&mut route_helper_funcs, app);
+    let mut route_helper_funcs = if cruby {
+        crate::lower::lower_cruby_route_helpers(app)
+    } else {
+        crate::lower::lower_ruby_family_route_helpers(app)
+    };
+    crate::lower::routes_to_library::guard_required_segments(&mut route_helper_funcs, app, cruby);
     // The segment interpolations stay bare. `to_param` used to be
     // applied here, to every segment of every helper — which reads as
     // Rails-faithful but isn't, because our segments are declared
@@ -1560,11 +1622,49 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     // site, where the record still is one
     // (`library::apply_route_param_lowering`).
     if !route_helper_funcs.is_empty() {
-        files.extend(library::emit_module_file_pair(
+        let mut pair = library::emit_module_file_pair(
             &route_helper_funcs,
             app,
             PathBuf::from("app/route_helpers.rb"),
-        ));
+        );
+        if cruby {
+            if let Some(rb) = pair.iter_mut().find(|f| f.path == PathBuf::from("app/route_helpers.rb")) {
+                rb.content.push_str(
+                    "\nmodule RouteHelpers\n\
+                     \x20\x20def self._append_extra_query(path, extra, handle_anchor)\n\
+                     \x20\x20\x20\x20return path if extra.nil? || extra.empty?\n\
+                     \x20\x20\x20\x20anchor_val = nil\n\
+                     \x20\x20\x20\x20filtered = {}\n\
+                     \x20\x20\x20\x20extra.each do |k, v|\n\
+                     \x20\x20\x20\x20\x20\x20next if v.nil?\n\
+                     \x20\x20\x20\x20\x20\x20ks = k.to_s\n\
+                     \x20\x20\x20\x20\x20\x20if handle_anchor && ks == \"anchor\"\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20anchor_val = v\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20next\n\
+                     \x20\x20\x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20\x20\x20next if ks == \"only_path\" || ks == \"host\" || ks == \"protocol\" || ks == \"port\" || ks == \"subdomain\" || ks == \"domain\" || ks == \"trailing_slash\" || ks == \"script_name\"\n\
+                     \x20\x20\x20\x20\x20\x20next if (v.is_a?(Array) || v.is_a?(Hash)) && v.empty?\n\
+                     \x20\x20\x20\x20\x20\x20filtered[k] = v\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20out = path\n\
+                     \x20\x20\x20\x20unless filtered.empty?\n\
+                     \x20\x20\x20\x20\x20\x20q = ActionView::ViewHelpers.to_query(filtered)\n\
+                     \x20\x20\x20\x20\x20\x20out = out + (out.include?(\"?\") ? \"&\" : \"?\") + q unless q.empty?\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20out = \"#{out}##{ActionView::ViewHelpers.url_encode(anchor_val.to_s)}\" unless anchor_val.nil?\n\
+                     \x20\x20\x20\x20out\n\
+                     \x20\x20end\n\n\
+                     \x20\x20def self.included(base)\n\
+                     \x20\x20\x20\x20singleton_methods(false).each do |name|\n\
+                     \x20\x20\x20\x20\x20\x20next if name == :included || name == :_append_extra_query || base.method_defined?(name)\n\
+                     \x20\x20\x20\x20\x20\x20base.define_method(name) { |*args, **kwargs, &block| RouteHelpers.public_send(name, *args, **kwargs, &block) }\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20end\n\
+                     end\n"
+                );
+            }
+        }
+        files.extend(pair);
     }
 
     // Seeds — `db/seeds.rb` as a `Seeds.run` module method. Mirrors
@@ -1644,7 +1744,7 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     // even when no test files are produced yet.
     files.push(EmittedFile {
         path: PathBuf::from("test/test_helper.rb"),
-        content: render_test_helper(&fixture_lcs, &truncate_lines),
+        content: render_test_helper(&fixture_lcs, &truncate_lines, cruby),
     });
 
     // Test fixtures — one `<Plural>Fixtures` LibraryClass per YAML file
@@ -1842,7 +1942,41 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
             .iter()
             .filter_map(|l| l.test_class.parent.as_ref().map(|p| p.0.as_str()))
             .collect();
+        let controller_stems: crate::det::HashMap<&str, String> = app
+            .controllers
+            .iter()
+            .map(|c| (c.name.0.as_str(), crate::naming::underscore(c.name.0.as_str())))
+            .collect();
+        // Collect constant references per test file so CRuby test files can
+        // require lazily-loaded controllers (e.g. `Api::V1::BoardCommentsController::LIMIT`)
+        // and sibling test classes (e.g. `BoardCardTemplateTest::TEMPLATE`) split
+        // from the same source file.
+        let mut sibling_test_deps: Vec<Vec<String>> = Vec::with_capacity(test_lowered.len());
+        let mut controller_deps: Vec<Vec<String>> = Vec::with_capacity(test_lowered.len());
+        let mut test_required_by_sibling: crate::det::HashSet<String> = crate::det::HashSet::default();
         for lowered in &test_lowered {
+            let class_name = lowered.test_class.name.0.as_str();
+            let parent_name = lowered.test_class.parent.as_ref().map(|p| p.0.as_str());
+            let mut sibs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let mut ctls: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            if cruby {
+                collect_test_extra_requires(
+                    lowered,
+                    class_name,
+                    parent_name,
+                    &test_paths,
+                    &controller_stems,
+                    &mut sibs,
+                    &mut ctls,
+                );
+            }
+            for s in &sibs {
+                test_required_by_sibling.insert(s.clone());
+            }
+            sibling_test_deps.push(sibs.into_iter().collect());
+            controller_deps.push(ctls.into_iter().collect());
+        }
+        for (idx, lowered) in test_lowered.iter().enumerate() {
             let lc = &lowered.test_class;
             let class_name = lc.name.0.as_str();
             let out_path = test_paths[class_name].clone();
@@ -1888,27 +2022,19 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
             // that class resolves lexically to the class's own constant
             // first, on both runtimes, and a name the file shares with
             // the runtime is no longer a collision.
-            if !lowered.constants.is_empty() {
-                let mut consts_block = String::new();
-                for (name, value) in &lowered.constants {
-                    let value_s = expr::with_emitted_file(&test_rb_path, || {
-                        super::ruby::expr::emit_expr(value)
-                    });
-                    writeln!(consts_block, "  {} = {}", name.as_str(), value_s).unwrap();
-                }
-                consts_block.push('\n');
-                emitted.content = splice_after_class_header(&emitted.content, &consts_block);
-            }
+            let tm_opt = app.test_modules.iter().find(|tm| tm.name == lc.name);
+            let mut nested_block = String::new();
+            let mut nested_names: crate::det::HashSet<String> = crate::det::HashSet::default();
             // Inner classes (declared inside the test class body in
             // Ruby — `class Validatable; include …; end` inside
             // ValidationsTest) hoist to file scope above the test
-            // class body so test methods that reference them by bare
-            // name resolve. CRuby would also accept the original
-            // nested form, but the IR has already flattened them via
-            // `lower_test_modules_with_inner`; emitting at file scope
-            // mirrors the TS pattern and keeps both targets aligned.
+            // class body on strict targets. On CRuby, body-declared
+            // non-module classes stay nested inside the test class body
+            // so lexical constant lookup (`Reply` inside `FakeSlack`)
+            // and qualified class names (`TokenCacheTest::CodedError`)
+            // match Ruby.
+            let mut companion_block = String::new();
             if !lowered.inner_classes.is_empty() {
-                let mut companion_block = String::new();
                 for inner in &lowered.inner_classes {
                     let inner_rb_path = PathBuf::from("test")
                         .join(format!("{}_inner.rb", test_file_stem(inner.name.0.as_str())));
@@ -1918,8 +2044,30 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                         inner_rb_path.clone(),
                         &fixture_siblings,
                     );
-                    companion_block.push_str(&strip_require_headers(&inner_emitted.content));
-                    companion_block.push('\n');
+                    let stripped = strip_require_headers(&inner_emitted.content);
+                    let keep_nested = cruby
+                        && !inner.is_module
+                        && !inner.name.0.as_str().contains("::")
+                        && tm_opt.is_some_and(|tm| {
+                            tm.body_classes.contains(&inner.name)
+                                && !tm.prepends.iter().any(|(_, m, _)| m == &inner.name)
+                        });
+                    if keep_nested {
+                        nested_names.insert(inner.name.0.as_str().to_string());
+                        for line in stripped.lines() {
+                            if line.is_empty() {
+                                nested_block.push('\n');
+                            } else {
+                                nested_block.push_str("  ");
+                                nested_block.push_str(line);
+                                nested_block.push('\n');
+                            }
+                        }
+                        nested_block.push('\n');
+                    } else {
+                        companion_block.push_str(&stripped);
+                        companion_block.push('\n');
+                    }
                     // RBS sidecar for the inner class. Its `.rb` body is
                     // spliced into the test file above (no standalone
                     // `.rb`), but RBS matches classes by name globally,
@@ -1933,7 +2081,7 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                 // `Bid.prepend(BidHooks)` from the test class body, after
                 // the modules it names: the model keeps them for the run,
                 // as it does when Rails loads the class body.
-                if let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name) {
+                if let Some(tm) = tm_opt {
                     for (model, module, _) in &tm.prepends {
                         writeln!(companion_block, "{}.prepend({})", model.0.as_str(), module.0.as_str()).unwrap();
                     }
@@ -1941,9 +2089,49 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                         companion_block.push('\n');
                     }
                 }
-                // Splice companions ahead of the main class body but
-                // after the file-level `require_relative` headers
-                // produced by `emit_library_class_decl_with_synthesized`.
+            }
+            // Class-body constant assignments (`TABLE = [...]`) go back
+            // INSIDE the test class, at the top of its body — BEFORE
+            // splicing top-level companion classes ahead of it so
+            // `splice_after_class_header` always targets the test class
+            // header itself. When CRuby also nests body classes inside
+            // the test class, keep constants ahead of nested classes
+            // unless a constant value references one of them.
+            let mut consts_block = String::new();
+            let mut consts_ref_nested = false;
+            if !lowered.constants.is_empty() {
+                for (name, value) in &lowered.constants {
+                    let value_s = expr::with_emitted_file(&test_rb_path, || {
+                        super::ruby::expr::emit_expr(value)
+                    });
+                    if !nested_names.is_empty()
+                        && nested_names.iter().any(|n| value_s.contains(n.as_str()))
+                    {
+                        consts_ref_nested = true;
+                    }
+                    writeln!(consts_block, "  {} = {}", name.as_str(), value_s).unwrap();
+                }
+                consts_block.push('\n');
+            }
+            if consts_ref_nested {
+                if !consts_block.is_empty() {
+                    emitted.content = splice_after_class_header(&emitted.content, &consts_block);
+                }
+                if !nested_block.is_empty() {
+                    emitted.content = splice_after_class_header(&emitted.content, &nested_block);
+                }
+            } else {
+                if !nested_block.is_empty() {
+                    emitted.content = splice_after_class_header(&emitted.content, &nested_block);
+                }
+                if !consts_block.is_empty() {
+                    emitted.content = splice_after_class_header(&emitted.content, &consts_block);
+                }
+            }
+            // Splice top-level companions ahead of the main class body
+            // but after the file-level `require_relative` headers
+            // produced by `emit_library_class_decl_with_synthesized`.
+            if !companion_block.is_empty() {
                 emitted.content = splice_after_requires(&emitted.content, &companion_block);
             }
             // Test files need the bootstrap (minitest/autorun + runtime
@@ -1963,6 +2151,21 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                 let rel = parent_path.strip_prefix("test").unwrap_or(parent_path).with_extension("");
                 writeln!(preamble, "require_relative \"../{}\"", rel.display()).unwrap();
             }
+            for sib_name in &sibling_test_deps[idx] {
+                if let Some(sib_path) = test_paths.get(sib_name.as_str()) {
+                    let rel = sib_path.strip_prefix("test").unwrap_or(sib_path).with_extension("");
+                    writeln!(preamble, "__rh_prev_sib = $__rh_loading_sibling_test").unwrap();
+                    writeln!(preamble, "$__rh_loading_sibling_test = true").unwrap();
+                    writeln!(preamble, "begin").unwrap();
+                    writeln!(preamble, "  require_relative \"../{}\"", rel.display()).unwrap();
+                    writeln!(preamble, "ensure").unwrap();
+                    writeln!(preamble, "  $__rh_loading_sibling_test = __rh_prev_sib").unwrap();
+                    writeln!(preamble, "end").unwrap();
+                }
+            }
+            for ctl_stem in &controller_deps[idx] {
+                writeln!(preamble, "require_relative \"../../app/controllers/{ctl_stem}\"").unwrap();
+            }
             for (_, anchor) in &fixture_siblings {
                 // Test files live at `test/{models,controllers}/…`,
                 // fixture anchors at `test/fixtures/<stem>`, so the
@@ -1973,13 +2176,51 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                     .unwrap_or(anchor.as_str());
                 writeln!(preamble, "require_relative \"../fixtures/{stem}\"").unwrap();
             }
+            if cruby
+                && let Some(tm) = tm_opt
+            {
+                if !tm.file_requires.is_empty() {
+                    let depth = emitted.path.parent().map(|p| p.components().count()).unwrap_or(0);
+                    let prefix = "../".repeat(depth);
+                    for req in &tm.file_requires {
+                        writeln!(preamble, "require_relative \"{prefix}{req}\"").unwrap();
+                    }
+                }
+                for req in &tm.gem_requires {
+                    let root_name = req.split('/').next().unwrap_or(req.as_str());
+                    let allowed = root_name == "puma"
+                        || app
+                            .gem_lock
+                            .as_ref()
+                            .is_some_and(|lock| lock.has(root_name));
+                    let req_line = format!("require \"{req}\"");
+                    if allowed && !emitted.content.contains(&req_line) && !preamble.contains(&req_line) {
+                        writeln!(preamble, "{req_line}").unwrap();
+                    }
+                }
+            }
             emitted.content = format!("{preamble}{}", emitted.content);
+            if cruby
+                && let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name)
+                && !tm.top_level_loads.is_empty()
+            {
+                let mut loads_block = String::new();
+                for load_expr in &tm.top_level_loads {
+                    let line = expr::with_emitted_file(&test_rb_path, || {
+                        super::ruby::expr::emit_expr(load_expr)
+                    });
+                    writeln!(loads_block, "{line}").unwrap();
+                }
+                loads_block.push('\n');
+                emitted.content = splice_after_requires(&emitted.content, &loads_block);
+            }
             // A base with no tests of its own is loaded by its subclasses'
             // files; a driver there would report on it once per require.
             let is_bare_base = test_parents.contains(class_name)
                 && lowered.test_class.methods.iter().all(|m| !m.name.as_str().starts_with("test_"));
             if !is_bare_base {
-                emitted.content.push_str(&render_autorun_shim(&lc_for_emit, &reset_lines, cruby));
+                let guard_as_main = cruby && test_required_by_sibling.contains(class_name);
+                emitted.content.push_str(&render_autorun_shim(&lc_for_emit, &reset_lines, cruby, guard_as_main));
             }
             let rbs_path = emitted.path.clone();
             files.push(emitted);
@@ -2080,7 +2321,70 @@ fn rbs_only_from_funcs(
 /// against the test); `teardown` runs outside it so it fires whether
 /// or not the body raised, and a raise from teardown itself still
 /// aborts the file rather than being swallowed.
-fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -> String {
+fn collect_test_extra_requires(
+    lowered: &crate::lower::test_module_to_library::LoweredTestModule,
+    self_class: &str,
+    parent_class: Option<&str>,
+    test_paths: &crate::det::HashMap<&str, PathBuf>,
+    controller_stems: &crate::det::HashMap<&str, String>,
+    sibs: &mut std::collections::BTreeSet<String>,
+    ctls: &mut std::collections::BTreeSet<String>,
+) {
+    fn walk(
+        expr: &crate::expr::Expr,
+        self_class: &str,
+        parent_class: Option<&str>,
+        test_paths: &crate::det::HashMap<&str, PathBuf>,
+        controller_stems: &crate::det::HashMap<&str, String>,
+        include_siblings: bool,
+        sibs: &mut std::collections::BTreeSet<String>,
+        ctls: &mut std::collections::BTreeSet<String>,
+    ) {
+        if let crate::expr::ExprNode::Const { path } = &*expr.node {
+            let segs: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+            let mut prefix = String::new();
+            for (i, seg) in segs.iter().enumerate() {
+                if i > 0 {
+                    prefix.push_str("::");
+                }
+                prefix.push_str(seg);
+                if let Some(stem) = controller_stems.get(prefix.as_str()) {
+                    ctls.insert(stem.clone());
+                }
+                if include_siblings
+                    && prefix.as_str() != self_class
+                    && parent_class != Some(prefix.as_str())
+                    && test_paths.contains_key(prefix.as_str())
+                {
+                    sibs.insert(prefix.clone());
+                }
+            }
+        }
+        expr.node.for_each_child(&mut |c| {
+            walk(c, self_class, parent_class, test_paths, controller_stems, include_siblings, sibs, ctls)
+        });
+    }
+    // Load-time class constants may reference both controllers and sibling split
+    // test classes (`TEMPLATE = BaseTest::TEMPLATE`). Method bodies only add
+    // controller requires so a method-only cross-reference between two test
+    // classes never introduces a load-time require cycle.
+    for (_, value) in &lowered.constants {
+        walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
+    }
+    for m in &lowered.test_class.methods {
+        walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
+    }
+    for inner in &lowered.inner_classes {
+        for (_, value) in &inner.constants {
+            walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
+        }
+        for m in &inner.methods {
+            walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
+        }
+    }
+}
+
+fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, guard_as_main: bool) -> String {
     let class_name = lc.name.0.as_str();
     let test_methods: Vec<&str> = lc
         .methods
@@ -2117,14 +2421,42 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -
             writeln!(s, "  def __txn_{tm}").unwrap();
             writeln!(s, "    if self.class.use_transactional_tests").unwrap();
             writeln!(s, "      ActiveRecord::Base.transaction(joinable: false) do").unwrap();
-            writeln!(s, "        {tm}").unwrap();
+            writeln!(s, "        __failed_in_body = false").unwrap();
+            writeln!(s, "        begin").unwrap();
+            writeln!(s, "          setup").unwrap();
+            writeln!(s, "          {tm}").unwrap();
+            writeln!(s, "        rescue Exception => __e").unwrap();
+            writeln!(s, "          __failed_in_body = true").unwrap();
+            writeln!(s, "          begin").unwrap();
+            writeln!(s, "            teardown").unwrap();
+            writeln!(s, "          rescue Exception").unwrap();
+            writeln!(s, "          end").unwrap();
+            writeln!(s, "          raise __e").unwrap();
+            writeln!(s, "        end").unwrap();
+            writeln!(s, "        teardown unless __failed_in_body").unwrap();
+            writeln!(s, "        raise ActiveRecord::Rollback").unwrap();
             writeln!(s, "      end").unwrap();
             writeln!(s, "    else").unwrap();
-            writeln!(s, "      {tm}").unwrap();
+            writeln!(s, "      __failed_in_body = false").unwrap();
+            writeln!(s, "      begin").unwrap();
+            writeln!(s, "        setup").unwrap();
+            writeln!(s, "        {tm}").unwrap();
+            writeln!(s, "      rescue Exception => __e").unwrap();
+            writeln!(s, "        __failed_in_body = true").unwrap();
+            writeln!(s, "        begin").unwrap();
+            writeln!(s, "          teardown").unwrap();
+            writeln!(s, "        rescue Exception").unwrap();
+            writeln!(s, "        end").unwrap();
+            writeln!(s, "        raise __e").unwrap();
+            writeln!(s, "      end").unwrap();
+            writeln!(s, "      teardown unless __failed_in_body").unwrap();
             writeln!(s, "    end").unwrap();
             writeln!(s, "  end").unwrap();
         }
         writeln!(s, "end").unwrap();
+    }
+    if guard_as_main {
+        writeln!(s, "unless $__rh_loading_sibling_test").unwrap();
     }
     writeln!(s, "__failed = 0").unwrap();
     writeln!(s, "__skipped = 0").unwrap();
@@ -2136,93 +2468,158 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -
         // it is safe.
         writeln!(s, "__t = {class_name}.new").unwrap();
         writeln!(s, "__ok = true").unwrap();
-        writeln!(s, "begin").unwrap();
-        // Truncate + fixture-load INSIDE the guard: they are this
-        // shim's spelling of minitest's fixture setup, and a fixture
-        // that fails to load is a per-test error in Rails. Outside
-        // the guard it would abort the file and hide every test
-        // behind it — the exact failure mode this shim exists to end.
-        // Rails' fixture setup: loaded with referential integrity off, then checked. Not around an empty list: a framework test has nothing to reset and loads neither Db nor the helper.
-        if !reset_lines.is_empty() {
-            writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
-            for line in reset_lines {
-                writeln!(s, "    {line}").unwrap();
+        if cruby {
+            writeln!(s, "__ran_body = false").unwrap();
+            writeln!(s, "__did_skip = false").unwrap();
+            writeln!(s, "__did_fail = false").unwrap();
+            if transactional {
+                writeln!(s, "__ran_txn = false").unwrap();
             }
+            writeln!(s, "__run_one = -> {{").unwrap();
+            writeln!(s, "  __ran_body = true").unwrap();
+            writeln!(s, "begin").unwrap();
+            if transactional {
+                writeln!(s, "  __ran_txn = true").unwrap();
+                writeln!(s, "  __t.__txn_{tm}").unwrap();
+            } else {
+                writeln!(s, "  __t.setup").unwrap();
+                writeln!(s, "  __t.{tm}").unwrap();
+            }
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if __e.class.name == \"TestSkipped\"").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_skip = true").unwrap();
+            writeln!(s, "    __skipped = __skipped + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "  else").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_fail = true").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
+            write_failure_origin(&mut s);
             writeln!(s, "  end").unwrap();
-        }
-        writeln!(s, "  __t.setup").unwrap();
-        if transactional {
-            writeln!(s, "  __t.__txn_{tm}").unwrap();
+            writeln!(s, "end").unwrap();
+            if transactional {
+                writeln!(s, "unless __ran_txn").unwrap();
+            }
+            writeln!(s, "begin").unwrap();
+            writeln!(s, "  __t.teardown").unwrap();
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if !__did_fail").unwrap();
+            writeln!(s, "    __skipped = __skipped - 1 if __did_skip").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_fail = true").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(
+                s,
+                "    puts {:?} + __e.message",
+                format!("FAIL {class_name}#{tm}: ")
+            )
+            .unwrap();
+            write_failure_origin(&mut s);
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "end").unwrap();
+            if transactional {
+                writeln!(s, "end").unwrap();
+            }
+            writeln!(s, "}}").unwrap();
+            writeln!(s, "begin").unwrap();
+            if !reset_lines.is_empty() {
+                writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
+                for line in reset_lines {
+                    writeln!(s, "    {line}").unwrap();
+                }
+                writeln!(s, "  end").unwrap();
+            }
+            writeln!(s, "  if __t.respond_to?(:__rh_run_with)").unwrap();
+            writeln!(s, "    __t.__rh_run_with(&__run_one)").unwrap();
+            writeln!(s, "  else").unwrap();
+            writeln!(s, "    __run_one.call").unwrap();
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "  if !__ran_body && __ok").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_fail = true").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(
+                s,
+                "    puts {:?}",
+                format!("FAIL {class_name}#{tm}: test body did not run")
+            )
+            .unwrap();
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if __e.class.name == \"TestSkipped\"").unwrap();
+            writeln!(s, "    if !__did_skip && !__did_fail").unwrap();
+            writeln!(s, "      __ok = false").unwrap();
+            writeln!(s, "      __did_skip = true").unwrap();
+            writeln!(s, "      __skipped = __skipped + 1").unwrap();
+            writeln!(s, "      puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "    end").unwrap();
+            writeln!(s, "  elsif !__did_fail").unwrap();
+            writeln!(s, "    __skipped = __skipped - 1 if __did_skip").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_fail = true").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
+            write_failure_origin(&mut s);
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "end").unwrap();
         } else {
-            writeln!(s, "  __t.{tm}").unwrap();
+            if transactional {
+                writeln!(s, "__ran_txn = false").unwrap();
+            }
+            writeln!(s, "begin").unwrap();
+            // Truncate + fixture-load INSIDE the guard: they are this
+            // shim's spelling of minitest's fixture setup, and a fixture
+            // that fails to load is a per-test error in Rails. Outside
+            // the guard it would abort the file and hide every test
+            // behind it — the exact failure mode this shim exists to end.
+            // Rails' fixture setup: loaded with referential integrity off, then checked. Not around an empty list: a framework test has nothing to reset and loads neither Db nor the helper.
+            if !reset_lines.is_empty() {
+                writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
+                for line in reset_lines {
+                    writeln!(s, "    {line}").unwrap();
+                }
+                writeln!(s, "  end").unwrap();
+            }
+            if transactional {
+                writeln!(s, "  __ran_txn = true").unwrap();
+                writeln!(s, "  __t.__txn_{tm}").unwrap();
+            } else {
+                writeln!(s, "  __t.setup").unwrap();
+                writeln!(s, "  __t.{tm}").unwrap();
+            }
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if __e.class.name == \"TestSkipped\"").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __skipped = __skipped + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "  else").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "end").unwrap();
+            if transactional {
+                writeln!(s, "unless __ran_txn").unwrap();
+            }
+            writeln!(s, "begin").unwrap();
+            writeln!(s, "  __t.teardown").unwrap();
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if __ok").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(
+                s,
+                "    puts {:?} + __e.message",
+                format!("FAIL {class_name}#{tm}: ")
+            )
+            .unwrap();
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "end").unwrap();
+            if transactional {
+                writeln!(s, "end").unwrap();
+            }
         }
-        // `rescue Exception`, not a bare rescue: a bare one catches
-        // StandardError, and an assertion library may deliberately put
-        // its failure OUTSIDE that. `Mocha::ExpectationError <
-        // Exception` exactly so a test's own `rescue => e` cannot
-        // swallow an unmet expectation — and this shim's rescue was
-        // swallowing nothing, it was MISSING it, so the error walked
-        // out of the file and took the remaining tests with it.
-        // Minitest's own runner rescues Exception here for the same
-        // reason.
-        // SKIP BEFORE FAIL, and it is a third outcome rather than a
-        // lenient second. Minitest's `skip` says "this test cannot be
-        // run HERE" — campfire's vips policy test skips the formats
-        // the local libvips did not compile in — and neither answer
-        // the harness could otherwise give is true: counting it failed
-        // reads as a transpiler gap (it took the macOS number to 16 of
-        // 17 and a Linux runner's to 15, for the same emit), and
-        // counting it passed claims a check that never ran. So it is
-        // reported on its own line and taken out of BOTH sides of the
-        // tally by `scripts/app-suite`.
-        // One `rescue Exception`. `TestSkipped < Exception`, and a
-        // framework file never loads the helper that defines that
-        // class — naming it in its own rescue arm raised
-        // `NameError` while handling an ordinary failure. The class
-        // name is the skip signal the helper's `skip` raises.
-        writeln!(s, "rescue Exception => __e").unwrap();
-        writeln!(s, "  if __e.class.name == \"TestSkipped\"").unwrap();
-        writeln!(s, "    __ok = false").unwrap();
-        writeln!(s, "    __skipped = __skipped + 1").unwrap();
-        writeln!(s, "    puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
-        writeln!(s, "  else").unwrap();
-        writeln!(s, "    __ok = false").unwrap();
-        writeln!(s, "    __failed = __failed + 1").unwrap();
-        writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
-        if cruby {
-            write_failure_origin(&mut s);
-        }
-        writeln!(s, "  end").unwrap();
-        writeln!(s, "end").unwrap();
-        // Teardown gets a guard of its OWN, for the reason the comment
-        // above gives for the reset lines: unguarded, a raise here
-        // aborts the FILE and hides every test behind it. It did —
-        // `mocha_verify` raises on an unmet `expects`, which is a
-        // failure of THIS test, and one of them took
-        // `membership_test` from 8 of 9 to 0 of 9.
-        //
-        // Its own begin/end rather than moving it above the rescue:
-        // teardown has to run even when the test raised, or a stub
-        // installed on a real object outlives the test that made it.
-        // `__ok` keeps a test that already failed from being counted
-        // twice — `__failed` is the tally's numerator and must not
-        // exceed the test count.
-        writeln!(s, "begin").unwrap();
-        writeln!(s, "  __t.teardown").unwrap();
-        writeln!(s, "rescue Exception => __e").unwrap();
-        writeln!(s, "  if __ok").unwrap();
-        writeln!(s, "    __failed = __failed + 1").unwrap();
-        writeln!(
-            s,
-            "    puts {:?} + __e.message",
-            format!("FAIL {class_name}#{tm}: ")
-        )
-        .unwrap();
-        if cruby {
-            write_failure_origin(&mut s);
-        }
-        writeln!(s, "  end").unwrap();
-        writeln!(s, "end").unwrap();
     }
     let n = test_methods.len();
     writeln!(s, "if __failed > 0").unwrap();
@@ -2262,6 +2659,9 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -
         " tests passed"
     )
     .unwrap();
+    if guard_as_main {
+        writeln!(s, "end").unwrap();
+    }
     s
 }
 
@@ -2416,7 +2816,11 @@ fn fixture_file_stem(class_name: &str) -> String {
 ///   1. the runtime require chain → `require_relative "../main"`
 ///   2. `SchemaSetup.reset!`'s truncate list → the app's own models
 ///   3. `FixtureLoader.load_all!`'s constant scan → explicit calls
-fn render_test_helper(fixture_lcs: &[LibraryClass], truncate_lines: &[String]) -> String {
+fn render_test_helper(
+    fixture_lcs: &[LibraryClass],
+    truncate_lines: &[String],
+    cruby: bool,
+) -> String {
     // (1) The require chain. The source list is a hand-maintained
     // SUBSET that stopped tracking the runtime as it grew: by
     // 2026-08-16 `boot.rb` required 23 files this did not, so a
@@ -2529,7 +2933,64 @@ fn render_test_helper(fixture_lcs: &[LibraryClass], truncate_lines: &[String]) -
             .collect::<Vec<_>>()
             .join("\n")
     };
-    out.replace(SCAN_BLOCK, &explicit)
+    let mut out = out.replace(SCAN_BLOCK, &explicit);
+    if cruby {
+        out.push_str(
+            r#"
+# Minitest::Mock's `Object#stub` for CRuby test suites (`require "minitest/mock"`).
+# Defined test-only on the CRuby harness (never in production `boot.rb` or Spinel AOT).
+unless Object.method_defined?(:stub)
+  class Object
+    def stub(name, val_or_callable, *block_args, **block_kwargs, &block)
+      $__minitest_stub_seq = ($__minitest_stub_seq || 0) + 1
+      new_name = :"__minitest_stub__#{name}_#{$__minitest_stub_seq}"
+      metaclass = singleton_class
+      was_private = metaclass.private_method_defined?(name, false)
+      was_protected = metaclass.protected_method_defined?(name, false)
+      owns_method = metaclass.method_defined?(name, false) || was_private
+      aliased = false
+      defined = false
+      if owns_method
+        metaclass.send(:alias_method, new_name, name)
+        aliased = true
+      end
+      metaclass.send(:define_method, name) do |*args, **kwargs, &blk|
+        if val_or_callable.respond_to?(:call)
+          if kwargs.empty?
+            val_or_callable.call(*args, &blk)
+          else
+            val_or_callable.call(*args, **kwargs, &blk)
+          end
+        else
+          if blk
+            if block_kwargs.empty?
+              blk.call(*block_args)
+            else
+              blk.call(*block_args, **block_kwargs)
+            end
+          end
+          val_or_callable
+        end
+      end
+      defined = true
+      yield self
+    ensure
+      if defined && metaclass && (metaclass.method_defined?(name, false) || metaclass.private_method_defined?(name, false))
+        metaclass.send(:remove_method, name)
+      end
+      if aliased
+        metaclass.send(:alias_method, name, new_name)
+        metaclass.send(:private, name) if was_private
+        metaclass.send(:protected, name) if was_protected
+        metaclass.send(:remove_method, new_name)
+      end
+    end
+  end
+end
+"#,
+        );
+    }
+    out
 }
 
 /// `ArticleTest` → `article`, `ArticlesControllerTest` →

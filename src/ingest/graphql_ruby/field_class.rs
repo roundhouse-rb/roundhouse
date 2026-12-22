@@ -359,7 +359,7 @@ fn rewrites_value_keyword(body: &Expr) -> bool {
             "merge!" | "update" | "replace" | "deep_merge!" => found = true,
             _ => {}
         },
-        ExprNode::Super { args: Some(args) } => {
+        ExprNode::Super { args: Some(args), .. } => {
             for arg in args {
                 walk(arg, &mut |inner| {
                     if let ExprNode::Hash { entries, .. } = &*inner.node {

@@ -53,7 +53,8 @@ fn expect_receiver_guard_preserves_non_array_lowering() {
             let source = std::fs::read_to_string(emitted.join("app/controllers/items_controller.rb"))
                 .expect("controller");
             if receiver == "params" && filter == ":name" {
-                assert!(source.contains(".fetch(\"name\", \"0\").to_s.to_i"), "{source}");
+                // A key that names no record is no id: the scalar sent, as Rails' `expect` answers it.
+                assert!(source.contains("Params.require_key(Params.allowed_scalars(@params, [\"name\"]), \"name\")"), "{source}");
             } else if receiver != "self.params" && filter == "items: [:header]" {
                 assert!(source.contains("Params.expect_present("), "{source}");
             } else {

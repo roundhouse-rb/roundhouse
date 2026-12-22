@@ -98,20 +98,36 @@ pub(super) fn unread_class_parameter(block: &ruby_prism::BlockNode<'_>) -> bool 
     !reads.1
 }
 
+/// A constant a `Data.define` block writes, with the factory constant it
+/// belongs ahead of: `(factory, name, value)`.
+pub(super) type BlockConstant = (Symbol, Symbol, Expr);
+
 /// Lift direct custom factory constants from an owner's body into library classes.
 /// Preserve instance and `self` methods, keyword formals, and instance visibility;
 /// reject block parameters and other statements instead of discarding them.
+///
+/// A constant the block writes (`PATH_RE = /…/`) is the owner's, not the
+/// factory's: the block is a closure, so its constant writes go to the
+/// lexical scope, the module or class around `X = Data.define`. They come
+/// back separately, for the owner's constants.
 pub(super) fn collect(
     body: Option<Node<'_>>,
     owner: &ClassId,
     file: &str,
-) -> IngestResult<Vec<LibraryClass>> {
+) -> IngestResult<(Vec<LibraryClass>, Vec<BlockConstant>)> {
     let mut factories = Vec::new();
+    let mut constants: Vec<BlockConstant> = Vec::new();
     let Some(body) = body else {
-        return Ok(factories);
+        return Ok((factories, constants));
     };
     let statements = flatten_statements(body);
     let data_names = statements.iter().filter_map(|stmt| stmt.as_constant_write_node()).filter(|write| write.value().as_call_node().is_some_and(|call| constant_id_str(&call.name()) == "define" && call.receiver().and_then(|recv| constant_path_of(&recv)).is_some_and(|path| path == ["Data"]))).map(|write| constant_id_str(&write.name()).to_string()).collect::<Vec<_>>();
+    // Read from the source: the owner's walk has already taken a Struct or `Class.new` constant out of its list.
+    let owner_names: Vec<String> = statements.iter().filter_map(|stmt| {
+        if let Some(write) = stmt.as_constant_write_node() { return Some(constant_id_str(&write.name()).to_string()); }
+        let path = stmt.as_class_node().map(|class| class.constant_path()).or_else(|| stmt.as_module_node().map(|module| module.constant_path()))?;
+        path.as_constant_read_node().map(|name| constant_id_str(&name.name()).to_string())
+    }).collect();
     for statement in statements {
         if let Some(class) = statement.as_class_node()
             && class.constant_path().as_constant_read_node().is_some_and(|name| data_names.iter().any(|data| data == constant_id_str(&name.name())))
@@ -175,7 +191,8 @@ pub(super) fn collect(
                     .filter_map(|arg| arg.as_assoc_node()).find(|arg| super::util::symbol_or_string_value(&arg.key()).as_deref() == Some("to"))
                     .and_then(|arg| super::util::symbol_or_string_value(&arg.value()));
                 let members = call.arguments().map(|args| args.arguments().iter().filter_map(|arg| super::util::symbol_or_string_value(&arg)).collect::<Vec<_>>()).unwrap_or_default();
-                if !target.as_ref().is_some_and(|target| members.contains(target)) {
+                // Or a method the block writes: like a member, it is the class's own, so the forwarder's bare read finds it.
+                if !target.as_ref().is_some_and(|target| members.contains(target) || written_reader(block.body(), target)) {
                     return Err(IngestError::Unsupported { file: file.into(), message: "Data delegate constant target or non-member target has unverified lexical lookup".into() });
                 }
                 // The shared delegate pass validates options and expands these forwarders.
@@ -196,13 +213,24 @@ pub(super) fn collect(
                 );
                 let classes = super::library_class::ingest_library_classes(source.as_bytes(), file)?;
                 methods.extend(classes.into_iter().flat_map(|c| c.methods));
+            } else if let Some(write) = statement.as_constant_write_node() {
+                let constant = constant_id_str(&write.name()).to_string();
+                if owner_names.contains(&constant) {
+                    return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{constant}` written both in a Data.define block and its owner is not modeled") });
+                }
+                let value = ingest_expr(&write.value(), file)?;
+                // The value moves to the owner's body, where `self`, a bare call or an ivar is another object's.
+                if !super::library_class::data_literal(&value) && !matches!(&*value.node, ExprNode::Lit { .. }) {
+                    return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{constant}` in a Data.define block is not a literal") });
+                }
+                constants.push((Symbol::from(constant_id_str(&name)), Symbol::from(constant), value));
             } else if !statement.as_call_node().is_some_and(|call| {
                 visibility::marker(&call)
                     && call.receiver().is_none()
                     && call.block().is_none()
                     && matches!(
                         constant_id_str(&call.name()),
-                        "public" | "protected" | "private"
+                        "public" | "protected" | "private" | "private_class_method"
                     )
             }) {
                 return Err(unsupported());
@@ -222,6 +250,7 @@ pub(super) fn collect(
             methods,
             class_ivar_initializers: Vec::new(),
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: Some(LibraryClassOrigin::DataFactory {
                 declaration_span: node_span(&call.as_node(), file),
             }),
@@ -230,7 +259,13 @@ pub(super) fn collect(
             unknown_calls,
         });
     }
-    Ok(factories)
+    Ok((factories, constants))
+}
+
+/// Whether the block writes `def <name>`, an instance method that takes nothing.
+fn written_reader(body: Option<Node<'_>>, name: &str) -> bool {
+    body.map(flatten_statements).unwrap_or_default().iter().filter_map(visibility::definition)
+        .any(|def| def.receiver().is_none() && def.parameters().is_none() && constant_id_str(&def.name()) == name)
 }
 
 /// `include A, B` of constants, with no receiver or block: each path as written.

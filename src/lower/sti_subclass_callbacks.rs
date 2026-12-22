@@ -278,7 +278,7 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
     let send = |recv: Expr, method: &str, args: Vec<Expr>| {
         syn(ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true })
     };
-    let mut exprs = vec![syn(ExprNode::Super { args: Some(vec![attrs_ref()]) })];
+    let mut exprs = vec![syn(ExprNode::Super { args: Some(vec![attrs_ref()]), block: None })];
     if stamp_type {
         exprs.push(syn(ExprNode::If {
             cond: unset,
@@ -404,7 +404,7 @@ fn chain_parent(lc: &mut crate::dialect::LibraryClass, reversed: bool, parent_de
             continue;
         }
         let span = crate::span::Span::synthetic();
-        let call = Expr::new(span, ExprNode::Super { args: Some(Vec::new()) });
+        let call = Expr::new(span, ExprNode::Super { args: Some(Vec::new()), block: None });
         let mut stmts = match &*method.body.node {
             ExprNode::Seq { exprs } => exprs.clone(),
             _ => vec![method.body.clone()],

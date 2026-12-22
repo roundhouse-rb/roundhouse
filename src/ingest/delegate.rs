@@ -611,11 +611,24 @@ fn synthesized_source(
         // A setter takes the one argument Ruby's own assignment syntax
         // supplies (with `prefix: true`, `d.name` is already
         // `<prefix>_name=`); an operator takes its fixed operands.
+        // Where a Data's own block writes the target, nothing here says what
+        // it answers, so the forwarder hands on all it is given, as Rails' does.
+        let written = nil_errors
+            && methods.iter().any(|method| {
+                method.receiver == MethodReceiver::Instance
+                    && method.kind == crate::dialect::AccessorKind::Method
+                    && method.name.as_str() == d.target.as_str()
+            });
+        const ALL: &str = "*__args, **__opts, &__blk";
         let listed: String = (0..d.arity).map(|i| format!("__delegate_arg{i}")).collect::<Vec<_>>().join(", ");
         let (params, call) = if let Some(forwarder) = operator_forwarder(t, m) {
             forwarder
         } else if let Some(attr) = m.strip_suffix('=') {
             ("value", format!("{t}.{attr} = value"))
+        } else if written && d.allow_nil {
+            (ALL, format!("__allow_nil_target__ = {t}\n    __allow_nil_target__.nil? ? nil : __allow_nil_target__.{m}({ALL})"))
+        } else if written {
+            (ALL, format!("{t}.{m}({ALL})"))
         } else if d.block && d.allow_nil {
             ("&block", format!("__allow_nil_target__ = {t}\n    __allow_nil_target__.nil? ? nil : __allow_nil_target__.{m}(&block)"))
         } else if d.arity > 0 && d.allow_nil {
@@ -643,7 +656,7 @@ fn synthesized_source(
             let invoke = call.replacen(t, "__allow_nil_target__", 1);
             let missing = format!("undefined method '{m}' for nil");
             let private = format!("private method '{m}' called for nil");
-            let missing_args = params.split(", ").filter(|arg| !arg.starts_with('&')).collect::<Vec<_>>().join(", ");
+            let missing_args = params.split(", ").filter(|arg| !arg.starts_with('&') && !arg.starts_with("**")).collect::<Vec<_>>().join(", ");
             // Spinel's mixed nil/object send can miss the missing-method raise.
             // Raise that exception explicitly, retaining its name, args and receiver.
             format!("__allow_nil_target__ = {t}\n    begin\n      if __allow_nil_target__.nil? && !nil.respond_to?(:{m})\n        __delegate_private__ = nil.respond_to?(:{m}, true)\n        raise ::NoMethodError.new(__delegate_private__ ? {private:?} : {missing:?}, :{m}, [{missing_args}], __delegate_private__, receiver: nil)\n      end\n      {invoke}\n    rescue ::NoMethodError => __delegate_error__\n      if __allow_nil_target__.nil? && __delegate_error__.name == :{m}\n        raise ::ActiveSupport::DelegationError, {message:?}\n      end\n      raise\n    end")

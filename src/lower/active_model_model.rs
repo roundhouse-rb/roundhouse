@@ -81,9 +81,14 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
             ));
             continue;
         }
-        let writers = attribute_writers(&lc.methods);
+        let (writers, custom_setters) = attribute_writers(&lc.methods);
         let owner = lc.name.clone();
-        lc.methods.push(attributes_initialize(&owner, Span::synthetic(), &writers, &[], &[]));
+        if !defines(lc, "initialize") {
+            lc.methods.push(attributes_initialize(&owner, Span::synthetic(), &writers, &custom_setters, &[]));
+        }
+        if !defines(lc, "assign_attributes") {
+            lc.methods.push(attributes_assign_attributes(&owner, Span::synthetic(), &writers));
+        }
         if !defines(lc, "valid?") {
             lc.methods.push(constant_predicate(&owner, "valid?", true));
         }
@@ -104,7 +109,7 @@ fn decline_reason(lc: &LibraryClass) -> Option<&'static str> {
     if defines(lc, "validate") || declares_validates(lc) {
         return Some("class declares validations, which this pass does not lower");
     }
-    if attribute_writers(&lc.methods).is_empty() {
+    if attribute_writers(&lc.methods).0.is_empty() {
         return Some("class declares no attribute writers to assign through");
     }
     None
@@ -126,23 +131,50 @@ fn declares_validates(lc: &LibraryClass) -> bool {
     })
 }
 
-/// The names a `attr_writer` / `attr_accessor` declared, in declaration
-/// order. Ingest tags those `AccessorKind::AttributeWriter`, so this
-/// reads the tag rather than re-deriving the shape from the body.
-fn attribute_writers(methods: &[MethodDef]) -> Vec<Symbol> {
-    let mut out = Vec::new();
+/// The public attribute writers (`attr_writer` / `attr_accessor` or public
+/// 1-arg `def foo=` setters), in declaration order, using the effective (final)
+/// visibility of each writer. Returns `(all_public_writers, custom_setters)`
+/// so `initialize` routes hand-written setters through their setter method.
+fn attribute_writers(methods: &[MethodDef]) -> (Vec<Symbol>, Vec<Symbol>) {
+    let mut effective: crate::det::HashMap<Symbol, (crate::dialect::MethodVisibility, bool)> =
+        crate::det::HashMap::default();
+    let mut order: Vec<Symbol> = Vec::new();
     for m in methods {
-        if m.receiver != MethodReceiver::Instance || m.kind != AccessorKind::AttributeWriter {
+        if m.receiver != MethodReceiver::Instance {
             continue;
         }
-        let name = m.name.as_str();
-        let Some(base) = name.strip_suffix('=') else { continue };
+        let Some(base) = m.name.as_str().strip_suffix('=') else { continue };
+        let mut chars = base.chars();
+        if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let is_attr_writer = m.kind == AccessorKind::AttributeWriter;
+        let is_custom_setter = m.kind == AccessorKind::Method && m.params.len() == 1;
         let base = Symbol::from(base);
-        if !out.contains(&base) {
-            out.push(base);
+        if is_attr_writer || is_custom_setter {
+            if !effective.contains_key(&base) {
+                order.push(base.clone());
+            }
+            effective.insert(base, (m.visibility, is_custom_setter));
+        } else {
+            effective.insert(base, (crate::dialect::MethodVisibility::Private, false));
         }
     }
-    out
+    let mut out = Vec::new();
+    let mut custom = Vec::new();
+    for base in order {
+        if let Some(&(vis, is_custom)) = effective.get(&base)
+            && vis == crate::dialect::MethodVisibility::Public
+        {
+            out.push(base.clone());
+            if is_custom {
+                custom.push(base);
+            }
+        }
+    }
+    (out, custom)
 }
 
 /// `def initialize(attrs = {}) @href = attrs[:href]; … end` — the
@@ -240,6 +272,111 @@ pub(crate) fn attributes_initialize(
         receiver: MethodReceiver::Instance,
         params: vec![param],
         body: Expr::new(span, ExprNode::Seq { exprs: assigns }),
+        signature: None,
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: true,
+        block_param: None,
+    }
+}
+
+/// `def assign_attributes(attrs)` for `ActiveModel::Model` classes: assigns
+/// every key present in `attrs` (accepting both Symbol and String keys) through
+/// its public writer without overwriting omitted attributes.
+pub(crate) fn attributes_assign_attributes(
+    owner: &ClassId,
+    span: Span,
+    names: &[Symbol],
+) -> MethodDef {
+    let attrs = Symbol::from("attrs");
+    let attrs_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: attrs.clone() });
+    let mut stmts: Vec<Expr> = Vec::with_capacity(names.len() + 2);
+    stmts.push(Expr::new(
+        span,
+        ExprNode::If {
+            cond: Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(attrs_var()),
+                    method: Symbol::from("nil?"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            ),
+            then_branch: Expr::new(
+                span,
+                ExprNode::Return { value: Expr::new(span, ExprNode::Lit { value: Literal::Nil }) },
+            ),
+            else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+        },
+    ));
+    for name in names {
+        let sym_key = || Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: name.clone() } });
+        let str_key = || Expr::new(span, ExprNode::Lit { value: Literal::Str { value: name.as_str().to_string() } });
+        let key_check = |key: Expr| {
+            Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(attrs_var()),
+                    method: Symbol::from("key?"),
+                    args: vec![key],
+                    block: None,
+                    parenthesized: true,
+                },
+            )
+        };
+        let assign_from = |key: Expr| {
+            let read = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(attrs_var()),
+                    method: Symbol::from("[]"),
+                    args: vec![key],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(span, ExprNode::SelfRef)),
+                    method: Symbol::from(format!("{}=", name.as_str())),
+                    args: vec![read],
+                    block: None,
+                    parenthesized: false,
+                },
+            )
+        };
+        let str_branch = Expr::new(
+            span,
+            ExprNode::If {
+                cond: key_check(str_key()),
+                then_branch: assign_from(str_key()),
+                else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+            },
+        );
+        stmts.push(Expr::new(
+            span,
+            ExprNode::If {
+                cond: key_check(sym_key()),
+                then_branch: assign_from(sym_key()),
+                else_branch: str_branch,
+            },
+        ));
+    }
+    stmts.push(Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("assign_attributes"),
+        receiver: MethodReceiver::Instance,
+        params: vec![Param::positional(attrs)],
+        body: Expr::new(span, ExprNode::Seq { exprs: stmts }),
         signature: None,
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),

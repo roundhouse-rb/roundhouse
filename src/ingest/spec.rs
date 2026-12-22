@@ -737,6 +737,9 @@ impl Reader<'_> {
             includes: Vec::new(),
             prepends: Vec::new(),
             unharnessed: None,
+            top_level_loads: Vec::new(),
+            file_requires: Vec::new(),
+            gem_requires: Vec::new(),
         };
         // `config.include` modules, then the helper files' own `def`s
         // (methods on Object): Ruby finds the group's methods first,
@@ -1437,7 +1440,7 @@ fn let_method(name: &str, body: Expr, span: Span, owner: &ClassId) -> MethodDef 
 fn teardown_method(hooks: Vec<Expr>, owner: &ClassId) -> MethodDef {
     let syn = Span::synthetic();
     // Each hook in its own `ensure`, not one around them all: RSpec runs every `after` hook when an earlier one raises.
-    let mut body = Expr::new(syn, ExprNode::Super { args: Some(Vec::new()) });
+    let mut body = Expr::new(syn, ExprNode::Super { args: Some(Vec::new()), block: None });
     let count = hooks.len();
     for (i, hook) in hooks.into_iter().rev().enumerate() {
         // Only the outermost is the method body's own `ensure`: a nested one needs its `begin`/`end`.

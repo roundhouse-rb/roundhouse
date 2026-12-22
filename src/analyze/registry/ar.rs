@@ -357,6 +357,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("blob", nilable(class_ty(&blob_id))),
             ("filename", nilable(class_ty(&filename_id))),
             ("content_type", nilable_str.clone()),
+            ("download", nilable_str.clone()),
             ("key", Ty::Str),
             ("signed_id", Ty::Str),
             ("byte_size", Ty::Int),
@@ -445,13 +446,57 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
                     Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
                 ),
             );
+            let many_row_arr = Ty::Array {
+                elem: std::sync::Arc::new(class_ty(&many_row_id)),
+            };
+            many.instance_methods.insert(
+                Symbol::from("select"),
+                super::block_fn(&class_ty(&many_row_id), many_row_arr.clone()),
+            );
+            many.instance_methods.insert(
+                Symbol::from("reject"),
+                super::block_fn(&class_ty(&many_row_id), many_row_arr.clone()),
+            );
+            many.instance_methods.insert(
+                Symbol::from("find"),
+                super::block_fn(&class_ty(&many_row_id), nilable(class_ty(&many_row_id))),
+            );
+            many.instance_methods.insert(
+                Symbol::from("filter_map"),
+                super::block_fn(
+                    &class_ty(&many_row_id),
+                    Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
+                ),
+            );
             many.instance_methods.insert(Symbol::from("size"), Ty::Int);
+            many.instance_methods.insert(Symbol::from("length"), Ty::Int);
+            many.instance_methods.insert(
+                Symbol::from("count"),
+                super::block_fn(&class_ty(&many_row_id), Ty::Int),
+            );
             many.instance_methods.insert(Symbol::from("empty?"), Ty::Bool);
+            many.instance_methods.insert(
+                Symbol::from("any?"),
+                super::block_fn(&class_ty(&many_row_id), Ty::Bool),
+            );
+            many.instance_methods.insert(Symbol::from("present?"), Ty::Bool);
+            many.instance_methods.insert(Symbol::from("blank?"), Ty::Bool);
+            many.instance_methods.insert(Symbol::from("loaded?"), Ty::Bool);
+            many.instance_methods.insert(Symbol::from("includes"), class_ty(&many_id));
+            many.instance_methods.insert(Symbol::from("preload"), class_ty(&many_id));
+            many.instance_methods.insert(Symbol::from("to_a"), many_row_arr);
+            many.instance_methods.insert(
+                Symbol::from("blobs"),
+                Ty::Array {
+                    elem: std::sync::Arc::new(class_ty(&blob_id)),
+                },
+            );
             many.instance_methods.insert(Symbol::from("attach_blob"), Ty::Nil);
             many.instance_methods.insert(Symbol::from("attach"), Ty::Nil);
             many.instance_methods.insert(Symbol::from("purge"), Ty::Nil);
             many.instance_methods.insert(Symbol::from("purge_later"), Ty::Nil);
             many.instance_methods.insert(Symbol::from("first"), nilable(class_ty(&many_row_id)));
+            many.instance_methods.insert(Symbol::from("last"), nilable(class_ty(&many_row_id)));
             many.instance_methods.insert(Symbol::from("destroy"), Ty::Nil);
             classes.insert(many_id, many);
         }
@@ -463,6 +508,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("filename", class_ty(&filename_id)),
             ("content_type", Ty::Str),
             ("byte_size", Ty::Int),
+            ("checksum", Ty::Str),
             ("metadata", class_ty(&metadata_id)),
             ("signed_id", Ty::Str),
             ("download", Ty::Str),

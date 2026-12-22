@@ -129,6 +129,16 @@ module ActiveSupport
     ActiveSupport::Inflector.classify(text.to_s)
   end
 
+  def self.upcase_first(text)
+    raise NoMethodError, "undefined method 'upcase_first' for nil" if text.nil?
+    ActiveSupport::Inflector.upcase_first(text.to_s)
+  end
+
+  def self.downcase_first(text)
+    raise NoMethodError, "undefined method 'downcase_first' for nil" if text.nil?
+    ActiveSupport::Inflector.downcase_first(text.to_s)
+  end
+
   def self.dasherize(text)
     raise NoMethodError, "undefined method 'dasherize' for nil" if text.nil?
     ActiveSupport::Inflector.dasherize(text.to_s)

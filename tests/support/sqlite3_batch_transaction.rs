@@ -88,6 +88,26 @@ class SqliteBatchProbe
       batch, missing ]
   end
 
+  # Prepared statements: a BLOB keeps its bytes past a NUL, an authorizer set after the prepare runs (and raises)
+  # when the statement steps, and `close` with a statement still open closes rather than raising.
+  def self.statements(db)
+    st = db.prepare("SELECT x'610062'")
+    blob = st.step[0].bytes
+    st.close
+    st = db.prepare("SELECT 2")
+    db.authorizer = proc { |*args| raise ArgumentError, "denied" }
+    denied = begin
+      st.step.inspect
+    rescue ArgumentError => e
+      e.message
+    end
+    st.close
+    db.authorizer = nil
+    open_st = db.prepare("SELECT 1")
+    db.close
+    [ blob, denied, db.closed?, open_st.step ]
+  end
+
   # After `close` the gem raises before asking SQLite (REQUIRE_OPEN_DB).
   # Naming `SQLite3` here also makes the model require the shim.
   def self.after_close(db)
@@ -106,6 +126,7 @@ puts SqliteBatchProbe.binds(db).inspect
 db.close
 puts db.closed?
 puts SqliteBatchProbe.after_close(db)
+puts SqliteBatchProbe.statements(SQLite3::Database.new(SqliteBatchProbe.path)).inspect
 "#;
 
 /// The sqlite3 gem's answers (2.10.1 and 2.10.2 on CRuby 4.0) for `SCRIPT`.
@@ -116,6 +137,7 @@ pub const EXPECTED: &str = concat!(
     "[[[\"one\"]], [\"d\", 4], 4, [[1, 2, 3]], [[4]], \"xyx\", [[\"one\", \"two\"]], [[1, 2]], [4], \"no such bind parameter\"]\n",
     "true\n",
     "cannot use a closed database\n",
+    "[[97, 0, 98], \"denied\", true, [1]]\n",
 );
 
 pub fn overlay() -> Overlay {

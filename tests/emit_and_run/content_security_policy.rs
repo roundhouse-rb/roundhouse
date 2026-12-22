@@ -91,6 +91,41 @@ fn a_policy_its_nonce_and_a_controller_s_lambda_source_go_out_on_each_response()
     assert!(run.stdout.ends_with(EXPECTED), "{}", run.stdout);
 }
 
+/// Rails' middleware writes the header after a halted chain as after an
+/// action: on the 403 of a parent's filter, and of an own one, which stays
+/// in the chain beside an after filter.
+#[test]
+fn a_policy_goes_out_on_a_refusal_too() {
+    let run = app()
+        .write(
+            "app/controllers/members_controller.rb",
+            "class MembersController < ApplicationController\n  before_action :admit\n  after_action :count\n\n  private\n\n  def admit\n    head :forbidden unless params[:id] == \"1\"\n  end\n\n  def count\n    response.headers[\"X-Count\"] = \"1\"\n  end\nend\n",
+        )
+        .write(
+            "app/controllers/halls_controller.rb",
+            "class HallsController < MembersController\n  def show = render(plain: \"a hall\")\nend\n",
+        )
+        .write(
+            "app/controllers/yards_controller.rb",
+            "class YardsController < MembersController\n  before_action :close\n\n  def show = render(plain: \"a yard\")\n\n  private\n\n  def close\n    head :gone if params[:id] == \"1\"\n  end\nend\n",
+        )
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  resources :stories, only: [:index, :show]\n  resources :halls, only: :show\n  resources :yards, only: :show\nend\n",
+        )
+        .run_ruby(
+            r##"%w[/halls/1 /halls/2 /yards/1 /yards/2].each do |path|
+  status, headers, _body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+  puts "#{path} #{status} #{headers["x-count"].inspect} #{headers["content-security-policy"].to_s.sub(/nonce-[^']+/, "N")}"
+end
+"##,
+        );
+    run.assert_passes();
+    let policy = "default-src 'none'; img-src 'self' data:; script-src 'self' 'N'";
+    let expected = format!("/halls/1 200 \"1\" {policy}\n/halls/2 403 nil {policy}\n/yards/1 410 nil {policy}\n/yards/2 403 nil {policy}\n");
+    assert!(run.stdout.ends_with(&expected), "{}", run.stdout);
+}
+
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn a_policy_its_nonce_and_a_controller_s_lambda_source_go_out_on_each_response_on_spinel() {

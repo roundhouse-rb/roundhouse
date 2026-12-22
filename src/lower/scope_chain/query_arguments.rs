@@ -166,6 +166,7 @@ impl<'a> QueryArguments<'a> {
             owner_objects: regs.owner_objects,
             controller_body: regs.controller_body,
             relation_params: regs.relation_params,
+            own_readers: regs.own_readers,
             scope_body: None,
             self_const_is_implicit: false,
             class_self: (method.receiver == MethodReceiver::Class).then(|| self_class.clone()),

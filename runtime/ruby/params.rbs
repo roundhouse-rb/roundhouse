@@ -15,6 +15,11 @@ module Params
   def self.multiparameter_fields: (Hash[String, Roundhouse::ParamValue], Array[String]) -> Array[String]
   def self.multiparameter_unsupported: (Hash[String, Roundhouse::ParamValue], Array[String]) -> bool
   def self.multiparameter_cast: (Hash[String, Roundhouse::ParamValue], String) -> String
+  def self.multiparameter_temporal: (String text, String kind) -> String
+  def self.multiparameter_temporal_refusal: (String text, String kind) -> String
+  def self.multiparameter_temporal_parts: (String text, String kind) -> Array[Integer]
+  def self.multiparameter_temporal_given: (String text, String kind) -> Array[Integer]
+  def self.digits: (String text) -> bool
   def self.multiparameter_names: (Hash[String, Roundhouse::ParamValue], String) -> Array[String]
   def self.multiparameter_key: (String, String) -> bool
   def self.plain_text: (String) -> bool
@@ -28,9 +33,14 @@ module Params
   def self.record_list: (Hash[String, Roundhouse::ParamValue] sub, String key, Array[String] allowed) -> (Array[Hash[String, Roundhouse::ParamValue]] | Hash[String, Hash[String, Roundhouse::ParamValue]] | nil)
   def self.scalar_list: (Hash[String, Roundhouse::ParamValue], String) -> Array[String]
   def self.scalar_list_provided: (Hash[String, Roundhouse::ParamValue], String) -> bool
+  def self.scalar_or_list: (Hash[String, Roundhouse::ParamValue], String) -> Roundhouse::ParamValue
+  def self.scalar_or_list_provided: (Hash[String, Roundhouse::ParamValue], String) -> bool
   def self.nested_provided: (Hash[String, Roundhouse::ParamValue], String, Array[String], String) -> bool
-  def self.indifferent_read: (Hash[untyped, untyped]?, untyped) -> untyped
-  def self.indifferent_delete: (Hash[untyped, untyped]?, untyped) -> untyped
+  def self.indifferent_read: (Hash[untyped, untyped]?, Object) -> untyped
+  def self.indifferent_delete: (Hash[untyped, untyped]?, Object) -> untyped
+  def self.indifferent_key?: (Hash[untyped, untyped], Object) -> bool
+  def self.indifferent_fetch: (Hash[untyped, untyped], Object) -> untyped
+  def self.indifferent_fetch_or: (Hash[untyped, untyped], Object, Object) -> untyped
   def self.permitted_names: (Hash[String, Roundhouse::ParamValue], Array[untyped]) -> Hash[String, Roundhouse::ParamValue]
   def self.allowed_scalars: (Hash[String, Roundhouse::ParamValue], Array[String]) -> Hash[String, Roundhouse::ParamValue]
   def self.numbered: (Hash[String, Roundhouse::ParamValue]) -> bool

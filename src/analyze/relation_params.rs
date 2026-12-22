@@ -13,7 +13,7 @@
 //! must agree, so a call resolves without its receiver's type.
 
 use crate::app::App;
-use crate::dialect::MethodDef;
+use crate::dialect::Param;
 use crate::expr::{Expr, ExprNode, LValue, Pattern};
 use crate::ident::Symbol;
 
@@ -36,44 +36,67 @@ impl RelationParams {
 }
 
 pub fn relation_params(app: &App) -> RelationParams {
-    let mut by_name: crate::det::HashMap<Symbol, Vec<&MethodDef>> = crate::det::HashMap::default();
+    let mut by_name: crate::det::HashMap<Symbol, Vec<(Vec<Param>, &Expr)>> = crate::det::HashMap::default();
     for def in app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|c| c.methods.iter())) {
-        by_name.entry(def.name.clone()).or_default().push(def);
+        by_name.entry(def.name.clone()).or_default().push((def.params.clone(), &def.body));
     }
     let mut actions = crate::det::HashSet::default();
     for controller in &app.controllers {
         for def in controller.class_methods() {
-            by_name.entry(def.name.clone()).or_default().push(def);
+            by_name.entry(def.name.clone()).or_default().push((def.params.clone(), &def.body));
         }
-        actions.extend(controller.actions().map(|a| a.name.clone()));
+        for action in controller.actions() {
+            let params = action.formal_params();
+            // A controller helper (a concern's `scoped(scope)`) takes an argument; a routed action takes none.
+            if params.first().is_some_and(positional) {
+                by_name.entry(action.name.clone()).or_default().push((params, &action.body));
+            } else {
+                actions.insert(action.name.clone());
+            }
+        }
     }
     // An action's name taken by an app method makes the name ambiguous, not chained.
     by_name.retain(|name, _| !actions.contains(name));
     let mut out = RelationParams::default();
-    for (name, defs) in by_name {
-        let Some(first) = defs.first() else { continue };
-        for (index, param) in first.params.iter().enumerate() {
-            if !positional(param) {
-                break;
-            }
-            let mut chained = true;
-            let mut returned = true;
-            for def in &defs {
-                let Some(p) = def.params.get(index).filter(|p| positional(p)) else {
-                    chained = false;
+    // Again while it grows: a parameter handed to one already found (`def sales(scope) = mine(scope)`) is one too.
+    // A slot that stops qualifying stays out, or two facts that undo each other would alternate for ever.
+    let mut dropped = RelationParams::default();
+    loop {
+        let mut next = RelationParams::default();
+        for (name, defs) in &by_name {
+            let Some((first, _)) = defs.first() else { continue };
+            for (index, param) in first.iter().enumerate() {
+                if !positional(param) {
                     break;
-                };
-                let aliases = aliases_of(&def.body, &p.name);
-                chained &= aliases.as_ref().is_some_and(|a| calls_builder(&def.body, a));
-                returned &= aliases.as_ref().is_some_and(|a| all_returns_chain(&def.body, a));
-            }
-            if chained {
-                out.chained.insert((name.clone(), index));
-                if returned {
-                    out.returned.insert((name.clone(), index));
+                }
+                let mut chained = true;
+                let mut returned = true;
+                for (params, body) in defs {
+                    let Some(p) = params.get(index).filter(|p| positional(p)) else {
+                        chained = false;
+                        break;
+                    };
+                    let aliases = aliases_in(body, &p.name, &out);
+                    chained &= aliases.as_ref().is_some_and(|a| calls_builder(body, a, &out));
+                    returned &= aliases.as_ref().is_some_and(|a| all_returns_chain(body, a, &out));
+                }
+                if chained {
+                    next.chained.insert((name.clone(), index));
+                    if returned {
+                        next.returned.insert((name.clone(), index));
+                    }
                 }
             }
         }
+        dropped.chained.extend(out.chained.difference(&next.chained).cloned());
+        dropped.returned.extend(out.returned.difference(&next.returned).cloned());
+        next.chained.retain(|slot| !dropped.chained.contains(slot));
+        next.returned.retain(|slot| next.chained.contains(slot) && !dropped.returned.contains(slot));
+        if next.chained.is_empty() || next == out {
+            out = next;
+            break;
+        }
+        out = next;
     }
     out
 }
@@ -87,7 +110,11 @@ fn is_rest(param: &crate::dialect::Param) -> bool {
 }
 
 /// The locals holding the parameter or a chain on it, when every write to each is one.
-fn aliases_of(body: &Expr, param: &Symbol) -> Option<Vec<Symbol>> {
+pub(crate) fn aliases_of(body: &Expr, param: &Symbol) -> Option<Vec<Symbol>> {
+    aliases_in(body, param, &RelationParams::default())
+}
+
+fn aliases_in(body: &Expr, param: &Symbol, known: &RelationParams) -> Option<Vec<Symbol>> {
     let mut writes: Vec<(Symbol, &Expr)> = Vec::new();
     let mut opaque = Vec::new();
     collect_writes(body, false, &mut writes, &mut opaque);
@@ -108,7 +135,7 @@ fn aliases_of(body: &Expr, param: &Symbol) -> Option<Vec<Symbol>> {
     loop {
         let before = aliases.len();
         for (name, value) in &writes {
-            if !aliases.contains(name) && top.contains(&name) && chain_on(value, &aliases) {
+            if !aliases.contains(name) && top.contains(&name) && chain_on(value, &aliases, known) {
                 aliases.push(name.clone());
             }
         }
@@ -116,7 +143,7 @@ fn aliases_of(body: &Expr, param: &Symbol) -> Option<Vec<Symbol>> {
             break;
         }
     }
-    let clean = writes.iter().all(|(name, value)| !aliases.contains(name) || chain_on(value, &aliases))
+    let clean = writes.iter().all(|(name, value)| !aliases.contains(name) || chain_on(value, &aliases, known))
         && !opaque.iter().any(|name| aliases.contains(name) || name.as_str() == ANY_LOCAL);
     clean.then_some(aliases)
 }
@@ -171,11 +198,12 @@ fn reads(expr: &Expr, local: &Symbol) -> bool {
     found
 }
 
-fn chain_on(expr: &Expr, aliases: &[Symbol]) -> bool {
+fn chain_on(expr: &Expr, aliases: &[Symbol], known: &RelationParams) -> bool {
     match &*expr.node {
         ExprNode::Var { name, .. } => aliases.contains(name),
-        ExprNode::Send { recv: Some(recv), method, block: None, .. } => {
-            crate::catalog::is_relation_builder_name(method.as_str()) && chain_on(recv, aliases)
+        ExprNode::Send { recv, method, args, block: None, .. } => {
+            recv.as_ref().is_some_and(|r| crate::catalog::is_relation_builder_name(method.as_str()) && chain_on(r, aliases, known))
+                || args.iter().enumerate().any(|(i, a)| known.returns(method, i) && chain_on(a, aliases, known))
         }
         _ => false,
     }
@@ -191,30 +219,35 @@ fn block_names(expr: &Expr) -> Vec<Symbol> {
     }
 }
 
-fn calls_builder(expr: &Expr, aliases: &[Symbol]) -> bool {
+fn calls_builder(expr: &Expr, aliases: &[Symbol], known: &RelationParams) -> bool {
     let bound = block_names(expr);
     if bound.iter().any(|b| aliases.contains(b)) {
         let outer: Vec<Symbol> = aliases.iter().filter(|a| !bound.contains(a)).cloned().collect();
         let mut found = false;
-        expr.node.for_each_child(&mut |c| found |= calls_builder(c, &outer));
+        expr.node.for_each_child(&mut |c| found |= calls_builder(c, &outer, known));
         return found;
     }
     if let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*expr.node
         && crate::catalog::is_relation_builder_name(method.as_str())
-        && chain_on(recv, aliases)
+        && chain_on(recv, aliases, known)
+    {
+        return true;
+    }
+    if let ExprNode::Send { method, args, .. } = &*expr.node
+        && args.iter().enumerate().any(|(i, a)| known.chains(method, i) && chain_on(a, aliases, known))
     {
         return true;
     }
     let mut found = false;
-    expr.node.for_each_child(&mut |c| found |= calls_builder(c, aliases));
+    expr.node.for_each_child(&mut |c| found |= calls_builder(c, aliases, known));
     found
 }
 
-fn all_returns_chain(body: &Expr, aliases: &[Symbol]) -> bool {
+fn all_returns_chain(body: &Expr, aliases: &[Symbol], known: &RelationParams) -> bool {
     let mut explicit = Vec::new();
     let mut in_block = false;
     collect_returns(body, false, &mut explicit, &mut in_block);
-    !in_block && explicit.iter().all(|v| tail_chains(v, aliases)) && tail_chains(body, aliases)
+    !in_block && explicit.iter().all(|v| tail_chains(v, aliases, known)) && tail_chains(body, aliases, known)
 }
 
 /// `in_block` is set by a `return` inside a block, which may return from the method with a value the block computes.
@@ -227,17 +260,17 @@ fn collect_returns<'a>(expr: &'a Expr, nested: bool, out: &mut Vec<&'a Expr>, in
     }
 }
 
-fn tail_chains(expr: &Expr, aliases: &[Symbol]) -> bool {
+fn tail_chains(expr: &Expr, aliases: &[Symbol], known: &RelationParams) -> bool {
     match &*expr.node {
-        ExprNode::Seq { exprs } => exprs.last().is_some_and(|e| tail_chains(e, aliases)),
-        ExprNode::If { then_branch, else_branch, .. } => tail_chains(then_branch, aliases) && tail_chains(else_branch, aliases),
+        ExprNode::Seq { exprs } => exprs.last().is_some_and(|e| tail_chains(e, aliases, known)),
+        ExprNode::If { then_branch, else_branch, .. } => tail_chains(then_branch, aliases, known) && tail_chains(else_branch, aliases, known),
         ExprNode::Case { arms, .. } => {
-            arms.iter().any(|a| matches!(a.pattern, Pattern::Wildcard)) && arms.iter().all(|a| tail_chains(&a.body, aliases))
+            arms.iter().any(|a| matches!(a.pattern, Pattern::Wildcard)) && arms.iter().all(|a| tail_chains(&a.body, aliases, known))
         }
         // Its value was checked with the other explicit returns.
         ExprNode::Return { .. } => true,
-        ExprNode::Assign { target: LValue::Var { name, .. }, value } => aliases.contains(name) && chain_on(value, aliases),
-        _ => chain_on(expr, aliases),
+        ExprNode::Assign { target: LValue::Var { name, .. }, value } => aliases.contains(name) && chain_on(value, aliases, known),
+        _ => chain_on(expr, aliases, known),
     }
 }
 
@@ -305,5 +338,20 @@ mod tests {
     fn a_return_from_a_block_is_not_the_scope() {
         let got = params_of("class S\n  def self.f(scope, q)\n    q.each { |x| return x }\n    scope.where(a: 1)\n  end\nend\n");
         assert!(got.chains(&Symbol::from("f"), 0) && !got.returns(&Symbol::from("f"), 0), "{got:?}");
+    }
+
+    #[test]
+    fn facts_that_undo_each_other_settle_without_the_slot() {
+        let got = params_of("class S\n  def self.f(scope, n)\n    scope.where(a: 1)\n    return scope if n == 0\n    query = f(scope, n - 1)\n    query = []\n    scope\n  end\n  def self.h(scope)\n    scope.where(a: 1)\n  end\nend\n");
+        assert!(got.chains(&Symbol::from("h"), 0) && !got.returns(&Symbol::from("f"), 0), "{got:?}");
+    }
+
+    #[test]
+    fn a_parameter_handed_to_a_relation_parameter_is_one() {
+        let got = params_of("class S\n  def self.outer(scope, all)\n    return scope if all\n    middle(scope)\n  end\n  def self.middle(rows)\n    inner(rows)\n  end\n  def self.inner(scope)\n    scope.where(a: 1)\n  end\n  def self.size(rows)\n    count_of(rows)\n  end\n  def self.count_of(rows)\n    rows.first(2)\n  end\nend\n");
+        for name in ["outer", "middle", "inner"] {
+            assert!(got.chains(&Symbol::from(name), 0) && got.returns(&Symbol::from(name), 0), "{name}: {got:?}");
+        }
+        assert!(!got.chains(&Symbol::from("size"), 0), "{got:?}");
     }
 }

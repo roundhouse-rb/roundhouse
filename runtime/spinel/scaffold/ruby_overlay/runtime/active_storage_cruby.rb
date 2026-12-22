@@ -1,4 +1,9 @@
 # frozen_string_literal: true
+require "digest"
+require "securerandom"
+require "tempfile"
+
+require "json"
 
 # Active Storage's per-load string work, on the CRuby/JRuby trees.
 #
@@ -8,16 +13,550 @@
 # every avatar and attachment the page touches. Shared runtime/ruby keeps
 # the portable versions for the strict targets and Spinel.
 module ActiveStorage
+  class << self
+    def analyzers
+      @analyzers ||= []
+    end
+
+    attr_writer :analyzers
+  end
+
+  class Analyzer
+    def self.accept?(_blob)
+      false
+    end
+
+    def self.analyze_later?
+      true
+    end
+
+    attr_reader :blob
+
+    def initialize(blob)
+      @blob = blob
+    end
+
+    def metadata
+      {}
+    end
+
+    class NullAnalyzer < Analyzer
+      def self.accept?(_blob)
+        true
+      end
+
+      def self.analyze_later?
+        false
+      end
+    end
+  end
+
+  class Service
+    # Accept either an IO (matching Rails' `service.upload(key, io, checksum:)`)
+    # or a raw String, and instrument `service_upload.active_storage` so tests
+    # subscribing to ActiveStorage upload notifications see each stored key.
+    def upload(key, io, checksum: nil, **_options)
+      payload = { key: key, checksum: checksum, service: "Disk" }
+      write_bytes = lambda do
+        bytes = io.respond_to?(:read) ? io.read : io.to_s
+        ensure_dir(root + "/" + key[0, 2].to_s + "/" + key[2, 2].to_s)
+        File.binwrite(path_for(key), bytes)
+      end
+      if defined?(ActiveSupport::Notifications)
+        ActiveSupport::Notifications.instrument("service_upload.active_storage", payload) { write_bytes.call }
+      else
+        write_bytes.call
+      end
+      nil
+    end
+  end
+
   class Blob
     COLUMNS_BY_ALIAS = {} # rubocop:disable Style/MutableConstant -- a memo, filled once per alias
 
+    alias_method :_shared_initialize, :initialize
+
+    def initialize(*args, **kwargs)
+      if args.length == 7 && kwargs.empty?
+        _shared_initialize(*args)
+      else
+        attrs = args.first.is_a?(Hash) ? args.first.merge(kwargs) : kwargs
+        key = (attrs[:key] || attrs["key"] || "").to_s
+        filename = (attrs[:filename] || attrs["filename"] || "").to_s
+        content_type = (attrs[:content_type] || attrs["content_type"] || "").to_s
+        byte_size = (attrs[:byte_size] || attrs["byte_size"] || 0).to_i
+        raw_meta = attrs[:metadata] || attrs["metadata"]
+        metadata = raw_meta.is_a?(BlobMetadata) ? raw_meta : BlobMetadata.new(0, 0)
+        checksum = (attrs[:checksum] || attrs["checksum"] || "").to_s
+        id = (attrs[:id] || attrs["id"] || 0).to_i
+        _shared_initialize(id, key, filename, content_type, byte_size, metadata, checksum)
+      end
+    end
+
+    def persisted?
+      !@id.nil? && @id != 0
+    end
+
+    def save!
+      return true if persisted?
+      data = @pending_upload_data
+      if !data.nil?
+        @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, data.bytesize) : SecureRandom.base36(28) if @key.nil? || @key.empty?
+        Blob.service.upload(@key, data)
+      elsif @key.nil? || @key.empty?
+        @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, @byte_size.to_i) : SecureRandom.base36(28)
+      end
+      prev_id = @id
+      @id = ActiveRecord.adapter.insert("active_storage_blobs", {
+        "key" => @key,
+        "filename" => @filename,
+        "content_type" => @content_type,
+        "metadata" => @metadata.respond_to?(:to_json) ? @metadata.to_json : "{}",
+        "service_name" => "local",
+        "byte_size" => @byte_size.to_i,
+        "checksum" => @checksum,
+        "created_at" => ActiveSupport.db_now,
+      })
+      @pending_upload_data = nil
+      if defined?(::Db) && ::Db.respond_to?(:_txn_depth) && ::Db._txn_depth > 0
+        @__rollback_id = prev_id
+        @__rollback_pending_upload = data
+        ::Db._txn_records << ActiveRecord::EnlistedRecord.new(self, 4)
+      end
+      true
+    end
+
+    def _rolled_back(kinds, _run_callback)
+      _restore_kinds(kinds)
+      nil
+    end
+
+    def _restore_kinds(_kinds)
+      if defined?(@__rollback_id) && !@__rollback_id.nil?
+        @id = @__rollback_id
+        @pending_upload_data = @__rollback_pending_upload
+      end
+      _forget_rollback_state
+      nil
+    end
+
+    def _forget_rollback_state
+      @__rollback_id = nil
+      @__rollback_pending_upload = nil
+      nil
+    end
+
+    def save
+      save!
+    end
+
+    # Lightweight ActiveRecord-like query chain over `active_storage_blobs`.
+    class Relation
+      include Enumerable
+
+      def initialize(clauses = [])
+        @clauses = clauses
+      end
+
+      def where(conditions = nil, *args)
+        return self if conditions.nil?
+        extra = build_clauses(conditions, args)
+        Relation.new(@clauses + extra)
+      end
+
+      def to_a
+        rows = ActiveRecord.adapter.select_rows(
+          "SELECT #{Blob.columns("b")} FROM active_storage_blobs b#{where_sql}"
+        )
+        rows.map { |row| Blob.from_row(row) }
+      end
+
+      def each(&block)
+        return to_a.each unless block_given?
+        to_a.each(&block)
+      end
+
+      def first
+        rows = ActiveRecord.adapter.select_rows(
+          "SELECT #{Blob.columns("b")} FROM active_storage_blobs b#{where_sql} LIMIT 1"
+        )
+        rows.empty? ? nil : Blob.from_row(rows[0])
+      end
+
+      def last
+        rows = ActiveRecord.adapter.select_rows(
+          "SELECT #{Blob.columns("b")} FROM active_storage_blobs b#{where_sql} ORDER BY b.id DESC LIMIT 1"
+        )
+        rows.empty? ? nil : Blob.from_row(rows[0])
+      end
+
+      def count
+        rows = ActiveRecord.adapter.select_rows(
+          "SELECT COUNT(*) AS n FROM active_storage_blobs b#{where_sql}"
+        )
+        rows.empty? ? 0 : rows[0]["n"].to_i
+      end
+
+      def exists?
+        rows = ActiveRecord.adapter.select_rows(
+          "SELECT 1 AS one FROM active_storage_blobs b#{where_sql} LIMIT 1"
+        )
+        !rows.empty?
+      end
+
+      def pluck(*cols)
+        return [] if cols.empty?
+        proj = cols.map { |c| "b.#{c}" }.join(", ")
+        rows = ActiveRecord.adapter.select_rows(
+          "SELECT #{proj} FROM active_storage_blobs b#{where_sql}"
+        )
+        if cols.length == 1
+          col = cols[0].to_s
+          rows.map { |r| r[col] }
+        else
+          names = cols.map(&:to_s)
+          rows.map { |r| names.map { |c| r[c] } }
+        end
+      end
+
+      def index_by
+        return to_enum(:index_by) unless block_given?
+        out = {}
+        to_a.each { |blob| out[yield(blob)] = blob }
+        out
+      end
+
+      def find_by(conditions = nil, *args)
+        where(conditions, *args).first
+      end
+
+      private
+
+      def where_sql
+        @clauses.empty? ? "" : " WHERE #{@clauses.join(" AND ")}"
+      end
+
+      def build_clauses(conditions, args)
+        if conditions.is_a?(Hash)
+          conditions.map do |k, v|
+            col = "b.#{k}"
+            if v.nil?
+              "#{col} IS NULL"
+            elsif v.is_a?(Array)
+              v.empty? ? "1 = 0" : "#{col} IN (#{v.map { |x| ActiveRecord.adapter.escape_value(x) }.join(", ")})"
+            else
+              "#{col} = #{ActiveRecord.adapter.escape_value(v)}"
+            end
+          end
+        elsif conditions.is_a?(String)
+          sql = args.empty? ? conditions : ActiveRecord::Base.sanitize_sql([conditions, *args])
+          [sql]
+        else
+          []
+        end
+      end
+    end
+
+    BLOB_COLUMNS = %w[id key filename content_type metadata service_name byte_size checksum created_at].freeze
+
     class << self
       alias_method :columns_uncached, :columns
+      alias_method :_shared_create_and_upload!, :create_and_upload!
+
+      # Memoize the disk service instance on CRuby so `ActiveStorage::Blob.service.stub(...)`
+      # intercepts uploads through the same object returned to callers.
+      def service
+        @service ||= Service.new
+      end
 
       # The projection depends only on the alias (`"b"`, `"blob"`): built
       # once per alias, and frozen.
       def columns(alias_prefix)
         COLUMNS_BY_ALIAS[alias_prefix] ||= columns_uncached(alias_prefix).freeze
+      end
+
+      def where(conditions = nil, *args)
+        Relation.new.where(conditions, *args)
+      end
+
+      def all
+        Relation.new
+      end
+
+      def pluck(*cols)
+        Relation.new.pluck(*cols)
+      end
+
+      def exists?(conditions = :none)
+        if conditions == :none
+          Relation.new.exists?
+        elsif conditions.is_a?(Hash)
+          Relation.new.where(conditions).exists?
+        elsif conditions.nil? || conditions == false
+          false
+        else
+          Relation.new.where(id: conditions).exists?
+        end
+      end
+
+      def transaction(isolation: nil, requires_new: nil, joinable: true, &block)
+        ActiveRecord::Base.transaction(isolation: isolation, requires_new: requires_new, joinable: joinable, &block)
+      end
+
+      # Pass a StringIO and `checksum:` to `service.upload` on CRuby so Rails
+      # service stubs (`service.stub(:upload, ->(key, io, **) { io.read })`)
+      # and `service_upload.active_storage` subscribers match Rails. Supports
+      # both positional `(data, filename, content_type)` and keyword/Hash
+      # (`io:`, `filename:`, `content_type:`) forms.
+      def create_and_upload!(*args, **kwargs)
+        if args.length == 3 && kwargs.empty?
+          source = args[0]
+          fname = args[1].to_s
+          raw_type = args[2]
+        else
+          opts = args.first.is_a?(Hash) ? args.first.merge(kwargs) : kwargs
+          source = opts.key?(:io) || opts.key?("io") ? (opts[:io] || opts["io"]) : args[0]
+          fname = (opts[:filename] || opts["filename"] || args[1]).to_s
+          raw_type = opts.key?(:content_type) ? opts[:content_type] : (opts.key?("content_type") ? opts["content_type"] : args[2])
+        end
+        ctype = raw_type.nil? ? ActiveStorage.content_type_for_filename(fname) : raw_type.to_s
+        bytes = if source.is_a?(String)
+          source
+        elsif source.respond_to?(:read)
+          source.rewind if source.respond_to?(:rewind)
+          source.read.to_s
+        else
+          source.to_s
+        end
+        key = generate_key(fname, bytes.bytesize)
+        key = SecureRandom.base36(28) if service.exist?(key)
+        dims = ImageAnalyzer.dimensions(bytes, ctype)
+        metadata = BlobMetadata.new(dims[0], dims[1])
+        checksum = Digest::MD5.base64digest(bytes)
+        existed_before = service.exist?(key)
+        service.upload(key, StringIO.new(bytes), checksum: checksum)
+        begin
+          id = ActiveRecord.adapter.insert("active_storage_blobs", {
+            "key" => key,
+            "filename" => fname,
+            "content_type" => ctype,
+            "metadata" => metadata.to_json,
+            "service_name" => "local",
+            "byte_size" => bytes.bytesize,
+            "checksum" => checksum,
+            "created_at" => ActiveSupport.db_now,
+          })
+        rescue StandardError
+          unless existed_before
+            begin
+              service.delete(key)
+            rescue StandardError
+              nil
+            end
+          end
+          raise
+        end
+        Blob.new(id, key, fname, ctype, bytes.bytesize, metadata, checksum)
+      end
+
+      def build_after_unfurling(io:, filename:, content_type: nil, identify: true, metadata: nil, record: nil)
+        _ = identify
+        _ = record
+        fname = filename.to_s
+        ctype = if !content_type.nil?
+          content_type.to_s
+        elsif ActiveStorage.respond_to?(:content_type_for_filename)
+          ActiveStorage.content_type_for_filename(fname)
+        else
+          "application/octet-stream"
+        end
+        data = if io.is_a?(String)
+          io
+        else
+          io.rewind if io.respond_to?(:rewind)
+          io.read.to_s
+        end
+        key = respond_to?(:generate_key) ? generate_key(fname, data.bytesize) : SecureRandom.base36(28)
+        dims = defined?(ImageAnalyzer) && ImageAnalyzer.respond_to?(:dimensions) ? ImageAnalyzer.dimensions(data, ctype) : [0, 0]
+        meta = metadata.is_a?(BlobMetadata) ? metadata : BlobMetadata.new(dims[0], dims[1])
+        checksum = Digest::MD5.base64digest(data)
+        blob = Blob.new(0, key, fname, ctype, data.bytesize, meta, checksum)
+        blob.instance_variable_set(:@pending_upload_data, data)
+        blob
+      end
+
+      # ActiveRecord-compatible `Blob.find_by(id: ...)` / `find_by(key: ...)`
+      # used by `belongs_to :blob, class_name: "ActiveStorage::Blob"` and
+      # direct lookups on CRuby.
+      def find_by(conditions = nil, *args, **kwargs)
+        adapter = ActiveRecord.adapter
+        sql = +"SELECT #{columns("b")} FROM active_storage_blobs b"
+        if conditions.is_a?(String)
+          idx = 0
+          clause = conditions.gsub("?") do
+            val = args[idx]
+            idx += 1
+            adapter.escape_value(val)
+          end
+          sql << " WHERE #{clause}" unless clause.empty?
+        else
+          conds = conditions.is_a?(Hash) ? conditions.merge(kwargs) : kwargs
+          unless conds.empty?
+            clauses = []
+            conds.each do |k, v|
+              col = k.to_s
+              raise ArgumentError, "Unknown ActiveStorage::Blob column: #{col}" unless BLOB_COLUMNS.include?(col)
+              if v.nil?
+                clauses << "b.#{col} IS NULL"
+              elsif v.is_a?(Array)
+                return nil if v.empty?
+                escaped = v.map { |item| adapter.escape_value(item) }.join(", ")
+                clauses << "b.#{col} IN (#{escaped})"
+              else
+                clauses << "b.#{col} = #{adapter.escape_value(v)}"
+              end
+            end
+            sql << " WHERE " << clauses.join(" AND ")
+          end
+        end
+        sql << " LIMIT 1"
+        rows = adapter.select_rows(sql)
+        rows.empty? ? nil : from_row(rows[0])
+      end
+    end
+
+    # Rails' `has_many :attachments` on `ActiveStorage::Blob`: returns a
+    # queryable collection over `active_storage_attachments WHERE blob_id = id`
+    # so cleanup helpers (`blob.attachments.exists?`, `.count`, `.to_a`) work.
+    def attachments
+      BlobAttachmentsRelation.new(self)
+    end
+
+    # Rails' `ActiveStorage::Blob#open(tmpdir: nil, &block)`: streams the
+    # blob's bytes into a Tempfile, rewinds, yields it, and unlinks on exit.
+    def open(tmpdir: nil, &block)
+      ext = File.extname(filename.to_s)
+      base = ["ActiveStorage-#{id}-", ext]
+      tmp = tmpdir ? Tempfile.new(base, tmpdir) : Tempfile.new(base)
+      tmp.binmode
+      tmp.write(download)
+      tmp.rewind
+      if block_given?
+        begin
+          yield tmp
+        ensure
+          tmp.close!
+        end
+      else
+        tmp
+      end
+    end
+
+    def metadata=(value)
+      @metadata = value.is_a?(BlobMetadata) ? value : BlobMetadata.from_hash(value)
+    end
+
+    def analyzed?
+      !!(@metadata && @metadata[:analyzed])
+    end
+
+    def analyze
+      analyzer_class = ActiveStorage.analyzers.detect { |klass| klass.accept?(self) } || ActiveStorage::Analyzer::NullAnalyzer
+      extracted = analyzer_class.new(self).metadata
+      merged = (@metadata ? @metadata.to_h : {}).merge(extracted).merge("analyzed" => true)
+      @metadata = BlobMetadata.from_hash(merged)
+      if @id && @id != 0
+        ActiveRecord.adapter.update("active_storage_blobs", @id, { "metadata" => @metadata.to_json })
+      end
+      nil
+    end
+
+    def analyze_later
+      analyze
+    end
+
+    def persisted?
+      !@id.nil? && @id != 0
+    end
+
+    # Rails ActiveRecord value equality: two Blob hydrations of the same
+    # persisted row compare equal and hash identically.
+    def ==(other)
+      super || (other.instance_of?(self.class) && !@id.nil? && @id != 0 && other.id == @id)
+    end
+    alias_method :eql?, :==
+
+    def hash
+      !@id.nil? && @id != 0 ? [self.class, @id].hash : super
+    end
+  end
+
+  class BlobAttachmentsRelation
+    include Enumerable
+
+    def initialize(blob)
+      @blob = blob
+    end
+
+    def exists?
+      return false if @blob.id.nil? || @blob.id == 0
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT 1 AS one FROM active_storage_attachments WHERE blob_id = " +
+        ActiveRecord.adapter.escape_value(@blob.id) + " LIMIT 1"
+      )
+      !rows.empty?
+    end
+
+    def count(*args, &block)
+      return to_a.count(*args, &block) if block_given? || !args.empty?
+      return 0 if @blob.id.nil? || @blob.id == 0
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT COUNT(*) AS c FROM active_storage_attachments WHERE blob_id = " +
+        ActiveRecord.adapter.escape_value(@blob.id)
+      )
+      rows.empty? ? 0 : rows[0]["c"].to_i
+    end
+    alias size count
+    alias length count
+
+    def any?(*args, &block)
+      return to_a.any?(*args, &block) if block_given? || !args.empty?
+      exists?
+    end
+
+    def empty?
+      !exists?
+    end
+
+    def none?(*args, &block)
+      return to_a.none?(*args, &block) if block_given? || !args.empty?
+      !exists?
+    end
+
+    def to_a
+      return [] if @blob.id.nil? || @blob.id == 0
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT id FROM active_storage_attachments WHERE blob_id = " +
+        ActiveRecord.adapter.escape_value(@blob.id) + " ORDER BY id"
+      )
+      rows.map { |row| ManyAttachment.new(row["id"].to_i, @blob) }
+    end
+
+    def each(&block)
+      return to_a.each unless block_given?
+      to_a.each(&block)
+    end
+  end
+
+  if const_defined?(:Attachment)
+    class Attachment
+      def ==(other)
+        super || (other.instance_of?(self.class) && !@id.nil? && @id != 0 && other.id == @id)
+      end
+      alias_method :eql?, :==
+
+      def hash
+        !@id.nil? && @id != 0 ? [self.class, @id].hash : super
       end
     end
   end
@@ -31,6 +570,153 @@ module ActiveStorage
       pattern = (INT_FIELD_PATTERNS[name] ||= /"#{Regexp.escape(name)}":(\d+)/)
       m = pattern.match(json)
       m.nil? ? 0 : m[1].to_i
+    end
+
+    def self.from_hash(hash)
+      h = {}
+      (hash || {}).each { |k, v| h[k.to_s] = v }
+      w = h["width"].to_i
+      ht = h["height"].to_i
+      meta = new(w, ht)
+      meta.instance_variable_set(:@extra, h)
+      meta
+    end
+
+    def self.parse(json)
+      return new(0, 0) if json.nil? || json.empty?
+      parsed = JSON.parse(json)
+      return from_hash(parsed) if parsed.is_a?(Hash)
+      new(int_field(json, "width"), int_field(json, "height"))
+    rescue JSON::ParserError
+      new(int_field(json, "width"), int_field(json, "height"))
+    end
+
+    alias_method :rh_shared_bracket, :[]
+    alias_method :rh_shared_to_json, :to_json
+
+    def [](key)
+      k = key.to_s
+      if defined?(@extra) && @extra
+        return @extra[k]
+      end
+      return true if k == "analyzed" || k == "identified"
+      rh_shared_bracket(key.to_sym)
+    end
+
+    def []=(key, value)
+      @extra ||= to_h
+      k = key.to_s
+      @extra[k] = value
+      @width = value.to_i if k == "width"
+      @height = value.to_i if k == "height"
+      value
+    end
+
+    def key?(key)
+      to_h.key?(key.to_s)
+    end
+
+    def to_h
+      base = if defined?(@extra) && @extra
+               @extra.dup
+             else
+               h = { "identified" => true, "analyzed" => true }
+               h["width"] = @width if @width && @width != 0
+               h["height"] = @height if @height && @height != 0
+               h
+             end
+      base
+    end
+
+    def merge(other)
+      merged = to_h
+      (other || {}).each { |k, v| merged[k.to_s] = v }
+      self.class.from_hash(merged)
+    end
+
+    def to_json(*_args)
+      return rh_shared_to_json unless defined?(@extra) && @extra
+      JSON.generate(@extra)
+    end
+  end
+
+  # Full Enumerable & block/enumerator parity on CRuby for `has_many_attached`
+  # and `<attr>_attachments` proxies (e.g. `ActionText::RichText#embeds_attachments`).
+  class AttachedMany
+    include Enumerable
+    # Not the shared runtime's loops on CRuby: Enumerable's keep the blockless Enumerator and `find`'s fallback.
+    remove_method :select, :reject, :find, :filter_map
+
+    NO_ROWS = [].freeze
+
+    # The rows a proxy starts with are never handed out: `attachments` answers `@rows` only once
+    # `_preload_rows` replaced them. So every proxy starts with the same empty Array, and a page
+    # that preloads the attachments of its rows makes none it throws away.
+    def initialize(record_type, record_id, name)
+      @record_type = record_type
+      @record_id = record_id
+      @name = name
+      @rows = NO_ROWS
+      @rows_loaded = false
+    end
+
+    def each(&block)
+      return attachments.each unless block_given?
+      attachments.each(&block)
+    end
+
+    def map(&block)
+      return attachments.map unless block_given?
+      attachments.map(&block)
+    end
+
+    def any?(*args, &block)
+      attachments.any?(*args, &block)
+    end
+
+    def count(*args, &block)
+      attachments.count(*args, &block)
+    end
+  end
+end
+
+if defined?(ActionText::Attachment)
+  module ActionText
+    class Attachment
+      def self.from_attachable(attachable, attributes = {})
+        attrs = {}
+        if attachable.respond_to?(:attachable_sgid)
+          attrs["sgid"] = attachable.attachable_sgid.to_s
+        elsif attachable.respond_to?(:to_sgid)
+          attrs["sgid"] = attachable.to_sgid.to_s
+        end
+        if defined?(ActiveStorage::Blob) && attachable.is_a?(ActiveStorage::Blob)
+          attrs["content-type"] = attachable.content_type.to_s unless attachable.content_type.to_s.empty?
+          attrs["filename"] = attachable.filename.to_s unless attachable.filename.to_s.empty?
+          attrs["filesize"] = attachable.byte_size.to_s unless attachable.byte_size.nil?
+          meta = attachable.metadata
+          w = meta.is_a?(Hash) ? (meta["width"] || meta[:width]) : (meta.respond_to?(:[]) ? meta[:width] : nil)
+          h = meta.is_a?(Hash) ? (meta["height"] || meta[:height]) : (meta.respond_to?(:[]) ? meta[:height] : nil)
+          attrs["width"] = w.to_s if w && w.to_i > 0
+          attrs["height"] = h.to_s if h && h.to_i > 0
+        elsif attachable.respond_to?(:content_type)
+          ct = attachable.content_type.to_s
+          attrs["content-type"] = ct unless ct.empty?
+        end
+        if attributes.is_a?(Hash)
+          attributes.each { |k, v| attrs[k.to_s.tr("_", "-")] = v.to_s unless v.nil? }
+        end
+        new(attrs)
+      end
+
+      def to_html
+        parts = @attributes.map do |k, v|
+          escaped = v.to_s.gsub("&", "&amp;").gsub("\"", "&quot;").gsub("<", "&lt;").gsub(">", "&gt;")
+          "#{k}=\"#{escaped}\""
+        end
+        attr_str = parts.empty? ? "" : " " + parts.join(" ")
+        "<#{self.class.tag_name}#{attr_str}></#{self.class.tag_name}>"
+      end
     end
   end
 end

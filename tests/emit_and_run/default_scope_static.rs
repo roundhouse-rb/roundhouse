@@ -236,7 +236,7 @@ puts "default scope sti passed"
 /// Through the CLI: a target without the runtime Relation reports the
 /// scope it cannot apply, once per model, instead of answering every
 /// query from the whole table; a ruby-family target applies it and
-/// reports nothing. A shape this does not lower (an `order`) keeps the
+/// reports nothing. A shape this does not lower (`all_queries:`) keeps the
 /// model-DSL warning on every target.
 #[test]
 fn the_cli_reports_default_scope_only_where_it_is_not_applied() {
@@ -244,7 +244,7 @@ fn the_cli_reports_default_scope_only_where_it_is_not_applied() {
     for (path, body) in [
         ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
         ("app/models/gadget.rb", "class Gadget < ApplicationRecord\n  default_scope { where(archived: false) }\nend\n"),
-        ("app/models/shelf.rb", "class Shelf < ApplicationRecord\n  default_scope { order(:name) }\nend\n"),
+        ("app/models/shelf.rb", "class Shelf < ApplicationRecord\n  default_scope -> { where(name: \"a\") }, all_queries: true\nend\n"),
         (
             "db/schema.rb",
             "ActiveRecord::Schema.define do\n  create_table \"shelves\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"gadgets\", force: :cascade do |t|\n    t.string \"name\"\n    t.boolean \"archived\", default: false, null: false\n  end\nend\n",

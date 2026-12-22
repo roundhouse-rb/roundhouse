@@ -313,18 +313,41 @@ fn rename_var(e: &mut Expr, from: &str, to: &str) {
 }
 
 /// The capture block the view walker builds: `_capN = String.new;
-/// …; _capN`. Answers the accumulator's name.
+/// …; _capN` (or `…; ActionView::ViewHelpers.raw(_capN)`). Answers the
+/// accumulator's name.
 fn capture_block_acc(body: &Expr) -> Option<String> {
     let ExprNode::Seq { exprs } = &*body.node else { return None };
     if exprs.len() < 2 {
         return None;
     }
     let (first, last) = (&exprs[0], &exprs[exprs.len() - 1]);
-    if first.hint() != &Some(IrHint::StringBuilderInit) || last.hint() != &Some(IrHint::StringBuilderResult) {
+    if first.hint() != &Some(IrHint::StringBuilderInit) {
+        return None;
+    }
+    let tail_expr = match &*last.node {
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "raw"
+                && args.len() == 1
+                && matches!(
+                    &*r.node,
+                    ExprNode::Const { path }
+                        if path
+                            .iter()
+                            .map(|s| s.as_str().trim_start_matches("::"))
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            == ["ActionView", "ViewHelpers"]
+                ) =>
+        {
+            &args[0]
+        }
+        _ => last,
+    };
+    if tail_expr.hint() != &Some(IrHint::StringBuilderResult) {
         return None;
     }
     let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*first.node else { return None };
-    let ExprNode::Var { name: tail, .. } = &*last.node else { return None };
+    let ExprNode::Var { name: tail, .. } = &*tail_expr.node else { return None };
     (name == tail).then(|| name.as_str().to_string())
 }
 

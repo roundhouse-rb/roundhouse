@@ -49,7 +49,8 @@ const UPLOADER: &str = r#"class Uploader
 end
 "#;
 
-const EXPECTED: &str = "def note: (untyped message, ?String label) -> untyped";
+// Not `?String label`: the type would be the literal default's alone, which says nothing of what callers pass.
+const EXPECTED: &str = "def note: (untyped message, ?untyped label) -> untyped";
 
 /// `app/models/reporting.rbs` for the base app plus `models`.
 fn reporting_rbs(models: &[(&str, &str)]) -> String {

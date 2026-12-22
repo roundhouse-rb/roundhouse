@@ -31,4 +31,15 @@ module ActionView
     def variants: () -> Array[Symbol]
     def formats: () -> Array[Symbol]
   end
+
+  class PartialIteration
+    @size: Integer
+    @index: Integer
+    def initialize: (Integer size) -> void
+    def size: () -> Integer
+    def index: () -> Integer
+    def first?: () -> bool
+    def last?: () -> bool
+    def iterate!: () -> Integer
+  end
 end

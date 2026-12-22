@@ -310,6 +310,7 @@ fn placeholder() -> LibraryClass {
         include_statements: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),

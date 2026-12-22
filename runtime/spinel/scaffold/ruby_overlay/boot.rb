@@ -33,6 +33,7 @@ require "erb"
 # its bundled `packages/bigdecimal`, required per file by the BUNDLED
 # table in src/project.rs.
 require "bigdecimal"
+require "rubygems/package"
 
 require_relative "runtime/sqlite_adapter"
 # Db primitive surface — backs the lowerer-emitted `_adapter_*`
@@ -203,9 +204,10 @@ require_relative "runtime/multipart"
 # extensions through `Mime::Type` when `attach` omits `content_type:`.
 require_relative "runtime/mime"
 require_relative "runtime/active_storage"
-# Column list and metadata reads without per-load String building.
-require_relative "runtime/active_storage_cruby"
 require_relative "runtime/active_storage_disk"
+# Column list, metadata reads, IO/instrumented upload, and Enumerable parity.
+# Loaded after active_storage_disk so Service#upload extends DiskService's 2-arg form.
+require_relative "runtime/active_storage_cruby"
 # The video previewer over ffmpeg — see the file.
 require_relative "runtime/active_storage_previewer"
 # After action_controller: its require chain loads the shared
@@ -302,6 +304,7 @@ require_relative "runtime/view_buffer_cap"
 # subclasses, and after broadcasts, whose `record` it calls.
 require_relative "runtime/action_cable"
 require_relative "runtime/turbo_streams"
+require_relative "runtime/turbo_streams_cruby"
 require_relative "runtime/cgi_io"
 # The Cookie header parsed once per distinct header per thread, a
 # permanent cookie's Expires formatted once per second.
@@ -380,16 +383,115 @@ require_relative "runtime/action_controller_head"
 # `Controller.action(name)`, which a gem's middleware calls (Warden's failure app).
 require_relative "runtime/action_controller_endpoint"
 require_relative "runtime/action_controller_render"
+require_relative "runtime/action_controller_render_cruby"
 # Rails' FlashHash keeps any key; the shared Flash keeps notice/alert, which every target can type.
 require_relative "runtime/flash_any_key"
 require_relative "runtime/active_record_attribute_keys"
+require_relative "runtime/active_record_migration_cruby"
 require_relative "runtime/route_helpers_routes"
 # Rails 8.1.4 `send_data(filename:)`: the Content-Disposition escaping
 # works over UTF-8 bytes, so it is a Ruby-family reopen as well.
 require_relative "runtime/action_controller_send_data"
+# Rails puts `lib/` on `$LOAD_PATH` so initializers (`require "rails_ext/..."`)
+# resolve carried `lib/` files alongside compiled models. Append rather than
+# unshift so stdlib and bundled gems keep precedence.
+__rh_lib_dir = File.expand_path("lib", __dir__)
+$LOAD_PATH.push(__rh_lib_dir) if File.directory?(__rh_lib_dir) && !$LOAD_PATH.include?(__rh_lib_dir)
+
+# Rails 8 defaults `ActiveSupport::Logger.new(io)` to `SimpleFormatter`
+# (plain `"#{msg}\n"` without Ruby `::Logger::Formatter`'s timestamp header),
+# while still honoring custom `logger.formatter = ...`. Loaded after gems so
+# stdlib `logger` does not trigger duplicate-constant warnings, and before
+# `app/models` so subsequent `require_relative "../runtime/logger"` is a no-op.
+begin
+  prev_verbose = $VERBOSE
+  $VERBOSE = nil
+  require_relative "runtime/logger"
+rescue LoadError
+ensure
+  $VERBOSE = prev_verbose
+end
+if defined?(ActiveSupport::Logger)
+  module ActiveSupport
+    class Logger
+      unless const_defined?(:SimpleFormatter, false)
+        class SimpleFormatter < ::Logger::Formatter
+          def call(_severity, _timestamp, _progname, msg)
+            "#{String === msg ? msg : msg.inspect}\n"
+          end
+        end
+      end
+
+      alias_method :_rh_orig_initialize, :initialize unless method_defined?(:_rh_orig_initialize)
+
+      def initialize(io)
+        _rh_orig_initialize(io)
+        @formatter = SimpleFormatter.new
+      end
+    end
+  end
+end
 # The app/models.rb aggregator (generated — see apply_models_aggregator)
 # loads every model/support class. Model files only require their own
 # LOAD-time deps (superclass, class-body consts); method-body references
 # between them count on this line having run before any dispatch.
 require_relative "app/models"
 require_relative "app/views"
+# In Rails, helper modules included into a view context can dynamically invoke
+# route helpers (e.g. `public_send("#{prefix}_memory_#{tab}_path", ...)`).
+# Delegate unknown `*_path` / `*_url` singleton calls on app helper modules to
+# `RouteHelpers` on CRuby.
+if defined?(RouteHelpers)
+  rh_helper_routes = Module.new do
+    def method_missing(name, *args, **kwargs, &block)
+      if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
+        RouteHelpers.public_send(name, *args, **kwargs, &block)
+      elsif name.end_with?("_url")
+        path_name = :"#{name[0..-5]}_path"
+        if RouteHelpers.respond_to?(path_name)
+          defaults = if defined?(Rails) && Rails.respond_to?(:application) &&
+              Rails.application.respond_to?(:default_url_options)
+            Rails.application.default_url_options || {}
+          else
+            {}
+          end
+          host = kwargs[:host] || defaults[:host] || "example.com"
+          protocol = kwargs[:protocol] || defaults[:protocol] || "http"
+          port = kwargs[:port] || defaults[:port]
+          path_kwargs = kwargs.reject { |k, _| k == :host || k == :protocol || k == :port || k == :only_path }
+          path = if path_kwargs.empty?
+            RouteHelpers.public_send(path_name, *args, &block)
+          else
+            RouteHelpers.public_send(path_name, *args, **path_kwargs, &block)
+          end
+          return path if kwargs[:only_path]
+          proto = protocol.to_s.sub(%r{://\z}, "")
+          origin = port ? "#{proto}://#{host}:#{port}" : "#{proto}://#{host}"
+          "#{origin}#{path}"
+        else
+          super
+        end
+      else
+        super
+      end
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      return true if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
+      return true if name.end_with?("_url") && RouteHelpers.respond_to?(:"#{name[0..-5]}_path")
+      super
+    end
+  end
+  mod_name = Module.instance_method(:name)
+  ObjectSpace.each_object(Module) do |mod|
+    next if mod.is_a?(Class) || mod.frozen?
+    mname = mod_name.bind_call(mod)
+    next unless mname && mname.end_with?("Helper") &&
+      !mname.start_with?("ActionView::", "ActionController::", "ActiveSupport::", "ActiveRecord::")
+    begin
+      mod.extend(rh_helper_routes)
+    rescue FrozenError
+      nil
+    end
+  end
+end

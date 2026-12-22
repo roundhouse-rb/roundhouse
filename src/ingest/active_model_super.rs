@@ -72,7 +72,7 @@ fn assignment(rest: &Symbol, writers: &[String], class_name: &str) -> Option<Exp
 }
 
 fn replace_super(e: &mut Expr, rest: &Symbol, assign: &Expr) {
-    if let ExprNode::Super { args: Some(args) } = &*e.node
+    if let ExprNode::Super { args: Some(args), .. } = &*e.node
         && let [arg] = args.as_slice()
         && matches!(&*arg.node, ExprNode::KeywordSplat { value } if matches!(&*value.node, ExprNode::Var { name, .. } if name == rest))
     {

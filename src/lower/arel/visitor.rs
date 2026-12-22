@@ -986,12 +986,12 @@ fn visit_update(upd: &Update, schema: &Schema) -> Expr {
     let table = lookup_table(schema, &upd.table.0);
     let db = ClassId(Symbol::from(DB_MOD));
 
-    let mut segments: Vec<Expr> = vec![lit_str(format!("UPDATE {} SET ", crate::naming::sql_ident(upd.table.0.as_str())))];
+    let mut segments: Vec<Expr> = vec![lit_str(format!("UPDATE {} SET ", crate::naming::quoted_sql_ident(upd.table.0.as_str())))];
     for (idx, a) in upd.assignments.iter().enumerate() {
         let prefix = if idx == 0 {
-            format!("{} = ", crate::naming::sql_ident(a.column.as_str()))
+            format!("{} = ", crate::naming::quoted_sql_ident(a.column.as_str()))
         } else {
-            format!(", {} = ", crate::naming::sql_ident(a.column.as_str()))
+            format!(", {} = ", crate::naming::quoted_sql_ident(a.column.as_str()))
         };
         segments.push(lit_str(prefix));
         segments.push(escape_value(&db, &a.value));
@@ -1038,7 +1038,7 @@ pub fn visit_partial_update(upd: &Update, schema: &Schema, cols: &Symbol, sets: 
         let column = a.column.as_str();
         let grown = concat_chain(vec![
             sets_ref(),
-            lit_str(format!(", {} = ", crate::naming::sql_ident(column))),
+            lit_str(format!(", {} = ", crate::naming::quoted_sql_ident(column))),
             escape_value(&db, &a.value),
         ]);
         let cols_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: cols.clone() });
@@ -1056,7 +1056,7 @@ pub fn visit_partial_update(upd: &Update, schema: &Schema, cols: &Symbol, sets: 
     let mut list = send_to(sets_ref(), "[]", vec![lit_int(2), rest_len], false);
     list.ty = Some(Ty::Str);
     let mut segments: Vec<Expr> = vec![
-        lit_str(format!("UPDATE {} SET ", crate::naming::sql_ident(upd.table.0.as_str()))),
+        lit_str(format!("UPDATE {} SET ", crate::naming::quoted_sql_ident(upd.table.0.as_str()))),
         list,
     ];
     // Exec path — inline WHERE, as in `visit_update`.

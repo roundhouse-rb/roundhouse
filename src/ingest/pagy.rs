@@ -46,8 +46,8 @@
 //!   app that locks the gem (see the runtime file's header), so the
 //!   include has nothing left to do.
 //!
-//! The rest of the block -- the `rescue_from Pagy::OptionError` -- stays in
-//! `unknown_calls` and is reported as dropped, as before. It is
+//! The rest of the block -- the `rescue_from Pagy::OptionError` -- answers
+//! for every includer, as any concern's `rescue_from` does. It is
 //! unreachable for what is modeled: `Pagy::OptionError` comes from an
 //! invalid `limit:`, which the analysis only admits as a literal of at
 //! least 1.

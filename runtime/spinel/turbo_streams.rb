@@ -182,7 +182,8 @@ end
 module ActionView
   module ViewHelpers
     def self.signed_stream_name(stream)
-      Turbo::Streams::StreamName.signed(stream)
+      name = stream.is_a?(String) ? stream : Turbo::Streams::StreamName.stream_name_from(stream)
+      Turbo::Streams::StreamName.signed(name)
     end
   end
 end
@@ -320,6 +321,16 @@ module Turbo
       end
       return nil if parts.empty?
       Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "")
+    end
+
+    def self.broadcast_refresh_later_to(*streamables, **attributes)
+      if defined?(ActiveJob) && ActiveJob.enqueue_only
+        ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
+        ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> { broadcast_refresh_to(*streamables, **attributes) })
+        nil
+      else
+        broadcast_refresh_to(*streamables, **attributes)
+      end
     end
 
     def self.broadcast_append_to(stream, target:, html:, attributes: "")

@@ -22,6 +22,12 @@ module ActionController
     end
   end
 
+  # Raised by Rails 8 `params.expect!`: inherits `ParameterMissing` so an
+  # app's `rescue_from ActionController::ParameterMissing` handles it, while
+  # default dispatch excludes it from the 400 Bad Request mapping.
+  class ExpectedParameterMissing < ParameterMissing
+  end
+
   # Named by `rescue_from` clauses (lobsters answers both with a 400 or a
   # 404). No runtime path raises either yet: strong-params filtering
   # does not reject unpermitted keys, and a format an action does not
@@ -42,6 +48,13 @@ module ActionController
   # Raised by app code to answer 422; the dispatchers map it the way Rails' rescue_responses do.
   class InvalidAuthenticityToken < StandardError
     def initialize(msg = "ActionController::InvalidAuthenticityToken")
+      super(msg)
+    end
+  end
+
+  # Rails' `verify_same_origin_request` raises it for a GET's cross-origin JavaScript response; rescue_responses answer 422.
+  class InvalidCrossOriginRequest < StandardError
+    def initialize(msg = "Security warning: an embedded <script> tag on another site requested protected JavaScript. If you know what you're doing, go ahead and disable forgery protection on this action to permit cross-origin JavaScript embedding.")
       super(msg)
     end
   end

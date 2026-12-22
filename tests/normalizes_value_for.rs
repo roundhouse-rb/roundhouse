@@ -131,3 +131,72 @@ fn a_normalizes_this_lowering_skips_is_still_reported() {
     );
     assert_eq!(warnings.len(), 2, "{warnings:?}");
 }
+
+// Top-level `next` in a `normalizes` lambda returns from the lambda (and must
+// lower to `return` inside the synthesized `_normalize_<attr>` method, while
+// leaving `next` inside nested blocks alone). A JSON column keeps its Ruby
+// value (Array/Hash) instead of being coerced to a String before normalizing.
+const JSON_AND_NEXT_ARTICLE: &str = r##"  has_many :comments, dependent: :destroy
+  has_json :settings, greeting: "hello"
+  normalizes :tags, with: ->(items) {
+    next items unless items.is_a?(Array)
+    items.filter_map { |item|
+      s = item.to_s.strip
+      next if s.empty?
+      s.downcase
+    }.uniq
+  }
+  normalizes :settings, with: ->(h) {
+    next h unless h.is_a?(Hash)
+    out = {}
+    h.each { |k, v| out[k] = v.is_a?(String) ? v.strip : v }
+    out
+  }
+  normalizes :title, with: ->(title) {
+    i = 0
+    while (i += 1; next if i == 1; i < 3)
+    end
+    next "empty" if title.strip.empty?
+    title.strip
+  }
+"##;
+
+const JSON_AND_NEXT_SCRIPT: &str = r##"
+def check(label, got, want)
+  raise "#{label}: #{got.inspect} (want #{want.inspect})" unless got == want
+end
+a = Article.new(title: "   ", tags: ["  Alpha ", "", "ALPHA", "Beta"], settings: { "greeting" => "  hi  " })
+check("string top-level next lowers to return", a.title, "empty")
+check("json column keeps Array and preserves nested block next", a.tags, ["alpha", "beta"])
+check("has_json normalizes Hash before serialization on new", a.settings_greeting, "hi")
+a.settings = { "greeting" => "  yo  " }
+check("has_json normalizes Hash before serialization on writer", a.settings_greeting, "yo")
+b = Article.new(title: "  Hi  ", tags: { "keep" => 1 })
+check("string normal path with while-predicate next", b.title, "Hi")
+check("json column top-level next passes non-Array through", b.tags, { "keep" => 1 })
+a.body = "A body long enough to validate."
+a.save!
+check("json normalized value round-trips through DB", Article.find(a.id).tags, ["alpha", "beta"])
+check("has_json normalized value round-trips through DB", Article.find(a.id).settings_greeting, "yo")
+a.update!(settings: { "greeting" => "  updated  " })
+check("has_json normalizes Hash before serialization on update!", Article.find(a.id).settings_greeting, "updated")
+puts "json_and_next passed"
+"##;
+
+#[test]
+fn normalizes_top_level_next_and_json_column_on_ruby() {
+    let run = emit_and_run::real_blog()
+        .edit("db/schema.rb", "    t.string \"title\"\n", "    t.string \"title\"\n    t.json \"tags\"\n    t.text \"settings\"\n")
+        .edit("app/models/article.rb", "  has_many :comments, dependent: :destroy\n", JSON_AND_NEXT_ARTICLE)
+        .run_ruby(JSON_AND_NEXT_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("json_and_next passed"), "{}", run.stdout);
+}
+
+#[test]
+fn normalizes_with_next_in_nested_lambda_default_is_reported_unsupported() {
+    let warnings = not_lowered_warnings(
+        "  normalizes :title, with: ->(v) { f = ->(x = (next \"early\" if true; 1)) { x }; f.call; v }\n",
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}

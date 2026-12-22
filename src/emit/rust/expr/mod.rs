@@ -1103,6 +1103,19 @@ fn emit_expr_inner(e: &Expr) -> String {
                         } else {
                             format!("|{p}| {{ {body_s}; }}")
                         };
+                        // A `serde_json::Value` an `is_a?(Array)` narrowed, as the Hash case above routes through
+                        // `.as_object()`: the Value itself has no `.iter_mut()`.
+                        let declared = match &*r.node {
+                            ExprNode::Var { name, .. } => var_decl_ty(name.as_str()).filter(super::ty::rust_value_shaped),
+                            _ => None,
+                        };
+                        if let Some(declared) = declared {
+                            // Not a second `.as_array()` for a param declared `Untyped`: its narrowed read already extracts the Vec.
+                            if matches!(declared, crate::ty::Ty::Untyped) {
+                                return format!("{recv_s}.into_iter().for_each({closure})");
+                            }
+                            return format!("{recv_s}.as_array().unwrap().clone().into_iter().for_each({closure})");
+                        }
                         // `.iter().flatten().for_each(...)` for the
                         // Option recv so the closure receives `&T` from
                         // the inner Vec rather than `Vec<T>` from

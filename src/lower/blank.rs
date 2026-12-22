@@ -16,6 +16,9 @@
 //!   Class w/ own  left as-is when the app class defines the
 //!   definition    predicate itself; grounded via `empty?` when it
 //!                 defines that (`ActiveRecord::Relation` included)
+//!   A record      blank? → `r.nil?` on the Ruby family, or
+//!                 `ActiveSupport.blank?(r)` where the model, an ancestor of
+//!                 it or a module of the app answers `nil?` (a null object)
 //!   other Class / blank? → `false` (a non-nil value with no `empty?`
 //!   Int/Float/    is never blank — matches AS, where `0` and
 //!   Sym/Time      `Time.now` are present)
@@ -74,7 +77,7 @@ use crate::app::App;
 use crate::build_target::BuildTarget;
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
-use crate::ident::{Symbol, VarId};
+use crate::ident::{ClassId, Symbol, VarId};
 use crate::ty::Ty;
 use crate::det::HashSet;
 
@@ -98,28 +101,17 @@ pub(crate) fn apply_blank_lowering_for(app: &mut App, target: BuildTarget) -> Ve
     // rewriting under them breaks the ones with closed vocabularies
     // (python's unemittable-cond fallback is a silent `False`; the
     // flash-notice smoke caught it).
-    super::for_each_hook_body(app, &mut |body| {
-        walk(body, &received_vars(body), &defs, &mut diags);
+    super::for_each_sided_hook_body(app, &mut |owner, side, body| {
+        let instance_owner = if side == Some(crate::dialect::MethodReceiver::Class) {
+            None
+        } else {
+            owner
+        };
+        walk(body, instance_owner, &received_vars(body), &defs, &mut diags);
     });
 
-    // TEST BODIES TOO, asked for by name — the widening
-    // `for_each_test_body` exists to make reviewable.
-    //
-    // campfire's `sign_in` helper ends
-    // `assert cookies[:session_token].present?`, and that site reaches
-    // roughly twenty controller test files through their `setup`. Left
-    // dynamic it is `undefined method 'present?' for an instance of
-    // String` on every one of them — 58 of the spinel suite lane's 288
-    // tests, all inside the helper that gates every authenticated
-    // request, so the tests behind it had never run at all.
-    //
-    // The receiver types in a test body are the ones the analyzer
-    // already stamped, so this grounds through exactly the same rules as
-    // an app body; there is no test-specific vocabulary here. On CRuby
-    // the overlay served these already and the rewrite is neutral — it
-    // is the AOT and strict targets that could not dispatch them.
     super::for_each_test_body(app, &mut |body| {
-        walk(body, &received_vars(body), &defs, &mut diags);
+        walk(body, None, &received_vars(body), &defs, &mut diags);
     });
 
     diags
@@ -141,7 +133,7 @@ pub(crate) fn apply_blank_lowering_for(app: &mut App, target: BuildTarget) -> Ve
 /// `view_to_library`).
 pub(crate) fn ground_body(body: &mut Expr, defs: &AppDefinitions) -> bool {
     let mut diags = Vec::new();
-    let changed = walk(body, &received_vars(body), defs, &mut diags);
+    let changed = walk(body, None, &received_vars(body), defs, &mut diags);
     for d in diags {
         crate::emit::diagnostics::push(d);
     }
@@ -199,7 +191,7 @@ pub(crate) fn ground_jbuilder_values(body: &mut Expr, defs: &AppDefinitions) -> 
                 changed = true;
             }
         });
-        if try_rewrite(expr, received, defs, diags) {
+        if try_rewrite(expr, None, received, defs, diags) {
             changed = true;
         }
         changed
@@ -220,7 +212,82 @@ pub(crate) fn ground_jbuilder_values(body: &mut Expr, defs: &AppDefinitions) -> 
 pub(crate) struct AppDefinitions {
     own_predicate: HashSet<String>,
     own_empty: HashSet<String>,
+    /// The models, on the Ruby family: there a value typed as a record is
+    /// asked whether it is nil, where the others declare it as one.
+    records: HashSet<ClassId>,
+    /// The models whose `nil?` the app answers itself: their own body's, one
+    /// they inherit from a class of the app, or one a module of the app
+    /// declares. A `blank?` or `present?` on a record of such a model is
+    /// grounded through the shared runtime predicate, which asks the app
+    /// nothing. Not a subset of `records`: the two are read for different
+    /// questions, and a model with its own `nil?` is only in this one.
+    nil_overridden: HashSet<ClassId>,
+    /// `(Model, column)` pairs held nilable at `@<col>_raw` for a presence
+    /// check (`validations::hold_unset_presence_columns`), whose public getter
+    /// returns a non-nil fallback (`0`). `blank?` / `present?` / `presence`
+    /// on such a column must inspect `<col>_raw` instead of constant-folding
+    /// against the non-nil `Int`/`Float` getter type.
+    held_unset: HashSet<(ClassId, Symbol)>,
+    /// `ActiveSupport::CurrentAttributes` subclasses (flattened by
+    /// `ingest::current_attributes`). Attributes whose writes happen dynamically
+    /// or via `Current.set(...)` can type as `Ty::Nil` statically; reading a
+    /// blank predicate on them must dispatch at runtime rather than fold to
+    /// `AlwaysNil`.
+    current_attributes: HashSet<String>,
     runtime_strings: bool,
+}
+
+/// The same walk over the analyzer's class registry, whose `ClassInfo`
+/// carries the parent it resolves inherited calls through. A class the
+/// registry does not hold ends the walk, so the framework's own classes
+/// above the app's abstract parent are not asked.
+fn registry_answers_nil(
+    classes: &crate::det::HashMap<ClassId, crate::analyze::ClassInfo>,
+    model: &ClassId,
+) -> bool {
+    let nil_q = Symbol::from("nil?");
+    let mut at = Some(model.clone());
+    let mut seen: HashSet<ClassId> = HashSet::default();
+    while let Some(name) = at {
+        if !seen.insert(name.clone()) {
+            return false;
+        }
+        let Some(info) = classes.get(&name) else { return false };
+        if info.instance_methods.contains_key(&nil_q) {
+            return true;
+        }
+        at = info.parent.clone();
+    }
+    false
+}
+
+/// Whether a model answers `nil?`: its own body's, or one it inherits from
+/// a class of the app, an abstract parent's (`ApplicationRecord`'s) above
+/// all. Ruby resolves the call through the ancestors, so a `nil?` declared
+/// up there answers for every model under it, and a record of one is a null
+/// object as much as one whose own body declares it. The walk stops at a
+/// class the app does not declare, and at a parent it has already seen, so
+/// however deep the chain is it is read to the end and a cycle in the
+/// ingested data cannot spin (`rooted_constants` walks parents the same
+/// way).
+fn answers_nil(app: &App, model: &ClassId) -> bool {
+    let mut at = Some(model.clone());
+    let mut seen: HashSet<ClassId> = HashSet::default();
+    while let Some(name) = at {
+        if !seen.insert(name.clone()) {
+            return false;
+        }
+        let as_model = app.models.iter().find(|m| m.name == name);
+        if as_model.is_some_and(|m| m.methods().any(|method| method.name.as_str() == "nil?")) {
+            return true;
+        }
+        let as_class = app.library_classes.iter().find(|lc| lc.name == name);
+        if as_class.is_some_and(|lc| lc.methods.iter().any(|method| method.name.as_str() == "nil?")) {
+            return true;
+        }
+        at = as_model.and_then(|m| m.parent.clone()).or_else(|| as_class.and_then(|lc| lc.parent.clone()));
+    }
+    false
 }
 
 impl AppDefinitions {
@@ -233,6 +300,7 @@ impl AppDefinitions {
     /// moment a test body HAS types (see `ground_body`).
     pub(crate) fn from_class_registry(
         classes: &crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
+        ruby_family: bool,
     ) -> Self {
         let mut own_predicate = HashSet::default();
         let mut own_empty = HashSet::default();
@@ -250,7 +318,43 @@ impl AppDefinitions {
                 }
             }
         }
-        Self { own_predicate, own_empty, runtime_strings: true }
+        let nil_q = crate::ident::Symbol::from("nil?");
+        let a_module_answers_nil =
+            classes.values().any(|info| info.is_module && info.instance_methods.contains_key(&nil_q));
+        let records = if ruby_family && !a_module_answers_nil {
+            classes
+                .iter()
+                .filter(|(_, info)| info.active_record_model && !info.instance_methods.contains_key(&nil_q))
+                .map(|(id, _)| id.clone())
+                .collect()
+        } else {
+            HashSet::default()
+        };
+        let nil_overridden = if ruby_family {
+            classes
+                .iter()
+                .filter(|(id, info)| {
+                    info.active_record_model && (a_module_answers_nil || registry_answers_nil(classes, id))
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        } else {
+            HashSet::default()
+        };
+        let current_attributes: HashSet<String> = classes
+            .iter()
+            .filter(|(_, info)| info.is_current_attributes)
+            .map(|(id, _)| id.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        Self {
+            own_predicate,
+            own_empty,
+            records,
+            nil_overridden,
+            held_unset: HashSet::default(),
+            current_attributes,
+            runtime_strings: true,
+        }
     }
 
     pub(crate) fn collect(app: &App, runtime_strings: bool) -> Self {
@@ -278,7 +382,45 @@ impl AppDefinitions {
                 note(lc.name.0.as_str(), method.name.as_str());
             }
         }
-        Self { own_predicate, own_empty, runtime_strings }
+        let held_unset: HashSet<(ClassId, Symbol)> =
+            super::validations::held_unset_columns(&app.models, &app.schema)
+                .into_iter()
+                .collect();
+        // A model that answers `nil?` itself is a null object, and so is one
+        // whose ancestor or whose module answers it: `nil_overridden` holds
+        // them, and the predicate on such a record goes to the shared runtime
+        // one rather than to a nil test of the app's own. A module's `nil?`
+        // is the including model's too and sits in a library class of its
+        // own, which neither the model's methods nor its ancestors name, so
+        // one anywhere in the app covers every record.
+        let a_module_answers_nil = app
+            .library_classes
+            .iter()
+            .any(|lc| lc.is_module && lc.methods.iter().any(|method| method.name.as_str() == "nil?"));
+        let records = if runtime_strings && !a_module_answers_nil {
+            app.models
+                .iter()
+                .filter(|m| !m.methods().any(|method| method.name.as_str() == "nil?"))
+                .map(|m| m.name.clone())
+                .collect()
+        } else {
+            HashSet::default()
+        };
+        let nil_overridden = if runtime_strings {
+            app.models
+                .iter()
+                .filter(|m| a_module_answers_nil || answers_nil(app, &m.name))
+                .map(|m| m.name.clone())
+                .collect()
+        } else {
+            HashSet::default()
+        };
+        let current_attributes: HashSet<String> = app
+            .current_attribute_classes
+            .iter()
+            .map(|id| id.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        Self { own_predicate, own_empty, records, nil_overridden, held_unset, current_attributes, runtime_strings }
     }
 }
 
@@ -326,6 +468,58 @@ fn is_params_read(r: &Expr) -> bool {
     }
 }
 
+/// True when `r` is a zero-arg attribute read on a `CurrentAttributes` class
+/// (e.g. `Current.config_operation_id` or an implicit-self read inside `Current`).
+fn is_current_attributes_read(r: &Expr, owner: Option<&ClassId>, defs: &AppDefinitions) -> bool {
+    if defs.current_attributes.is_empty() {
+        return false;
+    }
+    let ExprNode::Send { recv, args, block: None, .. } = &*r.node else {
+        return false;
+    };
+    if !args.is_empty() {
+        return false;
+    }
+    match recv.as_ref() {
+        Some(inner) => match &*inner.node {
+            ExprNode::Const { path } => {
+                let joined = path
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                if defs.current_attributes.contains(&joined) {
+                    return true;
+                }
+                if !path.first().is_some_and(|s| s.as_str().is_empty())
+                    && let Some(owner_id) = owner
+                {
+                    let mut prefix = owner_id.0.as_str().trim_start_matches("::");
+                    loop {
+                        let candidate = format!("{prefix}::{joined}");
+                        if defs.current_attributes.contains(&candidate) {
+                            return true;
+                        }
+                        match prefix.rsplit_once("::") {
+                            Some((parent, _)) => prefix = parent,
+                            None => break,
+                        }
+                    }
+                }
+                false
+            }
+            ExprNode::SelfRef => owner.is_some_and(|o| {
+                defs.current_attributes.contains(o.0.as_str().trim_start_matches("::"))
+            }),
+            _ => false,
+        },
+        None => owner.is_some_and(|o| {
+            defs.current_attributes.contains(o.0.as_str().trim_start_matches("::"))
+        }),
+    }
+}
+
 fn classify(ty: Option<&Ty>, defs: &AppDefinitions) -> Grounding {
     use Grounding::*;
     // An UNSTAMPED receiver is the same ignorance as an `untyped` one,
@@ -352,13 +546,17 @@ fn classify(ty: Option<&Ty>, defs: &AppDefinitions) -> Grounding {
         Ty::Class { id, .. } => {
             let raw = id.0.as_str();
             let last = raw.rsplit("::").next().unwrap_or(raw);
-            if defs.own_predicate.contains(last) || raw == "ActionText::Content" {
-                // `ActionText::Content#blank?` is a RUNTIME method that
-                // tracks plain text, not markup. The app's class
-                // registry often misses it when a single runtime file
-                // is the fixture under test (framework_tests_ruby), and
-                // folding to NeverBlank made `content.blank?` emit as
-                // `false` — wrong for an empty `<div></div>` body.
+            let trimmed = raw.trim_start_matches("::");
+            if defs.own_predicate.contains(last)
+                || matches!(trimmed, "ActionText::Content" | "ActionText::RichText" | "ActionText::EncryptedRichText")
+            {
+                // `ActionText::Content#blank?` and `ActionText::RichText#blank?`
+                // are RUNTIME methods that track plain text / attachments, not
+                // object non-nilness. The app's class registry often misses
+                // them when a single runtime file is the fixture under test
+                // (framework_tests_ruby), and folding to NeverBlank made
+                // `rich_text.blank?` / `content.blank?` emit as `false` — wrong
+                // for an empty body.
                 OwnDispatch
             } else if last == "Relation" || last == "Errors" || defs.own_empty.contains(last) {
                 // Registry classes the analyzer types but the app
@@ -474,14 +672,20 @@ fn received_vars(body: &Expr) -> HashSet<VarId> {
     out
 }
 
-fn walk(expr: &mut Expr, received: &HashSet<VarId>, defs: &AppDefinitions, diags: &mut Vec<Diagnostic>) -> bool {
+fn walk(
+    expr: &mut Expr,
+    owner: Option<&ClassId>,
+    received: &HashSet<VarId>,
+    defs: &AppDefinitions,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
     let mut changed = false;
     expr.node.for_each_child_mut(&mut |c| {
-        if walk(c, received, defs, diags) {
+        if walk(c, owner, received, defs, diags) {
             changed = true;
         }
     });
-    if try_rewrite(expr, received, defs, diags) {
+    if try_rewrite(expr, owner, received, defs, diags) {
         changed = true;
     }
     if try_rewrite_compact_blank(expr, defs, diags) {
@@ -499,8 +703,50 @@ enum Pred {
     Presence,
 }
 
-fn try_rewrite(expr: &mut Expr, received: &HashSet<VarId>, defs: &AppDefinitions, diags: &mut Vec<Diagnostic>) -> bool {
+fn try_rewrite(
+    expr: &mut Expr,
+    owner: Option<&ClassId>,
+    received: &HashSet<VarId>,
+    defs: &AppDefinitions,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
     use Grounding::*;
+
+    // If the receiver reads a column held nilable in `@<col>_raw` for a
+    // presence validation (`unset_until_assigned`), redirect the read to
+    // `<col>_raw` (typed `T | Nil`) before classifying so `position.blank?`
+    // grounds to `position_raw.nil?` instead of folding to `false`.
+    if !defs.held_unset.is_empty()
+        && let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node
+        && matches!(method.as_str(), "blank?" | "present?" | "presence")
+        && args.is_empty()
+        && let ExprNode::Send { recv: inner_recv, method: col, args: inner_args, block: None, .. } = &mut *r.node
+        && inner_args.is_empty()
+    {
+        let recv_owner: Option<&ClassId> = match inner_recv.as_ref() {
+            None => owner,
+            Some(ir) if matches!(&*ir.node, ExprNode::SelfRef) => owner,
+            Some(ir) => match ir.ty.as_ref() {
+                Some(Ty::Class { id, .. }) => Some(id),
+                _ => None,
+            },
+        };
+        if recv_owner.is_some_and(|o| defs.held_unset.contains(&(o.clone(), col.clone()))) {
+            *col = Symbol::from(format!("{}_raw", col.as_str()));
+            if let Some(ty) = r.ty.take() {
+                r.ty = Some(match ty {
+                    Ty::Union { mut variants } => {
+                        if !variants.iter().any(|v| matches!(v, Ty::Nil)) {
+                            variants.push(Ty::Nil);
+                        }
+                        Ty::Union { variants }
+                    }
+                    Ty::Nil => Ty::Nil,
+                    other => Ty::Union { variants: vec![other, Ty::Nil].into() },
+                });
+            }
+        }
+    }
 
     // Decision phase: everything read out of the node is owned before
     // any mutation.
@@ -524,6 +770,13 @@ fn try_rewrite(expr: &mut Expr, received: &HashSet<VarId>, defs: &AppDefinitions
         // `Object#blank?` branches on the VALUE, and so does the
         // runtime predicate: hand it the read.
         let grounding = if is_params_read(r) { Grounding::Runtime } else { classify(r.ty.as_ref(), defs) };
+        let grounding = if matches!(grounding, Grounding::AlwaysNil)
+            && is_current_attributes_read(r, owner, defs)
+        {
+            Grounding::Runtime
+        } else {
+            grounding
+        };
         // An IVAR read keeps its nil arm whatever its stamp says. An
         // unassigned ivar reads nil, and the controller-wide ivar
         // environment strips Nil on purpose (the find-then-guard idiom,
@@ -547,15 +800,49 @@ fn try_rewrite(expr: &mut Expr, received: &HashSet<VarId>, defs: &AppDefinitions
         // sites, and an argument it could not type adds nothing to it: when
         // one caller passes `Array(x)` and another passes `body["errors"]`,
         // the parameter is `Array`, and `raw.present?` folded to
-        // `!raw.empty?` raises on the nil the second hands in.
+        // `!raw.empty?` raises on the nil the second hands in. Likewise,
+        // narrowing a call-site-inferred `User | Nil` in the `else` of
+        // `person.is_a?(User)` yields `AlwaysNil` even when a dynamic/test
+        // caller passes a `String`; keep runtime dispatch rather than
+        // folding `person.present?` to constant `false`.
         let received_var = matches!(&*r.node, ExprNode::Var { id, .. } if received.contains(id));
         let grounding = match (grounding, received_var) {
             (Grounding::Container { nilable: false, whitespace }, true) => {
                 Grounding::Container { nilable: true, whitespace }
             }
+            (Grounding::AlwaysNil, true) => Grounding::Runtime,
             (g, _) => g,
         };
-        (pred, grounding, r.ty.clone(), is_effect_free_reader(r))
+        // A record is asked, where the answer was folded to a constant. Its
+        // type is no proof: `relation.find { … }` is typed as `find(id)`,
+        // which raises where the block's answers nil, and of a parameter's
+        // callers one hands in a record and another what has no type. How
+        // that nil is asked is the next question, see `nil_overridden`.
+        let read = is_effect_free_reader(r);
+        let grounding = match (grounding, r.ty.as_ref()) {
+            (Grounding::NeverBlank { nilable: false }, Some(Ty::Class { id, .. })) if read && defs.records.contains(id) => {
+                Grounding::NeverBlank { nilable: true }
+            }
+            (g, _) => g,
+        };
+        // A model whose `nil?` the app answers cannot be asked it: Rails'
+        // `blank?` never does (`respond_to?(:empty?) ? !!empty? : false`), so
+        // the answer would be the null object's rather than whether the
+        // record is there. The shared runtime predicate is what the untyped
+        // receivers already use, it asks neither `nil?` nor an `equal?` the
+        // app could reopen as readily, and it answers for the nil a record's
+        // type does not rule out as well as for the record. A nilable
+        // receiver is `Article | Nil`, so the type is read with `Nil` out.
+        // `presence` is left alone: it is the value itself either way.
+        let grounding = match (grounding, pred) {
+            (Grounding::NeverBlank { .. }, Pred::Blank | Pred::Present)
+                if matches!(non_nil_ty(r), Ty::Class { ref id, .. } if defs.nil_overridden.contains(id)) =>
+            {
+                Grounding::Runtime
+            }
+            (g, _) => g,
+        };
+        (pred, grounding, r.ty.clone(), read)
     };
     // An ASSIGNMENT receiver — lobsters' login does
     // `if (rd = session[:redirect_to]).present?` — is not re-evaluable,

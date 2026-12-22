@@ -76,6 +76,14 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         },
     );
     ids.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Int) });
+    let ids_sym = Symbol::from("__rh_ag_ids");
+    let rows_sym = Symbol::from("__rh_ag_rows");
+    let id_param = Symbol::from("__rh_ag_id");
+    let row_param = Symbol::from("__rh_ag_row");
+
+    let mut ids_var = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: ids_sym.clone() });
+    ids_var.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Int) });
+
     let cond = Expr::new(
         span,
         ExprNode::Hash {
@@ -84,7 +92,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
                     span,
                     ExprNode::Lit { value: Literal::Sym { value: Symbol::from("id") } },
                 ),
-                ids,
+                ids_var.clone(),
             )],
             kwargs: true,
         },
@@ -99,12 +107,126 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
             parenthesized: true,
         },
     );
-    *expr.node = ExprNode::Send {
-        recv: Some(where_call),
-        method: Symbol::from("to_a"),
-        args: vec![],
-        block: None,
-        parenthesized: false,
+    let rows_call = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(where_call),
+            method: Symbol::from("to_a"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let rows_var = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: rows_sym.clone() });
+    let row_id = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: row_param.clone() })),
+            method: Symbol::from("id"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let id_eq = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(row_id),
+            method: Symbol::from("=="),
+            args: vec![Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: id_param.clone() })],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let find_block = Expr::new(
+        span,
+        ExprNode::Lambda {
+            params: vec![row_param],
+            rest_param: None,
+            extra_params: vec![],
+            block_param: None,
+            block_locals: vec![],
+            body: id_eq,
+            block_style: crate::expr::BlockStyle::Brace,
+        },
+    );
+    let find_call = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(rows_var),
+            method: Symbol::from("find"),
+            args: vec![],
+            block: Some(find_block),
+            parenthesized: false,
+        },
+    );
+    let map_block = Expr::new(
+        span,
+        ExprNode::Lambda {
+            params: vec![id_param],
+            rest_param: None,
+            extra_params: vec![],
+            block_param: None,
+            block_locals: vec![],
+            body: find_call,
+            block_style: crate::expr::BlockStyle::Brace,
+        },
+    );
+    let ordered = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(ids_var.clone()),
+                    method: Symbol::from("map"),
+                    args: vec![],
+                    block: Some(map_block),
+                    parenthesized: false,
+                },
+            )),
+            method: Symbol::from("compact"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let fetch_and_order = Expr::new(
+        span,
+        ExprNode::Let {
+            id: crate::ident::VarId(0),
+            name: rows_sym,
+            value: rows_call,
+            body: ordered,
+        },
+    );
+    let empty_check = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(ids_var),
+            method: Symbol::from("empty?"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let empty_arr = Expr::new(
+        span,
+        ExprNode::Array { elements: vec![], style: crate::expr::ArrayStyle::Brackets },
+    );
+    let branched = Expr::new(
+        span,
+        ExprNode::If {
+            cond: empty_check,
+            then_branch: empty_arr,
+            else_branch: fetch_and_order,
+        },
+    );
+    *expr.node = ExprNode::Let {
+        id: crate::ident::VarId(0),
+        name: ids_sym,
+        value: ids,
+        body: branched,
     };
     let _ = Span::synthetic();
 }

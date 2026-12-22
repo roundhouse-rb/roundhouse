@@ -186,6 +186,13 @@ module ActiveSupport
     t
   end
 
+  # ActiveSupport's `String#in_time_zone`, `Time.zone.parse(self)`: a nil
+  # receiver has no such method, as in Rails.
+  def self.string_in_time_zone(str)
+    raise NoMethodError, "undefined method 'in_time_zone' for nil" if str.nil?
+    zone_parse(str)
+  end
+
   def self.zone_parse(str)
     parse_fields(str, true)
   end

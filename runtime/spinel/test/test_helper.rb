@@ -144,8 +144,14 @@ require_relative "../runtime/active_storage_processor"
 # created below on the empty file.
 def _test_db_path
   base = File.basename($0, ".rb")
-  Dir.mkdir("tmp") if !Dir.exist?("tmp")
-  Dir.mkdir("tmp/test") if !Dir.exist?("tmp/test")
+  begin
+    Dir.mkdir("tmp") unless Dir.exist?("tmp")
+  rescue Errno::EEXIST
+  end
+  begin
+    Dir.mkdir("tmp/test") unless Dir.exist?("tmp/test")
+  rescue Errno::EEXIST
+  end
   path = "tmp/test/" + base + ".sqlite3"
   [path, path + "-wal", path + "-shm"].each do |f|
     File.delete(f) if File.exist?(f)
@@ -1066,7 +1072,9 @@ class ActionResponse
     @location = location
     @flash    = flash
     @cookies  = cookies
-    @content_type = content_type
+    # Not the rendered type alone: a `headers["Content-Type"]` the action set is what the dispatcher sends, as in Rails.
+    set = headers.find { |k, _| k.to_s.downcase == "content-type" }
+    @content_type = set.nil? || set[1].nil? ? content_type : set[1].to_s
     @cache_control_max_age = cache_control_max_age
     @cache_control_public = cache_control_public
     # The full typed store, when the caller has one — `cache_control`
@@ -1099,8 +1107,8 @@ class ActionResponse
 
   def headers
     out = {}
-    @extra_headers.each { |k, v| out[k.to_s.downcase] = v }
     out["content-type"] = @content_type
+    @extra_headers.each { |k, v| out[k.to_s.downcase] = v unless k.to_s.downcase == "content-type" }
     out["location"] = @location unless @location.nil?
     out
   end
@@ -1319,8 +1327,9 @@ class TestBase
   # and `__t.test_X`; we run the DB reset first so user `setup`
   # methods see fresh state. (Subclasses that override `setup`
   # invoke `super` — same Minitest before_setup → setup ordering.)
+  # setup skips the reset inside the test's transaction: the shim reloaded the fixtures before it, and a TRUNCATE there hangs on PostgreSQL.
   def setup
-    SchemaSetup.reset! if defined?(SchemaSetup)
+    SchemaSetup.reset! if defined?(SchemaSetup) && !Db.transaction_open?
     # Each test's integration session starts on Rails' default origin;
     # a test body's `_url` reads it (`RequestDispatch#sync_url_origin`).
     ActionView::ViewHelpers.url_origin = "http://www.example.com" if defined?(ActionView::ViewHelpers)
@@ -1429,7 +1438,7 @@ class TestBase
   # Taking no block here dropped it unrun — a test whose body sat in the
   # block passed without executing a line of it.
   def travel(duration)
-    travel_to(Time.now + duration.to_i)
+    travel_to(ActiveSupport.now + duration.to_i)
     return unless block_given?
     begin
       yield
@@ -1492,7 +1501,8 @@ class TestBase
   # re-enables; for now this works under CRuby.
   def assert_match(pattern, value, msg = nil)
     raise(msg || "assert_match: expected non-nil") if value.nil?
-    return if value =~ pattern
+    matcher = pattern.is_a?(String) ? Regexp.new(Regexp.escape(pattern)) : pattern
+    return if value =~ matcher
     raise(msg || "assert_match failed: expected #{value.inspect} to match #{pattern.inspect}")
   end
 
@@ -1502,8 +1512,57 @@ class TestBase
   # asserts a link preview's off-host image is NOT on the page.
   def assert_no_match(pattern, value, msg = nil)
     raise(msg || "assert_no_match: expected non-nil") if value.nil?
-    return unless value =~ pattern
+    matcher = pattern.is_a?(String) ? Regexp.new(Regexp.escape(pattern)) : pattern
+    return unless value =~ matcher
     raise(msg || "assert_no_match failed: expected #{value.inspect} not to match #{pattern.inspect}")
+  end
+
+  def assert_in_delta(exp, act, delta = 0.001, msg = nil)
+    n = (exp - act).abs
+    return if delta >= n
+    raise(msg || "Expected |#{exp} - #{act}| (#{n}) to be <= #{delta}")
+  end
+
+  def refute_in_delta(exp, act, delta = 0.001, msg = nil)
+    n = (exp - act).abs
+    return if delta < n
+    raise(msg || "Expected |#{exp} - #{act}| (#{n}) to not be <= #{delta}")
+  end
+  alias assert_not_in_delta refute_in_delta
+
+  def assert_in_epsilon(a, b, epsilon = 0.001, msg = nil)
+    assert_in_delta(a, b, [a.abs, b.abs].min * epsilon, msg)
+  end
+
+  def refute_in_epsilon(a, b, epsilon = 0.001, msg = nil)
+    refute_in_delta(a, b, [a.abs, b.abs].min * epsilon, msg)
+  end
+  alias assert_not_in_epsilon refute_in_epsilon
+
+  def assert_predicate(obj, pred, msg = nil)
+    return if obj.public_send(pred)
+    raise(msg || "Expected #{obj.inspect} to be #{pred}")
+  end
+
+  def refute_predicate(obj, pred, msg = nil)
+    return unless obj.public_send(pred)
+    raise(msg || "Expected #{obj.inspect} to not be #{pred}")
+  end
+  alias assert_not_predicate refute_predicate
+
+  def assert_not_empty(obj, msg = nil)
+    return unless obj.empty?
+    raise(msg || "Expected #{obj.inspect} to not be empty")
+  end
+
+  def assert_not_includes(collection, obj, msg = nil)
+    return unless collection.include?(obj)
+    raise(msg || "Expected #{collection.inspect} to not include #{obj.inspect}")
+  end
+
+  def assert_not_same(exp, act, msg = nil)
+    return unless exp.equal?(act)
+    raise(msg || "Expected #{act.inspect} to not be the same object as #{exp.inspect}")
   end
 
   # ---- ActiveSupport::Testing::Assertions ------------------------
@@ -1599,10 +1658,16 @@ class TestBase
   # which turbo-rails JSON-decodes and parses, answering every
   # `<turbo-stream>` element in it.
   def capture_turbo_stream_broadcasts(streamables, &block)
+    from = block && Rails.application.config_turbo_broadcast_delta ? Broadcasts.log.length : 0
     block.call if block
     stream = turbo_stream_name(streamables)
     elements = []
-    Broadcasts.log.each do |entry|
+    log = Broadcasts.log
+    from = 0 if from > log.length
+    i = from
+    while i < log.length
+      entry = log[i]
+      i += 1
       next unless entry[:stream] == stream
       if entry[:action] == :message
         payload = entry[:payload].to_s
@@ -1610,7 +1675,7 @@ class TestBase
         TurboStreamElement.scan(html, elements)
       else
         action = entry[:action].to_s
-        elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s)
+        elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s, entry[:html].to_s)
       end
     end
     elements
@@ -1633,9 +1698,10 @@ class TestBase
   # render_fragment` writes `action` always and `target` for every
   # action but `refresh`.
   class TurboStreamElement
-    def initialize(action, target)
+    def initialize(action, target, html = "")
       @action = action
       @target = target
+      @html = html
     end
 
     # Each `<turbo-stream …>` start tag in `html`, appended to `into`.
@@ -2820,10 +2886,24 @@ module RequestDispatch
 
   # Does the request declare a form-urlencoded body (with or without a
   # charset), under either spelling of the header?
+  # Overridden in test_support_cruby.rb to serialize `as: :json` Hash params
+  # into `request.body` / `RAW_POST_DATA` for controllers reading `raw_post`.
+  def encode_json_request_body(_body_params)
+    ""
+  end
+
   def form_body?(headers)
     type = +""
     headers.each { |k, v| type = v.to_s if env_key(k.to_s) == "CONTENT_TYPE" }
     type.split(";").first.to_s.strip.downcase == "application/x-www-form-urlencoded"
+  end
+
+  # Does the request declare a JSON body (with or without a charset),
+  # matching `CgiIo.parse_request` (`application/json`).
+  def json_body?(headers)
+    type = +""
+    headers.each { |k, v| type = v.to_s if env_key(k.to_s) == "CONTENT_TYPE" }
+    type.start_with?("application/json")
   end
 
   def dispatch_request(method, path, params, headers = {}, as = nil)
@@ -2861,7 +2941,7 @@ module RequestDispatch
     # `room_messages_url(@room, before: @messages.third)`, which is how
     # a query string reaches a test path at all: a route helper renders
     # its non-segment options into one.
-    match_path, _, query = path.partition("?")
+    match_path, _, query = path.partition("#")[0].partition("?")
     # A form's hidden `_method` carries the real verb (Rack's
     # MethodOverride), exactly as both production dispatchers apply it
     # after the body parse. campfire's fetch-metadata test posts
@@ -2888,7 +2968,7 @@ module RequestDispatch
       last_segment.include?(".") ? last_segment.split(".").last.to_s : "",
       asked_env.fetch("HTTP_ACCEPT", "").to_s,
       asked_env.fetch("HTTP_X_REQUESTED_WITH", "").to_s,
-      as == :json ? "application/json" : ""
+      (as == :json || json_body?(headers)) ? "application/json" : ""
     )
     # Through the gem middleware's stack, as Rails' integration tests run the request: what a
     # middleware sets in the env (`env["warden"]`) is the request's, and one may answer it itself.
@@ -2910,7 +2990,22 @@ module RequestDispatch
       matched = RouteTable.match_asking(
         method, match_path, [RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table, asked
       )
-      raise "No route matches #{method} #{path}" if matched.nil?
+      if matched.nil?
+        if Rails.application.config_test_show_exceptions == "rescuable"
+          @__response = ActionResponse.new(
+            status: 404,
+            body: "<h1>404 Not Found</h1>",
+            location: nil,
+            flash: ActionDispatch::Flash.new,
+            cookies: ActionController::CookieJar.new({}),
+            content_type: "text/html; charset=utf-8",
+            headers: {},
+          )
+          @response = @__response
+          next [404, { "Content-Type" => "text/html; charset=utf-8" }, [@__response.body]]
+        end
+        raise "No route matches #{method} #{path}"
+      end
       controller = case matched.controller
                    when :articles then ArticlesController.new
                    when :comments then CommentsController.new
@@ -2973,18 +3068,56 @@ module RequestDispatch
     CgiIo.parse_form_into(query, from_query) unless query.empty?
     from_caller = stringify_keys({})
     request_body = +""
+    bad_json = false
+    stringify_scalars = as != :json || wire_method == "GET"
     if params.is_a?(String)
       request_body = params.to_s
       # Rack parses a form-urlencoded String body into the params, as
       # it does a browser's form post: auction-rails' `submit_form`
       # posts `URI.encode_www_form(pairs)` under that content type.
-      CgiIo.parse_form_into(request_body, from_caller) if form_body?(headers)
-    else
+      if form_body?(headers)
+        CgiIo.parse_form_into(request_body, from_caller)
+      elsif (as == :json || json_body?(headers)) && !request_body.strip.empty?
+        # Rails parses a JSON String body (`params: payload.to_json,
+        # headers: { "Content-Type" => "application/json" }`) into params
+        # just like `as: :json` with a Hash.
+        begin
+          parsed = JSON.parse(request_body)
+          if parsed.is_a?(Hash)
+            parsed.each { |k, v| from_caller[k.to_s] = CgiIo.json_munge(v) }
+          else
+            from_caller["_json"] = CgiIo.json_munge(parsed)
+          end
+        rescue JSON::ParserError
+          bad_json = true
+        end
+      end
+    elsif !params.nil?
       params.each do |k, v|
+        key = k.to_s
         if v.is_a?(Hash)
-          from_caller[k.to_s] = stringify_keys(v)
+          nested = stringify_keys(v, stringify_scalars)
+          if stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, nested)
+          else
+            from_caller[key] = nested
+          end
+        elsif v.is_a?(Array)
+          list = stringify_list(v, stringify_scalars)
+          if stringify_scalars && key.end_with?("[]")
+            list.each { |item| CgiIo.assign_form_pair(from_caller, key, item) }
+          elsif stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, list)
+          else
+            from_caller[key] = list
+          end
         else
-          from_caller[k.to_s] = v
+          scalar = stringify_scalars ? stringify_scalar(v) : v
+          if stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, scalar)
+          else
+            from_caller[key] = scalar
+          end
         end
       end
     end
@@ -3061,7 +3194,13 @@ module RequestDispatch
     # applied OVER the defaults below (so a test can override
     # REMOTE_ADDR / HTTP_USER_AGENT) but under the four keys the
     # dispatch itself owns.
-    request_path, _, request_query = path.partition("?")
+    request_path, _, request_query = path.partition("#")[0].partition("?")
+    if (wire_method == "GET" || wire_method == "HEAD") && params.is_a?(Hash) && !params.empty?
+      extra_query = ActiveSupport.to_query(params)
+      if !extra_query.empty?
+        request_query = request_query.empty? ? extra_query : request_query + "&" + extra_query
+      end
+    end
     env = {
       "HTTP_HOST"       => host,
       "REMOTE_ADDR"     => "127.0.0.1",
@@ -3074,6 +3213,35 @@ module RequestDispatch
     env["PATH_INFO"]      = request_path
     env["QUERY_STRING"]   = request_query
     controller.request = ActionDispatch::Request.for(env, merged)
+    req_ext = if !path_format.empty?
+      path_format
+    elsif !req_format.nil?
+      req_format.to_s
+    elsif as == :json
+      "json"
+    elsif as == :turbo_stream
+      "turbo_stream"
+    else
+      ""
+    end
+    xhr = env.fetch("HTTP_X_REQUESTED_WITH", "").to_s
+    req_ct = env.fetch("CONTENT_TYPE", "").to_s
+    accept_hdr = env.fetch("HTTP_ACCEPT", "").to_s
+    negotiated_format = if req_ext.empty? && accept_hdr.empty? && xhr.empty? && req_ct.empty?
+      "html"
+    else
+      ActionDispatch::MimeNegotiation.format_name(req_ext, accept_hdr, xhr, req_ct)
+    end
+    controller.request.format = negotiated_format
+    if path_format.empty? && req_format.nil? && as.nil? && negotiated_format != "html" &&
+       controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
+       controller.request_format == :html
+      controller.request_format = :json if negotiated_format == "json"
+      controller.request_format = :turbo_stream if negotiated_format == "turbo_stream"
+      controller.request_format = :rss if negotiated_format == "rss"
+      controller.request_format = :xml if negotiated_format == "xml"
+      controller.request_format = :js if negotiated_format == "js"
+    end
     controller.request.session = controller.session
     # What the gem middleware set in the Rack env (`env["warden"]`), the controller's request env too.
     @__rack_env&.each { |k, v| controller.request.env[k] = v unless controller.request.env.key?(k) }
@@ -3092,10 +3260,21 @@ module RequestDispatch
         end
       end
       controller.request.request_parameters = body_params
+      if request_body.empty? && wire_method != "GET"
+        raw_json = encode_json_request_body(body_params)
+        unless raw_json.empty?
+          controller.request.body = raw_json
+          controller.request.env["RAW_POST_DATA"] = raw_json
+          controller.request.env["CONTENT_LENGTH"] = raw_json.bytesize.to_s
+        end
+      end
     end
-    # A form-encoded String body is the body's params too, as the
-    # production dispatcher records its parsed body (main.rb).
-    controller.request.request_parameters = from_caller if params.is_a?(String) && form_body?(headers)
+    # A form-encoded or JSON String body is the body's params too, as the
+    # production dispatcher records its parsed body (main.rb), so
+    # ParamsWrapper can wrap flat keys from raw JSON posts too.
+    if params.is_a?(String) && (form_body?(headers) || as == :json || json_body?(headers))
+      controller.request.request_parameters = from_caller
+    end
     # The query string's params alone (`request.query_parameters`), by the
     # parser the merge above already used.
     CgiIo.parse_form_into(request_query, controller.request.query_parameters) unless request_query.empty?
@@ -3141,13 +3320,15 @@ module RequestDispatch
     # raises into the test, as does every exception under `:none`
     # (campfire's setting). `:all`'s 500 page is not modeled.
     rescues = Rails.application.config_test_show_exceptions != "none"
+    handled_error = false
     begin
+      raise ActionController::BadRequest.new("Invalid JSON body") if bad_json
       if Db.in_lease?
         cached = Db.query_cache_enabled?
         Db.query_cache_begin unless cached
         Db.read_snapshot_begin if snapshot
         begin
-          controller.process_action(action)
+          dispatch_controller_action(controller, action)
         ensure
           Db.read_snapshot_end if snapshot
           Db.query_cache_end unless cached
@@ -3158,7 +3339,7 @@ module RequestDispatch
           Db.query_cache_begin unless cached
           Db.read_snapshot_begin if snapshot
           begin
-            controller.process_action(action)
+            dispatch_controller_action(controller, action)
           ensure
             Db.read_snapshot_end if snapshot
             Db.query_cache_end unless cached
@@ -3167,19 +3348,23 @@ module RequestDispatch
       end
     rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound => e
       raise e unless rescues
+      handled_error = true
       if controller.request_format == :json
         controller.render(%({"status":404,"error":"Not Found"}), status: 404, content_type: "application/json; charset=UTF-8")
       else
         controller.render("<h1>404 Not Found</h1>", status: 404, content_type: "text/html; charset=utf-8")
       end
     rescue ActionController::ParameterMissing, ActionController::BadRequest => e
-      raise e unless rescues
+      raise e if !rescues || e.is_a?(ActionController::ExpectedParameterMissing)
+      handled_error = true
       controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
     rescue ActionController::UnknownFormat => e
       raise e unless rescues
+      handled_error = true
       controller.render(controller.unacceptable_body, status: 406, content_type: controller.unacceptable_content_type)
-    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved => e
+    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidCrossOriginRequest => e
       raise e unless rescues
+      handled_error = true
       controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
     end
     @__flash = controller.flash
@@ -3195,15 +3380,19 @@ module RequestDispatch
     hi = 0
     hn = controller.headers.size
     while hi < hn
-      copied_headers[controller.headers.key_at(hi)] = controller.headers.val_at(hi)
+      key = controller.headers.key_at(hi)
+      # Not kept for a rescued error: its page answers its own type, as the dispatcher sends it with no extra headers.
+      copied_headers[key] = controller.headers.val_at(hi) unless handled_error && key.to_s.downcase == "content-type"
       hi += 1
     end
+    response_cookies = ActionController::CookieJar.new(controller.cookies.pending)
+    controller.cookies.pending.each { |k, _v| response_cookies.delete(k) if controller.cookies.deleted?(k) }
     @__response = ActionResponse.new(
       status:   controller.status,
-      body:     controller.body,
+      body:     controller.__rh_response_body,
       location: controller.location,
       flash:    controller.flash,
-      cookies:  ActionController::CookieJar.new(controller.cookies.pending),
+      cookies:  response_cookies,
       content_type: controller.content_type,
       cache_control_max_age: controller.cache_control_max_age,
       cache_control_public: controller.cache_control_public,
@@ -3223,6 +3412,10 @@ module RequestDispatch
     @__response
   end
 
+  def dispatch_controller_action(controller, action)
+    controller.process_action(action)
+  end
+
   # A `headers:` key as the env spells it — Rails' `Http::Headers#
   # env_name`: a wire-shaped name (`Content-Type`, `user-agent`) is
   # upcased with `-` to `_` and prefixed `HTTP_`, except the CGI
@@ -3231,7 +3424,15 @@ module RequestDispatch
   # left as it is. The one rule the corpus exercises: campfire's
   # direct-upload test PUTs bytes under a `"Content-Type"` header.
   def env_key(name)
-    return name if name == name.upcase && !name.include?("-")
+    if name == name.upcase && !name.include?("-") && (
+         ActionDispatch::Http::Headers::CGI_VARIABLES.include?(name) ||
+         name.start_with?("HTTP_") || name.start_with?("REQUEST_") || name.start_with?("PATH_") ||
+         name.start_with?("QUERY_") || name.start_with?("SCRIPT_") || name.start_with?("SERVER_") ||
+         name.start_with?("REMOTE_") || name.start_with?("RACK_") || name.start_with?("ACTION_DISPATCH") ||
+         name.start_with?("ORIGINAL_")
+       )
+      return name
+    end
     key = name.upcase.tr("-", "_")
     key == "CONTENT_TYPE" || key == "CONTENT_LENGTH" ? key : "HTTP_" + key
   end
@@ -3265,31 +3466,39 @@ module RequestDispatch
   # the spinel #585 early-return-vs-Hash-build unification gap, and
   # the Rust/Crystal/Kotlin equivalent of "force the whole signature
   # to Value-everywhere").
-  def stringify_keys(hash)
+  def stringify_keys(hash, stringify_scalars = false)
     out = {}
     hash.each do |k, v|
       if v.is_a?(Hash)
-        out[k.to_s] = stringify_keys(v)
+        out[k.to_s] = stringify_keys(v, stringify_scalars)
       elsif v.is_a?(Array)
         # A form's `items[][name]` arrives as String-keyed hashes too,
         # at any depth of nesting.
-        out[k.to_s] = stringify_list(v)
+        out[k.to_s] = stringify_list(v, stringify_scalars)
       else
-        out[k.to_s] = v
+        out[k.to_s] = stringify_scalars ? stringify_scalar(v) : v
       end
     end
     out
   end
 
-  def stringify_list(list)
+  def stringify_list(list, stringify_scalars = false)
     list.map do |item|
       if item.is_a?(Hash)
-        stringify_keys(item)
+        stringify_keys(item, stringify_scalars)
       elsif item.is_a?(Array)
-        stringify_list(item)
+        stringify_list(item, stringify_scalars)
       else
-        item
+        stringify_scalars ? stringify_scalar(item) : item
       end
+    end
+  end
+
+  def stringify_scalar(v)
+    if v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(Symbol) || v == true || v == false
+      v.to_s
+    else
+      v
     end
   end
 

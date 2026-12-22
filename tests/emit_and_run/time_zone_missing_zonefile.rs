@@ -139,3 +139,41 @@ puts "other zone callers still raise"
 
     let _ = std::fs::remove_dir_all(&tzdir);
 }
+
+/// `Time.find_zone("Samoa")` with no zone file answers nil, as Rails'
+/// does, even for a name Rails' MAPPING lists; a method called on it
+/// directly raises the NoMethodError Rails raises calling it on nil,
+/// after its arguments, and a `rescue ArgumentError` around it does not
+/// catch that; `to_s`, which nil answers, reads "".
+#[test]
+fn a_literal_zone_lookup_with_no_zone_file_is_nil_and_raises_no_method_error_when_called_on() {
+    let tzdir = zoneinfo_missing("Pacific/Apia");
+    let app = emit_and_run::real_blog().edit(
+        "app/models/article.rb",
+        "  validates :title, presence: true\n",
+        "  validates :title, presence: true\n\n  def self.samoa\n    Time.find_zone(\"Samoa\")\n  end\n\n  def self.samoa_offset\n    Time.find_zone(\"Samoa\").utc_offset\n  rescue ArgumentError\n    :argument_error\n  end\n\n  def self.samoa_label\n    Time.find_zone(\"Samoa\").to_s\n  end\n\n  def self.samoa_stamp\n    Time.find_zone(\"Samoa\").iso8601(ENV.fetch(\"ROUNDHOUSE_NO_SUCH_STAMP\"))\n  rescue KeyError\n    :key_error\n  end\n",
+    );
+    let script = format!(
+        r#"
+ENV["TZDIR"] = "/usr/share/zoneinfo"
+raise "present" unless Article.samoa_offset.is_a?(Integer)
+ENV["TZDIR"] = {tzdir:?}
+raise "nil without a zone file" unless Article.samoa.nil?
+raise "NoMethodError" unless begin
+  Article.samoa_offset
+  false
+rescue NoMethodError
+  true
+end
+# `to_s` is nil's too: the lookup stays zone-or-nil, as in Rails.
+raise "to_s on nil" unless Article.samoa_label == ""
+# The argument is evaluated before the call dispatches on nil.
+raise "KeyError first" unless Article.samoa_stamp == :key_error
+puts "literal zone lookup checks passed"
+"#,
+    );
+    let run = app.run_ruby(&script);
+    run.assert_passes();
+    assert!(run.stdout.contains("literal zone lookup checks passed"), "{}", run.stdout);
+    let _ = std::fs::remove_dir_all(&tzdir);
+}

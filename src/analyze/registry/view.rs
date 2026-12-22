@@ -81,13 +81,15 @@ pub(in crate::analyze) fn register(
         // Rails 7.1 renamed the Action Text builder method (the guide
         // uses the new spelling) and `check_box`; both spellings live.
         "rich_textarea", "checkbox",
-        "id", "to_s",
+        "id", "object_name", "to_s",
     ] {
         form_builder.instance_methods.insert(Symbol::from(m), Ty::Str);
     }
     // `form.object` is the form's model (unknown model → gradual);
     // nested `fields_for`/`fields` yield another builder.
     form_builder.instance_methods.insert(Symbol::from("object"), Ty::Untyped);
+    // A nested collection child's Integer index, an `index:`/`child_index:` given as written, or nil.
+    form_builder.instance_methods.insert(Symbol::from("index"), Ty::Untyped);
     // Rails' `class_attribute :field_helpers`, which a builder subclass reads in its body (maybe's `StyledFormBuilder`);
     // the Ruby family's overlay answers it (`action_view_form_builder.rb`).
     let symbols = Ty::Array { elem: std::sync::Arc::new(Ty::Sym) };
@@ -196,8 +198,9 @@ pub(in crate::analyze) fn register(
         "hidden_field_tag", "text_area_tag", "check_box_tag",
         "radio_button_tag", "select_tag", "submit_tag", "button_tag",
         "field_set_tag", "file_field_tag", "email_field_tag",
-        "number_field_tag", "search_field_tag", "telephone_field_tag",
-        "url_field_tag", "date_field_tag", "color_field_tag",
+        "number_field_tag", "search_field_tag", "telephone_field_tag", "tel_field_tag",
+        "url_field_tag", "date_field_tag", "time_field_tag", "datetime_local_field_tag",
+        "month_field_tag", "week_field_tag", "color_field_tag", "range_field_tag",
         "fields_for", "token_list", "class_names",
         // controller/request context exposed to views (and controllers,
         // registered there too) — both return the current name as Str.

@@ -173,15 +173,15 @@ fn a_keyword_after_an_optional_is_typed_when_only_keywords_are_passed() {
 /// `forwarded(**opts)` against `def forwarded(prefix = nil, label:,
 /// **rest)`: a forwarded hash is keyword arguments, not a positional,
 /// so Ruby binds `prefix = nil`, `label = 1`, `rest = {tone: 2}`. The
-/// hash's keys are not known at the call, so `label` stays untyped, and
-/// `prefix` is not given the Hash.
+/// hash's keys are not known at the call, so `label` takes any of its
+/// values (`Integer` here), and `prefix` is not given the Hash.
 #[test]
 fn a_forwarded_keyword_hash_does_not_type_an_optional_positional() {
     let files = spinel();
     let rbs = file(&files, "app/controllers/widgets_controller.rbs");
     assert_eq!(
         sig(rbs, "forwarded"),
-        "def forwarded: (?untyped prefix, label: untyped, **untyped rest) -> untyped"
+        "def forwarded: (?untyped prefix, label: Integer, **untyped rest) -> untyped"
     );
 }
 

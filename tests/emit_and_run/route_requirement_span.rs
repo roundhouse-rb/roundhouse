@@ -42,20 +42,10 @@ class WidgetsControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "a value the requirement does not match is no route" do
-    missed = begin
-      get "/enc/x/y"
-      "routed"
-    rescue => e
-      e.message
-    end
-    assert_match(/No route matches/, missed)
-    dotted = begin
-      get "/nodot/a.b/c"
-      "routed"
-    rescue => e
-      e.message
-    end
-    assert_match(/No route matches/, dotted)
+    get "/enc/x/y"
+    assert_response :not_found
+    get "/nodot/a.b/c"
+    assert_response :not_found
   end
 end
 "#,

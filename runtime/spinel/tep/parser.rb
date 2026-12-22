@@ -86,6 +86,12 @@ module Tep
           elsif name == "transfer-encoding"
             value = value.gsub(/\A[ \t]+|[ \t]+\z/, "")
             value = req.req_headers[name] + "," + value if req.req_headers.key?(name)
+          elsif name == "x-forwarded-for"
+            value = value.strip
+            if req.req_headers.key?(name)
+              prev = req.req_headers[name]
+              value = prev.empty? ? value : (value.empty? ? prev : prev + ", " + value)
+            end
           else
             value = value.strip
           end

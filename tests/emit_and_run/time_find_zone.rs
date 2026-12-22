@@ -18,6 +18,14 @@ fn app() -> emit_and_run::Overlay {
     zone = Time.find_zone(name) || Time.find_zone("UTC")
     Time.at(0).in_time_zone(zone).strftime("%Y-%m-%d %H:%M %z")
   end
+
+  def self.tokyo_offset
+    Time.find_zone("Tokyo").utc_offset
+  end
+
+  def self.utc_local(text)
+    Time.find_zone("UTC").iso8601(text)
+  end
 "#,
     )
 }
@@ -33,6 +41,9 @@ raise "offset" unless Article.find_zone_offset("Tokyo") == 32400
 raise "invalid offset" unless Article.find_zone_offset("Nowhere").nil?
 raise "fallback" unless Article.find_zone_fallback("Nowhere") == "1970-01-01 00:00 +0000"
 raise "local" unless Article.find_zone_fallback("Tokyo") == "1970-01-01 09:00 +0900"
+# A literal Rails zone name always resolves, as in Rails: no nil guard.
+raise "literal zone" unless Article.tokyo_offset == 32400
+raise "iso8601" unless Article.utc_local("2026-01-02T03:04") == Time.utc(2026, 1, 2, 3, 4)
 puts "Time.find_zone checks passed"
 "#;
 
@@ -45,4 +56,15 @@ fn time_find_zone_runs_in_emitted_ruby() {
 #[ignore = "requires the Spinel toolchain"]
 fn time_find_zone_runs_in_emitted_spinel() {
     app().run_spinel_with_rbs(ASSERTIONS).assert_passes();
+}
+
+/// The zone is a ruby-family runtime class: off the ruby family a lookup
+/// by name is refused, naming the target, as a `tzinfo` read is.
+#[test]
+fn a_zone_lookup_is_refused_off_the_ruby_family() {
+    use roundhouse::project::BuildTarget;
+    for target in [BuildTarget::Typescript, BuildTarget::Crystal, BuildTarget::Go, BuildTarget::Rust] {
+        let (_, errors) = app().emit(target);
+        assert!(errors.iter().any(|e| e.contains("tzinfo not supported")), "{target:?}: {errors:?}");
+    }
 }

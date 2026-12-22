@@ -49,6 +49,7 @@ pub(super) fn rewrite_predicates(
     nullable: &crate::det::HashSet<String>,
     refs: &crate::det::HashSet<String>,
     nilable_reads: &crate::det::HashSet<String>,
+    app_has_custom_any: bool,
 ) -> Expr {
     let new_node = match &*cond.node {
         ExprNode::Send {
@@ -58,7 +59,7 @@ pub(super) fn rewrite_predicates(
             block: None,
             ..
         } if args.is_empty() => {
-            let rewritten_recv = rewrite_predicates(r, nullable, refs, nilable_reads);
+            let rewritten_recv = rewrite_predicates(r, nullable, refs, nilable_reads, app_has_custom_any);
             // Bareword references (Rails flash helpers like `notice`) are
             // parsed as `Send { recv: None, method: <name>, args: [] }`
             // until something binds them as Vars; accept either shape.
@@ -110,8 +111,53 @@ pub(super) fn rewrite_predicates(
                 };
             }
             match method.as_str() {
-                // Nil guard in the IR, no `strip`: the receiver is untyped.
                 "present?" | "blank?" => {
+                    // When the receiver is provably a String (e.g. a local bound
+                    // from `yield` / `capture` / `content_for` / `raw(...)`), use
+                    // ActiveSupport's whitespace-aware predicate so whitespace-only
+                    // captured layout blocks (`"\n      \n    "`) read as blank.
+                    let known_string = matches!(
+                        rewritten_recv.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+                        Some(crate::ty::Ty::Str)
+                    ) || matches!(
+                        &*rewritten_recv.node,
+                        ExprNode::Lit { value: crate::expr::Literal::Str { .. } }
+                            | ExprNode::StringInterp { .. }
+                            | ExprNode::Yield { .. }
+                    ) || matches!(
+                        &*rewritten_recv.node,
+                        ExprNode::Send { recv: Some(av), method: m, .. }
+                            if m.as_str() == "raw"
+                                && matches!(
+                                    &*av.node,
+                                    ExprNode::Const { path }
+                                        if path.iter().map(|s| s.as_str()).eq(["ActionView", "ViewHelpers"])
+                                )
+                    );
+                    if known_string {
+                        // `(recv || "").strip.empty?` — portable across all
+                        // targets (including strict targets like Rust that do
+                        // not ship `ActiveSupport.present?`), while treating
+                        // whitespace-only captured strings as blank.
+                        let span = rewritten_recv.span;
+                        let guarded = crate::lower::blank::or_empty_string(
+                            span,
+                            rewritten_recv,
+                            crate::ty::Ty::Str,
+                        );
+                        let mut stripped = send(Some(guarded), "strip", Vec::new(), None, true);
+                        stripped.ty = Some(crate::ty::Ty::Str);
+                        let mut empty_call = send(Some(stripped), "empty?", Vec::new(), None, false);
+                        empty_call.ty = Some(crate::ty::Ty::Bool);
+                        return if method.as_str() == "present?" {
+                            let mut not_empty = send(None, "!", vec![empty_call], None, false);
+                            not_empty.ty = Some(crate::ty::Ty::Bool);
+                            not_empty
+                        } else {
+                            empty_call
+                        };
+                    }
+                    // Nil guard in the IR, no `strip`: the receiver is untyped.
                     let span = rewritten_recv.span;
                     let guarded = crate::lower::blank::or_empty_string(
                         span,
@@ -148,14 +194,35 @@ pub(super) fn rewrite_predicates(
                     return call;
                 }
                 "any?" => {
-                    let empty_call = send(
-                        Some(rewritten_recv.clone()),
-                        "empty?",
-                        Vec::new(),
-                        None,
-                        false,
+                    // When the app defines a class/Data with a custom `def any?`
+                    // and no `def empty?`, rewriting an untyped or nominal-class
+                    // `r.any?` to `!r.empty?` raises NoMethodError at runtime.
+                    let known_collection = matches!(
+                        r.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+                        Some(
+                            crate::ty::Ty::Array { .. }
+                                | crate::ty::Ty::Hash { .. }
+                                | crate::ty::Ty::Relation { .. }
+                        )
                     );
-                    let not_empty = send(None, "!", vec![empty_call], None, false);
+                    let predicate = if app_has_custom_any && !known_collection {
+                        send(
+                            Some(rewritten_recv.clone()),
+                            "any?",
+                            Vec::new(),
+                            None,
+                            false,
+                        )
+                    } else {
+                        let empty_call = send(
+                            Some(rewritten_recv.clone()),
+                            "empty?",
+                            Vec::new(),
+                            None,
+                            false,
+                        );
+                        send(None, "!", vec![empty_call], None, false)
+                    };
                     if recv_is_nullable {
                         let nil_call = send(
                             Some(rewritten_recv),
@@ -171,11 +238,11 @@ pub(super) fn rewrite_predicates(
                                 op: crate::expr::BoolOpKind::And,
                                 surface: crate::expr::BoolOpSurface::Symbol,
                                 left: not_nil,
-                                right: not_empty,
+                                right: predicate,
                             },
                         );
                     }
-                    return not_empty;
+                    return predicate;
                 }
                 "empty?" | "none?" => {
                     let empty_call = send(
@@ -217,14 +284,14 @@ pub(super) fn rewrite_predicates(
         ExprNode::BoolOp { op, surface, left, right } => ExprNode::BoolOp {
             op: *op,
             surface: *surface,
-            left: rewrite_predicates(left, nullable, refs, nilable_reads),
-            right: rewrite_predicates(right, nullable, refs, nilable_reads),
+            left: rewrite_predicates(left, nullable, refs, nilable_reads, app_has_custom_any),
+            right: rewrite_predicates(right, nullable, refs, nilable_reads, app_has_custom_any),
         },
         ExprNode::Send { recv, method, args, block, parenthesized } => ExprNode::Send {
-            recv: recv.as_ref().map(|r| rewrite_predicates(r, nullable, refs, nilable_reads)),
+            recv: recv.as_ref().map(|r| rewrite_predicates(r, nullable, refs, nilable_reads, app_has_custom_any)),
             method: method.clone(),
-            args: args.iter().map(|a| rewrite_predicates(a, nullable, refs, nilable_reads)).collect(),
-            block: block.as_ref().map(|b| rewrite_predicates(b, nullable, refs, nilable_reads)),
+            args: args.iter().map(|a| rewrite_predicates(a, nullable, refs, nilable_reads, app_has_custom_any)).collect(),
+            block: block.as_ref().map(|b| rewrite_predicates(b, nullable, refs, nilable_reads, app_has_custom_any)),
             parenthesized: *parenthesized,
         },
         // `list.filter(&:present?)` — ingest expands the symbol-to-proc
@@ -267,6 +334,10 @@ pub(super) fn rewrite_predicates(
         other => other.clone(),
     };
     let mut out = Expr::new(cond.span, new_node);
+    out.decisions |= cond.decisions
+        & (crate::expr::CONST_PATH
+            | crate::expr::GROUNDED_TIME_FORMAT
+            | crate::expr::ERASED_KEYWORD_SPLAT);
     out.ty = cond.ty.clone();
     out.set_hint(*cond.hint());
     out

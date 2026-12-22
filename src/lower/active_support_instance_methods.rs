@@ -18,7 +18,7 @@ const OBJECT: &[&str] = &[
 /// of the others on a core value has nothing to dispatch to (`7.duplicable?` raises there), so the `try` guard does
 /// not count them. A test holds this list to the overlay.
 const OBJECT_IN_EMITTED_RUBY: &[&str] =
-    &["blank?", "deep_dup", "presence", "present?", "to_param", "try", "try!", "with_options"];
+    &["blank?", "deep_dup", "html_safe?", "presence", "present?", "to_param", "try", "try!", "with_options"];
 
 /// Added to `Hash`, beyond [`OBJECT`].
 const HASH: &[&str] = &[

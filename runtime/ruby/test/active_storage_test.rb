@@ -32,10 +32,11 @@ class ActiveStorageAttachedTest < Minitest::Test
 
   def test_download_returns_the_blobs_bytes_when_attached
     blob = ActiveStorage::Blob.new(7, "abc123", "a.txt", "text/plain", 5,
-                                   ActiveStorage::BlobMetadata.parse(""))
+                                   ActiveStorage::BlobMetadata.parse(""), "md5sum==")
     attached = proxy
     attached._preload_row(3, blob)
     assert_equal "bytes-of-abc123", attached.download
+    assert_equal "md5sum==", blob.checksum
   end
 
   def test_download_is_nil_when_nothing_is_attached
@@ -56,7 +57,7 @@ class ActiveStorageAttachedTest < Minitest::Test
 
   def test_url_and_route_url_are_the_blobs_route_when_attached
     blob = ActiveStorage::Blob.new(7, "abc123", "a.txt", "text/plain", 5,
-                                   ActiveStorage::BlobMetadata.parse(""))
+                                   ActiveStorage::BlobMetadata.parse(""), "md5sum==")
     attached = proxy
     attached._preload_row(3, blob)
     assert_equal blob.redirect_url(""), attached.url
@@ -67,7 +68,7 @@ class ActiveStorageAttachedTest < Minitest::Test
   # `image_tag(blob)` is the blob's redirect route.
   def test_blob_route_url_is_its_redirect_route
     blob = ActiveStorage::Blob.new(7, "abc123", "a.txt", "text/plain", 5,
-                                   ActiveStorage::BlobMetadata.parse(""))
+                                   ActiveStorage::BlobMetadata.parse(""), "md5sum==")
     assert_equal blob.redirect_url(""), blob.route_url
   end
 end

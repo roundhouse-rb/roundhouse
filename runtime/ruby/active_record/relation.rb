@@ -170,8 +170,9 @@ module ActiveRecord
     # `scope_for_association`, which ignores the current scope. The
     # compiler's association seeds are `Relation.new(Target)` too; the
     # `where_scope` seed (a class method reached through an association)
-    # drops what it copied, but the `where` seeds (an association chain
-    # such as `owner.items.where(…)`, a through reader, a preload batch)
+    # drops what it copied, and so does the preload batch of a belongs_to,
+    # but the `where` seeds (an association chain such as
+    # `owner.items.where(…)`, a through reader, the other preload batches)
     # cannot be told from a class-level `Target.where`, so under a
     # `scoping` of their target model they keep that scope.
     def initialize(model, scoped = true)
@@ -211,6 +212,8 @@ module ActiveRecord
       @opaque_wheres = false
       @hash_columns = []
       @from = nil
+      # The name a relation given to `from` goes by there (`from(rel, :recent)`).
+      @from_name = nil
       @ctes = []
       # `readonly`: every record this relation loads is read-only.
       @readonly = false
@@ -301,6 +304,7 @@ module ActiveRecord
         @none,
         @opaque_wheres,
         @from,
+        @from_name,
         @readonly,
         @lock_clause,
         @friendly,
@@ -308,7 +312,7 @@ module ActiveRecord
       )
     end
 
-    def take_query_scalars(select_sql, distinct, hints, limit, offset, skip_preloading, null, none, opaque, from, readonly, lock_clause, friendly, reordering)
+    def take_query_scalars(select_sql, distinct, hints, limit, offset, skip_preloading, null, none, opaque, from, from_name, readonly, lock_clause, friendly, reordering)
       @select_sql = select_sql
       @distinct = distinct
       @optimizer_hints = hints
@@ -319,6 +323,7 @@ module ActiveRecord
       @none = none
       @opaque_wheres = opaque
       @from = from
+      @from_name = from_name
       @readonly = readonly
       @lock_clause = lock_clause
       @friendly = friendly
@@ -330,8 +335,9 @@ module ActiveRecord
     # An association's relation ignores the current scope, as Rails'
     # `scope_for_association` does: put back what a root built outside
     # any `scoping` holds (the bare relation, then the default scope).
-    # Only the compiler's association seed reaches it, `where_scope`
-    # straight on a `Relation.new`, so nothing else is lost.
+    # Only the compiler reaches it, straight on a `Relation.new` (the
+    # association seed `where_scope`, the preload batch of a belongs_to),
+    # so nothing else is lost.
     def drop_inherited_scope!
       return self unless @inherited_scope
       @inherited_scope = false
@@ -349,7 +355,34 @@ module ActiveRecord
       return if Relation.unscoped_tables.include?(@table)
       conditions = @model._default_scope_where
       where!(conditions) unless conditions.empty?
+      apply_relation_scopes! if @model._default_scoped?
       nil
+    end
+
+    # The model's own scopes for its default ones, run on this relation.
+    # Rails evaluates them with the model's default scope off
+    # (`evaluate_default_scope`), so a query on the model inside one is not
+    # scoped again; another model's is.
+    def apply_relation_scopes!
+      tables = Relation.unscoped_tables
+      tables << @table
+      scoped = self
+      begin
+        scoped = @model._apply_default_scopes(self)
+      ensure
+        tables.pop
+      end
+      scoped.copy_query_state_to(self)
+      nil
+    end
+
+    # This relation's conditions as the rest of an ON clause. One that
+    # joins would need its own joins ahead of them, so it is refused
+    # rather than narrowed by less than it says.
+    def join_scope_sql
+      raise("a default scope that joins cannot be joined into (#{@table})") if @joins.length > 0
+      return "" if @wheres.length == 0
+      Relation.inline_sql(" AND #{@wheres.join(" AND ")}")
     end
 
     # The tables whose model is inside `Model.unscoped { … }`, innermost
@@ -633,15 +666,21 @@ module ActiveRecord
     end
 
     # `from("parents")` — the FROM source, in place of this model's own
-    # table. The String form only: Rails also takes a relation (a
-    # subquery) there, which no corpus call writes.
-    def from(source)
-      spawn.from!(source)
+    # table. A relation is a subquery under the name given; a String is
+    # read as written and the name beside it is not used, as in Rails.
+    def from(source, subquery_name = nil)
+      spawn.from!(source, subquery_name)
     end
 
-    def from!(source)
+    def from!(source, subquery_name = nil)
       unload_records
-      @from = source
+      if source.is_a?(Relation)
+        @from_name = (subquery_name || "subquery").to_s
+        @from = "(#{source.bound_sql}) #{@from_name}"
+      else
+        @from_name = nil
+        @from = source
+      end
       self
     end
 
@@ -658,8 +697,35 @@ module ActiveRecord
     # The in-place step of `where` / `where!`, the binds as one list.
     def where_args!(condition, args)
       merge_seedable_scope(condition) if condition.is_a?(Hash)
-      add_condition(condition, args, false)
+      if condition.is_a?(Hash)
+        # A clause for each column, as Rails keeps them, another table's
+        # (`where(articles: { title: "a", body: "b" })`) too:
+        # `unscope(where: :body)` then takes that one out.
+        condition.each do |key, value|
+          if value.is_a?(Hash) && other_table_conditions?(key, value)
+            value.each do |column, inner|
+              nested = {}
+              nested[column] = inner
+              one = {}
+              one[key] = nested
+              add_condition(one, args, false)
+            end
+          else
+            one = {}
+            one[key] = value
+            add_condition(one, args, false)
+          end
+        end
+      else
+        add_condition(condition, args, false)
+      end
       self
+    end
+
+    # A Hash on a coded column is its value, as Rails' `has_column?` makes
+    # it, and any other is conditions on the table the key names.
+    def other_table_conditions?(key, value)
+      !(coded_column?(key.to_s) && @model._coded_forces_equality(key.to_s, value))
     end
 
     # An association's scope: `where(fk => owner.id)` that ALSO presets
@@ -733,7 +799,7 @@ module ActiveRecord
       # is always true — sticky null would invert the relation.
       return self if val.is_a?(Array) && val.empty?
       pred = column_predicate(@model.primary_key.to_s, val)
-      push_where("NOT (#{pred})") unless pred.empty?
+      push_where_cols("NOT (#{pred})", [@model.primary_key.to_s]) unless pred.empty?
       self
     end
 
@@ -874,7 +940,8 @@ module ActiveRecord
 
     # `@wheres`, `@where_cols`, and `@where_null` are parallel lists:
     # entry i of cols names the columns a hash-built clause i constrains
-    # (empty for raw SQL / `or` / merge); `@where_null[i]` is true when
+    # (empty for raw SQL / `or` / `and`; a merged clause keeps those it
+    # had, see `merge!`); `@where_null[i]` is true when
     # that clause forced NullRelation. Every push and pop goes through
     # these so the lists cannot drift apart.
     def push_where(sql)
@@ -888,6 +955,9 @@ module ActiveRecord
       @where_null << null_clause
       self
     end
+
+    def where_columns = @where_cols
+    def opaque_wheres? = @opaque_wheres
 
     def pop_where
       own_wheres
@@ -903,10 +973,11 @@ module ActiveRecord
     # bare `unscope(where: :col)` target matches.
     # Rails' `unscope(where: :col)` / `unscope(where: [:a, :b])`: drop
     # every hash-built condition on those columns, keep the rest. Only
-    # the `where:` form exists here, and a clause built from one hash
-    # naming several columns cannot be split, so that case raises
-    # instead of dropping the other columns' conditions. Raw-SQL
-    # clauses are never touched, as in Rails.
+    # the `where:` form exists here. A `where` hash is a clause per key;
+    # one clause that still names several columns (`where.not` of two
+    # keys) cannot be split, so that case raises instead of dropping the
+    # other columns' conditions. Raw-SQL clauses are never touched, as in
+    # Rails.
     def unscope(where: nil)
       spawn.unscope!(where: where)
     end
@@ -1008,6 +1079,7 @@ module ActiveRecord
         @includes = []
       elsif part == :from
         @from = nil
+        @from_name = nil
       elsif part == :with
         @ctes = []
       elsif part == :lock
@@ -1038,7 +1110,7 @@ module ActiveRecord
       own_lists
       @records = nil
       if @opaque_wheres
-        raise NotImplementedError, "unscope(where:) after merge or or: the merged conditions are not attributed to columns here, so they would silently survive"
+        raise NotImplementedError, "unscope(where:) after or, and, a through association's scope or a merge of an SQL condition: their conditions are not attributed to columns here, so they would silently survive"
       end
       targets = []
       if where.is_a?(Symbol) || where.is_a?(String)
@@ -1302,7 +1374,8 @@ module ActiveRecord
         # one the loaded rows carry: answer nil, so the query runs again.
         table = col[0, dot].to_s
         table = table[1, table.length - 2].to_s if table.length > 2 && table.start_with?("\"") && table.end_with?("\"")
-        return nil unless table == @table
+        # (its bare name: `@table` is quoted when that is a keyword)
+        return nil unless table == @model.table_name.to_s
         col = col[(dot + 1)..].to_s
       end
       col = col[1, col.length - 2].to_s if col.length > 2 && col.start_with?("\"") && col.end_with?("\"")
@@ -1520,10 +1593,12 @@ module ActiveRecord
       # `GROUP BY "tags"."id"`), so a grouped column stays unambiguous
       # once a join brings in a second table carrying the same column
       # name. Raw strings (expressions, pre-qualified columns) ride
-      # verbatim.
+      # verbatim. Bare where the FROM source is not this table, as in
+      # `aggregate_column`.
+      owner = from_names_table? ? "#{@table}." : ""
       own_groups
       parts.each do |p|
-        @groups << (p.is_a?(Symbol) ? "#{@table}.#{p}" : p.to_s)
+        @groups << (p.is_a?(Symbol) ? "#{owner}#{p}" : p.to_s)
       end
       self
     end
@@ -1568,18 +1643,33 @@ module ActiveRecord
 
     def joins_specs!(method, specs)
       raise ArgumentError, "The method .#{method}() must contain arguments." if specs.empty?
-      specs.each { |spec| joins!(spec) }
+      kind = method == "joins" ? "INNER JOIN" : "LEFT OUTER JOIN"
+      specs.each { |spec| joins_with_kind!(kind, spec) }
       self
     end
 
     def joins!(spec)
+      joins_with_kind!("INNER JOIN", spec)
+    end
+
+    def joins_with_kind!(kind, spec)
       unload_records
-      frag = join_fragment(spec)
-      unless @joins.include?(frag)
+      frag = join_fragment_for(kind, spec)
+      unless join_already_present?(frag)
         own_joins
         @joins << frag
       end
       self
+    end
+
+    def normalize_join_kind(frag)
+      frag.gsub("LEFT OUTER JOIN ", "INNER JOIN ").gsub("LEFT JOIN ", "INNER JOIN ")
+    end
+
+    def join_already_present?(frag)
+      return true if @joins.include?(frag)
+      norm = normalize_join_kind(frag)
+      @joins.any? { |existing| normalize_join_kind(existing) == norm }
     end
 
     def left_outer_joins(*specs)
@@ -1587,7 +1677,18 @@ module ActiveRecord
     end
 
     def join_fragment(spec)
+      join_fragment_for("INNER JOIN", spec)
+    end
+
+    def join_fragment_for(kind, spec)
       return spec if spec.is_a?(String)
+      if spec.is_a?(Symbol)
+        tail = @model._join_tail(spec)
+        unless tail.nil?
+          adjusted = kind == "INNER JOIN" ? tail : tail.gsub(" INNER JOIN ", " #{kind} ")
+          return "#{kind} #{adjusted}"
+        end
+      end
       raise("joins(#{spec}): an association join is resolved at transpile " \
             "time and this one was not — the receiver's class has no entry " \
             "in the association registry (an STI subclass, a habtm, or an " \
@@ -1635,9 +1736,10 @@ module ActiveRecord
 
     def select_specs!(specs)
       unload_records
+      owner = from_names_table? ? "#{quoted_table}." : ""
       cols = []
       specs.each do |spec|
-        cols << (spec.is_a?(Symbol) ? "#{@table}.#{spec}" : spec.to_s)
+        cols << (spec.is_a?(Symbol) ? "#{owner}#{ActiveRecord.adapter.quote_column_name(spec.to_s)}" : spec.to_s)
       end
       @select_sql = cols.join(", ")
       self
@@ -1723,8 +1825,10 @@ module ActiveRecord
       out = copy_string_list(@joins)
       # Not every name the SQL qualifies by: only a hash condition (`"name".`) or `references(:name)` joins in Rails.
       # The model's own table qualifies its hash conditions; that names no association.
+      # `references(:assoc)` joins the association's unaliased table (so `ORDER BY columns.position` resolves);
+      # a hash condition `where(assoc: { ... })` keeps the `"assoc".` marker for the aliased join.
       named = @wheres.join(" ").gsub("#{quoted_table}.", "")
-      @references.each { |name| named = named + " \"" + name + "\"." }
+      @references.each { |name| named = named + " \"__ref_" + name + "\"." }
       copy_string_list(@model._eager_load_joins(@includes, named, @joins.join(" "))).each do |join|
         out << join unless out.include?(join)
       end
@@ -1804,10 +1908,16 @@ module ActiveRecord
 
     def merge!(other)
       unload_records
-      other.where_clauses.each do |w|
-        push_where(w)
-        @opaque_wheres = true
+      # Each clause comes with the columns it is about, so `unscope(where: :discarded_at)`
+      # still finds it here. SQL has none: a range is compiled to it, and could be about any.
+      columns = other.where_columns
+      other.where_clauses.each_with_index do |w, i|
+        push_where_cols(w, columns[i])
+        @opaque_wheres = true if columns[i].empty?
       end
+      @opaque_wheres = true if other.opaque_wheres?
+      # What a record built through the other one starts with, for a relation on the same table.
+      @scope_attributes = @scope_attributes.merge(other.scope_attributes) if other.table_sql == @table
       merge_reference_names!(other)
       merge_orders!(other)
       mark_null! if other.null_relation?
@@ -1818,7 +1928,7 @@ module ActiveRecord
     # Rails' `Merger#merge_multi_values`: the other relation's orderings
     # follow this one's, each term once (`order!`), so a query can order
     # rows ahead of a scope's own ordering and merge the scope's back
-    # after; a reordered other replaces this one's (`reorder!`). A column term here is unqualified (it reads the
+    # after; a reordered other replaces this one's (`reorder!`). A String term here is unqualified (it reads the
     # receiver's output alias), so another table's would sort this
     # relation by the wrong column: that merge raises rather than order
     # the rows wrongly.
@@ -1950,6 +2060,12 @@ module ActiveRecord
     # `reload` — drop the loaded records; the next terminal re-queries and
     # reflects committed changes.
     def reload
+      unload_records
+      self
+    end
+
+    # Rails' `reset` — drop the loaded records without re-querying immediately.
+    def reset
       unload_records
       self
     end
@@ -2622,7 +2738,7 @@ module ActiveRecord
     end
 
     # `detect { |r| … }` — Enumerable's first match, nil when none.
-    # (`find` is NOT this: on a Relation that is Rails' find-by-id.)
+    # (`find` answers this too, when it is given a block.)
     def detect
       to_a.detect { |x| yield x }
     end
@@ -3037,6 +3153,7 @@ module ActiveRecord
     # Returns Float: lobsters' hotness math is float arithmetic. On an
     # integer column the lowering calls `sum_integer` instead.
     def sum(expr)
+      raise NotImplementedError, "sum(#{expr.inspect}) on a grouped relation" unless @groups.empty?
       return 0.0 if @null
       rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
       rows.length == 0 ? 0.0 : rows[0]["n"].to_f
@@ -3044,6 +3161,7 @@ module ActiveRecord
 
     # `sum(:col)` on an integer column, which Rails answers as an Integer.
     def sum_integer(expr)
+      raise NotImplementedError, "sum(#{expr.inspect}) on a grouped relation" unless @groups.empty?
       return 0 if @null
       rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
       rows.length == 0 ? 0 : rows[0]["n"].to_i
@@ -3156,10 +3274,12 @@ module ActiveRecord
     # hydrated model fields; otherwise SQLite returns temporal values as text.
     def cast_schema_value(value, column)
       return nil if value.nil?
-      return ActiveSupport.cast_boolean(value) if @model.schema_boolean_columns.include?(column)
-      return ActiveSupport.parse_db_time(value) if @model.schema_time_columns.include?(column)
-      return cast_schema_date(value) if @model.schema_date_columns.include?(column)
-      return value.to_f if @model.schema_decimal_columns.include?(column)
+      unless column.nil?
+        return ActiveSupport.cast_boolean(value) if @model.schema_boolean_columns.include?(column)
+        return ActiveSupport.parse_db_time(value) if @model.schema_time_columns.include?(column)
+        return cast_schema_date(value) if @model.schema_date_columns.include?(column)
+        return value.to_f if @model.schema_decimal_columns.include?(column)
+      end
       value
     end
     private :cast_schema_value
@@ -3197,6 +3317,12 @@ module ActiveRecord
     # distinct projection counts distinct values per group (#343).
     def group_count
       return {} if @null
+      windowed = !(@limit.nil? && @offset.nil?)
+      if @distinct && windowed && !@select_sql.nil?
+        raise NotImplementedError, "a grouped count of a distinct select with a limit"
+      end
+      # Not the subquery below: its outer rows hold no column the order names. Rails counts the distinct keys too.
+      return group_count_of(primary_key.to_sym) if @distinct && @select_sql.nil? && (windowed || !@orders.empty?)
       key = @groups.join(", ")
       names = []
       selects = []
@@ -3234,31 +3360,97 @@ module ActiveRecord
             "#{inner} WHERE #{clause}"
           end
         end
-        "SELECT #{group_names}, COUNT(*) AS n FROM (#{inner}) AS __rh_gc GROUP BY #{group_names}"
+        "SELECT #{group_names}, COUNT(*) AS count_all FROM (#{inner}) AS __rh_gc GROUP BY #{group_names}"
       else
+        # Not `n`: Rails names it `count_all`, which an app's own `order("count_all DESC")` reads.
         proj = if @select_sql.nil?
-          "#{projection}, COUNT(*) AS n"
+          "#{projection}, COUNT(*) AS count_all"
         else
-          "#{@select_sql}, #{projection}, COUNT(*) AS n"
+          "#{@select_sql}, #{projection}, COUNT(*) AS count_all"
         end
-        append_group_having(
+        append_window(append_group_having(
           append_join_where("#{cte_prefix}SELECT #{proj} FROM #{from_source}")
-        )
+        ))
       end
       h = {}
       rows = ActiveRecord.adapter.select_rows(sql)
       rows.each do |row|
-        key_values = []
-        names.each_with_index do |name, index|
-          value = row[name]
-          group_column = schema_group_column(@groups[index])
-          key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
-        end
-        group_key = names.length == 1 ? key_values[0] : key_values
-        h[group_key] = row["n"].to_i
+        h[grouped_key(row)] = row["count_all"].to_i
       end
       h
     end
+
+    # The key a grouped row answers: its one group's value, or an Array of them.
+    def grouped_key(row)
+      key_values = []
+      @groups.each_with_index do |group, index|
+        value = row["__rh_group_#{index}"]
+        group_column = schema_group_column(group)
+        key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
+      end
+      key_values.length == 1 ? key_values[0] : key_values
+    end
+    private :grouped_key
+
+    # `group(:col).sum(:n)` / `.count(:n)`: Rails' Hash of group-key => aggregate. Not `sum`'s and `count_of`'s own
+    # answer: the grouped terminal is renamed (`lower::group_count`), so each keeps one return type.
+    def group_sum(expr)
+      h = {}
+      return h if @null
+      ActiveRecord.adapter.select_rows(grouped_aggregate_sql("SUM", expr)).each do |row|
+        h[grouped_key(row)] = row[grouped_alias("SUM", expr)].to_f
+      end
+      h
+    end
+
+    def group_sum_integer(expr)
+      h = {}
+      return h if @null
+      ActiveRecord.adapter.select_rows(grouped_aggregate_sql("SUM", expr)).each do |row|
+        h[grouped_key(row)] = row[grouped_alias("SUM", expr)].to_i
+      end
+      h
+    end
+
+    def group_count_of(column)
+      return group_count if column.is_a?(Symbol) && column.to_s == "all"
+      h = {}
+      return h if @null
+      ActiveRecord.adapter.select_rows(grouped_aggregate_sql("COUNT", column)).each do |row|
+        h[grouped_key(row)] = row[grouped_alias("COUNT", column)].to_i
+      end
+      h
+    end
+
+    # Rails' `execute_grouped_calculation`: the order and window stay on the grouped query, a HAVING keeps the
+    # projection it may name, and DISTINCT moves into the aggregate.
+    def grouped_aggregate_sql(function, expr)
+      name = expr.to_s
+      # Not every Symbol: `:"items.id"` names its table already.
+      term = name.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) ? aggregate_column(name) : name
+      # Not twice: a String that says DISTINCT itself takes the relation's off (Rails' `distinct_select?`).
+      dist = @distinct && !(expr.is_a?(String) && name.match?(/\bdistinct[\s(]/i)) ? "DISTINCT " : ""
+      selects = []
+      projection = @select_sql
+      selects << projection if @havings.length > 0 && !projection.nil?
+      selects << "#{function}(#{dist}#{term}) AS #{grouped_alias(function, expr)}"
+      @groups.each_with_index { |group, index| selects << "#{group} AS __rh_group_#{index}" }
+      prior_distinct = @distinct
+      @select_sql = selects.join(", ")
+      @distinct = false
+      sql = select_sql_with("")
+      @select_sql = projection
+      @distinct = prior_distinct
+      sql
+    end
+    private :grouped_aggregate_sql
+
+    # Rails' `column_alias_for` (`sum_amount`), which an app's own `order("sum_amount DESC")` names.
+    def grouped_alias(function, expr)
+      words = "#{function} #{expr}".downcase.gsub("*", "all").gsub(/[^a-z0-9_]+/, "_")
+      words.sub(/_+\z/, "")[0, 63].to_s
+    end
+    private :grouped_alias
 
     # Loaded: cache length. Unloaded: exists? (SELECT 1 LIMIT 1).
     def empty?
@@ -3545,8 +3737,8 @@ module ActiveRecord
     # SQLite and PostgreSQL visitors (`ToSql#prepare_update_statement`)
     # move them into that key subquery, so `owner.items.limit(3)
     # .update_all(...)` writes three rows, not every row the WHERE
-    # matches. The key keeps its own name as an alias: an ordering term
-    # here is unqualified (`order(:id)` is `ORDER BY id`) and reads
+    # matches. The key keeps its own name as an alias: a String ordering
+    # term is unqualified (`order("id")` is `ORDER BY id`) and reads
     # resolve it against the aliases `_columns_sql` gives every column,
     # so under a JOIN the subquery needs the same aliases: a joined table
     # can have a column of the same name (`created_at`), which a bare
@@ -3597,9 +3789,45 @@ module ActiveRecord
       return [] if @null
       return pluck_sql(cols) if cols.any? { |col| col.is_a?(Arel::Nodes::SqlLiteral) }
       columns = cols.length == 0 ? @model.schema_columns : cols
+      # Plain distinct column names need no `AS v0` alias: SQLite/PG row keys
+      # are the column names themselves, matching Rails' `SELECT "t"."c1", "t"."c2"`.
+      raw_projections = columns.map { |col| pluck_column_sql(col) }
+      table_prefix = "#{quoted_table}."
+      plain_keys = raw_projections.map do |col_sql|
+        if col_sql.start_with?(table_prefix)
+          rest = col_sql[table_prefix.length, col_sql.length - table_prefix.length].to_s
+          if rest.start_with?("\"") && rest.end_with?("\"") && rest.length >= 2
+            rest[1, rest.length - 2].to_s.gsub("\"\"", "\"")
+          else
+            ""
+          end
+        else
+          ""
+        end
+      end
+      schema_col_names = @model.schema_columns.map { |s| s.to_s }
+      unambiguous = true
+      seen_idx = 0
+      while seen_idx < plain_keys.length
+        k = plain_keys[seen_idx].to_s
+        if k.empty? || !schema_col_names.include?(k)
+          unambiguous = false
+          break
+        end
+        j = 0
+        while j < seen_idx
+          if plain_keys[j].to_s == k
+            unambiguous = false
+            break
+          end
+          j += 1
+        end
+        break unless unambiguous
+        seen_idx += 1
+      end
       projections = []
-      columns.each_with_index do |col, index|
-        projections << "#{pluck_column_sql(col)} AS v#{index}"
+      raw_projections.each_with_index do |col_sql, index|
+        projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
       prior = @select_sql
       begin
@@ -3608,10 +3836,19 @@ module ActiveRecord
       ensure
         @select_sql = prior
       end
-      return rows.map { |row| @model.decode_plucked(columns[0], row["v0"]) } if columns.length == 1
+      if columns.length == 1
+        col0 = columns[0]
+        cast0 = schema_group_column(col0.to_s)
+        first_key = unambiguous ? plain_keys[0].to_s : "v0"
+        return rows.map { |row| cast_schema_value(@model.decode_plucked(col0, row[first_key]), cast0) }
+      end
+      casts = columns.map { |col| schema_group_column(col.to_s) }
       rows.map do |row|
         values = []
-        columns.each_with_index { |col, index| values << @model.decode_plucked(col, row["v#{index}"]) }
+        columns.each_with_index do |col, index|
+          row_key = unambiguous ? plain_keys[index].to_s : "v#{index}"
+          values << cast_schema_value(@model.decode_plucked(col, row[row_key]), casts[index])
+        end
         values
       end
     end
@@ -3627,13 +3864,14 @@ module ActiveRecord
         name = @model.primary_key.to_s
       end
       # `sql_ident` accepts a reserved word. Quote after substitution,
-      # each part of a qualified name on its own. `@table` is already
-      # `_table_sql`.
+      # each part of a qualified name on its own.
       if name.include?(".")
         table, column = name.split(".", 2)
         "#{ActiveRecord.adapter.quote_column_name(table)}.#{ActiveRecord.adapter.quote_column_name(column)}"
       else
-        "#{@table}.#{ActiveRecord.adapter.quote_column_name(name)}"
+        # Bare where the FROM source is not this table, as in `aggregate_column`.
+        quoted = ActiveRecord.adapter.quote_column_name(name)
+        from_names_table? ? "#{quoted_table}.#{quoted}" : quoted
       end
     end
 
@@ -3671,7 +3909,7 @@ module ActiveRecord
         values = []
         row.each do |name, value|
           column = plain.key?(name) ? plain[name] : name
-          values << @model.decode_plucked(column, value)
+          values << cast_schema_value(@model.decode_plucked(column, value), schema_group_column(column))
         end
         if values.length < expected
           raise ArgumentError, "pluck expected #{expected} columns but the row has #{values.length}: result columns share a name, give them distinct names with AS"
@@ -3759,7 +3997,7 @@ module ActiveRecord
       end
       prior = @select_sql
       key = @model.primary_key
-      @select_sql = "#{@table}.#{key} AS v"
+      @select_sql = from_names_table? ? "#{@table}.#{key} AS v" : "#{key} AS v"
       rows = ActiveRecord.adapter.select_rows(bound_sql)
       @select_sql = prior
       rows.map { |row| @model._cast_primary_key(row["v"]) }
@@ -3788,7 +4026,11 @@ module ActiveRecord
     # wheres here are SQL text with the values already filled in, so
     # the suffix could not match. An unscoped relation's message is
     # exactly Rails'.
-    def find(id)
+    #
+    # With a block it is Enumerable's `find`, over the loaded records; a
+    # fallback given beside it is not called.
+    def find(id = nil)
+      return loaded_records.detect { |x| yield x } if block_given?
       return friendly_find(id) if @friendly
       find_primary_key(id)
     end
@@ -4149,7 +4391,7 @@ module ActiveRecord
     end
 
     def bound_sql
-      select_sql_with("#{@table}.*")
+      select_sql_with("#{quoted_table}.*")
     end
 
     # This relation rendered as a CONDITION value — `where(id: other)`
@@ -4159,7 +4401,7 @@ module ActiveRecord
     # `<table>.*` is right at top level and wrong here, and sqlite says
     # so out loud: "sub-select returns 5 columns - expected 1".
     def to_subquery_sql
-      select_sql_with("#{@table}.#{@model.primary_key}")
+      select_sql_with("#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(@model.primary_key)}")
     end
 
     # Shared body. `default_cols` is the projection when the caller
@@ -4328,15 +4570,16 @@ module ActiveRecord
       from_names_table? ? "#{quoted_table}.#{quoted}" : quoted
     end
 
-    # Rails' `table_name_matches?(from)`: the source names this table, as
+    # Rails' `table_name_matches?(from)`: the source, or the name a relation
+    # given as the source goes by, names this table, as
     # `widgets` or `"widgets"` at the start or after whitespace that does
     # not follow `FROM` (so a subquery's own `FROM widgets` doesn't
     # count), and not as a `widgets.` qualifier. Case-insensitive, like
     # Rails' regexp, written out with `index` rather than a lookbehind.
     def from_names_table?
       return true if @from.nil?
-      src = @from.to_s.downcase
-      table = @table.to_s.downcase
+      src = (@from_name || @from).to_s.downcase
+      table = @model.table_name.to_s.downcase
       [table, "\"#{table}\""].each do |name|
         at = src.index(name)
         until at.nil?
@@ -4377,8 +4620,7 @@ module ActiveRecord
       @hash_columns = []
       parts = []
       hash.each do |key, val|
-        # (a Hash on a coded column is its value, as Rails' `has_column?` makes it, not another table's conditions)
-        if val.is_a?(Hash) && !(coded_column?(key.to_s) && @model._coded_forces_equality(key.to_s, val))
+        if val.is_a?(Hash) && other_table_conditions?(key, val)
           val.each do |col, v|
             qualified = "#{key}.#{col}"
             parts << column_predicate(qualified, v)
@@ -4398,13 +4640,24 @@ module ActiveRecord
     # `hidden_stories.user_id`, not `user_id`, after `joins(:hidings)`.
     # Each part is quoted, as `pluck` does: a column named after an SQL
     # keyword (`index`, `order`) is a syntax error bare.
+    # A column of another table casts its values by the model the
+    # condition is on, as this relation's own does by `@model`.
     def column_predicate(col, val)
       col = sql_ident(col)
-      qcol = col.include?(".") ? quote_qualified_ident(col) : "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(col)}"
+      return value_predicate(col, "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(col)}", val) unless col.include?(".")
+      qcol = quote_qualified_ident(col)
+      table, name = col.split(".", 2)
+      other = @model._condition_model(table.to_s)
+      return value_predicate(col, qcol, val) if other.nil?
+      Relation.new(other, false).value_predicate(name.to_s, qcol, val)
+    end
+
+    # `qcol` compared with a value, cast as `@model`'s `col`.
+    def value_predicate(col, qcol, val)
       # A coded column's value, or each of an Array's (an `IN` list), is what the coder dumps, as Rails' serialized type
       # casts it for the database.
-      coded = own_column_name(col)
-      return coded_predicate(coded, qcol, val) if coded_column?(coded) && !val.is_a?(Relation)
+      own = own_column_name(col)
+      return coded_predicate(own, qcol, val) if coded_column?(own) && !val.is_a?(Relation)
       if val.is_a?(Relation)
         # A relation value is Rails' subquery form —
         # `where(story_id: Tagging.where(...).select(:story_id))` →
@@ -4415,7 +4668,7 @@ module ActiveRecord
         # its primary key here, not every column.
         "#{qcol} IN (#{val.to_subquery_sql})"
       elsif val.is_a?(Array)
-        enum_column?(col) ? enum_list_predicate(col, qcol, val) : list_predicate(col, qcol, val)
+        enum_column?(own) ? enum_list_predicate(own, qcol, val) : list_predicate(col, qcol, val)
       elsif val.is_a?(Range)
         range_predicate(qcol, val)
       elsif val.nil?
@@ -4433,17 +4686,17 @@ module ActiveRecord
           return key.nil? ? "#{qcol} IS NULL" : uuid_value_predicate(qcol, key)
         end
         "#{qcol} = #{bind_literal(val._primary_key_value)}"
-      elsif enum_column?(col)
+      elsif enum_column?(own)
         # An enum label held in a variable (the literal ones were cast
         # when the app was lowered): its stored value, and a label no
         # mapping names is nil, which Rails writes as `IS NULL`.
-        stored = @model._enum_where_value(col, val)
+        stored = @model._enum_where_value(own, val)
         stored.nil? ? "#{qcol} IS NULL" : "#{qcol} = #{bind_literal(stored)}"
       else
         return uuid_value_predicate(qcol, val) if uuid_query_column?(col)
         limit = integer_query_limit(col)
         return integer_value_predicate(qcol, val, limit) if limit > 0
-        "#{qcol} = #{bind_literal(column_bound_value(col, val))}"
+        "#{qcol} = #{bind_literal(column_bound_value(own, val))}"
       end
     end
 
@@ -4621,7 +4874,8 @@ module ActiveRecord
     # `mark_null!` from `none` / lasting positive `where` only.
     def list_predicate(col, qcol, val)
       uuid = uuid_query_column?(col)
-      ids = val.map { |x| x.is_a?(Base) ? (uuid ? uuid_record_key(x) : x._primary_key_value) : column_bound_value(col, x) }
+      own = own_column_name(col)
+      ids = val.map { |x| x.is_a?(Base) ? (uuid ? uuid_record_key(x) : x._primary_key_value) : column_bound_value(own, x) }
       limit = integer_query_limit(col)
       if ids.empty?
         "1=0"
@@ -4639,8 +4893,9 @@ module ActiveRecord
     # A hash condition's value as Rails casts it through the column's
     # type: a boolean against an integer column (`is_not_deleted
     # smallint`, `where(is_not_deleted: true)`) is 1 or 0, which
-    # PostgreSQL's integer compares with and its TRUE does not. Every
-    # other value, and a column of another table, binds as given. The
+    # PostgreSQL's integer compares with and its TRUE does not, and what
+    # was sent for a boolean column ("false") is that boolean. Every
+    # other value, and a column of a table no association names, binds as given. The
     # boolean test comes first: `schema_column_types` builds its hash on
     # each call, and every `where(id: ids)` element passes through here.
     # An Integer, the usual value, returns before it: it is never `true`
@@ -4650,6 +4905,7 @@ module ActiveRecord
       return val if val.is_a?(Integer)
       return 1 if val == true && integer_column?(col)
       return 0 if val == false && integer_column?(col)
+      return ActiveSupport.cast_boolean(val) if val.is_a?(String) && boolean_column?(col)
       val
     end
 
@@ -4726,6 +4982,10 @@ module ActiveRecord
       return list_predicate(col, qcol, cast + known) unless known.empty?
       return "#{qcol} IN (NULL)" if cast.empty?
       "(#{qcol} IN (NULL) OR #{list_predicate(col, qcol, cast)})"
+    end
+
+    def boolean_column?(col)
+      !col.include?(".") && @model.schema_column_types[col.to_sym] == :boolean
     end
 
     def integer_column?(col)
@@ -4821,28 +5081,27 @@ module ActiveRecord
     # unbound and read as NULL: every lookup missed and every Ping
     # created a new direct room.
     def substitute_named_binds(sql, binds)
-      out = ""
-      i = 0
-      n = sql.length
-      while i < n
-        ch = sql[i, 1].to_s
-        prev = i > 0 ? sql[i - 1, 1].to_s : ""
-        nxt = sql[i + 1, 1].to_s
-        if ch == ":" && prev != ":" && nxt != ":" && named_bind_start?(nxt)
-          j = i + 1
-          j += 1 while j < n && named_bind_char?(sql[j, 1].to_s)
-          name = sql[i + 1, j - i - 1].to_s
-          key = name.to_sym
-          if binds.key?(key)
-            value = binds[key]
-            # An empty list is NULL, as Rails' `quote_bound_value` writes it (and the positional `bound_list`).
-            out = out + (value.is_a?(Array) ? (value.empty? ? "NULL" : escape_list(value)) : bound_text(value))
-            i = j
-            next
-          end
+      parts = sql.split(":", -1)
+      out = parts[0].to_s
+      index = 1
+      while index < parts.length
+        part = parts[index].to_s
+        stop = 0
+        # The second colon of a `::` has nothing between it and the first.
+        if (index == 1 || !parts[index - 1].to_s.empty?) && named_bind_start?(part[0, 1].to_s)
+          stop = 1
+          stop += 1 while stop < part.length && named_bind_char?(part[stop, 1].to_s)
         end
-        out = out + ch
-        i += 1
+        key = part[0, stop].to_s.to_sym
+        if stop > 0 && binds.key?(key)
+          value = binds[key]
+          # An empty list is NULL, as Rails' `quote_bound_value` writes it (and the positional `bound_list`).
+          out = out + (value.is_a?(Array) ? (value.empty? ? "NULL" : escape_list(value)) : bound_text(value))
+          out = out + part[stop, part.length - stop].to_s
+        else
+          out = out + ":" + part
+        end
+        index += 1
       end
       out
     end
@@ -5162,6 +5421,10 @@ module ActiveRecord
         format_order_hash(p)
       elsif p.is_a?(Arel::Nodes::Node) || p.is_a?(Arel::Attribute)
         p.to_s
+      elsif p.is_a?(Symbol) && from_names_table? && @model.schema_columns.include?(p)
+        # Qualified as the Hash form is (`"comments"."id" ASC`, Rails' own text), so a
+        # join cannot make it ambiguous. A String is kept as written.
+        "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(p.to_s)} ASC"
       else
         order_string(p.to_s)
       end

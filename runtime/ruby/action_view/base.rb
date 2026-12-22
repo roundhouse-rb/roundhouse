@@ -162,4 +162,26 @@ module ActionView
       ActionView::ViewHelpers.html_escape(text.to_s)
     end
   end
+
+  # Rails' `ActionView::PartialIteration`, which ViewComponent's collection hands a component that asks for its iteration.
+  class PartialIteration
+    attr_reader :size, :index
+
+    def initialize(size)
+      @size = size
+      @index = 0
+    end
+
+    def first?
+      @index == 0
+    end
+
+    def last?
+      @index == @size - 1
+    end
+
+    def iterate!
+      @index += 1
+    end
+  end
 end

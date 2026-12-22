@@ -288,7 +288,7 @@ fn collect_unsafe_writes(
 }
 
 fn has_zsuper(expr: &Expr) -> bool {
-    if matches!(&*expr.node, ExprNode::Super { args: None }) {
+    if matches!(&*expr.node, ExprNode::Super { args: None, .. }) {
         return true;
     }
     let mut found = false;

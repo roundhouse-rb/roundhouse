@@ -877,7 +877,13 @@ pub(super) fn source_defines_reader(model: &Model, name: &Symbol) -> bool {
     }) || parent_reader(model, name)
 }
 
-pub(super) fn push_attribute_api_methods(methods: &mut Vec<MethodDef>, model: &Model, runtime_relation: super::RuntimeRelation) {
+pub(super) fn push_attribute_api_methods(
+    methods: &mut Vec<MethodDef>,
+    model: &Model,
+    models: &[Model],
+    runtime_relation: super::RuntimeRelation,
+    table: Option<&crate::schema::Table>,
+) {
     let keeps_nil = runtime_relation == super::RuntimeRelation::Present;
     let bool_ty = || if keeps_nil { nilable_bool() } else { Ty::Bool };
     if is_primary_abstract_class(model) {
@@ -885,7 +891,8 @@ pub(super) fn push_attribute_api_methods(methods: &mut Vec<MethodDef>, model: &M
     }
     let defaults = attribute_api_defaults(&model.body);
     let parents = parent_accessor_attributes(&model.body);
-    for (name, ty_sym) in attribute_api_decls(&model.body) {
+    let decls = attribute_api_decls(&model.body);
+    for (name, ty_sym) in decls.iter().cloned() {
         // An accessor the parent defines itself is the child's by inheritance: not synthesized over it.
         let (parent_has_reader, parent_has_writer) =
             parents.iter().find(|(n, _, _)| *n == name).map(|(_, r, w)| (*r, *w)).unwrap_or((false, false));
@@ -1184,6 +1191,129 @@ pub(super) fn push_attribute_api_methods(methods: &mut Vec<MethodDef>, model: &M
                 kind: AccessorKind::AttributeWriter,
                 is_async: false,
                 mutates_self: true,
+                block_param: None,
+            });
+        }
+    }
+    let declared_names: Vec<Symbol> = model
+        .body
+        .iter()
+        .filter_map(|item| {
+            let ModelBodyItem::Unknown { expr, .. } = item else { return None };
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+                return None;
+            };
+            if method.as_str() != "attribute" {
+                return None;
+            }
+            attribute_api_decl(args).map(|d| d.name.clone())
+        })
+        .collect();
+    if !declared_names.is_empty() && !is_abstract_class(model) {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(t) = table {
+            for col in &t.columns {
+                names.push(col.name.as_str().to_string());
+            }
+        }
+        for name in &declared_names {
+            let s = name.as_str();
+            if !names.iter().any(|existing| existing == s) {
+                names.push(s.to_string());
+            }
+        }
+        let array_lit = || {
+            let elems: Vec<Expr> = names
+                .iter()
+                .map(|n| {
+                    with_ty(
+                        Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: n.clone() } }),
+                        Ty::Str,
+                    )
+                })
+                .collect();
+            with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Array { elements: elems, style: crate::expr::ArrayStyle::Brackets },
+                ),
+                Ty::Array { elem: std::sync::Arc::new(Ty::Str) },
+            )
+        };
+        let array_ty = || Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+        let ancestor_defines_attr_names = |recv: MethodReceiver| -> bool {
+            let mut visited = crate::det::HashSet::default();
+            let mut cur = model.parent.as_ref();
+            while let Some(parent_id) = cur {
+                if !visited.insert(parent_id.0.as_str()) {
+                    break;
+                }
+                let Some(parent_model) = models.iter().find(|m| {
+                    m.name.0.as_str().trim_start_matches("::") == parent_id.0.as_str().trim_start_matches("::")
+                }) else {
+                    break;
+                };
+                if parent_model.body.iter().any(|item| {
+                    matches!(item, ModelBodyItem::Method { method, .. }
+                        if method.receiver == recv && method.name.as_str() == "attribute_names")
+                }) {
+                    return true;
+                }
+                cur = parent_model.parent.as_ref();
+            }
+            false
+        };
+        let defines_class_attr_names = methods
+            .iter()
+            .any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "attribute_names")
+            || model.body.iter().any(|item| {
+                matches!(item, ModelBodyItem::Method { method, .. }
+                    if method.receiver == MethodReceiver::Class && method.name.as_str() == "attribute_names")
+            })
+            || ancestor_defines_attr_names(MethodReceiver::Class);
+        if !defines_class_attr_names {
+            methods.push(MethodDef {
+                visibility: crate::dialect::MethodVisibility::Public,
+                unsupported_formals: None,
+                has_anonymous_block: false,
+                name_span: Span::synthetic(),
+                name: Symbol::from("attribute_names"),
+                receiver: MethodReceiver::Class,
+                params: Vec::new(),
+                body: array_lit(),
+                signature: Some(super::fn_sig(vec![], array_ty())),
+                effects: EffectSet::default(),
+                enclosing_class: Some(model.name.0.clone()),
+                kind: AccessorKind::Method,
+                is_async: false,
+                mutates_self: false,
+                block_param: None,
+            });
+        }
+        let defines_inst_attr_names = methods
+            .iter()
+            .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attribute_names")
+            || model.body.iter().any(|item| {
+                matches!(item, ModelBodyItem::Method { method, .. }
+                    if method.receiver == MethodReceiver::Instance && method.name.as_str() == "attribute_names")
+            })
+            || ancestor_defines_attr_names(MethodReceiver::Instance);
+        if table.is_none() && !defines_inst_attr_names {
+            methods.push(MethodDef {
+                visibility: crate::dialect::MethodVisibility::Public,
+                unsupported_formals: None,
+                has_anonymous_block: false,
+                name_span: Span::synthetic(),
+                name: Symbol::from("attribute_names"),
+                receiver: MethodReceiver::Instance,
+                params: Vec::new(),
+                body: array_lit(),
+                signature: Some(super::fn_sig(vec![], array_ty())),
+                effects: EffectSet::default(),
+                enclosing_class: Some(model.name.0.clone()),
+                kind: AccessorKind::Method,
+                is_async: false,
+                mutates_self: false,
                 block_param: None,
             });
         }
@@ -1884,6 +2014,315 @@ fn push_belongs_to_touches(methods: &mut Vec<MethodDef>, model: &Model) {
     }
 }
 
+/// `belongs_to :board, counter_cache: true` (or `:custom_count`) → updates the
+/// parent table's counter column on `after_create`, `after_destroy`, and
+/// `after_update` (when the foreign key changed) via `Target.update_counters`.
+fn push_belongs_to_counter_caches(
+    methods: &mut Vec<MethodDef>,
+    model: &Model,
+    runtime_relation: super::RuntimeRelation,
+) {
+    if runtime_relation != super::RuntimeRelation::Present {
+        return;
+    }
+    for (idx, assoc) in model.associations().enumerate() {
+        let crate::dialect::Association::BelongsTo {
+            name,
+            target,
+            foreign_key,
+            foreign_type,
+            polymorphic,
+            polymorphic_targets,
+            primary_key,
+            counter_cache: Some(cc),
+            ..
+        } = assoc
+        else {
+            continue;
+        };
+        if *polymorphic && polymorphic_targets.is_empty() {
+            continue;
+        }
+        let span = Span::synthetic();
+        let counter_col = match cc {
+            crate::dialect::CounterCache::Default => {
+                Symbol::from(format!("{}_count", crate::naming::rails_table_name(model.name.0.as_str())))
+            }
+            crate::dialect::CounterCache::Column(col) => col.clone(),
+        };
+        let target_const = |cid: &crate::ident::ClassId| {
+            let path: Vec<Symbol> = cid
+                .0
+                .as_str()
+                .trim_start_matches("::")
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .map(Symbol::from)
+                .collect();
+            Expr::new(span, ExprNode::Const { path })
+        };
+        let target_update_call = |cid: &crate::ident::ClassId, id_var: Expr, delta: i64| {
+            if let Some(pk) = primary_key {
+                let where_hash = Expr::new(
+                    span,
+                    ExprNode::Hash {
+                        entries: vec![(
+                            Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: pk.clone() } }),
+                            id_var,
+                        )],
+                        kwargs: false,
+                    },
+                );
+                let rel = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        // Not `Target.where`: its default scope would leave out the parent it hides, which Rails still counts.
+                        recv: Some(Expr::new(
+                            span,
+                            ExprNode::Send {
+                                recv: Some(target_const(cid)),
+                                method: Symbol::from("unscoped"),
+                                args: Vec::new(),
+                                block: None,
+                                parenthesized: false,
+                            },
+                        )),
+                        method: Symbol::from("where"),
+                        args: vec![where_hash],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                let column = format!("\"{}\"", counter_col.as_str().replace('"', "\"\""));
+                let sign = if delta >= 0 { '+' } else { '-' };
+                let sql_expr = format!("{column} = COALESCE({column}, 0) {sign} {}", delta.abs());
+                Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(rel),
+                        method: Symbol::from("update_all"),
+                        args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Str { value: sql_expr } })],
+                        block: None,
+                        parenthesized: true,
+                    },
+                )
+            } else {
+                let counters_hash = Expr::new(
+                    span,
+                    ExprNode::Hash {
+                        entries: vec![(
+                            Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: counter_col.clone() } }),
+                            Expr::new(span, ExprNode::Lit { value: Literal::Int { value: delta } }),
+                        )],
+                        kwargs: false,
+                    },
+                );
+                Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(target_const(cid)),
+                        method: Symbol::from("update_counters"),
+                        args: vec![id_var, counters_hash],
+                        block: None,
+                        parenthesized: true,
+                    },
+                )
+            }
+        };
+        let non_blank_id_cond = |tmp_var: &dyn Fn() -> Expr| {
+            let not_nil = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(tmp_var()),
+                            method: Symbol::from("nil?"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )),
+                    method: Symbol::from("!"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let not_zero = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(tmp_var()),
+                    method: Symbol::from("!="),
+                    args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Int { value: 0 } })],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            Expr::new(
+                span,
+                ExprNode::BoolOp {
+                    op: crate::expr::BoolOpKind::And,
+                    surface: crate::expr::BoolOpSurface::Symbol,
+                    left: not_nil,
+                    right: not_zero,
+                },
+            )
+        };
+        let fk_ivar = || Expr::new(span, ExprNode::Ivar { name: foreign_key.clone() });
+        let saved_change_call = |col: &Symbol| {
+            Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: None,
+                    method: Symbol::from("saved_change_to_attribute?"),
+                    args: vec![Expr::new(
+                        span,
+                        ExprNode::Lit { value: Literal::Str { value: col.as_str().to_string() } },
+                    )],
+                    block: None,
+                    parenthesized: true,
+                },
+            )
+        };
+        let prev_attr_call = |col: &Symbol| {
+            Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: None,
+                    method: Symbol::from("attribute_previously_was"),
+                    args: vec![Expr::new(
+                        span,
+                        ExprNode::Lit { value: Literal::Str { value: col.as_str().to_string() } },
+                    )],
+                    block: None,
+                    parenthesized: true,
+                },
+            )
+        };
+
+        if *polymorphic {
+            let type_col = foreign_type
+                .clone()
+                .unwrap_or_else(|| Symbol::from(format!("{}_type", name.as_str())));
+            let type_ivar = || Expr::new(span, ExprNode::Ivar { name: type_col.clone() });
+            let poly_delta_call = |type_expr: Expr, id_expr: Expr, delta: i64, tag: &str| {
+                let id_tmp = Symbol::from(format!("__cc_id_{idx}_{tag}"));
+                let type_tmp = Symbol::from(format!("__cc_type_{idx}_{tag}"));
+                let id_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: id_tmp.clone() });
+                let type_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: type_tmp.clone() });
+                let bind_id = Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: id_tmp.clone() },
+                        value: id_expr,
+                    },
+                );
+                let bind_type = Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: type_tmp.clone() },
+                        value: type_expr,
+                    },
+                );
+                let mut dispatch = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+                for t in polymorphic_targets.iter().rev() {
+                    let eq = Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(type_var()),
+                            method: Symbol::from("=="),
+                            args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Str { value: t.0.as_str().to_string() } })],
+                            block: None,
+                            parenthesized: false,
+                        },
+                    );
+                    dispatch = Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond: eq,
+                            then_branch: target_update_call(t, id_var(), delta),
+                            else_branch: dispatch,
+                        },
+                    );
+                }
+                seq(vec![
+                    bind_id,
+                    bind_type,
+                    Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond: non_blank_id_cond(&id_var),
+                            then_branch: dispatch,
+                            else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                        },
+                    ),
+                ])
+            };
+            fold_into_or_push(methods, model, "after_create", poly_delta_call(type_ivar(), fk_ivar(), 1, "c"));
+            fold_into_or_push(methods, model, "after_destroy", poly_delta_call(type_ivar(), fk_ivar(), -1, "d"));
+            let changed = Expr::new(
+                span,
+                ExprNode::BoolOp {
+                    op: crate::expr::BoolOpKind::Or,
+                    surface: crate::expr::BoolOpSurface::Symbol,
+                    left: saved_change_call(foreign_key),
+                    right: saved_change_call(&type_col),
+                },
+            );
+            let update_body = Expr::new(
+                span,
+                ExprNode::If {
+                    cond: changed,
+                    then_branch: seq(vec![
+                        poly_delta_call(prev_attr_call(&type_col), prev_attr_call(foreign_key), -1, "u_old"),
+                        poly_delta_call(type_ivar(), fk_ivar(), 1, "u_new"),
+                    ]),
+                    else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                },
+            );
+            fold_into_or_push(methods, model, "after_update", update_body);
+        } else {
+            let delta_call = |id_expr: Expr, delta: i64, tag: &str| {
+                let tmp = Symbol::from(format!("__cc_id_{idx}_{tag}"));
+                let tmp_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp.clone() });
+                let bind = Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: tmp.clone() },
+                        value: id_expr,
+                    },
+                );
+                seq(vec![
+                    bind,
+                    Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond: non_blank_id_cond(&tmp_var),
+                            then_branch: target_update_call(target, tmp_var(), delta),
+                            else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                        },
+                    ),
+                ])
+            };
+            fold_into_or_push(methods, model, "after_create", delta_call(fk_ivar(), 1, "c"));
+            fold_into_or_push(methods, model, "after_destroy", delta_call(fk_ivar(), -1, "d"));
+            let update_body = Expr::new(
+                span,
+                ExprNode::If {
+                    cond: saved_change_call(foreign_key),
+                    then_branch: seq(vec![
+                        delta_call(prev_attr_call(foreign_key), -1, "u_old"),
+                        delta_call(fk_ivar(), 1, "u_new"),
+                    ]),
+                    else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                },
+            );
+            fold_into_or_push(methods, model, "after_update", update_body);
+        }
+    }
+}
+
 /// Lifecycle hook names that appear as block-form Unknown items. Names
 /// not in this set fall through to plain Unknown (they're future
 /// lowerer or emit work). Includes the `_commit` variants Rails sugar
@@ -1923,6 +2362,7 @@ pub(super) fn push_callback_methods(
     methods: &mut Vec<MethodDef>,
     model: &Model,
     stems: &crate::lower::view_to_library::PartialStems,
+    runtime_relation: super::RuntimeRelation,
 ) {
     // AHEAD of the declared callbacks: Rails registers the
     // `belongs_to … default:` callback when the association is
@@ -1931,6 +2371,7 @@ pub(super) fn push_callback_methods(
     // the default already applied, which is the order that matters.
     push_belongs_to_defaults(methods, model);
     push_belongs_to_touches(methods, model);
+    push_belongs_to_counter_caches(methods, model, runtime_relation);
     for item in &model.body {
         match item {
             ModelBodyItem::Callback { callback, .. } => {
@@ -2115,7 +2556,7 @@ pub(crate) fn model_chain_defines_hook(models: &[Model], class: &crate::ident::C
         let mut methods: Vec<MethodDef> = Vec::new();
         super::push_broadcasts_methods(&mut methods, model, &Default::default());
         crate::lower::secure_token::push_secure_token_methods(&mut methods, model);
-        push_callback_methods(&mut methods, model, &Default::default());
+        push_callback_methods(&mut methods, model, &Default::default(), super::RuntimeRelation::Present);
         if methods.iter().chain(model.methods()).any(|m| m.name.as_str() == hook) {
             return true;
         }
@@ -2156,7 +2597,7 @@ pub(super) fn chain_parent_hooks(methods: &mut [MethodDef], reversed: bool, pare
         {
             continue;
         }
-        let call = Expr::new(Span::synthetic(), ExprNode::Super { args: Some(Vec::new()) });
+        let call = Expr::new(Span::synthetic(), ExprNode::Super { args: Some(Vec::new()), block: None });
         let mut stmts = match &*method.body.node {
             ExprNode::Seq { exprs } => exprs.clone(),
             _ => vec![method.body.clone()],

@@ -70,6 +70,7 @@ fn error_tables_class(data: &LabelData) -> crate::dialect::LibraryClass {
         include_statements: Vec::new(),
         methods: vec![table_method("names", &data.names), table_method("overrides", &data.overrides)],
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),

@@ -81,8 +81,9 @@
 
 use super::duration::literal_seconds;
 use super::model_to_library::fn_sig;
+use crate::det::HashMap;
 use crate::dialect::{MethodDef, Model, ModelBodyItem};
-use crate::expr::{Expr, ExprNode, Literal};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::Symbol;
 use crate::span::Span;
 use crate::ty::Ty;
@@ -117,39 +118,76 @@ pub(crate) fn token_for_decls(model: &Model) -> Vec<TokenForDecl> {
 /// `report_unclaimed_unknowns` asks.
 pub(crate) fn claims(model: &Model, span: Span) -> bool {
     model_decls(model).is_some()
-        && (parse_decls(&model.body).iter().any(|d| matches!(d, Ok(decl) if decl.span == span))
-            || superseded(&model.body, span))
+        && (parse_decls(model).iter().any(|d| matches!(d, Ok(decl) if decl.span == span))
+            || superseded(model, span))
+}
+
+fn record_model_const<'a>(item: &'a ModelBodyItem, consts: &mut HashMap<Symbol, &'a Expr>) {
+    let ModelBodyItem::Unknown { expr, .. } = item else { return };
+    let ExprNode::Assign { target: LValue::Const { path }, value } = &*expr.node else { return };
+    if let [name] = path.as_slice() {
+        consts.insert(name.clone(), value);
+    }
+}
+
+/// Resolve a constant defined earlier in the same model body (`COMMENT_FEED_TTL = 1.day`
+/// or `Board::COMMENT_FEED_TTL`) so `expires_in: COMMENT_FEED_TTL` folds to seconds just
+/// like an inline duration literal.
+fn resolve_model_const<'a>(
+    mut expr: &'a Expr,
+    model_segments: &[Symbol],
+    consts: &HashMap<Symbol, &'a Expr>,
+) -> &'a Expr {
+    for _ in 0..8 {
+        let ExprNode::Const { path } = &*expr.node else { break };
+        let name = match path.as_slice() {
+            [name] => Some(name),
+            segs if segs.len() == model_segments.len() + 1 && &segs[..model_segments.len()] == model_segments => {
+                segs.last()
+            }
+            _ => None,
+        };
+        let Some(next) = name.and_then(|n| consts.get(n)).copied() else { break };
+        expr = next;
+    }
+    expr
 }
 
 /// A declaration a later one of the same purpose replaces, as Rails' `token_definitions` keeps only the last.
-fn superseded(body: &[ModelBodyItem], span: Span) -> bool {
-    let purposes: Vec<(Span, &Symbol)> = body
-        .iter()
-        .filter_map(|item| {
-            let ModelBodyItem::Unknown { expr, .. } = item else { return None };
-            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return None };
-            if method.as_str() != "generates_token_for" || args.is_empty() {
-                return None;
+fn superseded(model: &Model, span: Span) -> bool {
+    let model_segments: Vec<Symbol> = model.name.0.as_str().split("::").map(Symbol::from).collect();
+    let mut consts: HashMap<Symbol, &Expr> = HashMap::default();
+    let mut purposes: Vec<(Span, &Symbol)> = Vec::new();
+    for item in &model.body {
+        record_model_const(item, &mut consts);
+        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+        if method.as_str() != "generates_token_for" || args.is_empty() {
+            continue;
+        }
+        // Not one whose arguments compute: Rails evaluates them as the class loads, before the later one
+        // replaces it (`expires_in: ENV.fetch("TTL").to_i` raises there).
+        let literal = args[1..].iter().all(|a| match &*a.node {
+            // Not any key: Rails' `generates_token_for(purpose, expires_in: nil, &block)` raises ArgumentError for
+            // another (`expires_at:`) as the class loads. Any literal duration loads, `0.minutes` among them.
+            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| {
+                let v = resolve_model_const(v, &model_segments, &consts);
+                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "expires_in")
+                    && (matches!(&*v.node, ExprNode::Lit { .. }) || literal_seconds(v).is_some())
+            }),
+            _ => false,
+        });
+        match args.first().map(|a| &*a.node) {
+            Some(ExprNode::Lit { value: Literal::Sym { value } }) if literal => {
+                purposes.push((expr.span, value));
             }
-            // Not one whose arguments compute: Rails evaluates them as the class loads, before the later one
-            // replaces it (`expires_in: ENV.fetch("TTL").to_i` raises there).
-            let literal = args[1..].iter().all(|a| match &*a.node {
-                // Not any key: Rails' `generates_token_for(purpose, expires_in: nil, &block)` raises ArgumentError for
-                // another (`expires_at:`) as the class loads. Any literal duration loads, `0.minutes` among them.
-                ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| {
-                    matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "expires_in")
-                        && (matches!(&*v.node, ExprNode::Lit { .. }) || literal_seconds(v).is_some())
-                }),
-                _ => false,
-            });
-            match args.first().map(|a| &*a.node) {
-                Some(ExprNode::Lit { value: Literal::Sym { value } }) if literal => Some((expr.span, value)),
-                // A later declaration still replaces it, so it stays in the list to be found as one.
-                Some(ExprNode::Lit { value: Literal::Sym { value } }) => Some((Span::synthetic(), value)),
-                _ => None,
+            // A later declaration still replaces it, so it stays in the list to be found as one.
+            Some(ExprNode::Lit { value: Literal::Sym { value } }) => {
+                purposes.push((Span::synthetic(), value));
             }
-        })
-        .collect();
+            _ => {}
+        }
+    }
     purposes
         .iter()
         .position(|(s, _)| *s == span)
@@ -161,7 +199,7 @@ fn superseded(body: &[ModelBodyItem], span: Span) -> bool {
 fn model_decls(model: &Model) -> Option<Vec<TokenForDecl>> {
     key_kind(model)?;
     let mut last: Vec<(Symbol, Option<TokenForDecl>)> = Vec::new();
-    for d in parse_decls(&model.body) {
+    for d in parse_decls(model) {
         let (purpose, decl) = match d {
             Ok(decl) => (decl.purpose.clone(), Some(decl)),
             Err(purpose) => (purpose?, None),
@@ -205,12 +243,15 @@ fn plain_purpose(purpose: &Symbol) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Every `generates_token_for` call in `body`, in source order: the
+/// Every `generates_token_for` call in `model.body`, in source order: the
 /// declaration when this pass can expand it, otherwise the purpose it
 /// names (`None` for a computed one).
-fn parse_decls(body: &[ModelBodyItem]) -> Vec<Result<TokenForDecl, Option<Symbol>>> {
+fn parse_decls(model: &Model) -> Vec<Result<TokenForDecl, Option<Symbol>>> {
+    let model_segments: Vec<Symbol> = model.name.0.as_str().split("::").map(Symbol::from).collect();
+    let mut consts: HashMap<Symbol, &Expr> = HashMap::default();
     let mut out = Vec::new();
-    for item in body {
+    for item in &model.body {
+        record_model_const(item, &mut consts);
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
             continue;
@@ -232,6 +273,7 @@ fn parse_decls(body: &[ModelBodyItem]) -> Vec<Result<TokenForDecl, Option<Symbol
                             ExprNode::Lit { value: Literal::Sym { value: key } }
                                 if key.as_str() == "expires_in" =>
                             {
+                                let v = resolve_model_const(v, &model_segments, &consts);
                                 match literal_seconds(v) {
                                     Some(secs) if secs > 0 => expires_in = secs,
                                     _ => ok = false,

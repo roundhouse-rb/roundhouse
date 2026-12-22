@@ -1535,7 +1535,9 @@ fn template_renders(body: &Expr, dir: &str) -> Vec<(String, Span)> {
             )
         {
             let name = match rp {
-                RenderPartial::Named { partial, .. } | RenderPartial::CollectionNamed { partial, .. } => {
+                RenderPartial::Named { partial, .. }
+                | RenderPartial::NamedSplat { partial, .. }
+                | RenderPartial::CollectionNamed { partial, .. } => {
                     Some(partial_name(partial, dir))
                 }
                 RenderPartial::LayoutBlock { layout, .. } => Some(partial_name(layout, dir)),

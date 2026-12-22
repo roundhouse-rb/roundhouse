@@ -10,6 +10,14 @@
 # bind substitution from compiling. Spinel's String handles are being
 # redesigned; this moves there once they land.
 module Arel
+  class Table
+    # Rails' `Arel::Table#[]` dynamic alias for `attribute(name)` (e.g.
+    # `model.arel_table[col].sum` in blocks where lowering leaves `[]` dynamic).
+    def [](name)
+      attribute(name.to_s)
+    end
+  end
+
   class Attribute
     # A subquery (anything with `to_sql`), or a list of values, which an
     # empty list makes match nothing, as Rails renders it.
@@ -43,6 +51,26 @@ module Arel
 
     def desc
       Nodes::Descending.new(self)
+    end
+
+    def sum
+      Nodes::NamedFunction.new("SUM", [self])
+    end
+
+    def count(distinct = false)
+      Nodes::NamedFunction.new("COUNT", [self], distinct: distinct)
+    end
+
+    def minimum
+      Nodes::NamedFunction.new("MIN", [self])
+    end
+
+    def maximum
+      Nodes::NamedFunction.new("MAX", [self])
+    end
+
+    def average
+      Nodes::NamedFunction.new("AVG", [self])
     end
   end
 
@@ -97,6 +125,33 @@ module Arel
     class Descending < Ordering
       def to_s
         "#{@expr} DESC#{@nulls}"
+      end
+    end
+
+    # SQL aggregate / named function (`attr.sum`, `attr.sum.as("total")`).
+    class NamedFunction < Node
+      attr_reader :name, :expressions, :alias_name
+
+      def initialize(name, expressions, alias_name = nil, distinct: false)
+        @name = name
+        @expressions = expressions
+        @alias_name = alias_name
+        @distinct = distinct
+      end
+
+      def as(alias_name)
+        NamedFunction.new(@name, @expressions, alias_name.to_s, distinct: @distinct)
+      end
+
+      def to_sql
+        args = @expressions.map(&:to_s).join(", ")
+        inner = @distinct ? "DISTINCT #{args}" : args
+        sql = "#{@name}(#{inner})"
+        @alias_name ? "#{sql} AS #{@alias_name}" : sql
+      end
+
+      def to_s
+        to_sql
       end
     end
   end

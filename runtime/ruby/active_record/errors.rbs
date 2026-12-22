@@ -75,6 +75,11 @@ module ActiveRecord
   end
 
   # Raised by `Base.find` when no row matches the given id.
+  module NestedAttributes
+    class TooManyRecords < ActiveRecordError
+    end
+  end
+
   class RecordNotFound < ActiveRecordError
     # `id` is the value passed to `find`: a String from params, an
     # Integer or a Float (the inputs `find` accepts), or an Array for

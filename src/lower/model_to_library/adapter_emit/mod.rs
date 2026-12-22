@@ -1011,6 +1011,7 @@ fn synth_adapter_reload(model: &Model, table: &Table, param: bool) -> MethodDef 
     // the attachment proxies and unsaved attachment assignments.
     let mut clear_assoc = super::associations::clear_loaded_flag_assigns(model);
     clear_assoc.extend(crate::lower::attached::reload_resets(model));
+    clear_assoc.extend(crate::lower::rich_text::reload_resets(model));
 
     // SQL: "SELECT <cols> FROM <table> WHERE id = " + Db.escape_int(@id) + " LIMIT 1"
     let cols_csv: String = table

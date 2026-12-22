@@ -77,6 +77,33 @@ pub fn content_class() -> ClassId {
     ClassId(Symbol::from("ActionText::Content"))
 }
 
+/// Ivar assignments emitted into `_adapter_reload` to clear each
+/// `has_rich_text` attribute's loaded flag and cached `ActionText::RichText`
+/// record, so `record.reload` re-fetches updated rich-text bodies and embeds
+/// from `action_text_rich_texts` instead of returning stale pre-reload state.
+pub(crate) fn reload_resets(model: &Model) -> Vec<Expr> {
+    let mut out = Vec::new();
+    for (_span, attr) in rich_text_attrs(model) {
+        let cache = Symbol::from(format!("__rich_text_{}", attr.as_str()));
+        let loaded = Symbol::from(format!("__rich_text_{}_loaded", attr.as_str()));
+        out.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Ivar { name: loaded },
+                value: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: false } }),
+            },
+        ));
+        out.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Ivar { name: cache },
+                value: nil_lit(),
+            },
+        ));
+    }
+    out
+}
+
 /// Every `has_rich_text :name` in a model body, in declaration order,
 /// paired with the declaration's span.
 ///
@@ -168,6 +195,7 @@ pub fn synthesize_record_model(app: &mut App) {
             polymorphic_targets: Vec::new(),
             default: None,
             touch: None,
+            counter_cache: None,
             foreign_type: None,
             primary_key: None,
             scope: None,

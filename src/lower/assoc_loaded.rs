@@ -65,6 +65,9 @@ pub(crate) fn association_readers_by_model(app: &App) -> HashMap<ClassId, HashSe
                 entry.insert(Symbol::from(format!("markdown_{}", attr.as_str())));
             }
         }
+        for (_, attr) in crate::lower::attached::many_attached_attrs(model) {
+            entry.insert(crate::lower::attached::many_attachments_assoc_name(&attr));
+        }
     }
     out
 }
@@ -93,6 +96,10 @@ pub(crate) fn flat_loaded_by_model(app: &App) -> HashMap<ClassId, HashSet<Symbol
         // `has_one_attached :<attr>` — its `<attr>_attachment_loaded?`.
         for (_, attr) in crate::lower::attached::attached_attrs(model) {
             entry.insert(crate::lower::attached::attachment_assoc_name(&attr));
+        }
+        // `has_many_attached :<attr>` — its `<attr>_attachments_loaded?`.
+        for (_, attr) in crate::lower::attached::many_attached_attrs(model) {
+            entry.insert(crate::lower::attached::many_attachments_assoc_name(&attr));
         }
     }
     out

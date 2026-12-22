@@ -27,12 +27,12 @@ use crate::ident::Symbol;
 use std::collections::BTreeSet;
 use crate::det::HashSet;
 
-pub fn apply_fused_independent_rewrites(app: &mut App) {
+pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_target::BuildTarget) {
     let skip_exclude = super::exclude_predicate::app_defines_exclude(app);
     let skip_in = super::in_predicate::app_defines_in(app);
     let skip_including = super::including::app_defines_including(app);
     let token_generators = super::secure_token::Generators::of(app);
-    let fold = super::errors_full_messages::Fold::of(app);
+    let fold = super::errors_full_messages::Fold::of(app, target == crate::build_target::BuildTarget::Ruby);
 
     let controllers: HashSet<crate::ident::ClassId> = app.controllers.iter().map(|c| c.name.clone()).collect();
     let own_redirect_back = app.controllers.iter().any(|c| c.actions().any(|a| a.name.as_str() == "redirect_back"));

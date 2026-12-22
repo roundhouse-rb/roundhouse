@@ -114,21 +114,210 @@ module ActionView
         # A blank name is no attribute, as in the shared body.
         next if name.empty?
         if v.is_a?(Hash) && name == "class"
-          out << " class=\"" << html_escape(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
+          out << " class=\"" << attr_escape(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
         elsif v.is_a?(Hash)
           v.each do |inner_k, inner_v|
             next if inner_v.nil?
             inner_name = nested_attribute_name(k, inner_k)
             next if inner_name.empty?
-            out << " " << inner_name << "=\"" << html_escape(inner_v.to_s) << "\""
+            out << " " << inner_name << "=\"" << attr_escape(inner_v.to_s) << "\""
           end
         elsif boolean_attr?(name)
           out << " " << name << "=\"" << name << "\"" unless v == false
         else
-          out << " " << name << "=\"" << html_escape(attr_value_text(name, v)) << "\""
+          out << " " << name << "=\"" << attr_escape(attr_value_text(name, v)) << "\""
         end
       end
       out
     end
+
+    # Rails' `tag_options` for a single dynamic attribute: expand nested Hash
+    # values (`data: { fact: "save" }`, `aria: { label: "x" }`, `class: { a: true }`)
+    # through `render_attrs`, honor boolean attributes (`disabled: true/false`),
+    # and coerce array/token values with `attr_value_text`.
+    def self.tag_attr(key, value)
+      return "" if value.nil?
+      return render_attrs({ key => value }) if value.is_a?(Hash)
+      name = attribute_name(key)
+      return "" if name.empty?
+      if boolean_attr?(name)
+        value == false ? "" : " #{name}=\"#{name}\""
+      else
+        " #{name}=\"#{html_escape(attr_value_text(name, value))}\""
+      end
+    end
+
+    # Rails' `text_area_tag`: omit default `:name`/`:id` when `opts` supplies
+    # an explicit override so rendered `<textarea>` elements never carry
+    # duplicate `id=` or `name=` attributes.
+    def self.text_area_tag(name, content = nil, opts = {})
+      name_s = name.to_s
+      head = {}
+      unless opts.is_a?(Hash) && (opts.key?(:name) || opts.key?("name"))
+        head[:name] = name_s
+      end
+      unless opts.is_a?(Hash) && (opts.key?(:id) || opts.key?("id"))
+        head[:id] = sanitize_to_id(name_s)
+      end
+      "<textarea#{render_attrs(head)}#{render_attrs(opts)}>\n#{html_escape(content.to_s)}</textarea>"
+    end
+
+    # Rails' `ActionView::Helpers::TextHelper#highlight`: highlight matching
+    # phrases inside `text` (sanitized by default unless `sanitize: false`).
+    def self.highlight(text, phrases, options = {}, &block)
+      raw_text = text.to_s
+      do_sanitize = options.is_a?(Hash) && options.key?(:sanitize) ? options[:sanitize] : true
+      highlighter = (options.is_a?(Hash) && options[:highlighter]) || '<mark>\1</mark>'
+      source = do_sanitize ? sanitize(raw_text).to_s : raw_text
+      list = Array(phrases).compact.reject { |p| p.respond_to?(:empty?) && p.empty? }
+      return SafeString.new(source) if source.empty? || list.empty?
+      union = Regexp.union(list.map { |p| p.is_a?(Regexp) ? p : /#{Regexp.escape(p.to_s)}/i })
+      re = /(#{union})/
+      # Walk HTML tags vs text segments so plain `>` in text is never mistaken
+      # for a tag boundary while markup tags remain untouched.
+      highlighted = source.gsub(/(<[^>]*>)|([^<]+)/) do |seg|
+        if Regexp.last_match(1)
+          seg
+        elsif block
+          seg.gsub(re) { |match| block.call(match).to_s }
+        else
+          seg.gsub(re, highlighter.to_s)
+        end
+      end
+      SafeString.new(highlighted)
+    end
+
+    def self.form_input_tag(ty, name, id, value_attr, opts)
+      out = {}
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          out[k.to_s] = v
+        end
+      end
+      if out.key?("type") && (out["type"].nil? || out["type"] == false)
+        out.delete("type")
+      end
+      maxlength = out["maxlength"]
+      size_attr = (!out.key?("size") && !maxlength.nil? && !maxlength.to_s.empty?) ? %( size="#{html_escape(maxlength.to_s)}") : ""
+      type_attr = out.key?("type") ? "" : %( type="#{html_escape(ty)}")
+      val_part = out.key?("value") ? "" : value_attr
+      name_attr = (out.key?("name") || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<input#{render_attrs(out)}#{size_attr}#{type_attr}#{val_part}#{name_attr}#{id_attr} />"
+    end
+
+    def self.form_text_area_tag(name, id, escaped_body, opts)
+      out = {}
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          out[k.to_s] = v
+        end
+      end
+      body = if out.key?("value")
+        raw_val = out.delete("value")
+        raw_val.nil? ? "" : html_escape(raw_val.to_s)
+      else
+        escaped_body
+      end
+      if out.key?("size")
+        size = out.delete("size")
+        unless size.nil?
+          parts = size.to_s.split("x", 2)
+          out["cols"] = parts[0] unless out.key?("cols")
+          out["rows"] = parts[1] if parts.length > 1 && !out.key?("rows")
+        end
+      end
+      name_attr = (out.key?("name") || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<textarea#{render_attrs(out)}#{name_attr}#{id_attr}>\n#{body}</textarea>"
+    end
+
+    # Block-form `link_to(url, html_options = {}) { ... }` parity on CRuby:
+    # when a block is passed, the first argument is the href and the second
+    # is the html_options hash; the block's result becomes the link body.
+    class << self
+      alias_method :_rh_shared_link_to, :link_to
+    end
+
+    def self.link_to(text_or_href = nil, href_or_opts = nil, opts = EMPTY_HTML_OPTS, &block)
+      if block_given?
+        href = url_for(text_or_href).to_s
+        given = href_or_opts.is_a?(Hash) ? href_or_opts : EMPTY_HTML_OPTS
+        attrs = render_attrs(given)
+        attrs = "#{attrs} href=\"#{attr_escape(href)}\"" unless given.key?(:href) || given.key?("href")
+        body = yield.to_s
+        "<a#{attrs}>#{html_escape(body)}</a>".html_safe
+      else
+        _rh_shared_link_to(text_or_href, href_or_opts, opts)
+      end
+    end
   end
+end
+
+module ActiveSupport
+  if respond_to?(:present_in_zone)
+    class << self
+      alias_method :_rh_shared_present_in_zone, :present_in_zone
+
+      def present_in_zone(t, zone)
+        out = _rh_shared_present_in_zone(t, zone)
+        out.instance_variable_set(:@__rh_time_zone_name, zone.name) unless out.frozen?
+        out
+      end
+    end
+  end
+
+  if const_defined?(:TimeZone)
+    module TimeZoneLocalNameTag
+      def local(*args)
+        out = super
+        out.instance_variable_set(:@__rh_time_zone_name, @name) if out.is_a?(Time) && !out.frozen? && @name
+        out
+      end
+    end
+
+    class TimeZone
+      # Rails' `ActiveSupport::TimeZone#local(year, month = 1, day = 1, hour = 0, min = 0, sec = 0, usec = 0)`:
+      # resolves a civil wall-clock tuple in this zone and tags the resulting
+      # `Time` with `@__rh_time_zone_name` so `t.time_zone` round-trips.
+      def local(year, month = 1, day = 1, hour = 0, min = 0, sec = 0, usec = 0)
+        whole_sec = sec.to_i
+        nsec = (((sec - whole_sec) * 1_000_000_000) + (usec.to_f * 1_000)).round
+        out = ActiveSupport.use_zone(@name) do
+          ActiveSupport.local_time(year, month, day, hour, min, whole_sec, nsec)
+        end
+        out.instance_variable_set(:@__rh_time_zone_name, @name) unless out.frozen?
+        out
+      end unless method_defined?(:local)
+    end
+
+    TimeZone.prepend(TimeZoneLocalNameTag)
+  end
+
+  if const_defined?(:Inflector) && Inflector.respond_to?(:transliterate)
+    module Inflector
+      class << self
+        alias_method :_rh_shared_transliterate, :transliterate
+
+        # Normalize NFD combining marks (e.g. "c\u0327") to NFC ("ç") before
+        # ASCII transliteration so decomposed diacritics map cleanly instead of
+        # leaving "?" placeholders.
+        def transliterate(string, replacement = "?")
+          normalized = string.to_s
+          normalized = normalized.unicode_normalize(:nfc) if normalized.encoding == Encoding::UTF_8 && normalized.valid_encoding?
+          _rh_shared_transliterate(normalized, replacement)
+        end
+      end
+    end
+  end
+end
+
+module I18n
+  def self.localize(object, format: :default, locale: nil)
+    ActionView::ViewHelpers.localize(object, format: format, locale: locale)
+  end unless respond_to?(:localize)
+
+  def self.l(object, format: :default, locale: nil)
+    ActionView::ViewHelpers.localize(object, format: format, locale: locale)
+  end unless respond_to?(:l)
 end

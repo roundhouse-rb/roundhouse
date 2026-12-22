@@ -39,6 +39,8 @@ mod nullable_column_to_s;
 mod find_or_create_block_before_hook;
 #[path = "emit_and_run/eager_load_conditions.rs"]
 mod eager_load_conditions;
+#[path = "emit_and_run/default_scope_preload.rs"]
+mod default_scope_preload;
 #[path = "emit_and_run/eager_load_keyword_table.rs"]
 mod eager_load_keyword_table;
 #[path = "emit_and_run/zeitwerk_eager_gem.rs"]
@@ -86,12 +88,16 @@ mod test_helper_reopens;
 mod collection_select;
 #[path = "emit_and_run/collection_check_boxes.rs"]
 mod collection_check_boxes;
+#[path = "emit_and_run/sibling_module_calls.rs"]
+mod sibling_module_calls;
 #[path = "emit_and_run/scheduled_jobs.rs"]
 mod scheduled_jobs;
 #[path = "emit_and_run/recurring_tasks.rs"]
 mod recurring_tasks;
 #[path = "emit_and_run/inertia_runtime_props.rs"]
 mod inertia_runtime_props;
+#[path = "emit_and_run/grouped_aggregates.rs"]
+mod grouped_aggregates;
 #[path = "emit_and_run/form_builder_fields.rs"]
 mod form_builder_fields;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]
@@ -121,6 +127,14 @@ mod time_tag;
 mod attribute_name_escape;
 #[path = "emit_and_run/multiparameter_params.rs"]
 mod multiparameter_params;
+#[path = "emit_and_run/fields_for_records.rs"]
+mod fields_for_records;
+#[path = "emit_and_run/form_record_lists.rs"]
+mod form_record_lists;
+#[path = "emit_and_run/time_select.rs"]
+mod time_select;
+#[path = "support/time_select_app.rs"]
+mod time_select_app;
 #[path = "support/format_variant_to_param_app.rs"]
 mod format_variant_to_param_app;
 #[path = "emit_and_run/format_variant_to_param.rs"]
@@ -221,6 +235,12 @@ mod job_argument_string_cruby;
 mod sanitize_to_id_cruby;
 #[path = "emit_and_run/attachment_preload_objects.rs"]
 mod attachment_preload_objects;
+#[path = "emit_and_run/hash_ivar_untyped_key.rs"]
+mod hash_ivar_untyped_key;
+#[path = "emit_and_run/has_many_lazy_relation.rs"]
+mod has_many_lazy_relation;
+#[path = "emit_and_run/record_reads_per_row.rs"]
+mod record_reads_per_row;
 #[path = "emit_and_run/sanitize_sql_cruby.rs"]
 mod sanitize_sql_cruby;
 #[path = "emit_and_run/errors_created_on_first_read.rs"]
@@ -269,6 +289,8 @@ mod source_gem_autoload;
 mod source_gem_load_order;
 #[path = "emit_and_run/gem_file_statements.rs"]
 mod gem_file_statements;
+#[path = "emit_and_run/untyped_block_argument.rs"]
+mod untyped_block_argument;
 #[path = "emit_and_run/uncalled_config_writers.rs"]
 mod uncalled_config_writers;
 #[path = "emit_and_run/gem_mailer_reach.rs"]
@@ -357,6 +379,8 @@ mod gem_method_require_contract;
 mod gem_method_require;
 #[path = "support/block_arg_conditional.rs"]
 mod block_arg_conditional_contract;
+#[path = "emit_and_run/unnamed_block_rest.rs"]
+mod unnamed_block_rest;
 #[path = "emit_and_run/block_arg_conditional.rs"]
 mod block_arg_conditional;
 #[path = "emit_and_run/pay_exceptions.rs"]
@@ -397,6 +421,8 @@ mod array_excluding_runs;
 mod integer_query_find_by;
 #[path = "emit_and_run/interpolated_constantize.rs"]
 mod interpolated_constantize;
+#[path = "emit_and_run/multi_constant_calls.rs"]
+mod multi_constant_calls;
 #[path = "support/interpolated_constantize_app.rs"]
 mod interpolated_constantize_app;
 #[path = "support/built_predicate_send_app.rs"]
@@ -429,6 +455,8 @@ mod relation_fork_contract;
 mod relation_fork;
 #[path = "emit_and_run/controller_sibling_classes.rs"]
 mod controller_sibling_classes;
+#[path = "emit_and_run/concern_rescue_from.rs"]
+mod concern_rescue_from;
 #[path = "emit_and_run/i18n_locales.rs"]
 mod i18n_locales;
 #[path = "emit_and_run/i18n_runtime.rs"]
@@ -445,6 +473,10 @@ mod helper_translate;
 mod helper_escape;
 #[path = "emit_and_run/helper_escape_args.rs"]
 mod helper_escape_args;
+#[path = "emit_and_run/helper_name_on_ancestor.rs"]
+mod helper_name_on_ancestor;
+#[path = "emit_and_run/helper_memo_per_request.rs"]
+mod helper_memo_per_request;
 #[path = "emit_and_run/controller_view_assigns.rs"]
 mod controller_view_assigns;
 #[path = "emit_and_run/controller_test_case.rs"]
@@ -509,6 +541,8 @@ mod eager_load_filter_contract;
 mod data_paths;
 #[path = "emit_and_run/bare_permit.rs"]
 mod bare_permit;
+#[path = "emit_and_run/expect_a_value.rs"]
+mod expect_a_value;
 #[path = "emit_and_run/erb_template.rs"]
 mod erb_template;
 #[path = "support/representable_decorator.rs"]
@@ -680,6 +714,8 @@ mod request_optional_port;
 mod request_port;
 #[path = "emit_and_run/action_dispatch_request_put.rs"]
 mod action_dispatch_request_put;
+#[path = "emit_and_run/action_dispatch_request_remote_ip.rs"]
+mod action_dispatch_request_remote_ip;
 #[path = "emit_and_run/action_mailer_smtp.rs"]
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
@@ -740,6 +776,16 @@ mod sti_global_id;
 mod sti_has_many;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
+#[path = "emit_and_run/format_js.rs"]
+mod format_js;
+#[path = "support/format_js_app.rs"]
+mod format_js_app;
+#[path = "emit_and_run/string_in_time_zone.rs"]
+mod string_in_time_zone;
+#[path = "support/string_in_time_zone_app.rs"]
+mod string_in_time_zone_app;
+#[path = "support/job_literal_defaults_app.rs"]
+mod job_literal_defaults_app;
 #[path = "support/sqlite3_batch_transaction.rs"]
 mod sqlite3_batch_transaction_contract;
 #[path = "emit_and_run/sqlite3_batch_transaction.rs"]
@@ -802,12 +848,16 @@ mod validates_options;
 mod validates_uniqueness;
 #[path = "emit_and_run/validates_inclusion_constants.rs"]
 mod validates_inclusion_constants;
+#[path = "emit_and_run/redefined_private_method.rs"]
+mod redefined_private_method;
 #[path = "emit_and_run/uniqueness_default_scoped.rs"]
 mod uniqueness_default_scoped;
 #[path = "emit_and_run/uniqueness_association_attribute.rs"]
 mod uniqueness_association_attribute;
 #[path = "emit_and_run/default_scope_static.rs"]
 mod default_scope_static;
+#[path = "emit_and_run/default_scope_relation.rs"]
+mod default_scope_relation;
 #[path = "emit_and_run/default_scope_dynamic.rs"]
 mod default_scope_dynamic;
 #[path = "emit_and_run/acts_as_tenant.rs"]
@@ -854,8 +904,12 @@ mod respond_to_fold;
 mod attribute_api_boolean_cast;
 #[path = "emit_and_run/hash_fetch_one_arg.rs"]
 mod hash_fetch_one_arg;
+#[path = "emit_and_run/data_factory_qualified_constant.rs"]
+mod data_factory_qualified_constant;
 #[path = "emit_and_run/numericality_unknown_option.rs"]
 mod numericality_unknown_option;
+#[path = "emit_and_run/numericality_equal_to_other_than.rs"]
+mod numericality_equal_to_other_than;
 #[path = "emit_and_run/belongs_to_nil_writer.rs"]
 mod belongs_to_nil_writer;
 #[path = "emit_and_run/model_defined_guard.rs"]
@@ -868,6 +922,8 @@ mod validates_constant_splat;
 mod cross_class_constants;
 #[path = "emit_and_run/regex_literal_hash_guard.rs"]
 mod regex_literal_hash_guard;
+#[path = "emit_and_run/stdlib_values.rs"]
+mod stdlib_values;
 #[path = "emit_and_run/numericality_allow_nil_blank.rs"]
 mod numericality_allow_nil_blank;
 #[path = "emit_and_run/stdlib_email_regexp.rs"]
@@ -876,6 +932,18 @@ mod stdlib_email_regexp;
 mod constant_arithmetic_bounds;
 #[path = "emit_and_run/validates_symbol_or_conditions.rs"]
 mod validates_symbol_or_conditions;
+#[path = "emit_and_run/private_helper_escape.rs"]
+mod private_helper_escape;
+#[path = "emit_and_run/data_block_constants.rs"]
+mod data_block_constants;
+#[path = "emit_and_run/has_many_delete_all.rs"]
+mod has_many_delete_all;
+#[path = "emit_and_run/has_many_build_through_local.rs"]
+mod has_many_build_through_local;
+#[path = "emit_and_run/has_many_create_unsaved_owner.rs"]
+mod has_many_create_unsaved_owner;
+#[path = "emit_and_run/form_object_name_targets.rs"]
+mod form_object_name_targets;
 #[path = "emit_and_run/stdlib_uri_make_regexp.rs"]
 mod stdlib_uri_make_regexp;
 #[path = "emit_and_run/kernel_uri.rs"]
@@ -5953,6 +6021,38 @@ fn dry_monads_results_run_lowered() {
     assert!(run.stdout.contains("dry-monads contract passed"));
 }
 
+/// `Dry::Monads::Result#dry_monads_value` reads the `@value` only `Success` and `Failure` assign. Typed `nil` from the
+/// base alone, its Spinel seed answered nil for every result, and `Success(1) == Success(1)` was false.
+#[test]
+fn a_result_reader_of_its_subclasses_ivar_is_left_untyped_in_the_sidecar() {
+    let (emitted, errors) = dry_monads::overlay().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let rbs = std::fs::read_to_string(emitted.join("app/models/dry/monads/result.rbs")).unwrap();
+    assert!(rbs.contains("def dry_monads_value: () -> untyped"), "{rbs}");
+}
+
+/// dry-struct's `Shop::Delivery::To.dry_struct_keys(attributes)` answers its parameter. Typed `nil` because no call
+/// analysis saw passed a value, its Spinel seed answered nil, and `To.new(to:)` read `key?` on nil.
+#[test]
+fn a_struct_key_reader_answering_its_parameter_is_left_untyped_in_the_sidecar() {
+    let (emitted, errors) = dry_struct::overlay().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let rbs = std::fs::read_to_string(emitted.join("app/models/shop/delivery.rbs")).unwrap();
+    let to = rbs.split("class To").nth(1).expect("class To");
+    assert!(to.contains("def self.dry_struct_keys: (untyped attributes) -> untyped"), "{rbs}");
+}
+
+/// dry-schema's `json_date(value)` answers its parameter where it is no String or fails to parse, and `params_date`
+/// answers `json_date(value)`. Typed `Date?`, their seeds handed a String back as a Date on Spinel.
+#[test]
+fn a_date_coercion_answering_its_parameter_is_left_untyped_in_the_sidecar() {
+    let (emitted, errors) = dry_validation::overlay().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let rbs = std::fs::read_to_string(emitted.join("app/models/dry/schema/lowered.rbs")).unwrap();
+    assert!(rbs.contains("def self.json_date: (untyped value) -> untyped"), "{rbs}");
+    assert!(rbs.contains("def self.params_date: (untyped value) -> untyped"), "{rbs}");
+}
+
 /// What dry-monads lowering leaves as it was, ledgered: a monad it does
 /// not model that the app builds (`Some(1)`), a called form it does not
 /// read, and a do-notation method that takes a block (called with one,
@@ -10649,7 +10749,7 @@ raise "tail in relation order: #{titles.inspect}" unless titles == ["tail-d", "t
 raise "last_n poisoned the chain: #{rel.to_sql}" unless rel.to_sql == prior
 sql = seen.find { |s| s.include?(%(FROM "articles")) && s.include?("LIMIT") }
 raise "last_n did not LIMIT in SQL: #{seen.inspect}" if sql.nil?
-raise "reversed order missing: #{sql}" unless sql.upcase.include?("TITLE DESC")
+raise "reversed order missing: #{sql}" unless sql.include?(%("articles"."title" DESC))
 raise "LIMIT 2 missing: #{sql}" unless sql.include?("LIMIT 2")
 raise "count poisoned" unless rel.count == 5
 
@@ -14013,6 +14113,15 @@ end
     [path.camelize, path.classify, path.dasherize, name.deconstantize, name.foreign_key].join("|")
   end
 
+  def self.first_letters
+    word = "gEAR box"
+    [word.upcase_first, word.capitalize, "GEAR".downcase_first, "".upcase_first, "élan".upcase_first, nullable_path(true).upcase_first].join("|")
+  end
+
+  def self.nil_upcase_first
+    nullable_path(false).upcase_first
+  end
+
   def self.nil_camelize
     nullable_path(false).camelize
   end
@@ -14047,6 +14156,8 @@ end
 const ISSUE_INFLECTIONS: &str = "GearBox GearBoxes gear_box Gear boxes gear-boxes";
 const NAMESPACED_INFLECTIONS: &str =
     "Admin::GearBoxes|Admin::GearBox|GearBox|Gear Boxes|admin/gear-boxes|Admin|gear_box_id|api_key_id";
+/// `upcase_first` leaves the rest of the word alone, where `capitalize` lowers it.
+const FIRST_LETTERS: &str = "GEAR box|Gear box|gEAR||Élan|Admin/gear_boxes";
 /// A `String | nil` receiver: the String arm answers, nil raises as in Rails.
 const NULLABLE_INFLECTIONS: &str = "Admin::GearBoxes|Admin::GearBox|admin/gear-boxes|Admin|gear_box_id";
 
@@ -14065,6 +14176,8 @@ class WidgetsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "{ISSUE_INFLECTIONS}", Article.issue_inflections
     assert_equal "{NAMESPACED_INFLECTIONS}", Article.namespaced_inflections
     assert_equal "{NULLABLE_INFLECTIONS}", Article.nullable_inflections
+    assert_equal "{FIRST_LETTERS}", Article.first_letters
+    assert_equal "undefined method 'upcase_first' for nil", assert_raises(NoMethodError) {{ Article.nil_upcase_first }}.message
     assert_equal "undefined method 'camelize' for nil", assert_raises(NoMethodError) {{ Article.nil_camelize }}.message
     assert_equal "undefined method 'classify' for nil", assert_raises(NoMethodError) {{ Article.nil_classify }}.message
     assert_equal "undefined method 'dasherize' for nil", assert_raises(NoMethodError) {{ Article.nil_dasherize }}.message
@@ -14087,6 +14200,7 @@ fn string_inflections_with_an_inflector_body_run_on_spinel() {
     let run = string_inflections_app().run_spinel(&format!(
         r#"raise "issue: " + Article.issue_inflections unless Article.issue_inflections == "{ISSUE_INFLECTIONS}"
 raise "namespaced: " + Article.namespaced_inflections unless Article.namespaced_inflections == "{NAMESPACED_INFLECTIONS}"
+raise "first letters: " + Article.first_letters unless Article.first_letters == "{FIRST_LETTERS}"
 raise "nullable: " + Article.nullable_inflections unless Article.nullable_inflections == "{NULLABLE_INFLECTIONS}"
 def nil_message
   yield
@@ -21615,6 +21729,10 @@ mod class_macros;
 mod class_macro_locals;
 #[path = "emit_and_run/accessor_override.rs"]
 mod accessor_override;
+#[path = "emit_and_run/counter_cache_updates.rs"]
+mod counter_cache_updates;
+#[path = "emit_and_run/own_presence_method.rs"]
+mod own_presence_method;
 #[path = "emit_and_run/reset_counters.rs"]
 mod reset_counters;
 #[path = "emit_and_run/console_only_definitions.rs"]
@@ -21765,6 +21883,15 @@ mod hash_ivar_symbol_keys;
 #[path = "emit_and_run/date_time_package.rs"]
 mod date_time_package;
 
+#[path = "emit_and_run/zone_strptime.rs"]
+mod zone_strptime;
+
+#[path = "emit_and_run/numeric_rationalize.rs"]
+mod numeric_rationalize;
+
+#[path = "emit_and_run/array_rows_pluck.rs"]
+mod array_rows_pluck;
+
 #[path = "emit_and_run/date_error.rs"]
 mod date_error;
 
@@ -21903,6 +22030,8 @@ mod engine_boot_branches;
 mod resource_dynamic_path;
 #[path = "support/enumerable_mixin.rs"]
 mod enumerable_mixin_contract;
+#[path = "emit_and_run/core_collection_methods.rs"]
+mod core_collection_methods;
 #[path = "emit_and_run/enumerable_mixin.rs"]
 mod enumerable_mixin;
 #[path = "support/enum_where_runtime_cast.rs"]
@@ -23073,6 +23202,8 @@ mod serializable_resource_as_json;
 mod belongs_to_target;
 #[path = "emit_and_run/has_one_writer.rs"]
 mod has_one_writer;
+#[path = "emit_and_run/has_one_attribute.rs"]
+mod has_one_attribute;
 #[path = "emit_and_run/has_one_validate.rs"]
 mod has_one_validate;
 #[path = "emit_and_run/has_many_target.rs"]
@@ -23083,6 +23214,8 @@ mod has_many_writer;
 mod association_scopes;
 #[path = "emit_and_run/association_relation_calls.rs"]
 mod association_relation_calls;
+#[path = "emit_and_run/has_many_cardinality.rs"]
+mod has_many_cardinality;
 #[path = "emit_and_run/concern_association_includers.rs"]
 mod concern_association_includers;
 #[path = "emit_and_run/concern_super_includers.rs"]
@@ -23195,8 +23328,12 @@ mod response_header_alias;
 mod assert_select_equality;
 #[path = "emit_and_run/request_headers_merge.rs"]
 mod request_headers_merge;
+#[path = "emit_and_run/refusal_through_parent.rs"]
+mod refusal_through_parent;
 #[path = "emit_and_run/prepend_around_action.rs"]
 mod prepend_around_action;
+#[path = "emit_and_run/around_action_order.rs"]
+mod around_action_order;
 #[path = "emit_and_run/url_for_controller_index.rs"]
 mod url_for_controller_index;
 #[path = "emit_and_run/redirect_content_type.rs"]
@@ -23304,6 +23441,8 @@ mod through_preload_readonly;
 mod held_has_many_default_scope_key;
 #[path = "emit_and_run/emitted_model_methods.rs"]
 mod emitted_model_methods;
+#[path = "emit_and_run/small_support_gaps.rs"]
+mod small_support_gaps;
 
 #[path = "emit_and_run/association_load_seats_inverse.rs"]
 mod association_load_seats_inverse;
@@ -23375,6 +23514,8 @@ mod pluck_enum_labels;
 mod pluck_sql_string;
 #[path = "emit_and_run/relation_rewhere.rs"]
 mod relation_rewhere;
+#[path = "emit_and_run/unscope_one_where_key.rs"]
+mod unscope_one_where_key;
 #[path = "emit_and_run/result_any_block.rs"]
 mod result_any_block;
 #[path = "emit_and_run/select_arel_attribute_array.rs"]
@@ -23611,6 +23752,10 @@ mod unreachable_partials;
 mod mixed_in_constants;
 #[path = "emit_and_run/struct_predicate_members.rs"]
 mod struct_predicate_members;
+#[path = "emit_and_run/data_superclass.rs"]
+mod data_superclass;
+#[path = "emit_and_run/data_class_shapes.rs"]
+mod data_class_shapes;
 #[path = "emit_and_run/params_compact_blank.rs"]
 mod params_compact_blank;
 #[path = "emit_and_run/computed_partial_render.rs"]
@@ -23627,12 +23772,20 @@ mod yjit_boot;
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]
 mod empty_base_list_override;
+#[path = "emit_and_run/record_instance_methods.rs"]
+mod record_instance_methods;
+#[path = "emit_and_run/subclass_redeclared_association.rs"]
+mod subclass_redeclared_association;
 #[path = "emit_and_run/relation_argument.rs"]
 mod relation_argument;
+#[path = "emit_and_run/relation_beside_a_join.rs"]
+mod relation_beside_a_join;
 #[path = "support/relation_block_select.rs"]
 mod relation_block_select_contract;
 #[path = "emit_and_run/relation_block_select.rs"]
 mod relation_block_select;
+#[path = "emit_and_run/relation_finds_in_a_block.rs"]
+mod relation_finds_in_a_block;
 #[path = "emit_and_run/params_permit_key_args.rs"]
 mod params_permit_key_args;
 #[path = "emit_and_run/params_permit_splat_keys.rs"]
@@ -23921,6 +24074,10 @@ mod route_files_contract;
 mod route_files;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
+#[path = "emit_and_run/marked_for_destruction.rs"]
+mod marked_for_destruction;
+#[path = "emit_and_run/module_self_signature.rs"]
+mod module_self_signature;
 #[path = "emit_and_run/nested_record_form.rs"]
 mod nested_record_form;
 #[path = "support/erb_util_json_escape.rs"]
@@ -24102,3 +24259,88 @@ mod filter_ivar_type_app;
 mod filter_ivar_type;
 #[path = "emit_and_run/ractor_shareable.rs"]
 mod ractor_shareable;
+
+#[path = "support/memoized_reader.rs"]
+mod memoized_reader;
+
+macro_rules! gem_reader {
+    ($name:ident, $variant:expr) => {
+        #[test]
+        fn $name() {
+            memoized_reader::app($variant)
+                .write("test/controllers/gem_probes_controller_test.rb", &memoized_reader::integration_test($variant))
+                .run_test("test/controllers/gem_probes_controller_test.rb")
+                .assert_passes();
+        }
+    };
+}
+
+/// A presenter reader written as the `lulalala_presenter` gem writes it (a superclass's memoized, aliased reader) is a
+/// view context once the app declares it `-> ActionView::Base` in its `sig/` (`view_context` and `h` each), so the link
+/// it builds is written as it is. The memo itself is not read.
+gem_reader!(a_declared_reader_in_a_superclass_is_trusted, memoized_reader::DECLARED);
+/// The same from the real gem, ingested as a source gem next to its own `ActiveDecorator::ViewContext` (whose `current`
+/// is `view_context_stack.last`: the framework's own definition, not an app's).
+gem_reader!(a_source_gems_declared_reader_is_trusted, memoized_reader::SOURCE_GEM);
+/// With no declaration nothing says what the memo holds, so the link is escaped.
+gem_reader!(an_undeclared_memoized_reader_is_not_trusted, memoized_reader::UNDECLARED);
+gem_reader!(an_undeclared_source_gem_reader_is_not_trusted, memoized_reader::SOURCE_GEM_UNDECLARED);
+/// A declaration counts only as `ActionView::Base`.
+gem_reader!(a_reader_declared_as_an_app_class_is_not_trusted, memoized_reader::WRONG_TYPE);
+/// Every definition of the name has to be declared or prove itself: a presenter that defines `h` itself, undeclared,
+/// takes the base's declaration with it.
+gem_reader!(an_undeclared_override_of_a_declared_reader_is_not_trusted, memoized_reader::OVERRIDE_UNDECLARED);
+/// The gem ships its own `sig/lulalala_presenter.rbs`, and the app declares nothing: a source gem's RBS is read as the
+/// app's own is.
+gem_reader!(a_source_gems_shipped_sig_declares_its_reader, memoized_reader::SHIPPED_SIG);
+/// What the app declares wins over what the gem ships.
+gem_reader!(an_apps_sig_wins_over_a_gems_shipped_sig, memoized_reader::SHIPPED_SIG_APP_WINS);
+/// A gem's declaration counts only as `ActionView::Base`, and an undeclared override still fails the name.
+gem_reader!(a_gems_shipped_sig_of_an_app_class_is_not_trusted, memoized_reader::SHIPPED_SIG_WRONG_TYPE);
+gem_reader!(an_undeclared_override_of_a_gems_shipped_reader_is_not_trusted, memoized_reader::SHIPPED_SIG_OVERRIDE);
+/// A `def self.h` declaration is the class's, not the instance `h` the presenter defines: the signature table keys both
+/// by name, and only an instance declaration counts. The app's own `sig/`, and the gem's.
+gem_reader!(a_class_side_declaration_does_not_vouch_for_an_instance_reader, memoized_reader::SINGLETON_DECLARED);
+gem_reader!(a_gems_class_side_declaration_does_not_vouch_for_an_instance_reader, memoized_reader::SHIPPED_SIG_SINGLETON);
+/// A declaration doesn't outrank a body that says otherwise: a typable body wins at dispatch, so the html-safe mark
+/// follows it too. The presenter's own `h` answers an app object, declared `ActionView::Base` or not.
+gem_reader!(a_declaration_the_body_contradicts_is_not_trusted, memoized_reader::DECLARED_CONTRADICTED);
+gem_reader!(a_gems_declaration_the_body_contradicts_is_not_trusted, memoized_reader::SHIPPED_SIG_CONTRADICTED);
+/// The table keeps one type for a name declared on both sides, so a name that is also declared on the class side is no
+/// instance declaration at all, whichever type the table holds. The app's `sig/`, and the gem's.
+gem_reader!(a_name_declared_on_both_sides_is_not_an_instance_declaration, memoized_reader::BOTH_SIDES_DECLARED);
+gem_reader!(a_gems_name_declared_on_both_sides_is_not_an_instance_declaration, memoized_reader::SHIPPED_SIG_BOTH_SIDES);
+/// A gem's shipped sig is a default: an app's own Sorbet `sig` on a reader it redefines outranks it, as the app's
+/// `sig/` and a façade contract do.
+gem_reader!(an_app_sorbet_sig_outranks_a_gems_shipped_sig, memoized_reader::SHIPPED_SIG_APP_SORBET);
+/// The page alone doesn't show it, as a gem's sig never vouches for the app's own `h`: the type kept is the app's.
+#[test]
+fn an_app_sorbet_sig_keeps_its_type_over_a_gems_shipped_sig() {
+    use roundhouse::ident::{ClassId, Symbol};
+    let (_emitted, app, _errors) = memoized_reader::app(memoized_reader::SHIPPED_SIG_APP_SORBET).emit_with_app(roundhouse::project::BuildTarget::Ruby);
+    let h = &app.rbs_signatures[&ClassId(Symbol::from("LulalalaPresenter::Base"))][&Symbol::from("h")];
+    assert!(matches!(h, roundhouse::ty::Ty::Fn(f) if matches!(&*f.ret, roundhouse::ty::Ty::Class { id, .. } if id.0.as_str() == "Linker2")), "{h:?}");
+}
+/// A gem's sig speaks for the methods the gem's own files define: not for an app class it names, nor for the app's `h`
+/// in a gem class the app reopens.
+gem_reader!(a_gems_shipped_sig_does_not_vouch_for_an_app_method, memoized_reader::SHIPPED_SIG_OF_APP_METHOD);
+gem_reader!(a_gems_shipped_sig_does_not_vouch_for_an_app_reopening, memoized_reader::SHIPPED_SIG_REOPENED);
+/// `ActionView::Base` inside `module Vendor` is `Vendor::ActionView::Base` where there is one; `::ActionView::Base` is
+/// the framework's beside it.
+gem_reader!(a_relative_name_the_app_shadows_is_not_the_view_context, memoized_reader::RELATIVE_SHADOWED);
+gem_reader!(a_rooted_name_is_the_view_context_beside_a_shadow, memoized_reader::ROOTED_BESIDE_SHADOW);
+/// `class ::GemPresenter::Base` is that class, whatever module it is written in.
+gem_reader!(an_absolute_owner_is_declared_from_inside_another_module, memoized_reader::ABSOLUTE_OWNER);
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_declared_reader_in_a_superclass_is_trusted_on_spinel() {
+    memoized_reader::app(memoized_reader::DECLARED).run_spinel(&memoized_reader::render_script(memoized_reader::DECLARED)).assert_passes();
+}
+
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_source_gems_shipped_sig_declares_its_reader_on_spinel() {
+    memoized_reader::app(memoized_reader::SHIPPED_SIG).run_spinel(&memoized_reader::render_script(memoized_reader::SHIPPED_SIG)).assert_passes();
+}

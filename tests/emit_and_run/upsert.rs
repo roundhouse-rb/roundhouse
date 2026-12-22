@@ -186,8 +186,8 @@ end
 }
 
 /// The two `insert_all` forms the lowering inlines, which a strict target
-/// therefore does not report: the bare one skips a duplicate, and the
-/// raising one answers the RETURNING columns.
+/// therefore does not report: the bare one skips a duplicate, and both
+/// answer the RETURNING columns of the rows they insert, as Rails does.
 #[test]
 fn inlined_insert_all_forms_run() {
     keystore_app()
@@ -197,8 +197,13 @@ fn inlined_insert_all_forms_run() {
 
 class KeystoreInlinedInsertAllTest < ActiveSupport::TestCase
   test "insert_all skips a duplicate and insert_all! returns ids" do
-    Keystore.insert_all([{ key: "a", value: 1 }, { key: "b", value: 2 }])
-    Keystore.insert_all([{ key: "a", value: 9 }])
+    first = Keystore.insert_all([{ key: "a", value: 1 }, { key: "b", value: 2 }])
+    assert_equal ["id"], first.columns
+    assert_equal Keystore.order(:id).pluck(:id), first.rows.flatten
+    skipped = Keystore.insert_all([{ key: "a", value: 9 }])
+    assert_equal [], skipped.rows
+    assert_equal ["id"], skipped.columns
+    assert_equal [], Keystore.insert_all([]).columns
     assert_equal 2, Keystore.count
     assert_equal 1, Keystore.where(key: "a").pick(:value)
     inserted = Keystore.insert_all!([{ key: "c", value: 3 }], returning: %w[id])
@@ -239,6 +244,28 @@ fn inlined_insert_all_is_supported_on_strict_targets() {
         )
         .emit(roundhouse::project::BuildTarget::Rust);
     assert!(!errors.iter().any(|e| e.contains("insert_all")), "{errors:#?}");
+}
+
+/// A statement `insert_all` whose value nothing reads stays the row loop: no `ActiveRecord::Result` is built, which the
+/// strict targets' runtimes do not carry. A call whose value is read builds it.
+#[test]
+fn a_discarded_insert_all_stays_the_row_loop() {
+    let (emitted, errors) = keystore_app()
+        .edit(
+            "app/models/keystore.rb",
+            "  def self.put(key, value)\n",
+            "  def self.add(key, value)\n    Keystore.insert_all([{key: key, value: value}].map { |row| row.merge(note: key); row })\n    true\n  end\n\n  def self.nested(key, value)\n    Keystore.insert_all(Keystore.insert_all([{key: key, value: value}]).to_a)\n    true\n  end\n\n  def self.added(key, value)\n    Keystore.insert_all([{key: key, value: value}])\n  end\n\n  def self.put(key, value)\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let model = std::fs::read_to_string(emitted.join("app/models/keystore.rb")).expect("emitted model");
+    let add = &model[model.find("def self.add(").expect("add")..model.find("def self.nested(").expect("nested")];
+    // The argument's call is read, so only the outer one stays the loop.
+    let nested = &model[model.find("def self.nested(").expect("nested")..model.find("def self.added(").expect("added")];
+    assert!(nested.contains(".each") && nested.contains("ActiveRecord::Result.inserting"), "{nested}");
+    assert!(add.contains(".each") && !add.contains("ActiveRecord::Result"), "{add}");
+    let added = &model[model.find("def self.added(").expect("added")..];
+    assert!(added.contains("ActiveRecord::Result.inserting"), "{added}");
 }
 
 /// The lowering inlines only a call on a model constant it resolves: a

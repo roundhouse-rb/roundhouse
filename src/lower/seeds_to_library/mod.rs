@@ -172,8 +172,26 @@ fn assoc_create_rewrite(
     // exist (`::SavedSearchClass`). Only a caller that passes the models
     // can tell: `rewrite_assoc_create` (the seeds) passes none and keeps
     // the guess.
-    if declared.is_none() && !models.is_empty() && !models.iter().any(|m| m.name.0.as_str() == parent_class) {
-        return None;
+    if declared.is_none() && !models.is_empty() {
+        let Some(parent_model) = models.iter().find(|m| m.name.0.as_str() == parent_class) else {
+            return None;
+        };
+        let guessed = crate::naming::singularize_camelize(assoc_method.as_str());
+        if !models.iter().any(|m| m.name.0.as_str() == guessed)
+            || parent_model.methods().any(|m| {
+                m.name == *assoc_method && m.receiver == crate::dialect::MethodReceiver::Instance
+            })
+            || parent_model.associations().any(|a| {
+                matches!(
+                    a,
+                    crate::dialect::Association::BelongsTo { name, .. }
+                        | crate::dialect::Association::HasOne { name, .. }
+                        if name == assoc_method
+                )
+            })
+        {
+            return None;
+        }
     }
     let inverse = if owner_objects {
         models.iter().find(|m| m.name.0.as_str() == parent_class).and_then(|owner| {

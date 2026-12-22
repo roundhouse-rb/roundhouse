@@ -450,8 +450,8 @@ puts "OK"
     let content = std::fs::read_to_string(&vh_path)
         .unwrap_or_else(|e| panic!("expected src/view_helpers.ts at {}: {e}", vh_path.display()));
     assert!(
-        content.contains("button_to_param_entry") || content.contains("buttonToParamEntry"),
-        "expected button_to_param_entry in src/view_helpers.ts"
+        content.contains("button_to_param_input") || content.contains("buttonToParamInput"),
+        "expected button_to_param_input in src/view_helpers.ts"
     );
     assert!(
         !content.contains("ActiveSupport.to_param") && !content.contains("ActiveSupport.toParam"),

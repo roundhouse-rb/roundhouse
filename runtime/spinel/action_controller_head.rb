@@ -88,16 +88,17 @@ module ActionController
       @_head_response
     end
 
-    # Render, redirect_to and head share Rails' Integer status pass-through.
+    # Render, redirect_to and head share Rails' Integer status pass-through,
+    # which takes a String's number (`status: params[:code]`) as well.
     # Keep the shared strict-target resolver Symbol-only: those targets do
     # not all represent a Symbol | Integer runtime parameter.
     def resolve_status(status)
-      return status if status.is_a?(Integer)
+      return status.to_i if status.is_a?(Integer) || status.is_a?(String)
       resolve_symbol_status(status)
     end
 
     def head_status_code(status)
-      return status if status.is_a?(Integer)
+      return status.to_i if status.is_a?(Integer) || status.is_a?(String)
       unless STATUS_CODES.key?(status)
         raise ArgumentError, "Invalid HTTP status: #{status}"
       end

@@ -6,6 +6,7 @@
 //! layout, but Steep / TypeProf auto-discover `sig/` by convention —
 //! so this layout costs zero extra config for either consumer.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,45 @@ thread_local! {
     /// How the declaration of the method being rendered spelled its
     /// class names. `type_name` keeps an author's spelling.
     static WRITTEN: RefCell<Option<crate::rbs::Spellings>> = const { RefCell::new(None) };
+    /// The ivars the class being rendered assigns anywhere in its own body.
+    static ASSIGNED_IVARS: RefCell<Option<[std::collections::BTreeSet<String>; 2]>> = const { RefCell::new(None) };
+    /// The class's methods whose return is widened to `untyped` (`widened_returns`).
+    static WIDENED_RETURNS: RefCell<Option<std::collections::BTreeSet<(bool, String)>>> = const { RefCell::new(None) };
+}
+
+/// The ivars the class assigns, `[instance side, class side]`: a class-body `@x = …` sets the class object's.
+fn assigned_ivars(lc: &LibraryClass) -> [std::collections::BTreeSet<String>; 2] {
+    fn walk(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
+        match &*e.node {
+            ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, .. }
+            | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name }, .. } => {
+                out.insert(name.as_str().to_string());
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let crate::expr::LValue::Ivar { name } = t {
+                        out.insert(name.as_str().to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = [std::collections::BTreeSet::new(), std::collections::BTreeSet::new()];
+    for m in &lc.methods {
+        let side = &mut out[(m.receiver == MethodReceiver::Class) as usize];
+        walk(&m.body, side);
+        for p in &m.params {
+            if let Some(default) = &p.default {
+                walk(default, side);
+            }
+        }
+    }
+    for init in &lc.class_ivar_initializers {
+        walk(init, &mut out[1]);
+    }
+    out
 }
 
 /// Sets [`CLASS_SIDE_SIG`] for its scope and restores the previous value
@@ -61,6 +101,70 @@ pub(super) fn emit_library_class_rbs_with_factories(
     let path = sig_path_for(rb_path);
     let content = if lc.is_file_constants() { render_file_constants(lc, classes) } else { render_class(lc, classes, factories) };
     EmittedFile { path, content }
+}
+
+/// `lc` as its sidecar declares it. A parameter that takes a class (`singleton(Article)`) is left untyped where a
+/// module's own method passes its `self`: Spinel compiles that method for the module too, whose `self` it types as an
+/// instance, and refuses the call against the class the including class's copy passes.
+pub(super) fn with_module_self_params_untyped<'a>(
+    lc: &'a LibraryClass,
+    app: &crate::App,
+) -> std::borrow::Cow<'a, LibraryClass> {
+    let takes_class = |m: &MethodDef| {
+        m.receiver == MethodReceiver::Class
+            && matches!(&m.signature, Some(Ty::Fn(f)) if f.params.iter().any(|p| is_class_object(&p.ty)))
+    };
+    // Not a walk of the app for every class: few declare such a parameter.
+    if !lc.methods.iter().any(takes_class) {
+        return std::borrow::Cow::Borrowed(lc);
+    }
+    // The position `self` takes, or none where a splat ahead of it moves it.
+    fn walk(e: &Expr, owner: &crate::ident::ClassId, out: &mut Vec<(crate::ident::Symbol, Option<usize>)>) {
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+            && matches!(&*recv.node, ExprNode::Const { .. })
+            && matches!(&recv.ty, Some(Ty::Class { id, .. }) if id == owner)
+        {
+            let splat = args.iter().position(|a| matches!(&*a.node, ExprNode::Splat { .. })).unwrap_or(args.len());
+            let selves = args.iter().enumerate().filter(|(_, a)| matches!(&*a.node, ExprNode::SelfRef));
+            out.extend(selves.map(|(i, _)| (method.clone(), (i < splat).then_some(i))));
+        }
+        e.node.for_each_child(&mut |c| walk(c, owner, out));
+    }
+    let mut passed = Vec::new();
+    for module in app.library_classes.iter().filter(|m| m.is_module) {
+        for method in module.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
+            walk(&method.body, &lc.name, &mut passed);
+        }
+    }
+    if passed.is_empty() {
+        return std::borrow::Cow::Borrowed(lc);
+    }
+    let mut out = lc.clone();
+    for method in out.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class) {
+        let Some(Ty::Fn(f)) = &method.signature else { continue };
+        let mut f = (**f).clone();
+        let mut params = f.params.to_vec();
+        let rest = params.iter().position(|p| matches!(p.kind, ParamKind::Rest)).unwrap_or(params.len());
+        for (i, param) in params.iter_mut().enumerate() {
+            if is_class_object(&param.ty) && passed.iter().any(|(name, at)| *name == method.name && at.is_none_or(|at| at >= rest || at == i)) {
+                param.ty = Ty::Untyped.into();
+            }
+        }
+        f.params = params.into();
+        method.signature = Some(Ty::Fn(f.into()));
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Nothing but a class at run time. Not a union with an instance (`singleton(A) | B`), which holds the module's self too.
+fn is_class_object(ty: &Ty) -> bool {
+    match ty {
+        Ty::Class { id, args } => id.0.as_str() == "Class" && args.len() == 1,
+        Ty::Union { variants } => {
+            variants.iter().any(is_class_object) && variants.iter().all(|v| matches!(v, Ty::Nil) || is_class_object(v))
+        }
+        _ => false,
+    }
 }
 
 /// A file of constants alone declares no class: each constant at the top
@@ -172,12 +276,16 @@ fn render_class(
         render_data_factory(&mut s, lc, name.as_str(), value, &body_pad, factory);
     }
 
+    let previous = ASSIGNED_IVARS.with(|a| a.replace(Some(assigned_ivars(lc))));
+    let previous_widened = WIDENED_RETURNS.with(|w| w.replace(Some(widened_returns(lc))));
     for (index, m) in lc.methods.iter().enumerate() {
         if lc.data_define().is_some() && lc.methods[index + 1..].iter().any(|later| later.name == m.name && later.receiver == m.receiver) { continue; }
         let line = render_method(m, &segments);
         let visibility = if lc.data_define().is_some() && m.visibility != MethodVisibility::Public { "private " } else { "" };
         writeln!(s, "{body_pad}{visibility}{line}").unwrap();
     }
+    ASSIGNED_IVARS.with(|a| a.replace(previous));
+    WIDENED_RETURNS.with(|w| w.replace(previous_widened));
 
     for i in (0..depth).rev() {
         writeln!(s, "{}end", "  ".repeat(i)).unwrap();
@@ -281,12 +389,192 @@ fn plain_writer(m: &MethodDef) -> bool {
                 && matches!(&*accessor_body(value).node, ExprNode::Var { name, .. } if name == &param.name))
 }
 
+/// A body answering an ivar typed only `nil`: the class itself never assigns it, and a subclass that does
+/// (`Dry::Monads::Result#dry_monads_value` reads the `@value` `Success` sets) would be answered nil by the seed.
+fn reads_unassigned_ivar(m: &MethodDef, ret: &Ty) -> bool {
+    let widened = WIDENED_RETURNS.with(|w| {
+        w.borrow().as_ref().is_some_and(|set| set.contains(&(m.receiver == MethodReceiver::Class, m.name.as_str().to_string())))
+    });
+    if widened && !matches!(ret, Ty::Untyped) {
+        return true;
+    }
+    if !matches!(ret, Ty::Nil) {
+        return false;
+    }
+    match &*accessor_body(&m.body).node {
+        ExprNode::Ivar { name } => ASSIGNED_IVARS.with(|a| a.borrow().as_ref().is_some_and(|sides| {
+            !sides[(m.receiver == MethodReceiver::Class) as usize].contains(name.as_str())
+        })),
+        _ => false,
+    }
+}
+
+/// Whether some exit of `body` answers an expression `hit` accepts: the tail, a `return`, a branch or a rescue's value.
+fn some_exit_answers(body: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
+    fn tail_answers(e: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
+        match &*e.node {
+            ExprNode::Seq { exprs } => exprs.last().is_some_and(|x| tail_answers(x, hit)),
+            ExprNode::If { then_branch, else_branch, .. } => tail_answers(then_branch, hit) || tail_answers(else_branch, hit),
+            ExprNode::Case { arms, .. } => arms.iter().any(|a| tail_answers(&a.body, hit)),
+            ExprNode::BeginRescue { body, rescues, else_branch, .. } => {
+                (else_branch.is_none() && tail_answers(body, hit))
+                    || else_branch.as_ref().is_some_and(|x| tail_answers(x, hit))
+                    || rescues.iter().any(|r| tail_answers(&r.body, hit))
+            }
+            ExprNode::Return { value } => tail_answers(value, hit),
+            ExprNode::RescueModifier { expr, fallback } => tail_answers(expr, hit) || tail_answers(fallback, hit),
+            // `copy = size` answers what it assigns.
+            ExprNode::Assign { target: crate::expr::LValue::Var { .. } | crate::expr::LValue::Ivar { .. }, value } => tail_answers(value, hit),
+            ExprNode::BoolOp { left, right, .. } => tail_answers(left, hit) || tail_answers(right, hit),
+            ExprNode::CaseMatch { arms, else_body, .. } => {
+                arms.iter().any(|a| tail_answers(&a.body, hit)) || else_body.as_ref().is_some_and(|x| tail_answers(x, hit))
+            }
+            _ => hit(e),
+        }
+    }
+    fn returns_answer(e: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
+        if let ExprNode::Return { value } = &*e.node
+            && tail_answers(value, hit)
+        {
+            return true;
+        }
+        // An attached block's `return` leaves the method; a `->` lambda elsewhere answers its own call.
+        if let ExprNode::Send { recv, args, block, .. } = &*e.node {
+            let in_block = block.as_ref().is_some_and(|b| match &*b.node {
+                ExprNode::Lambda { body, .. } => returns_answer(body, hit),
+                _ => returns_answer(b, hit),
+            });
+            return in_block
+                || recv.as_ref().is_some_and(|r| returns_answer(r, hit))
+                || args.iter().any(|a| returns_answer(a, hit));
+        }
+        if matches!(&*e.node, ExprNode::Lambda { .. }) {
+            return false;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found = found || returns_answer(c, hit));
+        found
+    }
+    tail_answers(body, hit) || returns_answer(body, hit)
+}
+
+/// Some exit answers an untyped parameter as it came. Its return is then whatever a caller passes, which no
+/// narrower declaration covers (dry-struct's `To.dry_struct_keys(attributes)` typed nil, dry-schema's
+/// `json_date(value)` typed `Date?`).
+fn answers_an_untyped_parameter(m: &MethodDef) -> bool {
+    // Not by name alone: an RBS-declared positional parameter is named `arg0`; it sits at the same position.
+    let untyped_param = |name: &crate::ident::Symbol| {
+        let Some(index) = m.params.iter().position(|p| p.name == *name) else { return false };
+        let param = &m.params[index];
+        let declared = match &m.signature {
+            Some(Ty::Fn(fn_ty)) => if param.keyword {
+                fn_ty.params.iter().find(|p| p.name == *name)
+            } else {
+                let position = m.params[..index].iter().filter(|p| !p.keyword).count();
+                fn_ty.params.iter().filter(|p| matches!(p.kind, ParamKind::Required | ParamKind::Optional | ParamKind::Rest)).nth(position)
+            }
+            .map(|p| (*p.ty).clone()),
+            _ => None,
+        };
+        // A nil-only parameter is written `untyped` too (`render_typed_params`), and so is one typed only from its
+        // literal default (`with_defaults_covered`).
+        let literal_default_alone = param.default.as_ref().is_some_and(|e| {
+            matches!(&*e.node, ExprNode::Lit { value } if !matches!(value, crate::expr::Literal::Nil))
+                && declared.as_ref().is_some_and(|t| e.ty.as_ref() == Some(t))
+        });
+        literal_default_alone || declared.is_none_or(|t| matches!(t, Ty::Untyped | Ty::Var { .. } | Ty::Nil))
+    };
+    some_exit_answers(&m.body, &|e| matches!(&*e.node, ExprNode::Var { name, .. } if untyped_param(name)))
+}
+
+/// The class's methods whose return is a caller's untyped value, `(class side?, name)`: those answering an untyped
+/// parameter, and those answering a call to one on the same receiver (`params_date(value) = json_date(value)`).
+fn widened_returns(lc: &LibraryClass) -> std::collections::BTreeSet<(bool, String)> {
+    let side = |m: &MethodDef| m.receiver == MethodReceiver::Class;
+    let mut out: std::collections::BTreeSet<(bool, String)> = lc
+        .methods
+        .iter()
+        .filter(|m| answers_an_untyped_parameter(m))
+        .map(|m| (side(m), m.name.as_str().to_string()))
+        .collect();
+    loop {
+        let mut grew = false;
+        for m in &lc.methods {
+            let key = (side(m), m.name.as_str().to_string());
+            if out.contains(&key) {
+                continue;
+            }
+            let calls_widened = |e: &Expr| match &*e.node {
+                ExprNode::Send { recv, method, .. } => {
+                    let own = recv.as_ref().is_none_or(|r| match &*r.node {
+                        ExprNode::SelfRef => true,
+                        ExprNode::Const { path } => side(m) && path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::") == lc.name.0.as_str(),
+                        _ => false,
+                    });
+                    own && out.contains(&(side(m), method.as_str().to_string()))
+                }
+                _ => false,
+            };
+            if some_exit_answers(&m.body, &calls_widened) {
+                out.insert(key);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    out
+}
+
+/// Whether RBS reads `name` bare. Its identifiers are ASCII, Ruby's are not.
+fn is_rbs_ident(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A method name as a declaration spells it: Phlex's `def 🦺` is quoted.
+fn method_name(name: &str) -> Cow<'_, str> {
+    let operator = name.starts_with(|c: char| c.is_ascii_punctuation() && c != '_');
+    if operator || is_rbs_ident(name.strip_suffix(['?', '!', '=']).unwrap_or(name)) {
+        name.into()
+    } else {
+        format!("`{name}`").into()
+    }
+}
+
+/// A record key with its separator. `"aria-sort": T` does not parse, and
+/// `"aria-sort" => T` would be a String key.
+fn record_key(name: &str) -> String {
+    if is_rbs_ident(name.strip_suffix(['?', '!']).unwrap_or(name)) {
+        format!("{name}:")
+    } else {
+        // Not `{:?}`: RBS does not read its `\u{…}`, and reads `\0` with the digits after it.
+        let quoted = name.replace('\\', r"\\").replace('"', r#"\""#).replace('\0', r"\x00");
+        format!(":\"{quoted}\" =>")
+    }
+}
+
+/// Whether a rendered type is the bare name of a class, `A::B` or `::A`.
+fn is_class_name(ty: &str) -> bool {
+    ty.strip_prefix("::")
+        .unwrap_or(ty)
+        .split("::")
+        .all(|seg| is_rbs_ident(seg) && seg.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
+/// A positional parameter's name, which RBS lets a signature leave out.
+fn positional(ty: &str, name: &str) -> String {
+    if is_rbs_ident(name) { format!("{ty} {name}") } else { ty.to_string() }
+}
+
 fn render_attr_reader(m: &MethodDef, enclosing: &[&str]) -> String {
     let ty = match &m.signature {
+        Some(Ty::Fn(fn_ty)) if reads_unassigned_ivar(m, &fn_ty.ret) => "untyped".to_string(),
         Some(Ty::Fn(fn_ty)) => ty_to_rbs_in(&fn_ty.ret, enclosing),
         _ => "untyped".to_string(),
     };
-    format!("attr_reader {}: {}", m.name.as_str(), ty)
+    format!("attr_reader {}: {}", method_name(m.name.as_str()), ty)
 }
 
 fn render_attr_writer(m: &MethodDef, enclosing: &[&str]) -> String {
@@ -298,7 +586,7 @@ fn render_attr_writer(m: &MethodDef, enclosing: &[&str]) -> String {
         _ => "untyped".to_string(),
     };
     let bare = m.name.as_str().trim_end_matches('=');
-    format!("attr_writer {}: {}", bare, ty)
+    format!("attr_writer {}: {}", method_name(bare), ty)
 }
 
 fn render_def(m: &MethodDef, enclosing: &[&str]) -> String {
@@ -313,17 +601,18 @@ fn render_def(m: &MethodDef, enclosing: &[&str]) -> String {
     let sig = match &m.signature {
         Some(Ty::Fn(fn_ty)) if !m.params.iter().any(|p| p.forwarding) => {
             let FnTy { params, block, ret, .. } = &**fn_ty;
-            let params_str = render_typed_params(params, enclosing);
+            let params = with_defaults_covered(params, &m.params);
+            let params_str = render_typed_params(&params, enclosing);
             let block_str = match block.as_deref() {
                 Some(b) => format!(" {{ {} }}", render_block_ty(b, enclosing)),
                 None => String::new(),
             };
-            let ret_str = ty_to_rbs_in(ret, enclosing);
+            let ret_str = if reads_unassigned_ivar(m, ret) { "untyped".to_string() } else { ty_to_rbs_in(ret, enclosing) };
             format!("({}){} -> {}", params_str, block_str, ret_str)
         }
         _ => render_untyped_fallback(m),
     };
-    format!("def {receiver_prefix}{}: {sig}", m.name.as_str())
+    format!("def {receiver_prefix}{}: {sig}", method_name(m.name.as_str()))
 }
 
 fn render_untyped_fallback(m: &MethodDef) -> String {
@@ -340,13 +629,13 @@ fn render_untyped_fallback(m: &MethodDef) -> String {
             if p.forwarding {
                 "*untyped, **untyped".to_string()
             } else if p.keyword && p.rest {
-                format!("**untyped {name}")
+                format!("**{}", positional("untyped", name))
             } else if p.keyword {
                 format!("{optional}{name}: untyped")
             } else if p.rest {
-                format!("*untyped {name}")
+                format!("*{}", positional("untyped", name))
             } else {
-                format!("{optional}untyped {name}")
+                format!("{optional}{}", positional("untyped", name))
             }
         })
         .collect();
@@ -354,6 +643,60 @@ fn render_untyped_fallback(m: &MethodDef) -> String {
         " ?{ (*untyped, **untyped) -> untyped }"
     } else { "" };
     format!("({}){block} -> untyped", parts.join(", "))
+}
+
+/// An optional parameter's declared type widened to `untyped` where it does not cover its own default: view_component's
+/// `render(options = {}, …)` typed `Ui::Button` from its calls, and Spinel refuses the `{}` in that slot.
+fn with_defaults_covered(params: &[Param], defs: &[crate::dialect::Param]) -> Vec<Param> {
+    fn covers(declared: &Ty, default: &Ty) -> bool {
+        let same_kind = |a: &Ty, b: &Ty| {
+            a == b
+                || matches!((a, b), (Ty::Hash { .. }, Ty::Hash { .. }) | (Ty::Array { .. }, Ty::Array { .. }))
+                || matches!((a, b), (Ty::Class { id: x, .. }, Ty::Class { id: y, .. }) if x == y)
+        };
+        match declared {
+            Ty::Untyped | Ty::Var { .. } => true,
+            Ty::Union { variants } => variants.iter().any(|v| same_kind(v, default) || matches!(v, Ty::Untyped)),
+            d => same_kind(d, default),
+        }
+    }
+    let positional: Vec<&crate::dialect::Param> = defs.iter().filter(|d| !d.keyword && !d.rest && !d.forwarding).collect();
+    let mut position = 0;
+    params
+        .iter()
+        .map(|p| {
+            let def = match p.kind {
+                ParamKind::Required | ParamKind::Optional => {
+                    let d = positional.get(position).copied();
+                    position += 1;
+                    d
+                }
+                ParamKind::Keyword { .. } => defs.iter().find(|d| d.keyword && d.name == p.name),
+                _ => None,
+            };
+            let default_ty = def.and_then(|d| d.default.as_ref()).and_then(|e| e.ty.clone());
+            // A type no wider than its literal default says only what the default is, not what callers pass:
+            // view_component's `icon(key, size: "md")` declared `?size: String`, and `icon(…, size: :sm)` handed a Symbol.
+            let from_default_alone = def
+                .and_then(|d| d.default.as_ref())
+                .is_some_and(|e| matches!(&*e.node, ExprNode::Lit { value } if !matches!(value, crate::expr::Literal::Nil)))
+                && default_ty.as_ref() == Some(&*p.ty);
+            if from_default_alone {
+                let mut widened = p.clone();
+                widened.ty = std::sync::Arc::new(Ty::Untyped);
+                return widened;
+            }
+            match default_ty {
+                // Not for a nil default: Spinel keeps nil in an optional parameter's slot, as the lanes have run it.
+                Some(t) if !matches!(t, Ty::Untyped | Ty::Var { .. } | Ty::Nil) && !covers(&p.ty, &t) => {
+                    let mut widened = p.clone();
+                    widened.ty = std::sync::Arc::new(Ty::Untyped);
+                    widened
+                }
+                _ => p.clone(),
+            }
+        })
+        .collect()
 }
 
 fn render_typed_params(params: &[Param], enclosing: &[&str]) -> String {
@@ -377,12 +720,12 @@ fn render_typed_params(params: &[Param], enclosing: &[&str]) -> String {
             ty = "untyped".to_string();
         }
         let part = match p.kind {
-            ParamKind::Required => format!("{ty} {name}"),
-            ParamKind::Optional => format!("?{ty} {name}"),
-            ParamKind::Rest => format!("*{ty} {name}"),
+            ParamKind::Required => positional(&ty, name),
+            ParamKind::Optional => format!("?{}", positional(&ty, name)),
+            ParamKind::Rest => format!("*{}", positional(&ty, name)),
             ParamKind::Keyword { required: true } => format!("{name}: {ty}"),
             ParamKind::Keyword { required: false } => format!("?{name}: {ty}"),
-            ParamKind::KeywordRest => format!("**{ty} {name}"),
+            ParamKind::KeywordRest => format!("**{}", positional(&ty, name)),
             ParamKind::Block => continue,
         };
         parts.push(part);
@@ -485,15 +828,18 @@ fn ty_to_rbs_in(ty: &Ty, enclosing: &[&str]) -> String {
             let inner: Vec<String> = row
                 .fields
                 .iter()
-                .map(|(k, v)| format!("{}: {}", k.as_str(), rbs(v)))
+                .map(|(k, v)| format!("{} {}", record_key(k.as_str()), rbs(v)))
                 .collect();
             format!("{{ {} }}", inner.join(", "))
         }
         Ty::Union { variants } => render_union(variants, enclosing),
         // The class object itself (`class_object_return_ty`), which RBS
-        // spells `singleton(C)`; `Class[C]` is not an RBS type.
+        // spells `singleton(C)`; `Class[C]` is not an RBS type. It takes a
+        // class name only: `singleton(untyped)` and `singleton(Hash[K, V])`
+        // do not parse, and there the class object is a `Class`.
         Ty::Class { id, args } if id.0.as_str() == "Class" && args.len() == 1 => {
-            format!("singleton({})", rbs(&args[0]))
+            let of = rbs(&args[0]);
+            if is_class_name(&of) { format!("singleton({of})") } else { core("Class") }
         }
         // The source ENV protocol has no runtime class; Spinel passes its Hash snapshot.
         Ty::Class { id, args } if id.0.as_str() == "_RoundhouseEnvironment" && args.is_empty() => {
@@ -603,5 +949,55 @@ mod tests {
             Param { name: Symbol::from("opts"), ty: hash.into(), kind: ParamKind::KeywordRest },
         ];
         assert_eq!(render_typed_params(&params, &[]), "Hash[Symbol, String] mapping, **String opts");
+    }
+
+    // #2640: spellings `spinel_rbs_extract` refuses, which stop `spin build`.
+    #[test]
+    fn a_class_object_of_no_known_class_is_a_class() {
+        let class = |name: &str, args: Vec<Ty>| Ty::Class { id: crate::ident::ClassId(Symbol::from(name)), args: args.into() };
+        let object_of = |ty: Ty| ty_to_rbs(&class("Class", vec![ty]));
+        assert_eq!(object_of(Ty::Untyped), "Class");
+        assert_eq!(object_of(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }), "Class");
+        assert_eq!(object_of(Ty::Array { elem: std::sync::Arc::new(Ty::Str) }), "Class");
+        assert_eq!(object_of(class("_RoundhouseEnvironment", vec![])), "Class");
+        assert_eq!(object_of(Ty::Str), "singleton(String)");
+        assert_eq!(object_of(class("Admin::Story", vec![])), "singleton(Admin::Story)");
+        assert_eq!(object_of(class("Story", vec![])), "singleton(Story)");
+    }
+
+    #[test]
+    fn a_record_key_that_is_no_identifier_is_a_quoted_symbol() {
+        let fields = [("class", Ty::Str), ("ok?", Ty::Str), ("aria-sort", Ty::Str), ("é", Ty::Str)]
+            .into_iter()
+            .map(|(k, v)| (Symbol::from(k), v))
+            .collect::<indexmap::IndexMap<_, _>>();
+        assert_eq!(
+            ty_to_rbs(&Ty::Record { row: crate::ty::Row { fields: fields.into(), rest: None } }),
+            r#"{ class: String, ok?: String, :"aria-sort" => String, :"é" => String }"#,
+        );
+    }
+
+    #[test]
+    fn a_quoted_record_key_escapes_only_what_rbs_reads_back() {
+        assert_eq!(record_key("a\01"), r#":"a\x001" =>"#);
+        assert_eq!(record_key("a\u{303}o"), ":\"a\u{303}o\" =>");
+        assert_eq!(record_key(r#"a"b\c"#), r#":"a\"b\\c" =>"#);
+    }
+
+    #[test]
+    fn a_method_name_that_is_no_ascii_identifier_is_quoted() {
+        for bare in ["save", "save!", "ok?", "name=", "_x", "[]=", "==", "!", "<=>", "Integer"] {
+            assert_eq!(method_name(bare), bare);
+        }
+        for quoted in ["🦺", "é?", "aria-x"] {
+            assert_eq!(method_name(quoted), format!("`{quoted}`"));
+        }
+    }
+
+    #[test]
+    fn a_positional_name_rbs_cannot_spell_is_left_out() {
+        let param = |name: &str, kind| Param { name: Symbol::from(name), ty: Ty::Str.into(), kind };
+        let params = [param("título", ParamKind::Required), param("ação", ParamKind::Optional), param("b", ParamKind::Rest)];
+        assert_eq!(render_typed_params(&params, &[]), "String, ?String, *String b");
     }
 }

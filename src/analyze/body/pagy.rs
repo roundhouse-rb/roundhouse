@@ -13,7 +13,7 @@
 //! * optionally one trailing hash holding only `limit:`, a literal
 //!   Integer of at least 1 (a computed limit may be 0, which the gem
 //!   rejects with `Pagy::OptionError` and the app turns into a 404 in a
-//!   `rescue_from` no target replays; a literal cannot reach that), and
+//!   `rescue_from`; a literal cannot reach that), and
 //!   `items:`, which pagy 43 does not read at all (it was renamed
 //!   `limit:`), so the page size stays 20. The runtime ignores it the way
 //!   the gem does, and a warning says so: EngineeredAt's Madmin lists write

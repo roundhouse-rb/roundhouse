@@ -158,6 +158,10 @@ module Rails
       File.read(@base)
     end
 
+    def binread
+      File.binread(@base)
+    end
+
     def exist?
       File.exist?(@base)
     end
@@ -837,6 +841,15 @@ module Rails
     # test harness answers a mapped exception with its status unless "none".
     def config_test_show_exceptions
       "all"
+    end
+
+    # Whether `capture_turbo_stream_broadcasts` with a block returns only
+    # the broadcasts emitted during the block (`turbo-rails >= 2.0.21`)
+    # instead of the cumulative stream log (`turbo-rails <= 2.0.20`).
+    # Ingest overrides this to `true` when `Gemfile.lock` pins
+    # `turbo-rails >= 2.0.21`.
+    def config_turbo_broadcast_delta
+      false
     end
 
     # `config.filter_parameters`: the keys `request.filtered_parameters`

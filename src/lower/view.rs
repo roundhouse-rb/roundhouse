@@ -164,6 +164,9 @@ pub enum ViewHelperKind<'a> {
     Pluralize { count: &'a Expr, word: &'a Expr, plural: Option<&'a Expr> },
     /// `<%= truncate(text [, opts]) %>`.
     Truncate { text: &'a Expr, opts: Option<&'a Expr> },
+    /// `<%= escape_javascript(text) %>` / `j(text)` — Rails' `JS_ESCAPE_MAP`; the result is html-safe only when the
+    /// text was, so ordinary text is HTML-escaped after.
+    EscapeJavascript { text: &'a Expr },
     /// `<%= word_wrap(text [, opts]) %>` — returns ordinary text, so
     /// the lowering must escape the result before appending it.
     WordWrap { text: &'a Expr, opts: Option<&'a Expr> },
@@ -249,6 +252,12 @@ pub enum RenderPartial<'a> {
         /// An explicit `object:`, which Rails binds under the partial's
         /// `as:` name whatever `locals:` holds.
         object: Option<&'a Expr>,
+    },
+    /// `render "lists/more", **more` (or `render "lists/more", a: 1, **more`) —
+    /// a named partial whose locals arrive as a runtime Hash / keyword splat.
+    NamedSplat {
+        partial: &'a str,
+        hash: &'a Expr,
     },
     /// `render partial: "stories/listdetail", collection: stories, as:
     /// :story` — the explicit-kwarg collection form: iterate `collection`,
@@ -450,27 +459,46 @@ pub fn classify_render_partial<'a>(
             _ => None,
         },
         [a, b] => {
+            if let ExprNode::Lit { value: Literal::Str { value: partial } } = &*a.node {
+                match &*b.node {
+                    ExprNode::Hash { entries, .. } => {
+                        // Shorthand locals (`render "comments/comment", :comment =>
+                        // c, :show_story => true`): Rails treats the whole hash as
+                        // locals, so it rides in `locals` for by-name binding —
+                        // record via the singular-of-dir convention, the rest at
+                        // their trailing extra-param positions. Dropping the
+                        // non-first entries lost /comments' show_story and /s's
+                        // show_tree_lines. `arg` stays for emitters that only
+                        // consume the first-entry convention.
+                        let arg = entries.first().map(|(_k, v)| v);
+                        return Some(RenderPartial::Named {
+                            partial: partial.as_str(),
+                            arg,
+                            locals: Some(entries),
+                            object: None,
+                        });
+                    }
+                    ExprNode::KeywordSplat { value } => {
+                        return Some(RenderPartial::NamedSplat {
+                            partial: partial.as_str(),
+                            hash: value,
+                        });
+                    }
+                    _ if (b.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0)
+                        || matches!(&*b.node, ExprNode::Send { method, .. } if method.as_str() == "merge") =>
+                    {
+                        return Some(RenderPartial::NamedSplat {
+                            partial: partial.as_str(),
+                            hash: b,
+                        });
+                    }
+                    _ => return None,
+                }
+            }
             let ExprNode::Hash { entries, .. } = &*b.node else {
                 return None;
             };
-            let ExprNode::Lit { value: Literal::Str { value: partial } } = &*a.node else {
-                return classify_object_render_locals(a, entries, is_local, is_options_ivar);
-            };
-            // Shorthand locals (`render "comments/comment", :comment =>
-            // c, :show_story => true`): Rails treats the whole hash as
-            // locals, so it rides in `locals` for by-name binding —
-            // record via the singular-of-dir convention, the rest at
-            // their trailing extra-param positions. Dropping the
-            // non-first entries lost /comments' show_story and /s's
-            // show_tree_lines. `arg` stays for emitters that only
-            // consume the first-entry convention.
-            let arg = entries.first().map(|(_k, v)| v);
-            Some(RenderPartial::Named {
-                partial: partial.as_str(),
-                arg,
-                locals: Some(entries),
-                object: None,
-            })
+            classify_object_render_locals(a, entries, is_local, is_options_ivar)
         }
         _ => None,
     }
@@ -937,6 +965,7 @@ pub fn classify_view_helper<'a>(
                 plural: extract_pluralize_plural_arg(&args[2]),
             })
         }
+        ("escape_javascript" | "j", 1) => Some(ViewHelperKind::EscapeJavascript { text: &args[0] }),
         ("truncate", 1) => Some(ViewHelperKind::Truncate {
             text: &args[0],
             opts: None,
@@ -1092,6 +1121,9 @@ pub enum FormBuilderMethod {
     /// is formatted; the calls whose value the lowering can't format are
     /// refused at analyze (`unlowered_form_builder_calls`).
     DatetimeLocalField,
+    /// `time_select`: `Tags::TimeSelect`, the date as three hidden fields, then the hour and minute selects
+    /// (`ViewHelpers.time_select_html`). The forms it lowers are `time_select_refusal`'s.
+    TimeSelect,
     FileField,
     RichTextArea,
     /// `form.fields_for :settings, obj do |nested| … end` — Rails'
@@ -1245,7 +1277,8 @@ pub fn form_builder_overrides_in(classes: &[crate::dialect::LibraryClass]) -> cr
                     continue;
                 }
                 for m in owner.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
-                    if classify_form_builder_method(m.name.as_str()).is_some() {
+                    // `index` too, which no FormBuilderMethod names: a builder's own `index` takes `form.index` from the stock read.
+                    if classify_form_builder_method(m.name.as_str()).is_some() || m.name.as_str() == "index" {
                         overrides.insert(m.name.as_str().to_string());
                     }
                 }
@@ -1291,6 +1324,61 @@ pub fn nested_attribute_associations(app: &crate::App) -> crate::det::HashMap<(S
             }
         }
     }
+    // A writer a plain module the model includes defines (ingest splices a concern's `included do`, not a module's
+    // methods): Rails' `nested_attributes_association?` answers by `respond_to?`, so the module's writer counts.
+    let modules: crate::det::HashMap<&str, &crate::dialect::LibraryClass> =
+        app.library_classes.iter().filter(|c| c.is_module).map(|c| (c.name.0.as_str(), c)).collect();
+    let models: crate::det::HashMap<&str, &crate::dialect::Model> = app.models.iter().map(|m| (m.name.0.as_str(), m)).collect();
+    let included = |model: &crate::dialect::Model| -> Vec<String> {
+        model.body.iter().filter_map(|item| match item {
+            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                crate::expr::ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "include" => Some(args.iter().filter_map(|a| match &*a.node {
+                    crate::expr::ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::")),
+                    _ => None,
+                }).collect::<Vec<_>>()),
+                _ => None,
+            },
+            _ => None,
+        }).flatten().collect()
+    };
+    for model in &app.models {
+        // Ruby's lookup order: the model's later includes first, each followed by what it includes, then the parent
+        // model's. The first definition of a name decides it.
+        let mut order: Vec<String> = Vec::new();
+        let mut lineage = Some(model);
+        let mut seen_models = crate::det::HashSet::default();
+        while let Some(m) = lineage {
+            if !seen_models.insert(m.name.0.as_str()) { break; }
+            let mut stack: Vec<String> = included(m);
+            while let Some(name) = stack.pop() {
+                if order.contains(&name) { continue; }
+                order.push(name.clone());
+                if let Some(module) = modules.get(name.as_str()) {
+                    stack.extend(module.includes.iter().map(|i| i.0.as_str().to_string()));
+                }
+            }
+            lineage = m.parent.as_ref().and_then(|p| models.get(p.0.as_str()).copied());
+        }
+        let writes = |assoc: &str| -> bool {
+            let writer = format!("{assoc}_attributes=");
+            for name in &order {
+                let Some(module) = modules.get(name.as_str()) else { continue };
+                if let Some(m) = module.methods.iter().find(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == writer) {
+                    return m.visibility == crate::dialect::MethodVisibility::Public;
+                }
+            }
+            false
+        };
+        for association in model.associations() {
+            let (name, collection) = match association {
+                Association::HasMany { name, .. } | Association::HasAndBelongsToMany { name, .. } => (name, true),
+                Association::HasOne { name, .. } | Association::BelongsTo { name, .. } => (name, false),
+            };
+            if writes(name.as_str()) {
+                out.entry((model.name.0.as_str().to_string(), name.as_str().to_string())).or_insert(collection);
+            }
+        }
+    }
     out
 }
 
@@ -1317,6 +1405,7 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
         "telephone_field" | "phone_field" => Some(FormBuilderMethod::TelephoneField),
         "color_field" => Some(FormBuilderMethod::ColorField),
         "datetime_local_field" | "datetime_field" => Some(FormBuilderMethod::DatetimeLocalField),
+        "time_select" => Some(FormBuilderMethod::TimeSelect),
         // The INPUT TAG only. Receiving the upload is Active Storage,
         // which is deferred by design — but rendering `<input
         // type="file">` needs none of it, and without this the call
@@ -1475,6 +1564,70 @@ pub fn collection_select_refusal(args: &[Expr]) -> Option<&'static str> {
     None
 }
 
+/// Why a `form.time_select` call has no lowering, or `None` for the forms it has
+/// (`form_builder::emit_time_select`): a literal field, an options Hash whose only key is `default:` with literal
+/// `hour:`/`minute:` integers, and an html options Hash keyed by Symbol literals.
+pub fn time_select_refusal(args: &[Expr]) -> Option<&'static str> {
+    let field = args.first().map(|a| &*a.node);
+    if !matches!(field, Some(ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })) {
+        return Some("a field name that is not a Symbol or String literal names no attribute the lowering can render");
+    }
+    if args.len() > 3 {
+        return Some("arguments past the options and html options are not modeled");
+    }
+    let hash = |a: Option<&Expr>| match a.map(|a| &*a.node) {
+        None => Some(Vec::new()),
+        Some(ExprNode::Hash { entries, .. }) => Some(entries.clone()),
+        Some(_) => None,
+    };
+    let Some(options) = hash(args.get(1)) else { return Some("options that are not a Hash literal are read by Rails at render") };
+    for (k, v) in &options {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
+            return Some("an option keyed by anything but a Symbol literal is not modeled");
+        };
+        if key.as_str() == "time_separator" {
+            if !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Nil }) {
+                return Some("a `time_separator:` that is not a String literal or nil is not modeled");
+            }
+            continue;
+        }
+        if key.as_str() != "default" {
+            return Some("only `default:` and `time_separator:` are modeled among time_select's options (no `minute_step:`, `ignore_date:`, `prompt:` …)");
+        }
+        let ExprNode::Hash { entries, .. } = &*v.node else { return Some("a `default:` that is not a Hash literal is not modeled") };
+        for (dk, dv) in entries {
+            let named = matches!(&*dk.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "hour" | "minute"));
+            let limit = if matches!(&*dk.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "hour") { 23 } else { 59 };
+            if !named || !time_select_default_value(dv).is_some_and(|v| (0..=limit).contains(&v)) {
+                return Some("a `default:` other than literal `hour:` (0..23) and `minute:` (0..59) integers is not modeled");
+            }
+        }
+    }
+    let Some(html) = hash(args.get(2)) else { return Some("html options that are not a Hash literal are read by Rails at render") };
+    if html.iter().any(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } })) {
+        return Some("an html option keyed by anything but a Symbol literal is not modeled");
+    }
+    for (k, v) in &html {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { continue };
+        if matches!(key.as_str(), "id" | "name") {
+            return Some("an html `id:` or `name:` is not modeled: Rails builds each select's own from the field");
+        }
+        if key.as_str() == "disabled" && !matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { .. } | Literal::Nil }) {
+            return Some("a `disabled:` that is not a literal true, false or nil is not modeled");
+        }
+    }
+    None
+}
+
+/// A `default:` hour or minute as Rails reads it (`Time.utc(…, "09", …)`): an Integer literal, or a String of digits.
+pub fn time_select_default_value(e: &Expr) -> Option<i64> {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Int { value } } => Some(*value),
+        ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => value.parse().ok(),
+        _ => None,
+    }
+}
+
 /// The builder methods Rails' default `field_error_proc` wraps in
 /// `<div class="field_with_errors">` when their field has errors: every
 /// control that goes through `Tags::Base#tag`, and the label. A hidden
@@ -1503,6 +1656,7 @@ impl FormBuilderMethod {
                 | FormBuilderMethod::TelephoneField
                 | FormBuilderMethod::ColorField
                 | FormBuilderMethod::DatetimeLocalField
+                | FormBuilderMethod::TimeSelect
                 | FormBuilderMethod::FileField
         )
     }

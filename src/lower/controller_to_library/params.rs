@@ -102,6 +102,9 @@ pub struct ParamsSpec {
     /// Rails' `Parameters#as_json`: the permitted values, String-keyed
     /// (the class's `to_h`). Demand-gated like `wants_to_attrs`.
     pub wants_as_json: bool,
+    /// Some call site calls `<params>.merge(other)` — synthesize `merge`,
+    /// returning a String-keyed Hash combining `to_h` and `other.to_h`.
+    pub wants_merge: bool,
     /// Proven membership calls that require scalar presence and value lookup.
     pub lookup_methods: std::collections::BTreeSet<Symbol>,
     /// Writes and unsupported filters prevent use of the value map.
@@ -188,6 +191,11 @@ pub struct ParamsSpecs {
     /// until `typed_update::mark_model_resources` is told the models: a
     /// caller that lowers controllers without them keeps every rename.
     pub(super) model_resources: Option<crate::det::HashSet<Symbol>>,
+    /// When true (CRuby/JRuby targets that ship `Hash#expect` in the overlay),
+    /// `params.expect(k: [..., { nested: [CONST] }])` declines static lowering
+    /// so the dynamic nested filter runs through the runtime overlay instead
+    /// of dropping `nested`. Spinel and strict targets keep static recognition.
+    pub(super) strict_dynamic_expect: bool,
 }
 
 impl ParamsSpecs {
@@ -322,6 +330,7 @@ pub(crate) fn nested_candidates(expr: &Expr, controller: &ClassId) -> Vec<Nested
         }
     };
     let Some(ExprNode::Hash { entries, .. }) = list.last().map(|e| &*e.node) else { return Vec::new() };
+    let scalar_keys: crate::det::HashSet<Symbol> = list.iter().filter_map(|e| sym_of(e)).collect();
     let syms = |elements: &[Expr]| -> Option<Vec<String>> {
         elements.iter().map(|e| sym_of(e).map(|s| s.as_str().to_string())).collect()
     };
@@ -331,7 +340,7 @@ pub(crate) fn nested_candidates(expr: &Expr, controller: &ClassId) -> Vec<Nested
         let (allowed, mode) = match &*v.node {
             ExprNode::Hash { entries, .. } if entries.is_empty() => (Vec::new(), "deep"),
             ExprNode::Array { elements, .. } => match elements.as_slice() {
-                [] => (Vec::new(), "scalars"),
+                [] => (Vec::new(), if scalar_keys.contains(&name) { "scalar_or_list" } else { "scalars" }),
                 [inner] if matches!(&*inner.node, ExprNode::Array { .. }) => {
                     let ExprNode::Array { elements, .. } = &*inner.node else { continue };
                     match syms(elements) {
@@ -353,7 +362,7 @@ pub(crate) fn nested_candidates(expr: &Expr, controller: &ClassId) -> Vec<Nested
 
 impl ParamsSpec {
     fn value_demand(&self) -> bool {
-        ["key?", "include?", "delete"].iter().any(|method|
+        ["key?", "has_key?", "include?", "delete"].iter().any(|method|
             self.lookup_methods.contains(&Symbol::from(*method)))
     }
 
@@ -369,8 +378,15 @@ impl ParamsSpec {
             self.lookup_methods.contains(&Symbol::from(*method)))
     }
 
+    /// Non-destructive `merge(other_hash)` on the Ruby family uses the
+    /// value map so absent permitted scalars stay absent and carried
+    /// nested keys survive in the merged Hash.
+    fn merge_demand(&self) -> bool {
+        self.ruby_values && self.lookup_methods.contains(&Symbol::from("merge"))
+    }
+
     pub(crate) fn scalar_lookup(&self) -> bool {
-        (self.value_demand() || self.json_demand()) && self.lookup_allowed()
+        (self.value_demand() || self.json_demand() || self.merge_demand()) && self.lookup_allowed()
     }
 
     /// [`Self::scalar_lookup`] on value lookups alone, JSON demand aside.
@@ -463,7 +479,9 @@ fn merged_only_ty(spec: &ParamsSpec, field: &Symbol) -> Option<Ty> {
 
 fn request_field_ty(spec: &ParamsSpec, field: &Symbol) -> Ty {
     if let Some(nested) = spec.nested_fields.get(field) {
-        if nested.mode == "scalars" {
+        if nested.mode == "scalar_or_list" {
+            param_value_ty()
+        } else if nested.mode == "scalars" {
             Ty::Array { elem: if spec.file_array_fields.contains(field) {
                 Ty::Union { variants: vec![Ty::Str, uploaded_file_ty()].into() }.into()
             } else { Ty::Str.into() } }
@@ -525,6 +543,14 @@ fn field_reads(spec: &ParamsSpec, field: &Symbol, sub: Expr, span: Span) -> (Exp
             ret,
         )
     };
+    if spec.nested_fields.get(field).is_some_and(|n| n.mode == "scalar_or_list") {
+        let params = vec![Symbol::from("Params")];
+        let args = vec![sub, str_lit(field.as_str())];
+        return (
+            call(params.clone(), "scalar_or_list_provided", args.clone(), Ty::Bool),
+            call(params, "scalar_or_list", args, field_ty(spec, field)),
+        );
+    }
     if spec.nested_fields.get(field).is_some_and(|n| n.mode == "scalars") {
         let params = vec![Symbol::from("Params")];
         let args = vec![sub, str_lit(field.as_str())];
@@ -650,12 +676,19 @@ fn multiparameter_stmts(spec: &ParamsSpec, recv: impl Fn() -> Expr, sub: impl Fn
 /// Walk every controller's action bodies and collect one ParamsSpec per
 /// distinct `(resource, fields)` pair.
 pub fn collect_specs(controllers: &[Controller]) -> ParamsSpecs {
-    collect_specs_impl(controllers, true)
+    collect_specs_impl(controllers, true, false)
+}
+
+pub fn collect_specs_with_strict_expect(
+    controllers: &[Controller],
+    strict_dynamic_expect: bool,
+) -> ParamsSpecs {
+    collect_specs_impl(controllers, true, strict_dynamic_expect)
 }
 
 pub(crate) fn upload_array_fields(controllers: &[Controller]) -> BTreeMap<ClassId, BTreeMap<(Symbol, Vec<Symbol>, Vec<String>), std::collections::BTreeSet<Symbol>>> {
     let mut fields = BTreeMap::new();
-    for spec in collect_specs_impl(controllers, false).specs {
+    for spec in collect_specs_impl(controllers, false, false).specs {
         if spec.file_array_fields.is_empty() {
             continue;
         }
@@ -669,24 +702,28 @@ pub(crate) fn upload_array_fields(controllers: &[Controller]) -> BTreeMap<ClassI
     fields
 }
 
-fn collect_specs_impl(controllers: &[Controller], report: bool) -> ParamsSpecs {
+fn collect_specs_impl(
+    controllers: &[Controller],
+    report: bool,
+    strict_dynamic_expect: bool,
+) -> ParamsSpecs {
     let mut index: BTreeMap<(Symbol, Vec<Symbol>, Vec<String>), usize> = BTreeMap::new();
     let mut specs: Vec<ParamsSpec> = Vec::new();
     for c in controllers {
         for action in c.actions() {
-            collect_from_expr(&action.body, &c.name, &mut index, &mut specs, report);
+            collect_from_expr(&action.body, &c.name, &mut index, &mut specs, report, strict_dynamic_expect);
         }
     }
     assign_class_ids(&mut specs, &mixed_in_names(controllers));
-    let mut specs = ParamsSpecs { specs, ..Default::default() };
+    let mut specs = ParamsSpecs { specs, strict_dynamic_expect, ..Default::default() };
     scan_create_demand(controllers, &mut specs);
     scan_lookup_demand(controllers, &mut specs);
     uploaded_arrays::mark(controllers, &mut specs);
     specs
 }
 
-pub(crate) fn lower_value_reads(app: &mut crate::app::App) {
-    let mut specs = collect_specs_impl(&app.controllers, false);
+pub(crate) fn lower_value_reads(app: &mut crate::app::App, strict_dynamic_expect: bool) {
+    let mut specs = collect_specs_impl(&app.controllers, false, strict_dynamic_expect);
     specs.mark_file_fields(&app.models);
     for controller in &mut app.controllers {
         let helpers: Vec<_> = controller.actions().cloned().collect();
@@ -822,10 +859,13 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
         // The write lowering reads the `<x>_params` helpers the controller
         // inherits as well as its own: a write into an inherited helper's
         // value keeps that list a record, which has the writers.
-        let inherited = super::inherited_params_helpers(controller, controllers);
+        let inherited =
+            super::inherited_params_helpers(controller, controllers, specs.strict_dynamic_expect);
         let write_helpers: BTreeMap<Symbol, ClassId> = helper_spec_map(inherited.iter().chain(&actions), specs)
             .into_iter().map(|(name, spec)| (name, spec.class_id.clone())).collect();
-        for action in actions {
+        let action_by_name: BTreeMap<Symbol, &crate::dialect::Action> =
+            actions.iter().map(|a| (a.name.clone(), a)).collect();
+        for action in &actions {
             let sources = super::params_sources::ParamsSources::new(
                 &action.body, helpers.clone(), specs,
             );
@@ -851,7 +891,7 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 // A permit that names the key itself makes it a request key for the spec every call shares.
                 if let ExprNode::Send { method, .. } = &*expr.node
                     && method.as_str() != "merge"
-                    && let Some((resource, fields, _)) = match_permit_call_full(expr)
+                    && let Some((resource, fields, _)) = match_permit_call_full(expr, specs.strict_dynamic_expect)
                     && let Some(spec) = specs.find(&resource, &fields, &nested_signature(expr))
                 {
                     direct.extend(fields.into_iter().map(|f| (spec.class_id.clone(), f)));
@@ -864,8 +904,9 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                         (ExprNode::Hash { entries, .. }, _) => Some((entries, arg)),
                         _ => None,
                     }
-                    && let Some((_, permitted, _)) = match_permit_call_full(chain)
-                    && let Some(class) = match_reverse_merge(expr).or_else(|| match_permit_call_full(expr))
+                    && let Some((_, permitted, _)) = match_permit_call_full(chain, specs.strict_dynamic_expect)
+                    && let Some(class) = match_reverse_merge(expr, specs.strict_dynamic_expect)
+                        .or_else(|| match_permit_call_full(expr, specs.strict_dynamic_expect))
                         .and_then(|(resource, fields, _)| {
                         specs.find(&resource, &fields, &nested_signature(expr)).map(|spec| spec.class_id.clone())
                     })
@@ -895,16 +936,62 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     && let [param] = params.as_slice()
                     && block_requires_key(body, param)
                     && let Some(class) = sources.class(recv, specs).or_else(|| {
-                        match_permit_call_full(recv).and_then(|(resource, fields, _)| {
+                        match_permit_call_full(recv, specs.strict_dynamic_expect).and_then(|(resource, fields, _)| {
                             specs.find(&resource, &fields, &nested_signature(recv)).map(|spec| spec.class_id.clone())
                         })
                     })
                 {
                     calls.push((class, Symbol::from("require")));
                 }
+                // Propagate `key?` / `has_key?` / `include?` / `delete` demand
+                // through same-controller helper calls (`describe_attrs(attrs)`).
+                if let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node
+                    && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                    && let Some(callee) = action_by_name.get(method)
+                {
+                    let formal_names: Vec<Symbol> = callee
+                        .params
+                        .fields
+                        .keys()
+                        .cloned()
+                        .chain(callee.opt_params.iter().map(|(n, _)| n.clone()))
+                        .collect();
+                    for (arg, formal) in args.iter().zip(formal_names.iter()) {
+                        if let Some(class) = sources.class(arg, specs) {
+                            walk_all(&callee.body, &mut |inner| {
+                                let ExprNode::Send {
+                                    recv: Some(inner_recv),
+                                    method: inner_method,
+                                    args: inner_args,
+                                    block: None,
+                                    ..
+                                } = &*inner.node
+                                else {
+                                    return;
+                                };
+                                if matches!(&*inner_recv.node, ExprNode::Var { name, .. } if name == formal)
+                                    && matches!(inner_method.as_str(), "key?" | "has_key?" | "include?" | "delete")
+                                    && inner_args.len() == 1
+                                {
+                                    calls.push((class.clone(), inner_method.clone()));
+                                }
+                            });
+                        }
+                    }
+                }
                 let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node else {
                     return;
                 };
+                if method.as_str() == "indifferent_delete"
+                    && args.len() == 2
+                    && block.is_none()
+                    && matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params")
+                {
+                    if let Some(class) = sources.class(&args[0], specs) {
+                        calls.push((class, Symbol::from("delete")));
+                    }
+                    return;
+                }
                 if matches!(method.as_str(), "as_json" | "to_json") && args.is_empty() && block.is_none() {
                     if let Some(class) = json_receiver_class(recv, &json_sources, specs) {
                         calls.push((class, method.clone()));
@@ -912,19 +999,34 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     return;
                 }
                 let class = sources.class(recv, specs).or_else(|| {
-                    match_reverse_merge(expr).or_else(|| match_permit_call_full(expr))
+                    match_reverse_merge(expr, specs.strict_dynamic_expect)
+                        .or_else(|| match_permit_call_full(expr, specs.strict_dynamic_expect))
                         .and_then(|(resource, fields, _)| {
                         specs.find(&resource, &fields, &nested_signature(expr)).map(|spec| spec.class_id.clone())
                     })
                 });
                 let Some(class) = class else { return };
-                if matches!(method.as_str(), "key?" | "include?" | "delete")
+                if matches!(method.as_str(), "key?" | "has_key?" | "include?" | "delete")
                     && args.len() == 1 && block.is_none()
                 {
                     calls.push((class, method.clone()));
                 } else if (method.as_str() == "compact" && args.is_empty() && block.is_none())
-                    || (method.as_str() == "except" && block.is_none())
+                    || (matches!(method.as_str(), "except" | "slice") && block.is_none())
                 {
+                    calls.push((class, method.clone()));
+                } else if method.as_str() == "merge"
+                    && args.len() == 1
+                    && block.is_none()
+                    && match_reverse_merge(expr, specs.strict_dynamic_expect).is_none()
+                    && !(match_permit_call(recv, specs.strict_dynamic_expect).is_some()
+                        && matches!(&*args[0].node, ExprNode::Hash { .. }))
+                    && !matches!(&*args[0].node, ExprNode::Hash { kwargs: true, .. })
+                {
+                    // Non-destructive `params.merge(other_hash)` returns a merged Hash via `to_h`
+                    // without mutating or writing record fields, so it stays compatible with `value_map`
+                    // and opts into it on the Ruby family to preserve provided/nested keys.
+                    // Setter-lowered permit-chain merges (`permit(...).merge({...})` and
+                    // `{...}.merge(permit(...))`) stay in record form so their generated setters exist.
                     calls.push((class, method.clone()));
                 } else if matches!(method.as_str(), "merge" | "merge!"
                     | "reverse_merge" | "reverse_merge!" | "delete" | "[]=")
@@ -996,6 +1098,7 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     let mut to_attrs: Vec<ClassId> = Vec::new();
     let mut as_json: Vec<ClassId> = Vec::new();
     let mut except: Vec<ClassId> = Vec::new();
+    let mut merge: Vec<ClassId> = Vec::new();
     let mut assign: Vec<ClassId> = Vec::new();
     // Read-only for the whole walk; the demand lists are applied
     // after it, which is what keeps this a shared borrow.
@@ -1031,6 +1134,11 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 if method.as_str() == "except" {
                     if let Some(class) = sources.class(recv, specs_ro) {
                         except.push(class);
+                    }
+                }
+                if method.as_str() == "merge" && args.len() == 1 {
+                    if let Some(class) = sources.class(recv, specs_ro) {
+                        merge.push(class);
                     }
                 }
                 if let Some((_, value)) = attributes_assignment(e) {
@@ -1110,6 +1218,11 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
             spec.wants_except = true;
         }
     }
+    for class_id in merge {
+        if let Some(spec) = specs.specs.iter_mut().find(|s| s.class_id == class_id) {
+            spec.wants_merge = true;
+        }
+    }
     for class_id in assign {
         if let Some(spec) = specs.specs.iter_mut().find(|s| s.class_id == class_id) {
             spec.wants_assign = true;
@@ -1165,6 +1278,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 wants_create_bang: false,
                 wants_to_attrs: false,
                 wants_as_json: false,
+                wants_merge: false,
                 lookup_methods: Default::default(),
                 lookup_blocked: false,
                 ruby_values: false,
@@ -1182,6 +1296,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
             })
             .collect(),
         model_resources: None,
+        strict_dynamic_expect: false,
     }
 }
 
@@ -1227,6 +1342,7 @@ fn record(
                 wants_create_bang: false,
                 wants_to_attrs: false,
                 wants_as_json: false,
+                wants_merge: false,
                 lookup_methods: Default::default(),
                 lookup_blocked: false,
                 ruby_values: false,
@@ -1252,6 +1368,7 @@ fn collect_from_expr(
     index: &mut BTreeMap<(Symbol, Vec<Symbol>, Vec<String>), usize>,
     specs: &mut Vec<ParamsSpec>,
     report: bool,
+    strict_dynamic_expect: bool,
 ) {
     // `<permit-chain>.except(:key)` / `.compact` — mark the spec before
     // the walk reaches the inner chain, so the flag survives the fold in
@@ -1262,13 +1379,14 @@ fn collect_from_expr(
             _ => Wants::default(),
         };
         if wants.except {
-            if let Some((resource, fields)) = match_permit_call(recv) {
+            if let Some((resource, fields)) = match_permit_call(recv, strict_dynamic_expect) {
                 let candidates = nested_candidates(recv, controller);
                 record(resource, fields, controller, expr.span, wants, candidates, index, specs);
             }
         }
     }
-    let found = match_reverse_merge(expr).or_else(|| match_permit_call_full(expr));
+    let found = match_reverse_merge(expr, strict_dynamic_expect)
+        .or_else(|| match_permit_call_full(expr, strict_dynamic_expect));
     if let Some((resource, fields, nested)) = found {
         let candidates = nested_candidates(expr, controller);
         // A key no candidate reproduces stays dropped wherever it lowers;
@@ -1287,7 +1405,7 @@ fn collect_from_expr(
         // register a second, narrower class for the same call site.
         return;
     }
-    expr.node.for_each_child(&mut |c| collect_from_expr(c, controller, index, specs, report));
+    expr.node.for_each_child(&mut |c| collect_from_expr(c, controller, index, specs, report, strict_dynamic_expect));
 }
 
 /// Record the NON-SCALAR permit keys this pass drops.
@@ -1475,12 +1593,22 @@ pub fn model_assign_name(spec: &ParamsSpec) -> Symbol {
 /// walk: it also reaches a permit in a condition, pattern, rescue list,
 /// loop or lambda, which the helper does not return.
 pub fn first_permit_in(body: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<String>)> {
-    returned_permits(body)?.into_iter().next()
+    first_permit_in_with(body, false)
+}
+
+pub fn first_permit_in_with(
+    body: &Expr,
+    strict_dynamic_expect: bool,
+) -> Option<(Symbol, Vec<Symbol>, Vec<String>)> {
+    returned_permits(body, strict_dynamic_expect)?.into_iter().next()
 }
 
 /// Every permit list `body` can return, or None when one of its
 /// returned values is not a permit.
-fn returned_permits(body: &Expr) -> Option<Vec<(Symbol, Vec<Symbol>, Vec<String>)>> {
+fn returned_permits(
+    body: &Expr,
+    strict_dynamic_expect: bool,
+) -> Option<Vec<(Symbol, Vec<Symbol>, Vec<String>)>> {
     let mut returned = Vec::new();
     for_each_outside_lambdas(body, &mut |e| {
         if let ExprNode::Return { value } = &*e.node {
@@ -1489,7 +1617,9 @@ fn returned_permits(body: &Expr) -> Option<Vec<(Symbol, Vec<Symbol>, Vec<String>
     });
     returned.push(body);
     let mut permits = Vec::new();
-    let only_permits = returned.into_iter().all(|value| collect_returned_permits(value, body, &mut Vec::new(), &mut permits));
+    let only_permits = returned.into_iter().all(|value| {
+        collect_returned_permits(value, body, &mut Vec::new(), &mut permits, strict_dynamic_expect)
+    });
     if only_permits { Some(permits) } else { None }
 }
 
@@ -1502,12 +1632,13 @@ fn collect_returned_permits<'a>(
     body: &'a Expr,
     resolving: &mut Vec<Symbol>,
     permits: &mut Vec<(Symbol, Vec<Symbol>, Vec<String>)>,
+    strict_dynamic_expect: bool,
 ) -> bool {
-    if let Some((resource, fields, _)) = match_reverse_merge(expr) {
+    if let Some((resource, fields, _)) = match_reverse_merge(expr, strict_dynamic_expect) {
         permits.push((resource, fields, nested_signature(expr)));
         return true;
     }
-    if let Some((resource, fields)) = match_permit_call(expr) {
+    if let Some((resource, fields)) = match_permit_call(expr, strict_dynamic_expect) {
         permits.push((resource, fields, nested_signature(expr)));
         return true;
     }
@@ -1523,7 +1654,9 @@ fn collect_returned_permits<'a>(
             });
             resolving.push(name.clone());
             let only_permits = !written.is_empty()
-                && written.into_iter().all(|value| collect_returned_permits(value, body, resolving, permits));
+                && written.into_iter().all(|value| {
+                    collect_returned_permits(value, body, resolving, permits, strict_dynamic_expect)
+                });
             resolving.pop();
             return only_permits;
         }
@@ -1538,12 +1671,15 @@ fn collect_returned_permits<'a>(
             .collect(),
         ExprNode::Assign { value, .. } | ExprNode::OpAssign { value, .. } | ExprNode::Return { value } => vec![value],
         ExprNode::BoolOp { left, right, .. } | ExprNode::RescueModifier { expr: left, fallback: right } => vec![left, right],
-        ExprNode::Send { recv: Some(recv), method, .. } if method.as_str() == "except" => vec![recv],
+        ExprNode::Send { recv: Some(recv), method, .. } if matches!(method.as_str(), "except" | "slice") => vec![recv],
         ExprNode::Send { recv: Some(recv), method, args, block: Some(block), .. }
             if method.as_str() == "tap" && args.is_empty() && !block_can_leave(block) => vec![recv],
         _ => Vec::new(),
     };
-    !sources.is_empty() && sources.into_iter().all(|source| collect_returned_permits(source, body, resolving, permits))
+    !sources.is_empty()
+        && sources.into_iter().all(|source| {
+            collect_returned_permits(source, body, resolving, permits, strict_dynamic_expect)
+        })
 }
 
 /// Whether `block` can leave with a value other than its call's result:
@@ -1811,7 +1947,7 @@ where
         if !a.name.as_str().ends_with("_params") {
             continue;
         }
-        if let Some((resource, fields, nested)) = first_permit_in(&a.body) {
+        if let Some((resource, fields, nested)) = first_permit_in_with(&a.body, specs.strict_dynamic_expect) {
             if let Some(spec) = specs.find(&resource, &fields, &nested) {
                 out.insert(a.name.clone(), spec);
             }
@@ -1831,7 +1967,7 @@ where
     actions.into_iter().filter_map(|a| {
         // One list on every path: a helper that branches between two
         // lists answers either class, so neither is its class.
-        let permits = returned_permits(&a.body)?;
+        let permits = returned_permits(&a.body, specs.strict_dynamic_expect)?;
         let (first, rest) = permits.split_first()?;
         if rest.iter().any(|other| other != first) { return None; }
         let (resource, fields, nested) = first;
@@ -1853,7 +1989,9 @@ fn json_helpers_of(
     actions: &[crate::dialect::Action],
     specs: &ParamsSpecs,
 ) -> BTreeMap<Symbol, ClassId> {
-    let inherited: Vec<_> = super::inherited_params_helpers(controller, all).into_iter()
+    let inherited: Vec<_> =
+        super::inherited_params_helpers(controller, all, specs.strict_dynamic_expect)
+            .into_iter()
         .filter(|a| !actions.iter().any(|own| own.name == a.name))
         .collect();
     let mut out = json_helper_classes(&inherited, specs);
@@ -1987,7 +2125,7 @@ pub(crate) fn params_source_class(
     specs: &ParamsSpecs,
 ) -> Option<ClassId> {
     if let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*expr.node {
-        if matches!(method.as_str(), "except" | "compact") {
+        if matches!(method.as_str(), "except" | "slice" | "compact") {
             return params_source_class(recv, helpers, specs);
         }
         if method.as_str() == "from_raw" {
@@ -2002,7 +2140,7 @@ pub(crate) fn params_source_class(
             return helpers.get(method).cloned();
         }
     }
-    let (resource, fields) = match_permit_call(expr)?;
+    let (resource, fields) = match_permit_call(expr, specs.strict_dynamic_expect)?;
     specs.find(&resource, &fields, &nested_signature(expr)).map(|s| s.class_id.clone())
 }
 
@@ -2012,8 +2150,8 @@ pub(crate) fn params_source_class(
 ///   - `params.require(:article).permit([:title, :body])`  (already-rewritten)
 ///
 /// Returns the (resource, fields) tuple on success.
-fn match_permit_call(expr: &Expr) -> Option<(Symbol, Vec<Symbol>)> {
-    match_permit_call_full(expr).map(|(resource, fields, _)| (resource, fields))
+fn match_permit_call(expr: &Expr, strict_dynamic_expect: bool) -> Option<(Symbol, Vec<Symbol>)> {
+    match_permit_call_full(expr, strict_dynamic_expect).map(|(resource, fields, _)| (resource, fields))
 }
 
 /// [`match_permit_call`] plus the permitted keys the synthesized record
@@ -2035,7 +2173,10 @@ fn match_permit_call(expr: &Expr) -> Option<(Symbol, Vec<Symbol>)> {
 /// hidden — the array-valued key is a real modeling gap (`Ty` has no
 /// `Array[String]` params field yet), and per AGENTS.md a gap gets
 /// recorded rather than papered over.
-fn match_permit_call_full(expr: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<Symbol>)> {
+fn match_permit_call_full(
+    expr: &Expr,
+    strict_dynamic_expect: bool,
+) -> Option<(Symbol, Vec<Symbol>, Vec<Symbol>)> {
     let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node else {
         return None;
     };
@@ -2051,7 +2192,10 @@ fn match_permit_call_full(expr: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<Symbo
         }
         let (k, v) = &entries[0];
         let resource = sym_of(k)?;
-        let (fields, nested) = sym_array(v)?;
+        let (fields, nested) = sym_array(v, strict_dynamic_expect)?;
+        if fields.is_empty() && nested.is_empty() {
+            return None;
+        }
         return Some((resource, fields, nested));
     }
 
@@ -2069,7 +2213,7 @@ fn match_permit_call_full(expr: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<Symbo
     // written after it (campfire's `permit(…).compact.merge(password_
     // challenge: …)`) is still Form 3.
     if method.as_str() == "compact" && args.is_empty() {
-        return match_permit_call_full(recv);
+        return match_permit_call_full(recv, strict_dynamic_expect);
     }
 
     // Form 3: `<permit-chain>.merge(field: expr, …)` — server-side
@@ -2081,7 +2225,7 @@ fn match_permit_call_full(expr: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<Symbo
     // the wider spec wins the per-resource slot.
     if method.as_str() == "merge" && args.len() == 1 {
         let ExprNode::Hash { entries, .. } = &*args[0].node else { return None };
-        let (resource, mut fields, nested) = match_permit_call_full(recv)?;
+        let (resource, mut fields, nested) = match_permit_call_full(recv, strict_dynamic_expect)?;
         for (k, _) in entries {
             fields.push(sym_of(k)?);
         }
@@ -2097,7 +2241,10 @@ fn match_permit_call_full(expr: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<Symbo
 /// Form 3's, so it stands wherever Form 3's does: a params helper's tail,
 /// a local's value (`attrs = <chain>.reverse_merge(...)`) or a call's
 /// argument.
-fn match_reverse_merge(expr: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<Symbol>)> {
+fn match_reverse_merge(
+    expr: &Expr,
+    strict_dynamic_expect: bool,
+) -> Option<(Symbol, Vec<Symbol>, Vec<Symbol>)> {
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else {
         return None;
     };
@@ -2105,7 +2252,7 @@ fn match_reverse_merge(expr: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<Symbol>)
         return None;
     }
     let ExprNode::Hash { entries, .. } = &*recv.node else { return None };
-    let (resource, mut fields, nested) = match_permit_call_full(&args[0])?;
+    let (resource, mut fields, nested) = match_permit_call_full(&args[0], strict_dynamic_expect)?;
     for (k, _) in entries {
         let k = sym_of(k)?;
         if !fields.contains(&k) {
@@ -2118,7 +2265,7 @@ fn match_reverse_merge(expr: &Expr) -> Option<(Symbol, Vec<Symbol>, Vec<Symbol>)
 /// The params class a Form 4 expression lowers to, as
 /// [`params_source_class`] answers for the other forms.
 pub(super) fn reverse_merge_class(expr: &Expr, specs: &ParamsSpecs) -> Option<ClassId> {
-    let (resource, fields, _) = match_reverse_merge(expr)?;
+    let (resource, fields, _) = match_reverse_merge(expr, specs.strict_dynamic_expect)?;
     specs.find(&resource, &fields, &nested_signature(expr)).map(|spec| spec.class_id.clone())
 }
 
@@ -2159,7 +2306,7 @@ fn collect_permit_args(args: &[Expr]) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
     if args.len() == 1 {
         // Single Array arg form.
         if let ExprNode::Array { elements, .. } = &*args[0].node {
-            return sym_list(elements);
+            return sym_list(elements, false);
         }
         // Single Sym arg form (1-permit case).
         if let Some(s) = sym_of(&args[0]) {
@@ -2167,19 +2314,19 @@ fn collect_permit_args(args: &[Expr]) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
         }
         // Single keyword-hash form: `permit(tags_a: [])` permits
         // nothing this record can hold, but it is still a permit.
-        if let Some(nested) = nested_keys(&args[0]) {
+        if let Some(nested) = nested_keys(&args[0], false) {
             return Some((Vec::new(), nested));
         }
         return None;
     }
     // Splat-of-Syms form.
-    sym_list(args)
+    sym_list(args, false)
 }
 
 /// Split a permit list into its Sym elements and the array-valued keys
 /// of a trailing keyword hash. Anything else in the list is
 /// unrecognized and fails the whole match, as before.
-fn sym_list(elements: &[Expr]) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
+fn sym_list(elements: &[Expr], require_static_nested: bool) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
     let mut fields = Vec::with_capacity(elements.len());
     for (i, el) in elements.iter().enumerate() {
         if let Some(s) = sym_of(el) {
@@ -2190,7 +2337,7 @@ fn sym_list(elements: &[Expr]) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
         // Ruby puts `tags_a: []`, and a hash anywhere else is a shape
         // this recognizer has never claimed.
         if i + 1 == elements.len() {
-            if let Some(nested) = nested_keys(el) {
+            if let Some(nested) = nested_keys(el, require_static_nested) {
                 return Some((fields, nested));
             }
         }
@@ -2218,7 +2365,24 @@ fn sym_list(elements: &[Expr]) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
 /// A value of any other shape (an expression) is still unrecognized, so
 /// the caller falls back to leaving the permit alone rather than
 /// guessing at it.
-fn nested_keys(e: &Expr) -> Option<Vec<Symbol>> {
+fn nested_value_static(v: &Expr) -> bool {
+    match &*v.node {
+        ExprNode::Hash { entries, .. } => {
+            entries.is_empty()
+                || entries.iter().all(|(k, val)| sym_of(k).is_some() && nested_value_static(val))
+        }
+        ExprNode::Array { elements, .. } => match elements.as_slice() {
+            [] => true,
+            [inner] if matches!(&*inner.node, ExprNode::Array { .. }) => nested_value_static(inner),
+            _ => elements.iter().enumerate().all(|(i, el)| {
+                sym_of(el).is_some() || (i + 1 == elements.len() && nested_keys(el, true).is_some())
+            }),
+        },
+        _ => false,
+    }
+}
+
+fn nested_keys(e: &Expr, require_static_nested: bool) -> Option<Vec<Symbol>> {
     let ExprNode::Hash { entries, .. } = &*e.node else {
         return None;
     };
@@ -2227,7 +2391,12 @@ fn nested_keys(e: &Expr) -> Option<Vec<Symbol>> {
     }
     let mut out = Vec::with_capacity(entries.len());
     for (k, v) in entries {
-        if !matches!(&*v.node, ExprNode::Array { .. } | ExprNode::Hash { .. }) {
+        let ok = if require_static_nested {
+            nested_value_static(v)
+        } else {
+            matches!(&*v.node, ExprNode::Array { .. } | ExprNode::Hash { .. })
+        };
+        if !ok {
             return None;
         }
         out.push(sym_of(k)?);
@@ -2245,11 +2414,11 @@ fn sym_of(e: &Expr) -> Option<Symbol> {
 /// The `expect(article: [...])` list — same split as
 /// [`collect_permit_args`], since Rails 8 spells the nested keys the
 /// same way inside the array (`expect(story: [:title, tags_a: []])`).
-fn sym_array(e: &Expr) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
+fn sym_array(e: &Expr, require_static_nested: bool) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
     let ExprNode::Array { elements, .. } = &*e.node else {
         return None;
     };
-    sym_list(elements)
+    sym_list(elements, require_static_nested)
 }
 
 fn is_bare_params(e: &Expr) -> bool {
@@ -2318,7 +2487,7 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
             methods.push(synth_attr_reader(&spec.class_id, &values, params_hash_ty()));
             methods.push(synth_attr_writer(&spec.class_id, &values, params_hash_ty()));
             methods.push(synth_scalar_lookup(spec, "[]"));
-            for method in ["key?", "include?"] {
+            for method in ["key?", "has_key?", "include?"] {
                 if spec.lookup_methods.contains(&Symbol::from(method)) {
                     methods.push(synth_scalar_lookup(spec, method));
                 }
@@ -2344,11 +2513,19 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
             });
         }
         methods.push(synth_to_h(spec));
+        // Not on the strict targets: `slice(*keys)` tests a Symbol and a String against one list, which Swift does not compile.
+        if spec.ruby_values {
+            methods.push(synth_to_hash(&spec.class_id));
+            methods.push(synth_slice(spec));
+        }
         if spec.lookup_methods.contains(&Symbol::from("require")) {
             methods.push(super::params_values::require_method(spec));
         }
         if spec.wants_as_json {
             methods.push(synth_as_json(&spec.class_id));
+        }
+        if spec.wants_merge && !spec.fields.iter().any(|f| f.as_str() == "merge") {
+            methods.push(super::params_values::merge_method(spec));
         }
         if spec.wants_to_attrs {
             methods.push(synth_to_attrs(&spec.class_id, &spec.fields, &spec.nested_fields));
@@ -2374,6 +2551,7 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: Some(LibraryClassOrigin::ResourceParams {
             resource: spec.resource.clone(),
             fields: spec.fields.clone(),
@@ -3173,63 +3351,93 @@ pub(super) fn expr(node: ExprNode, ty: Option<Ty>) -> Expr {
 }
 
 fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
+    use crate::lower::typing::with_ty;
     let owner = &spec.class_id;
-    // A carried nested key, or a merged-only one typed by its merge, is no
-    // String: the String-valued hash leaves it out, and the model reads it
-    // through its own member.
-    let entries: Vec<(Expr, Expr)> = spec
-        .fields
-        .iter()
-        .filter(|field| !spec.nested_fields.contains_key(*field) && merged_only_ty(spec, field).is_none())
-        .map(|field| {
-            let key = expr(
-                ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } },
-                Some(Ty::Str),
-            );
-            let ivar = expr(ExprNode::Ivar { name: field.clone() }, Some(field_ty(spec, field)));
-            // A String hash cannot hold a file: the uploaded NAME stands
-            // in, which is what Rails' own `to_s` on one gives.
-            let value = if spec.file_fields.contains(field) {
-                expr(
-                    ExprNode::Send {
-                        recv: Some(expr(
-                            ExprNode::Const {
-                                path: uploaded_file_class()
-                                    .0
-                                    .as_str()
-                                    .split("::")
-                                    .map(Symbol::from)
-                                    .collect(),
-                            },
-                            None,
-                        )),
-                        method: Symbol::from("name_of"),
-                        args: vec![ivar],
-                        block: None,
-                        parenthesized: true,
-                    },
-                    Some(Ty::Str),
-                )
-            } else {
-                ivar
-            };
-            (key, value)
-        })
-        .collect();
+    let span = Span::synthetic();
+    let out = Symbol::from("out");
     let hash_ty = Ty::Hash {
         key: std::sync::Arc::new(Ty::Str),
         value: std::sync::Arc::new(Ty::Str),
     };
-    let hash = Expr {
-        span: Span::synthetic(),
-        node: Box::new(ExprNode::Hash { entries, kwargs: false }),
-        ty: Some(hash_ty.clone()),
-        effects: EffectSet::default(),
-        leading_blank_line: false,
-        cold: None,
-        decisions: 0,
-    };
-    let ret_ty = hash_ty;
+    let out_var = || with_ty(
+        Expr::new(span, ExprNode::Var { id: VarId(0), name: out.clone() }),
+        hash_ty.clone(),
+    );
+    let mut stmts: Vec<Expr> = vec![Expr::new(
+        span,
+        ExprNode::Assign {
+            target: LValue::Var { id: VarId(0), name: out.clone() },
+            value: with_ty(
+                Expr::new(span, ExprNode::Hash { entries: Vec::new(), kwargs: false }),
+                hash_ty.clone(),
+            ),
+        },
+    )];
+    // A carried nested key, or a merged-only one typed by its merge, is no
+    // String: the String-valued hash leaves it out, and the model reads it
+    // through its own member. Only fields marked provided are written so
+    // `slice`, `except`, and omitted request keys do not leak blank slots.
+    for field in spec
+        .fields
+        .iter()
+        .filter(|field| !spec.nested_fields.contains_key(*field) && merged_only_ty(spec, field).is_none())
+    {
+        let key = expr(
+            ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } },
+            Some(Ty::Str),
+        );
+        let ivar = expr(ExprNode::Ivar { name: field.clone() }, Some(field_ty(spec, field)));
+        // A String hash cannot hold a file: the uploaded NAME stands
+        // in, which is what Rails' own `to_s` on one gives.
+        let value = if spec.file_fields.contains(field) {
+            expr(
+                ExprNode::Send {
+                    recv: Some(expr(
+                        ExprNode::Const {
+                            path: uploaded_file_class()
+                                .0
+                                .as_str()
+                                .split("::")
+                                .map(Symbol::from)
+                                .collect(),
+                        },
+                        None,
+                    )),
+                    method: Symbol::from("name_of"),
+                    args: vec![ivar],
+                    block: None,
+                    parenthesized: true,
+                },
+                Some(Ty::Str),
+            )
+        } else {
+            ivar
+        };
+        let write = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(out_var()),
+                method: Symbol::from("[]="),
+                args: vec![key, value],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let cond = with_ty(
+            Expr::new(span, ExprNode::Ivar { name: provided_field(field) }),
+            Ty::Bool,
+        );
+        stmts.push(Expr::new(
+            span,
+            ExprNode::If {
+                cond,
+                then_branch: write,
+                else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+            },
+        ));
+    }
+    stmts.push(out_var());
+    let body = with_ty(Expr::new(span, ExprNode::Seq { exprs: stmts }), hash_ty.clone());
     MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,
@@ -3238,14 +3446,207 @@ fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
         name: Symbol::from("to_h"),
         receiver: MethodReceiver::Instance,
         params: Vec::new(),
-        body: hash,
-        signature: Some(fn_sig(vec![], ret_ty)),
+        body,
+        signature: Some(fn_sig(vec![], hash_ty)),
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),
         kind: AccessorKind::Method,
         is_async: false,
-            mutates_self: false,
-            block_param: None,
+        mutates_self: false,
+        block_param: None,
+    }
+}
+
+/// `def slice(*keys)` — mirror of `synth_except`, keeping only the named
+/// fields marked provided (`keys.include?(:f) || keys.include?("f")`).
+fn synth_slice(spec: &ParamsSpec) -> MethodDef {
+    let owner = &spec.class_id;
+    let owner_ty = Ty::Class { id: owner.clone(), args: vec![].into() };
+    let span = Span::synthetic();
+    let result = Symbol::from("result");
+    let result_read = || with_ty(Expr::new(span, ExprNode::Var {
+        id: VarId(1), name: result.clone(),
+    }), owner_ty.clone());
+    let setter = |field: &Symbol, value: Expr| Expr::new(span, ExprNode::Send {
+        recv: Some(result_read()), method: Symbol::from(format!("{field}=")),
+        args: vec![value], block: None, parenthesized: false,
+    });
+    let keys = Symbol::from("keys");
+    let keys_ty = Ty::Array { elem: Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() }.into() };
+    let keys_read = || with_ty(Expr::new(span,
+        ExprNode::Var { id: VarId(0), name: keys.clone() },
+    ), keys_ty.clone());
+    let mp = Symbol::from("mp");
+    let mp_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+    let mp_read = || with_ty(
+        Expr::new(span, ExprNode::Var { id: VarId(2), name: mp.clone() }),
+        mp_ty.clone(),
+    );
+    let mut stmts = vec![
+        Expr::new(span, ExprNode::Assign {
+            target: LValue::Var { id: VarId(1), name: result.clone() },
+            value: with_ty(Expr::new(span, ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Const {
+                    path: owner.0.as_str().split("::").map(Symbol::from).collect(),
+                })),
+                method: Symbol::from("new"), args: vec![], block: None, parenthesized: false,
+            }), owner_ty.clone()),
+        }),
+        Expr::new(span, ExprNode::Assign {
+            target: LValue::Var { id: VarId(2), name: mp.clone() },
+            value: with_ty(Expr::new(span, ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] })),
+                method: Symbol::from("no_fields"), args: vec![], block: None, parenthesized: false,
+            }), mp_ty.clone()),
+        }),
+    ];
+    let mp_ivar = || with_ty(
+        Expr::new(span, ExprNode::Ivar { name: multiparameter_fields_field() }),
+        mp_ty.clone(),
+    );
+    for field in &spec.fields {
+        let provided = provided_field(field);
+        stmts.push(setter(field, with_ty(
+            Expr::new(span, ExprNode::Ivar { name: field.clone() }), field_ty(spec, field),
+        )));
+        let includes = |value| Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(keys_read()),
+                method: Symbol::from("include?"),
+                args: vec![Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Lit { value },
+                )],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let cond = Expr::new(span, ExprNode::BoolOp {
+            op: crate::expr::BoolOpKind::Or,
+            surface: Default::default(),
+            left: includes(Literal::Sym { value: field.clone() }),
+            right: includes(Literal::Str { value: field.as_str().into() }),
+        });
+        let field_str = with_ty(
+            Expr::new(span, ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } }),
+            Ty::Str,
+        );
+        let push_mp = Expr::new(span, ExprNode::If {
+            cond: with_ty(Expr::new(span, ExprNode::Send {
+                recv: Some(mp_ivar()),
+                method: Symbol::from("include?"),
+                args: vec![field_str.clone()],
+                block: None,
+                parenthesized: false,
+            }), Ty::Bool),
+            then_branch: Expr::new(span, ExprNode::Send {
+                recv: Some(mp_read()),
+                method: Symbol::from("<<"),
+                args: vec![field_str],
+                block: None,
+                parenthesized: false,
+            }),
+            else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+        });
+        let keep = Expr::new(span, ExprNode::Seq {
+            exprs: vec![
+                setter(&provided, with_ty(
+                    Expr::new(span, ExprNode::Ivar { name: provided.clone() }), Ty::Bool,
+                )),
+                push_mp,
+            ],
+        });
+        let clear = setter(&provided,
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: false } }),
+        );
+        stmts.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond,
+                then_branch: keep,
+                else_branch: clear,
+            },
+        ));
+    }
+    stmts.push(setter(&multiparameter_fields_field(), mp_read()));
+    let has_mp = with_ty(Expr::new(span, ExprNode::Send {
+        recv: Some(with_ty(Expr::new(span, ExprNode::Send {
+            recv: Some(mp_read()),
+            method: Symbol::from("length"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        }), Ty::Int)),
+        method: Symbol::from(">"),
+        args: vec![with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Int { value: 0 } }), Ty::Int)],
+        block: None,
+        parenthesized: false,
+    }), Ty::Bool);
+    stmts.push(setter(&multiparameter_unsupported_field(), with_ty(Expr::new(span, ExprNode::BoolOp {
+        op: crate::expr::BoolOpKind::And,
+        surface: Default::default(),
+        left: has_mp,
+        right: with_ty(Expr::new(span, ExprNode::Ivar { name: multiparameter_unsupported_field() }), Ty::Bool),
+    }), Ty::Bool)));
+    stmts.push(result_read());
+    let body = with_ty(Expr::new(span, ExprNode::Seq { exprs: stmts }), owner_ty.clone());
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("slice"),
+        receiver: MethodReceiver::Instance,
+        params: vec![Param::rest(keys.clone())],
+        body,
+        signature: Some(Ty::Fn(Box::new(FnTy {
+            params: vec![crate::ty::Param {
+                name: keys, ty: keys_ty.into(), kind: crate::ty::ParamKind::Rest,
+            }].into(),
+            block: None,
+            ret: std::sync::Arc::new(owner_ty),
+            effects: crate::effect::EffectSet::pure(),
+        }))),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    }
+}
+
+/// `def to_hash; to_h; end` — implicit Hash coercion (`Hash#merge(params)`,
+/// `**params`) supported by `ActionController::Parameters` in Rails.
+fn synth_to_hash(owner: &ClassId) -> MethodDef {
+    let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Str) };
+    let body = expr(
+        ExprNode::Send {
+            recv: Some(expr(ExprNode::SelfRef, Some(Ty::Class { id: owner.clone(), args: vec![].into() }))),
+            method: Symbol::from("to_h"),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        },
+        Some(hash_ty.clone()),
+    );
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("to_hash"),
+        receiver: MethodReceiver::Instance,
+        params: Vec::new(),
+        body,
+        signature: Some(fn_sig(vec![], hash_ty)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
     }
 }
 
@@ -3407,7 +3808,7 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
         // identity method instead would be the same no-op with a call.
         if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node {
             if method.as_str() == "compact" && args.is_empty() {
-                if let Some((resource, fields)) = match_permit_call(recv) {
+                if let Some((resource, fields)) = match_permit_call(recv, specs.strict_dynamic_expect) {
                     if let Some(spec) = specs.find(&resource, &fields, &nested_signature(recv)) {
                         let arg = factory_arg(recv, guard, e.span);
                         if spec.value_map() {
@@ -3426,9 +3827,9 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
         if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node {
             if method.as_str() == "merge"
                 && args.len() == 1
-                && match_permit_call(recv).is_some()
+                && match_permit_call(recv, specs.strict_dynamic_expect).is_some()
             {
-                let (resource, fields) = match_permit_call(e)?;
+                let (resource, fields) = match_permit_call(e, specs.strict_dynamic_expect)?;
                 let spec = specs.find(&resource, &fields, &nested_signature(e))?;
                 let ExprNode::Hash { entries, .. } = &*args[0].node else { return None };
                 // The factory reads the permit chain's own shape, under a
@@ -3446,10 +3847,10 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
         // body's tail the statements replace the `return`, which moves
         // onto the final `_p`.
         let defaults = |e: &Expr| -> Option<Expr> {
-            let (resource, fields, _) = match_reverse_merge(e)?;
+            let (resource, fields, _) = match_reverse_merge(e, specs.strict_dynamic_expect)?;
             let ExprNode::Send { recv: Some(recv), args, .. } = &*e.node else { unreachable!() };
             let ExprNode::Hash { entries, .. } = &*recv.node else { unreachable!() };
-            let (_, mut permitted, nested) = match_permit_call_full(&args[0])?;
+            let (_, mut permitted, nested) = match_permit_call_full(&args[0], specs.strict_dynamic_expect)?;
             let spec = specs.find(&resource, &fields, &nested_signature(e))?;
             // An array or hash key the chain permits and the struct
             // carries is permitted too: the request's value wins over its
@@ -3472,7 +3873,7 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
         if let Some(seq) = defaults(e) {
             return Some(seq);
         }
-        let (resource, fields) = match_permit_call(e)?;
+        let (resource, fields) = match_permit_call(e, specs.strict_dynamic_expect)?;
         let spec = specs.find(&resource, &fields, &nested_signature(e))?;
         Some(build_from_raw_call(&spec.class_id, e.span, factory_arg(e, guard, e.span)))
     })

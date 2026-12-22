@@ -97,6 +97,11 @@ Options:
                        diagnostics those gaps caused to notes. Combine
                        with --allow-unsupported to transpile an app that
                        is not fully covered yet.
+      --audit          With --target ruby, jruby or spinel: list the calls
+                       in your app's code that the emitted Ruby cannot
+                       answer (no such method, or the wrong number of
+                       arguments), found by reading it. They are warnings
+                       and do not change the exit code.
   -h, --help           Show this help and exit.
   -V, --version        Show version and exit.
 
@@ -146,8 +151,8 @@ fn cli() -> ExitCode {
                 }
             }
         }
-        Ok(Action::Transpile { target, input, out, allow_unsupported, survey, spinel_packages }) => {
-            match run_transpile(target, &input, &out, allow_unsupported, survey, &spinel_packages) {
+        Ok(Action::Transpile { target, input, out, allow_unsupported, survey, audit, spinel_packages }) => {
+            match run_transpile(target, &input, &out, allow_unsupported, survey, audit, &spinel_packages) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("roundhouse: {e}");
@@ -187,6 +192,7 @@ enum Action {
         out: PathBuf,
         allow_unsupported: bool,
         survey: bool,
+        audit: bool,
         spinel_packages: Vec<String>,
     },
     Site {
@@ -215,6 +221,7 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
     let mut out: Option<PathBuf> = None;
     let mut allow_unsupported = false;
     let mut survey = false;
+    let mut audit = false;
     let mut fractal = false;
     let mut files: Vec<String> = Vec::new();
     let mut report: Option<PathBuf> = None;
@@ -239,6 +246,7 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
             }
             "--allow-unsupported" => allow_unsupported = true,
             "--survey" => survey = true,
+            "--audit" => audit = true,
             "-t" | "--target" => {
                 let v = iter
                     .next()
@@ -287,6 +295,9 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
     if !spinel_packages.is_empty() && (fractal || site || archives.is_some() || target != Some(BuildTarget::Spinel)) {
         return Err("--spinel-package is only meaningful with --target spinel".into());
     }
+    if audit && (fractal || site || archives.is_some() || !target.is_some_and(roundhouse::emit::audit::gates)) {
+        return Err("--audit is only meaningful with --target ruby, jruby or spinel".into());
+    }
     if fractal {
         if target.is_some() || site || archives.is_some() || allow_unsupported {
             return Err("--target fractal cannot be combined with another --target, --site, --archives or --allow-unsupported".into());
@@ -323,7 +334,7 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
                 .unwrap_or_else(|| PathBuf::from("."));
             let out =
                 out.unwrap_or_else(|| PathBuf::from("out").join(target.as_str()));
-            Ok(Action::Transpile { target, input, out, allow_unsupported, survey, spinel_packages })
+            Ok(Action::Transpile { target, input, out, allow_unsupported, survey, audit, spinel_packages })
         }
         (None, true) => {
             let input = positional
@@ -359,6 +370,7 @@ fn run_transpile(
     out: &std::path::Path,
     allow_unsupported: bool,
     survey: bool,
+    audit: bool,
     spinel_packages: &[String],
 ) -> Result<(), String> {
     // The concern-accessor admission check observes the analyzed app.
@@ -380,18 +392,18 @@ fn run_transpile(
         }
         OBSERVED.with(|c| c.set(true));
     }
-    let mut first = transpile(target, input, out, allow_unsupported, survey, defer, spinel_packages)?;
+    let mut first = transpile(target, input, out, allow_unsupported, survey, audit, defer, spinel_packages)?;
     if let Transpiled::Observe { gems, key } = first {
-        let emit_ruby = |tmp: &std::path::Path| transpile(BuildTarget::Ruby, input, tmp, true, false, false, &[]).map(|_| ());
+        let emit_ruby = |tmp: &std::path::Path| transpile(BuildTarget::Ruby, input, tmp, true, false, false, false, &[]).map(|_| ());
         match roundhouse::timings::phase("observe shapes", || roundhouse::observed_shapes::observe(input, &gems, &key, roundhouse::observed_shapes::Boot::Tree(&emit_ruby))) {
             Ok(patches) => roundhouse::observed_shapes::install(patches),
             Err(why) => eprintln!("roundhouse: note: {} change a class held in a variable, and observing the boot did not answer it: {why}", gems.join(", ")),
         }
         OBSERVED.with(|c| c.set(true));
-        first = transpile(target, input, out, allow_unsupported, survey, defer, spinel_packages)?;
+        first = transpile(target, input, out, allow_unsupported, survey, audit, defer, spinel_packages)?;
     }
     if first == Transpiled::Overturned {
-        transpile(target, input, out, allow_unsupported, survey, false, spinel_packages)?;
+        transpile(target, input, out, allow_unsupported, survey, audit, false, spinel_packages)?;
     }
     roundhouse::observed_shapes::uninstall();
     Ok(())
@@ -418,6 +430,7 @@ fn transpile(
     out: &std::path::Path,
     allow_unsupported: bool,
     survey: bool,
+    audit: bool,
     defer: bool,
     spinel_packages: &[String],
 ) -> Result<Transpiled, String> {
@@ -585,6 +598,7 @@ fn transpile(
     // queue_adapter :sidekiq is honored on the Ruby family only; the other
     // targets say once that the app's jobs run in process there.
     analyze_diags.extend(roundhouse::lower::job_payload::sidekiq_adapter_target_warning(&app, target));
+    analyze_diags.extend(roundhouse::lower::counter_cache_target::counter_cache_target_warnings(&app, target));
 
     // A diagnostic whose root cause is a recorded ingest gap is OUR
     // coverage problem, not the app's: the nil placeholder survey mode
@@ -623,14 +637,15 @@ fn transpile(
     };
     // The Ruby family and Spinel write Ruby, which the audit reads back: a
     // send on an app model the written Ruby defines nothing for is an
-    // error. `ROUNDHOUSE_AUDIT` also lists the warnings, on other classes.
+    // error. `--audit` also lists the warnings about the app's own code,
+    // `ROUNDHOUSE_AUDIT` those about its gems' too.
     let list_audit = std::env::var_os("ROUNDHOUSE_AUDIT").is_some();
     let gates = roundhouse::emit::audit::gates(target);
-    let audit = list_audit || gates;
-    let run_emit = || if audit { roundhouse::emit::ruby::record_rendered(emit) } else { (emit(), Vec::new()) };
+    let read_back = list_audit || gates;
+    let run_emit = || if read_back { roundhouse::emit::ruby::record_rendered(emit) } else { (emit(), Vec::new()) };
     let (((files_result, mut diags), rendered), carried_extension_gems) =
         if target == BuildTarget::Spinel && !spinel_packages.is_empty() { project::record_carried_extension_gems(run_emit) } else { (run_emit(), Vec::new()) };
-    if audit
+    if read_back
         && let Ok(files) = &files_result
     {
         let started = std::time::Instant::now();
@@ -641,6 +656,24 @@ fn transpile(
                 eprintln!("{}", d.render(&app.sources));
             }
             eprintln!("roundhouse: audit: {} send(s) resolve to no emitted method ({:?})", findings.len(), started.elapsed());
+        } else {
+            // The errors are printed with the rest of the diagnostics below.
+            let warnings: Vec<_> = findings
+                .iter()
+                .filter(|d| d.severity == Severity::Warning && roundhouse::emit::audit::in_app(d, &app.sources))
+                .collect();
+            if audit {
+                for d in &warnings {
+                    eprintln!("roundhouse: audit: {}", d.render(&app.sources));
+                }
+            }
+            if audit || !warnings.is_empty() {
+                eprintln!(
+                    "roundhouse: audit: {} call(s) in the app's code look unanswered by the emitted Ruby{}",
+                    warnings.len(),
+                    if audit { "" } else { " (warnings) — rerun with --audit to list them" }
+                );
+            }
         }
         if gates {
             diags.extend(findings.into_iter().filter(|d| d.severity == Severity::Error));

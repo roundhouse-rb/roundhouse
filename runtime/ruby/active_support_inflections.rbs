@@ -14,6 +14,8 @@ module ActiveSupport
   def self.camelcase: (String? text) -> String
   def self.titlecase: (String? text) -> String
   def self.classify: (String? text) -> String
+  def self.upcase_first: (String? text) -> String
+  def self.downcase_first: (String? text) -> String
   def self.dasherize: (String? text) -> String
   def self.deconstantize: (String? text) -> String
   def self.foreign_key: (String? text) -> String

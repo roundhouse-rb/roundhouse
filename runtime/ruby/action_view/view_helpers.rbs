@@ -68,6 +68,7 @@ module ActionView
     def self.jbuilder_fragment_read: (String key) -> String?
     def self.jbuilder_fragment_write: (String key, String value) -> String
     def self.to_query: (Hash[Symbol, untyped] params) -> String
+    def self.route_query_suffix: (Hash[Symbol, untyped] params) -> String
     def self.to_query_pairs: (Hash[Symbol, untyped] params, String namespace) -> String
     def self.to_query_value: (String name, untyped value) -> String
     def self.button_to_attr_escape: (String s) -> String
@@ -205,6 +206,7 @@ module ActionView
     def self.css_extname?: (String path) -> bool
     def self.first_char_index: (String s, String ch) -> Integer
     def self.javascript_include_tag: (String | Symbol source, ?Hash[Symbol, untyped] opts) -> String
+    def self.javascript_tag: (String content, ?Hash[Symbol, untyped] opts) -> String
 
     # Asset helpers. `source` is the image path/name; `skip_pipeline`
     # (and absolute/protocol-relative sources) returns it verbatim.
@@ -221,6 +223,7 @@ module ActionView
     def self.path_to_javascript: (String source, ?skip_pipeline: bool) -> String
     def self.javascript_path: (String source, ?skip_pipeline: bool) -> String
 
+    def self.attr_escape: (String s) -> String
     def self.tag: (Symbol name, ?Hash[Symbol, untyped]? opts, ?bool open, ?bool escape) -> String
     def self.content_tag: (Symbol name, ?(String | Integer | nil) content, ?Hash[Symbol, untyped] opts) -> String
     def self.content_tag_html: (Symbol name, String html, ?Hash[Symbol, untyped] opts) -> String
@@ -243,6 +246,8 @@ module ActionView
     # String channel name or composed Array; JSON.generate handles either.
     def self.turbo_stream_from: (String | Array[untyped] stream, String channel) -> String
     def self.signed_stream_name: (String | Array[untyped] stream) -> String
+    def self.stream_name_text: (String | Array[untyped] stream) -> String
+    def self.stream_part_text: (untyped part) -> String
   
     # ── form_with primitives ───────────────────────────────────────
     # Small typed-scalar helpers callable from macro-inlined form_with
@@ -250,8 +255,8 @@ module ActionView
     # rationale.
     def self.csrf_token_hidden_input: () -> String
     def self.csrf_token_hidden_input_for: (String action, String method) -> String
-    def self.button_to_params: (Hash[untyped, untyped]? params) -> String
-    def self.button_to_param_entry: (String name, Integer position, untyped value) -> String
+    def self.button_to_params: (radio_dynamic_arg params) -> String
+    def self.button_to_param_input: (String name, untyped value) -> String
     def self.form_authenticity_token_for: (String action, String method) -> String
     def self.hidden_autocomplete_attr: () -> String
     def self.keep_hidden_autocomplete: () -> String
@@ -275,6 +280,7 @@ module ActionView
     type radio_option_value = String | Symbol | Integer | Float | bool | nil | Hash[Symbol, String | Symbol | Integer | Float | bool | nil] | Array[String | Symbol | nil]
     type radio_dynamic_arg = radio_scalar_arg | Hash[Symbol, radio_option_value]
     def self.attr_falsy?: (radio_dynamic_arg | Array[String | Symbol | nil] val) -> bool
+    def self.untyped_attrs: () -> Hash[Symbol, untyped]
     def self.radio_button_tag_build: (radio_scalar_arg name, radio_scalar_arg value, bool is_checked, radio_dynamic_arg opts) -> String
     def self.radio_button_tag_3: (radio_scalar_arg name, radio_scalar_arg value, radio_dynamic_arg third) -> String
     def self.radio_button_tag_4: (radio_scalar_arg name, radio_scalar_arg value, radio_dynamic_arg checked, radio_dynamic_arg options) -> String
@@ -283,6 +289,9 @@ module ActionView
     def self.color_value_attr: (String | Integer | Float | bool | nil value) -> String
     def self.color_field_value_attr: (String | Integer | Float | bool | nil option, String | Integer | Float | bool | nil value) -> String
     def self.validated_color: (String s) -> String
+    def self.escape_javascript: (String? text) -> String
+    def self.time_select_html: (String name, String id, String value, String now, Integer hour, Integer minute, String attrs, String hidden_attrs, String separator) -> String
+    def self.time_select_options: (String name, String id, Integer part, Integer selected, Integer count, String attrs) -> String
     def self.datetime_local_value_attr: (String | Integer | Float | bool | nil value) -> String
     def self.hex_digits?: (String s) -> bool
     def self.current_page_match?: (String request_method, String request_path, String request_fullpath, String request_origin, String path) -> bool
@@ -317,6 +326,8 @@ module ActionView
     # (rust2 `HashMap<String, Value>`, TS `Record<string, …>`), and
     # Crystal's already-Symbol-keyed callers finally match the param.
     def self.render_attrs: (Hash[Symbol, untyped] attrs) -> String
+    def self.form_input_tag: (String ty, String name, String id, String value_attr, Hash[Symbol, untyped] opts) -> String
+    def self.form_text_area_tag: (String name, String id, String escaped_body, Hash[Symbol, untyped] opts) -> String
     def self.attr_value_text: (String name, untyped v) -> String
     # Rails' ERB::Util.xml_name_escape on an attribute name (ASCII
     # rule exact; a non-ASCII character becomes "_").

@@ -35,6 +35,34 @@ module ActiveRecord
         @compress = true
         @compression_threshold = DEFAULT_COMPRESSION_THRESHOLD
       end
+
+      def [](key)
+        case key.to_s
+        when "primary_key" then @primary_key
+        when "deterministic_key" then @deterministic_key
+        when "key_derivation_salt" then @key_derivation_salt
+        when "support_unencrypted_data" then @support_unencrypted_data
+        when "extend_queries" then @extend_queries
+        when "compress" then @compress
+        when "compression_threshold" then @compression_threshold
+        else
+          raise KeyError, "unknown ActiveRecord::Encryption config key: #{key.inspect}"
+        end
+      end
+
+      def []=(key, value)
+        case key.to_s
+        when "primary_key" then @primary_key = value
+        when "deterministic_key" then @deterministic_key = value
+        when "key_derivation_salt" then @key_derivation_salt = value
+        when "support_unencrypted_data" then @support_unencrypted_data = value ? true : false
+        when "extend_queries" then @extend_queries = value ? true : false
+        when "compress" then @compress = value ? true : false
+        when "compression_threshold" then @compression_threshold = value.to_i
+        else
+          raise KeyError, "unknown ActiveRecord::Encryption config key: #{key.inspect}"
+        end
+      end
     end
 
     @config = Config.new

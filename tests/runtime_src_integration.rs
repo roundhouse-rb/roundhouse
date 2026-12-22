@@ -324,10 +324,11 @@ fn count_gradual_recurse(e: &Expr, total: &mut usize) {
         N::Assign { value, .. } | N::OpAssign { value, .. } => count_gradual_recurse(value, total),
         N::Yield { args } => for a in args { count_gradual_recurse(a, total); },
         N::Raise { value } | N::Return { value } => count_gradual_recurse(value, total),
-        N::Super { args } => {
+        N::Super { args, block } => {
             if let Some(args) = args {
                 for a in args { count_gradual_recurse(a, total); }
             }
+            if let Some(b) = block { count_gradual_recurse(b, total); }
         }
         N::BeginRescue { body, rescues, else_branch, ensure, .. } => {
             count_gradual_recurse(body, total);
@@ -489,11 +490,14 @@ fn collect_untyped(e: &Expr, path: &str, out: &mut Vec<String>) {
         ExprNode::Return { value } => {
             collect_untyped(value, &format!("{path}/return.value"), out)
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, block } => {
             if let Some(args) = args {
                 for (i, a) in args.iter().enumerate() {
                     collect_untyped(a, &format!("{path}/super.arg[{i}]"), out);
                 }
+            }
+            if let Some(b) = block {
+                collect_untyped(b, &format!("{path}/super.block"), out);
             }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
@@ -1566,7 +1570,37 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1231 on merging origin/main (71487ab0f).
     // MEASURED 1233 with ActionDispatch::Request#set_header ending in a value read (+2 in action_dispatch/request.rb: Seq + trailing untyped value).
     // MEASURED 1234 merging origin/main's sum_integer delegate (+1) with the above.
-    const CEILING: usize = 1234;
+    // MEASURED 1242 on merging origin/main (2a33b2c9a).
+    // MEASURED 1238 on `ActiveRecord::Result.inserting` (1234): the inlined `insert_all` hands each given row, an
+    // attribute Hash of mixed values, to its block and keeps what the block answers (+4 in active_record/connection.rb).
+    // The ceiling is the measure.
+    // MEASURED 1236 merging the two above.
+    // MEASURED 1245 after #2857: AttachedMany's select/reject/find/filter_map test or keep what their block answers,
+    // which Ruby reads by truthiness (+7 in active_storage.rb), and `stream_part_text` takes a stream part untyped
+    // because a strict target cannot stringify a part narrowed to String (+2 in action_view/view_helpers.rb).
+    // MEASURED 1246 with `ActionController::InvalidCrossOriginRequest` (1245): its `initialize(msg = …)` hands the
+    // message to `super` as `InvalidAuthenticityToken`'s does (+1 in action_controller/parameter_missing.rb).
+    // MEASURED 1251 with a multi-column `where` Hash kept as a predicate for each key, and another table's for each
+    // of its columns (+5 in active_record/relation.rb: a mixed value, its key and column on their way into a Hash of
+    // their own). The ceiling is the measure.
+    // MEASURED 1252 with a mail's own view state (1251): `__processing` clears what a helper kept for the mail
+    // before it in `Thread.current`, whose slots have no type (+1 in action_mailer.rb).
+    // MEASURED 1252 with `Relation#find` given a block (+1 in active_record/relation.rb: the block's answer is read
+    // by truthiness, as `detect`'s is). The ceiling is the measure.
+    // MEASURED 1253 merging the two above.
+    // MEASURED 1253 with what was sent cast by its column (1251): `column_bound_value` asks one thing more of its value,
+    // which has no type before it is asked (+1 in active_record/relation.rb), and a bulk write tests what an enum stores
+    // for a label, an Integer or a String (+1 in active_record/connection.rb).
+    // MEASURED 1255 merging that with the two above.
+    // MEASURED 1256 with the grouped aggregates' Hashes (`group_sum`, `group_sum_integer`, `group_count_of`): each
+    // files its rows under a group key, which is whatever the grouped column holds, as `group_count`'s is (+3 in
+    // active_record/relation.rb). The ceiling is the measure.
+    // MEASURED 1258 merging the two above.
+    // MEASURED 1259 with a windowed distinct grouped count counting its keys through `group_count_of` (+1, there too).
+    // MEASURED 1276 with `increment` / `decrement` and their bang forms (+17, in active_record/connection.rb): a column
+    // named at run time holds an Integer, a Float or a decimal, and the amount added is any of them, so the sum, the
+    // difference handed to `update_counters` and what that writes stay untyped. The ceiling is the measure.
+    const CEILING: usize = 1276;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

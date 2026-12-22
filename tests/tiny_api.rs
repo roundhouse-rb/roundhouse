@@ -228,7 +228,7 @@ fn run_on_cruby(name: &str, script: &str) -> (Output, PathBuf) {
     (output, scratch)
 }
 
-fn assert_ran(output: &Output, scratch: &Path, marker: &str) {
+fn assert_printed(output: &Output, scratch: &Path, marker: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains(marker),
@@ -236,6 +236,10 @@ fn assert_ran(output: &Output, scratch: &Path, marker: &str) {
         scratch.display(),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn assert_ran(output: &Output, scratch: &Path, marker: &str) {
+    assert_printed(output, scratch, marker);
     // Only a passing run is cleaned up; a failing one is the evidence.
     let _ = std::fs::remove_dir_all(scratch);
 }
@@ -452,10 +456,16 @@ fn build_app(name: &str) -> PathBuf {
     scratch
 }
 
+// Not a build per test: each took minutes, and the tests send one unchanged app different requests.
+fn shared_app() -> &'static Path {
+    static APP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    APP.get_or_init(|| build_app("app"))
+}
+
 /// The built app serving HTTP on a free local port, with one OS worker
-/// and a fresh SQLite file in the tree (not `:memory:`: the boot creates
+/// and its own SQLite file in the tree (not `:memory:`: the boot creates
 /// the schema on one connection and requests are served on others).
-/// Its output goes to `server.log` in the tree; the process is killed
+/// Its output goes to `<name>.log` in the tree; the process is killed
 /// when this is dropped.
 struct Server {
     child: Child,
@@ -464,18 +474,18 @@ struct Server {
 }
 
 impl Server {
-    fn start(scratch: &Path) -> Server {
+    fn start(scratch: &Path, name: &str) -> Server {
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .expect("pick a free port")
             .port();
-        let log = scratch.join("server.log");
-        let out = std::fs::File::create(&log).expect("create server.log");
-        let err = out.try_clone().expect("clone server.log");
+        let log = scratch.join(format!("{name}.log"));
+        let out = std::fs::File::create(&log).expect("create the server's log");
+        let err = out.try_clone().expect("clone the server's log");
         let child = Command::new(scratch.join("build/bin/blog"))
             .current_dir(scratch)
             .env("PORT", port.to_string())
-            .env("BLOG_DB", scratch.join("tiny_api.sqlite3"))
+            .env("BLOG_DB", scratch.join(format!("{name}.sqlite3")))
             .env("SPINEL_WORKERS", "1")
             .stdout(out)
             .stderr(err)
@@ -550,8 +560,8 @@ impl Drop for Server {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn spinel_gate_literal_json_routes_match() {
-    let scratch = build_app("literal-json-routes");
-    let server = Server::start(&scratch);
+    let scratch = shared_app();
+    let server = Server::start(scratch, "literal-json-routes");
     for (path, expected) in [
         ("/feed.json", "literal"),
         ("/formats", "collection"),
@@ -562,8 +572,6 @@ fn spinel_gate_literal_json_routes_match() {
         assert_eq!((status, body.as_str()), (200, expected), "GET {path}: {}", server.log());
     }
     assert_eq!(server.request("GET", "/missing.json", "").0, 404);
-    drop(server);
-    std::fs::remove_dir_all(scratch).expect("clean passing tree");
 }
 
 /// `main.rb` starts no server when it is required: a compile root that
@@ -628,20 +636,38 @@ fn spinel_gate_main_starts_no_server_when_required() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn spinel_gate_unrouted_paths_answer_404() {
-    let scratch = build_app("unrouted");
-    let server = Server::start(&scratch);
+    let scratch = shared_app();
+    let server = Server::start(scratch, "unrouted");
     for path in ["/", "/parts", "/widgets/1/parts"] {
         let (status, _, body) = server.request("GET", path, "");
         assert_eq!(
             status,
             404,
-            "GET {path}: {body}\nkept in {}\n=== server.log ===\n{}",
+            "GET {path}: {body}\nkept in {}\n=== the server's log ===\n{}",
             scratch.display(),
             server.log()
         );
     }
-    drop(server);
-    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// The model scripts against the emitted app's boot chain, compiled into one
+/// binary that runs the one named by its first argument.
+fn shared_contract() -> &'static Path {
+    static CONTRACT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        let scratch = emit_spinel("contract");
+        let contract = format!(
+            "require_relative \"boot\"\nDb.configure(\":memory:\")\n\
+             Schema.statements.each {{ |sql| Db.exec(sql) }}\n\
+             ActiveRecord.adapter = SqliteAdapter\n\
+             if ARGV[0] == \"models\"\n{MODELS}\nend\n\
+             if ARGV[0] == \"relation-projections\"\n{RELATION_PROJECTIONS}\nend\n"
+        );
+        std::fs::write(scratch.join("contract.rb"), contract).expect("write contract.rb");
+        let spinel = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
+        compile(&scratch, &spinel, &["contract.rb", "--rbs", ".", "-o", "contract"]);
+        scratch
+    })
 }
 
 /// The CRuby lane's model script, compiled by Spinel against the
@@ -651,20 +677,13 @@ fn spinel_gate_unrouted_paths_answer_404() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn spinel_gate_models_run() {
-    let scratch = emit_spinel("models");
-    let contract = format!(
-        "require_relative \"boot\"\nDb.configure(\":memory:\")\n\
-         Schema.statements.each {{ |sql| Db.exec(sql) }}\n\
-         ActiveRecord.adapter = SqliteAdapter\n{MODELS}"
-    );
-    std::fs::write(scratch.join("contract.rb"), contract).expect("write contract.rb");
-    let spinel = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
-    compile(&scratch, &spinel, &["contract.rb", "--rbs", ".", "-o", "contract"]);
+    let scratch = shared_contract();
     let output = Command::new(scratch.join("contract"))
-        .current_dir(&scratch)
+        .arg("models")
+        .current_dir(scratch)
         .output()
         .expect("run contract");
-    assert_ran(&output, &scratch, "TINY API MODELS OK");
+    assert_printed(&output, scratch, "TINY API MODELS OK");
 }
 
 const DURATION_COMPARISONS: &str = r#"
@@ -706,19 +725,11 @@ fn cruby_gate_relation_projects_multiple_columns() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn spinel_gate_relation_projects_multiple_columns() {
-    let scratch = emit_spinel("relation-projections");
-    let contract = format!(
-        "require_relative \"boot\"\nDb.configure(\":memory:\")\n\
-         Schema.statements.each {{ |sql| Db.exec(sql) }}\n\
-         ActiveRecord.adapter = SqliteAdapter\n{RELATION_PROJECTIONS}"
-    );
-    std::fs::write(scratch.join("contract.rb"), contract).expect("write contract.rb");
-    let spinel = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
-    compile(&scratch, &spinel, &["contract.rb", "--rbs", ".", "-o", "contract"]);
+    let scratch = shared_contract();
     let output = Command::new(scratch.join("contract"))
-        .current_dir(&scratch).env("SPINEL_GC_STRESS", "1")
+        .arg("relation-projections").current_dir(scratch).env("SPINEL_GC_STRESS", "1")
         .output().expect("run contract");
-    assert_ran(&output, &scratch, "RELATION PROJECTIONS OK");
+    assert_printed(&output, scratch, "RELATION PROJECTIONS OK");
 }
 
 #[test]
@@ -767,14 +778,14 @@ fn spinel_gate_numeric_duration_comparisons_match_rails() {
 #[test]
 #[ignore = "#163, then the Spinel `render json:` fallback (ActionController::JsonRender undefined): routed requests answer 500; also requires the Spinel toolchain"]
 fn issue_163_spinel_api_controllers_answer_json_requests() {
-    let scratch = build_app("issue-163");
-    let server = Server::start(&scratch);
+    let scratch = shared_app();
+    let server = Server::start(scratch, "issue-163");
     let json = |method: &str, path: &str, want: u16, body: &str| -> serde_json::Value {
         let (status, content_type, text) = server.request(method, path, body);
         assert!(
             status == want && content_type.starts_with("application/json"),
             "{method} {path} answered {status} ({content_type:?}), want {want} JSON: {text}\n\
-             kept in {}\n=== server.log ===\n{}",
+             kept in {}\n=== the server's log ===\n{}",
             scratch.display(),
             server.log()
         );
@@ -824,6 +835,4 @@ fn issue_163_spinel_api_controllers_answer_json_requests() {
     );
     assert_eq!(json("GET", &path, 200, "")["name"], "cog");
 
-    drop(server);
-    let _ = std::fs::remove_dir_all(&scratch);
 }

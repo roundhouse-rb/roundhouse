@@ -644,3 +644,70 @@ end
         "a consuming **rest still flattens:\n{src}"
     );
 }
+
+/// The app's one `def take(**coins)` says nothing about `people.take(1)`:
+/// on a receiver of unknown type only an argument the source wrote with
+/// `**` is written back as one, whatever a pass made of it since.
+#[test]
+fn an_argument_never_splatted_stays_as_it_is_on_an_unknown_receiver() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    let mut tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    tree.insert(
+        PathBuf::from("app/models/till.rb"),
+        br#"class Till
+  def take(**coins)
+    ring(**coins)
+  end
+
+  def match?(**coins)
+    ring(**coins)
+  end
+
+  def ring(**coins)
+    open(**coins)
+  end
+
+  def open(**coins)
+    coins
+  end
+end
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        PathBuf::from("app/models/clerk.rb"),
+        br#"class Clerk
+  def front(people, places)
+    [people.take(1), people.take(places)]
+  end
+
+  def known?(name, pattern)
+    name.match?(pattern)
+  end
+
+  def paid(till, coins)
+    [till.ring(**coins), till.ring(**coins, dimes: 1)]
+  end
+
+  def paid_if_any(till, coins)
+    [till.ring(**coins.presence), till.ring(**{ dimes: coins, cents: nil }.compact_blank), till.ring(**coins.try(:to_h))]
+  end
+end
+"#
+        .to_vec(),
+    );
+    tree.insert(PathBuf::from("config/routes.rb"), b"Rails.application.routes.draw do\nend\n".to_vec());
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+    let src = emit_library(&app)
+        .into_iter()
+        .filter(|f| f.path.to_string_lossy().ends_with("models/clerk.rb"))
+        .map(|f| f.content)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(src.contains("people.take(1), people.take(places)"), "the Array's own `take`:\n{src}");
+    assert!(src.contains("name.match?(pattern)"), "the String's own `match?`:\n{src}");
+    assert!(src.contains("till.ring(**coins)") && src.contains("till.ring(**coins.merge("), "written with `**`:\n{src}");
+    assert_eq!(src.matches("till.ring(**").count(), 5, "written with `**` around a call that is lowered:\n{src}");
+}

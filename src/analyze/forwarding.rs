@@ -59,7 +59,10 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
                 Some("forwarding declarations in reopened class fragments are not verified")
             } else if method.receiver == MethodReceiver::Class
                 && app.models.iter().any(|m| &m.name == owner)
-                && (crate::lower::scope_chain::mentions_bare_chain_start(&method.body)
+                && (crate::lower::scope_chain::mentions_bare_chain_start(
+                    &method.body,
+                    crate::lower::scope_chain::defines_own_unscoped(&app.models, Some(owner)),
+                )
                     || scoped
                         .iter()
                         .any(|d| &d.model == owner && d.method == method.name))
@@ -107,7 +110,7 @@ pub(crate) fn unverified_full_super_declarations(app: &App) -> Vec<Span> {
         method: &MethodDef,
         expr: &Expr,
     ) -> bool {
-        if let ExprNode::Super { args } = &*expr.node
+        if let ExprNode::Super { args, .. } = &*expr.node
             && args.as_ref().is_none_or(|args| has_forwarding(args))
             && destination(app, contracts, Some((owner, method)), expr, None).is_none()
         {
@@ -225,7 +228,7 @@ fn walk(
     out: &mut Vec<Diagnostic>,
 ) {
     let forwards_keywords = match &*e.node {
-        ExprNode::Send { args, .. } | ExprNode::Super { args: Some(args) } => {
+        ExprNode::Send { args, .. } | ExprNode::Super { args: Some(args), .. } => {
             args.iter().any(|a| {
                 matches!(
                     &*a.node,
@@ -276,7 +279,7 @@ fn walk(
     }
     let forwards = match &*e.node {
         ExprNode::Send { args, .. } => has_forwarding(args),
-        ExprNode::Super { args } => args
+        ExprNode::Super { args, .. } => args
             .as_ref()
             .map_or(enclosing.params.iter().any(|p| p.forwarding), |a| {
                 has_forwarding(a)
@@ -669,7 +672,7 @@ fn keyword_calls_with_index(
     ) {
         let args = match &*e.node {
             ExprNode::Send { args, .. } => Some(args.as_slice()),
-            ExprNode::Super { args: Some(args) } => Some(args.as_slice()),
+            ExprNode::Super { args: Some(args), .. } => Some(args.as_slice()),
             _ => None,
         };
         let has_splat = args.is_some_and(|a| {
@@ -807,7 +810,7 @@ fn data_define_super_initialize(
     if !app.native_data_super_keywords || !has_splat || contracts.app_defines_data {
         return false;
     }
-    let (Some((owner, enclosing)), ExprNode::Super { args: Some(_) }) = (context, &*call.node)
+    let (Some((owner, enclosing)), ExprNode::Super { args: Some(_), .. }) = (context, &*call.node)
     else {
         return false;
     };
@@ -1204,6 +1207,19 @@ impl<'a> SourceContractIndex<'a> {
                 super::model_includes(model).into_iter(),
             );
             if !class_owners.contains(&model.name) {
+                if app.native_library_keywords {
+                    for method in model.methods() {
+                        if !method.name_span.is_synthetic()
+                            && method.params.iter().any(|param| param.keyword)
+                            && !method.params.iter().any(|param| {
+                                param.forwarding || param.from_keyword || param.from_kwrest
+                            })
+                        {
+                            index.native_keyword_methods.insert(method.name_span);
+                            index.native_keyword_selectors.insert(method.name.clone());
+                        }
+                    }
+                }
                 index.add_methods(&model.name, model.methods(), true);
             }
             index.virtual_owners.push(&model.name);
@@ -1275,7 +1291,7 @@ impl<'a> SourceContractIndex<'a> {
                     names.insert(Symbol::from("initialize"));
                 }
             }
-            if let ExprNode::Super { args: Some(args) } = &*e.node
+            if let ExprNode::Super { args: Some(args), .. } = &*e.node
                 && has_source_packet(args)
             {
                 names.insert(enclosing.clone());

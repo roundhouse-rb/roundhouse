@@ -1434,7 +1434,20 @@ fn ingest_route_stmts<'pr>(
             continue;
         }
 
-        if call.receiver().is_some_and(|recv| recv.as_local_variable_read_node().is_some()) {
+        if let Some(local) = call.receiver().and_then(|recv| recv.as_local_variable_read_node()) {
+            // Not forgotten like a list: a forgotten String reads as an absent option (`controller: p` defaulted), and
+            // `p.replace("new")` may change the one a later `path: p` reads, an alias of it too.
+            if matches!(eval::get(constant_id_str(&local.name()).as_ref()), Some(eval::RVal::Str(_))) {
+                let err = IngestError::Unsupported {
+                    file: file.into(),
+                    message: format!(
+                        "a call on the String `{}` the routes read may change it in place; the walker reads it as bound",
+                        constant_id_str(&local.name())
+                    ),
+                };
+                // Not recorded and skipped: the statements after it in the loop would read the String as bound.
+                return Err(err);
+            }
             eval::forget_lists();
         }
         if call.receiver().is_some_and(|recv| cx.strict || recv.as_self_node().is_none()) {
@@ -2683,11 +2696,15 @@ fn redirect_block(block: ruby_prism::BlockNode<'_>, status: u16) -> Option<(Stri
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    if names.len() > 2 || names.iter().any(|name| name != "_" && name != "params" && name != "request" && name != "req") {
+    if names.len() > 2 || names.iter().any(|name| !name.starts_with('_') && name != "params" && name != "request" && name != "req") {
         return None;
     }
     let body = block.body()?;
     let source = super::expr::ingest_expr(&body, "<redirect>").ok()?;
+    let unused_underscored: Vec<&str> = names.iter().filter(|n| n.starts_with('_')).map(String::as_str).collect();
+    if !unused_underscored.is_empty() && expr_references_any(&source, &unused_underscored) {
+        return None;
+    }
     if !redirect_expression_is_string(&source) {
         return None;
     }
@@ -2696,6 +2713,65 @@ fn redirect_block(block: ruby_prism::BlockNode<'_>, status: u16) -> Option<(Stri
     // parameter named `req` is the same object.
     rendered = rendered.replace("req.", "request.");
     Some((format!("\u{0}{rendered}"), status))
+}
+
+fn expr_references_any(expr: &crate::expr::Expr, names: &[&str]) -> bool {
+    let mut found = false;
+    fn walk(e: &crate::expr::Expr, names: &[&str], found: &mut bool) {
+        if *found || names.is_empty() {
+            return;
+        }
+        match &*e.node {
+            crate::expr::ExprNode::Var { name, .. } if names.contains(&name.as_str()) => {
+                *found = true;
+                return;
+            }
+            crate::expr::ExprNode::Send { recv: None, method, args, block: None, .. }
+                if args.is_empty() && names.contains(&method.as_str()) =>
+            {
+                *found = true;
+                return;
+            }
+            crate::expr::ExprNode::Let { name, value, body, .. } => {
+                walk(value, names, found);
+                let inner: Vec<&str> = names.iter().copied().filter(|n| *n != name.as_str()).collect();
+                walk(body, &inner, found);
+                return;
+            }
+            crate::expr::ExprNode::Lambda {
+                params,
+                rest_param,
+                extra_params,
+                block_param,
+                block_locals,
+                body,
+                ..
+            } => {
+                for p in extra_params {
+                    if let Some(d) = &p.default {
+                        walk(d, names, found);
+                    }
+                }
+                let inner: Vec<&str> = names
+                    .iter()
+                    .copied()
+                    .filter(|n| {
+                        !params.iter().any(|p| p.as_str() == *n)
+                            && rest_param.as_ref().map(|p| p.as_str()) != Some(*n)
+                            && !extra_params.iter().any(|p| p.name.as_str() == *n)
+                            && block_param.as_ref().map(|p| p.as_str()) != Some(*n)
+                            && !block_locals.iter().any(|p| p.as_str() == *n)
+                    })
+                    .collect();
+                walk(body, &inner, found);
+                return;
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, names, found));
+    }
+    walk(expr, names, &mut found);
+    found
 }
 
 /// `status:` on `redirect`. An integer is the code. A symbol is read
@@ -2792,6 +2868,11 @@ fn redirect_expression_is_string_in(
                     redirect_expression_is_string_in(arg, strings);
                 }
                 return recv_ok;
+            }
+            if recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. }))
+                && !method.as_str().ends_with('?')
+            {
+                return true;
             }
             matches!(method.as_str(), "query_string" | "path" | "fullpath" | "to_s" | "+" | "[]")
         }
@@ -3778,8 +3859,7 @@ mod eval {
             return Some(RVal::Str(String::from_utf8_lossy(s.unescaped()).into_owned()));
         }
         if let Some(s) = node.as_symbol_node() {
-            let loc = s.content_loc();
-            return Some(RVal::Sym(String::from_utf8_lossy(loc.as_slice()).into_owned()));
+            return Some(RVal::Sym(String::from_utf8_lossy(s.unescaped()).into_owned()));
         }
         if node.as_nil_node().is_some() {
             return Some(RVal::Nil);
@@ -4846,7 +4926,7 @@ fn ingest_resources_route(
                 // answers them with the human HTML flow.
                 "controller" => controller = rname(&value),
                 "to" => {
-                    let target = string_value(&value).and_then(|to| to.split_once('#').map(|(c, a)| (c.to_string(), a.to_string())));
+                    let target = rstring(&value).and_then(|to| to.split_once('#').map(|(c, a)| (c.to_string(), a.to_string())));
                     let Some((to_controller, action)) = target else {
                         return Err(IngestError::Unsupported {
                             file: file.into(),
@@ -4866,13 +4946,13 @@ fn ingest_resources_route(
                 // path binds `:task_id` and the controller reads
                 // `params[:task_id]`. Dropped, the path bound `:id`
                 // and the lowered action read nil (#84).
-                "param" => param = symbol_or_string_value(&value).map(|s| Symbol::from(s.as_str())),
+                "param" => param = rname(&value).map(|s| Symbol::from(s.as_str())),
                 // `path: "components"` renames the URL SEGMENT and nothing
                 // else (`/components`, still `parts_path` and
                 // `PartsController`). Rails strips the slashes, so
                 // `path: "/components"` is the same segment.
                 "path" => {
-                    let Some(raw) = symbol_or_string_value(&value) else {
+                    let Some(raw) = rname(&value) else {
                         return Err(IngestError::Unsupported {
                             file: file.into(),
                             message: format!(

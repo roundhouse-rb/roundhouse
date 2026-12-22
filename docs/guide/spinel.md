@@ -335,8 +335,9 @@ cleanly, and when it does not, the failure is in one of two places:
 
 - **`spin build` fails in the compiler.** Spinel could not type
   something roundhouse emitted. That is a bug in one or the other and
-  is filed as such; the project's CI tracks Spinel's `master` unpinned
-  for exactly this reason, and the error message names the emitted
+  is filed as such; the project's CI tries the head of Spinel's `master`
+  every three hours for exactly this reason (and builds the last revision
+  that passed everywhere else), and the error message names the emitted
   file and line.
 - **It builds but behaves differently from Rails.** The
   [compare oracle](verifying.md) is the reproduction: `bin/rh compare

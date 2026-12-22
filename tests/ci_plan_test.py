@@ -1060,6 +1060,12 @@ class Routing(unittest.TestCase):
                 self.assertIn("spinel-framework", plan["jobs"])
                 self.assertIn("spinel_pg_db", plan["spinel_tests"])
 
+    def test_the_emit_and_run_harness_selects_what_its_module_does(self):
+        module, harness = (ci.select([path]) for path in (
+            "tests/support/emit_and_run.rs", "tests/support/emit_and_run/harness.rs"))
+        for key in ("jobs", "spinel_tests"):
+            self.assertEqual(harness[key], module[key])
+
     def test_param_binds_owns_lowering_drivers_and_database_runtime(self):
         for path in [
             "src/lower/arel/visitor.rs",
@@ -2723,6 +2729,85 @@ class ProjectScope(unittest.TestCase):
             self.assertIsNone(
                 ci.changed_inputs({"before": base}, "push", git("rev-parse", "HEAD"))[1]
             )
+
+
+class SpinelPin(unittest.TestCase):
+    def plan_outputs(self, **env):
+        with git_repository() as (root, git):
+            (root / "README.md").write_text("base\n")
+            git("add", ".")
+            git("commit", "-m", "base")
+            event_path = root / "event.json"
+            event_path.write_text("{}")
+            output = subprocess.check_output(
+                ["python3", "-B", ci.__file__, "plan"],
+                env={
+                    **{k: v for k, v in os.environ.items() if not k.startswith("CI_SPINEL_")},
+                    "GITHUB_EVENT_PATH": str(event_path),
+                    "GITHUB_EVENT_NAME": "schedule",
+                    "GITHUB_REF": "refs/heads/main",
+                    "GITHUB_SHA": git("rev-parse", "HEAD"),
+                    "GITHUB_REPOSITORY": ci.CANONICAL_REPOSITORY,
+                    "GITHUB_OUTPUT": os.devnull,
+                    "GITHUB_STEP_SUMMARY": os.devnull,
+                    "CI_PUBLISH": "false",
+                    **env,
+                },
+                text=True,
+                stderr=subprocess.PIPE,
+            )
+        return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+
+    def test_the_repository_pin_is_a_commit(self):
+        self.assertRegex(ci.pinned_spinel(), r"\A[0-9a-f]{40}\Z")
+
+    def test_a_pin_that_is_not_a_commit_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pin = Path(directory) / "spinel-revision"
+            for text in ["master\n", "", "a" * 39 + "\n"]:
+                with self.subTest(text=text):
+                    pin.write_text(text)
+                    with self.assertRaises(ValueError):
+                        ci.pinned_spinel(pin)
+            pin.write_text("b" * 40 + "\n")
+            self.assertEqual(ci.pinned_spinel(pin), "b" * 40)
+
+    def test_a_run_without_a_requested_revision_builds_the_pin(self):
+        outputs = self.plan_outputs(CI_FULL="true")
+        self.assertEqual(outputs["spinel-revision"], ci.pinned_spinel())
+
+    def test_a_requested_revision_must_be_a_commit(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.plan_outputs(CI_FULL="true", CI_SPINEL_REVISION="master")
+
+    def test_a_roll_runs_the_gem_suites_unrequired_and_leaves_room_for_the_second_run(self):
+        plain = self.plan_outputs(CI_FULL="false")
+        roll = self.plan_outputs(CI_FULL="false", CI_SPINEL_REVISION="a" * 40, CI_SPINEL_BASELINE="b" * 40)
+        self.assertNotIn("spinel-toolchain", json.loads(plain["jobs"]))
+        self.assertEqual(roll["spinel-revision"], "a" * 40)
+        self.assertEqual(roll["spinel-gems"], "true")
+        self.assertEqual(roll["spinel-advisory"], "true")
+        plan = json.loads(roll["plan"])
+        for job in ["spinel-build", "spinel-toolchain", "spinel-framework", "spinel-compare"]:
+            with self.subTest(job=job):
+                self.assertIn(job, plan["jobs"])
+                self.assertIn(job, plan["advisory"])
+                self.assertNotIn(job, plan["required"])
+        self.assertEqual(set(json.loads(roll["spinel-tests"])), set(ci.SPINEL_TESTS))
+        added = ci.math.ceil(ci.SPINEL_ROLL_RECHECK_STEPS * ci.SPINEL_ROLL_RECHECK_SECONDS / 60) + ci.SPINEL_ROLL_SETUP_MINUTES
+        with patch.dict(os.environ, {"CI_SPINEL_BASELINE": ""}):
+            self.assertEqual(ci.spinel_roll_minutes(), 0)
+            plain_budget = ci.spinel_budget(600, 600, 1)
+        with patch.dict(os.environ, {"CI_SPINEL_BASELINE": "b" * 40}):
+            rolled = ci.spinel_budget(600, 600, 1)
+            capped = ci.spinel_budget(10**5, 600, 1)
+        self.assertEqual(rolled["budget"], plain_budget["budget"] * ci.SPINEL_ROLL_BUDGET_FACTOR)
+        self.assertEqual(rolled["timeout_minutes"], ci.math.ceil(rolled["budget"] / 60) + 1 + added)
+        self.assertEqual(capped["budget"], ci.SPINEL_BUDGET_CAP)
+
+    def test_a_roll_baseline_must_be_a_commit(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.plan_outputs(CI_FULL="false", CI_SPINEL_REVISION="a" * 40, CI_SPINEL_BASELINE="master")
 
 
 if __name__ == "__main__":

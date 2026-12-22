@@ -12,6 +12,8 @@ source "https://rubygems.org"
 gem "bigdecimal"
 gem "base64"
 gem "resolv"
+# Bundled gem since Ruby 4.0: required by gems such as ruby-saml and test helpers.
+gem "logger"
 
 # SQLite backend. CRuby/Spinel use the `sqlite3` C-ext gem (swapped in
 # as runtime/db.rb at transpile time). The JRuby target has no C-ext

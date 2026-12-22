@@ -438,6 +438,13 @@ fn process_action_review_regressions_run_end_to_end() {
   get "/blockdef_show", to: "block_default_shadow#show"
   get "/trailshadow", to: "trailing_rest_shadow#index"
   get "/trailshadow_show", to: "trailing_rest_shadow#show"
+  get "/routedfilter", to: "routed_filter#index"
+  get "/routedfilter_show", to: "routed_filter#show"
+  get "/aroundorder", to: "around_order#index"
+  get "/rf_var", to: "routed_filter_var#index"
+  get "/rf_var_show", to: "routed_filter_var#show"
+  get "/rf_default", to: "routed_filter_default#index"
+  get "/rf_default_show", to: "routed_filter_default#show"
 end
 "#
             .to_vec(),
@@ -523,6 +530,136 @@ end
     request.set_header("an.before", action_name)
     super(:show)
     request.set_header("an.after", action_name)
+  end
+end
+"##
+            .to_vec(),
+        ),
+        // 3b. A hook's super(:show) leaves filters selecting on the routed action, as Rails' action_name does.
+        (
+            PathBuf::from("app/controllers/routed_filter_controller.rb"),
+            br##"class RoutedFilterController < ActionController::API
+  before_action :authenticate, only: :index
+  before_action :mark_show, only: [:show]
+  after_action :note_after, except: :index
+
+  def index
+    render plain: "wrong"
+  end
+
+  def show
+    render plain: "#{request.get_header("rf.auth")}|#{request.get_header("rf.show")}"
+  end
+
+  private
+
+  def authenticate
+    request.set_header("rf.auth", "auth")
+  end
+
+  def mark_show
+    request.set_header("rf.show", "show-filter")
+  end
+
+  def note_after
+    request.set_header("rf.after", "after")
+  end
+
+  def process_action(name)
+    super(:show)
+  end
+end
+"##
+            .to_vec(),
+        ),
+        // 3d. A variable or a default handing super another action selects filters by the routed one too.
+        (
+            PathBuf::from("app/controllers/routed_filter_var_controller.rb"),
+            br##"class RoutedFilterVarController < ActionController::API
+  before_action :authenticate, only: :index
+  before_action :mark_show, only: [:show]
+
+  def index
+    render plain: "wrong"
+  end
+
+  def show
+    render plain: "#{request.get_header("rf.auth")}|#{request.get_header("rf.show")}"
+  end
+
+  private
+
+  def authenticate
+    request.set_header("rf.auth", "auth")
+  end
+
+  def mark_show
+    request.set_header("rf.show", "show-filter")
+  end
+
+  def process_action(name)
+    name = :show
+    super(name)
+  end
+end
+"##
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/routed_filter_default_controller.rb"),
+            br##"class RoutedFilterDefaultController < ActionController::API
+  before_action :authenticate, only: :index
+  before_action :mark_show, only: [:show]
+
+  def index
+    render plain: "wrong"
+  end
+
+  def show
+    render plain: "#{request.get_header("rf.auth")}|#{request.get_header("rf.show")}"
+  end
+
+  private
+
+  def authenticate
+    request.set_header("rf.auth", "auth")
+  end
+
+  def mark_show
+    request.set_header("rf.show", "show-filter")
+  end
+
+  def process_action(name, result = super(:show))
+    result
+  end
+end
+"##
+            .to_vec(),
+        ),
+        // 3c. A hook that passes the action on keeps an own before callback inside an earlier around callback.
+        (
+            PathBuf::from("app/controllers/around_order_controller.rb"),
+            br##"class AroundOrderController < ActionController::API
+  around_action :wrap
+  before_action :setup
+
+  def index
+    render plain: request.get_header("ao.log").to_s
+  end
+
+  private
+
+  def wrap
+    request.set_header("ao.log", "#{request.get_header("ao.log")}around>")
+    yield
+  end
+
+  def setup
+    request.set_header("ao.log", "#{request.get_header("ao.log")}before>")
+  end
+
+  def process_action(name)
+    super
   end
 end
 "##
@@ -822,6 +959,10 @@ require_relative "app/controllers/dup_defs_controller"
 require_relative "app/controllers/child_hook_controller"
 require_relative "app/controllers/inherit_only_controller"
 require_relative "app/controllers/act_name_controller"
+require_relative "app/controllers/routed_filter_controller"
+require_relative "app/controllers/around_order_controller"
+require_relative "app/controllers/routed_filter_var_controller"
+require_relative "app/controllers/routed_filter_default_controller"
 require_relative "app/controllers/missing_guard_controller"
 require_relative "app/controllers/collide_helper_controller"
 require_relative "app/controllers/default_super_controller"
@@ -855,6 +996,18 @@ raise "inherit_only: #{c.response.body.inspect}" unless c.response.body == "pare
 c = run(ActNameController, :index)
 raise "act_name body: #{c.response.body.inspect}" unless c.response.body == "index|index"
 raise "act_name after: #{c.request.get_header("an.after").inspect}" unless c.request.get_header("an.after") == "index"
+
+c = run(RoutedFilterController, :index)
+raise "routed_filter: #{c.response.body.inspect}" unless c.response.body == "auth|"
+raise "routed_filter after: #{c.request.get_header("rf.after").inspect}" unless c.request.get_header("rf.after").nil?
+
+c = run(AroundOrderController, :index)
+raise "around_order: #{c.response.body.inspect}" unless c.response.body == "around>before>"
+
+c = run(RoutedFilterVarController, :index)
+raise "routed_filter_var: #{c.response.body.inspect}" unless c.response.body == "auth|"
+c = run(RoutedFilterDefaultController, :index)
+raise "routed_filter_default: #{c.response.body.inspect}" unless c.response.body == "auth|"
 
 raised_not_found = false
 begin
@@ -983,4 +1136,243 @@ end
         }),
         "expected Unsupported error for super(name, \"child\"), got: {diags:#?}"
     );
+}
+
+/// Rails runs a public method a hook hands `super` even when no route reaches it; the dispatcher has no arm for it,
+/// so the request would answer with nothing. Reported rather than emitted silently broken.
+#[test]
+fn super_to_an_unrouted_action_reports_unsupported_error() {
+    let files: HashMap<PathBuf, Vec<u8>> = [
+        (
+            PathBuf::from("config/routes.rb"),
+            br#"Rails.application.routes.draw do
+  get "/only_index", to: "unrouted_super#index"
+  get "/child_index", to: "unrouted_child#index"
+  get "/default_index", to: "unrouted_default#index"
+  get "/first_default", to: "first_default#index"
+  get "/chain_leaf", to: "chain_leaf#index"
+  get "/no_super_child", to: "no_super_child#index"
+  get "/kw_child", to: "kw_child#index"
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/unrouted_super_controller.rb"),
+            br#"class UnroutedSuperController < ActionController::API
+  def index
+    render plain: "index"
+  end
+
+  def show
+    render plain: "show"
+  end
+
+  private
+
+  def process_action(name)
+    super(:show)
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/unrouted_parent_controller.rb"),
+            br#"class UnroutedParentController < ActionController::API
+  private
+
+  def process_action(name)
+    super(:edit)
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/unrouted_child_controller.rb"),
+            br#"class UnroutedChildController < UnroutedParentController
+  def index
+    render plain: "index"
+  end
+
+  def edit
+    render plain: "edit"
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/unrouted_default_controller.rb"),
+            br#"class UnroutedDefaultController < ActionController::API
+  def index
+    render plain: "index"
+  end
+
+  def destroy
+    render plain: "destroy"
+  end
+
+  private
+
+  def process_action(name, result = super(:destroy))
+    result
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // Never reported: the first positional's default never runs, and a middle hook's super reaches the hook above.
+        (
+            PathBuf::from("app/controllers/first_default_controller.rb"),
+            br#"class FirstDefaultController < ActionController::API
+  def index
+    render plain: "index"
+  end
+
+  def preview
+    render plain: "preview"
+  end
+
+  private
+
+  def process_action(name = super(:preview))
+    super
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/chain_top_controller.rb"),
+            br#"class ChainTopController < ActionController::API
+  private
+
+  def process_action(name)
+    super(:index)
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/chain_middle_controller.rb"),
+            br#"class ChainMiddleController < ChainTopController
+  private
+
+  def process_action(name)
+    super(:archive)
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/chain_leaf_controller.rb"),
+            br#"class ChainLeafController < ChainMiddleController
+  def index
+    render plain: "index"
+  end
+
+  def archive
+    render plain: "archive"
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // A child that overrides the hook without super never reaches its parent's: not reported.
+        (
+            PathBuf::from("app/controllers/hidden_parent_controller.rb"),
+            br#"class HiddenParentController < ActionController::API
+  private
+
+  def process_action(name)
+    super(:hidden)
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/no_super_child_controller.rb"),
+            br#"class NoSuperChildController < HiddenParentController
+  def index
+    render plain: "index"
+  end
+
+  private
+
+  def process_action(name)
+    render plain: "child"
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // A top hook's keyword default is evaluated with its super: reported.
+        (
+            PathBuf::from("app/controllers/kw_parent_controller.rb"),
+            br#"class KwParentController < ActionController::API
+  private
+
+  def process_action(name, result: super(:kwshow))
+    result
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/kw_child_controller.rb"),
+            br#"class KwChildController < KwParentController
+  def index
+    render plain: "index"
+  end
+
+  def kwshow
+    render plain: "kwshow"
+  end
+end
+"#
+            .to_vec(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let root = scratch::dir("rh_proc_action_unrouted_super");
+    let src_dir = root.join("src");
+    for (rel, bytes) in &files {
+        let full = src_dir.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, bytes).unwrap();
+    }
+    let mut app = ingest_app_from_tree(files).expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+    let (_, diags) = roundhouse::emit::diagnostics::scope(|| {
+        let _ = roundhouse::project::target_files(&app, &src_dir, roundhouse::project::BuildTarget::Ruby);
+    });
+    assert!(
+        diags.iter().any(|d| {
+            d.severity == roundhouse::diagnostic::Severity::Error && d.message.contains("`super(:show)` names an action no route reaches")
+        }),
+        "expected Unsupported error for super(:show), got: {diags:#?}"
+    );
+    for target in ["edit", "destroy", "kwshow"] {
+        assert!(
+            diags.iter().any(|d| {
+                d.severity == roundhouse::diagnostic::Severity::Error
+                    && d.message.contains(&format!("`super(:{target})` names an action no route reaches"))
+            }),
+            "expected Unsupported error for super(:{target}), got: {diags:#?}"
+        );
+    }
+    for target in ["preview", "archive", "hidden"] {
+        assert!(
+            !diags.iter().any(|d| d.message.contains(&format!("`super(:{target})`"))),
+            "super(:{target}) never reaches the dispatcher, got: {diags:#?}"
+        );
+    }
 }

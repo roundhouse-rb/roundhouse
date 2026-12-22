@@ -214,6 +214,7 @@ fn tiny_blog_round_trips() {
         library_class_files: Vec::new(),
         rbs_includes: Default::default(),
         rbs_spellings: Default::default(),
+        rbs_instance_methods: Default::default(),
         controllers: vec![posts_controller],
         routes,
         views: vec![],

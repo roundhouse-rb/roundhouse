@@ -49,17 +49,22 @@ use crate::ty::Ty;
 /// Returns the residue ledger:
 /// recognizable `errors[…]` sites left dynamic, with the reason.
 pub fn apply_errors_index_lowering(app: &mut App) -> Vec<Diagnostic> {
+    apply_errors_index_lowering_for(app, crate::build_target::BuildTarget::Spinel)
+}
+
+pub fn apply_errors_index_lowering_for(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
+    let keep_to_a = target == crate::build_target::BuildTarget::Ruby;
     let mut diags = Vec::new();
-    super::for_each_owned_hook_body(app, &mut |_, body| rewrite_body(body, &mut diags));
-    super::for_each_test_body(app, &mut |body| rewrite_body(body, &mut diags));
+    super::for_each_owned_hook_body(app, &mut |_, body| rewrite_body(body, keep_to_a, &mut diags));
+    super::for_each_test_body(app, &mut |body| rewrite_body(body, keep_to_a, &mut diags));
     for view in &mut app.views {
-        rewrite_body(&mut view.body, &mut diags);
+        rewrite_body(&mut view.body, keep_to_a, &mut diags);
     }
     diags
 }
 
-fn rewrite_body(body: &mut Expr, diags: &mut Vec<Diagnostic>) {
-    rewrite(body, diags);
+fn rewrite_body(body: &mut Expr, keep_to_a: bool, diags: &mut Vec<Diagnostic>) {
+    rewrite(body, keep_to_a, diags);
     rewrite_whole_messages(body);
     read_errors(body, diags);
     iterate_details(body);
@@ -189,8 +194,20 @@ fn is_errors_read(e: &Expr) -> bool {
 }
 
 // Not shape alone, as `[]` is: an app's own `errors` Array answers `include?` and `attribute_names` itself.
+// Also accept `<ActiveRecord::Base>.errors` (such as `RecordInvalid#record.errors`), whose RBS declares
+// `Array[String]` rather than `ActiveModel::Errors` even though the record carries `error_details`.
 fn is_model_errors_read(e: &Expr) -> bool {
-    is_errors_read(e) && matches!(&e.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors")
+    if !is_errors_read(e) {
+        return false;
+    }
+    if matches!(&e.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors") {
+        return true;
+    }
+    matches!(
+        &*e.node,
+        ExprNode::Send { recv: Some(r), .. }
+            if matches!(r.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveRecord::Base")
+    )
 }
 
 fn is_messages_read(e: &Expr) -> bool {
@@ -245,8 +262,8 @@ fn rewrite_messages(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
     }
 }
 
-fn rewrite(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, diags));
+fn rewrite(expr: &mut Expr, keep_to_a: bool, diags: &mut Vec<Diagnostic>) {
+    expr.node.for_each_child_mut(&mut |c| rewrite(c, keep_to_a, diags));
     rewrite_messages(expr, diags);
     rewrite_index(expr, diags);
     rewrite_messages_for(expr, diags);
@@ -255,7 +272,7 @@ fn rewrite(expr: &mut Expr, diags: &mut Vec<Diagnostic>) {
     rewrite_delete(expr, diags);
     rewrite_where(expr, diags);
     rewrite_to_hash(expr);
-    rewrite_collection_read(expr);
+    rewrite_collection_read(expr, keep_to_a);
     rewrite_render_json(expr);
 }
 
@@ -575,7 +592,7 @@ fn rewrite_to_hash(expr: &mut Expr) {
 /// is here, and `.objects` are the `ActiveModel::Error`s Rails collects,
 /// which `error_details` holds — the same rebinding an iteration gets.
 /// Only on a model's errors: an app's own `errors` (a Hash, say) answers `to_a` itself.
-fn rewrite_collection_read(expr: &mut Expr) {
+fn rewrite_collection_read(expr: &mut Expr, keep_to_a: bool) {
     let ExprNode::Send { recv: Some(reader), method, args, block: None, .. } = &*expr.node else { return };
     if !args.is_empty() || !is_model_errors_read(reader) {
         return;
@@ -584,7 +601,10 @@ fn rewrite_collection_read(expr: &mut Expr) {
     let ExprNode::Send { recv: owner, .. } = &*reader.node else { unreachable!("an errors reader") };
     match method.as_str() {
         // A copy: Rails builds a new Array on each call, so a kept answer does not grow with later errors.
-        "to_a" => {
+        // On CRuby (`BuildTarget::Ruby`), `ErrorMessages#to_a` already returns a fresh `Array[String]`
+        // whereas `ErrorMessages#dup` returns an `ErrorMessages` object whose iterators yield error
+        // entries rather than strings — keep `.to_a` untouched there.
+        "to_a" if !keep_to_a => {
             let mut messages = reader.clone();
             messages.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
             *expr = send(span, messages, "dup", vec![], Ty::Array { elem: std::sync::Arc::new(Ty::Str) });

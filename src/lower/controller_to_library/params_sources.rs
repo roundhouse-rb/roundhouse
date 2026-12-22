@@ -53,7 +53,7 @@ impl ParamsSources {
                 self.reads.get(&(expr.span, name.clone())).cloned().flatten()
             }
             ExprNode::Send { recv: Some(recv), method, block: None, .. }
-                if matches!(method.as_str(), "except" | "compact") =>
+                if matches!(method.as_str(), "except" | "slice" | "compact") =>
                     self.source(recv, specs).filter(|source|
                         matches!(source, Source::Params(_) | Source::Hash)),
             ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
@@ -186,7 +186,7 @@ impl ParamsSources {
                 let receiver = recv.as_ref().and_then(|r| self.visit(r, locals, specs));
                 for arg in args { self.visit(arg, locals, specs); }
                 if let Some(block) = block { self.visit(block, locals, specs); }
-                if block.is_none() && matches!(method.as_str(), "except" | "compact") {
+                if block.is_none() && matches!(method.as_str(), "except" | "slice" | "compact") {
                     receiver.filter(|source| matches!(source, Source::Params(_) | Source::Hash))
                 } else {
                     self.source(expr, specs)

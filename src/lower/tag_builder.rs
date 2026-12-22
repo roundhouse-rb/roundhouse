@@ -155,6 +155,125 @@ pub fn apply_tag_builder_lowering(
     diags
 }
 
+/// Lower expression-position `tag.<el>(...)` (and legacy `tag(:el, ...)`)
+/// calls that survive inside a lowered view method body — for example
+/// `locals: { head: tag.label(...), foot: tag.footer(...) { ... } }` or
+/// `link_to tag.span(label), path`. ERB-statement `<%= tag.div do %>`
+/// blocks have already been walked into `io <<` statements by
+/// `view_to_library`, so every remaining bare `tag.<el>` send in a view
+/// method is a plain-Ruby expression whose block is captured via
+/// `ActionView::ViewHelpers.capture`.
+pub(crate) fn lower_view_tag_builders_in_method(
+    method: &mut crate::dialect::MethodDef,
+    app: &App,
+    local_shadows_tag: bool,
+    keep_html_safe: bool,
+) {
+    let app_tag = app.helper_method_index.contains_key(&Symbol::from("tag"))
+        || app.view_visible_controller_methods.contains(&Symbol::from("tag"));
+    if app_tag || local_shadows_tag {
+        return;
+    }
+    let mut diags = Vec::new();
+    let mut cap_counter: usize = 0;
+    rewrite_view_tag_expr(&mut method.body, keep_html_safe, false, &mut cap_counter, &mut diags);
+}
+
+fn rewrite_view_tag_expr(
+    expr: &mut Expr,
+    keep_html_safe: bool,
+    in_tag_content: bool,
+    cap_counter: &mut usize,
+    diags: &mut Vec<Diagnostic>,
+) {
+    // Propagate `in_tag_content` only through nested tag content expressions
+    // (`tag.<el>(content)` / `tag(:el, content)`, `+`, and `if` branches) so
+    // inner tags stay marked html-safe for the enclosing `escaped_content`
+    // even on targets where `keep_html_safe` is false, without leaking
+    // `.html_safe` onto arbitrary outer expressions.
+    let is_vh_html_escape = matches!(
+        &*expr.node,
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "html_escape"
+                && args.len() == 1
+                && matches!(
+                    &*r.node,
+                    ExprNode::Const { path }
+                        if matches!(
+                            path.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice(),
+                            ["ActionView", "ViewHelpers"] | ["ViewHelpers"]
+                        )
+                )
+    );
+    if is_vh_html_escape {
+        let unwrapped = if let ExprNode::Send { args, .. } = &mut *expr.node {
+            rewrite_view_tag_expr(&mut args[0], keep_html_safe, true, cap_counter, diags);
+            unwrap_html_safe_content(&args[0])
+        } else {
+            None
+        };
+        if let Some(safe) = unwrapped {
+            let span = expr.span;
+            *expr = if keep_html_safe || in_tag_content { html_safe(safe, span) } else { safe };
+        }
+        return;
+    }
+    let is_tag_send = matches!(&*expr.node, ExprNode::Send { recv: Some(r), .. } if is_tag_helper(r));
+    let is_legacy_tag = matches!(
+        &*expr.node,
+        ExprNode::Send { recv: None, method, args, block: None, .. }
+            if method.as_str() == "tag" && !args.is_empty()
+    );
+    if is_tag_send || is_legacy_tag {
+        if let ExprNode::Send { recv, args, block, .. } = &mut *expr.node {
+            if let Some(r) = recv {
+                rewrite_view_tag_expr(r, keep_html_safe, false, cap_counter, diags);
+            }
+            let content_idx = if is_tag_send { 0 } else { 1 };
+            for (i, arg) in args.iter_mut().enumerate() {
+                let arg_is_content = i == content_idx && !matches!(&*arg.node, ExprNode::Hash { .. });
+                rewrite_view_tag_expr(arg, keep_html_safe, arg_is_content, cap_counter, diags);
+            }
+            if let Some(b) = block {
+                rewrite_view_tag_expr(b, keep_html_safe, false, cap_counter, diags);
+            }
+        }
+    } else if in_tag_content {
+        match &mut *expr.node {
+            ExprNode::Send { recv: Some(lhs), method, args, block: None, .. }
+                if method.as_str() == "+" && args.len() == 1 =>
+            {
+                rewrite_view_tag_expr(lhs, keep_html_safe, true, cap_counter, diags);
+                rewrite_view_tag_expr(&mut args[0], keep_html_safe, true, cap_counter, diags);
+            }
+            ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+                if method.as_str() == "to_s" && args.is_empty() =>
+            {
+                rewrite_view_tag_expr(inner, keep_html_safe, true, cap_counter, diags);
+            }
+            ExprNode::If { cond, then_branch, else_branch } => {
+                rewrite_view_tag_expr(cond, keep_html_safe, false, cap_counter, diags);
+                rewrite_view_tag_expr(then_branch, keep_html_safe, true, cap_counter, diags);
+                rewrite_view_tag_expr(else_branch, keep_html_safe, true, cap_counter, diags);
+            }
+            _ => {
+                expr.node.for_each_child_mut(&mut |child| {
+                    rewrite_view_tag_expr(child, keep_html_safe, false, cap_counter, diags);
+                });
+            }
+        }
+    } else {
+        expr.node.for_each_child_mut(&mut |child| {
+            rewrite_view_tag_expr(child, keep_html_safe, false, cap_counter, diags);
+        });
+    }
+    let mark_html_safe = keep_html_safe || in_tag_content;
+    if rewrite_legacy_tag_with_safe(expr, mark_html_safe, diags) {
+        return;
+    }
+    rewrite_tag_send(expr, /*qualify_capture=*/ true, mark_html_safe, Some(cap_counter), diags);
+}
+
 /// An app's own `stylesheet_link_tag` that a view's or helper's bare call
 /// reaches: an instance method of an `app/helpers` module, or a
 /// controller's `helper_method`. A helper's `def self.stylesheet_link_tag`
@@ -413,6 +532,28 @@ fn is_html_element(name: &str) -> bool {
                 | "ul"
                 | "var"
                 | "video"
+                // SVG elements (e.g. `tag.svg`, `tag.circle`, `tag.path`, `tag.text`)
+                | "circle"
+                | "clipPath"
+                | "defs"
+                | "desc"
+                | "ellipse"
+                | "foreignObject"
+                | "g"
+                | "line"
+                | "linearGradient"
+                | "mask"
+                | "path"
+                | "polygon"
+                | "polyline"
+                | "radialGradient"
+                | "rect"
+                | "stop"
+                | "svg"
+                | "symbol"
+                | "text"
+                | "tspan"
+                | "use"
         )
 }
 
@@ -472,10 +613,23 @@ fn rewrite(
         return;
     }
 
+    if own_tag {
+        return;
+    }
+    rewrite_tag_send(expr, /*qualify_capture=*/ false, /*mark_html_safe=*/ true, None, diags);
+}
+
+fn rewrite_tag_send(
+    expr: &mut Expr,
+    qualify_capture: bool,
+    mark_html_safe: bool,
+    mut cap_counter: Option<&mut usize>,
+    diags: &mut Vec<Diagnostic>,
+) {
     let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node else {
         return;
     };
-    if own_tag || !is_tag_helper(recv) {
+    if !is_tag_helper(recv) {
         return;
     }
     let name = match method.as_str() {
@@ -537,7 +691,16 @@ fn rewrite(
             expr,
             "attributes are a computed expression, not a literal hash",
         ));
-        *expr = content_tag_fallback(&name, content, args.last().cloned(), block, expr.span);
+        *expr = content_tag_fallback(
+            &name,
+            content,
+            args.last().cloned(),
+            block,
+            expr.span,
+            qualify_capture,
+            mark_html_safe,
+            cap_counter,
+        );
         return;
     }
 
@@ -552,7 +715,9 @@ fn rewrite(
             // `tag.div(…) { … }` — the block IS the content, and it is
             // written with `concat`, which is what `capture` models.
             (Some(block), _) => {
-                parts.push(InterpPart::Expr { expr: capture_call(block, span) });
+                parts.push(InterpPart::Expr {
+                    expr: capture_call_with(block, span, qualify_capture, cap_counter.as_deref_mut()),
+                });
             }
             (None, Some(content)) => {
                 parts.push(InterpPart::Expr { expr: escaped_content(content) });
@@ -564,7 +729,7 @@ fn rewrite(
 
     let mut built = string_interp(parts);
     qualify_view_helpers(&mut built);
-    *expr = html_safe(built, span);
+    *expr = if mark_html_safe { html_safe(built, span) } else { built };
 }
 
 /// turbo-rails' `turbo_frame_tag` written in a HELPER body — the same
@@ -1059,7 +1224,7 @@ fn rewrite_content_tag(expr: &mut Expr, diags: &mut Vec<Diagnostic>) -> bool {
         Some(ExprNode::Hash { entries, .. }) => entries.clone(),
         Some(_) => {
             diags.push(residue(expr, "attributes are a computed expression, not a literal hash"));
-            *expr = content_tag_fallback(&name, content, opts, block, span);
+            *expr = content_tag_fallback(&name, content, opts, block, span, false, true, None);
             return true;
         }
     };
@@ -1088,6 +1253,10 @@ fn rewrite_content_tag(expr: &mut Expr, diags: &mut Vec<Diagnostic>) -> bool {
 }
 
 fn rewrite_legacy_tag(expr: &mut Expr, diags: &mut Vec<Diagnostic>) -> bool {
+    rewrite_legacy_tag_with_safe(expr, true, diags)
+}
+
+fn rewrite_legacy_tag_with_safe(expr: &mut Expr, mark_html_safe: bool, diags: &mut Vec<Diagnostic>) -> bool {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
         return false;
     };
@@ -1126,7 +1295,7 @@ fn rewrite_legacy_tag(expr: &mut Expr, diags: &mut Vec<Diagnostic>) -> bool {
     // A lone `ViewHelpers` resolves against the enclosing helper module
     // and raises NameError — same reason the two builder paths do this.
     qualify_view_helpers(&mut built);
-    *expr = html_safe(built, span);
+    *expr = if mark_html_safe { html_safe(built, span) } else { built };
     true
 }
 
@@ -1188,10 +1357,38 @@ fn qualify_view_helpers(expr: &mut Expr) {
 /// belongs here rather than in nine runtime `capture`s, whose `yield`
 /// would otherwise raise LocalJumpError on the frame that has no body.
 fn capture_call(block: Expr, span: crate::span::Span) -> Expr {
+    capture_call_with(block, span, false, None)
+}
+
+fn capture_call_with(
+    mut block: Expr,
+    span: crate::span::Span,
+    qualify: bool,
+    cap_counter: Option<&mut usize>,
+) -> Expr {
+    if qualify {
+        let idx = match cap_counter {
+            Some(c) => {
+                let n = *c;
+                *c += 1;
+                n
+            }
+            None => 0,
+        };
+        let cap = Symbol::from(format!("_cap_{idx}"));
+        crate::lower::capture_inline::inline_concats_in_lambda(&mut block, cap);
+    }
     let call = Expr::new(
         span,
         ExprNode::Send {
-            recv: None,
+            recv: qualify.then(|| {
+                Expr::new(
+                    span,
+                    ExprNode::Const {
+                        path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")],
+                    },
+                )
+            }),
             method: Symbol::from("capture"),
             args: vec![],
             block: Some(block.clone()),
@@ -1222,15 +1419,58 @@ fn capture_call(block: Expr, span: crate::span::Span) -> Expr {
 
 /// Content is escaped, as Rails escapes it — unless the source already
 /// marked it safe, which is `tag.style(custom_styles.to_s.html_safe, …)`
-/// and would otherwise ship escaped CSS. Reading the marker here is why
+/// or nested tag expressions like `tag.label(tag.span("a") + tag.input(...))`
+/// and would otherwise ship escaped HTML. Reading the marker here is why
 /// the pass has to run before `html_safe` folds it away.
 fn escaped_content(content: Expr) -> Expr {
-    if let ExprNode::Send { recv: Some(inner), method, args, .. } = &*content.node {
-        if method.as_str() == "html_safe" && args.is_empty() {
-            return to_s(inner.clone());
-        }
+    if let Some(unwrapped) = unwrap_html_safe_content(&content) {
+        return unwrapped;
     }
     view_helpers_call("html_escape", vec![to_s(content)])
+}
+
+fn unwrap_html_safe_content(content: &Expr) -> Option<Expr> {
+    match &*content.node {
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+            if method.as_str() == "html_safe" && args.is_empty() =>
+        {
+            Some(to_s(inner.clone()))
+        }
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+            if method.as_str() == "to_s" && args.is_empty() =>
+        {
+            unwrap_html_safe_content(inner)
+        }
+        ExprNode::Send { recv: Some(lhs), method, args, block: None, .. }
+            if method.as_str() == "+" && args.len() == 1 =>
+        {
+            let ul = unwrap_html_safe_content(lhs)?;
+            let ur = unwrap_html_safe_content(&args[0])?;
+            Some(Expr::new(
+                content.span,
+                ExprNode::Send {
+                    recv: Some(ul),
+                    method: Symbol::from("+"),
+                    args: vec![ur],
+                    block: None,
+                    parenthesized: false,
+                },
+            ))
+        }
+        ExprNode::If { cond, then_branch, else_branch } => {
+            let ut = unwrap_html_safe_content(then_branch)?;
+            let ue = unwrap_html_safe_content(else_branch)?;
+            Some(Expr::new(
+                content.span,
+                ExprNode::If {
+                    cond: cond.clone(),
+                    then_branch: ut,
+                    else_branch: ue,
+                },
+            ))
+        }
+        _ => None,
+    }
 }
 
 fn to_s(e: Expr) -> Expr {
@@ -1271,6 +1511,9 @@ fn content_tag_fallback(
     opts: Option<Expr>,
     block: Option<Expr>,
     span: crate::span::Span,
+    qualify_capture: bool,
+    mark_html_safe: bool,
+    mut cap_counter: Option<&mut usize>,
 ) -> Expr {
     let mut sym = Expr::new(
         span,
@@ -1280,17 +1523,26 @@ fn content_tag_fallback(
     let body = match (block, content) {
         (Some(block), Some(content)) if matches!(&*block.node, ExprNode::Var { .. }) => {
             let given = Expr::new(span, ExprNode::Send { recv: Some(block.clone()), method: Symbol::from("nil?"), args: vec![], block: None, parenthesized: false });
-            let captured = Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("capture"), args: vec![], block: Some(block), parenthesized: false });
+            let captured = Expr::new(span, ExprNode::Send {
+                recv: qualify_capture.then(|| {
+                    Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] })
+                }),
+                method: Symbol::from("capture"),
+                args: vec![],
+                block: Some(block),
+                parenthesized: false,
+            });
             Expr::new(span, ExprNode::If { cond: given, then_branch: content, else_branch: captured })
         }
-        (Some(block), _) => capture_call(block, span),
+        (Some(block), _) => capture_call_with(block, span, qualify_capture, cap_counter.as_deref_mut()),
         (None, content) => content.unwrap_or_else(|| lit_str(String::new())),
     };
     let mut args = vec![sym, body];
     if let Some(opts) = opts {
         args.push(opts);
     }
-    let mut built = html_safe(view_helpers_call("content_tag", args), span);
+    let call = view_helpers_call("content_tag", args);
+    let mut built = if mark_html_safe { html_safe(call, span) } else { call };
     // QUALIFY HERE, not at the call sites. `view_helpers_call` builds a bare
     // `ViewHelpers.<m>`, and the emitted tree defines the module only as
     // `ActionView::ViewHelpers` — there is no top-level alias. The inline

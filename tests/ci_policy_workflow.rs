@@ -140,6 +140,13 @@ fn shared_debug_compiler_is_selected_and_built_without_waiting_for_tests() {
         Some("roundhouse-debug-bin")
     );
     assert_eq!(upload["with"]["retention-days"].as_u64(), Some(1));
+    let docs_pos = steps
+        .iter()
+        .position(|step| step["name"].as_str() == Some("Check documentation tests"))
+        .expect("Nextest runs no documentation tests");
+    let docs = &steps[docs_pos];
+    assert_eq!(docs["run"].as_str(), Some("cargo test --locked --doc --profile dev"));
+    assert!(docs.get("if").is_none() && docs.get("continue-on-error").is_none());
     let stage_pos = steps
         .iter()
         .position(|step| step["name"].as_str() == Some("Stage current-run debug roundhouse binary"))
@@ -148,7 +155,7 @@ fn shared_debug_compiler_is_selected_and_built_without_waiting_for_tests() {
         .iter()
         .position(|step| step["id"].as_str() == Some("roundhouse-bin"))
         .unwrap();
-    assert!(stage_pos < upload_pos);
+    assert!(stage_pos < docs_pos && docs_pos < upload_pos);
 }
 
 #[test]
@@ -579,6 +586,7 @@ fn routing_and_required_results_reject_false_green() {
         "tests/ci_plan_focus_test.py",
         "tests/ci_archive_evidence_test.py",
         "tests/ci_site_test.py",
+        "tests/ci_spinel_roll_test.py",
     ] {
         let result = std::process::Command::new("python3")
             .args(["-B", test, "-v"])
@@ -1370,7 +1378,7 @@ fn full_scheduler_runs_every_preflight_success_fresh_and_never_grants_pr_deploy_
         preflight_text
             .matches("repos/matz/spinel/commits/master")
             .count(),
-        1
+        0
     );
     assert_eq!(
         jobs["validation"]["uses"].as_str(),
@@ -1447,8 +1455,7 @@ fn full_scheduler_runs_every_preflight_success_fresh_and_never_grants_pr_deploy_
 
 #[cfg(unix)]
 #[test]
-fn scheduler_preflight_executes_publication_guards_and_unknown_input_fallback() {
-    use std::os::unix::fs::PermissionsExt;
+fn scheduler_preflight_executes_publication_guards() {
     use std::process::Command;
 
     let full: serde_yaml_ng::Value =
@@ -1462,54 +1469,19 @@ fn scheduler_preflight_executes_publication_guards_and_unknown_input_fallback() 
         .unwrap()
         .as_nanos();
     let root = scratch::dir(&format!("full-preflight-{unique}"));
-    for (name, script) in [(
-        "gh",
-        "#!/bin/sh\nprintf 'called\\n' >> \"$GH_LOG\"\n[ \"$MOCK_SPINEL\" != unavailable ] || exit 1\nprintf '%s\\n' \"$MOCK_SPINEL\"\n",
-    )] {
-        let path = root.join(name);
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let spinel_sha = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
-    for (event, repo, reference, publish, revision, expected) in [
-        (
-            "schedule",
-            "roundhouse-rb/roundhouse",
-            "refs/heads/main",
-            "false",
-            spinel_sha,
-            Some(("true", spinel_sha)),
-        ),
-        (
-            "schedule",
-            "roundhouse-rb/roundhouse",
-            "refs/heads/main",
-            "false",
-            "unavailable",
-            Some(("true", "master")),
-        ),
-        (
-            "schedule",
-            "roundhouse-rb/roundhouse",
-            "refs/heads/main",
-            "false",
-            "malformed",
-            Some(("true", "master")),
-        ),
+    for (event, repo, reference, publish, expected) in [
         (
             "workflow_dispatch",
             "roundhouse-rb/roundhouse",
             "refs/heads/main",
             "true",
-            spinel_sha,
-            Some(("true", spinel_sha)),
+            Some("true"),
         ),
         (
             "workflow_dispatch",
             "contributor/roundhouse",
             "refs/heads/main",
             "true",
-            spinel_sha,
             None,
         ),
         (
@@ -1517,23 +1489,14 @@ fn scheduler_preflight_executes_publication_guards_and_unknown_input_fallback() 
             "contributor/roundhouse",
             "refs/heads/topic",
             "false",
-            spinel_sha,
-            Some(("false", spinel_sha)),
+            Some("false"),
         ),
-        (
-            "schedule",
-            "rubys/roundhouse",
-            "refs/heads/main",
-            "false",
-            spinel_sha,
-            None,
-        ),
+        ("schedule", "rubys/roundhouse", "refs/heads/main", "false", None),
         (
             "workflow_dispatch",
             "rubys/roundhouse",
             "refs/heads/main",
             "true",
-            spinel_sha,
             None,
         ),
         (
@@ -1541,24 +1504,31 @@ fn scheduler_preflight_executes_publication_guards_and_unknown_input_fallback() 
             "roundhouse-rb/roundhouse",
             "refs/heads/topic",
             "true",
-            spinel_sha,
             None,
+        ),
+        (
+            "schedule",
+            "roundhouse-rb/roundhouse",
+            "refs/heads/main",
+            "false",
+            Some("true"),
+        ),
+        (
+            "workflow_dispatch",
+            "roundhouse-rb/roundhouse",
+            "refs/heads/main",
+            "false",
+            Some("false"),
         ),
     ] {
         let outputs = root.join("outputs");
         fs::write(&outputs, "").unwrap();
         let result = Command::new("bash")
             .args(["-e", "-o", "pipefail", "-c", body])
-            .env(
-                "PATH",
-                format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
-            )
             .env("EVENT", event)
             .env("GITHUB_REPOSITORY", repo)
             .env("GITHUB_REF", reference)
             .env("REQUEST_PUBLISH", publish)
-            .env("MOCK_SPINEL", revision)
-            .env("GH_LOG", root.join("gh.log"))
             .env("GITHUB_OUTPUT", &outputs)
             .output()
             .unwrap();
@@ -1568,8 +1538,8 @@ fn scheduler_preflight_executes_publication_guards_and_unknown_input_fallback() 
             "{event} {repo} {reference}: {result:?}"
         );
         let actual = fs::read_to_string(outputs).unwrap();
-        if let Some((published, resolved)) = expected {
-            assert_eq!(actual, format!("spinel={resolved}\npublish={published}\n"));
+        if let Some(published) = expected {
+            assert_eq!(actual, format!("publish={published}\n"));
         } else {
             assert!(
                 actual.is_empty(),
@@ -1577,12 +1547,123 @@ fn scheduler_preflight_executes_publication_guards_and_unknown_input_fallback() 
             );
         }
     }
-    assert_eq!(
-        fs::read_to_string(root.join("gh.log"))
-            .unwrap()
-            .lines()
-            .count(),
-        5
-    );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn only_the_roll_follows_spinel_master_and_only_its_last_job_may_write() {
+    let read = |path: &str| -> serde_yaml_ng::Value {
+        serde_yaml_ng::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let pin = fs::read_to_string(".github/spinel-revision").unwrap();
+    assert!(
+        pin.len() == 41 && pin.ends_with('\n') && pin.trim().bytes().all(|b| b.is_ascii_hexdigit()),
+        "the pin is one full commit and a newline: {pin:?}"
+    );
+    for path in [".github/workflows/ci.yml", ".github/workflows/full-ci.yml"] {
+        assert!(
+            !fs::read_to_string(path)
+                .unwrap()
+                .contains("repos/matz/spinel/commits"),
+            "{path} builds the pin; only spinel-roll.yml asks for master's head"
+        );
+    }
+    assert!(
+        read(".github/workflows/full-ci.yml")["jobs"]["validation"]["with"]
+            .get("spinel_revision")
+            .is_none()
+    );
+
+    let roll = read(".github/workflows/spinel-roll.yml");
+    assert_eq!(
+        roll["on"]["schedule"][0]["cron"].as_str(),
+        Some("47 */3 * * *")
+    );
+    assert!(roll["on"].get("push").is_none());
+    assert_eq!(roll["permissions"]["contents"].as_str(), Some("read"));
+    assert_eq!(roll["permissions"].as_mapping().unwrap().len(), 1);
+    let jobs = &roll["jobs"];
+    assert_eq!(
+        jobs["candidate"]["if"].as_str(),
+        Some("github.event_name != 'schedule' || github.repository == 'roundhouse-rb/roundhouse'")
+    );
+    assert!(jobs["candidate"].get("permissions").is_none());
+    let validation = &jobs["validation"];
+    assert_eq!(
+        validation["uses"].as_str(),
+        Some("./.github/workflows/ci.yml")
+    );
+    assert_eq!(
+        validation["with"]["spinel_revision"].as_str(),
+        Some("${{ needs.candidate.outputs.candidate }}")
+    );
+    assert_eq!(
+        validation["with"]["spinel_baseline"].as_str(),
+        Some("${{ needs.candidate.outputs.baseline }}")
+    );
+    assert_eq!(validation["permissions"]["contents"].as_str(), Some("read"));
+    let advance = &jobs["advance"];
+    assert_eq!(advance["permissions"]["contents"].as_str(), Some("write"));
+    assert_eq!(advance["permissions"]["issues"].as_str(), Some("write"));
+    let step = advance["steps"]
+        .as_sequence()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(
+        step["env"]["WRITE"].as_str(),
+        Some("${{ github.repository == 'roundhouse-rb/roundhouse' && github.ref == 'refs/heads/main' }}"),
+        "a branch, a pull request or a fork runs the roll without moving the pin"
+    );
+    assert_eq!(
+        step["env"]["ADVANCE"].as_str(),
+        Some("${{ needs.validation.outputs.spinel-roll-advance }}")
+    );
+
+    let ci = read(".github/workflows/ci.yml");
+    let ci_jobs = &ci["jobs"];
+    assert_eq!(
+        ci["on"]["workflow_call"]["outputs"]["spinel-roll-advance"]["value"].as_str(),
+        Some("${{ jobs.spinel-roll-verdict.outputs.advance }}")
+    );
+    assert_eq!(
+        ci_jobs["spinel-build"]["steps"], ci_jobs["spinel-build-baseline"]["steps"],
+        "both compilers are built and staged by the same steps"
+    );
+    assert_eq!(
+        ci_jobs["spinel-build-baseline"]["env"]["SPINEL_REVISION"].as_str(),
+        Some("${{ inputs.spinel_baseline }}")
+    );
+    for job in [
+        "spinel-build-baseline",
+        "spinel-roll-work",
+        "spinel-roll-verdict",
+    ] {
+        assert!(
+            ci_jobs[job]["if"]
+                .as_str()
+                .unwrap()
+                .contains("inputs.spinel_baseline != ''"),
+            "{job} runs for a roll alone"
+        );
+    }
+    for job in ["spinel-framework", "spinel-toolchain"] {
+        let steps = ci_jobs[job]["steps"].as_sequence().unwrap();
+        let again = steps
+            .iter()
+            .find(|step| {
+                step["name"].as_str() == Some("Run this shard's failures again on both revisions")
+            })
+            .unwrap_or_else(|| panic!("{job} runs its failures on the pinned Spinel"));
+        assert_eq!(
+            again["if"].as_str(),
+            Some("${{ !cancelled() && inputs.spinel_baseline != '' }}")
+        );
+        assert!(
+            again["run"]
+                .as_str()
+                .unwrap()
+                .contains("scripts/ci-spinel-roll-recheck.sh"),
+        );
+    }
 }

@@ -2004,7 +2004,7 @@ fn scan(e: &Expr, s: &mut Scan<'_>) {
             s.pass(name.as_str(), None);
             s.calls.push((Target::Any, format!("{BLOCK}{name}")));
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, .. } => {
             if let Some((c, side, m)) = s.context {
                 s.calls.push((Target::Super(c.to_string(), side), m.to_string()));
                 s.pass(m, args.as_deref());

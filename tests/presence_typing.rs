@@ -106,3 +106,15 @@ fn presence_on_an_untyped_receiver_stays_untyped() {
         kinds.join("\n")
     );
 }
+
+/// A class's own `presence` answers what its body does, not ActiveSupport's.
+#[test]
+fn a_class_s_own_presence_types_as_its_body() {
+    let app = app_from(&[
+        ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+        ("app/models/links.rb", "class Links\n  def shout = presence\n\n  private\n\n  def presence = \"own\"\nend\n"),
+    ]);
+    let links = app.library_classes.iter().find(|c| c.name.0.as_str() == "Links").expect("Links");
+    let shout = links.methods.iter().find(|m| m.name.as_str() == "shout").expect("shout");
+    assert_eq!(shout.body.ty, Some(Ty::Str));
+}

@@ -262,6 +262,7 @@ fn expand(decl: Declaration, leading_comments: &[Comment]) -> Vec<ModelBodyItem>
             polymorphic_targets: targets,
             default: decl.default,
             touch: decl.touch,
+            counter_cache: None,
             foreign_type: Some(decl.foreign_type.clone()),
             primary_key: Some(decl.primary_key.clone()),
             scope: None,

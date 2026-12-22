@@ -66,8 +66,9 @@ fn lower_fixtures(app: &App, keeps_keys: bool) -> Vec<LibraryClass> {
                         .filter(|c| m.enum_defaults.contains_key(&c.name)).collect()))
                 .unwrap_or_default();
             let temporal = temporal_columns(app, &f.class);
+            let json_cols = json_columns(app, &f.class);
             let sequence = sequence_reset(app, &f.class);
-            build_fixture_class(f, &lowered, dynamic.contains(&f.name), &defaults, &temporal, sequence.as_deref(), keeps_keys)
+            build_fixture_class(f, &lowered, dynamic.contains(&f.name), &defaults, &temporal, &json_cols, sequence.as_deref(), keeps_keys)
         })
         .collect()
 }
@@ -190,6 +191,7 @@ fn build_fixture_class(
     wants_by_label: bool,
     defaults: &[&Column],
     temporal: &HashMap<Symbol, bool>,
+    json_cols: &HashSet<Symbol>,
     sequence: Option<&str>,
     keeps_keys: bool,
 ) -> LibraryClass {
@@ -275,7 +277,7 @@ fn build_fixture_class(
     // the DB by `<Class>.new({...attrs...}).save`. Inserts happen in
     // 1-indexed file order so the autoincrement column matches the
     // ids the label methods look up. Body is a Seq of Sends.
-    let mut load_body = build_load_method_body(&f.class, &f.records, &f.preamble, &f.file_blobs, all, defaults, temporal, keeps_keys);
+    let mut load_body = build_load_method_body(&f.class, &f.records, &f.preamble, &f.file_blobs, all, defaults, temporal, json_cols, keeps_keys);
     if let (Some(sql), ExprNode::Seq { exprs }) = (sequence, &mut *load_body.node) {
         exprs.push(db_exec(sql));
     }
@@ -307,6 +309,7 @@ fn build_fixture_class(
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -500,6 +503,7 @@ fn build_load_method_body(
     all: &LoweredFixtureSet,
     defaults: &[&Column],
     temporal: &HashMap<Symbol, bool>,
+    json_cols: &HashSet<Symbol>,
     keeps_keys: bool,
 ) -> Expr {
     let class_ty = Ty::Class { id: cls.clone(), args: vec![].into() };
@@ -589,18 +593,38 @@ fn build_load_method_body(
         // instance.<field> = <value>
         for field in &r.fields {
             // Not `<col>=`: it takes a parsed Time on a strict target, where the YAML text is the stored text hydration writes.
-            let method = match &field.value {
-                LoweredFixtureValue::Literal { raw, .. } if is_stored_temporal(temporal, &field.column, raw) =>
-                {
-                    format!("{}_raw=", field.column.as_str())
-                }
-                LoweredFixtureValue::Ruby(expr) if formats_stored_temporal(temporal, &field.column, expr) => {
-                    format!("{}_raw=", field.column.as_str())
-                }
-                _ => format!("{}=", field.column.as_str()),
+            // Likewise, a JSON / `serialize :, coder: JSON` column in a fixture carries raw stored JSON text (whether
+            // written as a YAML scalar or ERB `*.to_json[.inspect]`): writing through `<col>=` would double-encode it
+            // via `RoundhouseJsonColumn.dump`, so route those straight to `_write_<col>_json_raw`.
+            let is_json_raw = json_cols.contains(&field.column)
+                && match &field.value {
+                    LoweredFixtureValue::Literal { .. } => true,
+                    LoweredFixtureValue::Ruby(expr) => is_json_string_fixture_expr(expr),
+                    LoweredFixtureValue::FkLookup { .. } => false,
+                };
+            let (method, parenthesized) = if is_json_raw {
+                (format!("_write_{}_json_raw", field.column.as_str()), true)
+            } else {
+                let m = match &field.value {
+                    LoweredFixtureValue::Literal { raw, .. } if is_stored_temporal(temporal, &field.column, raw) =>
+                    {
+                        format!("{}_raw=", field.column.as_str())
+                    }
+                    LoweredFixtureValue::Ruby(expr) if formats_stored_temporal(temporal, &field.column, expr) => {
+                        format!("{}_raw=", field.column.as_str())
+                    }
+                    _ => format!("{}=", field.column.as_str()),
+                };
+                (m, false)
             };
             let value_expr = match &field.value {
-                LoweredFixtureValue::Literal { ty, raw } => literal_value_to_expr(ty, raw),
+                LoweredFixtureValue::Literal { ty, raw } => {
+                    if is_json_raw {
+                        lit_str(raw.clone())
+                    } else {
+                        literal_value_to_expr(ty, raw)
+                    }
+                }
                 LoweredFixtureValue::FkLookup { target_fixture, target_label } => {
                     resolve_fk_id(target_fixture, target_label, all)
                 }
@@ -623,7 +647,7 @@ fn build_load_method_body(
                     method: Symbol::from(method),
                     args: vec![value_expr],
                     block: None,
-                    parenthesized: false,
+                    parenthesized,
                 },
             ));
         }
@@ -726,6 +750,54 @@ pub(crate) fn temporal_columns(app: &App, class: &ClassId) -> HashMap<Symbol, bo
             .filter(|c| matches!(c.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime))
             .map(|c| (c.name.clone(), c.col_type == crate::schema::ColumnType::Date)).collect())
         .unwrap_or_default()
+}
+
+/// A model's JSON / `serialize :, coder: JSON` / `store :, coder: JSON` columns
+/// whose generated model carries `_write_<col>_json_raw`.
+fn json_columns(app: &App, class: &ClassId) -> HashSet<Symbol> {
+    app.models
+        .iter()
+        .find(|m| &m.name == class)
+        .and_then(|m| app.schema.tables.get(&m.table.0).map(|t| (m, t)))
+        .map(|(m, t)| {
+            t.columns
+                .iter()
+                .filter(|c| crate::lower::column_slot::ColumnSlot::classify(c, m).is_json())
+                .map(|c| c.name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether an ERB fixture expression already evaluates to serialized JSON text
+/// (`{...}.to_json`, `JSON.generate(...)`, or a String literal) rather than a
+/// Ruby Hash/Array needing `RoundhouseJsonColumn.dump`.
+fn is_json_string_fixture_expr(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Lit { value: Literal::Str { .. } } => true,
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+            if method.as_str() == "to_s" && args.is_empty() =>
+        {
+            is_json_string_fixture_expr(inner)
+        }
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+            if method.as_str() == "inspect" && args.is_empty() =>
+        {
+            is_json_string_fixture_expr(inner)
+        }
+        ExprNode::Send { method, args, block: None, .. }
+            if method.as_str() == "to_json" && args.is_empty() =>
+        {
+            true
+        }
+        ExprNode::Send { recv: Some(r), method, .. }
+            if matches!(method.as_str(), "generate" | "dump" | "fast_generate" | "pretty_generate")
+                && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "JSON")) =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Whether a fixture's text for `column` is already what the column stores, so a loader writes it to `<column>_raw`.

@@ -85,6 +85,7 @@ module SQL
   # from disk while every log line says it opened the one that was asked for.
   ffi_func :sqlite3_open_v2,           [:str, :ptr, :int, :str],              :int
   ffi_func :sqlite3_close,             [:ptr],                                :int
+  ffi_func :sqlite3_close_v2,          [:ptr],                                :int
   # Online backup — copies one open database over another at the PAGE level.
   # Used to seed an in-memory database from a file: it replaces the whole
   # destination, so schema DDL already run against the empty destination is

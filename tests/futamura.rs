@@ -1058,6 +1058,7 @@ fn rta_ledger(name: &str, action: &str, helpers: &str, extra: &[(&str, &str)]) -
     rta_ledger_env(name, action, helpers, extra, &[])
 }
 
+// Not `pick` as a bare `Widget.new`: the lowering types that helper, and the untyped sends under test would be typed.
 /// `rta_ledger`, with extra environment variables set on the run (the
 /// `ROUNDHOUSE_FUTAMURA_TRUST_BOX_CACHE` switch).
 fn rta_ledger_env(name: &str, action: &str, helpers: &str, extra: &[(&str, &str)], envs: &[(&str, &str)]) -> String {
@@ -1067,7 +1068,7 @@ fn rta_ledger_env(name: &str, action: &str, helpers: &str, extra: &[(&str, &str)
     write(&src, "config/routes.rb", b"Rails.application.routes.draw do\n  get \"widgets\" => \"widgets#index\"\nend\n");
     write(&src, "app/controllers/application_controller.rb", b"class ApplicationController < ActionController::Base\nend\n");
     let controller = format!(
-        "class WidgetsController < ApplicationController\n  def index\n{action}\n  end\n\n  private\n\n  def pick\n    Widget.new\n  end\n{helpers}end\n"
+        "class WidgetsController < ApplicationController\n  def index\n{action}\n  end\n\n  private\n\n  def pick\n    return Widget.new if params[:first]\n\n    Widget.new\n  end\n{helpers}end\n"
     );
     write(&src, "app/controllers/widgets_controller.rb", controller.as_bytes());
     write(&src, "app/views/widgets/index.html.erb", b"<%= @name %>\n");

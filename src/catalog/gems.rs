@@ -429,6 +429,23 @@ pub const GEM_CATALOG: &[GemClass] = &[
             ("enabled?", GemTy::Bool),
         ],
     },
+    GemClass {
+        name: "RailsPulse::Remote",
+        class_methods: &[
+            ("enabled?", GemTy::Bool),
+            ("track", GemTy::Untyped),
+        ],
+        instance_methods: &[],
+    },
+    // Puma — Rack server shipped on Ruby/JRuby trees.
+    GemClass {
+        name: "Puma",
+        class_methods: &[
+            ("stats_hash", GemTy::Untyped),
+            ("stats", GemTy::Str),
+        ],
+        instance_methods: &[],
+    },
     // sitemap_generator — what the compiled `config/sitemap.rb` (`ingest::sitemap_config`) calls: the
     // `SitemapGenerator::Sitemap` LinkSet's settings and `create`, the yielded LinkSet's `add`, and the Interpreter
     // whose `run` the app reopens. The real gem on ruby/jruby, `runtime/gems/sitemap_generator` on spinel.

@@ -2267,6 +2267,19 @@ end
                             }
                             names.extend(more);
                         }
+                        FilterParametersLine::Partial { replace, filters: more } => {
+                            // Keep all sibling literal Symbols/Strings/Regexps from the array
+                            // while still recording the survey note for the non-literal element(s).
+                            seen = true;
+                            if replace {
+                                names.clear();
+                            }
+                            names.extend(more);
+                            survey::record(&IngestError::Unsupported {
+                                file: file.display().to_string(),
+                                message: "config.filter_parameters contains non-literal elements alongside literals; request.filtered_parameters applies only the literal filters".to_string(),
+                            })
+                        }
                         FilterParametersLine::Computed { replace } => {
                             // A computed `=` still replaces what came before
                             // it; only its own operand goes unread.
@@ -2518,6 +2531,14 @@ end
                 ..crate::ingest::rails_application_class()
             });
         }
+    }
+    if app.gem_lock.as_ref().and_then(|lock| lock.version_of("turbo-rails")).is_some_and(turbo_rails_broadcast_delta)
+        && let Ok(mut synth) = crate::runtime_src::parse_methods("def config_turbo_broadcast_delta\n  true\nend\n")
+    {
+        app.rails_application
+            .get_or_insert_with(crate::ingest::rails_application_class)
+            .methods
+            .append(&mut synth);
     }
 
     // Top-level constants an initializer defines that are not mixins —
@@ -3032,33 +3053,38 @@ end
     // their own terms, above and below; a `test_paths` entry of `test`
     // must not read them a second time as test files.
     let helper_rb = dir.join("test/test_helper.rb");
-    let (helpers_dir, fixtures_dir) = (dir.join("test/test_helpers"), dir.join("test/fixtures"));
-    test_files.retain(|f| f != &helper_rb && !f.starts_with(&helpers_dir) && !f.starts_with(&fixtures_dir));
+    let (helpers_dir, support_dir, fixtures_dir) =
+        (dir.join("test/test_helpers"), dir.join("test/support"), dir.join("test/fixtures"));
+    test_files.retain(|f| {
+        f != &helper_rb
+            && !f.starts_with(&helpers_dir)
+            && !f.starts_with(&fixtures_dir)
+            && !(f.starts_with(&support_dir)
+                && !f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("_test.rb")))
+    });
     test_files.sort();
     test_files.dedup();
 
-    // The rest of `test/test_helpers/`: modules one test class includes
-    // itself (campfire's `include PushServiceTestHelper` in two web push
-    // tests). Kept whole — nested classes and module methods too — and
-    // carried into each including test's file as inner classes. A file
-    // in a test folder that defines a module and no test class is one
-    // too (`test_paths: [test/support]`, `include ArgsHelper`).
+    // The rest of `test/test_helpers/` and `test/support/`: modules one test
+    // class includes itself (or calls directly by constant name), plus any
+    // top-level helper module defined directly in `test/test_helper.rb`.
     let included_test_helpers = ingest_included_test_helper_files(vfs, dir, &shared_test_helpers, &test_files)?;
-    // The app-wide `setup` the same file declares — see
-    // `ingest_test_case_setup`. Prepended to every test module's own.
-    let test_case_setup: Option<crate::expr::Expr> = {
+    // The app-wide `setup` and `teardown` the same file declares — see
+    // `ingest_test_case_setup` / `ingest_test_case_teardown`.
+    let (test_case_setup, test_case_teardown): (Option<crate::expr::Expr>, Option<crate::expr::Expr>) = {
         let helper_rb = dir.join("test/test_helper.rb");
         if vfs.exists(&helper_rb) {
             match read_or_ledger(vfs, &helper_rb)? {
-                Some(source) => unwrap_or_record(super::test::ingest_test_case_setup(
-                    &source,
-                    &helper_rb.display().to_string(),
-                ))?
-                .flatten(),
-                None => None,
+                Some(source) => {
+                    let path_str = helper_rb.display().to_string();
+                    let setup = unwrap_or_record(super::test::ingest_test_case_setup(&source, &path_str))?.flatten();
+                    let teardown = unwrap_or_record(super::test::ingest_test_case_teardown(&source, &path_str))?.flatten();
+                    (setup, teardown)
+                }
+                None => (None, None),
             }
         } else {
-            None
+            (None, None)
         }
     };
 
@@ -3066,9 +3092,7 @@ end
     // block's statements on the including test class, and the ones the
     // helper mixes into every test case run on each of them.
     let test_concerns = {
-        let helpers_dir = dir.join("test/test_helpers");
-        let mut files: Vec<PathBuf> =
-            if vfs.is_dir(&helpers_dir) { read_rb_files(vfs, &helpers_dir)? } else { Vec::new() };
+        let mut files: Vec<PathBuf> = test_helper_dir_files(vfs, dir)?;
         files.extend(test_files.iter().cloned());
         let mut concerns = Vec::new();
         for f in files {
@@ -3085,9 +3109,10 @@ end
         super::test::TestConcerns { concerns, case_wide, unharnessed: Vec::new(), harnessed: Vec::new() }
     };
 
-    // Methods the helper defines on Rails' own test bases by reopening
-    // them (`class ActionDispatch::IntegrationTest; def sign_in_as(user)`),
-    // spliced into each test class that descends from the base reopened.
+    // Methods, constants, and nested classes the helper defines on Rails' own
+    // test bases by reopening them (`class ActionDispatch::IntegrationTest;
+    // def sign_in_as(user)`), spliced into each test class that descends from
+    // the base reopened.
     let reopened_bases = reopened_test_base_methods(vfs, dir)?;
 
     // Test classes left out for a base the emitted harness lacks.
@@ -3108,9 +3133,10 @@ end
                     if drop_unharnessed(&mut app, &tm, &helper_rb, &mut unharnessed) {
                         continue;
                     }
-                    let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs)| cs.iter())).collect();
-                    let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases, &shared_test_helpers, &modules);
+                    let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs, _)| cs.iter())).collect();
+                    let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers, &modules);
                     splice_test_helpers(&mut tm, &helpers);
+                    carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
                     // The helper's other classes ride along, the reopened
                     // Rails bases among them: a module they include for
                     // every test case is spliced, not emitted, so the
@@ -3266,19 +3292,24 @@ end
                 // again: a no-op in Ruby, and spliced rather than
                 // carried here, so the `include` would name nothing.
                 tm.includes.retain(|i| !shared_test_helpers.iter().any(|lc| &lc.name == i));
-                // The app-wide setup first: what it calls is reached, so
-                // the helper splice below copies it.
+                // The app-wide setup and teardown first: what they call is
+                // reached, so the helper splice below copies it.
                 if let Some(case_setup) = &test_case_setup {
                     splice_test_case_setup(&mut tm, case_setup);
+                }
+                if let Some(case_teardown) = &test_case_teardown {
+                    super::test::wrap_teardown_blocks(&mut tm.helpers, &tm.name, case_teardown.clone());
                 }
                 // The modules the class includes itself next: their bodies
                 // are reachability roots, and they answer ahead of its
                 // superclass and the modules every test case includes, so
                 // a name they define is not copied over from those.
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
-                let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs)| cs.iter())).collect();
-                let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases, &shared_test_helpers, &modules);
+                let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs, _)| cs.iter())).collect();
+                let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers, &modules);
                 splice_test_helpers(&mut tm, &helpers);
+                carry_included_test_helpers(&mut tm, &included_test_helpers);
+                carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
                 app.test_modules.push(tm);
             }
         }
@@ -3574,7 +3605,17 @@ end
                     }
                 });
                 if let Some(sigs) = unwrap_or_record(parsed)? {
+                    let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
                     for (class_id, methods) in sigs {
+                        // This file's word on each method wins, so it also says which side it was declared on.
+                        let sides = app.rbs_instance_methods.entry(class_id.clone()).or_default();
+                        for name in methods.keys() {
+                            if instance.get(&class_id).is_some_and(|names| names.contains(name)) {
+                                sides.insert(name.clone(), None);
+                            } else {
+                                sides.remove(name);
+                            }
+                        }
                         app.rbs_signatures
                             .entry(class_id)
                             .or_default()
@@ -3660,6 +3701,10 @@ end
             }
         }
     }
+
+    // The `sig/**/*.rbs` a gem compiled from source ships: a default, under everything the app declares itself (its
+    // `sig/`, the façade contracts, its own `sig` blocks), so it is read last and only fills what is still vacant.
+    read_source_gem_sigs(vfs, dir, &mut app);
 
     // The boot sources were observed before the folds; observing them
     // again would count each of their writes twice.
@@ -4021,6 +4066,8 @@ end
     super::impersonates::lower_impersonates(&mut app);
     super::inertia::lower_inertia(&mut app);
     super::vite::lower_vite_tags(&mut app);
+    super::form_record_lists::specialize_view_locals(&mut app);
+    super::form_record_lists::specialize(&mut app);
     super::form_partial_record::add(&mut app);
     super::yield_partials::specialize(&mut app);
     super::computed_partials::dispatch(&mut app);
@@ -4107,6 +4154,9 @@ end
     // After every association splice, the late one above included: the
     // splice rehomes a defaulted key first.
     resolve_inverse_foreign_keys(&mut app);
+    // After every splice, since a concern's `included do` declares default
+    // scopes too, and before anything reads a model's scopes.
+    crate::lower::default_scope::name_relation_scopes(&mut app);
     super::model_delegate::lower_model_delegates(&mut app);
     super::on_load_reopen::drain_pending(&mut app);
     // `numericality:` on an untyped attribute is decided per target
@@ -4173,6 +4223,8 @@ end
     // After the concern splices, which copy items in unfolded.
     super::lock_versions::fold_lock_versions(&mut app);
     super::gem_hooks::view_component_templates(&mut app, vfs);
+    // A component's template is compiled just above, after the pass that lowers a view's `time_tag`.
+    super::time_tag::lower_time_tags(&mut app);
     // After the concern splice, which carries an `included do`'s declarations into each includer; before analysis,
     // which types the accessors and the alias's methods as the model's own.
     super::store_accessor::expand(&mut app);
@@ -4335,8 +4387,29 @@ fn reconcile_controller_helper_methods(app: &mut App) {
             .or_default()
             .extend(crate::lower::controller_to_library::controller_helper_method_names(controller));
     }
-    app.helper_method_index
-        .retain(|name, owner| still_pure.get(owner).is_none_or(|names| names.contains(name)));
+    // A controller `helper_method` overridden in another controller subclass
+    // (e.g. `ApplicationController#vloops_area?` returning false and subclass
+    // overrides returning true) is polymorphic per request and cannot collapse
+    // into a single static `<OwnerController>.<name>` class-side clone. Drop it
+    // from `helper_method_index` so views dispatch to the active controller.
+    let controller_names: HashSet<&crate::ident::ClassId> =
+        app.controllers.iter().map(|c| &c.name).collect();
+    let mut def_counts: HashMap<Symbol, usize> = HashMap::default();
+    for controller in &app.controllers {
+        let mut seen: HashSet<&Symbol> = HashSet::default();
+        for item in &controller.body {
+            let crate::dialect::ControllerBodyItem::Action { action, .. } = item else { continue };
+            if seen.insert(&action.name) {
+                *def_counts.entry(action.name.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    app.helper_method_index.retain(|name, owner| {
+        if controller_names.contains(owner) && def_counts.get(name).copied().unwrap_or(0) > 1 {
+            return false;
+        }
+        still_pure.get(owner).is_none_or(|names| names.contains(name))
+    });
 }
 
 /// Each test module's own classes, appended to the app's library classes
@@ -4383,7 +4456,7 @@ pub(crate) const APP_REQUIRABLE_STDLIB: &[&str] = &[
     "digest/md5", "digest/sha1", "digest/sha2", "English", "erb", "etc", "fileutils", "find",
     "forwardable", "io/console", "io/nonblock", "io/wait", "ipaddr", "json", "logger",
     "monitor", "net/http", "observer", "open3", "openssl", "optparse", "ostruct", "pathname",
-    "pp", "pty", "securerandom", "set", "shellwords", "singleton", "socket", "stringio",
+    "pp", "prism", "pty", "securerandom", "set", "shellwords", "singleton", "socket", "stringio",
     "strscan", "tempfile", "time", "timeout", "tmpdir", "uri", "weakref", "yaml", "zlib",
 ];
 
@@ -4441,6 +4514,79 @@ fn collect_binary_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
     // Deterministic order: the emit is byte-compared across runs, and
     // `read_dir` order is explicitly unspecified by the trait.
     app.binary_assets.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+/// The `sig/**/*.rbs` of each gem compiled from source, merged into `app.rbs_signatures` as the app's own `sig/` is.
+///
+/// A source gem's classes are compiled with the app and typed as its own are, so its RBS says what its methods answer
+/// where its bodies cannot (a memoized reader, `@v ||= …`, which anything in the program may set). What the app
+/// declares itself wins: a method the app's `sig/`, a façade contract or an app `sig` block already declares keeps that
+/// (this is read after all three), and the gem's earlier name wins over a later one. A gem's RBS the parser cannot read is skipped whole, which only leaves its methods undeclared. Only a
+/// gem compiled from source is read: for one that is not, its RBS would describe a class the app does not compile.
+fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
+    /// Not an unbounded walk: a gem's `sig/` is small, and a link loop would not end.
+    const LIMIT: usize = 512;
+    let Some(lock) = app.gem_lock.clone() else { return };
+    let roots = crate::i18n::gems::gem_roots(vfs, dir);
+    // `lock.source` holds the gems that resolved: an automatic candidate that failed to resolve is not compiled.
+    let mut names: Vec<&String> = lock.source.iter().collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        let Some(version) = lock.version_of(name) else { continue };
+        let Some(installed) = crate::i18n::gems::installed_gem_locked(vfs, &roots, &lock, name, version) else { continue };
+        let sig = installed.join("sig");
+        if vfs.is_symlink(&sig) || !vfs.is_dir(&sig) {
+            continue;
+        }
+        let mut files = Vec::new();
+        let mut stack = vec![sig];
+        let mut walked = 0;
+        while let Some(current) = stack.pop() {
+            walked += 1;
+            if walked > LIMIT {
+                break;
+            }
+            let Ok(mut entries) = vfs.read_dir(&current) else { continue };
+            entries.sort();
+            for entry in entries {
+                if vfs.is_symlink(&entry) {
+                    continue;
+                }
+                if vfs.is_dir(&entry) {
+                    stack.push(entry);
+                } else if entry.extension().is_some_and(|e| e == "rbs") {
+                    files.push(entry);
+                }
+            }
+        }
+        files.sort();
+        for file in files {
+            let Ok(source) = vfs.read_to_string(&file) else { continue };
+            let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_app_signatures(&source));
+            let Ok(signatures) = parsed else { continue };
+            let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
+            for (class_id, methods) in signatures {
+                let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
+                for (method, ty) in methods {
+                    // Only a declaration this gem's file got to keep says which side the method is on.
+                    if declared.contains_key(&method) {
+                        continue;
+                    }
+                    if instance.get(&class_id).is_some_and(|names| names.contains(&method)) {
+                        app.rbs_instance_methods.entry(class_id.clone()).or_default().insert(method.clone(), Some(name.clone()));
+                    }
+                    declared.insert(method, ty);
+                }
+            }
+            for (class_id, methods) in spellings {
+                let spelled = app.rbs_spellings.entry(class_id).or_default();
+                for (method, how) in methods {
+                    spelled.entry(method).or_insert(how);
+                }
+            }
+        }
+    }
 }
 
 /// A gem compiled from source reads its own files by a path from its code (lucide-rails' `GEM_ROOT.join("icons/
@@ -4758,8 +4904,8 @@ fn drop_discarded_permits(body: &mut crate::expr::Expr) {
 }
 
 /// Each model's [`crate::dialect::Model::mixin_sends`]: the Dirty spellings the instance methods of the modules it
-/// includes send, through the modules those include, and the ones a library class sends that name one of its
-/// columns (a service object's `run.answered_at_will_change!`).
+/// includes send, through the modules those include, and the ones a library class, a controller, a view or a test sends that
+/// name one of its columns (a service object's `run.answered_at_will_change!`).
 fn record_mixin_sends(app: &mut App) {
     use crate::dialect::MethodReceiver;
     use crate::expr::{Expr, ExprNode};
@@ -4781,11 +4927,38 @@ fn record_mixin_sends(app: &mut App) {
             by.entry(&c.name).or_default().push(c);
             by
         });
+    fn walk_method(method: &crate::dialect::MethodDef, out: &mut crate::det::HashSet<crate::ident::Symbol>) {
+        method.params.iter().filter_map(|p| p.default.as_ref()).chain([&method.body]).for_each(|e| walk(e, out));
+    }
     let mut library_sends = crate::det::HashSet::default();
-    for class in &app.library_classes {
-        for method in &class.methods {
-            walk(&method.body, &mut library_sends);
+    let inner = app.test_modules.iter().flat_map(|module| &module.inner_classes);
+    for method in app.library_classes.iter().chain(inner).flat_map(|class| &class.methods) {
+        walk_method(method, &mut library_sends);
+    }
+    for controller in &app.controllers {
+        for action in controller.actions() {
+            action.formal_params().iter().filter_map(|p| p.default.as_ref()).chain([&action.body]).for_each(|e| walk(e, &mut library_sends));
         }
+        for method in controller.class_methods() {
+            walk_method(method, &mut library_sends);
+        }
+        for item in &controller.body {
+            match item {
+                crate::dialect::ControllerBodyItem::Filter { filter, .. } => {
+                    [&filter.if_cond_expr, &filter.unless_cond_expr].into_iter().flatten().for_each(|e| walk(e, &mut library_sends));
+                }
+                // A filter given as a block or a lambda.
+                crate::dialect::ControllerBodyItem::Unknown { expr, .. } => walk(expr, &mut library_sends),
+                _ => {}
+            }
+        }
+    }
+    for view in &app.views {
+        walk(&view.body, &mut library_sends);
+    }
+    for module in &app.test_modules {
+        module.setup.iter().chain(module.tests.iter().map(|t| &t.body)).for_each(|e| walk(e, &mut library_sends));
+        module.helpers.iter().for_each(|m| walk_method(m, &mut library_sends));
     }
     let mut found: Vec<Vec<crate::ident::Symbol>> = Vec::new();
     for model in &app.models {
@@ -6658,8 +6831,6 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         crate::ident::ClassId,
         crate::det::HashSet<crate::ident::Symbol>,
     > = HashMap::default();
-    let mut module_includes: HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> =
-        HashMap::default();
     // An `included do … delegate … end` runs in the includer: its forwarders are the controller's (`controller_delegates`).
     // So does its `alias_method :to, :from` of two literal symbols (#2349): lowering copies the controller's `from`.
     // One block's calls keep their source order.
@@ -6742,7 +6913,6 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             methods.extend(opened);
         }
         module_constants.entry(lc.name.clone()).or_default().extend(lc.constants.iter().map(|(n, _)| n.clone()));
-        module_includes.entry(lc.name.clone()).or_default().extend(lc.includes.iter().cloned());
         // An opening read while the module isn't a concern yet: its
         // statements ahead of its `extend ActiveSupport::Concern`, or all of
         // them without one, include as plain ones. A statement without a
@@ -6760,7 +6930,12 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             concerns.insert(lc.name.clone());
         }
     }
-    let filter_edges = filter_dependency_edges(app, &module_includes);
+    // `include A, B` inside a concern runs B's hook first too.
+    let hook_edges: HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = module_statements
+        .iter()
+        .map(|(m, statements)| (m.clone(), statements.iter().flat_map(|group| group.iter().rev().cloned()).collect()))
+        .collect();
+    let filter_edges = filter_dependency_edges(app, &hook_edges);
     let ancestry = Ancestry {
         statements: &module_statements,
         concerns: &concerns,
@@ -6842,6 +7017,22 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         (levels.into_iter().rev().flatten().collect::<Vec<_>>(), library)
     };
 
+    // The modules whose hooks the superclasses ran that a handler is looked
+    // for in: the controllers above, up to a class in lib/, which has none
+    // of its own here and hides the ones above it.
+    let hooked_above = |name: &crate::ident::ClassId| {
+        let mut seen: Vec<&crate::ident::ClassId> = Vec::new();
+        let mut found: crate::det::HashSet<crate::ident::ClassId> = crate::det::HashSet::default();
+        let mut parent = controller_parent.get(name);
+        while let Some((p, groups)) = parent.and_then(|p| Some((p, controller_groups.get(p)?))).filter(|(p, _)| !seen.contains(p)) {
+            seen.push(p);
+            let groups: Vec<_> = groups.iter().map(|(_, group)| group.clone()).collect();
+            found.extend(ancestry.of_statements(&groups, &crate::det::HashSet::default()));
+            parent = controller_parent.get(p);
+        }
+        found
+    };
+
     // controller -> (spliced method -> the module it came from). Built
     // alongside the splice and stored on the App: the copy is typed
     // against the includer's ivar environment, which is the wrong
@@ -6896,6 +7087,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         // what the superclass's chain has already.
         let (inherited_order, from_library) = inherited_of(&controller.name);
         let inherited: crate::det::HashSet<crate::ident::ClassId> = inherited_order.iter().cloned().collect();
+        let hooked_above = hooked_above(&controller.name);
         let (prepended, included): (Vec<_>, Vec<_>) = statements.iter().partition(|(at, _)| is_prepend(&controller.body[*at]));
         let groups = |of: Vec<&(usize, Vec<crate::ident::ClassId>)>| of.into_iter().map(|(_, group)| group.clone()).collect::<Vec<_>>();
         let (prepended, included) = (groups(prepended), groups(included));
@@ -6944,7 +7136,13 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     // controller's own is: an `Unknown` item holding the
                     // call, which `block_form_filter` lowers and
                     // `build_sourced_filter_chain` chains.
-                    let crate::expr::ExprNode::Send { .. } = &*call.node else { continue };
+                    let crate::expr::ExprNode::Send { method, .. } = &*call.node else { continue };
+                    // A concern a superclass has runs its block there
+                    // alone: registered here again, its handler would go
+                    // ahead of the superclass's own.
+                    if method.as_str() == "rescue_from" && hooked_above.contains(module) {
+                        continue;
+                    }
                     filters.push((*at, module.clone(), ControllerBodyItem::Unknown {
                         expr: call.clone(),
                         leading_comments: Vec::new(),
@@ -7368,10 +7566,13 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                 .flat_map(|module| std::iter::once((module, Pick::Own)).chain(carried.get(module).into_iter().flatten().rev().map(|m| (*m, Pick::Carried))))
                 .collect()
         }
-        let mut passes = in_place(&queue[..ahead], &carried);
-        passes.extend(hook_order.iter().rev().map(|module| (*module, Pick::Hooked)));
-        passes.extend(in_place(&queue[ahead..], &carried));
-        for (module, pick) in passes {
+        // Track whether each pass sits behind the controller's own methods in
+        // Ruby's MRO (`include` / `included` hooks do; `prepend` sits ahead).
+        let mut passes: Vec<(&crate::ident::ClassId, Pick, bool)> =
+            in_place(&queue[..ahead], &carried).into_iter().map(|(m, p)| (m, p, false)).collect();
+        passes.extend(hook_order.iter().rev().map(|module| (*module, Pick::Hooked, true)));
+        passes.extend(in_place(&queue[ahead..], &carried).into_iter().map(|(m, p)| (m, p, true)));
+        for (module, pick, after_controller) in passes {
             let own = module_methods.get(module).into_iter().flatten();
             let by_hook = hook_methods.get(module).into_iter().flatten();
             let picked: Vec<&&crate::dialect::MethodDef> = match pick {
@@ -7399,15 +7600,26 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     method
                 } else {
                     // Not dropped where the winning copy calls `super` (Devise's `Helpers#expire_data_after_sign_out!`
-                    // over `SignInOut`'s): Ruby runs this one there, which the flattened controller keeps under its own name.
+                    // over `SignInOut`'s, or a controller overriding its own included concern's method with `super`):
+                    // Ruby runs this one there, which the flattened controller keeps under its own name.
                     // The chain's end: the definition of the name, or a shadowed one kept under its own, that still calls `super`.
                     let chained = |name: &crate::ident::Symbol| {
                         *name == method.name || name.as_str().strip_prefix("__super").is_some_and(|rest| rest.ends_with(&format!("_{}", method.name.as_str())))
                     };
-                    let Some(winner) = methods.iter_mut().chain(actions.iter_mut()).find_map(|item| match item {
-                        ControllerBodyItem::Action { action, .. } if chained(&action.name) && calls_super(&action.body) => Some(action),
-                        _ => None,
-                    }) else {
+                    let body_candidates = if after_controller {
+                        controller.body.as_mut_slice()
+                    } else {
+                        &mut []
+                    };
+                    let Some(winner) = methods
+                        .iter_mut()
+                        .chain(actions.iter_mut())
+                        .chain(body_candidates.iter_mut())
+                        .find_map(|item| match item {
+                            ControllerBodyItem::Action { action, .. } if chained(&action.name) && calls_super(&action.body) => Some(action),
+                            _ => None,
+                        })
+                    else {
                         continue;
                     };
                     // Not a winner that forwards anonymously (`def f(...)`, `def f(**)`): its `super` passes what no name holds.
@@ -7827,7 +8039,7 @@ pub(super) fn calls_super(e: &crate::expr::Expr) -> bool {
 /// Each `super` of a spliced method, as the call to the shadowed definition kept under `target`; a bare one passes
 /// the method's own arguments, as Ruby's does.
 fn redirect_super(e: &mut crate::expr::Expr, target: &crate::ident::Symbol, forwarded: &[crate::expr::Expr], block: Option<&crate::expr::Expr>) {
-    if let crate::expr::ExprNode::Super { args } = &*e.node {
+    if let crate::expr::ExprNode::Super { args, .. } = &*e.node {
         let args = args.clone().unwrap_or_else(|| forwarded.to_vec());
         // The method's own block, which `super` hands on as Ruby's does.
         *e.node = crate::expr::ExprNode::Send { recv: None, method: target.clone(), args, block: block.cloned(), parenthesized: true };
@@ -7907,9 +8119,10 @@ fn filter_dependency_edges(
 /// dependent's. A module already registered (Ruby `include` is
 /// idempotent) is not registered again.
 ///
-/// The dependency list is a module's `includes` as ingested — a flat
-/// list, so a multi-argument `include` INSIDE a concern is walked as
-/// written rather than reversed; the grouping isn't kept at that level.
+/// A module's dependencies are walked in the order the edges give them:
+/// the controller splice gives them in hook order, a multi-argument
+/// `include` inside a concern reversed as well; the class-body expansion
+/// gives the flat list as ingested.
 pub(super) fn filter_registration_order(
     include_groups: &[Vec<crate::ident::ClassId>],
     module_includes: &HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
@@ -12789,7 +13002,7 @@ fn record_library_ingest_failure(app: &mut App, path: &str, err: &IngestError) {
 /// The classes of `classes` the file declares in `outer`'s body: named
 /// under it, or written inside it with a rooted name (`class ::Parser`
 /// in a model is top-level, though only this walk reaches it). The
-/// generated base of a kept `class X < Struct.new(...)` is kept with it,
+/// generated base of a kept `class X < Struct.new(...)` or `class X < Data.define(...)` is kept with it,
 /// whatever its name.
 fn nested_under(
     source: &[u8],
@@ -12800,13 +13013,9 @@ fn nested_under(
     let parsed = super::prism::parse_silent(source);
     let inside = super::util::declared_inside(&parsed.node(), outer.0.as_str());
     let declared = |name: &str| name.starts_with(&prefix) || inside.contains(name);
-    let struct_owner = |c: &crate::dialect::LibraryClass| match &c.origin {
-        Some(crate::dialect::LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner.as_str().to_string()),
-        _ => None,
-    };
     classes
         .into_iter()
-        .filter(|c| declared(c.name.0.as_str()) || struct_owner(c).is_some_and(|owner| declared(&owner)))
+        .filter(|c| declared(c.name.0.as_str()) || c.generated_base_owner().is_some_and(|owner| declared(owner.as_str())))
         .collect()
 }
 
@@ -12815,17 +13024,14 @@ fn nested_under(
 /// Struct.new(:tag)` beside `class Pair < Struct.new(:value)`, in this opening of the owner or another), the two
 /// would be one class and the later `initialize` would replace the earlier. Ruby's base is anonymous, so it takes
 /// the first of `XStruct2`, `XStruct3`, … that nothing names, and the classes that inherit it follow (#2562).
+/// The `XData` of a `class X < Data.define(…)` moves the same way.
 ///
 /// Every name is compared as the constant path Ruby resolves it to: what a reopened `Object` declares (`class Object;
 /// PairStruct2 = 5; end`, a class or module in its body, or a struct subclass whose base is `Object::PairStruct`) is
 /// recorded under `Object::` and is the top-level name, and a file of constants alone writes its constants at the
 /// top level.
 fn rename_colliding_struct_bases(app: &mut App, initializer_defined: &[crate::dialect::LibraryClass]) {
-    use crate::dialect::{LibraryClass, LibraryClassOrigin};
-    let owner_of = |lc: &LibraryClass| match &lc.origin {
-        Some(LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner.clone()),
-        _ => None,
-    };
+    let owner_of = |lc: &crate::dialect::LibraryClass| lc.generated_base_owner().cloned();
     let canonical = |name: &str| name.strip_prefix("Object::").unwrap_or(name).to_string();
     let mut taken: HashSet<String> = HashSet::default();
     // A class or module's own name (a generated base's is what may move) and its constants: the support files' and,
@@ -13693,7 +13899,7 @@ fn route_helper_sources<V: Vfs + ?Sized>(
         }
     }
     let mut test_roots: Vec<PathBuf> =
-        DEFAULT_TEST_ROOTS.into_iter().chain(["test/test_helpers"]).map(PathBuf::from).collect();
+        DEFAULT_TEST_ROOTS.into_iter().chain(TEST_HELPER_DIRS.iter().copied()).map(PathBuf::from).collect();
     test_roots.extend(additional_test_paths.iter().cloned());
     if let Ok(files) = rails_default_test_files(vfs, dir) {
         rb_files.extend(files);
@@ -17091,6 +17297,10 @@ pub(crate) enum FilterParametersLine {
     /// filter: a Symbol or String as its String literal (`"passw"`), a
     /// Regexp as written (`/\bapi_key/i`).
     Literal { replace: bool, filters: Vec<String> },
+    /// An array literal containing at least one Symbol, String or Regexp
+    /// literal alongside a non-literal element (e.g. a Proc/lambda). The
+    /// literal entries are still lifted so sibling filters are not dropped.
+    Partial { replace: bool, filters: Vec<String> },
     /// Any other operand: an interpolated Regexp, a Proc, a computed
     /// list. `replace` is true for a plain `=`, which still discards the
     /// filters before it.
@@ -17156,8 +17366,11 @@ pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLi
             }
         }
         out.push(match filters.flatten() {
-            Some(filters) => FilterParametersLine::Literal { replace, filters },
-            None => FilterParametersLine::Computed { replace },
+            Some((filters, false)) => FilterParametersLine::Literal { replace, filters },
+            Some((filters, true)) if !filters.is_empty() => {
+                FilterParametersLine::Partial { replace, filters }
+            }
+            _ => FilterParametersLine::Computed { replace },
         });
     }
     out
@@ -17175,28 +17388,37 @@ fn filter_parameters_mutation(rest: &str) -> bool {
         || matches!(name.as_str(), "push" | "append" | "concat" | "unshift" | "prepend" | "insert" | "replace" | "clear" | "delete" | "delete_at" | "delete_if" | "keep_if" | "pop" | "shift" | "fill")
 }
 
-/// The filters of an operand that is one `[...]`, `%i[...]` or `%w[...]`
-/// literal of Symbols, Strings and plain Regexps, as Ruby source. A
-/// Symbol or String is kept only when it is a plain name (letters,
-/// digits, `_`, `.`), since it is written back as a String literal.
-fn filter_parameter_list(parsed: &ruby_prism::ParseResult<'_>, text: &str) -> Option<Vec<String>> {
+/// The literal filters of an operand that is one `[...]`, `%i[...]` or `%w[...]`
+/// array, paired with whether any element in the array was non-literal (e.g. a
+/// Proc/lambda). A Symbol or String is kept only when it is a plain name
+/// (letters, digits, `_`, `.`), since it is written back as a String literal.
+fn filter_parameter_list(
+    parsed: &ruby_prism::ParseResult<'_>,
+    text: &str,
+) -> Option<(Vec<String>, bool)> {
     let program = parsed.node();
     let statements: Vec<_> = program.as_program_node()?.statements().body().iter().collect();
     let [operand] = statements.as_slice() else { return None };
     let array = operand.as_array_node()?;
-    array
-        .elements()
-        .iter()
-        .map(|element| {
-            if element.as_regular_expression_node().is_some() {
-                let loc = element.location();
-                return Some(text[loc.start_offset()..loc.end_offset()].to_string());
+    let mut literals = Vec::new();
+    let mut has_non_literal = false;
+    for element in array.elements().iter() {
+        if element.as_regular_expression_node().is_some() {
+            let loc = element.location();
+            literals.push(text[loc.start_offset()..loc.end_offset()].to_string());
+            continue;
+        }
+        if let Some(name) = super::util::symbol_or_string_value(&element) {
+            let plain = !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+            if plain {
+                literals.push(format!("{name:?}"));
+                continue;
             }
-            let name = super::util::symbol_or_string_value(&element)?;
-            let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
-            plain.then(|| format!("{name:?}"))
-        })
-        .collect()
+        }
+        has_non_literal = true;
+    }
+    Some((literals, has_non_literal))
 }
 
 /// `(Vips.block_untrusted(true) seen, operations named by Vips.block(
@@ -18489,6 +18711,20 @@ pub(super) fn show_exceptions_method(source: &[u8], file: &str) -> Option<String
     ))
 }
 
+/// Whether a locked `turbo-rails` version is `>= 2.0.21`, where
+/// `capture_turbo_stream_broadcasts` with a block captures only the delta
+/// emitted during the block instead of the cumulative stream log.
+fn turbo_rails_broadcast_delta(version: &str) -> bool {
+    let mut parts = version.split('.').map(|part| {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().unwrap_or(0)
+    });
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    (major, minor, patch) >= (2, 0, 21)
+}
+
 pub(super) fn extract_config_time_zone(source: &[u8]) -> Option<String> {
     let source = String::from_utf8_lossy(source);
     for line in source.lines() {
@@ -18531,11 +18767,24 @@ pub(super) fn extract_config_time_zone(source: &[u8]) -> Option<String> {
 /// Reading the include list rather than globbing the directory is also
 /// what makes this track the app: a module the app stops mixing in
 /// stops being spliced.
+/// Directories where Rails apps place shared test-support modules.
+const TEST_HELPER_DIRS: &[&str] = &["test/test_helpers", "test/support"];
+
+fn test_helper_dir_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for rel in TEST_HELPER_DIRS {
+        let sub = dir.join(rel);
+        if vfs.is_dir(&sub) {
+            files.extend(read_rb_files(vfs, &sub)?);
+        }
+    }
+    Ok(files)
+}
+
 /// The modules `test/test_helper.rb` mixes into every test case: what
 /// its `ActiveSupport::TestCase` reopen includes, and what a
-/// `test/test_helpers/` file includes through an `on_load` hook.
+/// `test/test_helpers/` or `test/support/` file includes through an `on_load` hook.
 fn test_case_wide_includes<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<Symbol>> {
-    let helpers_dir = dir.join("test/test_helpers");
     // Which modules get mixed into every test case. `test/test_helper.rb`
     // reopens `ActiveSupport::TestCase` and includes them there; ingest
     // the file as library classes and read that class's include list.
@@ -18562,7 +18811,7 @@ fn test_case_wide_includes<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
     //     include SessionTestHelper
     //   end
     // — and `test/test_helper.rb` only `require_relative`s it.
-    for entry in if vfs.is_dir(&helpers_dir) { read_rb_files(vfs, &helpers_dir)? } else { Vec::new() } {
+    for entry in test_helper_dir_files(vfs, dir)? {
         let Some(source) = read_or_ledger(vfs, &entry)? else { continue };
         for name in on_load_test_includes(&source, &entry.display().to_string()) {
             if !wanted.contains(&name) {
@@ -18588,32 +18837,72 @@ const RAILS_TEST_BASES: &[(&str, &str)] = &[
     ("ActiveSupport::TestCase", ""),
 ];
 
-/// The instance methods `test/test_helper.rb` defines on a Rails test
-/// base it reopens (no superclass): `class ActiveSupport::TestCase;
-/// def capture_sql` and `class ActionDispatch::IntegrationTest; def
-/// sign_in_as(user)`. As library classes, one per base, so they splice
-/// the way a shared helper module does.
-fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Vec<LibraryClass>> {
+struct ReopenedTestBases {
+    bases: Vec<LibraryClass>,
+    /// Nested classes/structs declared inside a reopened Rails test base
+    /// (e.g. `FakeSamlResponse = Struct.new(:nameid) { ... }` inside
+    /// `class ActionDispatch::IntegrationTest`), keyed by the enclosing base
+    /// name with the `<Base>::` prefix stripped from the class's name/parent.
+    nested: Vec<(String, LibraryClass)>,
+}
+
+/// The instance methods, constants, and nested classes `test/test_helper.rb`
+/// defines on a Rails test base it reopens (no superclass):
+/// `class ActiveSupport::TestCase; def capture_sql` and
+/// `class ActionDispatch::IntegrationTest; def sign_in_as(user)`.
+fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<ReopenedTestBases> {
     let helper_rb = dir.join("test/test_helper.rb");
     if !vfs.exists(&helper_rb) {
-        return Ok(Vec::new());
+        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new() });
     }
-    let Some(source) = read_or_ledger(vfs, &helper_rb)? else { return Ok(Vec::new()) };
-    let Some(classes) = unwrap_or_record(ingest_library_classes(&source, &helper_rb.display().to_string()))? else {
-        return Ok(Vec::new());
+    let Some(source) = read_or_ledger(vfs, &helper_rb)? else {
+        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new() });
     };
-    let reopened: Vec<LibraryClass> = classes
-        .into_iter()
-        .filter(|lc| {
-            let name = lc.name.0.as_str().trim_start_matches("::");
-            !lc.is_module
-                && lc.parent.is_none()
-                && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name)
-                // An opening of constants alone too: a reopened helper's
-                // body or default can name them.
-                && (lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance) || !lc.constants.is_empty())
-        })
-        .collect();
+    let Some(classes) = unwrap_or_record(ingest_library_classes(&source, &helper_rb.display().to_string()))? else {
+        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new() });
+    };
+    let mut reopened: Vec<LibraryClass> = Vec::new();
+    let mut nested: Vec<(String, LibraryClass)> = Vec::new();
+    for mut lc in classes {
+        let name = lc.name.0.as_str().trim_start_matches("::").to_string();
+        if !lc.is_module
+            && lc.parent.is_none()
+            && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name.as_str())
+        {
+            if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance) || !lc.constants.is_empty() {
+                // `helper_kwargs` cannot flatten call sites of methods with `*rest`
+                // or `**kwrest` (`ready_loop(board: nil, **choices)`,
+                // `account_group(*agents, owner: ...)`), so those methods must keep
+                // their source Ruby keyword parameters rather than positional slots.
+                for m in &mut lc.methods {
+                    if m.params.iter().any(|p| p.from_kwrest || p.rest) {
+                        restore_source_keywords(&mut m.params);
+                    }
+                }
+                reopened.push(lc);
+            }
+            continue;
+        }
+        if let Some((base, _)) = RAILS_TEST_BASES
+            .iter()
+            .find(|(base, _)| name.starts_with(base) && name[base.len()..].starts_with("::"))
+        {
+            let prefix = format!("{base}::");
+            let short = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
+            let mut inner = lc;
+            inner.name = crate::ident::ClassId(Symbol::from(short.as_str()));
+            if let Some(parent) = &inner.parent {
+                let p = parent.0.as_str().trim_start_matches("::");
+                if let Some(rest) = p.strip_prefix(&prefix) {
+                    inner.parent = Some(crate::ident::ClassId(Symbol::from(rest)));
+                }
+            }
+            for m in &mut inner.methods {
+                restore_source_keywords(&mut m.params);
+            }
+            nested.push(((*base).to_string(), inner));
+        }
+    }
     // A reopened method whose `super` reaches a farther reopened base's
     // definition of the name (`IntegrationTest#value` calling
     // `ActiveSupport::TestCase#value`): the splice copies the nearer one
@@ -18654,7 +18943,164 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
             }
         }
     }
-    Ok(reopened)
+    Ok(ReopenedTestBases { bases: reopened, nested })
+}
+
+/// Carry nested classes/structs defined inside reopened Rails test bases
+/// (e.g. `FakeSamlResponse` on `ActionDispatch::IntegrationTest`) onto test
+/// classes that inherit from that base and reference them.
+fn carry_reopened_base_nested_classes(
+    tm: &mut TestModule,
+    bases: &[TestModule],
+    nested: &[(String, LibraryClass)],
+) {
+    if nested.is_empty() {
+        return;
+    }
+    let mut ancestors: Vec<String> = Vec::new();
+    let mut current = tm.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::").to_string());
+    while let Some(name) = current {
+        if ancestors.contains(&name) {
+            break;
+        }
+        ancestors.push(name.clone());
+        current = match bases.iter().find(|b| b.name.0.as_str() == name) {
+            Some(base) => base.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::").to_string()),
+            None => RAILS_TEST_BASES
+                .iter()
+                .find(|(base, _)| *base == name)
+                .map(|(_, parent)| parent.to_string())
+                .filter(|p| !p.is_empty()),
+        };
+    }
+    let candidates: Vec<(&str, &LibraryClass)> = nested
+        .iter()
+        .filter(|(base, _)| ancestors.iter().any(|a| a == base))
+        .map(|(base, lc)| (base.as_str(), lc))
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let mut ignored = crate::det::HashSet::default();
+    let mut needed = crate::det::HashSet::default();
+    collect_test_module_consts(tm, &mut ignored, &mut needed);
+    let mut chosen: Vec<usize> = Vec::new();
+    loop {
+        let mut grew = false;
+        for (i, (_, lc)) in candidates.iter().enumerate() {
+            if chosen.contains(&i) || !needed.contains(&lc.name.0) {
+                continue;
+            }
+            if let Some(parent) = &lc.parent {
+                needed.insert(parent.0.clone());
+            }
+            for m in &lc.methods {
+                collect_referenced_names(&m.body, &mut ignored, &mut needed);
+            }
+            for (_, v) in &lc.constants {
+                collect_referenced_names(v, &mut ignored, &mut needed);
+            }
+            chosen.push(i);
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
+    }
+    // Preserve declaration order from `candidates` so struct base classes stay
+    // ahead of the struct class that inherits from them.
+    chosen.sort_unstable();
+    let mut rewrites: Vec<(Vec<Symbol>, Vec<Symbol>)> = Vec::new();
+    for i in chosen {
+        let (base, lc) = candidates[i];
+        if !tm.inner_classes.iter().any(|c| c.name == lc.name) {
+            tm.inner_classes.push(lc.clone());
+        }
+        let mut from: Vec<Symbol> = base.split("::").map(Symbol::from).collect();
+        let to: Vec<Symbol> = lc.name.0.as_str().split("::").map(Symbol::from).collect();
+        from.extend(to.iter().cloned());
+        rewrites.push((from, to));
+    }
+    if !rewrites.is_empty() {
+        fn rewrite_const_paths(e: &mut crate::expr::Expr, rewrites: &[(Vec<Symbol>, Vec<Symbol>)]) {
+            if let crate::expr::ExprNode::Const { path } = &mut *e.node {
+                let normalized: Vec<&str> = path
+                    .iter()
+                    .flat_map(|s| s.as_str().split("::"))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if let Some((_, to)) = rewrites.iter().find(|(from, to)| {
+                    (from.len() == normalized.len()
+                        && from.iter().zip(&normalized).all(|(a, b)| a.as_str() == *b))
+                        || (to.len() == normalized.len()
+                            && to.iter().zip(&normalized).all(|(a, b)| a.as_str() == *b))
+                }) {
+                    *path = to.clone();
+                    // Detach the span from `test/test_helper.rb` so `const_resolver`
+                    // does not re-qualify it under the reopened Rails base class.
+                    e.span = crate::span::Span::synthetic();
+                }
+            }
+            e.node.for_each_child_mut(&mut |c| rewrite_const_paths(c, rewrites));
+        }
+        for t in &mut tm.tests {
+            rewrite_const_paths(&mut t.body, &rewrites);
+        }
+        if let Some(setup) = tm.setup.as_mut() {
+            rewrite_const_paths(setup, &rewrites);
+        }
+        for h in &mut tm.helpers {
+            rewrite_const_paths(&mut h.body, &rewrites);
+            for p in &mut h.params {
+                if let Some(d) = p.default.as_mut() {
+                    rewrite_const_paths(d, &rewrites);
+                }
+            }
+        }
+        for ic in &mut tm.inner_classes {
+            for m in &mut ic.methods {
+                rewrite_const_paths(&mut m.body, &rewrites);
+            }
+            for (_, v) in &mut ic.constants {
+                rewrite_const_paths(v, &rewrites);
+            }
+        }
+        for (_, v) in &mut tm.constants {
+            rewrite_const_paths(v, &rewrites);
+        }
+    }
+}
+
+fn collect_test_module_consts(
+    tm: &TestModule,
+    ignored: &mut crate::det::HashSet<Symbol>,
+    needed: &mut crate::det::HashSet<Symbol>,
+) {
+    for t in &tm.tests {
+        collect_referenced_names(&t.body, ignored, needed);
+    }
+    if let Some(setup) = &tm.setup {
+        collect_referenced_names(setup, ignored, needed);
+    }
+    for h in &tm.helpers {
+        collect_referenced_names(&h.body, ignored, needed);
+        for p in &h.params {
+            if let Some(d) = &p.default {
+                collect_referenced_names(d, ignored, needed);
+            }
+        }
+    }
+    for ic in &tm.inner_classes {
+        for m in &ic.methods {
+            collect_referenced_names(&m.body, ignored, needed);
+        }
+        for (_, v) in &ic.constants {
+            collect_referenced_names(v, ignored, needed);
+        }
+    }
+    for (_, v) in &tm.constants {
+        collect_referenced_names(v, ignored, needed);
+    }
 }
 
 /// What a test class gains from the helper: the methods reopened onto
@@ -18727,8 +19173,8 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
 ) -> IngestResult<Vec<LibraryClass>> {
-    let helpers_dir = dir.join("test/test_helpers");
-    if !vfs.is_dir(&helpers_dir) {
+    let helper_files = test_helper_dir_files(vfs, dir)?;
+    if helper_files.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -18738,15 +19184,20 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
     }
 
     let mut out: Vec<LibraryClass> = Vec::new();
-    for entry in read_rb_files(vfs, &helpers_dir)? {
+    for entry in helper_files {
         let Some(source) = read_or_ledger(vfs, &entry)? else { continue };
         let Some(classes) =
             unwrap_or_record(ingest_library_classes(&source, &entry.display().to_string()))?
         else {
             continue;
         };
-        for lc in classes {
+        for mut lc in classes {
             if wanted.iter().any(|w| w == &lc.name.0) {
+                for m in &mut lc.methods {
+                    if m.params.iter().any(|p| p.from_kwrest || p.rest) {
+                        restore_source_keywords(&mut m.params);
+                    }
+                }
                 out.push(lc);
             }
         }
@@ -18762,21 +19213,39 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
     Ok(out)
 }
 
-/// Each `test/test_helpers/` file that is not spliced into every test
-/// case, as (its top-level module, every class the file defines). The
-/// file is read whole because a helper module can carry what a method
-/// splice cannot: campfire's `PushServiceTestHelper` defines a nested
-/// `Server` class and module methods with their own state.
+/// Each `test/test_helpers/` or `test/support/` file that is not spliced into
+/// every test case (plus top-level helper modules defined in `test/test_helper.rb`),
+/// as (its top-level module/class, every class the file defines).
 fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
     shared: &[LibraryClass],
     test_files: &[PathBuf],
-) -> IngestResult<Vec<(crate::ident::ClassId, Vec<LibraryClass>)>> {
-    let helpers_dir = dir.join("test/test_helpers");
-    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
-    if vfs.is_dir(&helpers_dir) {
-        candidates.extend(read_rb_files(vfs, &helpers_dir)?.into_iter().map(|f| (f, false)));
+) -> IngestResult<Vec<(crate::ident::ClassId, Vec<LibraryClass>, Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>)>> {
+    let mut candidates: Vec<(PathBuf, bool)> = test_helper_dir_files(vfs, dir)?
+        .into_iter()
+        .map(|f| (f, false))
+        .collect();
+    // Direct non-test helper/stub files under `test/` (e.g. `test/vknowledge_stubs.rb`,
+    // `test/pool_image_stubs.rb`), excluding `test_helper.rb`, system test base,
+    // and `*_test.rb`.
+    let test_root = dir.join("test");
+    if vfs.is_dir(&test_root) {
+        let mut root_entries: Vec<PathBuf> = vfs
+            .read_dir(&test_root)?
+            .into_iter()
+            .filter(|entry| {
+                if vfs.is_dir(entry) || entry.extension().and_then(|e| e.to_str()) != Some("rb") {
+                    return false;
+                }
+                let Some(fname) = entry.file_name().and_then(|n| n.to_str()) else { return false };
+                fname != "test_helper.rb"
+                    && fname != "application_system_test_case.rb"
+                    && !fname.ends_with("_test.rb")
+            })
+            .collect();
+        root_entries.sort();
+        candidates.extend(root_entries.into_iter().map(|entry| (entry, false)));
     }
     candidates.extend(test_files.iter().map(|f| (f.clone(), true)));
     let mut out = Vec::new();
@@ -18799,7 +19268,13 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
         else {
             continue;
         };
-        let Some(top) = classes.iter().find(|c| c.is_module && !c.name.0.as_str().contains("::")) else {
+        let top_level = |c: &&LibraryClass| !c.name.0.as_str().contains("::");
+        // Not the first top-level declaration: classes come before modules, and a test includes the helper module by name.
+        let Some(top) = classes
+            .iter()
+            .find(|c| top_level(c) && c.is_module)
+            .or_else(|| classes.iter().find(|c| top_level(c) && !in_test_folder))
+        else {
             continue;
         };
         if shared.iter().any(|lc| lc.name == top.name) {
@@ -18812,7 +19287,36 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                 restore_source_keywords(&mut m.params);
             }
         }
-        out.push((top, classes));
+        let prepends = extract_helper_module_prepends(&source, &entry.display().to_string(), &classes);
+        out.push((top, classes, prepends));
+    }
+    // Top-level helper modules defined directly in `test/test_helper.rb`
+    // (e.g. `module WithoutStuckSessionRule`) that individual tests `include`.
+    let helper_rb = dir.join("test/test_helper.rb");
+    if vfs.exists(&helper_rb) {
+        if let Some(source) = read_or_ledger(vfs, &helper_rb)? {
+            if let Some(classes) = unwrap_or_record(ingest_library_classes(
+                &source,
+                &helper_rb.display().to_string(),
+            ))? {
+                for mut lc in classes {
+                    let name = lc.name.0.as_str().trim_start_matches("::");
+                    if !lc.is_module
+                        || name.contains("::")
+                        || RAILS_TEST_BASES.iter().any(|(b, _)| *b == name)
+                        || shared.iter().any(|s| s.name == lc.name)
+                        || out.iter().any(|(m, _, _)| *m == lc.name)
+                    {
+                        continue;
+                    }
+                    for m in &mut lc.methods {
+                        restore_source_keywords(&mut m.params);
+                    }
+                    let top = lc.name.clone();
+                    out.push((top, vec![lc], Vec::new()));
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -18835,54 +19339,263 @@ fn restore_source_keywords(params: &mut [crate::dialect::Param]) {
     }
 }
 
-/// A test class that `include`s one of those modules gets the module's
-/// file as inner classes, so the include resolves in the test's own
-/// emitted file. A module whose methods assert has the instance methods
-/// the test reaches spliced in as its helpers too, as the shared helpers
-/// are: a test class's methods are where assertions are lowered
-/// (`assert_equal`, `flunk` have no harness method), and the class's own
-/// copy wins over the carried module's, as a class body beats an
-/// included module. A module that asserts nothing stays carried alone:
-/// the splice would buy nothing, and the test-method lowering drops a
-/// forwarded `**options` (campfire's `with_push_service`).
-fn carry_included_test_helpers(tm: &mut TestModule, helpers: &[(crate::ident::ClassId, Vec<LibraryClass>)]) {
-    for (module, classes) in helpers {
-        if !tm.includes.contains(module) {
-            continue;
+/// Extract `Model.prepend(Mod)` (including `Model.prepend(Mod) unless Model.ancestors.include?(Mod)`)
+/// statements from a carried test-support module body so emitted test files apply the prepend
+/// right after defining the nested module.
+fn extract_helper_module_prepends(
+    source: &[u8],
+    file: &str,
+    classes: &[LibraryClass],
+) -> Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)> {
+    fn const_path(node: &ruby_prism::Node<'_>) -> Option<(bool, Vec<String>)> {
+        if let Some(r) = node.as_constant_read_node() {
+            return Some((false, vec![super::util::constant_id_str(&r.name()).to_string()]));
         }
-        for lc in classes {
-            if !tm.inner_classes.iter().any(|c| c.name == lc.name) {
-                tm.inner_classes.push(lc.clone());
+        if let Some(p) = node.as_constant_path_node() {
+            let (rooted, mut segs) = match p.parent() {
+                Some(parent) => const_path(&parent)?,
+                None => (true, Vec::new()),
+            };
+            if let Some(name) = p.name() {
+                segs.push(super::util::constant_id_str(&name).to_string());
+                return Some((rooted, segs));
             }
         }
-        if let Some(top) = classes.iter().find(|c| &c.name == module) {
-            // Minitest runs every `test_*` method a test class responds
-            // to, the included module's too (shared tests: `include
-            // SharedTests` with `def test_creates`). Carried but not
-            // listed, it would never run, and the file would pass
-            // without the test.
-            for m in &top.methods {
-                let Some(stem) = m.name.as_str().strip_prefix("test_") else { continue };
-                if m.receiver != MethodReceiver::Instance || !m.params.is_empty() {
-                    continue;
+        None
+    }
+
+    fn resolve_mod(
+        rooted: bool,
+        written: &[String],
+        enclosing: &[String],
+        classes: &[LibraryClass],
+    ) -> Option<crate::ident::ClassId> {
+        if rooted {
+            let joined = written.join("::");
+            return classes.iter().find(|c| c.name.0.as_str() == joined).map(|lc| lc.name.clone());
+        }
+        // Walk from innermost enclosing namespace outward, then top-level.
+        for depth in (0..=enclosing.len()).rev() {
+            let mut full: Vec<&str> = enclosing[..depth].iter().map(String::as_str).collect();
+            full.extend(written.iter().map(String::as_str));
+            let joined = full.join("::");
+            if let Some(lc) = classes.iter().find(|c| c.name.0.as_str() == joined) {
+                return Some(lc.name.clone());
+            }
+        }
+        None
+    }
+
+    fn parse_prepend_call(
+        node: &ruby_prism::Node<'_>,
+    ) -> Option<((bool, Vec<String>), (bool, Vec<String>))> {
+        let call = node.as_call_node()?;
+        if super::util::constant_id_str(&call.name()) != "prepend" || call.block().is_some() {
+            return None;
+        }
+        let recv = call.receiver()?;
+        let model_path = const_path(&recv)?;
+        let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        let [arg] = args.as_slice() else { return None };
+        let mod_path = const_path(arg)?;
+        Some((model_path, mod_path))
+    }
+
+    fn is_ancestors_include_guard(
+        pred: &ruby_prism::Node<'_>,
+        expected_model: &(bool, Vec<String>),
+        expected_mod: &(bool, Vec<String>),
+    ) -> bool {
+        let Some(inc) = pred.as_call_node() else { return false };
+        if super::util::constant_id_str(&inc.name()) != "include?" || inc.block().is_some() {
+            return false;
+        }
+        let Some(inc_recv) = inc.receiver().and_then(|r| r.as_call_node()) else { return false };
+        let list_method = super::util::constant_id_str(&inc_recv.name());
+        if (list_method != "ancestors" && list_method != "included_modules")
+            || inc_recv.arguments().is_some()
+            || inc_recv.block().is_some()
+        {
+            return false;
+        }
+        let Some(model_node) = inc_recv.receiver() else { return false };
+        let Some(pred_model) = const_path(&model_node) else { return false };
+        let args: Vec<_> = inc.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        let [arg] = args.as_slice() else { return false };
+        let Some(pred_mod) = const_path(arg) else { return false };
+        &pred_model == expected_model && &pred_mod == expected_mod
+    }
+
+    fn check_stmt(
+        stmt: &ruby_prism::Node<'_>,
+        enclosing: &[String],
+        file: &str,
+        classes: &[LibraryClass],
+        out: &mut Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>,
+    ) {
+        let parsed = if let Some(u) = stmt.as_unless_node() {
+            if u.else_clause().is_some() {
+                return;
+            }
+            let Some(stmts) = u.statements() else { return };
+            let body: Vec<_> = stmts.body().iter().collect();
+            let [inner] = body.as_slice() else { return };
+            let Some((model_path, mod_path)) = parse_prepend_call(inner) else { return };
+            if !is_ancestors_include_guard(&u.predicate(), &model_path, &mod_path) {
+                return;
+            }
+            (model_path, mod_path)
+        } else {
+            let Some(p) = parse_prepend_call(stmt) else { return };
+            p
+        };
+        let ((model_rooted, model_segs), (mod_rooted, mod_segs)) = parsed;
+        let Some(resolved) = resolve_mod(mod_rooted, &mod_segs, enclosing, classes) else { return };
+        let model = resolve_mod(model_rooted, &model_segs, enclosing, classes)
+            .unwrap_or_else(|| crate::ident::ClassId(Symbol::from(model_segs.join("::"))));
+        let span = super::util::node_span(stmt, file);
+        if !out.iter().any(|(m, md, _)| m == &model && md == &resolved) {
+            out.push((model, resolved, span));
+        }
+    }
+
+    fn walk_body(
+        node: Option<ruby_prism::Node<'_>>,
+        enclosing: &mut Vec<String>,
+        file: &str,
+        classes: &[LibraryClass],
+        out: &mut Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>,
+    ) {
+        let Some(body) = node else { return };
+        let stmts: Vec<_> = if let Some(s) = body.as_statements_node() {
+            s.body().iter().collect()
+        } else {
+            vec![body]
+        };
+        for stmt in stmts {
+            if let Some(m) = stmt.as_module_node() {
+                if let Some((rooted, segs)) = const_path(&m.constant_path()) {
+                    let prev = enclosing.clone();
+                    if rooted {
+                        enclosing.clear();
+                    }
+                    enclosing.extend(segs);
+                    walk_body(m.body(), enclosing, file, classes, out);
+                    *enclosing = prev;
                 }
-                let name = stem.replace('_', " ");
-                if !tm.tests.iter().any(|t| t.name == name) {
-                    tm.tests.push(crate::dialect::Test { name, body: m.body.clone() });
+            } else if let Some(c) = stmt.as_class_node() {
+                if let Some((rooted, segs)) = const_path(&c.constant_path()) {
+                    let prev = enclosing.clone();
+                    if rooted {
+                        enclosing.clear();
+                    }
+                    enclosing.extend(segs);
+                    walk_body(c.body(), enclosing, file, classes, out);
+                    *enclosing = prev;
+                }
+            } else {
+                check_stmt(&stmt, enclosing, file, classes, out);
+            }
+        }
+    }
+
+    let result = super::prism::parse(source, file);
+    let mut out = Vec::new();
+    let mut enclosing = Vec::new();
+    if let Some(prog) = result.node().as_program_node() {
+        for stmt in prog.statements().body().iter() {
+            if let Some(m) = stmt.as_module_node() {
+                if let Some((_, segs)) = const_path(&m.constant_path()) {
+                    enclosing.extend(segs);
+                    walk_body(m.body(), &mut enclosing, file, classes, &mut out);
+                    enclosing.clear();
+                }
+            } else if let Some(c) = stmt.as_class_node() {
+                if let Some((_, segs)) = const_path(&c.constant_path()) {
+                    enclosing.extend(segs);
+                    walk_body(c.body(), &mut enclosing, file, classes, &mut out);
+                    enclosing.clear();
                 }
             }
-            let mut called = crate::det::HashSet::default();
-            let mut consts = crate::det::HashSet::default();
-            for m in &top.methods {
-                collect_referenced_names(&m.body, &mut called, &mut consts);
+        }
+    }
+    out
+}
+
+/// Carry test-support modules that `tm` either `include`s or references by
+/// constant name (e.g. `QueryCountDiff.message(...)`, `HtmlNormalizer.call(...)`).
+/// Included modules also expose their `test_*` methods and, when they call
+/// assertion helpers, get their instance methods spliced onto `tm` so assertions
+/// lower cleanly.
+fn carry_included_test_helpers(
+    tm: &mut TestModule,
+    helpers: &[(crate::ident::ClassId, Vec<LibraryClass>, Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>)],
+) {
+    let mut ignored = crate::det::HashSet::default();
+    let mut referenced_consts = crate::det::HashSet::default();
+    collect_test_module_consts(tm, &mut ignored, &mut referenced_consts);
+
+    loop {
+        let mut grew = false;
+        for (module, classes, prepends) in helpers {
+            let is_included = tm.includes.contains(module);
+            let is_referenced = referenced_consts.contains(&module.0);
+            if !is_included && !is_referenced {
+                continue;
             }
-            let asserts = called.iter().any(|name| {
-                let name = name.as_str();
-                name.starts_with("assert") || name.starts_with("refute") || name == "flunk"
-            });
-            if asserts {
-                splice_test_helpers(tm, std::slice::from_ref(top));
+            let already_carried = tm.inner_classes.iter().any(|c| c.name == *module);
+            for lc in classes {
+                if !tm.inner_classes.iter().any(|c| c.name == lc.name) {
+                    for m in &lc.methods {
+                        collect_referenced_names(&m.body, &mut ignored, &mut referenced_consts);
+                    }
+                    for (_, v) in &lc.constants {
+                        collect_referenced_names(v, &mut ignored, &mut referenced_consts);
+                    }
+                    tm.inner_classes.push(lc.clone());
+                    grew = true;
+                }
             }
+            for (model, mod_id, span) in prepends {
+                if !tm.prepends.iter().any(|(m, md, _)| m == model && md == mod_id) {
+                    tm.prepends.push((model.clone(), mod_id.clone(), *span));
+                    grew = true;
+                }
+            }
+            if is_included && !already_carried {
+                if let Some(top) = classes.iter().find(|c| &c.name == module) {
+                    // Minitest runs every `test_*` method a test class responds
+                    // to, the included module's too (shared tests: `include
+                    // SharedTests` with `def test_creates`). Carried but not
+                    // listed, it would never run, and the file would pass
+                    // without the test.
+                    for m in &top.methods {
+                        let Some(stem) = m.name.as_str().strip_prefix("test_") else { continue };
+                        if m.receiver != MethodReceiver::Instance || !m.params.is_empty() {
+                            continue;
+                        }
+                        let name = stem.replace('_', " ");
+                        if !tm.tests.iter().any(|t| t.name == name) {
+                            tm.tests.push(crate::dialect::Test { name, body: m.body.clone() });
+                        }
+                    }
+                    let mut called = crate::det::HashSet::default();
+                    let mut consts = crate::det::HashSet::default();
+                    for m in &top.methods {
+                        collect_referenced_names(&m.body, &mut called, &mut consts);
+                    }
+                    let asserts = called.iter().any(|name| {
+                        let name = name.as_str();
+                        name.starts_with("assert") || name.starts_with("refute") || name == "flunk"
+                    });
+                    if asserts {
+                        splice_test_helpers(tm, std::slice::from_ref(top));
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
         }
     }
 }
@@ -19133,6 +19846,9 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
                 }
             }
         }
+        for (_, value) in &mut tm.constants {
+            unqualify_helper_constants(value, &qualified);
+        }
     }
 
     // Every constant the class can be given, under its name in the class: a shared one by its module's own name.
@@ -19212,9 +19928,23 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
             placed.extend(chosen.iter().filter(|i| !placed.contains(i)).copied().collect::<Vec<_>>());
         }
     }
-    for i in placed {
-        tm.constants.push(offered[i].clone());
+    // Prepend spliced helper / reopened-base constants ahead of the test
+    // class's own constants so declarations like `ISSUER = V360_ISSUER`
+    // see the inherited constant already defined (and locally owned).
+    let mut spliced: Vec<(Symbol, crate::expr::Expr)> = placed.into_iter().map(|i| offered[i].clone()).collect();
+    spliced.append(&mut tm.constants);
+    // Not the new ones simply ahead: RSpec splices again, and a constant an earlier round placed may be what a new one reads.
+    let mut ordered: Vec<(Symbol, crate::expr::Expr)> = Vec::with_capacity(spliced.len());
+    while !spliced.is_empty() {
+        let names: Vec<Symbol> = spliced.iter().map(|(n, _)| n.clone()).collect();
+        let ready = spliced.iter().position(|(name, value)| {
+            let mut reads = crate::det::HashSet::default();
+            collect_referenced_names(value, &mut crate::det::HashSet::default(), &mut reads);
+            !names.iter().any(|other| other != name && reads.contains(other))
+        });
+        ordered.push(spliced.remove(ready.unwrap_or(0)));
     }
+    tm.constants = ordered;
 }
 
 /// Every method-ish and constant name an expression mentions.
@@ -19260,14 +19990,28 @@ fn unqualify_helper_constants(
     e: &mut crate::expr::Expr,
     qualified: &[(Symbol, Symbol, Symbol)],
 ) {
-    if let crate::expr::ExprNode::Const { path } = &mut *e.node
-        && path.len() == 2
-        && let Some((_, c, to)) = qualified.iter().find(|(m, c, _)| m == &path[0] && c == &path[1])
-    {
-        if to != c {
-            e.span = crate::span::Span::synthetic();
+    if let crate::expr::ExprNode::Const { path } = &mut *e.node {
+        let segs: Vec<&str> = path
+            .iter()
+            .flat_map(|s| s.as_str().split("::"))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segs.len() >= 2 {
+            let last = segs[segs.len() - 1];
+            let owner = &segs[..segs.len() - 1];
+            if let Some((_, c, to)) = qualified.iter().find(|(m, c, _)| {
+                c.as_str() == last
+                    && m.as_str()
+                        .trim_start_matches("::")
+                        .split("::")
+                        .eq(owner.iter().copied())
+            }) {
+                if to != c {
+                    e.span = crate::span::Span::synthetic();
+                }
+                *path = vec![to.clone()];
+            }
         }
-        *path = vec![to.clone()];
     }
     e.node
         .for_each_child_mut(&mut |c| unqualify_helper_constants(c, qualified));

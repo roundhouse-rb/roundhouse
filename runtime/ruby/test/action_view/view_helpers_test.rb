@@ -702,6 +702,13 @@ class ViewHelpersTest < Minitest::Test
     assert_includes out, %(channel="Turbo::StreamsChannel")
   end
 
+  # Rails' `stream_name_from`: an Array's parts joined with `:`, so `turbo_stream_from 42, :updates` subscribes to
+  # the name a broadcast to `[42, :updates]` writes, not to the Array serialized.
+  def test_turbo_stream_from_joins_an_array_name
+    out = ViewHelpers.turbo_stream_from([42, :updates], "Turbo::StreamsChannel")
+    assert_includes out, %(signed-stream-name="IjQyOnVwZGF0ZXMi--unsigned")
+  end
+
   # An app that names its own channel is routing the subscription AWAY
   # from the stock one deliberately — campfire prepends a guard onto
   # Turbo::StreamsChannel that refuses its `:messages` streams, so the

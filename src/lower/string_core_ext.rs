@@ -1,7 +1,8 @@
 //! String core-ext grounding, one table.
 //!
 //! `(name, receiver shape, arity, runtime receiver, runtime name)` for
-//! `humanize`, `titleize`/`titlecase`, `underscore`, `demodulize`,
+//! `humanize`, `titleize`/`titlecase`, `upcase_first`,
+//! `downcase_first`, `underscore`, `demodulize`,
 //! `singularize`, `camelize`/`camelcase`, `classify`, `dasherize`,
 //! `deconstantize`, `foreign_key`, `remove`, `strip_heredoc`,
 //! `ordinalize`, and `parameterize`. The bodies stay in
@@ -119,6 +120,26 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         arity: 0,
         runtime_receiver: &["ActiveSupport"],
         runtime_name: "singularize",
+        site: Site::Fused,
+        stamp_string: true,
+        on_regexp: None,
+    },
+    StringCoreExt {
+        name: "upcase_first",
+        receiver: ReceiverShape::StringOrNil,
+        arity: 0,
+        runtime_receiver: &["ActiveSupport"],
+        runtime_name: "upcase_first",
+        site: Site::Fused,
+        stamp_string: true,
+        on_regexp: None,
+    },
+    StringCoreExt {
+        name: "downcase_first",
+        receiver: ReceiverShape::StringOrNil,
+        arity: 0,
+        runtime_receiver: &["ActiveSupport"],
+        runtime_name: "downcase_first",
         site: Site::Fused,
         stamp_string: true,
         on_regexp: None,
@@ -424,6 +445,8 @@ mod tests {
         "demodulize",
         "singularize",
         "titlecase",
+        "upcase_first",
+        "downcase_first",
         "camelize",
         "camelcase",
         "classify",

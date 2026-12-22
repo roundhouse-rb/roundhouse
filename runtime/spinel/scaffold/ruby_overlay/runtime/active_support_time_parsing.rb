@@ -217,6 +217,13 @@ module ActiveSupport
   end
 
   # Not `Time.parse`: ActiveSupport's `TimeZone#parse` answers nil for no date and lands an offset in the app's zone.
+  # ActiveSupport's `String#in_time_zone`, `Time.zone.parse(self)`: a nil
+  # receiver has no such method, as in Rails.
+  def self.string_in_time_zone(str)
+    raise NoMethodError, "undefined method 'in_time_zone' for nil" if str.nil?
+    zone_parse(str)
+  end
+
   def self.zone_parse(str)
     parts = Date._parse(str, false)
     return nil if parts.empty?
@@ -265,6 +272,64 @@ module ActiveSupport
       Time.utc(year, mon, mday, hour, min, sec, usec) rescue nil
     else
       Time.local(year, mon, mday, hour, min, sec, usec) rescue nil
+    end
+  end
+end
+
+# Rails' `Time#in_time_zone(zone = Time.zone)` and `Time#time_zone` for
+# dynamic/untyped Time values (e.g. Data/Struct fields or plucked timestamps).
+class Time
+  unless method_defined?(:in_time_zone)
+    def in_time_zone(zone = :__rh_current_zone)
+      # Rails' explicit nil keeps the Time as it is; only an omitted zone is the current one. Not `ActiveSupport.zone`,
+      # which the runtime does not define: a nil zone name is `ActiveSupport.in_time_zone`'s own current zone.
+      return self if zone.nil?
+      zone_name = if zone == :__rh_current_zone
+        nil
+      elsif zone.respond_to?(:name)
+        zone.name
+      else
+        zone.to_s
+      end
+      ActiveSupport.in_time_zone(self, zone_name)
+    end
+  end
+
+  unless method_defined?(:time_zone)
+    def time_zone
+      name = instance_variable_defined?(:@__rh_time_zone_name) ? @__rh_time_zone_name : nil
+      if name.nil? && ActiveSupport.respond_to?(:current_zone)
+        cur = ActiveSupport.current_zone
+        name = cur.name unless cur.nil?
+      end
+      ActiveSupport::TimeZone.lookup(name || "UTC") || ActiveSupport::TimeZone.lookup("UTC")
+    end
+  end
+end
+
+class Date
+  class << self
+    unless method_defined?(:current)
+      def current
+        if defined?(Time) && Time.respond_to?(:zone) && (z = Time.zone)
+          t = z.now
+          Date.new(t.year, t.month, t.day)
+        else
+          today
+        end
+      end
+    end
+
+    unless method_defined?(:tomorrow)
+      def tomorrow
+        current + 1
+      end
+    end
+
+    unless method_defined?(:yesterday)
+      def yesterday
+        current - 1
+      end
     end
   end
 end

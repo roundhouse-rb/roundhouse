@@ -169,12 +169,6 @@ fn raw_encrypts_decls(model: &Model) -> Vec<EncryptsDecl> {
     if model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "encrypts") {
         return Vec::new();
     }
-    let json_cols = super::serialize::json_serialize_columns(model);
-    let json_store_cols = super::serialize::json_store_columns(model);
-    let coded_cols: HashSet<Symbol> = super::serialize::coded_serialize_decls(model)
-        .into_iter()
-        .map(|d| d.column)
-        .collect();
     let has_json_cols: HashSet<Symbol> = super::has_json::has_json_decls(&model.body)
         .into_iter()
         .map(|d| d.column)
@@ -197,14 +191,11 @@ fn raw_encrypts_decls(model: &Model) -> Vec<EncryptsDecl> {
         let Some((columns, opts)) = parse_encrypts_args(args) else {
             continue;
         };
-        // Decline if any column in this call overlaps JSON/coded serialization
-        // or enums: stacking serializers/enums with encryption is not modeled yet.
+        // Decline if any column in this call overlaps `has_json` or enums:
+        // `serialize`/`store` JSON codecs compose with `encrypts` via ColumnSlot,
+        // whereas `has_json` and enums do not yet.
         if columns.iter().any(|c| {
-            json_cols.contains(c)
-                || json_store_cols.contains(c)
-                || coded_cols.contains(c)
-                || has_json_cols.contains(c)
-                || model.enums.contains_key(c)
+            has_json_cols.contains(c) || model.enums.contains_key(c)
         }) {
             continue;
         }

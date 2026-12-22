@@ -1537,6 +1537,9 @@ fn mutates_constructor_lookup_method(
                 !super::constant_names_class(arg, &ClassId(Symbol::from("ActiveSupport::Concern")))
             })
             .any(|arg| {
+                if inline_module_leaves_constructor(arg) {
+                    return false;
+                }
                 (match hook_targets {
                     Some(targets) => targets.extend.name(arg),
                     None => modules_with_custom_new
@@ -1546,7 +1549,9 @@ fn mutates_constructor_lookup_method(
                 }) || !known_modules.name(arg)
             }),
         "include" => args.iter().any(|arg| {
-            if mixin_spelling(arg).is_some_and(|name| catalog_leaves(&name, question)) {
+            if mixin_spelling(arg).is_some_and(|name| catalog_leaves(&name, question))
+                || inline_module_leaves_constructor(arg)
+            {
                 return false;
             }
             (match hook_targets {
@@ -1561,6 +1566,9 @@ fn mutates_constructor_lookup_method(
         // singleton class. The normalized call no longer carries that
         // syntactic context, so fail closed for either constructor slot.
         "prepend" => args.iter().any(|arg| {
+            if inline_module_leaves_constructor(arg) {
+                return false;
+            }
             (match hook_targets {
                 Some(targets) => targets.prepend.name(arg),
                 None => modules_with_custom_new
@@ -1594,6 +1602,71 @@ fn mutates_constructor_lookup_method(
         }),
         _ => false,
     }
+}
+
+/// An inline `Module.new do ... end` passed directly to `prepend`/`include`/`extend`
+/// whose body exclusively defines non-constructor, non-hook methods via
+/// `define_method(:lit) { ... }` cannot alter `new` or `initialize` lookup.
+fn inline_module_leaves_constructor(arg: &Expr) -> bool {
+    let ExprNode::Send {
+        recv: Some(recv),
+        method,
+        args,
+        block: Some(block),
+        ..
+    } = &*arg.node
+    else {
+        return false;
+    };
+    if method.as_str() != "new" || !args.is_empty() {
+        return false;
+    }
+    let is_module_const = match &*recv.node {
+        ExprNode::Const { path } => {
+            matches!(path.as_slice(), [m] if m.as_str() == "Module")
+                || matches!(path.as_slice(), [root, m] if root.as_str().is_empty() && m.as_str() == "Module")
+        }
+        _ => false,
+    };
+    if !is_module_const {
+        return false;
+    }
+    let ExprNode::Lambda {
+        params,
+        rest_param: None,
+        extra_params,
+        block_param: None,
+        body,
+        ..
+    } = &*block.node
+    else {
+        return false;
+    };
+    if !params.is_empty() || !extra_params.is_empty() {
+        return false;
+    }
+    fn safe_stmt(stmt: &Expr) -> bool {
+        match &*stmt.node {
+            ExprNode::Seq { exprs } => exprs.iter().all(safe_stmt),
+            ExprNode::Send {
+                recv: None,
+                method,
+                args,
+                block: Some(blk),
+                ..
+            } if method.as_str() == "define_method"
+                && args.len() == 1
+                && matches!(&*blk.node, ExprNode::Lambda { .. }) =>
+            {
+                literal_method_name(&args[0]).is_some_and(|name| {
+                    !matches!(name, "new" | "initialize")
+                        && !defines_constructor_lookup_callback(name)
+                })
+            }
+            _ => false,
+        }
+    }
+    safe_stmt(body)
 }
 
 #[cfg(test)]
@@ -1671,5 +1744,77 @@ mod tests {
         }
         let not_const = Expr::new(crate::span::Span::synthetic(), ExprNode::SelfRef);
         assert!(!known.name(&not_const));
+    }
+
+    #[test]
+    fn inline_module_new_only_defining_ordinary_methods_leaves_constructor() {
+        use crate::expr::{BlockStyle, Expr, ExprNode, Literal};
+        use crate::span::Span;
+        let mk_module = |body: Expr| {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Const { path: vec![Symbol::from("Module")] },
+                    )),
+                    method: Symbol::from("new"),
+                    args: vec![],
+                    block: Some(Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Lambda {
+                            params: vec![],
+                            rest_param: None,
+                            extra_params: vec![],
+                            block_param: None,
+                            block_locals: vec![],
+                            body,
+                            block_style: BlockStyle::Do,
+                        },
+                    )),
+                    parenthesized: false,
+                },
+            )
+        };
+        let mk_define = |name: &str| {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: None,
+                    method: Symbol::from("define_method"),
+                    args: vec![Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } },
+                    )],
+                    block: Some(Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Lambda {
+                            params: vec![],
+                            rest_param: None,
+                            extra_params: vec![],
+                            block_param: None,
+                            block_locals: vec![],
+                            body: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+                            block_style: BlockStyle::Do,
+                        },
+                    )),
+                    parenthesized: true,
+                },
+            )
+        };
+        assert!(super::inline_module_leaves_constructor(&mk_module(mk_define("mine_count"))));
+        assert!(!super::inline_module_leaves_constructor(&mk_module(mk_define("initialize"))));
+        assert!(!super::inline_module_leaves_constructor(&mk_module(mk_define("new"))));
+        assert!(!super::inline_module_leaves_constructor(&mk_module(mk_define("included"))));
+        assert!(!super::inline_module_leaves_constructor(&mk_module(Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("attr_accessor"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        ))));
     }
 }

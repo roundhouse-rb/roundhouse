@@ -296,7 +296,21 @@ fn apply_param_selector_dispatch(
                 }
             });
         };
-        super::for_each_owned_hook_body(app, &mut |owner, body| visit(owner, &*body));
+        super::for_each_owned_hook_body_ref(app, &mut |owner, body| visit(owner, body));
+        for view in &app.views {
+            visit(None, &view.body);
+        }
+        for tm in &app.test_modules {
+            if let Some(setup) = &tm.setup {
+                visit(None, setup);
+            }
+            for t in &tm.tests {
+                visit(None, &t.body);
+            }
+            for h in &tm.helpers {
+                visit(None, &h.body);
+            }
+        }
     }
     // A forwarded position takes its caller's names; one the caller's own callers left unknown is unknown.
     for _ in 0..16 {

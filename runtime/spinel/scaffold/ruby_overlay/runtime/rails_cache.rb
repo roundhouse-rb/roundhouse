@@ -239,8 +239,10 @@ module Rails
       !at.nil? && monotonic_now >= at
     end
 
+    # Match Rails' `ActiveSupport::Cache::MemoryStore` (`Time.now.to_f`) so
+    # test time helpers (`travel`, `travel_to`) expire cached entries.
     def monotonic_now
-      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      Time.now.to_f
     end
   end
 end

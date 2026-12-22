@@ -48,6 +48,78 @@ module SQLite3
   class BusyException < SQLite3::Exception
   end
 
+  class Statement
+    def initialize(db, stmt)
+      @db = db
+      @stmt = stmt
+      @closed = false
+      # prepare_statement answers nil for SQL that is only comments or semicolons: there is nothing to step
+      @done = stmt.nil?
+    end
+
+    def bind_params(*bind_vars)
+      raise SQLite3::Exception, "cannot use a closed statement" if @closed
+      return self if @stmt.nil?
+      return self if bind_vars.empty?
+      @db._rh_bind_params(@stmt, bind_vars)
+      self
+    end
+
+    def columns
+      raise SQLite3::Exception, "cannot use a closed statement" if @closed
+      out = []
+      return out if @stmt.nil?
+      n = SQL.sqlite3_column_count(@stmt)
+      i = 0
+      while i < n
+        out.push(SQL.sqlite3_column_name(@stmt, i))
+        i += 1
+      end
+      out
+    end
+
+    def step
+      raise SQLite3::Exception, "cannot use a closed statement" if @closed
+      return nil if @done
+      rc = @db._rh_step(@stmt)
+      if rc == SQL::DONE
+        @done = true
+        return nil
+      end
+      @db._rh_raise_error(rc) if rc != SQL::ROW
+      @db._rh_row(@stmt)
+    end
+
+    def each
+      while true
+        r = step
+        break if r.nil?
+        yield r
+      end
+      self
+    end
+
+    def reset!
+      raise SQLite3::Exception, "cannot use a closed statement" if @closed
+      return self if @stmt.nil?
+      @done = false
+      rc = SQL.sqlite3_reset(@stmt)
+      @db._rh_raise_error(rc) if rc != SQL::OK
+      self
+    end
+
+    def closed?
+      @closed
+    end
+
+    def close
+      return nil if @closed
+      @closed = true
+      SQL.sqlite3_finalize(@stmt) unless @stmt.nil?
+      nil
+    end
+  end
+
   class AuthorizationException < SQLite3::Exception
   end
 
@@ -208,9 +280,12 @@ module SQLite3
     def close
       @lock.synchronize do
         return nil if @closed
-        clear_authorizer_locked
-        rc = SQL.sqlite3_close(@dbh)
-        raise_error(rc) if rc != SQL::OK
+        # Not sqlite3_close, which refuses while a statement is open: the gem closes with close_v2 and never raises.
+        SQL.sqlite3_close_v2(@dbh)
+        unless @auth_slot.nil?
+          Database._rh_unregister_authorizer(@auth_slot)
+          @auth_slot = nil
+        end
         @closed = true
       end
       nil
@@ -351,6 +426,58 @@ module SQLite3
       end
     end
 
+    def prepare(sql)
+      stmt = @lock.synchronize do
+        raise SQLite3::Exception, "cannot use a closed database" if @closed
+        prepare_statement(sql)
+      end
+      wrapped = SQLite3::Statement.new(self, stmt)
+      if block_given?
+        begin
+          yield wrapped
+        ensure
+          wrapped.close
+        end
+      else
+        wrapped
+      end
+    end
+
+    def changes
+      @lock.synchronize do
+        raise SQLite3::Exception, "cannot use a closed database" if @closed
+        SQL.sqlite3_changes(@dbh)
+      end
+    end
+
+    def last_insert_row_id
+      @lock.synchronize do
+        raise SQLite3::Exception, "cannot use a closed database" if @closed
+        SQL.sqlite3_last_insert_rowid(@dbh)
+      end
+    end
+
+    def _rh_bind_params(stmt, bind_vars)
+      bind_params(stmt, bind_vars)
+    end
+
+    def _rh_row(stmt)
+      row(stmt)
+    end
+
+    # An authorizer SQLite calls again while stepping (it changed after the prepare) raises here, as in step_once.
+    def _rh_step(stmt)
+      Database._rh_clear_authorizer_exception(@auth_slot) unless @auth_slot.nil?
+      rc = SQL.sqlite3_step(stmt)
+      err = @auth_slot.nil? ? nil : Database._rh_take_authorizer_exception(@auth_slot)
+      raise err unless err.nil?
+      rc
+    end
+
+    def _rh_raise_error(rc)
+      raise_error(rc)
+    end
+
     private
 
     def prepare_statement(sql)
@@ -472,6 +599,9 @@ module SQLite3
           out.push(SQL.sqlite3_column_int64(stmt, i))
         elsif t == SQL::FLOAT_TYPE
           out.push(SQL.sqlite3_column_double(stmt, i))
+        elsif t == SQL::BLOB_TYPE
+          # Not column_text: it stops at the first NUL byte of a BLOB.
+          out.push(SQL.rh_sqlite3_column_blob(stmt, i))
         else
           out.push(SQL.sqlite3_column_text(stmt, i))
         end

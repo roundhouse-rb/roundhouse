@@ -562,7 +562,7 @@ fn implicit_record_send(e: &Expr) -> bool {
 fn try_string_builder(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
         IrHint::MutableStringLiteral => None, // emitted as the plain literal
-        IrHint::StrictLambdaBlock => None,
+        IrHint::StrictLambdaBlock | IrHint::TakesRowApart => None,
         IrHint::StringBuilderInit => match &*e.node {
             ExprNode::Assign { target: LValue::Var { name, .. }, .. } => Some(format!("{name} = []")),
             _ => None,
@@ -2963,6 +2963,7 @@ mod tests {
                 include_statements: Vec::new(),
                 methods: vec![],
                 nullable_columns: Vec::new(),
+                unopened_name_segments: Vec::new(),
                 origin: None,
                 constants: Vec::new(),
                 conditional_definitions: Vec::new(),
@@ -3092,6 +3093,7 @@ mod tests {
             include_statements: Vec::new(),
             methods: vec![render, resolve],
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),
@@ -3333,6 +3335,7 @@ mod tests {
             include_statements: Vec::new(),
             methods: vec![truncate],
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),

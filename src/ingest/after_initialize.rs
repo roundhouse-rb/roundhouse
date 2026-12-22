@@ -762,6 +762,7 @@ pub(super) fn apply(app: &mut App, callbacks: Vec<Callback>) -> IngestResult<()>
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),

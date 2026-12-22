@@ -1226,6 +1226,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                     \x20       crate::http::response_set_head(status, content_type);\n\
                     \x20   }}\n\
                     \x20   pub fn verify_authenticity_token(&self) {{}}\n\
+                    \x20   pub fn verify_same_origin_request(&self) {{}}\n\
                     \x20   pub fn performed_pred(&self) -> bool {{ false }}\n\
                     }}\n",
                     name = lc.name.0.as_str()
@@ -1294,6 +1295,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                     include_statements: Vec::new(),
                     methods: Vec::new(),
                     nullable_columns: Vec::new(),
+                    unopened_name_segments: Vec::new(),
                     origin: None,
                     constants: Vec::new(),
                     conditional_definitions: Vec::new(),

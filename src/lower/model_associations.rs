@@ -338,6 +338,7 @@ mod tests {
             foreign_type: None,
             primary_key: None,
             scope: None,
+            counter_cache: None,
         }
     }
 

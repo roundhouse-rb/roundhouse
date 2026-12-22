@@ -20,7 +20,7 @@ native binary.
 ## The command
 
 ```
-roundhouse --target LANG [-o OUT] [INPUT] [--survey] [--allow-unsupported]
+roundhouse --target LANG [-o OUT] [INPUT] [--survey] [--allow-unsupported] [--audit]
 ```
 
 - `LANG` — one of `crystal`, `csharp`, `elixir`, `go`, `kotlin`,
@@ -123,6 +123,12 @@ app comes through today, and what exactly doesn't* — every stub is
 marked in the output, and the punch list is the inventory. What they
 produce is a survey, not a deployable; a stubbed action renders
 nothing useful.
+
+With `--target ruby`, `jruby` or `spinel`, `--audit` lists the calls in your
+app's code that the emitted Ruby looks unable to answer: no such method, or
+the wrong number of arguments. They are warnings, found by reading
+the output, and they do not change the exit code. Without the flag a run that
+finds any prints only the count.
 
 Boot code gets its own ledger. A statement in `config/initializers/`, in
 an engine class body or in `config/application.rb` that no ingest

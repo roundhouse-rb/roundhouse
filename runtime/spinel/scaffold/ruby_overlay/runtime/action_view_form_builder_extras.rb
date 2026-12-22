@@ -99,10 +99,95 @@ module ActionView
       "<form#{attrs} method=\"#{method == "get" ? "get" : "post"}\">#{extra}#{body}</form>"
     end
 
+    # Rails' `grouped_options_for_select(grouped_options, selected_key = nil,
+    # options = {})`: renders `<optgroup label="...">` around each group's
+    # `options_for_select`, supporting both Hash and Array group lists plus
+    # `prompt:` / `divider:` options (or a String 3rd-argument prompt).
+    def self.grouped_options_for_select(grouped_options, selected_key = nil, options = {})
+      if options.is_a?(String)
+        prompt = options
+        divider = nil
+      elsif options.is_a?(Hash)
+        prompt = options.key?(:prompt) ? options[:prompt] : options["prompt"]
+        divider = options.key?(:divider) ? options[:divider] : options["divider"]
+      else
+        prompt = nil
+        divider = nil
+      end
+      body = +""
+      if prompt
+        prompt_label = prompt.is_a?(String) ? prompt : "Please select"
+        body << "<option value=\"\">#{html_escape(prompt_label)}</option>"
+      end
+      unless grouped_options.nil?
+        grouped_options.each do |container|
+          html_attrs = {}
+          if divider
+            label = divider
+            items = container
+          else
+            label = container[0]
+            items = container[1]
+            if container.is_a?(Array) && container.length > 2 && container[2].is_a?(Hash)
+              container[2].each { |k, v| html_attrs[k.is_a?(Symbol) ? k : k.to_s.to_sym] = v }
+            end
+          end
+          html_attrs = { label: label.to_s }.merge(html_attrs)
+          inner = options_for_select(items, selected_key).to_s
+          body << "<optgroup#{render_attrs(html_attrs)}>#{inner}</optgroup>"
+        end
+      end
+      mark_option_tags(body)
+    end
+
+    # Rails' `options_from_collection_for_select(collection, value_method,
+    # text_method, selected = nil)`: extracts `[text, value]` pairs from each
+    # element (accepting method names or callables) and delegates to
+    # `options_for_select`, preserving `selected:`/`disabled:` hashes and
+    # Proc matchers.
+    def self.options_from_collection_for_select(collection, value_method, text_method, selected = nil)
+      return mark_option_tags("") if collection.nil?
+
+      options = collection.map do |element|
+        text = text_method.respond_to?(:call) ? text_method.call(element) : element.public_send(text_method)
+        value = value_method.respond_to?(:call) ? value_method.call(element) : element.public_send(value_method)
+        [text, value]
+      end
+      if selected.is_a?(Hash)
+        sel = selected.key?(:selected) ? selected[:selected] : selected["selected"]
+        dis = selected.key?(:disabled) ? selected[:disabled] : selected["disabled"]
+        extract = lambda do |matcher|
+          if matcher.respond_to?(:call)
+            collection.filter_map do |element|
+              next unless matcher.call(element)
+              value_method.respond_to?(:call) ? value_method.call(element) : element.public_send(value_method)
+            end
+          else
+            matcher
+          end
+        end
+        options_for_select(options, { selected: extract.call(sel), disabled: extract.call(dis) })
+      elsif selected.respond_to?(:call)
+        matched = collection.filter_map do |element|
+          next unless selected.call(element)
+          value_method.respond_to?(:call) ? value_method.call(element) : element.public_send(value_method)
+        end
+        options_for_select(options, matched)
+      else
+        options_for_select(options, selected)
+      end
+    end
+
     # `<option value="0">No e-mails</option>…` from `[[label, value],
     # …]` (or a flat list of strings), selecting the entry whose value
-    # stringifies equal to the record's current value.
+    # stringifies equal to the record's current value. Pre-rendered option
+    # markup from `options_for_select` / `options_from_collection_for_select`
+    # passes through directly; plain Strings are HTML-escaped.
     def self.select_options_for(choices, current)
+      return choices.to_s if choices.is_a?(SafeOptionTags)
+      return html_escape(choices) if choices.is_a?(String)
+      return "" if choices.nil?
+
       out = +""
       choices.each do |choice|
         label, value = choice.is_a?(Array) ? [choice[0], choice[1]] : [choice, choice]

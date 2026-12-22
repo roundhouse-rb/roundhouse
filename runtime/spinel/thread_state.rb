@@ -40,6 +40,16 @@ module ActionController
 
     def self.controller=(value)
       Thread.current[:ac_current_controller] = value
+      Thread.current[:ac_broadcast_view_state] = nil
+    end
+
+    # What holds an instance variable that a helper alone writes: the
+    # controller whose view the helper runs in. A broadcast's view is its
+    # own, so it has an object of its own, and so has a mail that is built
+    # with no request behind it, in a job (`ActionMailer::Base#__processing`
+    # clears it for the next one).
+    def self.view_state
+      Thread.current[:ac_broadcast_view_state] || Thread.current[:ac_current_controller] || (Thread.current[:ac_mail_view_state] ||= Object.new)
     end
 
     def self.session
@@ -121,6 +131,7 @@ module ActionView
       Thread.current[:view_broadcast_rendering] = true
       Thread.current[:view_broadcast_request_controller] = ActionController::Current.controller
       ActionController::Current.controller = ActionView::ViewHelpers.broadcast_controller
+      Thread.current[:ac_broadcast_view_state] = Object.new
       ""
     end
 

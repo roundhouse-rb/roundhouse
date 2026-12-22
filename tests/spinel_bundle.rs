@@ -171,3 +171,17 @@ fn a_method_two_cases_add_with_different_bodies_is_named_for_the_merge_to_refuse
     let one_line = added_methods(find, "class Article < ApplicationRecord\n  def label; \"c\"; end\n");
     assert_eq!(one_line[0].0, "label");
 }
+
+#[test]
+fn a_refusal_names_the_case_whose_file_or_test_it_reports() {
+    use emit_and_run::bundle::{refusal_lines, refusal_names};
+    let c = "app/models/other.rb:3: warning: uninitialized constant X\napp/app/services/stdlib_probe.rb:52: error: incompatible type\n";
+    let lines = refusal_lines(c);
+    assert_eq!(lines.len(), 1);
+    assert!(refusal_names(&lines, &["app/services/stdlib_probe.rb"], "StdlibProbe.run"));
+    assert!(!refusal_names(&lines, &["app/models/other.rb"], "Other.run"));
+    let t = "FAIL rh_bundle_test.rb (exit status 1)\nBacksControllerTest: 1 tests passed\nFAIL SingletonUrlsControllerTest#test_host: assert_match failed\n";
+    let lines = refusal_lines(t);
+    assert!(refusal_names(&lines, &[], "test/controllers/singleton_urls_controller_test.rb"));
+    assert!(!refusal_names(&lines, &[], "test/controllers/backs_controller_test.rb"));
+}

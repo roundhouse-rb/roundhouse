@@ -1854,7 +1854,13 @@ module Db
 
   def self.column_text(handle, i)
     v = handle[:row][i]
-    v.nil? ? "" : v.to_s
+    return "" if v.nil?
+    s = v.to_s
+    if s.encoding == Encoding::BINARY
+      utf8 = s.dup.force_encoding(Encoding::UTF_8)
+      return utf8 if utf8.valid_encoding?
+    end
+    s
   end
 
   # Nullable-column reads. A column the schema declares nullable holds
@@ -1876,7 +1882,13 @@ module Db
 
   def self.column_text_opt(handle, i)
     v = handle[:row][i]
-    v.nil? ? nil : v.to_s
+    return nil if v.nil?
+    s = v.to_s
+    if s.encoding == Encoding::BINARY
+      utf8 = s.dup.force_encoding(Encoding::UTF_8)
+      return utf8 if utf8.valid_encoding?
+    end
+    s
   end
 
   def self.column_bool_opt(handle, i)
@@ -2117,11 +2129,13 @@ module Db
   end
 
   def self.column_binary(stmt, i)
-    column_text(stmt, i)
+    v = stmt[:row][i]
+    v.nil? ? "" : v.to_s
   end
 
   def self.column_binary_opt(stmt, i)
-    column_text_opt(stmt, i)
+    v = stmt[:row][i]
+    v.nil? ? nil : v.to_s
   end
 
   def self.escape_int_opt(n)

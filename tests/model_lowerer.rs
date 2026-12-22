@@ -186,6 +186,9 @@ fn article_lowers_with_schema_methods() {
         "_association_macros",
         "_association_foreign_keys",
         "_association_polymorphic",
+        "_association_counter_caches",
+        "_association_class_names",
+        "_association_direct_joinable",
         "schema_column_types",
     ];
     for m in &lc.methods {
@@ -1395,7 +1398,7 @@ fn collect_untyped_lowered(
         ExprNode::Return { value } => {
             collect_untyped_lowered(value, &format!("{path}/return.value"), out)
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, .. } => {
             if let Some(args) = args {
                 for (i, a) in args.iter().enumerate() {
                     collect_untyped_lowered(a, &format!("{path}/super.arg[{i}]"), out);

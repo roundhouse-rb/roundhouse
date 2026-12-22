@@ -371,11 +371,12 @@ fn segments(app: &App, own_to_param: &crate::det::HashSet<String>) -> crate::det
         if !r.named || r.as_name.is_empty() {
             continue;
         }
+        let has_format = r.path.ends_with("(.:format)");
         let keyworded = keyworded_segments(&r);
         let shape: Vec<bool> = r
             .path_params
             .iter()
-            .filter(|p| !keyworded.contains(*p))
+            .filter(|p| !(has_format && p.as_str() == "format") && !keyworded.contains(*p))
             .map(|p| if p == "id" {
                 !id_models(r.controller.0.as_str(), &r.as_name).iter().any(|model| own_to_param.contains(model))
             } else {

@@ -114,10 +114,10 @@ fn a_strict_target_refuses_the_module_body_global_write_by_name() {
 }
 
 #[test]
-fn a_multiple_constant_write_whose_value_calls_a_method_is_refused() {
+fn a_multiple_constant_write_whose_value_can_look_at_a_target_is_refused() {
     // Ruby evaluates `pick` before it assigns `A`, so `pick` sees `A`
     // undefined; writing the pairs one by one would let it see `A`.
-    // A value that runs code is not carried, and the constants it would
+    // A value that can look at a target is not carried, and the constants it would
     // have written are reported, not written out of order.
     let (_tree, errors) = emit_and_run::empty_app()
         .write("roundhouse.yml", "")

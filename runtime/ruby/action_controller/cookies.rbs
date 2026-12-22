@@ -114,6 +114,7 @@ end
 module ActionDispatch
   class Request
     def cookie_jar: () -> ActionController::CookieJar
+    def cookie_jar=: (ActionController::CookieJar jar) -> ActionController::CookieJar
     def adopt_cookie_jar: (ActionController::CookieJar jar) -> ActionController::CookieJar
   end
 end

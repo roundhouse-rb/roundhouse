@@ -9,7 +9,8 @@
 //!
 //! Now `is_a?` on a typed field folds to its nil test (rust's
 //! `static_is_a`), the value is dereferenced where the check reads it, and
-//! an Integer is widened to `float64` against a Float bound. `format`
+//! an Integer is widened to `float64` against a Float bound, for an
+//! ordering and for numericality's `equal_to:` / `other_than:`. `format`
 //! matches nil as `""` (Rails matches `value.to_s`), and `inclusion`
 //! keeps nil "not included", as Rails does.
 
@@ -23,10 +24,13 @@ const MODEL: &str = r#"class Widget < ApplicationRecord
   validates :code, format: { with: /\A[A-Z0-9]+\z/ }
   validates :score, numericality: { greater_than: 1 }
   validates :kind, inclusion: { in: %w[a b] }
+  validates :score, numericality: { other_than: 3 }
+  validates :rate, numericality: { equal_to: 0 }
+  validates :n, numericality: { other_than: 2 }
 end
 "#;
 
-const SCHEMA: &str = "ActiveRecord::Schema.define do\n  create_table \"widgets\", force: :cascade do |t|\n    t.string \"code\"\n    t.integer \"score\"\n    t.string \"kind\"\n  end\nend\n";
+const SCHEMA: &str = "ActiveRecord::Schema.define do\n  create_table \"widgets\", force: :cascade do |t|\n    t.string \"code\"\n    t.integer \"score\"\n    t.string \"kind\"\n    t.float \"rate\"\n    t.integer \"n\", null: false, default: 1\n  end\nend\n";
 
 fn files() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -59,6 +63,10 @@ fn validations_read_nullable_columns_as_values() {
         "if self.Score == nil || !(self.Score != nil) {",
         "if float64(DerefInt64(self.Score)) <= 1.0 {",
         r#"if !((self.Kind != nil && slices.Contains([]string{"a", "b"}, DerefString(self.Kind)))) {"#,
+        // `other_than:` / `equal_to:`: nil equals no number, as in Ruby.
+        "if (self.Score != nil && float64(*self.Score) == 3.0) {",
+        "if (self.Rate == nil || *self.Rate != 0.0) {",
+        "if self.N == 2.0 {",
     ] {
         assert!(validate.contains(line), "{line:?} in:\n{validate}");
     }

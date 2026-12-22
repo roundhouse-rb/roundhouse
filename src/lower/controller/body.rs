@@ -154,7 +154,15 @@ impl FormatBreadth {
 /// structural variants so anything already at the top level is
 /// preserved.
 pub fn unwrap_respond_to_with_format_dispatch(expr: &Expr, breadth: FormatBreadth) -> Expr {
-    unwrap_respond_to_inner(expr, /*with_format_dispatch=*/ true, breadth, ActionFormats::NONE)
+    with_action_locals(expr, || unwrap_respond_to_inner(expr, /*with_format_dispatch=*/ true, breadth, ActionFormats::NONE))
+}
+
+/// Runs `f` with `ACTION_LOCALS` filled as its statements are walked in order.
+fn with_action_locals(_body: &Expr, f: impl FnOnce() -> Expr) -> Expr {
+    let saved = ACTION_LOCALS.with(|l| l.replace(Vec::new()));
+    let out = f();
+    ACTION_LOCALS.with(|l| l.replace(saved));
+    out
 }
 
 /// `unwrap_respond_to_with_format_dispatch` for a body that is a public
@@ -167,7 +175,13 @@ pub fn unwrap_respond_to_for_action(
     if breadth.negotiates {
         report_request_format_assignments(expr);
     }
-    unwrap_respond_to_inner(expr, /*with_format_dispatch=*/ true, breadth, ctx)
+    with_action_locals(expr, || unwrap_respond_to_inner(expr, /*with_format_dispatch=*/ true, breadth, ctx))
+}
+
+thread_local! {
+    /// The locals the action being lowered assigns outside any block: a transaction block's write to one is already
+    /// the action's, and hoisting it would reset the value it held.
+    static ACTION_LOCALS: std::cell::RefCell<Vec<Symbol>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// `request.format = :json` in an action. Rails re-pins the request's
@@ -322,6 +336,17 @@ fn unwrap_respond_to_inner(
     breadth: FormatBreadth,
     ctx: ActionFormats<'_>,
 ) -> Expr {
+    let mut out = expr.clone();
+    unwrap_respond_to_in_place(&mut out, with_format_dispatch, breadth, ctx);
+    out
+}
+
+fn unwrap_respond_to_in_place(
+    expr: &mut Expr,
+    with_format_dispatch: bool,
+    breadth: FormatBreadth,
+    ctx: ActionFormats<'_>,
+) {
     // Top-level `respond_to` with a block — replace the whole Send
     // with its flattened body. This short-circuits the structural
     // recursion so we don't re-enter the respond_to's Send/Lambda
@@ -339,89 +364,46 @@ fn unwrap_respond_to_inner(
                          write would land on the action's own `format` local"
                     ),
                 );
-                return expr.clone();
+                return;
             }
             let renamed = rename_format_binding(block);
             let lambda_body = unwrap_lambda(&renamed);
-            if with_format_dispatch && breadth.negotiates {
-                return flatten_negotiated(lambda_body, breadth, ctx);
-            }
-            return flatten_respond_to_body(lambda_body, with_format_dispatch, breadth, ctx);
+            *expr = if with_format_dispatch && breadth.negotiates {
+                flatten_negotiated(lambda_body, breadth, ctx)
+            } else {
+                flatten_respond_to_body(lambda_body, with_format_dispatch, breadth, ctx)
+            };
+            return;
         }
     }
-    let recurse = |e: &Expr| unwrap_respond_to_inner(e, with_format_dispatch, breadth, ctx);
-    let new_node = match &*expr.node {
-        ExprNode::Seq { exprs } => ExprNode::Seq {
-            exprs: exprs.iter().map(&recurse).collect(),
-        },
-        ExprNode::If { cond, then_branch, else_branch } => ExprNode::If {
-            cond: recurse(cond),
-            then_branch: recurse(then_branch),
-            else_branch: recurse(else_branch),
-        },
-        ExprNode::Send { recv, method, args, block, parenthesized } => ExprNode::Send {
-            recv: recv.as_ref().map(&recurse),
-            method: method.clone(),
-            args: args.iter().map(&recurse).collect(),
-            block: block.as_ref().map(&recurse),
-            parenthesized: *parenthesized,
-        },
-        ExprNode::BoolOp { op, surface, left, right } => ExprNode::BoolOp {
-            op: *op,
-            surface: *surface,
-            left: recurse(left),
-            right: recurse(right),
-        },
-        ExprNode::Lambda { rest_param, extra_params, params, block_param, block_locals, body, block_style } => ExprNode::Lambda { rest_param: rest_param.clone(), extra_params: extra_params.clone(),
-            params: params.clone(),
-            block_param: block_param.clone(),
-            block_locals: block_locals.clone(),
-            body: recurse(body),
-            block_style: *block_style,
-        },
-        ExprNode::Assign { target, value } => {
-            let new_target = match target {
-                LValue::Attr { recv, name } => LValue::Attr {
-                    recv: recurse(recv),
-                    name: name.clone(),
-                },
-                LValue::Index { recv, index } => LValue::Index {
-                    recv: recurse(recv),
-                    index: recurse(index),
-                },
-                other => other.clone(),
-            };
-            ExprNode::Assign {
-                target: new_target,
-                value: recurse(value),
+    let mut walk = |e: &mut Expr| unwrap_respond_to_in_place(e, with_format_dispatch, breadth, ctx);
+    match &mut *expr.node {
+        // In source order, each statement adding the locals it assigns: a later `respond_to` sees them as the
+        // action's, an earlier one does not (Ruby binds a local from its first assignment on).
+        ExprNode::Seq { exprs } => {
+            for e in exprs.iter_mut() {
+                let mut assigned = Vec::new();
+                collect_assigned(e, &mut assigned);
+                walk(e);
+                ACTION_LOCALS.with(|l| l.borrow_mut().extend(assigned));
             }
         }
-        ExprNode::Array { elements, style } => ExprNode::Array {
-            elements: elements.iter().map(&recurse).collect(),
-            style: *style,
-        },
-        ExprNode::Hash { entries, kwargs } => ExprNode::Hash {
-            entries: entries
-                .iter()
-                .map(|(k, v)| (recurse(k), recurse(v)))
-                .collect(),
-            kwargs: *kwargs,
-        },
-        // Literal, Const, Var, Ivar, Apply, Case, Yield, Raise,
-        // RescueModifier, StringInterp, Let — no respond_to inside
-        // today's fixtures; clone-verbatim. If future fixtures nest
-        // respond_to inside these variants the recursion extends
-        // here.
-        other => other.clone(),
-    };
-    Expr {
-        span: expr.span,
-        node: Box::new(new_node),
-        ty: expr.ty.clone(),
-        effects: expr.effects.clone(),
-        leading_blank_line: expr.leading_blank_line,
-        cold: expr.cold.clone(),
-        decisions: expr.decisions,
+        // The condition runs, and binds what it assigns, before either branch.
+        ExprNode::If { cond, then_branch, else_branch } => {
+            let mut assigned = Vec::new();
+            collect_assigned(cond, &mut assigned);
+            walk(cond);
+            ACTION_LOCALS.with(|l| l.borrow_mut().extend(assigned));
+            walk(then_branch);
+            walk(else_branch);
+        }
+        // A block's own assignments are its locals, not the action's.
+        ExprNode::Lambda { body, .. } => {
+            let saved = ACTION_LOCALS.with(|l| l.borrow().clone());
+            walk(body);
+            ACTION_LOCALS.with(|l| l.replace(saved));
+        }
+        _ => expr.node.for_each_child_mut(&mut walk),
     }
 }
 
@@ -579,6 +561,9 @@ fn flatten_respond_to_body(
 /// warning that drops it. A dropped arm answers the html branch to a
 /// request that asked for something else, with the strict gate green.
 fn flatten_negotiated(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_>) -> Expr {
+    if needs_registration_log(body) {
+        return flatten_registered(body, breadth, ctx);
+    }
     let recurse_outer = |e: &Expr| unwrap_respond_to_inner(e, true, breadth, ctx);
     match &*body.node {
         ExprNode::Seq { exprs } => {
@@ -677,6 +662,452 @@ fn flatten_negotiated(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_
             ),
         },
     }
+}
+
+/// True when an arm sits where the static flattening cannot see which
+/// arms a path registers: inside a block (`Model.transaction do`, a loop),
+/// a `rescue`, a modifier `if`, or an `if` beside direct arms.
+fn needs_registration_log(body: &Expr) -> bool {
+    fn stmt_needs(e: &Expr, beside_direct: bool) -> bool {
+        if is_arm_call(e) || !mentions_format_binding(e) {
+            return false;
+        }
+        match &*e.node {
+            ExprNode::If { cond, then_branch, else_branch } => {
+                beside_direct
+                    || mentions_format_binding(cond)
+                    || needs_registration_log(then_branch)
+                    || needs_registration_log(else_branch)
+            }
+            _ => true,
+        }
+    }
+    match &*body.node {
+        ExprNode::Seq { exprs } => {
+            let direct = exprs.iter().any(is_arm_call);
+            // Two statements that each register only on some paths: which arms a request ends with is their union.
+            let partial = exprs.iter().filter(|e| !is_arm_call(e) && mentions_format_binding(e)).count();
+            (!direct && partial > 1) || exprs.iter().any(|e| stmt_needs(e, direct))
+        }
+        _ => stmt_needs(body, false),
+    }
+}
+
+fn is_arm_call(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(recv), .. } if is_format_binding(recv))
+}
+
+const REGISTERED_ARMS: &str = "__rh_respond_arms";
+
+/// `respond_to` whose arms are registered from inside other code, as Rails
+/// registers them: the block runs to its end (a transaction commits, a
+/// rescue recovers), each `format.<x>` it reaches records its site in
+/// order, and only then is one arm chosen and run.
+///
+/// ```ruby
+/// __rh_respond_arms = []
+/// Model.transaction do
+///   __rh_respond_arms << 0   # format.html { … }
+///   __rh_respond_arms << 1   # format.json { … }
+/// end
+/// case negotiate_registered(__rh_respond_arms, ["html", "json"])
+/// when 0 then <html arm> when 1 then <json arm> else raise UnknownFormat
+/// ```
+///
+/// The site list, not a static order, because which arms register and in
+/// what order is only known when the block has run (`Collector#custom`
+/// keeps a mime's FIRST registration; `*/*` takes the first registered).
+fn flatten_registered(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_>) -> Expr {
+    let span = body.span;
+    let mut sites: Vec<NegotiatedArm> = Vec::new();
+    let mut logged = body.clone();
+    let mut hoisted = Vec::new();
+    // A name two transaction blocks assign is a local of each in Ruby; one action local would join them.
+    let mut shared = Vec::new();
+    transaction_assignments(body, &mut Vec::new(), &mut shared);
+    log_registrations(&mut logged, &mut sites, &mut shared.clone(), &mut hoisted);
+    hoisted.retain(|n| !shared.contains(n));
+    let logged = unwrap_respond_to_inner(&logged, true, breadth, ctx);
+    let var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(REGISTERED_ARMS) });
+    let int = |n: usize| Expr::new(span, ExprNode::Lit { value: Literal::Int { value: n as i64 } });
+    let str_lit = |s: &str| Expr::new(span, ExprNode::Lit { value: Literal::Str { value: s.to_string() } });
+    let init = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from(REGISTERED_ARMS) },
+            value: Expr::new(span, ExprNode::Array { elements: vec![], style: crate::expr::ArrayStyle::Brackets }),
+        },
+    );
+    let outcomes: Vec<ArmOutcome> = sites.iter().map(|a| lower_negotiated_arm(a, breadth, ctx)).collect();
+    let table = || {
+        Expr::new(
+            span,
+            ExprNode::Array {
+                elements: sites.iter().map(|a| str_lit(&a.fmt)).collect(),
+                style: crate::expr::ArrayStyle::Brackets,
+            },
+        )
+    };
+    let site_is = |name: &Symbol, i: usize| {
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() })),
+                method: Symbol::from("=="),
+                args: vec![int(i)],
+                block: None,
+                parenthesized: false,
+            },
+        )
+    };
+    // The arm a json arm this tree cannot encode falls back to is the html site that REGISTERED first, else the
+    // first registered `format.any`, as the static dispatch falls back to `any` without an html arm.
+    let html_var = Symbol::from("__rh_respond_html_arm");
+    let html_sites: Vec<(usize, Expr)> = sites
+        .iter()
+        .zip(&outcomes)
+        .enumerate()
+        .filter_map(|(i, (a, o))| match o {
+            ArmOutcome::Body(b) if a.fmt == "html" || a.fmt == "any" => Some((i, b.clone())),
+            _ => None,
+        })
+        .collect();
+    let html_body = (!html_sites.is_empty()).then(|| {
+        let mut chain = raise_unknown_format(span);
+        for (i, body) in html_sites.iter().rev() {
+            chain = Expr::new(span, ExprNode::If { cond: site_is(&html_var, *i), then_branch: body.clone(), else_branch: chain });
+        }
+        let first_html = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("registered_site"),
+                args: vec![var(), table(), str_lit("html")],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let assign = Expr::new(
+            span,
+            ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: html_var.clone() }, value: first_html },
+        );
+        let first_any = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("registered_site"),
+                args: vec![var(), table(), str_lit("any")],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let html_missing = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: html_var.clone() })),
+                method: Symbol::from("<"),
+                args: vec![int(0)],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let or_any = Expr::new(
+            span,
+            ExprNode::If {
+                cond: html_missing,
+                then_branch: Expr::new(
+                    span,
+                    ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: html_var.clone() }, value: first_any },
+                ),
+                else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+            },
+        );
+        Expr::new(span, ExprNode::Seq { exprs: vec![assign, or_any, chain] })
+    });
+    let chosen = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: None,
+            method: Symbol::from("negotiate_registered"),
+            args: vec![var(), table()],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    let chosen_var = Symbol::from("__rh_respond_arm");
+    let mut chain = raise_unknown_format(span);
+    for (i, (site, outcome)) in sites.iter().zip(outcomes).enumerate().rev() {
+        let arm_body = match outcome {
+            ArmOutcome::Body(b) => b,
+            ArmOutcome::Refused => continue,
+            ArmOutcome::FallsBackToHtml(reason) => match &html_body {
+                Some(h) => {
+                    report_dropped_format_arm(&site.fmt, site.span, reason);
+                    h.clone()
+                }
+                None => {
+                    report_unrunnable_arm(&site.fmt, site.span, reason);
+                    continue;
+                }
+            },
+        };
+        chain = Expr::new(span, ExprNode::If { cond: site_is(&chosen_var, i), then_branch: arm_body, else_branch: chain });
+    }
+    let pick = Expr::new(
+        span,
+        ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: chosen_var }, value: chosen },
+    );
+    let mut exprs: Vec<Expr> = hoisted
+        .into_iter()
+        .map(|name| {
+            Expr::new(
+                span,
+                ExprNode::Assign {
+                    target: LValue::Var { id: crate::ident::VarId(0), name },
+                    value: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                },
+            )
+        })
+        .collect();
+    exprs.extend([init, logged, pick, chain]);
+    Expr::new(span, ExprNode::Seq { exprs })
+}
+
+/// Replaces every arm call under `e` with `__rh_respond_arms << <site>`,
+/// pushing the site. `block_locals` holds the names bound by the blocks
+/// around `e`: an arm body that reads one would run after its block has
+/// returned, where Ruby no longer binds it, so it is refused.
+fn log_registrations(e: &mut Expr, sites: &mut Vec<NegotiatedArm>, block_locals: &mut Vec<Symbol>, hoisted: &mut Vec<Symbol>) {
+    if is_arm_call(e) {
+        let span = e.span;
+        let push_site = |fmt: &str, body: Expr, sites: &mut Vec<NegotiatedArm>| -> Expr {
+            sites.push(NegotiatedArm { fmt: fmt.to_string(), body, span, dynamic: None });
+            let site = Expr::new(span, ExprNode::Lit { value: Literal::Int { value: (sites.len() - 1) as i64 } });
+            Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        span,
+                        ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(REGISTERED_ARMS) },
+                    )),
+                    method: Symbol::from("<<"),
+                    args: vec![site],
+                    block: None,
+                    parenthesized: false,
+                },
+            )
+        };
+        let reads_block_local = |body: &Expr| reads_any(body, block_locals) || jumps_out_of_arm(body);
+        let replacement = match classify_negotiated_stmt(e, false) {
+            NegotiatedStmt::Arm(fmt, body) if reads_block_local(&body) => {
+                report_unrunnable_arm(
+                    fmt.as_str(),
+                    span,
+                    "its block reads a local of the block it is registered in, or leaves its own block \
+                     with `next`/`break`; neither holds once the arm runs after the `respond_to` block",
+                );
+                Expr::new(span, ExprNode::Seq { exprs: vec![] })
+            }
+            NegotiatedStmt::Arm(fmt, body) => push_site(fmt.as_str(), body, sites),
+            NegotiatedStmt::Arms(fmts, body) => {
+                if reads_block_local(&body) {
+                    report_unrunnable_arm(
+                        "any",
+                        span,
+                        "its block reads a local of the block it is registered in, or leaves its own \
+                         block with `next`/`break`; neither holds once the arm runs after the \
+                         `respond_to` block",
+                    );
+                    Expr::new(span, ExprNode::Seq { exprs: vec![] })
+                } else {
+                    let pushes = fmts.iter().map(|f| push_site(f.as_str(), body.clone(), sites)).collect();
+                    Expr::new(span, ExprNode::Seq { exprs: pushes })
+                }
+            }
+            NegotiatedStmt::Dynamic(..) => {
+                report_unrunnable_arm(
+                    "any",
+                    span,
+                    "a `format.any(*list)` arm registered inside other code; its formats are \
+                     only known when the request runs",
+                );
+                Expr::new(span, ExprNode::Seq { exprs: vec![] })
+            }
+            NegotiatedStmt::Refused | NegotiatedStmt::Other | NegotiatedStmt::Branches(_) => {
+                Expr::new(span, ExprNode::Seq { exprs: vec![] })
+            }
+        };
+        *e = replacement;
+        return;
+    }
+    // An inner `respond_to` negotiates on its own; its arms are not the outer block's.
+    if let ExprNode::Send { recv: None, method, block: Some(_), .. } = &*e.node
+        && method.as_str() == "respond_to"
+    {
+        report_respond_to_error(
+            "respond_to",
+            e.span,
+            "nested respond_to",
+            "a `respond_to` inside the block of another whose arms register inside other code cannot be lowered: \
+             each negotiates its own arms"
+                .to_string(),
+        );
+        return;
+    }
+    // `Model.transaction do … end` (ActiveRecord's) yields exactly once, so its block's locals can live in the action instead, where an
+    // arm that reads one after the block still finds the value the block left.
+    let once = matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, block: Some(block), .. }
+        if method.as_str() == "transaction"
+            && matches!(&*recv.node, ExprNode::Const { .. })
+            && matches!(&*block.node, ExprNode::Lambda { .. })
+            && lambda_bindings(block).is_empty());
+    if once && let ExprNode::Send { recv, args, block: Some(block), .. } = &mut *e.node {
+        for c in recv.iter_mut().chain(args.iter_mut()) {
+            log_registrations(c, sites, block_locals, hoisted);
+        }
+        if let ExprNode::Lambda { body, .. } = &mut *block.node {
+            let mut assigned = Vec::new();
+            collect_assigned(body, &mut assigned);
+            // A name an enclosing iterator already binds stays that iterator's.
+            let action_locals = ACTION_LOCALS.with(|l| l.borrow().clone());
+            for name in assigned.into_iter().filter(|n| !block_locals.contains(n) && !action_locals.contains(n)) {
+                if !hoisted.contains(&name) {
+                    hoisted.push(name);
+                }
+            }
+            log_registrations(body, sites, block_locals, hoisted);
+        }
+        return;
+    }
+    if matches!(&*e.node, ExprNode::Lambda { .. }) {
+        let before = block_locals.len();
+        block_locals.extend(lambda_bindings(e));
+        if let ExprNode::Lambda { body, .. } = &mut *e.node {
+            collect_assigned(body, block_locals);
+            log_registrations(body, sites, block_locals, hoisted);
+        }
+        block_locals.truncate(before);
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| log_registrations(c, sites, block_locals, hoisted));
+}
+
+/// Names assigned by more than one `Model.transaction` block under `e`, into `shared`.
+fn transaction_assignments(e: &Expr, seen: &mut Vec<Symbol>, shared: &mut Vec<Symbol>) {
+    if let ExprNode::Send { recv: Some(recv), method, block: Some(block), .. } = &*e.node
+        && method.as_str() == "transaction"
+        && matches!(&*recv.node, ExprNode::Const { .. })
+        && let ExprNode::Lambda { body, .. } = &*block.node
+    {
+        let mut assigned = Vec::new();
+        collect_assigned(body, &mut assigned);
+        let mut once: Vec<Symbol> = Vec::new();
+        for name in assigned {
+            if !once.contains(&name) {
+                once.push(name);
+            }
+        }
+        for name in once {
+            if seen.contains(&name) {
+                if !shared.contains(&name) {
+                    shared.push(name);
+                }
+            } else {
+                seen.push(name);
+            }
+        }
+    }
+    e.node.for_each_child(&mut |c| transaction_assignments(c, seen, shared));
+}
+
+/// The names a block binds itself: positional, `*rest`, optional / keyword / `**kwrest`, `&blk`, and `; locals`.
+fn lambda_bindings(e: &Expr) -> Vec<Symbol> {
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*e.node else {
+        return Vec::new();
+    };
+    params
+        .iter()
+        .chain(rest_param.iter())
+        .chain(block_param.iter())
+        .chain(block_locals.iter())
+        .cloned()
+        .chain(extra_params.iter().map(|p| p.name.clone()))
+        .collect()
+}
+
+/// The locals a block's own statements assign, not those of a block nested in it or of an arm's body.
+/// A `next` or `break` the arm's own block owns: moved out of the block, it has nothing to leave.
+fn jumps_out_of_arm(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Next { .. } | ExprNode::Break { .. } => true,
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => false,
+        _ => {
+            let mut found = false;
+            e.node.for_each_child(&mut |c| found = found || jumps_out_of_arm(c));
+            found
+        }
+    }
+}
+
+fn collect_assigned(e: &Expr, out: &mut Vec<Symbol>) {
+    if is_arm_call(e) || matches!(&*e.node, ExprNode::Lambda { .. }) {
+        return;
+    }
+    match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+        | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => out.push(name.clone()),
+        ExprNode::MultiAssign { targets, .. } => {
+            out.extend(targets.iter().filter_map(|t| match t {
+                LValue::Var { name, .. } => Some(name.clone()),
+                _ => None,
+            }))
+        }
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| collect_assigned(c, out));
+}
+
+/// Whether `e` reads one of `names` where a block inside it does not bind that name again.
+fn reads_any(e: &Expr, names: &[Symbol]) -> bool {
+    fn walk(e: &Expr, names: &[Symbol], found: &mut bool) {
+        if *found {
+            return;
+        }
+        if let ExprNode::Var { name, .. } = &*e.node {
+            if names.contains(name) {
+                *found = true;
+                return;
+            }
+        }
+        if let ExprNode::Lambda { params, extra_params, rest_param, body, .. } = &*e.node {
+            // A default reads the bindings declared before it, not the ones after (`|x = i, i = 0|`); `*rest` comes
+            // before the keywords.
+            let mut bound: Vec<Symbol> = params.clone();
+            for p in extra_params {
+                if p.keyword {
+                    bound.extend(rest_param.iter().cloned());
+                }
+                if let Some(default) = &p.default {
+                    let visible: Vec<Symbol> = names.iter().filter(|n| !bound.contains(n)).cloned().collect();
+                    walk(default, &visible, found);
+                }
+                bound.push(p.name.clone());
+            }
+            let own = lambda_bindings(e);
+            let outer: Vec<Symbol> = names.iter().filter(|n| !own.contains(n)).cloned().collect();
+            if !outer.is_empty() {
+                walk(body, &outer, found);
+            }
+            return;
+        }
+        e.node.for_each_child(&mut |c| walk(c, names, found));
+    }
+    if names.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    walk(e, names, &mut found);
+    found
 }
 
 /// What one statement of a negotiated `respond_to` block is.
@@ -911,17 +1342,20 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
         "rss" if breadth.rss => {
             ArmOutcome::Body(mark_render_format(&recurse_outer(&arm.body), "rss"))
         }
-        "turbo_stream" => {
+        // `format.js` renders the action's `.js.erb` as `text/javascript`, as `format.turbo_stream` renders its own: a
+        // bare arm the template, a block what it performs, or the template after a block that performed nothing. A GET
+        // that no XMLHttpRequest asked for is refused after it renders (`verify_same_origin_request`).
+        fmt @ ("turbo_stream" | "js") => {
             if bare {
-                return or_refused(implicit_template_arm("turbo_stream", arm.span, ctx));
+                return or_refused(implicit_template_arm(fmt, arm.span, ctx));
             }
-            let marked = mark_render_format(&recurse_outer(&arm.body), "turbo_stream");
+            let marked = mark_render_format(&recurse_outer(&arm.body), fmt);
             if has_toplevel_terminal(&marked) {
                 return ArmOutcome::Body(marked);
             }
             if contains_terminal(&marked) {
                 report_unrunnable_arm(
-                    "turbo_stream",
+                    fmt,
                     arm.span,
                     "a response that only some paths of the block perform; the arm needs a final \
                      render, or none at all",
@@ -931,7 +1365,7 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
             // Side effects only (`flash.now[:notice] = …`): the block
             // performed nothing, so Rails' `default_render` renders the
             // action's turbo_stream template after it.
-            match implicit_template_arm("turbo_stream", arm.span, ctx) {
+            match implicit_template_arm(fmt, arm.span, ctx) {
                 Some(render) => ArmOutcome::Body(guarded_default_render(&marked, render, arm.span)),
                 None => ArmOutcome::Refused,
             }
@@ -1503,10 +1937,10 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
                 if entries.iter().any(|(k, _)| matches!(&*k.node,
                     ExprNode::Lit { value: Literal::Sym { value } }
                         if matches!(value.as_str(), "action" | "template"))));
-            // `render plain:` in a negotiated arm: `respond_to` set the arm's type before the block ran.
+            // `render plain:` / `body:` in a negotiated arm: `respond_to` set the arm's type before the block ran.
             let plain_untyped = matches!(&*args[0].node, ExprNode::Hash { entries, .. }
                 if entries.iter().any(|(k, _)| matches!(&*k.node,
-                    ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "plain"))
+                    ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "plain" | "body")))
                 && !entries.iter().any(|(k, _)| matches!(&*k.node,
                     ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "content_type")));
             if matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { .. } }) || names_template {
@@ -1518,8 +1952,8 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
                     block: block.clone(),
                     parenthesized: *parenthesized,
                 }
-            } else if plain_untyped && matches!(fmt, "json" | "turbo_stream") {
-                let mime = format!("{}; charset=utf-8", mime_for_format(fmt));
+            } else if plain_untyped && matches!(fmt, "json" | "turbo_stream" | "js") {
+                let mime = if fmt == "js" { mime_for_format(fmt).to_string() } else { format!("{}; charset=utf-8", mime_for_format(fmt)) };
                 ExprNode::Send {
                     recv: None,
                     method: method.clone(),
@@ -1546,6 +1980,22 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
                 block: block.clone(),
                 parenthesized: *parenthesized,
             }
+        }
+        // `self.response_body = …` in a js arm answers the arm's type, which `respond_to` set before the block ran.
+        ExprNode::Send { recv: Some(r), method, args, .. }
+            if fmt == "js" && method.as_str() == "response_body=" && args.len() == 1 && matches!(&*r.node, ExprNode::SelfRef) =>
+        {
+            let set_type = Expr::new(
+                body.span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(body.span, ExprNode::SelfRef)),
+                    method: Symbol::from("content_type="),
+                    args: vec![Expr::new(body.span, ExprNode::Lit { value: Literal::Str { value: mime_for_format(fmt).to_string() } })],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            ExprNode::Seq { exprs: vec![set_type, body.clone()] }
         }
         ExprNode::Seq { exprs } => ExprNode::Seq {
             exprs: exprs.iter().map(|e| mark_render_format(e, fmt)).collect(),
@@ -1757,7 +2207,7 @@ fn add_format_kwarg(args: &[Expr], fmt: &str, span: Span) -> Vec<Expr> {
 /// action with both a jbuilder and a `.turbo_stream.erb` template gets
 /// both. Empty means html only.
 pub fn synthesize_implicit_render(body: &Expr, action_name: &str, variants: &[&str]) -> Expr {
-    synthesize_implicit_render_with_html(body, action_name, variants, true, true, false)
+    synthesize_implicit_render_with_html(body, action_name, variants, true, true, false, false)
 }
 
 /// `html_template_exists = false` makes the HTML fallback `head
@@ -1772,6 +2222,9 @@ pub fn synthesize_implicit_render(body: &Expr, action_name: &str, variants: &[&s
 ///
 /// The explicit path keeps raising, which is what lobsters' about/privacy
 /// actions rescue as their normal flow.
+///
+/// `may_have_responded` guards the render where no terminal is in sight:
+/// a conditional GET may have answered 304.
 pub fn synthesize_implicit_render_with_html(
     body: &Expr,
     action_name: &str,
@@ -1779,6 +2232,7 @@ pub fn synthesize_implicit_render_with_html(
     html_template_exists: bool,
     html_exists: bool,
     negotiate: bool,
+    may_have_responded: bool,
 ) -> Expr {
     let routed;
     let body = if returns_early(body) {
@@ -1801,7 +2255,7 @@ pub fn synthesize_implicit_render_with_html(
     // `performed?`, not syntax. Guard the synthesized render the same
     // way. Bodies with no terminal at all (the common case — every
     // conventional index/show) keep the bare unguarded shape.
-    let terminal = if contains_terminal(body) {
+    let terminal = if may_have_responded || contains_terminal(body) {
         Expr::new(
             body.span,
             ExprNode::If {
@@ -2104,6 +2558,7 @@ fn render_before_returns(body: &Expr, guarded: &Expr) -> Expr {
 const RESPONSE_TERMINALS: &[&str] = &[
     "render",
     "redirect_to",
+    "redirect_back",
     "redirect_back_or_to",
     "head",
     "send_data",

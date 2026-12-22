@@ -218,6 +218,18 @@ class TestBase
   # to direct `assert <Class> < <Class>` form.)
   def assert_match: (Regexp pattern, String? value, ?String? msg) -> void
   def assert_no_match: (Regexp pattern, String? value, ?String? msg) -> void
+  def assert_in_delta: (untyped exp, untyped act, ?untyped delta, ?String? msg) -> void
+  def refute_in_delta: (untyped exp, untyped act, ?untyped delta, ?String? msg) -> void
+  def assert_not_in_delta: (untyped exp, untyped act, ?untyped delta, ?String? msg) -> void
+  def assert_in_epsilon: (untyped a, untyped b, ?untyped epsilon, ?String? msg) -> void
+  def refute_in_epsilon: (untyped a, untyped b, ?untyped epsilon, ?String? msg) -> void
+  def assert_not_in_epsilon: (untyped a, untyped b, ?untyped epsilon, ?String? msg) -> void
+  def assert_predicate: (untyped obj, Symbol | String pred, ?String? msg) -> void
+  def refute_predicate: (untyped obj, Symbol | String pred, ?String? msg) -> void
+  def assert_not_predicate: (untyped obj, Symbol | String pred, ?String? msg) -> void
+  def assert_not_empty: (untyped obj, ?String? msg) -> void
+  def assert_not_includes: (untyped collection, untyped obj, ?String? msg) -> void
+  def assert_not_same: (untyped exp, untyped act, ?String? msg) -> void
 
   # ---- Declared because an UNDECLARED body is not a free pass -----
   #
@@ -402,9 +414,10 @@ module RequestDispatch
   # call in `v.is_a?(Hash) ? stringify_keys(v) : v`). Return value
   # type is `Hash[String, untyped]` — keys always String via `k.to_s`,
   # values are recursive Hash | original-leaf, both unified as untyped.
-  def stringify_keys: (Hash[untyped, untyped] hash) -> Hash[String, untyped]
+  def stringify_keys: (Hash[untyped, untyped] hash, ?bool stringify_scalars) -> Hash[String, untyped]
   # `stringify_keys` for an Array value, at any depth of nesting.
-  def stringify_list: (Array[untyped] list) -> Array[untyped]
+  def stringify_list: (Array[untyped] list, ?bool stringify_scalars) -> Array[untyped]
+  def stringify_scalar: (untyped v) -> untyped
 
   def assert_response: (Symbol | Integer expected, ?String? message) -> void
   def assert_redirected_to: (String expected_path, ?ActionResponse response) -> void

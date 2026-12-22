@@ -215,3 +215,75 @@ fn current_set_runs_its_block_and_restores_on_spinel() {
     run.assert_passes();
     assert!(run.stdout.contains("Current.set: 25 checks passed"), "{}", run.stdout);
 }
+
+/// A method of the class that takes arguments or a block is reached with
+/// them from the class, and a block a method was given is passed on to
+/// `set`, bare or through the class. A default that asks the instance is
+/// the instance's to read: its private method, itself or its ivar. The
+/// private method is no method of the class.
+const PASSED_ON: &str = r##"class Current < ActiveSupport::CurrentAttributes
+  attribute :user, :account
+
+  def add(item, count: 1) = "#{item} #{count * user}"
+  def tagged(name, **tags) = [ name, tags ]
+  def both(*names) = names.map { |name| "#{name}#{user}" }.join(" ")
+  def on?(flag, for: user) = [ flag, binding.local_variable_get(:for) ]
+  def named(name, **) = tagged(name, **)
+  def handed(...) = tagged(...)
+  def counted(...) = tallied(...)
+  def tallied(*all) = yield(all.size + user)
+
+  def with_account(name, &block)
+    set(account: name, &block)
+  end
+
+  def twice
+    yield user
+    yield user
+  end
+
+  def clock(zone = usual_zone, at: usual_hour) = "#{at}:00 #{zone}"
+  def owner(of = self) = of.class.name
+  def greeted(word = @word) = @word = word || "hello"
+
+  private
+
+  def usual_zone = "UTC"
+  def usual_hour = 9
+end
+"##;
+
+const TURN: &str = r#"class Turn
+  def self.with_user(id, &) = Current.set(user: id, &)
+end
+"#;
+
+const PASSED_ON_RUN: &str = r#"Current.user = 5
+seen = []
+Current.twice { |user| seen << user }
+p Current.add("tea"), Current.add("tea", count: 2), Current.both("a", "b"), seen
+p Current.tagged("a"), Current.tagged("a", b: 1)
+p Current.on?(:x), Current.on?(:x, for: 9), Current.named("a", b: 1), Current.handed("a", b: 1)
+p Current.counted(1, 2) { |n| n * 10 }
+p Current.with_account("side") { [Current.user, Current.account] }, Current.user, Current.account
+p Turn.with_user(9) { Current.user }, Current.user
+begin
+  Turn.with_user(9) { raise "out" }
+rescue => e
+  p e.message, Current.user
+end
+p Current.clock, Current.clock("CET"), Current.clock(at: 8), Current.clock("CET", at: 7)
+p Current.owner, Current.greeted, Current.greeted("bye"), Current.greeted
+"#;
+
+#[test]
+fn arguments_and_blocks_are_passed_on() {
+    let run = emit_and_run::real_blog().write("app/models/current.rb", PASSED_ON).write("app/models/turn.rb", TURN).run_ruby(PASSED_ON_RUN);
+    run.assert_passes();
+    let want = [
+        "\"tea 5\"", "\"tea 10\"", "\"a5 b5\"", "[5, 5]", "[\"a\", {}]", "[\"a\", {b: 1}]", "[:x, 5]", "[:x, 9]", "[\"a\", {b: 1}]", "[\"a\", {b: 1}]", "70",
+        "[5, \"side\"]", "5", "nil", "9", "5", "\"out\"", "5", "\"9:00 UTC\"", "\"9:00 CET\"", "\"8:00 UTC\"", "\"7:00 CET\"", "\"Current\"", "\"hello\"",
+        "\"bye\"", "\"bye\"",
+    ];
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), want);
+}

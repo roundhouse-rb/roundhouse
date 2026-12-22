@@ -1237,7 +1237,10 @@ pub fn model_i18n_keys(
     app.models
         .iter()
         .map(|m| {
-            let mut keys = vec![i18n_key(m.name.0.as_str())];
+            let own_key = custom_model_name_override(m)
+                .map(|n| i18n_key(&n))
+                .unwrap_or_else(|| i18n_key(m.name.0.as_str()));
+            let mut keys = vec![own_key];
             let mut record = false;
             let mut parent = m.parent.as_ref();
             while let Some(p) = parent {
@@ -1257,6 +1260,65 @@ pub fn model_i18n_keys(
             (m.name.clone(), (scope.to_string(), keys))
         })
         .collect()
+}
+
+/// Extract a literal model name from `def self.model_name; ActiveModel::Name.new(self, nil, "Loop"); end`
+/// (or its already-lowered 6-argument `ActiveModel::Name.new("Loop", ...)` form) so form objects look up
+/// `activemodel.attributes.<override>.*` under the name they advertise to Rails.
+fn custom_model_name_override(model: &crate::dialect::Model) -> Option<String> {
+    use crate::dialect::MethodReceiver;
+    use crate::expr::{Expr, ExprNode, Literal};
+
+    fn extract(e: &Expr) -> Option<String> {
+        match &*e.node {
+            ExprNode::Seq { exprs } => {
+                if exprs.len() == 1 {
+                    extract(&exprs[0])
+                } else {
+                    None
+                }
+            }
+            ExprNode::Return { value } => extract(value),
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if method.as_str() == "new" =>
+            {
+                let ExprNode::Const { path } = &*recv.node else { return None };
+                let is_am_name = path
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .eq(["ActiveModel", "Name"]);
+                if !is_am_name {
+                    return None;
+                }
+                match args.as_slice() {
+                    // Raw Rails form: `ActiveModel::Name.new(self, nil, "Loop")`
+                    [klass, namespace, name]
+                        if matches!(&*klass.node, ExprNode::SelfRef)
+                            && matches!(&*namespace.node, ExprNode::Lit { value: Literal::Nil }) =>
+                    {
+                        match &*name.node {
+                            ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+                            _ => None,
+                        }
+                    }
+                    // Lowered runtime form: `ActiveModel::Name.new("Loop", ...)`
+                    [name, _, _, _, _, _] => match &*name.node {
+                        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    model
+        .methods()
+        .filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name" && m.params.is_empty())
+        .last()
+        .and_then(|m| extract(&m.body))
 }
 
 /// Stamp each model with the catalog entries its messages can reach.

@@ -65,6 +65,10 @@ module ActiveStorage
   end
 
   class Blob
+    def self.compute_checksum(data)
+      Digest::MD5.base64digest(data)
+    end
+
     # Rails' `ActiveStorage::Blob` is an `ActionText::Attachable`: the
     # sgid a rich-text `<action-text-attachment>` node carries for an
     # uploaded file (campfire's helper tests embed one). Here, not in

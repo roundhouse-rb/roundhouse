@@ -234,7 +234,7 @@ fn forward_attrs_to_base(m: &mut MethodDef) {
         return;
     }
     fn walk(e: &mut Expr) {
-        if let ExprNode::Super { args: Some(args) } = &mut *e.node {
+        if let ExprNode::Super { args: Some(args), .. } = &mut *e.node {
             if args.is_empty() {
                 args.push(var("attrs"));
                 return;

@@ -47,7 +47,7 @@ pub fn lower_time_tags(app: &mut App) {
             rewrite(&mut method.body, &mut calls);
         }
     }
-    app.time_tag_calls = calls;
+    app.time_tag_calls.extend(calls);
 }
 
 fn rewrite(e: &mut Expr, calls: &mut Vec<crate::span::Span>) {

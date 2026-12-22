@@ -1191,7 +1191,7 @@ pub fn emit_expr(e: &Expr) -> String {
 fn try_string_builder(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
         crate::expr::IrHint::MutableStringLiteral => None, // emitted as the plain literal
-        crate::expr::IrHint::StrictLambdaBlock => None,
+        crate::expr::IrHint::StrictLambdaBlock | crate::expr::IrHint::TakesRowApart => None,
         crate::expr::IrHint::StringBuilderInit => {
             if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
                 let n = camel(name.as_str());
@@ -1413,7 +1413,7 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
         // synthesized message property (`Error` is a protocol — there is
         // no super-initializer to delegate to). Elsewhere it stays a
         // placeholder until real designated-init delegation is needed.
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, .. } => {
             if IN_ERROR_CLASS.with(|f| *f.borrow()) {
                 match args.as_ref().and_then(|a| a.first()) {
                     Some(msg) => format!("self.message = {}", emit_expr(msg)),

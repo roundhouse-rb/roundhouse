@@ -84,19 +84,51 @@ fn used_names(app: &App) -> BTreeSet<String> {
         }
         e.node.for_each_child(&mut |c| walk(c, out));
     }
+    // A reader kept in a local first (`rel = cards; rel.build(...)`): the runtime's proxy builds through the hook too.
+    fn through_local(body: &Expr, out: &mut BTreeSet<String>) {
+        fn locals(e: &Expr, map: &mut std::collections::BTreeMap<String, String>) {
+            if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } = &*e.node
+                && let ExprNode::Send { method: read, args, block: None, .. } = &*value.node
+                && args.is_empty()
+            {
+                map.insert(name.as_str().to_string(), read.as_str().to_string());
+            }
+            e.node.for_each_child(&mut |c| locals(c, map));
+        }
+        fn uses(e: &Expr, map: &std::collections::BTreeMap<String, String>, out: &mut BTreeSet<String>) {
+            if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+                && matches!(method.as_str(), "build" | "<<" | "create" | "create!" | "update")
+                && (method.as_str() != "update" || args.len() == 1)
+                && let ExprNode::Var { name, .. } = &*recv.node
+                && let Some(read) = map.get(name.as_str())
+            {
+                out.insert(read.clone());
+            }
+            e.node.for_each_child(&mut |c| uses(c, map, out));
+        }
+        let mut map = std::collections::BTreeMap::new();
+        locals(body, &mut map);
+        if !map.is_empty() {
+            uses(body, &map, out);
+        }
+    }
     let mut out = BTreeSet::new();
+    let mut each = |body: &Expr, out: &mut BTreeSet<String>| {
+        walk(body, out);
+        through_local(body, out);
+    };
     for model in &app.models {
-        model.methods().for_each(|m| walk(&m.body, &mut out));
+        model.methods().for_each(|m| each(&m.body, &mut out));
     }
     for controller in &app.controllers {
-        controller.actions().for_each(|a| walk(&a.body, &mut out));
-        controller.class_methods().for_each(|m| walk(&m.body, &mut out));
+        controller.actions().for_each(|a| each(&a.body, &mut out));
+        controller.class_methods().for_each(|m| each(&m.body, &mut out));
     }
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| walk(&m.body, &mut out));
+        lc.methods.iter().for_each(|m| each(&m.body, &mut out));
     }
     for view in &app.views {
-        walk(&view.body, &mut out);
+        each(&view.body, &mut out);
     }
     out
 }
@@ -325,8 +357,18 @@ pub(crate) fn expand(app: &mut App) {
             // analysis, so the analyzer could not type the call (#2722).
             // It reads the same ivar, and the ruby family's lazy cache
             // pass still turns the read into its getter.
+            // Only an autosaving association reads the mark: Rails saves a marked built record of any other.
+            let autosaves = model.methods().any(|m| m.name.as_str() == format!("__autosave_{n}_save"));
+            let (skip_marked, drop_marked) = if autosaves {
+                (
+                    "      next if child.marked_for_destruction?\n".to_string(),
+                    format!("      @__held_{n} = __held_{n}_list.reject {{ |record| record.marked_for_destruction? }}\n"),
+                )
+            } else {
+                (String::new(), String::new())
+            };
             let src = format!(
-                "class Generated\n  def __hold_{n}(record)\n    @__held_{n} = [] if @__held_{n}.nil?\n    @__held_{n} << record\n    if @{n}_loaded && !record.new_record?\n      loaded = @{n}_cache\n      unless loaded.any? {{ |c| c.equal?(record) }}\n        cache = []\n        loaded.each {{ |c| cache << c }}\n        cache << record\n        @{n}_cache = cache\n      end\n    end\n    record\n  end\n\n  def __push_{n}(record)\n    if new_record?\n{set_owner}{set_type}      __hold_{n}(record)\n      {n}\n    else\n      record.{fk} = id\n{set_type}      return nil unless record.save\n      @{n}_loaded = false\n      {n}\n    end\n  end\n\n  def __push_all_{n}(records)\n    if new_record?\n      records.each {{ |record| __push_{n}(record) }}\n      return {n}\n    end\n    pushed = true\n    {owner}.transaction do\n      records.each do |record|\n        next unless __push_{n}(record).nil?\n        pushed = false\n        raise ActiveRecord::Rollback\n      end\n    end\n    pushed ? {n} : nil\n  end\n\n  def __{n}_update(attrs)\n    records = {n}\n    records.each {{ |record| record.update(attrs) }}\n    records\n  end\n\n  def __held_{n}_list\n    @__held_{n}.nil? ? [] : @__held_{n}\n  end\n\n  def __held_{n}_unsaved\n    unsaved = __held_{n}_list.select {{ |record| record.new_record? }}\n    return unsaved unless {n}_loaded?\n    loaded = @{n}_cache\n    unsaved.reject {{ |record| loaded.any? {{ |c| c.equal?(record) }} }}\n  end\n\n  def __{n}_first(rel)\n    return __held_{n}_list.first if new_record?\n    unsaved = __held_{n}_unsaved\n    return rel.first if unsaved.empty?\n    found = rel.first\n    found.nil? ? unsaved.first : found\n  end\n\n  def __{n}_last(rel)\n    return __held_{n}_list.last if new_record?\n    unsaved = __held_{n}_unsaved\n    unsaved.empty? ? rel.last : unsaved.last\n  end\n\n  def __{n}_size(rel)\n    return __held_{n}_list.size if new_record?\n    rel.size + __held_{n}_unsaved.size\n  end\n\n  def __{n}_length(rel)\n    return __held_{n}_list.size if new_record?\n    rel.length + __held_{n}_unsaved.size\n  end\n\n  def __{n}_empty?(rel)\n    return __held_{n}_list.empty? if new_record?\n    __held_{n}_unsaved.empty? && rel.empty?\n  end\n\n  def __{n}_any?(rel)\n    return !__held_{n}_list.empty? if new_record?\n    !__held_{n}_unsaved.empty? || rel.any?\n  end\n\n  def __{n}_destroy_all(rel)\n    if new_record?\n      destroyed = __held_{n}_list\n      destroyed.each {{ |record| record.destroy }}\n    else\n      unsaved = __held_{n}_unsaved\n      destroyed = rel.destroy_all\n      unsaved.each do |record|\n        record.destroy\n        destroyed << record\n      end\n    end\n    @__held_{n} = nil\n    @{n}_loaded = false\n    destroyed\n  end\n\n  def __held_{n}_valid\n    return if @__held_{n}.nil?\n    invalid = false\n    __held_{n}_list.each do |child|\n      next if !new_record? && !child.new_record?\n      next if child.valid?\n{counts}    end\n    errors.add(:{n}, :invalid) if invalid\n  end\n\n  validate :__held_{n}_valid\n\n  def __held_{n}_save\n    return if @__held_{n}.nil? || @__held_{n}_saving\n    @__held_{n}_saving = true\n    begin\n      __held_{n}_list.each do |child|\n        next if !previously_new_record? && !child.new_record?\n        child.{fk} = id\n        child.save!\n      end\n    ensure\n      @__held_{n}_saving = false\n    end\n  end\n\n  after_save :__held_{n}_save\n\n  def __held_{n}_committed\n    @__held_{n} = nil\n  end\n\n  after_save_commit :__held_{n}_committed\nend\n"
+                "class Generated\n  def __hold_{n}(record)\n    @__held_{n} = [] if @__held_{n}.nil?\n    @__held_{n} << record\n    if @{n}_loaded && !record.new_record?\n      loaded = @{n}_cache\n      unless loaded.any? {{ |c| c.equal?(record) }}\n        cache = []\n        loaded.each {{ |c| cache << c }}\n        cache << record\n        @{n}_cache = cache\n      end\n    end\n    record\n  end\n\n  def __push_{n}(record)\n    if new_record?\n{set_owner}{set_type}      __hold_{n}(record)\n      {n}\n    else\n      record.{fk} = id\n{set_type}      return nil unless record.save\n      @{n}_loaded = false\n      {n}\n    end\n  end\n\n  def __push_all_{n}(records)\n    if new_record?\n      records.each {{ |record| __push_{n}(record) }}\n      return {n}\n    end\n    pushed = true\n    {owner}.transaction do\n      records.each do |record|\n        next unless __push_{n}(record).nil?\n        pushed = false\n        raise ActiveRecord::Rollback\n      end\n    end\n    pushed ? {n} : nil\n  end\n\n  def __{n}_update(attrs)\n    records = {n}\n    records.each {{ |record| record.update(attrs) }}\n    records\n  end\n\n  def __held_{n}_list\n    @__held_{n}.nil? ? [] : @__held_{n}\n  end\n\n  def __held_{n}_unsaved\n    unsaved = __held_{n}_list.select {{ |record| record.new_record? }}\n    return unsaved unless {n}_loaded?\n    loaded = @{n}_cache\n    unsaved.reject {{ |record| loaded.any? {{ |c| c.equal?(record) }} }}\n  end\n\n  def __{n}_first(rel)\n    return __held_{n}_list.first if new_record?\n    unsaved = __held_{n}_unsaved\n    return rel.first if unsaved.empty?\n    found = rel.first\n    found.nil? ? unsaved.first : found\n  end\n\n  def __{n}_last(rel)\n    return __held_{n}_list.last if new_record?\n    unsaved = __held_{n}_unsaved\n    unsaved.empty? ? rel.last : unsaved.last\n  end\n\n  def __{n}_size(rel)\n    return __held_{n}_list.size if new_record?\n    rel.size + __held_{n}_unsaved.size\n  end\n\n  def __{n}_length(rel)\n    return __held_{n}_list.size if new_record?\n    rel.length + __held_{n}_unsaved.size\n  end\n\n  def __{n}_empty?(rel)\n    return __held_{n}_list.empty? if new_record?\n    __held_{n}_unsaved.empty? && rel.empty?\n  end\n\n  def __{n}_any?(rel)\n    return !__held_{n}_list.empty? if new_record?\n    !__held_{n}_unsaved.empty? || rel.any?\n  end\n\n  def __{n}_destroy_all(rel)\n    if new_record?\n      destroyed = __held_{n}_list\n      destroyed.each {{ |record| record.destroy }}\n    else\n      unsaved = __held_{n}_unsaved\n      destroyed = rel.destroy_all\n      unsaved.each do |record|\n        record.destroy\n        destroyed << record\n      end\n    end\n    @__held_{n} = nil\n    @{n}_loaded = false\n    destroyed\n  end\n\n  def __{n}_reset\n    @__held_{n} = nil\n    @{n}_loaded = false\n    @{n}_cache = nil\n    nil\n  end\n\n  def __held_{n}_valid\n    return if @__held_{n}.nil?\n    invalid = false\n    __held_{n}_list.each do |child|\n      next if !new_record? && !child.new_record?\n{skip_marked}      next if child.valid?\n{counts}    end\n    errors.add(:{n}, :invalid) if invalid\n  end\n\n  validate :__held_{n}_valid\n\n  def __held_{n}_save\n    return if @__held_{n}.nil? || @__held_{n}_saving\n    @__held_{n}_saving = true\n    begin\n{drop_marked}      __held_{n}_list.each do |child|\n        next if !previously_new_record? && !child.new_record?\n        child.{fk} = id\n        child.save!\n      end\n    ensure\n      @__held_{n}_saving = false\n    end\n  end\n\n  after_save :__held_{n}_save\n\n  def __held_{n}_committed\n    @__held_{n} = nil\n  end\n\n  after_save_commit :__held_{n}_committed\nend\n"
             );
             let writer = format!("{n}=");
             let writes = assigned.contains(n)
@@ -474,6 +516,15 @@ pub(crate) fn expand(app: &mut App) {
         ] {
             table.insert(crate::ident::Symbol::from(format!("__{name}_{terminal}")), on_relation(ret));
         }
+        table.insert(
+            crate::ident::Symbol::from(format!("__{name}_reset")),
+            crate::ty::Ty::Fn(Box::new(crate::ty::FnTy {
+                params: vec![].into(),
+                block: None,
+                ret: crate::ty::Ty::Nil.into(),
+                effects: Default::default(),
+            })),
+        );
         table.insert(
             crate::ident::Symbol::from(format!("__held_{name}_list")),
             crate::ty::Ty::Fn(Box::new(crate::ty::FnTy {

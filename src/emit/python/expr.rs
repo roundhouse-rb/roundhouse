@@ -196,7 +196,7 @@ pub(super) fn body_contains_yield(body: &Expr) -> bool {
             value.as_ref().is_some_and(body_contains_yield)
         }
         ExprNode::Splat { value } => body_contains_yield(value),
-        ExprNode::Super { args } => args
+        ExprNode::Super { args, .. } => args
             .as_ref()
             .is_some_and(|v| v.iter().any(body_contains_yield)),
         ExprNode::BoolOp { left, right, .. } => {
@@ -394,7 +394,7 @@ fn try_emit_raise_stmt(e: &Expr) -> Option<String> {
 fn try_string_builder_stmt(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
         IrHint::MutableStringLiteral => None, // emitted as the plain literal
-        IrHint::StrictLambdaBlock => None,
+        IrHint::StrictLambdaBlock | IrHint::TakesRowApart => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
                 return Some(format!("{} = []", super::shared::py_ident(name.as_str())));
@@ -1083,7 +1083,7 @@ pub(super) fn emit_expr(e: &Expr) -> String {
         // method's own args implicitly) can't be reconstructed here without
         // the param list, so it stays a degrade until a degrade-free target
         // needs it.
-        ExprNode::Super { args: Some(args) } => {
+        ExprNode::Super { args: Some(args), .. } => {
             let method = SUPER_METHOD
                 .with(|c| c.borrow().clone())
                 .unwrap_or_else(|| "__init__".to_string());
@@ -1622,6 +1622,9 @@ fn map_builtin_method(recv: &str, method: &str, ty: Option<&Ty>, args_s: &[Strin
         "push" if one_arg && is_array => format!("{recv}.append({})", args_s[0]),
         "upcase" if no_args && is_str => format!("{recv}.upper()"),
         "downcase" if no_args && is_str => format!("{recv}.lower()"),
+        "strip" if no_args && is_str => format!("{recv}.strip()"),
+        "lstrip" if no_args && is_str => format!("{recv}.lstrip()"),
+        "rstrip" if no_args && is_str => format!("{recv}.rstrip()"),
         "start_with?" if one_arg && is_str => format!("{recv}.startswith({})", args_s[0]),
         "end_with?" if one_arg && is_str => format!("{recv}.endswith({})", args_s[0]),
         // Ruby `String#tr(from, to)` — pad a shorter `to` with its last
@@ -1725,6 +1728,7 @@ fn emit_recv(r: &Expr) -> String {
         ExprNode::Send { recv: Some(_), method, args, .. } => {
             args.len() == 1 && is_py_binop(method.as_str())
         }
+        ExprNode::BoolOp { .. } | ExprNode::If { .. } => true,
         _ => false,
     };
     if wrap { format!("({s})") } else { s }

@@ -659,8 +659,9 @@ fn head_and_label_changes_replace_the_previous_pr_run_without_draft_churn() {
     assert_eq!(
         ci["concurrency"]["group"].as_str(),
         Some(
-            "validation-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}"
-        )
+            "validation-${{ inputs.spinel_baseline && 'roll-' || '' }}${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}"
+        ),
+        "a Spinel roll is a schedule run on main as Full validation is, and a pull request's dry run beside its own CI"
     );
     assert_eq!(
         ci["concurrency"]["cancel-in-progress"].as_str(),

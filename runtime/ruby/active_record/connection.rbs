@@ -37,7 +37,8 @@ module ActiveRecord
     @rows: Array[Hash[String, untyped]]
     @affected_rows: Integer
 
-    def initialize: (Array[Hash[String, untyped]] rows, ?Integer affected_rows) -> void
+    def initialize: (Array[Hash[String, untyped]] rows, ?Integer affected_rows, ?Array[String]? columns) -> void
+    def self.inserting: (Array[Hash[Symbol | String, untyped]] given, Array[String] columns) { (Hash[Symbol | String, untyped]) -> Hash[String, untyped]? } -> ActiveRecord::Result
     def affected_rows: () -> Integer
     def columns: () -> Array[String]
     def rows: () -> Array[Array[untyped]]
@@ -145,6 +146,7 @@ module ActiveRecord
     def attribute_in_database: (Symbol | String name) -> untyped
     def self.schema_column_types: () -> Hash[Symbol, Symbol]
     def self.schema_integer_query_limits: () -> Hash[Symbol, Integer]
+    def self._condition_model: (String _name) -> Base?
     def self.schema_uuid_query_columns: () -> Array[Symbol]
     def self.schema_json_coder_columns: () -> Array[Symbol]
     def self.type_for_attribute: (String | Symbol name) -> ActiveRecord::Type::Value
@@ -209,6 +211,12 @@ module ActiveRecord
     def _run_destroy_callbacks: () ?{ () -> untyped } -> untyped
     def _run_validation_callbacks: () ?{ () -> untyped } -> untyped
     def update_columns: (Hash[Symbol | String, untyped] attributes) -> bool
+    def mark_for_destruction: () -> bool
+    def marked_for_destruction?: () -> bool
+    def increment: (String | Symbol attribute, ?untyped by) -> Base
+    def decrement: (String | Symbol attribute, ?untyped by) -> Base
+    def increment!: (String | Symbol attribute, ?untyped by, ?touch: untyped) -> Base
+    def decrement!: (String | Symbol attribute, ?untyped by, ?touch: untyped) -> Base
     def delete: () -> Base
     def _as_json_only: (Array[Symbol] only) -> Hash[String, untyped]
     # Nil and uncastable request keys reject before the scalar adapter.
@@ -243,7 +251,7 @@ module ActiveRecord
     def self.third_to_last!: () -> Base
     def self.reselect: (*(String | Symbol) specs) -> Relation
     def self.annotate: (*String comments) -> Relation
-    def self.from: (String source) -> Relation
+    def self.from: (String | Relation source, ?(String | Symbol)? subquery_name) -> Relation
     def self.group: (*(String | Symbol) parts) -> Relation
     def self.having: (String condition, *untyped args) -> Relation
     def self.ids: () -> Array[Integer]
@@ -275,7 +283,11 @@ module ActiveRecord
     def self.without: (*untyped records) -> Relation
     def self.all: () -> Relation
     def self.unscoped: () ?{ () -> untyped } -> untyped
+    NO_DEFAULT_SCOPE_WHERE: Hash[Symbol, untyped]
     def self._default_scope_where: () -> Hash[Symbol, untyped]
+    def self._default_scoped?: () -> bool
+    def self._apply_default_scopes: (Relation relation) -> Relation
+    def self._default_scope_join_sql: () -> String
     def self._read_through_relation?: () -> bool
     def self._find_in_scope: (Integer | Float | String | nil id) -> Base?
     def self.count: () -> Integer
@@ -306,6 +318,7 @@ module ActiveRecord
     def self.decode_plucked: (String | Symbol column, untyped value) -> untyped
     def self.encode_written: (String | Symbol column, untyped value) -> untyped
     def self._written_sql: (String | Symbol column, untyped value) -> String
+    def self._written_text_sql: (Symbol column, String text) -> String
     def save: () -> bool
     def error_full_messages_for: (String attribute) -> Array[String]
     def valid?: () -> bool
@@ -318,6 +331,7 @@ module ActiveRecord
     def touch_written: () -> bool
     def _note_touched: () -> nil
     @__touch_owner: Base?
+    @__marked_for_destruction: bool?
     def _adopt_touch_owner: (Base owner) -> nil
     def _touch_owner: () -> nil
     def touch_later: () -> bool

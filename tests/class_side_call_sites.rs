@@ -8,6 +8,10 @@ use roundhouse::ingest::ingest_app_from_tree;
 use roundhouse::ty::{FnTy, Ty};
 
 fn params_of(files: &[(&str, &str)], class: &str, method: &str) -> Vec<Ty> {
+    params_of_side(files, class, method, roundhouse::dialect::MethodReceiver::Instance)
+}
+
+fn params_of_side(files: &[(&str, &str)], class: &str, method: &str, side: roundhouse::dialect::MethodReceiver) -> Vec<Ty> {
     let mut tree: HashMap<PathBuf, Vec<u8>> =
         files.iter().map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec())).collect();
     tree.insert(PathBuf::from("db/schema.rb"), b"ActiveRecord::Schema.define do\nend\n".to_vec());
@@ -17,7 +21,7 @@ fn params_of(files: &[(&str, &str)], class: &str, method: &str) -> Vec<Ty> {
     let def = owner
         .methods
         .iter()
-        .find(|m| m.name.as_str() == method && m.receiver == roundhouse::dialect::MethodReceiver::Instance)
+        .find(|m| m.name.as_str() == method && m.receiver == side)
         .expect("method");
     let Some(Ty::Fn(fn_ty)) = &def.signature else { panic!("typed: {:?}", def.signature) };
     fn_ty.params.iter().map(|p| (*p.ty).clone()).collect()
@@ -82,13 +86,16 @@ fn a_mailer_class_side_call_still_types_the_instance_method() {
 /// An `extend self` module is called on itself; that is its methods' evidence.
 #[test]
 fn an_extend_self_module_call_still_types_the_method() {
-    let params = params_of(
+    // The def above `extend self` is both an instance method (an includer keeps it) and a singleton method; the call
+    // on the module is evidence for the singleton one.
+    let params = params_of_side(
         &[
             ("app/lib/global_path.rb", "module GlobalPath\n  def cdn_path(p)\n    p\n  end\n\n  extend self\nend\n"),
             ("app/services/linker.rb", "class Linker\n  def run\n    GlobalPath.cdn_path(\"/a\")\n  end\nend\n"),
         ],
         "GlobalPath",
         "cdn_path",
+        roundhouse::dialect::MethodReceiver::Class,
     );
     assert_eq!(params, vec![Ty::Str]);
 }

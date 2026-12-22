@@ -104,7 +104,7 @@ fn has_many_autosave_validates_and_saves_loaded_children_on_ruby() {
 
 // Association options that change what Rails does and that aren't
 // modelled are reported, not dropped silently: `index_errors:` (Rails
-// prefixes "Comments[1] body …") and `counter_cache:` here.
+// prefixes "Comments[1] body …") and `ensuring_owner_was:` here.
 #[test]
 fn an_ignored_association_option_is_reported() {
     let root = scratch::dir("roundhouse-ignored-assoc-option");
@@ -116,7 +116,7 @@ fn an_ignored_association_option_is_reported() {
         std::fs::write(source.join(path), text).unwrap();
     };
     edit("app/models/article.rb", "  has_many :comments, dependent: :destroy\n", "  has_many :comments, dependent: :destroy, index_errors: true\n");
-    edit("app/models/comment.rb", "  belongs_to :article\n", "  belongs_to :article, counter_cache: true\n");
+    edit("app/models/comment.rb", "  belongs_to :article\n", "  belongs_to :article, ensuring_owner_was: :keep\n");
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_roundhouse"))
         .args(["--target", "ruby", "--allow-unsupported", "-o"])
         .arg(root.join("out"))
@@ -128,7 +128,7 @@ fn an_ignored_association_option_is_reported() {
     let reported: Vec<&str> = stderr.lines().filter(|l| l.contains("association option is not modelled")).collect();
     assert_eq!(reported.len(), 2, "{stderr}");
     assert!(reported.iter().any(|l| l.contains("has_many :comments, index_errors:")), "{reported:?}");
-    assert!(reported.iter().any(|l| l.contains("belongs_to :article, counter_cache:")), "{reported:?}");
+    assert!(reported.iter().any(|l| l.contains("belongs_to :article, ensuring_owner_was:")), "{reported:?}");
 }
 
 // A loaded child that nested attributes also stage (oracle

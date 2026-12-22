@@ -280,4 +280,143 @@ module Concurrent
       true
     end
   end
+
+  # Counting semaphore: `try_acquire(permits, timeout)` acquires `permits`
+  # slots if available before `timeout` seconds elapse; `release(permits)`
+  # returns them.
+  class Semaphore
+    def initialize(count)
+      @permits = count.to_i
+      @lock = Mutex.new
+      @cv = ConditionVariable.new
+    end
+
+    def available_permits
+      n = 0
+      @lock.synchronize { n = @permits }
+      n
+    end
+
+    def acquire(permits = 1)
+      need = permits.to_i
+      @lock.synchronize do
+        while @permits < need
+          @cv.wait(@lock)
+        end
+        @permits -= need
+      end
+      nil
+    end
+
+    def try_acquire(permits = 1, timeout = nil)
+      need = permits.to_i
+      deadline = timeout.nil? ? nil : Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout.to_f
+      @lock.synchronize do
+        loop do
+          if @permits >= need
+            @permits -= need
+            return true
+          end
+          return false if deadline.nil?
+          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          return false if remaining <= 0
+          @cv.wait(@lock, remaining)
+        end
+      end
+    end
+
+    def release(permits = 1)
+      n = permits.to_i
+      @lock.synchronize do
+        @permits += n
+        @cv.broadcast
+      end
+      nil
+    end
+  end
+
+  # Write-once synchronization cell: callers block in `wait` / `value!` until
+  # the producer calls `set(value)` or `fail(error)`.
+  class IVar
+    def initialize
+      @lock = Mutex.new
+      @cv = ConditionVariable.new
+      @state = :pending
+      @value = nil
+      @reason = nil
+    end
+
+    def complete?
+      done = false
+      @lock.synchronize { done = @state != :pending }
+      done
+    end
+
+    def fulfilled?
+      ok = false
+      @lock.synchronize { ok = @state == :fulfilled }
+      ok
+    end
+
+    def rejected?
+      bad = false
+      @lock.synchronize { bad = @state == :rejected }
+      bad
+    end
+
+    def set(value)
+      @lock.synchronize do
+        return false unless @state == :pending
+        @value = value
+        @state = :fulfilled
+        @cv.broadcast
+      end
+      self
+    end
+
+    def fail(reason = StandardError.new)
+      @lock.synchronize do
+        return false unless @state == :pending
+        @reason = reason
+        @state = :rejected
+        @cv.broadcast
+      end
+      self
+    end
+
+    def wait(timeout = nil)
+      deadline = timeout.nil? ? nil : Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout.to_f
+      @lock.synchronize do
+        while @state == :pending
+          if deadline.nil?
+            @cv.wait(@lock)
+          else
+            remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            break if remaining <= 0
+            @cv.wait(@lock, remaining)
+          end
+        end
+      end
+      self
+    end
+
+    def value(timeout = nil)
+      wait(timeout)
+      @lock.synchronize { @state == :fulfilled ? @value : nil }
+    end
+
+    def value!(timeout = nil)
+      wait(timeout)
+      state = nil
+      val = nil
+      err = nil
+      @lock.synchronize do
+        state = @state
+        val = @value
+        err = @reason
+      end
+      raise err if state == :rejected && !err.nil?
+      val
+    end
+  end
 end

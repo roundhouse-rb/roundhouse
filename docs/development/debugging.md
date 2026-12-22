@@ -53,6 +53,44 @@ It has no `--help`; its source lists supported targets and TypeScript profiles.
 It replaces the output directory, so use a disposable path. For normal
 application assembly, including Ruby/Spinel, use `bin/rh transpile <target>`.
 
+## Find calls the emitted Ruby cannot answer
+
+A lowering that covers only part of a construct can leave a call behind that
+nothing in the emitted tree defines, or write one whose method takes other
+arguments. `check` stays clean, and the program raises `NoMethodError` or
+`ArgumentError` when it gets there. `--audit` reads the emitted Ruby back and
+lists those calls, without a test that reaches them:
+
+```sh
+cargo run --release --bin roundhouse -- --target ruby --audit path/to/app -o /tmp/out
+```
+
+```
+roundhouse: audit: app/views/topics/show.html.erb:5:7: warning[send_dispatch_failed]: `Views::Topics.tag` is called, but the emitted Ruby defines no such method (app/views/topics/show.rb:12)
+roundhouse: audit: app/controllers/posts_controller.rb:14:26: warning[send_dispatch_failed]: `RouteHelpers.topic_path` is given 1 argument, but the emitted `topic_path` takes 2 (app/controllers/posts_controller.rb:25)
+roundhouse: audit: 2 call(s) in the app's code look unanswered by the emitted Ruby
+```
+
+The first position is the app's source; the one at the end of a line, when
+there is one, is the emitted file. Add `--survey --allow-unsupported` for an
+app that does not transpile cleanly yet. One run lists every finding, so fix
+them in a batch before the next compiler build, and run the audit again
+before a slower `emit_and_run` test.
+
+- It works on `ruby`, `jruby` and `spinel`. A gap in a shared lowering shows
+  in the Ruby output too, so use `--target ruby` while working on another target.
+- The audit runs nothing, but a `spinel` transpile may, with or without it: it
+  boots the app's emitted Ruby when a gem changes the app's classes as it loads.
+  `ROUNDHOUSE_OBSERVE_SHAPES=0` prevents that.
+- Without the flag, those targets print only the count. A missing method on
+  one of the app's models is an error either way.
+- `--audit` lists the app's own code. `ROUNDHOUSE_AUDIT=1` lists findings in
+  compiled gem source as well.
+- A finding is a lead, not a verdict: a method may be defined as the program
+  runs, or the call may sit in a method nothing calls (a partial that yields is
+  written into the views that render it). [What the audit cannot see](../pipeline/verification.md#ingest-typing-and-execution)
+  also means that an empty list does not prove the program runs.
+
 ## Compare running output or measure phases
 
 `bin/rh compare <target>` drives Rails and the emitted server together.

@@ -222,6 +222,7 @@ fn synthesize_module_lc(
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -507,6 +508,7 @@ fn collect_imports_for_function(
         include_spans: Vec::new(),
         include_statements: Vec::new(),
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         methods: vec![crate::dialect::MethodDef {
             visibility: crate::dialect::MethodVisibility::Public,
             unsupported_formals: func.unsupported_formals,
@@ -1623,7 +1625,7 @@ fn collect_class_refs(e: &Expr, out: &mut BTreeSet<String>) {
             collect_class_refs(fallback, out);
         }
         ExprNode::Return { value } => collect_class_refs(value, out),
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, .. } => {
             if let Some(args) = args {
                 for a in args {
                     collect_class_refs(a, out);
@@ -1905,8 +1907,9 @@ fn rewrite_free(e: &Expr) -> Expr {
             end: end.as_ref().map(rewrite_free),
             exclusive: *exclusive,
         },
-        ExprNode::Super { args } => ExprNode::Super {
+        ExprNode::Super { args, block } => ExprNode::Super {
             args: args.as_ref().map(|v| v.iter().map(rewrite_free).collect()),
+            block: block.as_ref().map(rewrite_free),
         },
         ExprNode::Cast { value, target_ty } => ExprNode::Cast {
             value: rewrite_free(value),
@@ -2002,12 +2005,15 @@ fn rewrite(e: &Expr, super_method: Option<&str>) -> Expr {
             block: block.as_ref().map(|b| rewrite(b, super_method)),
             parenthesized: *parenthesized,
         },
-        ExprNode::Super { args } => match super_method {
+        ExprNode::Super { args, block } => match super_method {
             None => {
                 let rewritten_args: Option<Vec<Expr>> = args
                     .as_ref()
                     .map(|v| v.iter().map(|a| rewrite(a, None)).collect());
-                ExprNode::Super { args: rewritten_args }
+                ExprNode::Super {
+                    args: rewritten_args,
+                    block: block.as_ref().map(|b| rewrite(b, None)),
+                }
             }
             Some(super_method) => {
                 let super_recv = Expr::new(

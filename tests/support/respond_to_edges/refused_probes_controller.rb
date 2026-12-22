@@ -28,15 +28,6 @@ class RefusedProbesController < ApplicationController
     @who = "force_plain"
   end
 
-  # a conditional arm registration
-  def cond_arm
-    @who = "cond_arm"
-    respond_to do |format|
-      format.html { render html: "h" }
-      format.json { render json: { a: 1 } } if params[:j]
-    end
-  end
-
   # an arm that assigns to the block parameter
   def assign_param
     @who = "assign_param"

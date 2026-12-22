@@ -36,6 +36,7 @@ pub(super) fn push_validate_method(
     // The strict targets' uniqueness probes (`adapter_emit::uniqueness`),
     // added beside `validate`, which calls them.
     let mut probes: Vec<MethodDef> = Vec::new();
+    let mut uniqueness_cond_idx: usize = 0;
     let store_attrs: crate::det::HashSet<Symbol> = crate::lower::typed_store::typed_store_decls(&model.body)
         .into_iter()
         .flat_map(|(_, attrs)| attrs.into_iter().map(|a| a.name))
@@ -82,6 +83,12 @@ pub(super) fn push_validate_method(
                 let is_collection = model.associations().any(|a| {
                     matches!(a, Association::HasMany { name, .. } if name == &v.attribute)
                 });
+                // Not the `@attr` slot a column has: a typed_store attribute lives in its store column, behind the reader Rails validates through.
+                // A defaulted `attribute` holds nil in `@attr` until its reader applies the default.
+                // Nor for an attribute no column holds (Devise's `password`): Rails validates what its reader answers.
+                let virtual_attr = attr_ty.is_none() && !is_assoc && attachment.is_none() && !is_collection && !own_ivar_accessor(model, &v.attribute);
+                // Nor where the model writes its own reader over the column's or the accessor's: Rails validates what that answers.
+                let through_reader = store_attrs.contains(&v.attribute) || defaulted_attrs.contains(&v.attribute) || encrypted_attrs.contains(&v.attribute) || virtual_attr || own_reader;
                 for rule in &v.rules {
                     // The enum's own `validate: true` check lists the stored values, which is what the slot holds. A reader the
                     // model writes answers the label, as Rails' enum reader does, and Rails validates through it.
@@ -94,6 +101,17 @@ pub(super) fn push_validate_method(
                                 values: mapping.iter().map(|(label, _)| Literal::Str { value: label.clone() }).collect(),
                                 range: None,
                             };
+                            &labels
+                        }
+                        // A list the model wrote names labels, which Rails' reader answers; the slot holds what they store.
+                        (ValidationRule::Inclusion { values, range: None }, Some(mapping))
+                            if !through_reader && !(span.is_synthetic() && model.enum_validated.contains(&v.attribute)) =>
+                        {
+                            labels = ValidationRule::Inclusion { values: stored_for_labels(values, mapping), range: None };
+                            &labels
+                        }
+                        (ValidationRule::Exclusion { values, range: None }, Some(mapping)) if !through_reader => {
+                            labels = ValidationRule::Exclusion { values: stored_for_labels(values, mapping), range: None };
                             &labels
                         }
                         _ => rule,
@@ -149,16 +167,25 @@ pub(super) fn push_validate_method(
                             // `lower::validations::acceptance_gaps_for_target`.
                             super::RuntimeRelation::Absent => Vec::new(),
                         }
-                    } else if let ValidationRule::Uniqueness { scope, case_sensitive, allow_nil, allow_blank } = rule {
+                    } else if let ValidationRule::Uniqueness { scope, case_sensitive, allow_nil, allow_blank, conditions } = rule {
                         match runtime_relation {
-                            super::RuntimeRelation::Present => vec![inline_uniqueness_check(
-                                msgs, model, primary_key, &v.attribute, scope, *case_sensitive, *allow_nil, *allow_blank,
-                            )],
+                            super::RuntimeRelation::Present => {
+                                if conditions.is_some() {
+                                    uniqueness_cond_idx += 1;
+                                }
+                                vec![inline_uniqueness_check(
+                                    msgs, model, primary_key, &v.attribute, scope, *case_sensitive, *allow_nil, *allow_blank, conditions.as_ref(), uniqueness_cond_idx,
+                                )]
+                            }
                             super::RuntimeRelation::Absent => {
-                                match table.and_then(|table| {
-                                    crate::lower::validations::strict_uniqueness_columns(model, table, &v.attribute, scope)
-                                        .map(|columns| (table, columns))
-                                }) {
+                                match if conditions.is_some() {
+                                    None
+                                } else {
+                                    table.and_then(|table| {
+                                        crate::lower::validations::strict_uniqueness_columns(model, table, &v.attribute, scope)
+                                            .map(|columns| (table, columns))
+                                    })
+                                } {
                                     Some((table, (column, scoped))) => {
                                         let name = super::adapter_emit::uniqueness::probe_name(&v.attribute, probes.len());
                                         probes.push(super::adapter_emit::uniqueness::synth_uniqueness_probe(
@@ -179,12 +206,7 @@ pub(super) fn push_validate_method(
                     } else {
                         validation_rule_to_calls(msgs, &v.attribute, rule, attr_ty, runtime_relation)
                     };
-                    // Not the `@attr` slot a column has: a typed_store attribute lives in its store column, behind the reader Rails validates through.
-                    // A defaulted `attribute` holds nil in `@attr` until its reader applies the default.
-                    // Nor for an attribute no column holds (Devise's `password`): Rails validates what its reader answers.
-                    let virtual_attr = attr_ty.is_none() && !is_assoc && attachment.is_none() && !is_collection && !own_ivar_accessor(model, &v.attribute);
-                    // Nor where the model writes its own reader over the column's or the accessor's: Rails validates what that answers.
-                    if store_attrs.contains(&v.attribute) || defaulted_attrs.contains(&v.attribute) || encrypted_attrs.contains(&v.attribute) || virtual_attr || own_reader {
+                    if through_reader {
                         for check in &mut produced {
                             read_through_reader(check, &v.attribute);
                         }
@@ -283,6 +305,10 @@ pub(super) fn push_validate_method(
                     // and one marked for destruction fails.
                     if super::model_defines_instance_method(model, &Symbol::from(format!("__nested_{}_marked", name.as_str()))) {
                         check = skip_when_nested_pending(check, name);
+                    } else if let marked = Symbol::from(format!("__autosave_{}_marked", name.as_str()))
+                        && super::model_defines_instance_method(model, &marked)
+                    {
+                        check = fail_when_marked(check, marked);
                     }
                     check.inherit_span(span);
                     stmts.push(check);
@@ -439,11 +465,13 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
     let defines_initialize = model.body.iter().any(|item| matches!(
         item,
         crate::dialect::ModelBodyItem::Method { method, .. }
-            if method.name.as_str() == "initialize"
-    )) || methods.iter().any(|m| m.name.as_str() == "initialize");
-    if defines_initialize {
-        return;
-    }
+            if method.receiver == MethodReceiver::Instance && method.name.as_str() == "initialize"
+    )) || methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize");
+    let defines_assign_attributes = model.body.iter().any(|item| matches!(
+        item,
+        crate::dialect::ModelBodyItem::Method { method, .. }
+            if method.receiver == MethodReceiver::Instance && method.name.as_str() == "assign_attributes"
+    )) || methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "assign_attributes");
     let mut names = super::markers::declared_attr_names(model);
     // `attribute :name, :type` (ActiveModel::Attributes) names, assigned
     // through their casting writers.
@@ -454,23 +482,90 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
             names.push(name.clone());
         }
     }
-    if names.is_empty() {
-        return;
+    if !defines_initialize && !names.is_empty() {
+        // ONE definition of what the module's constructor is — the
+        // library-class twin (`lower::active_model_model`) covers the
+        // classes ingest cannot classify as tableless models (campfire's
+        // `ActionText::Attachment::OpengraphEmbed`, which lives in `lib/`),
+        // and the two must not drift into two constructors.
+        let defaulted: Vec<Symbol> =
+            super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
+        methods.push(crate::lower::active_model_model::attributes_initialize(
+            &model.name,
+            model.span,
+            &names,
+            &attribute_api,
+            &defaulted,
+        ));
     }
-    // ONE definition of what the module's constructor is — the
-    // library-class twin (`lower::active_model_model`) covers the
-    // classes ingest cannot classify as tableless models (campfire's
-    // `ActionText::Attachment::OpengraphEmbed`, which lives in `lib/`),
-    // and the two must not drift into two constructors.
-    let defaulted: Vec<Symbol> =
-        super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
-    methods.push(crate::lower::active_model_model::attributes_initialize(
-        &model.name,
-        model.span,
-        &names,
-        &attribute_api,
-        &defaulted,
-    ));
+    // `ActiveModel::AttributeAssignment#assign_attributes`: synthesize even
+    // when the class defines its own `initialize`, collecting only public
+    // writers (`attr_accessor`, `attr_writer`, `attribute`, and public 1-arg
+    // `def foo=`) — never `attr_reader`-only attributes or private setters.
+    if !defines_assign_attributes {
+        // Track effective (final) visibility per `foo=` setter: a later public
+        // definition overrides an earlier private one, and vice versa.
+        let mut effective_vis: crate::det::HashMap<Symbol, crate::dialect::MethodVisibility> =
+            crate::det::HashMap::default();
+        for m in methods.iter() {
+            if m.receiver == MethodReceiver::Instance
+                && let Some(stem) = m.name.as_str().strip_suffix('=')
+            {
+                effective_vis.insert(Symbol::from(stem), m.visibility);
+            }
+        }
+        for item in &model.body {
+            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+                && method.receiver == MethodReceiver::Instance
+                && let Some(stem) = method.name.as_str().strip_suffix('=')
+            {
+                effective_vis.insert(Symbol::from(stem), method.visibility);
+            }
+        }
+        let is_public_writer = |sym: &Symbol| -> bool {
+            effective_vis
+                .get(sym)
+                .is_none_or(|vis| *vis == crate::dialect::MethodVisibility::Public)
+        };
+        let mut assignable: Vec<Symbol> = Vec::new();
+        for name in super::markers::attr_declared(model, false) {
+            if is_public_writer(&name) && !assignable.contains(&name) {
+                assignable.push(name);
+            }
+        }
+        for name in &attribute_api {
+            if is_public_writer(name) && !assignable.contains(name) {
+                assignable.push(name.clone());
+            }
+        }
+        for item in &model.body {
+            let crate::dialect::ModelBodyItem::Method { method, .. } = item else { continue };
+            if method.receiver != MethodReceiver::Instance
+                || method.visibility != crate::dialect::MethodVisibility::Public
+                || method.params.len() != 1
+            {
+                continue;
+            }
+            let Some(stem) = method.name.as_str().strip_suffix('=') else { continue };
+            let mut chars = stem.chars();
+            if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            let sym = Symbol::from(stem);
+            if is_public_writer(&sym) && !assignable.contains(&sym) {
+                assignable.push(sym);
+            }
+        }
+        if !assignable.is_empty() || model.parent.is_none() {
+            methods.push(crate::lower::active_model_model::attributes_assign_attributes(
+                &model.name,
+                model.span,
+                &assignable,
+            ));
+        }
+    }
 }
 
 /// Bare `include ActiveModel::<leaf>` in the class body for any of `modules`.
@@ -827,12 +922,13 @@ fn validation_rule_to_calls(
             attr_ty,
             *allow_nil,
         ),
-        ValidationRule::Format { pattern, flags, allow_nil, allow_blank } => skip_nil_or_blank(
+        ValidationRule::Format { pattern, flags, without, allow_nil, allow_blank } => skip_nil_or_blank(
             vec![inline_format_check(
                 msgs,
                 attr,
                 pattern,
                 flags,
+                *without,
                 attr_ty,
                 *allow_nil == Some(true) || *allow_blank == Some(true),
                 runtime_relation,
@@ -843,8 +939,8 @@ fn validation_rule_to_calls(
             *allow_blank,
             runtime_relation,
         ),
-        ValidationRule::Numericality { only_integer, gt, lt, gte, lte, allow_nil, allow_blank, in_range } => skip_nil_or_blank(
-            inline_numericality_check(msgs, attr, *only_integer, *gt, *lt, *gte, *lte, in_range.as_ref()),
+        ValidationRule::Numericality { only_integer, gt, lt, gte, lte, eq, other_than, allow_nil, allow_blank, in_range } => skip_nil_or_blank(
+            inline_numericality_check(msgs, attr, *only_integer, *gt, *lt, *gte, *lte, *eq, *other_than, in_range.as_ref()),
             attr,
             attr_ty,
             *allow_nil,
@@ -989,6 +1085,8 @@ fn inline_uniqueness_check(
     case_sensitive: bool,
     allow_nil: bool,
     allow_blank: bool,
+    conditions: Option<&crate::dialect::UniquenessConditions>,
+    cond_idx: usize,
 ) -> Expr {
     let sym = |name: &str| {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } })
@@ -1072,14 +1170,14 @@ fn inline_uniqueness_check(
             relation = send(relation, "where", vec![hash(column.as_str(), ivar(&column))]);
         }
     }
-    let mut taken = send(relation, "exists?", vec![]);
     let not = |e: Expr| {
         Expr::new(
             Span::synthetic(),
             ExprNode::Send { recv: Some(e), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false },
         )
     };
-    if allow_blank {
+    let push_err = errors_push(attr.as_str(), msgs.error(attr.as_str(), "taken", &Default::default()));
+    let skip_guard = if allow_blank {
         // `blank?` spelled out (`nil?` or empty once stripped): the Spinel
         // runtime's String has no ActiveSupport `blank?`.
         let blank = bool_op(
@@ -1087,12 +1185,538 @@ fn inline_uniqueness_check(
             send(value.clone(), "nil?", vec![]),
             send(send(send(value.clone(), "to_s", vec![]), "strip", vec![]), "empty?", vec![]),
         );
-        taken = bool_op(BoolOpKind::And, not(blank), taken);
+        Some(not(blank))
     } else if allow_nil {
-        taken = bool_op(BoolOpKind::And, not(send(value.clone(), "nil?", vec![])), taken);
+        Some(not(send(value.clone(), "nil?", vec![])))
+    } else {
+        None
+    };
+    if let Some(cond) = conditions {
+        let rel_name = Symbol::from(format!("__uniqueness_rel_{cond_idx}"));
+        let rel_var = Expr::new(
+            Span::synthetic(),
+            ExprNode::Var { id: crate::ident::VarId(0), name: rel_name.clone() },
+        );
+        let assign_rel = |rhs: Expr| {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: rel_name.clone() },
+                    value: rhs,
+                },
+            )
+        };
+        let mut stmts = vec![assign_rel(relation)];
+        let renames = collect_uniqueness_condition_renames(&cond.body, cond.param.as_ref(), cond_idx);
+        if let Some(param) = cond.param.as_ref() {
+            let local = renames
+                .get(param)
+                .cloned()
+                .unwrap_or_else(|| Symbol::from(format!("__uniqueness_{cond_idx}_{}", param.as_str())));
+            stmts.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: local },
+                    value: Expr::new(Span::synthetic(), ExprNode::SelfRef),
+                },
+            ));
+        }
+        let scoped = rewrite_uniqueness_conditions(&cond.body, &renames, &rel_name);
+        if let ExprNode::Seq { mut exprs } = *scoped.node {
+            if let Some(last) = exprs.pop() {
+                stmts.extend(exprs);
+                stmts.push(assign_rel(last));
+            }
+        } else {
+            stmts.push(assign_rel(scoped));
+        }
+        stmts.push(if_with_nil_else(send(rel_var, "exists?", vec![]), push_err));
+        let check = seq(stmts);
+        return match skip_guard {
+            Some(guard) => if_with_nil_else(guard, check),
+            None => check,
+        };
     }
-    let push_err = errors_push(attr.as_str(), msgs.error(attr.as_str(), "taken", &Default::default()));
+    let mut taken = send(relation, "exists?", vec![]);
+    if let Some(guard) = skip_guard {
+        taken = bool_op(BoolOpKind::And, guard, taken);
+    }
     if_with_nil_else(taken, push_err)
+}
+
+/// Collect every local variable bound at the condition lambda's own lexical
+/// scope (the optional parameter plus any local bound by assignment, rescue,
+/// or pattern match outside shadowing nested lambdas) and assign each a fresh
+/// per-condition name so multiple uniqueness conditions in the same `validate`
+/// method never share local state.
+fn collect_uniqueness_condition_renames(
+    body: &Expr,
+    param: Option<&Symbol>,
+    cond_idx: usize,
+) -> crate::det::HashMap<Symbol, Symbol> {
+    use crate::det::{HashMap, HashSet};
+    use crate::expr::{HashRest, LValue, MatchPattern, Pattern};
+
+    fn record(name: &Symbol, shadowed: &HashSet<Symbol>, out: &mut HashSet<Symbol>) {
+        if !shadowed.contains(name) {
+            out.insert(name.clone());
+        }
+    }
+    fn collect_lvalue(lv: &LValue, shadowed: &HashSet<Symbol>, out: &mut HashSet<Symbol>) {
+        match lv {
+            LValue::Var { name, .. } => record(name, shadowed, out),
+            LValue::Attr { recv, .. } => collect_expr(recv, shadowed, out),
+            LValue::Index { recv, index } => {
+                collect_expr(recv, shadowed, out);
+                collect_expr(index, shadowed, out);
+            }
+            LValue::Ivar { .. } | LValue::Const { .. } => {}
+        }
+    }
+    fn collect_pattern(pat: &Pattern, shadowed: &HashSet<Symbol>, out: &mut HashSet<Symbol>) {
+        match pat {
+            Pattern::Wildcard | Pattern::Lit { .. } => {}
+            Pattern::Bind { name } => record(name, shadowed, out),
+            Pattern::Array { elems, rest } => {
+                for p in elems {
+                    collect_pattern(p, shadowed, out);
+                }
+                if let Some(r) = rest {
+                    record(r, shadowed, out);
+                }
+            }
+            Pattern::Record { fields, .. } => {
+                for (_, p) in fields {
+                    collect_pattern(p, shadowed, out);
+                }
+            }
+            Pattern::Expr { expr } => collect_expr(expr, shadowed, out),
+        }
+    }
+    fn collect_match_pattern(pat: &MatchPattern, shadowed: &HashSet<Symbol>, out: &mut HashSet<Symbol>) {
+        match pat {
+            MatchPattern::Nil => {}
+            MatchPattern::Value { expr } => collect_expr(expr, shadowed, out),
+            MatchPattern::Bind { name } => record(name, shadowed, out),
+            MatchPattern::Capture { pattern, name } => {
+                collect_match_pattern(pattern, shadowed, out);
+                record(name, shadowed, out);
+            }
+            MatchPattern::Alt { alternatives } => {
+                for a in alternatives {
+                    collect_match_pattern(a, shadowed, out);
+                }
+            }
+            MatchPattern::Array { constant, pre, rest, post } => {
+                if let Some(c) = constant {
+                    collect_expr(c, shadowed, out);
+                }
+                for p in pre.iter().chain(post.iter()) {
+                    collect_match_pattern(p, shadowed, out);
+                }
+                if let Some(Some(r)) = rest {
+                    record(r, shadowed, out);
+                }
+            }
+            MatchPattern::Find { constant, pre_rest, middle, post_rest } => {
+                if let Some(c) = constant {
+                    collect_expr(c, shadowed, out);
+                }
+                if let Some(r) = pre_rest {
+                    record(r, shadowed, out);
+                }
+                for p in middle {
+                    collect_match_pattern(p, shadowed, out);
+                }
+                if let Some(r) = post_rest {
+                    record(r, shadowed, out);
+                }
+            }
+            MatchPattern::Hash { constant, pairs, rest } => {
+                if let Some(c) = constant {
+                    collect_expr(c, shadowed, out);
+                }
+                for (key, val) in pairs {
+                    match val {
+                        Some(p) => collect_match_pattern(p, shadowed, out),
+                        None => record(key, shadowed, out),
+                    }
+                }
+                if let Some(HashRest::Collect { name }) = rest {
+                    record(name, shadowed, out);
+                }
+            }
+        }
+    }
+    fn collect_expr(e: &Expr, shadowed: &HashSet<Symbol>, out: &mut HashSet<Symbol>) {
+        match &*e.node {
+            ExprNode::Assign { target, value } | ExprNode::OpAssign { target, value, .. } => {
+                collect_lvalue(target, shadowed, out);
+                collect_expr(value, shadowed, out);
+            }
+            ExprNode::MultiAssign { targets, value } => {
+                for t in targets {
+                    collect_lvalue(t, shadowed, out);
+                }
+                collect_expr(value, shadowed, out);
+            }
+            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+                collect_expr(body, shadowed, out);
+                for rc in rescues {
+                    for c in &rc.classes {
+                        collect_expr(c, shadowed, out);
+                    }
+                    if let Some(b) = &rc.binding {
+                        record(b, shadowed, out);
+                    }
+                    collect_expr(&rc.body, shadowed, out);
+                }
+                if let Some(eb) = else_branch {
+                    collect_expr(eb, shadowed, out);
+                }
+                if let Some(en) = ensure {
+                    collect_expr(en, shadowed, out);
+                }
+            }
+            ExprNode::Case { scrutinee, arms } => {
+                collect_expr(scrutinee, shadowed, out);
+                for arm in arms {
+                    collect_pattern(&arm.pattern, shadowed, out);
+                    if let Some(g) = &arm.guard {
+                        collect_expr(g, shadowed, out);
+                    }
+                    collect_expr(&arm.body, shadowed, out);
+                }
+            }
+            ExprNode::CaseMatch { scrutinee, arms, else_body } => {
+                collect_expr(scrutinee, shadowed, out);
+                for arm in arms {
+                    collect_match_pattern(&arm.pattern, shadowed, out);
+                    if let Some((_, g)) = &arm.guard {
+                        collect_expr(g, shadowed, out);
+                    }
+                    collect_expr(&arm.body, shadowed, out);
+                }
+                if let Some(eb) = else_body {
+                    collect_expr(eb, shadowed, out);
+                }
+            }
+            ExprNode::MatchPredicate { value, pattern }
+            | ExprNode::MatchRequired { value, pattern } => {
+                collect_expr(value, shadowed, out);
+                collect_match_pattern(pattern, shadowed, out);
+            }
+            ExprNode::Defined { operand } => {
+                collect_expr(operand, shadowed, out);
+            }
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
+                let mut inner_shadowed = shadowed.clone();
+                for p in params {
+                    inner_shadowed.insert(p.clone());
+                }
+                if let Some(r) = rest_param {
+                    inner_shadowed.insert(r.clone());
+                }
+                for ep in extra_params {
+                    if let Some(d) = &ep.default {
+                        collect_expr(d, &inner_shadowed, out);
+                    }
+                    inner_shadowed.insert(ep.name.clone());
+                }
+                if let Some(bp) = block_param {
+                    inner_shadowed.insert(bp.clone());
+                }
+                for bl in block_locals {
+                    inner_shadowed.insert(bl.clone());
+                }
+                collect_expr(body, &inner_shadowed, out);
+            }
+            _ => {
+                e.node.for_each_child(&mut |c| collect_expr(c, shadowed, out));
+            }
+        }
+    }
+
+    let mut locals = HashSet::default();
+    if let Some(p) = param {
+        locals.insert(p.clone());
+    }
+    collect_expr(body, &HashSet::default(), &mut locals);
+    let mut renames = HashMap::default();
+    for name in locals {
+        let renamed = Symbol::from(format!("__uniqueness_{cond_idx}_{}", name.as_str()));
+        renames.insert(name, renamed);
+    }
+    renames
+}
+
+/// Rewrite the body of `uniqueness: { conditions: -> { … } }` / `->(record) { … }`
+/// so implicit-self calls and `self` run on `rel_var` (the uniqueness
+/// `ActiveRecord::Relation`) while condition-local variables (including the
+/// optional parameter) are renamed to fresh per-condition locals so multiple
+/// conditions in `validate` never share local state, and self-rebinding blocks
+/// (`instance_exec`, `instance_eval`, `class_eval`, `module_eval`, etc.)
+/// preserve their nested receiver.
+fn rewrite_uniqueness_conditions(
+    body: &Expr,
+    renames: &crate::det::HashMap<Symbol, Symbol>,
+    rel_var: &Symbol,
+) -> Expr {
+    use crate::det::HashMap;
+    use crate::expr::{HashRest, LValue, MatchPattern, Pattern};
+
+    const KERNEL_HELPERS: &[&str] = &[
+        "Array", "Complex", "Float", "Hash", "Integer", "Rational", "String",
+        "format", "sprintf", "raise", "fail", "puts", "p", "print", "warn",
+        "lambda", "proc", "rand", "sleep", "defined?",
+    ];
+    const SELF_REBINDING_METHODS: &[&str] = &[
+        "instance_eval",
+        "instance_exec",
+        "class_eval",
+        "class_exec",
+        "module_eval",
+        "module_exec",
+        "define_method",
+        "define_singleton_method",
+    ];
+    fn rename_sym(name: &mut Symbol, renames: &HashMap<Symbol, Symbol>) {
+        if let Some(renamed) = renames.get(name) {
+            *name = renamed.clone();
+        }
+    }
+    fn walk_lvalue(
+        lv: &mut LValue,
+        renames: &HashMap<Symbol, Symbol>,
+        rel_var: Option<&Symbol>,
+    ) {
+        match lv {
+            LValue::Var { name, .. } => rename_sym(name, renames),
+            LValue::Attr { recv, .. } => walk(recv, renames, rel_var),
+            LValue::Index { recv, index } => {
+                walk(recv, renames, rel_var);
+                walk(index, renames, rel_var);
+            }
+            LValue::Ivar { .. } | LValue::Const { .. } => {}
+        }
+    }
+    fn walk_pattern(
+        pat: &mut Pattern,
+        renames: &HashMap<Symbol, Symbol>,
+        rel_var: Option<&Symbol>,
+    ) {
+        match pat {
+            Pattern::Wildcard | Pattern::Lit { .. } => {}
+            Pattern::Bind { name } => rename_sym(name, renames),
+            Pattern::Array { elems, rest } => {
+                for p in elems.iter_mut() {
+                    walk_pattern(p, renames, rel_var);
+                }
+                if let Some(r) = rest {
+                    rename_sym(r, renames);
+                }
+            }
+            Pattern::Record { fields, .. } => {
+                for (_, p) in fields.iter_mut() {
+                    walk_pattern(p, renames, rel_var);
+                }
+            }
+            Pattern::Expr { expr } => walk(expr, renames, rel_var),
+        }
+    }
+    fn walk_match_pattern(
+        pat: &mut MatchPattern,
+        renames: &HashMap<Symbol, Symbol>,
+        rel_var: Option<&Symbol>,
+    ) {
+        match pat {
+            MatchPattern::Nil => {}
+            MatchPattern::Value { expr } => walk(expr, renames, rel_var),
+            MatchPattern::Bind { name } => rename_sym(name, renames),
+            MatchPattern::Capture { pattern, name } => {
+                walk_match_pattern(pattern, renames, rel_var);
+                rename_sym(name, renames);
+            }
+            MatchPattern::Alt { alternatives } => {
+                for a in alternatives.iter_mut() {
+                    walk_match_pattern(a, renames, rel_var);
+                }
+            }
+            MatchPattern::Array { constant, pre, rest, post } => {
+                if let Some(c) = constant {
+                    walk(c, renames, rel_var);
+                }
+                for p in pre.iter_mut().chain(post.iter_mut()) {
+                    walk_match_pattern(p, renames, rel_var);
+                }
+                if let Some(Some(r)) = rest {
+                    rename_sym(r, renames);
+                }
+            }
+            MatchPattern::Find { constant, pre_rest, middle, post_rest } => {
+                if let Some(c) = constant {
+                    walk(c, renames, rel_var);
+                }
+                if let Some(r) = pre_rest {
+                    rename_sym(r, renames);
+                }
+                for p in middle.iter_mut() {
+                    walk_match_pattern(p, renames, rel_var);
+                }
+                if let Some(r) = post_rest {
+                    rename_sym(r, renames);
+                }
+            }
+            MatchPattern::Hash { constant, pairs, rest } => {
+                if let Some(c) = constant {
+                    walk(c, renames, rel_var);
+                }
+                for (key, val) in pairs.iter_mut() {
+                    match val {
+                        Some(p) => walk_match_pattern(p, renames, rel_var),
+                        None => {
+                            if let Some(renamed) = renames.get(key) {
+                                *val = Some(MatchPattern::Bind { name: renamed.clone() });
+                            }
+                        }
+                    }
+                }
+                if let Some(HashRest::Collect { name }) = rest {
+                    rename_sym(name, renames);
+                }
+            }
+        }
+    }
+    fn walk(e: &mut Expr, renames: &HashMap<Symbol, Symbol>, rel_var: Option<&Symbol>) {
+        match &mut *e.node {
+            ExprNode::SelfRef => {
+                if let Some(rv) = rel_var {
+                    *e = Expr::new(
+                        e.span,
+                        ExprNode::Var { id: crate::ident::VarId(0), name: rv.clone() },
+                    );
+                }
+            }
+            ExprNode::Var { name, .. } => rename_sym(name, renames),
+            ExprNode::Assign { target, value } => {
+                walk_lvalue(target, renames, rel_var);
+                walk(value, renames, rel_var);
+            }
+            ExprNode::OpAssign { target, value, .. } => {
+                walk_lvalue(target, renames, rel_var);
+                walk(value, renames, rel_var);
+            }
+            ExprNode::MultiAssign { targets, value } => {
+                for target in targets.iter_mut() {
+                    walk_lvalue(target, renames, rel_var);
+                }
+                walk(value, renames, rel_var);
+            }
+            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+                walk(body, renames, rel_var);
+                for rc in rescues.iter_mut() {
+                    for c in rc.classes.iter_mut() {
+                        walk(c, renames, rel_var);
+                    }
+                    if let Some(b) = &mut rc.binding {
+                        rename_sym(b, renames);
+                    }
+                    walk(&mut rc.body, renames, rel_var);
+                }
+                if let Some(eb) = else_branch {
+                    walk(eb, renames, rel_var);
+                }
+                if let Some(en) = ensure {
+                    walk(en, renames, rel_var);
+                }
+            }
+            ExprNode::Case { scrutinee, arms } => {
+                walk(scrutinee, renames, rel_var);
+                for arm in arms.iter_mut() {
+                    walk_pattern(&mut arm.pattern, renames, rel_var);
+                    if let Some(g) = &mut arm.guard {
+                        walk(g, renames, rel_var);
+                    }
+                    walk(&mut arm.body, renames, rel_var);
+                }
+            }
+            ExprNode::CaseMatch { scrutinee, arms, else_body } => {
+                walk(scrutinee, renames, rel_var);
+                for arm in arms.iter_mut() {
+                    walk_match_pattern(&mut arm.pattern, renames, rel_var);
+                    if let Some((_, g)) = &mut arm.guard {
+                        walk(g, renames, rel_var);
+                    }
+                    walk(&mut arm.body, renames, rel_var);
+                }
+                if let Some(eb) = else_body {
+                    walk(eb, renames, rel_var);
+                }
+            }
+            ExprNode::MatchPredicate { value, pattern }
+            | ExprNode::MatchRequired { value, pattern } => {
+                walk(value, renames, rel_var);
+                walk_match_pattern(pattern, renames, rel_var);
+            }
+            ExprNode::Defined { operand } => {
+                walk(operand, renames, rel_var);
+            }
+            ExprNode::Send { recv, method, args, block, .. } => {
+                if let Some(r) = recv {
+                    walk(r, renames, rel_var);
+                }
+                for a in args.iter_mut() {
+                    walk(a, renames, rel_var);
+                }
+                if let Some(b) = block {
+                    if SELF_REBINDING_METHODS.contains(&method.as_str())
+                        && matches!(&*b.node, ExprNode::Lambda { .. })
+                    {
+                        walk(b, renames, None);
+                    } else {
+                        walk(b, renames, rel_var);
+                    }
+                }
+                if recv.is_none()
+                    && !KERNEL_HELPERS.contains(&method.as_str())
+                    && let Some(rv) = rel_var
+                {
+                    *recv = Some(Expr::new(
+                        e.span,
+                        ExprNode::Var { id: crate::ident::VarId(0), name: rv.clone() },
+                    ));
+                }
+            }
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
+                let mut inner_renames = renames.clone();
+                for p in params {
+                    inner_renames.remove(p);
+                }
+                if let Some(r) = rest_param {
+                    inner_renames.remove(r);
+                }
+                for ep in extra_params.iter_mut() {
+                    if let Some(d) = &mut ep.default {
+                        walk(d, &inner_renames, rel_var);
+                    }
+                    inner_renames.remove(&ep.name);
+                }
+                if let Some(bp) = block_param {
+                    inner_renames.remove(bp);
+                }
+                for bl in block_locals {
+                    inner_renames.remove(bl);
+                }
+                walk(body, &inner_renames, rel_var);
+            }
+            _ => {
+                e.node.for_each_child_mut(&mut |c| walk(c, renames, rel_var));
+            }
+        }
+    }
+    let mut out = body.clone();
+    walk(&mut out, renames, Some(rel_var));
+    out
 }
 
 /// What a required `belongs_to`'s presence check can read.
@@ -1193,12 +1817,30 @@ fn inline_belongs_to_check(
     if_with_nil_else(cond, push_err)
 }
 
+fn self_call(method: Symbol) -> Expr {
+    Expr::new(Span::synthetic(), ExprNode::Send { recv: None, method, args: vec![], block: None, parenthesized: false })
+}
+
+/// The presence check, failing as well when an autosaved target is marked for destruction: Rails reads it as absent.
+fn fail_when_marked(check: Expr, marked: Symbol) -> Expr {
+    let ExprNode::If { cond, then_branch, else_branch } = &*check.node else { return check };
+    Expr::new(
+        check.span,
+        ExprNode::If {
+            cond: bool_op(BoolOpKind::Or, cond.clone(), self_call(marked)),
+            then_branch: then_branch.clone(),
+            else_branch: else_branch.clone(),
+        },
+    )
+}
+
 /// `if <cond> … end` from `inline_belongs_to_check`, with `&&
 /// (@__nested_<assoc>.nil? || @__nested_<assoc>.empty?)` added: no record
 /// built or updated by the association's nested-attributes writer is
 /// waiting for the save. A record the writer marked for destruction
 /// counts as absent, as Rails' presence check reads it: the check also
-/// fails when the generated `__nested_<assoc>_marked` answers true.
+/// fails when the generated `__nested_<assoc>_marked` answers true,
+/// whatever changes are waiting for it.
 fn skip_when_nested_pending(check: Expr, assoc_name: &Symbol) -> Expr {
     let ExprNode::If { cond, then_branch, else_branch } = &*check.node else { return check };
     let pending = ivar(&Symbol::from(format!("__nested_{}", assoc_name.as_str())));
@@ -1207,21 +1849,12 @@ fn skip_when_nested_pending(check: Expr, assoc_name: &Symbol) -> Expr {
         send(pending.clone(), "nil?", vec![]),
         send(pending, "empty?", vec![]),
     );
-    let marked = Expr::new(
-        Span::synthetic(),
-        ExprNode::Send {
-            recv: None,
-            method: Symbol::from(format!("__nested_{}_marked", assoc_name.as_str())),
-            args: vec![],
-            block: None,
-            parenthesized: false,
-        },
-    );
-    let missing = bool_op(BoolOpKind::Or, cond.clone(), marked);
+    let marked = self_call(Symbol::from(format!("__nested_{}_marked", assoc_name.as_str())));
+    let missing = bool_op(BoolOpKind::And, cond.clone(), none_pending);
     Expr::new(
         check.span,
         ExprNode::If {
-            cond: bool_op(BoolOpKind::And, missing, none_pending),
+            cond: bool_op(BoolOpKind::Or, missing, marked),
             then_branch: then_branch.clone(),
             else_branch: else_branch.clone(),
         },
@@ -1578,6 +2211,22 @@ fn inline_inclusion_check(
     let push_err =
         errors_push(attr.as_str(), msgs.error(attr.as_str(), "inclusion", &Default::default()));
     if_with_nil_else(not_included, push_err)
+}
+
+/// What an enum column stores for each label in `values`. The reader Rails validates through answers a String label or
+/// nil, so any other element (a Symbol, a name the enum lacks) matches no record and is left out. So is a label whose
+/// stored value an unlisted label shares, which `enum_alias_gaps_for_target` reports. A list left empty is kept as
+/// written, and its labels match no stored value.
+fn stored_for_labels(values: &[Literal], mapping: &[(String, Literal)]) -> Vec<Literal> {
+    let stored: Vec<Literal> = values
+        .iter()
+        .filter_map(|value| match value {
+            Literal::Str { value } if !crate::lower::validations::shares_value_with_unlisted(value, values, mapping) => mapping.iter().find(|(label, _)| label == value).map(|(_, stored)| stored.clone()),
+            Literal::Nil => Some(Literal::Nil),
+            _ => None,
+        })
+        .collect();
+    if stored.is_empty() { values.to_vec() } else { stored }
 }
 
 /// Inline `inclusion:` / `exclusion:` with a callable `in:`, the set read
@@ -1960,6 +2609,7 @@ fn inline_format_check(
     attr: &Symbol,
     pattern: &str,
     flags: &str,
+    without: bool,
     attr_ty: Option<&Ty>,
     nil_skipped: bool,
     runtime_relation: super::RuntimeRelation,
@@ -1973,7 +2623,7 @@ fn inline_format_check(
         );
         send(regex_lit, "match?", vec![value])
     };
-    let valid = match runtime_relation {
+    let matched = match runtime_relation {
         super::RuntimeRelation::Present => matches(send(ivar(attr), "to_s", vec![])),
         super::RuntimeRelation::Absent => {
             let (attr_ty, nilable) = peel_nilable(attr_ty);
@@ -2001,16 +2651,20 @@ fn inline_format_check(
             }
         }
     };
-    let invalid = Expr::new(
-        Span::synthetic(),
-        ExprNode::Send {
-            recv: Some(valid),
-            method: Symbol::from("!"),
-            args: vec![],
-            block: None,
-            parenthesized: false,
-        },
-    );
+    let invalid = if without {
+        matched
+    } else {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(matched),
+                method: Symbol::from("!"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        )
+    };
     let push_err = errors_push(attr.as_str(), msgs.error(attr.as_str(), "invalid", &Default::default()));
     if_with_nil_else(invalid, push_err)
 }
@@ -2188,6 +2842,8 @@ fn length_error_push(msgs: &Messages, attr: &Symbol, kind: &str, n: usize, messa
 ///     errors << "attr must be less than L"    if @attr >= L      # if lt set
 ///     errors << "attr must be greater than or equal to G" if @attr < G  # if gte set
 ///     errors << "attr must be less than or equal to L"    if @attr > L  # if lte set
+///     errors << "attr must be equal to E"   if @attr != E     # if eq set
+///     errors << "attr must be other than O"  if @attr == O     # if other_than set
 ///     errors << "attr must be an integer"     if !@attr.is_a?(Integer)  # if only_integer
 ///   end
 /// The if/else form keeps subsequent rules on other attrs running:
@@ -2200,6 +2856,8 @@ fn inline_numericality_check(
     lt: Option<f64>,
     gte: Option<f64>,
     lte: Option<f64>,
+    eq: Option<f64>,
+    other_than: Option<f64>,
     in_range: Option<&crate::dialect::InclusionRange>,
 ) -> Vec<Expr> {
     let attr_ivar = ivar(attr);
@@ -2270,6 +2928,17 @@ fn inline_numericality_check(
             &ErrorOpts::count(format_float(n)),
         );
         else_stmts.push(if_with_nil_else(above, errors_push(attr.as_str(), msg)));
+    }
+    // `equal_to:` fails when `@attr != n`, `other_than:` when `@attr == n`.
+    for (bound, failing_op, key) in [(eq, "!=", "equal_to"), (other_than, "==", "other_than")] {
+        let Some(n) = bound else { continue };
+        let fails = send(
+            attr_ivar.clone(),
+            failing_op,
+            vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Float { value: n } })],
+        );
+        let msg = msgs.error(attr.as_str(), key, &ErrorOpts::count(format_float(n)));
+        else_stmts.push(if_with_nil_else(fails, errors_push(attr.as_str(), msg)));
     }
     // `in: a..b`: `@attr < a || @attr > b` (`>= b` for `a...b`), and
     // Rails' message names the range as `Range#inspect` prints it.
@@ -2732,7 +3401,7 @@ mod tests {
 
     #[test]
     fn format_emits_invalid_error() {
-        let expr = inline_format_check(Messages::default(), &attr(), "[A-Z]+", "", None, false, crate::lower::model_to_library::RuntimeRelation::Absent);
+        let expr = inline_format_check(Messages::default(), &attr(), "[A-Z]+", "", false, None, false, crate::lower::model_to_library::RuntimeRelation::Absent);
         assert_eq!(collect_error_messages(&expr), vec!["Title is invalid"]);
     }
 
@@ -2742,7 +3411,7 @@ mod tests {
     /// reached any emit target even once ingest stopped refusing it.
     #[test]
     fn format_check_carries_flags_into_the_regex_literal() {
-        let expr = inline_format_check(Messages::default(), &attr(), "a.b", "im", None, false, crate::lower::model_to_library::RuntimeRelation::Absent);
+        let expr = inline_format_check(Messages::default(), &attr(), "a.b", "im", false, None, false, crate::lower::model_to_library::RuntimeRelation::Absent);
         let flags = find_regex_flags(&expr).expect("expected a Regex literal in the format check");
         assert_eq!(flags, "im");
     }
@@ -2782,14 +3451,14 @@ mod tests {
 
     #[test]
     fn numericality_bare_emits_nan_only() {
-        let exprs = inline_numericality_check(Messages::default(), &attr(), false, None, None, None, None, None);
+        let exprs = inline_numericality_check(Messages::default(), &attr(), false, None, None, None, None, None, None, None);
         let msgs: Vec<String> = exprs.iter().flat_map(collect_error_messages).collect();
         assert_eq!(msgs, vec!["Title is not a number"]);
     }
 
     #[test]
     fn numericality_with_gt_lt_and_only_integer_emits_all_messages() {
-        let exprs = inline_numericality_check(Messages::default(), &attr(), true, Some(0.0), Some(100.0), None, None, None);
+        let exprs = inline_numericality_check(Messages::default(), &attr(), true, Some(0.0), Some(100.0), None, None, None, None, None);
         let msgs: Vec<String> = exprs.iter().flat_map(collect_error_messages).collect();
         // Order matches the source order in inline_numericality_check:
         // nan-msg (then-branch), then gt → lt → only_integer in else.
@@ -2809,7 +3478,7 @@ mod tests {
         // `format_float` matches Ruby's default `to_s` shape for whole
         // numbers: 5.0 → "5", 0.5 → "0.5". Lock the contract so error
         // messages stay byte-stable across cruby and transpiled targets.
-        let exprs = inline_numericality_check(Messages::default(), &attr(), false, Some(0.5), None, None, None, None);
+        let exprs = inline_numericality_check(Messages::default(), &attr(), false, Some(0.5), None, None, None, None, None, None);
         let msgs: Vec<String> = exprs.iter().flat_map(collect_error_messages).collect();
         assert!(
             msgs.iter().any(|m| m == "Title must be greater than 0.5"),

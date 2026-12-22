@@ -906,11 +906,15 @@ it exists only between the two hops the lowering erases.
 
 ### `insert_all` / `insert_all!` issue one INSERT per row
 
-`Model.insert_all(rows)` is INLINED at the call site (Ruby family,
-`scope_chain.rs`) as `rows.each { |a| Model.new(a)._insert_row }`, and
-`Model.insert_all!(rows, returning: cols)` as
-`ActiveRecord::Result.new(rows.map { |a| r = Model.new(a); r._insert_row;
-{ "id" => r.id, … } })`. Rails issues ONE multi-row INSERT; this issues
+`Model.insert_all(rows)` and `Model.insert_all!(rows, returning: cols)`
+are INLINED at the call site (Ruby family, `scope_chain.rs`) as
+`ActiveRecord::Result.inserting(rows, ["id"]) { |a| r = Model.new(a);
+r._insert_row; { "id" => r.id, … } }`, `insert_all` guarding each row; a
+row it skips answers nil and is left out, as Rails' `ON CONFLICT DO NOTHING
+… RETURNING` answers no row for it. The columns are the model's primary key
+(or `returning:`), and none for an empty batch, as Rails' `Result.empty`.
+An `insert_all` statement whose value nothing reads stays the row loop
+(`rows.each { … }`), which needs no `ActiveRecord::Result`. Rails issues ONE multi-row INSERT; this issues
 one per row. Like Rails, neither runs validations or callbacks, and both
 fill timestamps.
 

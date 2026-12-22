@@ -51,13 +51,21 @@ use crate::det::HashMap;
 type Builders = HashMap<ClassId, HashMap<Symbol, (ClassId, Symbol, Option<Symbol>, Symbol, Ty)>>;
 
 pub fn apply_has_one_builder_lowering(app: &mut App) {
+    // Targets with native Ruby keyword dispatch (`--target ruby`) synthesize
+    // `build_<name>`, `create_<name>`, `create_<name>!`, and `reload_<name>`
+    // directly on the lowered model class so dynamic/untyped receivers,
+    // blocks, positional hashes, and association caching all work without
+    // relying on static receiver types.
+    if app.native_library_keywords {
+        return;
+    }
+
     let mut table: Builders = HashMap::default();
     for model in &app.models {
         for assoc in model.associations() {
-            // Polymorphic `has_one ..., as:` needs the interface TYPE
-            // column set too. Left out rather than half-done: writing
-            // only the id column would build a row no reader can find.
-            if let Association::HasOne { name, target, foreign_key, as_interface, .. } =
+            // `has_one :through` writes the foreign key onto the hop, not the
+            // target, so only direct `has_one` associations get builders here.
+            if let Association::HasOne { name, target, foreign_key, as_interface, through: None, .. } =
                 assoc
             {
                 let owner_key = assoc.owner_key();
@@ -120,12 +128,9 @@ pub fn apply_has_one_builder_lowering(app: &mut App) {
         }
     }
 
-    // Everything else — controllers, views, callbacks: an implicit self
+    // Everything else — controllers, views, callbacks, tests: an implicit self
     // there is not a model, so only the explicit-receiver form applies.
-    super::for_each_hook_body(app, &mut |e| rewrite(e, &table, None));
-    for view in &mut app.views {
-        rewrite(&mut view.body, &table, None);
-    }
+    super::for_each_forwarding_body(app, &mut |e| rewrite(e, &table, None));
 }
 
 /// The expressions a model body item carries, for the owner-aware walk.

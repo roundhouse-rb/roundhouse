@@ -94,14 +94,18 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
                 }
             }
         }
-        // `record[:col] = value` loads the column as its writer does.
+        // `record[:col] = value` / `record["col"] = value` loads the column as its writer does.
         if let Some(m) = lc.methods.iter_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]=")
             && let ExprNode::Case { arms, .. } = &mut *m.body.node
         {
             for arm in arms {
-                let crate::expr::Pattern::Lit { value: Literal::Sym { value: col } } = &arm.pattern else { continue };
-                if col != &primary_key {
-                    let note = if_unloaded("_note_loaded", col);
+                let col = match &arm.pattern {
+                    crate::expr::Pattern::Lit { value: Literal::Sym { value } } => value.clone(),
+                    crate::expr::Pattern::Lit { value: Literal::Str { value } } => Symbol::from(value.as_str()),
+                    _ => continue,
+                };
+                if col != primary_key && table.columns.iter().any(|c| c.name == col) {
+                    let note = if_unloaded("_note_loaded", &col);
                     prepend(&mut arm.body, note);
                 }
             }

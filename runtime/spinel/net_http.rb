@@ -85,27 +85,6 @@ module Net
       end
     end
     private :read_body_from_package
-
-    # Integer or nil, as CRuby answers it — `Opengraph::Fetch` applies
-    # `.to_i` and compares, so nil has to survive the read.
-    def content_length
-      v = @headers["content-length"]
-      v.nil? ? nil : v.to_i
-    end
-
-    # Blockless `response.each_header` (e.g. `response.each_header.to_h`):
-    # Spinel's `packages/net` only yields to a block, where CRuby's
-    # `Net::HTTPHeader#each_header` returns an Enumerator without a block.
-    def each_header
-      if block_given?
-        @fields.each { |k, values| yield k, values.join(", ") }
-        nil
-      else
-        out = {}
-        @fields.each { |k, values| out[k] = values.join(", ") }
-        out.each
-      end
-    end
   end
 
   class HTTP
@@ -247,9 +226,10 @@ module Net
     # answers nil and the connect proceeds exactly as the package wrote
     # it; a test's `TCPSocket.expects(:open)` throws or fails here, the
     # way mocha's replacement of `TCPSocket.open` does under CRuby.
-    def connect_with_timeout
+    # Not parameterless: the package's `connect` passes the address and port it chose (matz/spinel acf5dd838e).
+    def connect_with_timeout(host = nil, port = nil)
       limit = @open_timeout.nil? ? 0 : @open_timeout
-      target = @ipaddr.empty? ? @address : @ipaddr
+      target = host.nil? ? (@ipaddr.empty? ? @address : @ipaddr) : host
       if target.start_with?("[") && target.end_with?("]")
         target = target[1, target.length - 2].to_s
       end
@@ -257,70 +237,14 @@ module Net
       # `TcpSocketStub.check` / `TCPSocket.new` take Integer. Default to
       # the scheme port the same way `stub_url` does, so a definite
       # Integer reaches those calls.
-      port = @port
+      port = @port if port.nil?
       if port.nil?
         port = @use_ssl ? 443 : 80
       end
       TcpSocketStub.check(target, port)
       return TCPSocket.new(target, port) if limit <= 0
-      families = [Socket::AF_INET]
-      families.pop
-      addrs = [""]
-      addrs.pop
-      if target.include?(":")
-        families << Socket::AF_INET6
-        addrs << target
-      else
-        begin
-          Socket.getaddrinfo(target, port).each do |row|
-            ip = row[3].to_s
-            next if ip.empty? || addrs.include?(ip)
-            fam = (row[0].to_s == "AF_INET6" || ip.include?(":")) ? Socket::AF_INET6 : Socket::AF_INET
-            families << fam
-            addrs << ip
-          end
-        rescue StandardError
-          families.clear
-          addrs.clear
-        end
-        if addrs.empty?
-          families << Socket::AF_INET
-          addrs << target
-        end
-      end
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + limit
-      last_err = nil
-      i = 0
-      while i < addrs.length
-        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        raise OpenTimeout if remaining <= 0.0
-        s = Socket.new(families[i], Socket::SOCK_STREAM, 0)
-        begin
-          s.connect_nonblock(addrs[i], port)
-          return s
-        rescue IO::WaitWritable
-          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          if remaining <= 0.0 || IO.select(nil, [s], nil, remaining).nil?
-            s.close
-            raise OpenTimeout
-          end
-          begin
-            s.connect_nonblock(addrs[i], port)
-            return s
-          rescue Errno::EISCONN
-            # already connected: the wait above is what completed it
-            return s
-          rescue StandardError => e
-            s.close
-            last_err = e
-          end
-        rescue StandardError => e
-          s.close
-          last_err = e
-        end
-        i += 1
-      end
-      raise last_err unless last_err.nil?
+      TCPSocket.new(target, port, connect_timeout: limit)
+    rescue IO::TimeoutError
       raise OpenTimeout
     end
 

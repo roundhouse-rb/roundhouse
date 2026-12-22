@@ -217,7 +217,6 @@ const KNOWN_RUBY_VIEW: &[Known] = &[
         "form_with with a brace block (the do-block form is lowered): the block's parameter is not bound in the emitted view \
          (\"undefined local variable or method 'f'\")",
     ),
-    known("html:tag(s)#*", "tag(name, options) in a view is left as a call, and the emitted view module has no tag: NoMethodError"),
 ];
 
 #[test]

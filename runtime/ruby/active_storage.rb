@@ -685,13 +685,14 @@ module ActiveStorage
   # is attached to. Constructed from a row (`from_row`), never queried
   # per field.
   class Blob
-    def initialize(id, key, filename, content_type, byte_size, metadata)
+    def initialize(id, key, filename, content_type, byte_size, metadata, checksum)
       @id = id
       @key = key
       @filename = filename
       @content_type = content_type
       @byte_size = byte_size
       @metadata = metadata
+      @checksum = checksum
     end
 
     def id
@@ -718,13 +719,18 @@ module ActiveStorage
       @metadata
     end
 
+    def checksum
+      @checksum
+    end
+
     # The columns every blob read selects, so the proxy's own join, the
     # batch preloader and `find` cannot disagree about the row shape.
     def self.columns(alias_prefix)
       alias_prefix + ".id AS blob_id, " + alias_prefix + ".key AS blob_key, " +
         alias_prefix + ".filename AS filename, " + alias_prefix +
         ".content_type AS content_type, " + alias_prefix +
-        ".byte_size AS byte_size, " + alias_prefix + ".metadata AS metadata"
+        ".byte_size AS byte_size, " + alias_prefix + ".metadata AS metadata, " +
+        alias_prefix + ".checksum AS checksum"
     end
 
     def self.from_row(row)
@@ -734,7 +740,8 @@ module ActiveStorage
         row["filename"].to_s,
         row["content_type"].to_s,
         row["byte_size"].to_i,
-        BlobMetadata.parse(row["metadata"].to_s)
+        BlobMetadata.parse(row["metadata"].to_s),
+        row["checksum"].to_s
       )
     end
 
@@ -813,10 +820,18 @@ module ActiveStorage
     # the row exists — campfire's `attachment&.analyze` in its create
     # path then has nothing left to do. The analyzer itself is a
     # per-target seam (it reads bytes; see `ImageAnalyzer`).
+    # Per-target checksum seam: the ruby family (`runtime/spinel/active_storage_disk.rb`)
+    # reopens this with `Digest::MD5.base64digest(data)`, matching Rails' ActiveStorage
+    # MD5 base64 checksums stored by fixture and direct uploads.
+    def self.compute_checksum(data)
+      ""
+    end
+
     def self.create_and_upload!(data, filename, content_type)
       key = generate_key(filename, data.length)
       dims = ImageAnalyzer.dimensions(data, content_type)
       metadata = BlobMetadata.new(dims[0], dims[1])
+      checksum = compute_checksum(data)
       service.upload(key, data)
       id = ActiveRecord.adapter.insert("active_storage_blobs", {
         "key" => key,
@@ -825,10 +840,10 @@ module ActiveStorage
         "metadata" => metadata.to_json,
         "service_name" => "local",
         "byte_size" => data.length,
-        "checksum" => "",
+        "checksum" => checksum,
         "created_at" => ActiveSupport.db_now,
       })
-      Blob.new(id, key, filename, content_type, data.length, metadata)
+      Blob.new(id, key, filename, content_type, data.length, metadata, checksum)
     end
 
     # Rails' `create_before_direct_upload!`: the ROW ONLY. A direct
@@ -850,7 +865,7 @@ module ActiveStorage
         "checksum" => checksum,
         "created_at" => ActiveSupport.db_now,
       })
-      Blob.new(id, key, filename, content_type, byte_size, metadata)
+      Blob.new(id, key, filename, content_type, byte_size, metadata, checksum)
     end
 
     # `ActiveStorage::Blob.count` — a test's `assert_difference`
@@ -886,8 +901,14 @@ module ActiveStorage
       # The poster goes with its video — Rails' `has_one_attached
       # :preview_image` cascades the same way.
       preview_image.purge
-      Blob.service.delete(@key)
+      # Delete the DB row before the service bytes, matching Rails'
+      # `ActiveStorage::Blob#purge` (`destroy` then `delete`): a blob
+      # still referenced by another attachment raises InvalidForeignKey
+      # and is left intact.
       ActiveRecord.adapter.delete("active_storage_blobs", @id)
+      Blob.service.delete(@key)
+      nil
+    rescue ActiveRecord::InvalidForeignKey
       nil
     end
 
@@ -1376,6 +1397,7 @@ module ActiveStorage
       @attachment_id = 0
       @blob = nil
       @staged = nil
+      @replaced = false
     end
 
     def variations
@@ -1395,6 +1417,14 @@ module ActiveStorage
       staged = @staged
       @staged = nil
       staged
+    end
+
+    # Whether `attach_blob` wrote an attachment directly for a persisted
+    # record since the last check; cancels a pending `record.<attr> = nil`.
+    def take_replaced
+      replaced = @replaced
+      @replaced = false
+      replaced
     end
 
     # The attachment row and its blob, in one join. `attachment_id` 0
@@ -1616,6 +1646,7 @@ module ActiveStorage
       load_row
       current = @blob
       if !(current.nil?) && current.id == blob.id
+        @replaced = true
         return nil
       end
       purge
@@ -1627,6 +1658,7 @@ module ActiveStorage
         "created_at" => ActiveSupport.db_now,
       })
       @row_loaded = false
+      @replaced = true
       nil
     end
 
@@ -1755,6 +1787,7 @@ module ActiveStorage
     # `_preload_rows` without a query; any write below drops them.
     def attachments
       return @rows if @rows_loaded
+      return [] if @record_id.nil? || @record_id == 0
       sql = "SELECT a.id AS attachment_id, " + Blob.columns("b") +
             " FROM active_storage_attachments a " +
             "JOIN active_storage_blobs b ON b.id = a.blob_id WHERE a.record_type = " +
@@ -1768,10 +1801,34 @@ module ActiveStorage
       out
     end
 
+    # Rails' `<attr>_attachments` association reports whether the
+    # batch preloader already installed its rows (`loaded?`), and
+    # accepts `.includes(:blob)` / `.preload(:blob)` as a no-op since
+    # `attachments` always joins `active_storage_blobs`.
+    def loaded?
+      @rows_loaded
+    end
+
+    def includes(*_names)
+      self
+    end
+
+    def preload(*_names)
+      self
+    end
+
+    def to_a
+      attachments
+    end
+
     # Rails' `Attached::Many` delegates the collection reads to its
     # attachments: `message.body.embeds.first.blob`.
     def first
       attachments.first
+    end
+
+    def last
+      attachments.last
     end
 
     # The batch loader's setter: the rows one `IN` query found for this
@@ -1811,12 +1868,90 @@ module ActiveStorage
       out
     end
 
+    # The block forms the registry answers for an attachments collection, on every target: only the ruby family's
+    # overlay includes Enumerable. Not a length read once: a block that clears the rows ends the walk, as `each` does.
+    def select
+      out = []
+      rows = attachments
+      i = 0
+      while i < rows.length
+        row = rows[i]
+        out.push(row) if yield row
+        i += 1
+      end
+      out
+    end
+
+    def reject
+      out = []
+      rows = attachments
+      i = 0
+      while i < rows.length
+        row = rows[i]
+        out.push(row) unless yield row
+        i += 1
+      end
+      out
+    end
+
+    def find
+      rows = attachments
+      i = 0
+      while i < rows.length
+        row = rows[i]
+        return row if yield row
+        i += 1
+      end
+      nil
+    end
+
+    def filter_map
+      out = []
+      rows = attachments
+      i = 0
+      while i < rows.length
+        value = yield rows[i]
+        out.push(value) if value
+        i += 1
+      end
+      out
+    end
+
     def size
+      attachments.length
+    end
+
+    def length
+      attachments.length
+    end
+
+    def count
       attachments.length
     end
 
     def empty?
       attachments.length == 0
+    end
+
+    def any?
+      attachments.length > 0
+    end
+
+    def present?
+      attachments.length > 0
+    end
+
+    def blank?
+      attachments.length == 0
+    end
+
+    def blobs
+      out = []
+      attachments.each do |att|
+        b = att.blob
+        out.push(b) unless b.nil?
+      end
+      out
     end
 
     # `self.embeds = blobs` for blob ids, in order: Rails' replace on
@@ -1841,14 +1976,32 @@ module ActiveStorage
         next if kept.include?(bid)
         kept.push(bid)
         blob = Blob.find(bid)
-        attach_blob(blob) unless blob.nil?
+        _insert_attachment(blob) unless blob.nil?
       end
       nil
     end
 
     # APPEND — prior attachments under `@name` stay. One's `attach_blob`
-    # purges first; Many must not.
+    # purges first; Many must not. A blob that is attached already stays
+    # attached once, as Rails keeps it: the index of its migration is
+    # unique for a record, a name and a blob.
     def attach_blob(blob)
+      @rows_loaded = false
+      return nil if _attached_already?(blob)
+      _insert_attachment(blob)
+    end
+
+    def _attached_already?(blob)
+      return false if @record_id.nil? || @record_id == 0
+      sql = "SELECT id FROM active_storage_attachments WHERE record_type = " +
+            ActiveRecord.adapter.escape_value(@record_type) +
+            " AND record_id = " + ActiveRecord::Relation.marked_literal(@record_id) +
+            " AND name = " + ActiveRecord.adapter.escape_value(@name) +
+            " AND blob_id = " + ActiveRecord.adapter.escape_value(blob.id) + " LIMIT 1"
+      ActiveRecord.adapter.select_rows(sql).length > 0
+    end
+
+    def _insert_attachment(blob)
       # Rails keeps the attachment of a record that is not saved yet
       # until `save`. This proxy keeps no such changes, and a row for
       # record 0 would belong to no record.

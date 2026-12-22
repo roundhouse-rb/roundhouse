@@ -230,6 +230,30 @@ end
         .assert_passes();
 }
 
+// The runner loads the fixtures before `setup`, so a stub cleared only there would still answer the next test's fixture ERB.
+#[test]
+fn a_stub_does_not_reach_the_next_test_s_fixtures() {
+    let test = r#"require "test_helper"
+
+class FixtureStubTest < ActiveSupport::TestCase
+  test "a stubs what the fixture reads" do
+    Greeter.stubs(:label).returns("stubbed")
+    assert_equal "stubbed", Greeter.label
+  end
+
+  test "b loads the fixture with the real answer" do
+    assert_equal "real label", articles(:one).title
+  end
+end
+"#;
+    emit_and_run::real_blog()
+        .write("app/models/greeter.rb", "class Greeter\n  def self.label\n    \"real label\"\n  end\nend\n")
+        .edit("test/fixtures/articles.yml", "title: Getting Started with Rails", "title: <%= Greeter.label %>")
+        .write("test/models/fixture_stub_test.rb", test)
+        .run_test("test/models/fixture_stub_test.rb")
+        .assert_passes();
+}
+
 // `FooBar` and `Foo::Bar` read the same stem, `FOO_BAR`: each method keeps its own slot, so each answers its own stub.
 #[test]
 fn classes_whose_names_differ_only_in_a_namespace_keep_their_own_slots() {

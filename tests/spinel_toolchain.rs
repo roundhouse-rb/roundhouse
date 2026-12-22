@@ -308,6 +308,10 @@ mod send_data_filename;
 mod vary_accept_contract;
 #[path = "spinel_toolchain/vary_accept.rs"]
 mod vary_accept;
+#[path = "support/respond_to_nested.rs"]
+mod respond_to_nested_contract;
+#[path = "spinel_toolchain/respond_to_nested.rs"]
+mod respond_to_nested;
 #[path = "support/erb_template.rs"]
 mod erb_template_contract;
 #[path = "support/bare_permit.rs"]
@@ -518,6 +522,14 @@ mod gem_reopen_source;
 mod gem_nested_once_contract;
 #[path = "spinel_toolchain/gem_nested_once.rs"]
 mod gem_nested_once;
+#[path = "support/string_in_time_zone_app.rs"]
+mod string_in_time_zone_app;
+#[path = "spinel_toolchain/string_in_time_zone.rs"]
+mod string_in_time_zone;
+#[path = "support/inserted_rows_result_app.rs"]
+mod inserted_rows_result_app;
+#[path = "spinel_toolchain/inserted_rows_result.rs"]
+mod inserted_rows_result;
 #[path = "support/stdlib_singleton.rs"]
 mod stdlib_singleton_contract;
 #[path = "spinel_toolchain/sti_has_many.rs"]
@@ -526,10 +538,22 @@ mod sti_has_many;
 mod sti_has_many_app;
 #[path = "spinel_toolchain/stdlib_singleton.rs"]
 mod stdlib_singleton;
+#[path = "support/format_js_app.rs"]
+mod format_js_app;
+#[path = "spinel_toolchain/format_js.rs"]
+mod format_js;
+#[path = "support/job_literal_defaults_app.rs"]
+mod job_literal_defaults_app;
+#[path = "spinel_toolchain/job_literal_defaults.rs"]
+mod job_literal_defaults;
 #[path = "support/mutable_literals.rs"]
 mod mutable_literals_contract;
 #[path = "spinel_toolchain/mutable_literals.rs"]
 mod mutable_literals;
+#[path = "support/time_select_app.rs"]
+mod time_select_app;
+#[path = "spinel_toolchain/time_select.rs"]
+mod time_select;
 #[path = "support/auto_source_gem.rs"]
 mod auto_source_gem_contract;
 #[path = "spinel_toolchain/auto_source_gem.rs"]

@@ -687,3 +687,40 @@ end
         "argument under rebound enclosing namespace must not be materialized: {materialized_names:?}"
     );
 }
+
+/// A base method the factory's specialization restores on JRuby still loses `Ractor`, which JRuby never shipped:
+/// the restore ran after the target pass that rewrites `Ractor.make_shareable`.
+#[test]
+fn a_restored_base_method_on_jruby_has_no_ractor() {
+    let files: Vec<(&str, &str)> = vec![
+        ("config/routes.rb", "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n"),
+        (
+            "app/services/shared_base.rb",
+            r#"
+class SharedBase
+  def self.make(val) = Class.new(self) { define_singleton_method(:setting) { val } }
+
+  def value
+    Ractor.make_shareable([])
+    self.class.setting
+  end
+end
+
+module Owner
+  SharedSub = SharedBase.make(:x)
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ];
+    let tree: HashMap<PathBuf, Vec<u8>> = files.into_iter().map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec())).collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Jruby);
+    let base = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "SharedBase").expect("SharedBase");
+    let value = base.methods.iter().find(|m| m.name.as_str() == "value").expect("SharedBase#value");
+    let body = format!("{:?}", value.body);
+    assert!(!body.contains("\"Ractor\""), "JRuby kept Ractor in the restored body: {body}");
+}

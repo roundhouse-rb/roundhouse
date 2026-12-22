@@ -405,15 +405,32 @@ fn stored_array_value(model: &Model, column: &Symbol, raw: &str, ty: &Ty, app: &
     ))
 }
 
+fn unwrap_yaml_inspect(expr: &Expr) -> Expr {
+    if let crate::expr::ExprNode::Send { recv: Some(inner), method, args, block: None, .. } = &*expr.node
+        && method.as_str() == "inspect"
+        && args.is_empty()
+        && (matches!(&*inner.node, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Str { .. } })
+            || matches!(
+                &*inner.node,
+                crate::expr::ExprNode::Send { method: inner_m, args: inner_a, block: None, .. }
+                    if matches!(inner_m.as_str(), "to_json" | "to_s") && inner_a.is_empty()
+            ))
+    {
+        return inner.clone();
+    }
+    expr.clone()
+}
+
 fn erb_value_for_column(expr: &Expr, ty: &Ty) -> Expr {
+    let expr = unwrap_yaml_inspect(expr);
     if !is_string_column(ty) {
-        return expr.clone();
+        return expr;
     }
     crate::lower::typing::with_ty(
         Expr::new(
             expr.span,
             crate::expr::ExprNode::Send {
-                recv: Some(expr.clone()),
+                recv: Some(expr),
                 method: Symbol::from("to_s"),
                 args: vec![],
                 block: None,

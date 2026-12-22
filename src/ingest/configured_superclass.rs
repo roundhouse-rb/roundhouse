@@ -901,7 +901,7 @@ impl<'a> Eval<'a> {
                 Val::Proc { params: params.clone(), rest: rest_param.clone(), body: body.clone(), scope: frame.scope.clone(), this: Box::new(frame.this.clone()), locals: std::rc::Rc::new(frame.locals.clone()), block: frame.block.clone().map(Box::new) }
             }
             ExprNode::Send { recv, method, args, block, .. } => self.send(recv.as_ref(), method.as_str(), args, block.as_ref(), frame)?,
-            ExprNode::Super { args } => {
+            ExprNode::Super { args, .. } => {
                 let Some((owner, name, side, given, blk)) = self.calls.last().cloned() else { return Err("a `super` outside a method".into()) };
                 let argv = match args {
                     None => given,

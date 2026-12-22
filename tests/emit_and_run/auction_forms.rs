@@ -6,7 +6,9 @@
 //! `params:` and `form:`, a live check that calls `record.validate` and
 //! answers `as: :turbo_stream`, a record built on a helper's association,
 //! a missing record answered 404 (`show_exceptions = :rescuable`), record
-//! ordering, `Time#change`, and `broadcasts(stream)`.
+//! ordering, `Time#change`, `broadcasts(stream)`, a `datetime_local_field`
+//! whose `value:` reads a String attribute, and `Time.find_zone("UTC")`
+//! called on directly.
 
 use super::emit_and_run;
 
@@ -22,7 +24,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "app/models/article.rb",
             "  has_many :comments, dependent: :destroy\n",
-            "  has_many :comments, dependent: :destroy\n  has_many :taggings, dependent: :destroy\n  has_many :tags, through: :taggings\n\n  before_validation :strip_title\n\n  def strip_title\n    self.title = title.to_s.strip\n  end\n",
+            "  has_many :comments, dependent: :destroy\n  has_many :taggings, dependent: :destroy\n  has_many :tags, through: :taggings\n  attribute :publish_local, :string\n\n  before_validation :strip_title\n\n  def strip_title\n    self.title = title.to_s.strip\n  end\n\n  def publish_at\n    Time.find_zone(\"UTC\").iso8601(publish_local)\n  end\n",
         )
         .write("app/models/tag.rb", "class Tag < ApplicationRecord\n  has_many :taggings\nend\n")
         .write("app/models/tagging.rb", "class Tagging < ApplicationRecord\n  belongs_to :article\n  belongs_to :tag\nend\n")
@@ -33,7 +35,7 @@ fn app() -> emit_and_run::Overlay {
         )
         .write(
             "app/controllers/concerns/article_params.rb",
-            "module ArticleParams\n  FIELDS = [ :title, :body, { tag_ids: [] } ].freeze\n\n  private\n    def draft_params\n      params.expect(article: FIELDS)\n    end\nend\n",
+            "module ArticleParams\n  FIELDS = [ :title, :body, :publish_local, { tag_ids: [] } ].freeze\n\n  private\n    def draft_params\n      params.expect(article: FIELDS)\n    end\nend\n",
         )
         .write(
             "app/controllers/drafts_controller.rb",
@@ -53,7 +55,7 @@ fn app() -> emit_and_run::Overlay {
         )
         .write(
             "app/views/drafts/_form.html.erb",
-            "<%= form_with model: article, url: drafts_path, data: { submitted: (true if action_name == \"create\") } do |form| %>\n  <%= form.text_field :title %>\n  <%= form.text_area :body %>\n  <%= form.collection_check_boxes :tag_ids, Tag.order(:name), :id, :name %>\n  <%= form.submit %>\n<% end %>\n",
+            "<%= form_with model: article, url: drafts_path, data: { submitted: (true if action_name == \"create\") } do |form| %>\n  <%= form.text_field :title %>\n  <%= form.text_area :body %>\n  <%= form.datetime_local_field :publish_local, value: article.publish_local %>\n  <%= form.collection_check_boxes :tag_ids, Tag.order(:name), :id, :name %>\n  <%= form.submit %>\n<% end %>\n",
         )
         .write(
             "app/views/drafts/checks/create.turbo_stream.erb",
@@ -102,6 +104,19 @@ class DraftsControllerTest < ActionDispatch::IntegrationTest
     assert_select "span[disabled]", 0
     assert_select "input[value='abc']"
     assert_select "form.quick button[params]", 0
+  end
+
+  test "a datetime-local field writes a String value as given and a nil one not at all" do
+    get new_draft_url
+    assert_select "input[type=datetime-local][name='article[publish_local]']"
+    assert_select "input[type=datetime-local][value]", 0
+    post drafts_url, params: { article: { title: "", body: "short", publish_local: "2026-01-02T03:04" } }
+    assert_select "input[type=datetime-local][value='2026-01-02T03:04']"
+  end
+
+  test "a named zone reads a local time" do
+    article = Article.new(publish_local: "2026-01-02T03:04")
+    assert_equal Time.utc(2026, 1, 2, 3, 4), article.publish_at
   end
 
   test "a live check validates as Rails does and answers as a stream" do

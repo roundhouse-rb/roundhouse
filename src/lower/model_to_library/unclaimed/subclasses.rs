@@ -75,6 +75,61 @@ fn unclaimed<'a>(app: &App, lc: &LibraryClass, base: &crate::dialect::Model, cal
     {
         return None;
     }
+    if redeclares_optionally(base, &lc.name, name, args) {
+        return None;
+    }
     (!crate::lower::sti_subclass_callbacks::claims(app, lc, call)).then_some(name)
+}
+
+/// `belongs_to :ticket, optional: true` under a model that has the same association: the reader and writer are the
+/// model's, and so is its validation, which Rails keeps whatever the subclass says. Not one without `optional: true`,
+/// which adds a check of its own, nor one whose class or key differs. An option left out is Rails' default for the
+/// name, not the model's, so a model's own `class_name:`, key, scope or `counter_cache:` has to be the default too.
+fn redeclares_optionally(base: &crate::dialect::Model, subclass: &crate::ident::ClassId, name: &str, args: &[Expr]) -> bool {
+    use crate::dialect::Association;
+    if name != "belongs_to" {
+        return false;
+    }
+    let [assoc, options] = args else { return false };
+    let (ExprNode::Lit { value: Literal::Sym { value: assoc } }, ExprNode::Hash { entries, .. }) = (&*assoc.node, &*options.node) else {
+        return false;
+    };
+    let Some((target, foreign_key)) = base.associations().find_map(|a| match a {
+        Association::BelongsTo { name, target, foreign_key, polymorphic: false, scope: None, primary_key: None, counter_cache: None, .. } if name == assoc => Some((target, foreign_key)),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let (mut optional, mut class_named, mut key_named) = (false, false, false);
+    let same = entries.iter().all(|(key, value)| {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node else { return false };
+        match (key.as_str(), &*value.node) {
+            ("optional", ExprNode::Lit { value: Literal::Bool { value } }) => {
+                optional = *value;
+                true
+            }
+            ("class_name", ExprNode::Lit { value: Literal::Str { value } }) => {
+                class_named = true;
+                value.trim_start_matches("::") == target.0.as_str()
+            }
+            ("foreign_key", ExprNode::Lit { value }) => {
+                key_named = true;
+                match value {
+                    Literal::Str { value } => value.as_str() == foreign_key.as_str(),
+                    Literal::Sym { value } => value == foreign_key,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    });
+    let namespace = |id: &str| id.rsplit_once("::").map(|(outer, _)| outer.to_string());
+    let derived = crate::naming::camelize(assoc.as_str());
+    let class_kept = class_named
+        || target.0.as_str() == derived
+        || (namespace(base.name.0.as_str()) == namespace(subclass.0.as_str())
+            && namespace(target.0.as_str()) == namespace(subclass.0.as_str())
+            && target.0.as_str().rsplit("::").next() == Some(derived.as_str()));
+    same && optional && class_kept && (key_named || foreign_key.as_str() == format!("{}_id", assoc.as_str()))
 }
 

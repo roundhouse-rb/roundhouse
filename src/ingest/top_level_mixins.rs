@@ -129,6 +129,7 @@ fn opening(name: String, includes: Vec<ClassId>, include_spans: Vec<Span>, const
         include_spans, include_statements: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants,
         conditional_definitions: Vec::new(),
@@ -176,6 +177,8 @@ pub(super) fn settle(app: &mut App) {
         }
     }
     let mut settled_writes: crate::det::HashSet<Span> = crate::det::HashSet::default();
+    // Writes `library_class::mark_data_factory_constants` found to be a `Data.define` class's own constant.
+    let mut factory_constants: Vec<LibraryClass> = Vec::new();
     let classes = std::mem::take(&mut app.library_classes);
     for mut lc in classes {
         if !is_opening(&lc) {
@@ -197,7 +200,7 @@ pub(super) fn settle(app: &mut App) {
                 Some(is_module) => {
                     settled_writes.insert(span);
                     lc.is_module = is_module;
-                    keep.push(lc);
+                    if lc.origin.is_some() { factory_constants.push(lc) } else { keep.push(lc) }
                 }
                 // Not reported here: a read of the constant is the unsupported one, as before (`module ActiveSupport; end`
                 // reopened in an app file declares no class the program has, and nothing may read what it writes).
@@ -230,6 +233,17 @@ pub(super) fn settle(app: &mut App) {
         }
         lc.is_module = is_module;
         keep.push(lc);
+    }
+    for mut lc in factory_constants {
+        let factory = keep.iter_mut().find(|c| c.name == lc.name && c.origin == lc.origin)
+            .filter(|c| !c.constants.iter().any(|(name, _)| *name == lc.constants[0].0));
+        match factory {
+            Some(factory) => factory.constants.append(&mut lc.constants),
+            None => {
+                lc.origin = None;
+                keep.push(lc);
+            }
+        }
     }
     app.library_classes = keep;
     for (span, why) in refused {

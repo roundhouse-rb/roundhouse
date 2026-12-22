@@ -7,16 +7,33 @@ use crate::ty::Ty;
 pub(crate) const THROUGH_ARRAY: &[&str] = &[
     "map", "collect", "flat_map", "collect_concat", "filter_map", "select", "filter", "reject",
     "reduce", "inject", "each_with_object", "sort_by", "group_by", "partition", "min_by", "max_by",
-    "find", "detect", "any?", "all?", "none?", "index_by", "index_with", "zip",
+    "find", "detect", "find_all", "minmax_by", "any?", "all?", "none?", "index_by", "index_with", "zip",
 ];
 
-pub(crate) fn integer_range(ty: Option<&Ty>) -> bool {
-    matches!(ty, Some(Ty::Class { id, args }) if id.0.as_str() == "Range" && matches!(args.as_slice(), [Ty::Int]))
+pub(crate) const ANSWERS_RANGE: &[&str] = &["each", "each_with_index", "reverse_each"];
+
+/// What `to_a` of this range holds. Not a Time or Float range: Ruby raises "can't iterate" on those.
+pub(crate) fn iterated_elem(ty: Option<&Ty>) -> Option<Ty> {
+    let Some(Ty::Class { id, args }) = ty else { return None };
+    let [elem] = args.as_slice() else { return None };
+    if id.0.as_str() != "Range" {
+        return None;
+    }
+    let elem = elem.clone().strip_nil();
+    matches!(elem, Ty::Int | Ty::Date | Ty::Untyped).then_some(elem)
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     let ExprNode::Send { recv: Some(r), method, .. } = &mut *expr.node else { return };
-    if !THROUGH_ARRAY.contains(&method.as_str()) || !integer_range(r.ty.as_ref()) {
+    if !THROUGH_ARRAY.contains(&method.as_str()) {
+        return;
+    }
+    // Not a Date range or one of unknown bounds: only the Ruby family runs those, whose Range answers the call itself.
+    if !matches!(r.ty.as_ref(), Some(Ty::Class { id, args }) if id.0.as_str() == "Range" && matches!(args.as_slice(), [Ty::Int])) {
+        return;
+    }
+    // Not an endless range: `(1..).find { … }` stops at its first hit, where `to_a` raises RangeError.
+    if matches!(&*r.node, ExprNode::Range { end: None, .. }) {
         return;
     }
     let span = r.span;

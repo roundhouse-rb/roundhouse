@@ -660,7 +660,7 @@ fn walk_expr<F: FnMut(&Expr) -> bool>(expr: &Expr, pred: &mut F) -> bool {
             walk_expr(expr, pred) || walk_expr(fallback, pred)
         }
         ExprNode::Return { value } => walk_expr(value, pred),
-        ExprNode::Super { args } => args
+        ExprNode::Super { args, .. } => args
             .as_ref()
             .map_or(false, |xs| xs.iter().any(|a| walk_expr(a, pred))),
         ExprNode::Next { value } | ExprNode::Break { value } => {
@@ -752,6 +752,7 @@ mod tests {
             include_statements: Vec::new(),
             methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),

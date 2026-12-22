@@ -633,3 +633,21 @@ end
         .run_test("test/models/models_article_labels_spec_test.rb")
         .assert_passes();
 }
+
+// A constant a later splice round reaches goes after the one an earlier round placed that it reads: the top-level
+// helper reaches `label_b` (and `B = A + "b"`) only after the first round took `label_a` and `A`.
+#[test]
+fn a_constant_a_later_splice_round_reaches_follows_what_it_reads() {
+    let support = "module ArticleHelpers\n  A = \"a\"\n  B = A + \"b\"\n\n  def article_title_for(article)\n    article.title\n  end\n\n  def label_a\n    A\n  end\n\n  def label_b\n    B\n  end\nend\n";
+    let top = "def top_label\n  label_b\nend\n";
+    let spec = "require \"rails_helper\"\n\nRSpec.describe Article, type: :model do\n  it \"reads both constants\" do\n    expect(label_a).to eq(\"a\")\n    expect(top_label).to eq(\"ab\")\n  end\nend\n";
+    emit_and_run::real_blog()
+        .write("roundhouse.yml", CONFIG)
+        .write("spec/rails_helper.rb", RAILS_HELPER)
+        .write("spec/spec_helper.rb", SPEC_HELPER)
+        .write("spec/support/article_helpers.rb", support)
+        .write("spec/support/top_label.rb", top)
+        .write("spec/models/article_spec.rb", spec)
+        .run_test("test/models/models_article_spec_test.rb")
+        .assert_passes();
+}

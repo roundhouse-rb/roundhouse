@@ -32,6 +32,9 @@ pub(crate) struct IvarNameEnv<'a> {
     /// {}`), keyed by method name: an index write through one
     /// (`_kinds[k] = v`) is a write to that ivar's hash.
     pub hash_readers: Option<&'a HashMap<Symbol, Symbol>>,
+    /// An index write whose key has no type leaves the hash's key pending
+    /// (`App::pins_unresolved_params`), not String.
+    pub untyped_keys: bool,
 }
 
 impl IvarNameEnv<'static> {
@@ -41,6 +44,7 @@ impl IvarNameEnv<'static> {
         lookup: None,
         models_by_ivar: None,
         hash_readers: None,
+        untyped_keys: false,
     };
 }
 
@@ -106,6 +110,7 @@ pub(crate) fn binding_from_send(stmt: &Expr, self_ty: Option<&Ty>) -> Option<(Sy
         lookup: None,
         models_by_ivar: None,
         hash_readers: None,
+        untyped_keys: false,
     };
     let name = fold_ivar_name(&args[0], &env)?;
     let ty = args[1].ty.clone().filter(|t| !t.is_open())?;
@@ -489,6 +494,7 @@ end
             lookup: Some(&lookup),
             models_by_ivar: Some(&models),
             hash_readers: None,
+        untyped_keys: false,
         };
 
         let mut ivars = HashMap::default();

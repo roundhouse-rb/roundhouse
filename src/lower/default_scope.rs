@@ -18,7 +18,7 @@
 //! targets without a runtime Relation report the chain as residue
 //! rather than read the whole table.
 //!
-//! Two shapes are lowered ([`DefaultScope`]):
+//! Three shapes are lowered ([`DefaultScope`]):
 //!
 //! - `where(col: literal, …)`: `_default_scope_where` answers the
 //!   literals, and `new` starts from them.
@@ -31,9 +31,18 @@
 //!   method. A join into such a model is not composed at transpile time
 //!   (no SQL written there can read the values).
 //!
-//! Anything else in a `default_scope` (an `order`, a bare method call or
-//! `self` in a value, `all_queries:`, two declarations, a literal whose
-//! kind the column does not hold) stays the reported model-DSL gap.
+//! - any other block that builds a relation on the one it is given: an SQL
+//!   condition, `where.not`, an `order`, a chain, a call of one of the
+//!   model's own scopes or class methods, under a trailing `if` or not,
+//!   and more than one declaration. Each declaration becomes a scope of
+//!   the model ([`name_relation_scopes`]), so its body is typed, checked
+//!   and lowered as `scope :name, -> { … }`'s is, and
+//!   `_apply_default_scopes` runs them in order on each relation built.
+//!   `new` takes the equality values of the relation they build.
+//!
+//! What is left (`all_queries:`, a block with parameters, a body that does
+//! not start from the relation, one on an abstract class) stays the reported
+//! model-DSL gap.
 //!
 //! [`ClassInfo::default_scoped`]: crate::analyze::ClassInfo
 
@@ -57,6 +66,162 @@ pub(crate) fn claims(model: &Model, expr: &Expr) -> bool {
     declarations(model).any(|decl| std::ptr::eq(decl, expr)) && default_scope(model).is_some()
 }
 
+/// The scopes [`name_relation_scopes`] adds, numbered in source order.
+const RELATION_SCOPE: &str = "_default_scope_";
+
+/// Give each `default_scope` of a model that no single `where(…)` hash
+/// says ([`static_default_scope`], [`dynamic_default_scope`]) a scope of
+/// its own. All of a model's declarations or none: one that stays a gap
+/// must not leave the others applied beside a reported error. Nor those of
+/// an abstract class: the models below it inherit them in Rails, while each
+/// model's own SQL is written from its own declarations. Nor a model
+/// [`stays_a_gap`] names.
+pub fn name_relation_scopes(app: &mut crate::App) {
+    let gaps = stays_a_gap(app);
+    for model in &mut app.models {
+        if gaps.contains(&model.name)
+            || relation_scopes(model).is_some()
+            || default_scope(model).is_some()
+            || super::model_to_library::markers::is_abstract_class(model)
+        {
+            continue;
+        }
+        let Some(bodies) = declarations(model)
+            .map(|decl| {
+                let body = block_body(decl)?;
+                builds_on_the_relation(body).then(|| body.clone())
+            })
+            .collect::<Option<Vec<Expr>>>()
+        else {
+            continue;
+        };
+        for (i, mut body) in bodies.into_iter().enumerate() {
+            crate::ingest::scope_tail_to_relation(&mut body);
+            model.body.push(ModelBodyItem::Scope {
+                scope: crate::dialect::Scope {
+                    name: Symbol::from(format!("{RELATION_SCOPE}{}", i + 1)),
+                    params: Vec::new(),
+                    body,
+                },
+                leading_comments: Vec::new(),
+                leading_blank_line: false,
+            });
+        }
+    }
+}
+
+/// The models whose `default_scope` stays the error main reports, because
+/// something about the model would make the lowered scope answer wrongly:
+///
+/// * a `new` that is not the framework's, or an aliased `initialize`: the
+///   factories hand `new` the sentinel attributes rather than build the
+///   scope while a row loads (`schema::loads_without_its_scope`), and such
+///   a `new` may not take them.
+/// * a table a second model reads as well: the exception a running scope
+///   grants is keyed by table (`Relation.unscoped_tables`), so that model
+///   would lose its own scope while this one runs.
+/// * a declaration carried in from a concern: the splice brings the body
+///   in unqualified, so the concern's own constants would read the
+///   includer's, and in source order, where Ruby runs the `included`
+///   hooks of `include A, B` the other way about.
+fn stays_a_gap(app: &crate::App) -> Vec<ClassId> {
+    use crate::analyze::forwarding::ConstructorContract;
+    let constructors = crate::analyze::forwarding::constructor_contracts(app);
+    app.models
+        .iter()
+        .filter(|model| {
+            matches!(
+                constructors.get(&model.name),
+                Some(ConstructorContract::CustomNew(_) | ConstructorContract::UnknownLookup)
+            ) || model
+                .body
+                .iter()
+                .any(|item| matches!(item, ModelBodyItem::Alias { new, .. } if new.as_str() == "initialize"))
+                || app.models.iter().filter(|m| m.table.0.as_str() == model.table.0.as_str()).count() > 1
+                || declarations(model).any(|decl| decl.span.file != model.span.file)
+        })
+        .map(|model| model.name.clone())
+        .collect()
+}
+
+/// The names of the scopes [`name_relation_scopes`] gave this model.
+fn relation_scopes(model: &Model) -> Option<Vec<Symbol>> {
+    let names: Vec<Symbol> = model
+        .scopes()
+        .filter(|s| s.name.as_str().strip_prefix(RELATION_SCOPE).is_some_and(|n| n.parse::<usize>().is_ok()))
+        .map(|s| s.name.clone())
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// Whether a scope block answers the relation it runs on, narrowed: its
+/// value is a call chain that starts at the implicit self, or an `if` that
+/// picks between such chains and nothing. `Other.all` or `[]` is not one.
+fn builds_on_the_relation(body: &Expr) -> bool {
+    match &*body.node {
+        ExprNode::If { then_branch, else_branch, .. } => {
+            let branch = |b: &Expr| is_nil(b) || builds_on_the_relation(b);
+            !(is_nil(then_branch) && is_nil(else_branch)) && branch(then_branch) && branch(else_branch)
+        }
+        ExprNode::Seq { exprs } => matches!(exprs.as_slice(), [only] if builds_on_the_relation(only)),
+        ExprNode::Send { recv: None, .. } => true,
+        ExprNode::Send { recv: Some(recv), .. } => matches!(&*recv.node, ExprNode::Send { .. }) && builds_on_the_relation(recv),
+        _ => false,
+    }
+}
+
+/// Whether a join into the model has a condition of its default scope to
+/// carry: one that only orders or eager loads leaves the ON clause alone.
+pub fn narrows_a_join(model: &Model) -> bool {
+    match default_scope(model) {
+        None => false,
+        Some(DefaultScope::Relation(names)) => !model
+            .scopes()
+            .filter(|s| names.contains(&s.name))
+            .all(|s| join_scope_conditions(model, Vec::new(), &s.body).is_some_and(|conditions| conditions.is_empty())),
+        Some(_) => true,
+    }
+}
+
+/// Whether one row of the model, looked up by its key, can tell that the
+/// default scope is there: it may be hidden, or be loaded `readonly`.
+pub fn shows_in_one_row(model: &Model) -> bool {
+    let is_readonly = |s: &crate::dialect::Scope| calls(&s.body, "readonly");
+    narrows_a_join(model)
+        || matches!(default_scope(model), Some(DefaultScope::Relation(names)) if model.scopes().any(|s| names.contains(&s.name) && is_readonly(s)))
+}
+
+fn calls(expr: &Expr, name: &str) -> bool {
+    let mut found = matches!(&*expr.node, ExprNode::Send { method, .. } if method.as_str() == name);
+    expr.node.for_each_child(&mut |c| found = found || calls(c, name));
+    found
+}
+
+/// The class methods the runtime Relation's constructor asks of a model
+/// with [`DefaultScope::Relation`], as Ruby source. Each scope runs on what
+/// the one before it answered, as Rails folds a model's default scopes, and
+/// one that answers nil (`default_scope { visible }`, where `visible` has
+/// nothing to hide) leaves the relation as it was.
+///
+/// ```ruby
+/// def self._default_scoped?
+///   true
+/// end
+///
+/// def self._apply_default_scopes(relation)
+///   relation = Gadget._default_scope_1(relation) || relation
+///   relation = Gadget._default_scope_2(relation) || relation
+///   relation
+/// end
+/// ```
+pub fn relation_scope_methods_source(model: &Model) -> Option<String> {
+    let names = relation_scopes(model)?;
+    let class = model.name.0.as_str();
+    let applied: String =
+        names.iter().map(|name| format!("  relation = {class}.{}(relation) || relation\n", name.as_str())).collect();
+    Some(format!("def self._default_scoped?\n  true\nend\n\ndef self._apply_default_scopes(relation)\n{applied}  relation\nend\n"))
+}
+
 /// A model's one `default_scope` in a shape the runtime Relation applies.
 #[derive(Debug, Clone)]
 pub enum DefaultScope {
@@ -65,6 +230,9 @@ pub enum DefaultScope {
     /// `where(col: <expr>, …)`, optionally under a trailing `if <cond>` or
     /// `unless <cond>`: evaluated each time a relation is built.
     Dynamic(DynamicScope),
+    /// Any other body that builds on the relation: the model's scopes that
+    /// hold them, run in order on each relation built.
+    Relation(Vec<Symbol>),
 }
 
 /// `default_scope { where(account_id: Current.account.id) if Current.account }`.
@@ -85,6 +253,10 @@ impl DefaultScope {
         match self {
             DefaultScope::Static(pairs) => pairs.iter().map(|(c, _)| c.clone()).collect(),
             DefaultScope::Dynamic(d) => d.columns.clone(),
+            // Not known here. No reader is taken to replace the scope
+            // ([`scope_is_foreign_key`]): the AND answers fewer rows than
+            // Rails may, never more.
+            DefaultScope::Relation(_) => Vec::new(),
         }
     }
 }
@@ -97,7 +269,10 @@ pub fn default_scope(model: &Model) -> Option<DefaultScope> {
     if let Some(pairs) = static_default_scope(model) {
         return Some(DefaultScope::Static(pairs));
     }
-    dynamic_default_scope(model).map(DefaultScope::Dynamic)
+    if let Some(scope) = dynamic_default_scope(model) {
+        return Some(DefaultScope::Dynamic(scope));
+    }
+    relation_scopes(model).map(DefaultScope::Relation)
 }
 
 /// The block's body expression of the model's one `default_scope`, when
@@ -108,6 +283,12 @@ fn scope_body(model: &Model) -> Option<&Expr> {
     if decls.next().is_some() {
         return None;
     }
+    block_body(decl)
+}
+
+/// The expression a `default_scope` declaration's block, or lambda
+/// argument, with no parameters evaluates.
+fn block_body(decl: &Expr) -> Option<&Expr> {
     let ExprNode::Send { args, block, .. } = &*decl.node else { return None };
     let lambda = match (block, args.as_slice()) {
         (Some(b), []) => b,
@@ -252,8 +433,8 @@ fn portable(e: &Expr, bound: &[Symbol]) -> bool {
 /// ANDing both: `b.projects` under `default_scope { where(account_id:
 /// Current.account.id) }` reads b's projects, where
 /// `Project.where(account_id: b.id)` reads none (Rails 8.1.4). A scope
-/// over more columns keeps the AND, which answers fewer rows, never
-/// more: `unscope(where:)` cannot split the scope's one condition.
+/// over more columns is not replaced here: it keeps the AND, which
+/// answers fewer rows, never more.
 ///
 /// Rails' preloader does NOT replace it: `includes(:projects)` ANDs the
 /// scope with the owners' keys. So a model with such a reader always

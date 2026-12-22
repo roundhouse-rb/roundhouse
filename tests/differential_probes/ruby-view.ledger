@@ -8,6 +8,3 @@ panic	html:concat(s)#tag
 panic	html:form_with{}(s)#attr
 panic	html:form_with{}(s)#block
 panic	html:form_with{}(s)#tag
-panic	html:tag(s)#attr
-panic	html:tag(s)#block
-panic	html:tag(s)#tag

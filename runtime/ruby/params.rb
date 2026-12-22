@@ -52,6 +52,8 @@ module Params
       mode = modes.fetch(key, "hash")
       if mode == "scalars"
         filtered[key] = sub.fetch(key, nil) if Params.scalar_list_provided(sub, key)
+      elsif mode == "scalar_or_list"
+        filtered[key] = Params.scalar_or_list(sub, key) if Params.scalar_or_list_provided(sub, key)
       else
         value = Params.nested(sub, key, allowed, mode)
         filtered[key] = value unless value.nil?
@@ -375,6 +377,31 @@ module Params
     value.is_a?(Array) && Params.scalars_only(value)
   end
 
+  # When a key is permitted as BOTH scalar and array (`permit(:k, k: [])`),
+  # accept either a scalar value or an array of scalars, preserving original
+  # value types (booleans, numbers, strings, and scalar array elements).
+  def self.scalar_or_list(sub, key)
+    return nil unless sub.key?(key)
+    value = sub.fetch(key, nil)
+    if value.is_a?(Array)
+      Params.scalars_only(value) ? value : nil
+    elsif value.is_a?(Hash) || value.nil?
+      nil
+    else
+      value
+    end
+  end
+
+  def self.scalar_or_list_provided(sub, key)
+    return false unless sub.key?(key)
+    value = sub.fetch(key, nil)
+    if value.is_a?(Array)
+      Params.scalars_only(value)
+    else
+      !value.is_a?(Hash) && !value.nil?
+    end
+  end
+
   def self.nested_provided(sub, key, allowed, mode)
     !Params.nested(sub, key, allowed, mode).nil?
   end
@@ -386,17 +413,35 @@ module Params
   # Not `key?` asked of a value that is no Hash: a controller's typed params object answers `delete` and `[]` by
   # either key itself.
   def self.indifferent_delete(hash, key)
-    return nil if hash.nil?
+    raise NoMethodError, "undefined method 'delete' for nil" if hash.nil?
     return hash.delete(key) unless hash.is_a?(Hash)
     return hash.delete(key) if hash.key?(key)
-    hash.delete(key.to_s)
+    key.is_a?(Symbol) ? hash.delete(key.to_s) : nil
   end
 
   def self.indifferent_read(hash, key)
-    return nil if hash.nil?
+    raise NoMethodError, "undefined method '[]' for nil" if hash.nil?
     return hash[key] unless hash.is_a?(Hash)
     return hash[key] if hash.key?(key)
-    hash[key.to_s]
+    key.is_a?(Symbol) ? hash[key.to_s] : hash[key]
+  end
+
+  def self.indifferent_key?(hash, key)
+    return hash.key?(key) unless hash.is_a?(Hash)
+    return true if hash.key?(key)
+    key.is_a?(Symbol) ? hash.key?(key.to_s) : false
+  end
+
+  def self.indifferent_fetch(hash, key)
+    return hash.fetch(key) unless hash.is_a?(Hash)
+    return hash[key] if hash.key?(key)
+    key.is_a?(Symbol) ? hash.fetch(key.to_s) : hash.fetch(key)
+  end
+
+  def self.indifferent_fetch_or(hash, key, default)
+    return hash.fetch(key, default) unless hash.is_a?(Hash)
+    return hash[key] if hash.key?(key)
+    key.is_a?(Symbol) ? hash.fetch(key.to_s, default) : hash.fetch(key, default)
   end
 
   # `params.permit(*names)` over names a program computes (Symbols or Strings): the scalars under them.
@@ -520,6 +565,134 @@ module Params
   # String attribute casts it to — `{1 => "x", 2 => 7, 3 => nil}`, in
   # first-seen position order, a repeated position keeping its first
   # value — or "" when there are none or the shape is unsupported.
+  # Rails' value of a date, time or datetime column from its multiparameter
+  # parts, as the wall-clock text the column's writer casts as it casts a
+  # form String: `kind` "date" builds `YYYY-MM-DD`, "time" and "datetime"
+  # `YYYY-MM-DD HH:MM:SS`. `text` is `multiparameter_cast`'s `{1 => 2000,
+  # 4 => 9, 5 => nil, …}`, a blank part `nil`. As Rails 8.1 answers:
+  # every part blank is nil; a date with a blank year, month or day is
+  # nil; a time takes 2000-01-01 for a date it was not sent, and a time or
+  # datetime 00:00 for a blank hour or minute. A datetime sent no date
+  # raises in Rails (MultiparameterAssignmentErrors), refused here.
+  def self.multiparameter_temporal(text, kind)
+    refusal = Params.multiparameter_temporal_refusal(text, kind)
+    raise refusal unless refusal == ""
+    parts = Params.multiparameter_temporal_parts(text, kind)
+    return "" if parts.empty?
+    day = format("%04d-%02d-%02d", parts[1], parts[2], parts[3])
+    return day if kind == "date"
+    day + format(" %02d:%02d:%02d", parts[4], parts[5], parts[6])
+  end
+
+  # Why the parts are refused ("" when they are not), asked before any
+  # attribute is assigned: a part that is no integer, a datetime sent no
+  # date (Rails raises MultiparameterAssignmentErrors), or a part outside
+  # its calendar range (Rails' `Time.utc` raises ArgumentError).
+  def self.multiparameter_temporal_refusal(text, kind)
+    sent = [false, false, false, false, false, false, false]
+    body = text.length >= 2 ? text[1, text.length - 2].to_s : ""
+    body.split(", ").each do |pair|
+      at = pair.index(" => ")
+      next if at.nil?
+      position = pair[0, at].to_i
+      value = pair[at + 4, pair.length - at - 4].to_s
+      next if position < 1 || position > 6
+      sent[position] = true
+      next if value == "nil"
+      return "multiparameter parts of a #{kind} that are not integers are not reproduced" unless Params.plain_integer(value)
+    end
+    if kind == "datetime" && !(sent[1] && sent[2] && sent[3])
+      return "a datetime's multiparameter parts without its date are refused, as Rails raises for them"
+    end
+    parts = Params.multiparameter_temporal_given(text, kind)
+    return "" if parts.empty?
+    # Not 0..23 and 0..59: Rails' `Time.utc` takes 24:00:00 as the next day's midnight and second 60 as the next minute.
+    limits = [[2, 1, 12], [3, 1, 31], [4, 0, 24], [5, 0, 59], [6, 0, 60]]
+    limits.each do |limit|
+      v = parts[limit[0]]
+      return "a #{kind}'s multiparameter part #{v} is outside its range, as Rails raises for it" if v < limit[1] || v > limit[2]
+    end
+    return "a #{kind}'s multiparameter hour 24 is only midnight, as Rails raises for any other" if parts[4] == 24 && (parts[5] != 0 || parts[6] != 0)
+    # Not years past four digits: the column's text writer spells a year in four, and a time's year is 2000 whatever was sent.
+    return "a #{kind}'s multiparameter year #{parts[1]} is outside 1 to 9999, which is not reproduced" if kind != "time" && (parts[1] < 1 || parts[1] > 9999)
+    carried = Params.multiparameter_temporal_parts(text, kind)
+    # Not the year as sent alone: 9999-12-31 24:00 carries into year 10000.
+    return "a #{kind}'s multiparameter year #{carried[1]} is outside 1 to 9999, which is not reproduced" if kind != "time" && carried[1] > 9999
+    ""
+  end
+
+  # The parts as `[_, year, month, day, hour, min, sec]`, filled as Rails
+  # fills them and carried as `Time.utc` carries them, or [] for nil.
+  def self.multiparameter_temporal_parts(text, kind)
+    parts = Params.multiparameter_temporal_given(text, kind)
+    return parts if parts.empty?
+    if parts[6] == 60
+      parts[6] = 0
+      parts[5] = parts[5] + 1
+    end
+    if parts[5] == 60
+      parts[5] = 0
+      parts[4] = parts[4] + 1
+    end
+    if parts[4] == 24
+      parts[4] = 0
+      parts[3] = parts[3] + 1
+    end
+    # Rails' `Time.utc` / `Date` take a day past the month's end into the next month (February 30 is March 2).
+    leap = (parts[1] % 4 == 0 && parts[1] % 100 != 0) || parts[1] % 400 == 0
+    days = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][parts[2]]
+    if parts[3] > days
+      parts[3] = parts[3] - days
+      parts[2] = parts[2] + 1
+      if parts[2] > 12
+        parts[2] = 1
+        parts[1] = parts[1] + 1
+      end
+    end
+    # A time column keeps the time of day alone: Rails reads it back on 2000-01-01 whatever date was sent.
+    if kind == "time"
+      parts[1] = 2000
+      parts[2] = 1
+      parts[3] = 1
+    end
+    parts
+  end
+
+  # The parts as sent, a time's missing or blank date parts filled with
+  # 2000-01-01, or [] for nil (every part blank, or a date part blank).
+  def self.multiparameter_temporal_given(text, kind)
+    parts = [0, 0, 0, 0, 0, 0, 0]
+    given = [false, false, false, false, false, false, false]
+    body = text.length >= 2 ? text[1, text.length - 2].to_s : ""
+    body.split(", ").each do |pair|
+      at = pair.index(" => ")
+      next if at.nil?
+      position = pair[0, at].to_i
+      value = pair[at + 4, pair.length - at - 4].to_s
+      next if position < 1 || position > 6
+      next if value == "nil" || !Params.plain_integer(value)
+      parts[position] = value.to_i
+      given[position] = true
+    end
+    empty = [0]
+    empty.pop
+    return empty unless given.include?(true)
+    # A time's date parts are each Rails' 2000-01-01 default when missing or blank (`values_hash[1] ||= 2000`).
+    if kind == "time"
+      defaults = [0, 2000, 1, 1]
+      position = 1
+      while position <= 3
+        unless given[position]
+          parts[position] = defaults[position]
+          given[position] = true
+        end
+        position += 1
+      end
+    end
+    return empty unless given[1] && given[2] && given[3]
+    parts
+  end
+
   def self.multiparameter_cast(sub, key)
     names = Params.multiparameter_names(sub, key)
     return "" if names.length == 0
@@ -541,7 +714,7 @@ module Params
       if text != ""
         any_value = true
         if suffix == "i"
-          ok = false unless Params.plain_integer(text)
+          ok = false unless Params.digits(text)
           part = text.to_i.to_s
         else
           ok = false unless Params.plain_text(text)
@@ -596,6 +769,18 @@ module Params
 
   # An optional `-` and digits, the text whose `to_i` is the number it
   # spells.
+  # Digits, with a leading `-` allowed: Rails casts an `i` part with `to_i`, and `time_select` sends `"09"`.
+  def self.digits(text)
+    body = text.start_with?("-") ? text[1, text.length - 1].to_s : text
+    return false if body.length == 0
+    i = 0
+    while i < body.length
+      return false unless "0123456789".include?(body[i])
+      i = i + 1
+    end
+    true
+  end
+
   def self.plain_integer(text)
     digits = text
     digits = text[1, text.length - 1] if text.start_with?("-")

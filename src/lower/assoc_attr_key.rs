@@ -66,9 +66,10 @@ use crate::ty::Ty;
 /// the statement that would otherwise not compile.
 const ASSIGNERS: &[&str] = &["update", "update!", "assign_attributes"];
 
-/// belongs_to name -> its foreign-key column, when every model
-/// declaring the name agrees on it. A disagreement removes the entry.
-type BelongsTo = HashMap<Symbol, Symbol>;
+/// belongs_to name -> (foreign-key column, nullable_fk), when every model
+/// declaring the name agrees on the foreign key. A disagreement removes the entry;
+/// `nullable_fk` is true only when every declaring model's fk column is nullable.
+type BelongsTo = HashMap<Symbol, (Symbol, bool)>;
 
 /// Class-level lookups that take a CONDITION hash. `where` is not here:
 /// `scope_chain` already translates its keys wherever it seeds a
@@ -78,18 +79,25 @@ type BelongsTo = HashMap<Symbol, Symbol>;
 /// `WHERE user = '#<User…>'`.
 const FINDERS: &[&str] = &["find_by", "find_by!", "exists?"];
 
-/// Per-model belongs_to name -> foreign key, polymorphic ones left out
+/// Per-model belongs_to name -> (foreign key, nullable_fk), polymorphic ones left out
 /// (their condition needs the type column too).
-type ModelBelongsTo = HashMap<crate::ident::ClassId, HashMap<Symbol, Symbol>>;
+type ModelBelongsTo = HashMap<crate::ident::ClassId, HashMap<Symbol, (Symbol, bool)>>;
 
 /// `bind_temps`: the target renders a temp bound inside an expression
 /// (`(t = v) && t.id`), as the Ruby family and Spinel do.
 pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Diagnostic> {
     let mut per_model: ModelBelongsTo = HashMap::default();
     for m in &app.models {
+        let model_table = app.schema.tables.get(&m.table.0);
         for a in m.associations() {
             if let Association::BelongsTo { name, foreign_key, polymorphic: false, .. } = a {
-                per_model.entry(m.name.clone()).or_default().insert(name.clone(), foreign_key.clone());
+                let nullable = model_table
+                    .and_then(|t| t.columns.iter().find(|c| c.name == *foreign_key))
+                    .is_some_and(|c| c.nullable);
+                per_model
+                    .entry(m.name.clone())
+                    .or_default()
+                    .insert(name.clone(), (foreign_key.clone(), nullable));
             }
         }
     }
@@ -100,15 +108,22 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
     let mut table: BelongsTo = HashMap::default();
     let mut conflicted: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     for m in &app.models {
+        let model_table = app.schema.tables.get(&m.table.0);
         for a in m.associations() {
-            if let Association::BelongsTo { name, foreign_key, .. } = a {
-                match table.get(name) {
-                    Some(existing) if existing != foreign_key => {
+            if let Association::BelongsTo { name, foreign_key, polymorphic, .. } = a {
+                let nullable = !*polymorphic
+                    && model_table
+                        .and_then(|t| t.columns.iter().find(|c| c.name == *foreign_key))
+                        .is_some_and(|c| c.nullable);
+                match table.get_mut(name) {
+                    Some((existing, _)) if existing != foreign_key => {
                         conflicted.insert(name.clone());
                     }
-                    Some(_) => {}
+                    Some((_, all_nullable)) => {
+                        *all_nullable = *all_nullable && nullable;
+                    }
                     None => {
-                        table.insert(name.clone(), foreign_key.clone());
+                        table.insert(name.clone(), (foreign_key.clone(), nullable));
                     }
                 }
             }
@@ -138,7 +153,7 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
     let no_receivered = BelongsTo::default();
     for model in &mut app.models {
         let Some(names) = per_model.get(&model.name) else { continue };
-        let own: HashMap<Symbol, Symbol> =
+        let own: BelongsTo =
             names.iter().filter(|(n, _)| !conflicted.contains(*n)).map(|(n, fk)| (n.clone(), fk.clone())).collect();
         if own.is_empty() {
             continue;
@@ -191,7 +206,7 @@ fn rewrite_conditions(expr: &mut Expr, per_model: &ModelBelongsTo) {
     let ExprNode::Hash { entries, .. } = &mut *args[0].node else { return };
     for (k, _) in entries.iter_mut() {
         let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { continue };
-        let Some(fk) = belongs.get(key) else { continue };
+        let Some((fk, _)) = belongs.get(key) else { continue };
         let mut new_key = Expr::new(k.span, ExprNode::Lit { value: Literal::Sym { value: fk.clone() } });
         new_key.ty = Some(Ty::Sym);
         *k = new_key;
@@ -200,7 +215,7 @@ fn rewrite_conditions(expr: &mut Expr, per_model: &ModelBelongsTo) {
 
 /// `implicit`: the owning model's own belongs_to, which a receiverless
 /// call (`update!(winning_bid: w)` in its method) is rewritten by.
-fn rewrite(expr: &mut Expr, table: &BelongsTo, implicit: Option<&HashMap<Symbol, Symbol>>, bind_temps: bool, diags: &mut Vec<Diagnostic>) {
+fn rewrite(expr: &mut Expr, table: &BelongsTo, implicit: Option<&BelongsTo>, bind_temps: bool, diags: &mut Vec<Diagnostic>) {
     expr.node.for_each_child_mut(&mut |c| rewrite(c, table, implicit, bind_temps, diags));
     let table = match &*expr.node {
         ExprNode::Send { recv: Some(_), method, args, block: None, .. }
@@ -223,9 +238,18 @@ fn rewrite(expr: &mut Expr, table: &BelongsTo, implicit: Option<&HashMap<Symbol,
         let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
             continue;
         };
-        let Some(fk) = table.get(key) else { continue };
+        let Some((fk, nullable_fk)) = table.get(key) else { continue };
         if matches!(&*v.node, ExprNode::Lit { value: Literal::Nil }) {
-            diags.push(residue(&*k, key.as_str(), "an explicit nil writes NULL, not an id"));
+            if *nullable_fk {
+                // `record.update!(parent: nil)` on a nullable foreign key writes
+                // SQL NULL directly: rewrite the key to `parent_id` and keep `nil`.
+                let mut new_key =
+                    Expr::new(k.span, ExprNode::Lit { value: Literal::Sym { value: fk.clone() } });
+                new_key.ty = Some(Ty::Sym);
+                *k = new_key;
+            } else {
+                diags.push(residue(&*k, key.as_str(), "an explicit nil is left to the writer"));
+            }
             continue;
         }
         let nilable = matches!(&v.ty, Some(Ty::Union { variants }) if variants.iter().any(|t| matches!(t, Ty::Nil)));

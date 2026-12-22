@@ -37,6 +37,11 @@ thread_local! {
     /// Spinel tree, which keeps those constants on the class and drops
     /// the statements.
     static BODY_STATEMENTS: Cell<bool> = const { Cell::new(false) };
+    /// True while emitting a Spinel application tree (`BuildTarget::Spinel` or
+    /// direct `emit_spinel`). Off for CRuby/JRuby trees (where `BODY_STATEMENTS`
+    /// is set) and off for standalone expression round-trip emission
+    /// (`roundhouse-ast --round-trip`).
+    static SPINEL_APP_EMIT: Cell<bool> = const { Cell::new(false) };
     /// Direct, locked unknown-gem namespaces admitted by the Ruby project
     /// emitter. Other targets retain their constant refusal.
     static EXTERNAL_GEM_NAMESPACES: RefCell<std::collections::BTreeSet<String>> = const {
@@ -65,6 +70,7 @@ pub(super) struct Settings {
     core_class_reopen: bool,
     futamura_box: bool,
     body_statements: bool,
+    spinel_app_emit: bool,
     external_gem_namespaces: std::collections::BTreeSet<String>,
     external_includes: std::collections::BTreeMap<String, Vec<String>>,
     emitted_file: Option<std::path::PathBuf>,
@@ -76,6 +82,7 @@ impl Settings {
             core_class_reopen: IN_CORE_CLASS_REOPEN.with(Cell::get),
             futamura_box: FUTAMURA_BOX.with(Cell::get),
             body_statements: BODY_STATEMENTS.with(Cell::get),
+            spinel_app_emit: SPINEL_APP_EMIT.with(Cell::get),
             external_gem_namespaces: EXTERNAL_GEM_NAMESPACES.with(|c| c.borrow().clone()),
             external_includes: EXTERNAL_INCLUDES.with(|c| c.borrow().clone()),
             emitted_file: EMITTED_FILE.with(|c| c.borrow().clone()),
@@ -88,6 +95,7 @@ impl Settings {
         IN_CORE_CLASS_REOPEN.with(|c| c.set(self.core_class_reopen));
         FUTAMURA_BOX.with(|c| c.set(self.futamura_box));
         BODY_STATEMENTS.with(|c| c.set(self.body_statements));
+        SPINEL_APP_EMIT.with(|c| c.set(self.spinel_app_emit));
         EXTERNAL_GEM_NAMESPACES.with(|c| *c.borrow_mut() = self.external_gem_namespaces.clone());
         EXTERNAL_ROOT_INDEX.with(|c| *c.borrow_mut() = crate::gems::ExternalRootIndex::new(&self.external_gem_namespaces));
         EXTERNAL_INCLUDES.with(|c| *c.borrow_mut() = self.external_includes.clone());
@@ -163,6 +171,23 @@ pub(crate) fn with_body_statements<R>(f: impl FnOnce() -> R) -> R {
 
 pub(crate) fn carries_body_statements() -> bool {
     BODY_STATEMENTS.with(Cell::get)
+}
+
+/// Run `f` with `SPINEL_APP_EMIT` set to `yes`, restoring the previous value.
+pub(crate) fn with_spinel_app_emit<R>(yes: bool, f: impl FnOnce() -> R) -> R {
+    // Not a set after `f()`: a panic the test harness catches would leave the flag on for the thread's next emit.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPINEL_APP_EMIT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SPINEL_APP_EMIT.with(|c| c.replace(yes)));
+    f()
+}
+
+fn spinel_app_emit_enabled() -> bool {
+    SPINEL_APP_EMIT.with(Cell::get) && !BODY_STATEMENTS.with(Cell::get)
 }
 
 pub(super) fn with_external_gem_namespaces<R>(
@@ -314,7 +339,10 @@ fn is_empty_branch(e: &Expr) -> bool {
 fn contains_assign(e: &Expr) -> bool {
     if matches!(
         &*e.node,
-        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. }
+        ExprNode::Assign { .. }
+            | ExprNode::OpAssign { .. }
+            | ExprNode::MultiAssign { .. }
+            | ExprNode::Let { .. }
     ) {
         return true;
     }
@@ -399,6 +427,16 @@ fn emit_node(n: &ExprNode) -> String {
             {
                 let args_s: Vec<String> = args.iter().map(emit_arg).collect();
                 let base = format!("{}.[]({})", emit_postfix_recv(r), args_s.join(", "));
+                return emit_do_block(&base, b);
+            }
+            // A block (`RSA.new(pem) { passphrase }`) cannot follow the parenthesized `PKey.read` rewrite.
+            if let (Some(r), Some(b)) = (recv.as_ref(), block.as_ref())
+                && method.as_str() == "new"
+                && matches!(&*r.node, ExprNode::Const { path }
+                    if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["OpenSSL", "PKey", "RSA"]))
+            {
+                let args_s: Vec<String> = args.iter().map(emit_arg).collect();
+                let base = format!("{}.new({})", emit_postfix_recv(r), args_s.join(", "));
                 return emit_do_block(&base, b);
             }
             let base = emit_send_base(recv.as_ref(), method, args, *parenthesized || (brace && !args.is_empty()));
@@ -513,7 +551,11 @@ fn emit_node(n: &ExprNode) -> String {
             let rhs = emit_expr(value);
             // `x = (y if c)`: bare, `x = y if c` assigns only when `c`
             // holds, where the `if` without an else gives nil.
-            let rhs = if is_multi_seq(value) || assigns_as_modifier_if(value) || is_word_bool_op(value) {
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
                 format!("({rhs})")
             } else {
                 rhs
@@ -527,7 +569,15 @@ fn emit_node(n: &ExprNode) -> String {
             // `x ||= (y if c)`, every form below: bare, the modifier
             // guards the assignment.
             let rhs = emit_expr(value);
-            let rhs = if assigns_as_modifier_if(value) || is_word_bool_op(value) { format!("({rhs})") } else { rhs };
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
             // `ENV[k] ||= v`: spinel models ENV only as a call receiver,
             // and an op-assign target reads it as a value. Expand to the
             // read-then-write Ruby defines it as.
@@ -593,13 +643,19 @@ fn emit_node(n: &ExprNode) -> String {
                 format!("return {}", paren_multiline(emit_expr(value)))
             }
         }
-        ExprNode::Super { args } => match args {
-            None => "super".to_string(),
-            Some(args) => {
-                let args_s: Vec<String> = args.iter().map(emit_keyword_forward_arg).collect();
-                format!("super({})", args_s.join(", "))
+        ExprNode::Super { args, block } => {
+            let base = match args {
+                None => "super".to_string(),
+                Some(args) => {
+                    let args_s: Vec<String> = args.iter().map(emit_keyword_forward_arg).collect();
+                    format!("super({})", args_s.join(", "))
+                }
+            };
+            match block {
+                None => base,
+                Some(b) => emit_do_block(&base, b),
             }
-        },
+        }
         ExprNode::Next { value } => match value {
             None => "next".to_string(),
             Some(v) => format!("next {}", paren_multiline(emit_expr(v))),
@@ -636,7 +692,18 @@ fn emit_node(n: &ExprNode) -> String {
         ExprNode::MultiAssign { targets, value } => {
             let lhs: Vec<String> = targets.iter().map(emit_lvalue).collect();
             let rhs = emit_expr(value);
-            let rhs = if is_word_bool_op(value) { format!("({rhs})") } else { rhs };
+            // Group multi-statement Seq / Let / modifier-if / word-bool RHS
+            // identically to Assign: bare newlines otherwise assign the first
+            // statement to the targets and discard the rest (e.g. `a, b = Current.set(...) { ... }`).
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
             if lhs.len() == 1 {
                 format!("{}, = {rhs}", lhs[0])
             } else {
@@ -657,7 +724,8 @@ fn emit_node(n: &ExprNode) -> String {
             let op = if *exclusive { "..." } else { ".." };
             let b = begin.as_ref().map(emit_expr).unwrap_or_default();
             let e = end.as_ref().map(emit_expr).unwrap_or_default();
-            format!("{b}{op}{e}")
+            // Not bare: `days = from..` takes the next line as its end.
+            if end.is_none() { format!("({b}{op})") } else { format!("{b}{op}{e}") }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, implicit } => {
             let mut s = String::new();
@@ -941,7 +1009,12 @@ fn emit_bool_op_operand(
         // as `a && (user = (find && user.active?))` — evaluating
         // `user.active?` before `user` is bound (nil crash), then
         // binding `user` to a boolean.
-        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } => {
+        ExprNode::Assign { .. }
+        | ExprNode::OpAssign { .. }
+        | ExprNode::Let { .. } => {
+            return format!("({s})");
+        }
+        ExprNode::Seq { exprs } if exprs.len() > 1 => {
             return format!("({s})");
         }
         // A command (`raise E`, `puts a, b`) or a method assignment
@@ -956,12 +1029,9 @@ fn emit_bool_op_operand(
         {
             return format!("({s})");
         }
-        ExprNode::Seq { exprs } if exprs.len() > 1 => {
-            return format!("({s})");
-        }
         // `..`/`...` bind looser than `&&`/`||`: `r || a..b` is
         // `(r || a)..b`.
-        ExprNode::Range { .. } => {
+        ExprNode::Range { end: Some(_), .. } => {
             return format!("({s})");
         }
         // A CONDITIONAL AS AN OPERAND, same argument one construct over.
@@ -1282,6 +1352,7 @@ fn assigns_as_modifier_if(e: &Expr) -> bool {
 /// `(a\nb)` as one grouped expression answering `b`.
 fn is_multi_seq(e: &Expr) -> bool {
     matches!(&*e.node, ExprNode::Seq { exprs } if exprs.len() > 1)
+        || matches!(&*e.node, ExprNode::Let { .. })
 }
 
 fn recv_needs_parens(r: &Expr) -> bool {
@@ -1291,7 +1362,8 @@ fn recv_needs_parens(r: &Expr) -> bool {
     }
     match &*r.node {
         ExprNode::Seq { exprs } if exprs.len() > 1 => true,
-        ExprNode::BoolOp { .. } | ExprNode::Range { .. } | ExprNode::RescueModifier { .. } => true,
+        ExprNode::Let { .. } => true,
+        ExprNode::BoolOp { .. } | ExprNode::Range { end: Some(_), .. } | ExprNode::RescueModifier { .. } => true,
         // `raise E.new(m).f` raises `E.new(m).f`: the call would bind inside the raise's argument.
         ExprNode::Raise { .. } | ExprNode::Return { .. } => true,
         // An assignment as receiver (`(rd = session[:k]).present?`,
@@ -1339,42 +1411,109 @@ fn recv_needs_parens(r: &Expr) -> bool {
 /// `classify_add`/`_sub`/`_cmp` operator dispatch) where a future
 /// indifferent-access *effect/color* would be consulted in place of the
 /// raw type: the emit site stays put, only the predicate swaps.
-fn is_string_keyed_hash(recv: &Expr) -> bool {
-    match recv.ty.as_ref() {
-        Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
-        // Not left to the source's Symbol keys: every hash in a request's params is String-keyed at run time.
-        Some(Ty::Class { id, .. }) => id.0.as_str() == crate::analyze::PARAM_VALUE,
-        _ => false,
-    }
-}
-
-/// Is `recv` a request's params, the indifferent-access store? Either a
-/// params value (`ParamValue`) or the lowered controller's own `@params`,
-/// which is typed as a plain `Hash[String, untyped]` and is told apart
-/// from other hashes by being that ivar.
+/// Does `recv` carry a request-params indifferent-access hash?
+/// `@params`, `Roundhouse::ParamValue`, and `Hash[String, Roundhouse::ParamValue]`
+/// (`Current.controller.params`, `request.params`, `request.query_parameters`,
+/// `request.request_parameters`) hold String keys at run time while Rails lets
+/// callers index them with Symbols. A plain `Hash[String, _]` (such as a JSON
+/// column or a method parameter inferred from String-keyed call sites) is NOT
+/// indifferent — rewriting `h[:read] || h["read"]` to `h["read"] || h["read"]`
+/// breaks callers that pass Symbol-keyed Hashes.
 fn is_indifferent_params(recv: &Expr) -> bool {
+    let ty = recv.ty.as_ref().map(Ty::peel_nilable);
+    let is_param_ty = |t: Option<&Ty>| match t {
+        Some(Ty::Class { id, .. }) => {
+            id.0.as_str() == crate::analyze::PARAM_VALUE
+                || id.0.as_str() == "ActionController::Parameters"
+        }
+        Some(Ty::Hash { key, value }) => {
+            matches!(key.as_ref(), Ty::Str)
+                && matches!(value.as_ref().peel_nilable(), Ty::Class { id, .. } if id.0.as_str() == crate::analyze::PARAM_VALUE)
+        }
+        _ => false,
+    };
     match &*recv.node {
-        ExprNode::Ivar { name } if name.as_str() == "params" => true,
-        _ => matches!(recv.ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == crate::analyze::PARAM_VALUE),
+        ExprNode::Ivar { name } if name.as_str() == "params" => match ty {
+            None | Some(Ty::Untyped | Ty::Var { .. }) => true,
+            Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
+            other => is_param_ty(other),
+        },
+        // Unlowered controller `params` call (e.g. Futamura specialization) is
+        // Rails' native ActionController::Parameters and keeps symbol keys.
+        ExprNode::Send { recv: None, method, args, block: None, .. }
+            if method.as_str() == "params" && args.is_empty() => false,
+        _ => is_param_ty(ty),
     }
 }
 
-/// Coerce a key indexing a string-keyed hash: a symbol literal `:id` →
-/// `"id"`, an already-string key unchanged, and a dynamic key wrapped
-/// with `.to_s`. On params (`indifferent`) every dynamic key is wrapped:
-/// the key may hold a Symbol the static type does not show, and the store
-/// reads it by its String. On a plain `Hash[String, _]` only a key typed
-/// Symbol is, since the signature may sit over a hash that natively
-/// misses a Symbol key and an untyped key is then emitted as written.
+fn is_string_keyed_hash(recv: &Expr) -> bool {
+    is_indifferent_params(recv)
+}
+
+/// Whether `recv` may hold an indifferent params hash (including controller
+/// `params[:k]` unions like `String | Array | ActionController::Parameters | Nil`
+/// and `ParamValue?`), without containing an unrelated `Hash` variant whose
+/// Symbol keys must stay distinct from String keys. Used for splat indexing
+/// (`recv[*keys]`, `recv[*keys] = v`, `recv[*keys] ||= v`) so Symbol keys in
+/// splats normalize for Hash receivers while preserving native multi-arg
+/// String/Array indexing (`"abc"[*[0, 1]]`).
+fn holds_indifferent_params_for_splat(recv: &Expr) -> bool {
+    if is_indifferent_params(recv) {
+        return true;
+    }
+    fn has_param(t: &Ty) -> bool {
+        match t {
+            Ty::Class { id, .. } => {
+                id.0.as_str() == crate::analyze::PARAM_VALUE
+                    || id.0.as_str() == "ActionController::Parameters"
+            }
+            Ty::Hash { key, value } => {
+                matches!(key.as_ref(), Ty::Str)
+                    && matches!(value.as_ref().peel_nilable(), Ty::Class { id, .. } if id.0.as_str() == crate::analyze::PARAM_VALUE)
+            }
+            Ty::Union { variants } => variants.iter().any(has_param),
+            _ => false,
+        }
+    }
+    fn no_other_hash(t: &Ty) -> bool {
+        match t {
+            Ty::Hash { .. } => has_param(t),
+            Ty::Union { variants } => variants.iter().all(no_other_hash),
+            _ => true,
+        }
+    }
+    recv.ty.as_ref().is_some_and(|t| has_param(t) && no_other_hash(t))
+}
+
+/// Coerce a key indexing an indifferent params hash: a symbol literal `:id` →
+/// `"id"`, an already-string or non-Symbol scalar literal/type unchanged, a
+/// Symbol-typed expression via `.to_s`, and an untyped dynamic key via
+/// `ActiveSupport.indifferent_key` so Symbols normalize to Strings while
+/// Integers and other key types stay intact.
 fn coerce_str_key(key: &Expr, indifferent: bool) -> String {
     match &*key.node {
         ExprNode::Lit { value: Literal::Sym { value } } => ruby_quoted(value.as_str()),
-        ExprNode::Lit { value: Literal::Str { .. } } => emit_expr(key),
-        _ if !indifferent && !matches!(key.ty, Some(Ty::Sym)) => emit_expr(key),
-        _ => {
+        ExprNode::Lit {
+            value:
+                Literal::Str { .. }
+                | Literal::Int { .. }
+                | Literal::Float { .. }
+                | Literal::Bool { .. }
+                | Literal::Nil,
+        } => emit_expr(key),
+        _ if matches!(key.ty, Some(Ty::Sym)) => {
             let k = emit_expr(key);
             if recv_needs_parens(key) { format!("({k}).to_s") } else { format!("{k}.to_s") }
         }
+        _ if !indifferent
+            || matches!(
+                key.ty,
+                Some(Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil)
+            ) =>
+        {
+            emit_arg(key)
+        }
+        _ => format!("ActiveSupport.indifferent_key({})", emit_arg(key)),
     }
 }
 
@@ -1396,13 +1535,21 @@ fn coerce_str_sym_key(key: &Expr) -> String {
 /// normalized here at the single emit chokepoint (covering the dynamic
 /// `h[x]` → `h[x.to_s]` case a literal-only pre-pass could not).
 fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<String> {
-    let recv_s = emit_expr(recv);
+    let recv_s = emit_postfix_recv(recv);
     let indifferent = is_indifferent_params(recv);
+    let param_value = matches!(
+        recv.ty.as_ref().map(Ty::peel_nilable),
+        Some(Ty::Class { id, .. }) if id.0.as_str() == crate::analyze::PARAM_VALUE
+    );
     match method {
         "[]" if args.len() == 1 => {
             let key = &args[0];
-            let param_value = matches!(recv.ty.as_ref(), Some(Ty::Class { id, .. })
-                if id.0.as_str() == crate::analyze::PARAM_VALUE);
+            if matches!(&*key.node, ExprNode::Splat { .. }) {
+                return Some(format!("{recv_s}[*ActiveSupport.indifferent_keys([{}])]", emit_arg(key)));
+            }
+            if matches!(&*key.node, ExprNode::ForwardArgs) {
+                return Some(format!("{recv_s}[{}]", emit_arg(key)));
+            }
             let string_key = matches!(&*key.node,
                 ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })
                 || key.ty.as_ref().is_some_and(Ty::is_stringish);
@@ -1413,13 +1560,25 @@ fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<Stri
             };
             Some(format!("{recv_s}[{key_s}]"))
         }
-        "[]=" if args.len() == 2 => Some(format!(
-            "{recv_s}[{}] = {}",
-            coerce_str_key(&args[0], indifferent),
-            emit_arg(&args[1])
-        )),
+        "[]=" if args.len() == 2 => {
+            let key_s = if matches!(&*args[0].node, ExprNode::Splat { .. }) {
+                format!("*ActiveSupport.indifferent_keys([{}])", emit_arg(&args[0]))
+            } else if matches!(&*args[0].node, ExprNode::ForwardArgs) {
+                emit_arg(&args[0])
+            } else {
+                coerce_str_key(&args[0], indifferent)
+            };
+            Some(format!("{recv_s}[{key_s}] = {}", emit_arg(&args[1])))
+        }
         "fetch" | "key?" | "has_key?" | "include?" | "delete" if !args.is_empty() => {
-            let mut parts = vec![coerce_str_sym_key(&args[0])];
+            let first = if matches!(&*args[0].node, ExprNode::Splat { .. }) {
+                emit_arg(&args[0])
+            } else if matches!(method, "key?" | "has_key?") || !param_value {
+                coerce_str_key(&args[0], indifferent)
+            } else {
+                coerce_str_sym_key(&args[0])
+            };
+            let mut parts = vec![first];
             parts.extend(args[1..].iter().map(emit_arg));
             Some(format!("{recv_s}.{method}({})", parts.join(", ")))
         }
@@ -1487,6 +1646,42 @@ pub(super) fn emit_send_base(
             }
         }
     }
+    // `OpenSSL::PKey::RSA.new(pem_or_der)` (or `RSA.new(pem, "")` with empty
+    // passphrase): Spinel's `packages/openssl` parses PEM/DER keys via
+    // `OpenSSL::PKey.read(pem_or_der)` (its `RSA#initialize` takes raw
+    // modulus/exponent bytes). Only rewrite during Spinel application emission:
+    // CRuby/JRuby handle `RSA.new(pem[, ""])` natively (preserving RSAError for
+    // non-RSA keys and non-prompting empty passphrases on encrypted PEMs), and
+    // expression round-trip (`roundhouse-ast --round-trip`) must preserve IR.
+    // Also restrict to String-typed / String-literal arg 0 so integer bit-length
+    // generation (`RSA.new(2048)` or `RSA.new(ENV.fetch("RSA_BITS", 2048))`)
+    // stays untouched, and verify the decoded key is actually an RSA key.
+    let rsa_pem_arg = spinel_app_emit_enabled()
+        && (args.len() == 1
+            || (args.len() == 2
+                && matches!(&*args[1].node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty())))
+        && (matches!(args[0].ty, Some(Ty::Str))
+            || matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } }));
+    if m == "new" && rsa_pem_arg {
+        if let Some(r) = recv {
+            if let ExprNode::Const { path } = &*r.node
+                && {
+                    let mut segs = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty());
+                    segs.next() == Some("OpenSSL")
+                        && segs.next() == Some("PKey")
+                        && segs.next() == Some("RSA")
+                        && segs.next().is_none()
+                }
+            {
+                // A rooted receiver (`::OpenSSL`) stays rooted: an app module's own `OpenSSL` would take a bare one.
+                let o = if path.first().is_some_and(|s| s.as_str().is_empty()) { "::OpenSSL" } else { "OpenSSL" };
+                return format!(
+                    "({o}::PKey.read({}).tap {{ |_rh_k| raise(defined?({o}::PKey::RSAError) ? {o}::PKey::RSAError : {o}::PKey::PKeyError, \"Neither PUB key nor PRIV key: not an RSA key\") unless _rh_k.is_a?({o}::PKey::RSA) }})",
+                    args_s[0]
+                );
+            }
+        }
+    }
     // Indexing a statically string-keyed hash (`Hash[String, _]`, e.g.
     // request `params`) with a Ruby symbol/dynamic key: coerce the key to
     // a string here, the single emit chokepoint, so no `h[:sym]` survives
@@ -1495,6 +1690,25 @@ pub(super) fn emit_send_base(
         if is_string_keyed_hash(r) {
             if let Some(s) = emit_str_hash_access(r, m, args) {
                 return s;
+            }
+        } else if holds_indifferent_params_for_splat(r) {
+            match m {
+                "[]" if args.len() == 1 && matches!(&*args[0].node, ExprNode::Splat { .. }) => {
+                    return format!(
+                        "{}[*ActiveSupport.indifferent_keys([{}])]",
+                        emit_postfix_recv(r),
+                        emit_arg(&args[0])
+                    );
+                }
+                "[]=" if args.len() == 2 && matches!(&*args[0].node, ExprNode::Splat { .. }) => {
+                    return format!(
+                        "{}[*ActiveSupport.indifferent_keys([{}])] = {}",
+                        emit_postfix_recv(r),
+                        emit_arg(&args[0]),
+                        emit_arg(&args[1])
+                    );
+                }
+                _ => {}
             }
         }
     }
@@ -1505,7 +1719,7 @@ pub(super) fn emit_send_base(
     // `[]=`, not valid Ruby in those positions).
     if m == "[]" && !args_s.is_empty() {
         if let Some(r) = recv {
-            return format!("{}[{}]", emit_postfix_recv(r), args_s.join(", "));
+            return format!("{}[{}]", emit_postfix_recv(r), index_args(args, &args_s));
         }
     }
     if m == "[]=" && args_s.len() == 2 {
@@ -1581,7 +1795,7 @@ pub(super) fn emit_send_base(
         return format!("{method} {}", args_s.join(", "));
     }
     match (recv, m) {
-        (Some(r), "[]") => format!("{}[{}]", emit_postfix_recv(r), args_s.join(", ")),
+        (Some(r), "[]") => format!("{}[{}]", emit_postfix_recv(r), index_args(args, &args_s)),
         // Binary operator methods (`@x == 0`, `a + b`) round-trip as
         // infix syntax — Ruby parses them as `Send` with method names
         // like `==`, `+`, etc., but emitting `recv.== 0` is technically
@@ -1827,7 +2041,7 @@ fn with_block_locals(ps: Vec<String>, block_locals: &[Symbol]) -> String {
 /// body; `do … end` spans multiple lines when the body has newlines.
 pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
     use crate::expr::BlockStyle;
-    let ExprNode::Lambda { params, rest_param, extra_params, block_locals, body, block_style, .. } = &*block.node else {
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, block_style, .. } = &*block.node else {
         // A non-Lambda block expression is a Proc FORWARD (`&block` —
         // ingest lowers the block-pass arg to a bare Var in the block
         // slot). Rendering it as a literal `{ block }` block made the
@@ -1851,7 +2065,13 @@ pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
     // The splat has to survive to the emitted source: the body reads
     // `args`, and an emitted module answers a bare name from its own
     // functions when no local binds it.
-    let ps = lambda_params(params, extra_params, rest_param.as_ref());
+    let mut ps = lambda_params(params, extra_params, rest_param.as_ref());
+    if let Some(b) = block_param {
+        ps.push(format!("&{b}"));
+    }
+    if block.hint() == &Some(crate::expr::IrHint::TakesRowApart) && ps.len() == 1 {
+        ps[0].push(',');
+    }
     let params_str = if ps.is_empty() && block_locals.is_empty() {
         String::new()
     } else {
@@ -1987,16 +2207,35 @@ pub(super) fn emit_literal(l: &Literal) -> String {
     }
 }
 
+/// The brackets close an endless range, so `s[1..]` keeps its source spelling.
+fn index_args(args: &[Expr], rendered: &[String]) -> String {
+    match (args, rendered) {
+        ([arg], [text]) if matches!(&*arg.node, ExprNode::Range { end: None, .. }) => {
+            text.strip_prefix('(').and_then(|t| t.strip_suffix(')')).unwrap_or(text).to_string()
+        }
+        _ => rendered.join(", "),
+    }
+}
+
 fn emit_lvalue(lv: &LValue) -> String {
     match lv {
         LValue::Var { name, .. } => name.to_string(),
         LValue::Ivar { name } => format!("@{name}"),
         LValue::Attr { recv, name } => format!("{}.{name}", emit_postfix_recv(recv)),
         LValue::Index { recv, index } => {
-            // Index-write target (`h[:x] = …`): coerce the key when writing
-            // to a string-keyed hash, same as the read path above.
-            let key = if is_string_keyed_hash(recv) {
-                coerce_str_key(index, is_indifferent_params(recv))
+            // Index-write target (`h[:x] = …`, `h[*keys] ||= …`): coerce the key when writing
+            // to a string-keyed hash, preserving splat packets for both Hash Symbol keys and
+            // multi-argument String slicing.
+            let key = if matches!(&*index.node, ExprNode::Splat { .. })
+                && holds_indifferent_params_for_splat(recv)
+            {
+                format!("*ActiveSupport.indifferent_keys([{}])", emit_arg(index))
+            } else if is_string_keyed_hash(recv) {
+                if matches!(&*index.node, ExprNode::ForwardArgs) {
+                    emit_arg(index)
+                } else {
+                    coerce_str_key(index, is_indifferent_params(recv))
+                }
             } else {
                 emit_expr(index)
             };

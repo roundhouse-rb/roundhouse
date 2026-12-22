@@ -40,3 +40,34 @@ module ActionDispatch
     end
   end
 end
+
+# Rails' `ActionController::Base#response_body` is an Array of body chunks,
+# so callers like `response_body.sum(&:bytesize)` expect `Enumerable#sum` over
+# chunks rather than `String#sum`'s 16-bit ASCII checksum, while existing
+# callers/tests expect String methods (`strip`, `==`, `to_s`) on `response_body`.
+if defined?(ActionController::Base)
+  module ActionController
+    class ResponseBodyString < String
+      DEFAULT_SUM = Object.new.freeze
+
+      def sum(init = DEFAULT_SUM, &block)
+        if block
+          [self].sum(init.equal?(DEFAULT_SUM) ? 0 : init, &block)
+        else
+          init.equal?(DEFAULT_SUM) ? super() : super(init)
+        end
+      end
+    end
+
+    module ResponseBodyStringMethods
+      def response_body
+        ResponseBodyString.new(super.to_s)
+      end
+
+      def __rh_response_body
+        ResponseBodyString.new(super.to_s)
+      end
+    end
+    Base.prepend(ResponseBodyStringMethods)
+  end
+end

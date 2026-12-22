@@ -734,6 +734,42 @@ class BaseTest < Minitest::Test
     assert_equal 1, rel.count
   end
 
+  def test_group_sum_answers_a_hash_per_group
+    3.times { |i| it = Item.new; it.title = "T#{i % 2}"; it.save() }
+    got = ActiveRecord::Relation.new(Item).group("title").group_sum_integer(:id)
+    assert_equal 4, got["T0"]
+    assert_equal 2, got["T1"]
+    halves = ActiveRecord::Relation.new(Item).group("title").group_sum("id * 0.5")
+    assert_equal 2.0, halves["T0"]
+    assert_equal 0, ActiveRecord::Relation.new(Item).none.group("title").group_sum(:id).length
+  end
+
+  def test_group_count_keeps_the_window
+    3.times { |i| it = Item.new; it.title = "T#{i % 2}"; it.save() }
+    rel = ActiveRecord::Relation.new(Item).group("title").order("title DESC").limit(1)
+    assert_equal 1, rel.group_count.length
+    assert_equal 1, rel.group_count["T1"]
+    assert_equal 1, rel.distinct.group_count["T1"]
+    assert_equal 1, rel.distinct.group_count.length
+    assert_equal 2, rel.group_sum_integer(:"items.id")["T1"]
+  end
+
+  def test_grouped_aggregates_answer_to_rails_aliases_in_an_order
+    3.times { |i| it = Item.new; it.title = "T#{i % 2}"; it.save() }
+    grouped = ActiveRecord::Relation.new(Item).group("title")
+    assert_equal ["T0", "T1"], grouped.order("count_all DESC").group_count.keys
+    assert_equal ["T1", "T0"], grouped.order("sum_id_1").group_sum("(id + 1)").keys
+    assert_equal ["T1", "T0"], grouped.distinct.order("title DESC").group_count.keys
+  end
+
+  def test_group_count_of_counts_a_column_per_group
+    3.times { |i| it = Item.new; it.title = "T#{i % 2}"; it.save() }
+    rel = ActiveRecord::Relation.new(Item).group("title").having("COUNT(*) > 1")
+    got = rel.group_count_of(:id)
+    assert_equal 2, got["T0"]
+    assert_equal 1, got.length
+  end
+
   def test_group_count_distinct_counts_distinct_ids_per_group
     2.times { it = Item.new; it.title = "T0"; it.save() }
     rel = ActiveRecord::Relation.new(Item)

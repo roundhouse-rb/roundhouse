@@ -646,7 +646,8 @@ fn is_date_const(e: &Expr) -> bool {
         && path.iter().rev().skip(1).all(|s| s.as_str().is_empty()))
 }
 
-/// Every `tz.tzinfo` and `Time.zone.tzinfo` the app makes, in its views,
+/// Every `tz.tzinfo`, `Time.zone.tzinfo` and zone lookup by name
+/// (`Time.find_zone(…)`, `ActiveSupport::TimeZone[…]`) the app makes, in its views,
 /// controllers, models and library classes. `ActiveSupport::TimeZone`
 /// and `TimeZoneInfo` are ruby-family runtime classes, so
 /// `project::report_tzinfo_reads` refuses these on the other targets.
@@ -659,6 +660,10 @@ pub(crate) fn tzinfo_reads(app: &App) -> Vec<Span> {
                     // A lookup's zone-or-nil too (`Time.find_zone(…)`).
                     || matches!(r.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveSupport::TimeZone")))
                 // `Time.zone.tzinfo` as this pass grounds it, which keeps the call's span.
+                // A zone looked up by name (`Time.find_zone(…)`, `TimeZone[…]`, as this pass grounds them).
+                || (matches!(method.as_str(), "lookup" | "find_zone" | "[]")
+                    && args.len() == 1
+                    && (is_time_zone_class(r) || (method.as_str() == "find_zone" && is_root_time_const(r))))
                 || (method.as_str() == "current_tzinfo"
                     && args.is_empty()
                     && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport")))
@@ -737,4 +742,47 @@ fn is_int_value(e: &Expr) -> bool {
         Some(t) => is_int(t),
         None => false,
     }
+}
+
+/// A method `ActiveSupport::TimeZone` answers and nil does not: a call
+/// of one on a lookup by name dispatches on the zone, or raises
+/// NoMethodError on nil. `to_s` is nil's too, so it reads the lookup as
+/// the zone-or-nil it is.
+pub(crate) fn zone_only_method(method: &str) -> bool {
+    matches!(method, "name" | "utc_offset" | "formatted_offset" | "now" | "iso8601" | "tzinfo")
+}
+
+/// `Time.find_zone("<name>")` (or the `TimeZone.lookup` this pass
+/// grounds it to) with a String literal that Rails' MAPPING names, or the
+/// IANA identifier it maps one to. Only such a lookup that is called on
+/// directly with a `zone_only_method` is typed as a zone: elsewhere it
+/// stays the zone-or-nil it is in Rails, which answers nil where the
+/// host has no zone file for the name.
+pub(crate) fn literal_zone_lookup(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+        if ((method.as_str() == "find_zone" && is_root_time_const(r))
+            || (method.as_str() == "lookup" && is_time_zone_class(r)))
+            && matches!(args.as_slice(), [name] if matches!(&*name.node,
+                ExprNode::Lit { value: Literal::Str { value } } if rails_zone_name(value))))
+}
+
+/// A name Rails' `ActiveSupport::TimeZone::MAPPING` lists, or the IANA
+/// identifier it maps one to. Read from the runtime's own table
+/// (`ZONE_NAMES` in runtime/ruby/active_support_ext.rb), so the two
+/// cannot drift.
+pub(crate) fn rails_zone_name(name: &str) -> bool {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            let src = include_str!("../../runtime/ruby/active_support_ext.rb");
+            let start = src.find("ZONE_NAMES = {").expect("ZONE_NAMES table");
+            let end = start + src[start..].find("}.freeze").expect("end of ZONE_NAMES");
+            src[start..end]
+                .lines()
+                .filter_map(|line| line.trim().strip_suffix(',').unwrap_or(line.trim()).split_once(" => "))
+                .flat_map(|(k, v)| [k, v])
+                .map(|q| q.trim().trim_matches('"').to_string())
+                .collect()
+        })
+        .contains(name)
 }

@@ -342,7 +342,7 @@ fn rewrite_stdlib_const(name: &str) -> Option<&'static str> {
 fn try_string_builder(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
         IrHint::MutableStringLiteral => None, // emitted as the plain literal
-        IrHint::StrictLambdaBlock => None,
+        IrHint::StrictLambdaBlock | IrHint::TakesRowApart => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign {
                 target: LValue::Var { name, .. }, ..
@@ -748,7 +748,7 @@ fn emit_node(n: &ExprNode) -> String {
                 format!("return {}", emit_expr(value))
             }
         }
-        ExprNode::Super { args } => match args {
+        ExprNode::Super { args, .. } => match args {
             None => "super".to_string(),
             Some(args) => {
                 let args_s: Vec<String> = args.iter().map(emit_arg).collect();

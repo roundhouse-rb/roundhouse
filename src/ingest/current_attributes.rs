@@ -34,7 +34,7 @@
 //! value`). Same reasoning as the concern splices: resolve it in the IR
 //! once, for all thirteen targets.
 
-use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
+use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, MethodVisibility};
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
 
@@ -65,6 +65,7 @@ pub fn lower_current_attributes(app: &mut crate::App) {
             Ok(classes) if diags.is_empty() => {
                 let mut methods: Vec<MethodDef> = classes.into_iter().flat_map(|c| c.methods).collect();
                 place_defaults(&mut methods, &defaults);
+                copy_formals(&mut methods, &lc.methods);
                 for (name, signature) in declare_attribute_types(&mut methods, &declared) {
                     signatures.push((lc.name.clone(), name, signature));
                 }
@@ -195,22 +196,21 @@ fn default_value(value: &Expr) -> Option<Expr> {
     }
 }
 
+/// Whether `e` reads the same in another method of the class: no `self`, no ivar and no call without a receiver
+/// but to one of `readers`, which the class side answers too.
+fn context_free(e: &Expr, readers: &[Symbol]) -> bool {
+    let here = match &*e.node {
+        ExprNode::SelfRef | ExprNode::Ivar { .. } | ExprNode::Return { .. } | ExprNode::Yield { .. } | ExprNode::Super { .. } => false,
+        ExprNode::Send { recv: None, method, args, .. } => args.is_empty() && readers.contains(method),
+        _ => true,
+    };
+    let mut children = true;
+    e.node.for_each_child(&mut |c| children &= context_free(c, readers));
+    here && children
+}
+
 /// Inlined into `__reset_attributes`, `self`/ivars/receiverless calls would read the instance rather than the closure's class, a captured local would be unbound, and a non-final `return` would leave reset.
 fn callable_body(body: &Expr) -> Option<Expr> {
-    fn context_free(e: &Expr) -> bool {
-        let here = !matches!(
-            &*e.node,
-            ExprNode::SelfRef
-                | ExprNode::Ivar { .. }
-                | ExprNode::Return { .. }
-                | ExprNode::Yield { .. }
-                | ExprNode::Super { .. }
-                | ExprNode::Send { recv: None, .. }
-        );
-        let mut children = true;
-        e.node.for_each_child(&mut |c| children &= context_free(c));
-        here && children
-    }
     fn assigned(e: &Expr, out: &mut Vec<Symbol>) {
         if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. } = &*e.node {
             out.push(name.clone());
@@ -238,7 +238,7 @@ fn callable_body(body: &Expr) -> Option<Expr> {
             *last = value.clone();
         }
     }
-    context_free(&body).then_some(body)
+    context_free(&body, &[]).then_some(body)
 }
 
 /// The synthesized `__reset_attributes` assigns nil; a declared default replaces that value.
@@ -257,6 +257,78 @@ fn place_defaults(methods: &mut [MethodDef], defaults: &[(Symbol, Expr)]) {
 }
 
 const RESET_ATTRIBUTES: &str = "__reset_attributes";
+
+/// What the forwarder of `method` takes and hands on, each in its
+/// parentheses: `Current.add("tea", count: 2)` reaches `def add(item,
+/// count: 1)` with both, and `Current.twice { … }` with its block. The defaults
+/// are put in by [`copy_formals`], from the method itself. One that asks
+/// the instance (`zone = default_zone`, a private method, or an ivar) has
+/// to be left to it, so what was given is handed on as it came.
+fn forwarded_arguments(method: &MethodDef, attrs: &[Symbol]) -> (String, String) {
+    if method.params.iter().filter_map(|p| p.default.as_ref()).any(|default| !context_free(default, attrs)) {
+        let given = "(*__args, **__opts, &__blk)".to_string();
+        return (given.clone(), given);
+    }
+    let (mut formals, mut actuals) = (Vec::new(), Vec::new());
+    for param in &method.params {
+        let name = param.name.as_str();
+        // `(...)` is handed on in its three parts: these two and, below, the block.
+        if param.forwarding {
+            formals.push("*__args, **__opts".to_string());
+            actuals.push("*__args, **__opts".to_string());
+            continue;
+        }
+        // A keyword reads as one even where ingest keeps it as a positional with a default.
+        let (formal, actual) = if param.from_kwrest || param.keyword && param.rest {
+            (format!("**{name}"), format!("**{name}"))
+        } else if param.rest {
+            (format!("*{name}"), format!("*{name}"))
+        } else if param.keyword || param.from_keyword {
+            // `for: for` does not parse: a reserved word is read as a local through its binding.
+            let read = if crate::naming::is_reserved_local(name) {
+                format!("binding.local_variable_get(:{name})")
+            } else {
+                name.to_string()
+            };
+            (format!("{name}:"), format!("{name}: {read}"))
+        } else {
+            (name.to_string(), name.to_string())
+        };
+        formals.push(formal);
+        actuals.push(actual);
+    }
+    let block = method.block_param.as_ref().map(|b| b.name.as_str());
+    let takes_one = method.params.iter().any(|p| p.forwarding) || yields(&method.body);
+    if let Some(block) = block.or_else(|| takes_one.then_some("__blk")) {
+        formals.push(format!("&{block}"));
+        actuals.push(format!("&{block}"));
+    }
+    if formals.is_empty() {
+        return Default::default();
+    }
+    (format!("({})", formals.join(", ")), format!("({})", actuals.join(", ")))
+}
+
+/// Gives each forwarder that names the parameters of the method it stands
+/// for those parameters, defaults and all.
+fn copy_formals(forwarders: &mut [MethodDef], written: &[MethodDef]) {
+    for forwarder in forwarders.iter_mut().filter(|m| m.receiver == MethodReceiver::Class) {
+        let own = written.iter().rev().find(|m| m.receiver == MethodReceiver::Instance && m.name == forwarder.name);
+        if let Some(method) = own
+            && forwarder.params.iter().map(|p| &p.name).eq(method.params.iter().map(|p| &p.name))
+            && !forwarder.name.as_str().ends_with('=')
+        {
+            forwarder.params = method.params.clone();
+        }
+    }
+}
+
+/// Whether the body yields to the method's block (one in a nested block does too).
+fn yields(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Yield { .. });
+    e.node.for_each_child(&mut |c| found |= yields(c));
+    found
+}
 
 /// The synthesized reader answers, and the writer takes, an
 /// attribute's declared type, nilable: every attribute reads nil until
@@ -381,7 +453,7 @@ enum SuperTarget {
 
 fn rewrite_super(expr: &mut Expr, target: &SuperTarget) {
     expr.node.for_each_child_mut(&mut |c| rewrite_super(c, target));
-    let ExprNode::Super { args } = &*expr.node else { return };
+    let ExprNode::Super { args, .. } = &*expr.node else { return };
     let span = expr.span;
     let node = match target {
         SuperTarget::Read(ivar) if args.as_ref().is_none_or(|a| a.is_empty()) => ExprNode::Ivar { name: ivar.clone() },
@@ -499,7 +571,8 @@ fn synthesized_source(
 
     // Class-level forwarders — the surface app code actually calls
     // (`Current.user`, `Current.account`). Rails gets these from
-    // `method_missing`; a statically-resolved target needs them real.
+    // `method_missing`, which sends a public method on and refuses a
+    // private one; a statically-resolved target needs them real.
     let mut forwarded: Vec<String> = vec!["reset".to_string()];
     for a in attrs {
         forwarded.push(a.as_str().to_string());
@@ -509,7 +582,7 @@ fn synthesized_source(
         forwarded.push(d.name.clone());
     }
     for m in &lc.methods {
-        if m.receiver == MethodReceiver::Instance && m.name.as_str() != "initialize" {
+        if m.receiver == MethodReceiver::Instance && m.visibility == MethodVisibility::Public && m.name.as_str() != "initialize" {
             forwarded.push(m.name.as_str().to_string());
         }
     }
@@ -521,8 +594,14 @@ fn synthesized_source(
                 "  def self.{attr}=(value)\n    {class}.instance.{attr} = value\n  end\n\n"
             ));
         } else {
+            let written = lc
+                .methods
+                .iter()
+                .rev()
+                .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name);
+            let (formals, actuals) = written.map(|m| forwarded_arguments(m, attrs)).unwrap_or_default();
             body.push_str(&format!(
-                "  def self.{name}\n    {class}.instance.{name}\n  end\n\n"
+                "  def self.{name}{formals}\n    {class}.instance.{name}{actuals}\n  end\n\n"
             ));
         }
     }

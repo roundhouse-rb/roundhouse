@@ -107,10 +107,10 @@ raise "write frac expire" unless cache.write("sheets/frac/short", "gone", expire
 sleep 0.08
 raise "read frac expired" unless cache.read("sheets/frac/short").nil?
 
-# Negative TTL clears immediately and fails conditional write.
+# Negative TTL clears immediately; a conditional write over no live entry answers true, as Rails 8.1's MemoryStore does.
 raise "write neg" unless cache.write("sheets/neg", "x", expires_in: -1.5) == true
 raise "read neg" unless cache.read("sheets/neg").nil?
-raise "write neg ue" unless cache.write("sheets/neg_ue", "x", unless_exist: true, expires_in: -0.5) == false
+raise "write neg ue" unless cache.write("sheets/neg_ue", "x", unless_exist: true, expires_in: -0.5) == true
 raise "read neg ue" unless cache.read("sheets/neg_ue").nil?
 
 raise "lock acquire" unless cache.write("sheets/lock/1", true, unless_exist: true, expires_in: 60) == true

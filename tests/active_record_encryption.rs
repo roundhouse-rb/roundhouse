@@ -553,3 +553,105 @@ puts "APP_METHOD_REF_OK"
     let boot = std::fs::read_to_string(out_clean.join("boot.rb")).unwrap();
     assert!(!boot.contains("active_record_encryption"), "{boot}");
 }
+
+#[test]
+fn rails_application_configure_encryption_initializer_runs_at_boot() {
+    let app = App::new();
+    app.write(
+        "config/initializers/active_record_encryption.rb",
+        r##"Rails.application.configure do
+  generator = ActiveSupport::KeyGenerator.new(
+    Rails.application.secret_key_base,
+    hash_digest_class: OpenSSL::Digest::SHA256
+  )
+  derived = ->(name) { generator.generate_key("active_record_encryption/#{name}", 32).unpack1("H*") }
+
+  %i[primary_key deterministic_key key_derivation_salt].each do |name|
+    config.active_record.encryption[name] = ENV["ACTIVE_RECORD_ENCRYPTION_#{name.upcase}"].presence || derived.call(name)
+  end
+end
+"##,
+    );
+
+    let (ok_spinel, err_spinel, out_spinel) = app.emit("spinel");
+    assert!(ok_spinel, "spinel emit failed:\n{err_spinel}");
+    assert!(
+        !err_spinel.contains("unconsumed_initializer"),
+        "expected configure initializer to be consumed on spinel:\n{err_spinel}"
+    );
+    assert!(out_spinel.join("runtime/active_record_encryption.rb").exists());
+
+    let (ok_ruby, err_ruby, out_ruby) = app.emit("ruby");
+    assert!(ok_ruby, "ruby emit failed:\n{err_ruby}");
+    assert!(
+        !err_ruby.contains("unconsumed_initializer"),
+        "expected configure initializer to be consumed:\n{err_ruby}"
+    );
+    let inits = std::fs::read_to_string(out_ruby.join("config/initializers.rb")).unwrap();
+    assert!(
+        inits.contains("ActiveRecord::Encryption.config[name] ="),
+        "expected rewritten ActiveRecord::Encryption.config assignment:\n{inits}"
+    );
+
+    let probe = r##"
+ENV["SECRET_KEY_BASE"] = "test-secret-key-base-for-encryption"
+require_relative "boot"
+Db.configure(":memory:")
+Schema.statements.each { |sql| Db.exec(sql) }
+ActiveRecord.adapter = SqliteAdapter
+
+raise "missing primary_key" if ActiveRecord::Encryption.config[:primary_key].to_s.empty?
+raise "missing deterministic_key" if ActiveRecord::Encryption.config[:deterministic_key].to_s.empty?
+raise "missing salt" if ActiveRecord::Encryption.config[:key_derivation_salt].to_s.empty?
+
+c = Credential.create!(slug: "demo", token: "s3cr3t-token", email: "Ada@Example.com")
+reloaded = Credential.find(c.id)
+raise "token mismatch: #{reloaded.token.inspect}" unless reloaded.token == "s3cr3t-token"
+raise "email mismatch: #{reloaded.email.inspect}" unless reloaded.email == "ada@example.com"
+found = Credential.find_by(email: "ADA@EXAMPLE.COM")
+raise "deterministic lookup failed" unless found && found.id == c.id
+puts "RAILS_CONFIGURE_ENCRYPTION_OK"
+"##;
+    std::fs::write(out_ruby.join("_probe.rb"), probe).unwrap();
+    let run = Command::new("ruby")
+        .arg(out_ruby.join("_probe.rb"))
+        .current_dir(&out_ruby)
+        .output()
+        .expect("run ruby probe");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && stdout.contains("RAILS_CONFIGURE_ENCRYPTION_OK"),
+        "rails configure encryption probe failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+const CONFIGURE_ENCRYPTION_LINE: &str = "  config.active_record.encryption.primary_key = \"k\" * 32\n";
+
+// A jump or a bare call needing the application as self is not unwrapped to the initializers file's top level.
+#[test]
+fn a_configure_block_that_jumps_or_needs_application_self_is_left_on_the_ledger() {
+    for (label, extra) in [("bare self call", "  puts secret_key_base\n"), ("next", "  next if ENV[\"SKIP_ENCRYPTION\"]\n")] {
+        let app = App::new();
+        app.write(
+            "config/initializers/active_record_encryption.rb",
+            &format!("Rails.application.configure do\n{extra}{CONFIGURE_ENCRYPTION_LINE}end\n"),
+        );
+        let (_, _, out_ruby) = app.emit("ruby");
+        let inits = std::fs::read_to_string(out_ruby.join("config/initializers.rb")).unwrap_or_default();
+        assert!(!inits.contains("ActiveRecord::Encryption.config.primary_key"), "{label}: unwrapped:\n{inits}");
+    }
+}
+
+// A `return` leaves the method even inside a loop, and the unwrapped initializers file has none.
+#[test]
+fn a_configure_block_returning_from_a_loop_is_left_on_the_ledger() {
+    let app = App::new();
+    app.write(
+        "config/initializers/active_record_encryption.rb",
+        &format!("Rails.application.configure do\n  while ENV[\"SKIP_ENCRYPTION\"]\n    return\n  end\n{CONFIGURE_ENCRYPTION_LINE}end\n"),
+    );
+    let (_, _, out_ruby) = app.emit("ruby");
+    let inits = std::fs::read_to_string(out_ruby.join("config/initializers.rb")).unwrap_or_default();
+    assert!(!inits.contains("ActiveRecord::Encryption.config.primary_key"), "unwrapped:\n{inits}");
+}

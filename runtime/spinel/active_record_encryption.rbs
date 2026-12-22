@@ -10,6 +10,8 @@ module ActiveRecord
       attr_accessor compression_threshold: Integer
 
       def initialize: () -> void
+      def []: (Symbol | String key) -> untyped
+      def []=: (Symbol | String key, untyped value) -> untyped
     end
 
     def self.config: () -> Config

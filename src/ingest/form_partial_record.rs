@@ -86,7 +86,7 @@ fn renders(e: &mut Expr, param: &Symbol, model: Option<&str>, found: &mut Vec<(S
         [first, ..] if matches!(&*first.node, ExprNode::Hash { kwargs: true, .. }) => {
             let ExprNode::Hash { entries, .. } = &mut *first.node else { return };
             let path = entries.iter().find_map(|(k, v)| match (&*k.node, &*v.node) {
-                (ExprNode::Lit { value: Literal::Sym { value: key } }, ExprNode::Lit { value: Literal::Str { value } }) if key.as_str() == "partial" => Some(value.clone()),
+                (ExprNode::Lit { value: Literal::Sym { value: key } }, ExprNode::Lit { value: Literal::Str { value } }) if matches!(key.as_str(), "partial" | "layout") => Some(value.clone()),
                 _ => None,
             });
             let Some((_, v)) = entries.iter_mut().find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "locals")) else { return };

@@ -155,14 +155,16 @@ puts "nil builder passed"
     assert!(run.stdout.contains("nil builder passed"), "{}", run.stdout);
 }
 
-/// A form's record list held in a local or a partial local: the lowering reads scope and record from a literal list's
-/// elements only, and used to take the list itself for the record without a word.
+/// A form's record list built other than as a literal list, in a local or handed to a partial: the lowering reads
+/// scope and record from a literal list's elements only, and used to take the list itself for the record without a
+/// word.
 #[test]
 fn a_record_list_held_in_a_local_is_reported() {
     for (view, partial) in [
-        ("<% route = [:admin, @article] %><%= form_with(model: route) do |f| %><%= f.text_field :title %><% end %>\n", None),
+        ("<% route = [:admin] + [@article] %><%= form_with(model: route) do |f| %><%= f.text_field :title %><% end %>\n", None),
+        // A render that passes the partial's list through a local, which the copy per literal list cannot read.
         (
-            "<%= render \"list_form\", model: [:admin, @article] %>\n",
+            "<% route = [:admin] + [@article] %><%= render \"list_form\", model: route %>\n",
             Some("<%= form_with(model: model) do |f| %><%= f.text_field :title %><% end %>\n"),
         ),
     ] {

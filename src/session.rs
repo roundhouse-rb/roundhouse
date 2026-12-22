@@ -139,6 +139,27 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
                 }
             }
         }
+        for tm in &mut app.test_modules {
+            for class in &mut tm.inner_classes {
+                for method in &mut class.methods {
+                    for param in &mut method.params {
+                        if param.from_keyword {
+                            param.keyword = true;
+                            param.from_keyword = false;
+                        }
+                        if param.from_kwrest {
+                            param.keyword = true;
+                            param.rest = true;
+                            param.default = None;
+                            param.from_kwrest = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !ruby_family {
+        crate::lower::for_each_emit_body(app, &mut leave_rows_whole);
     }
     // CRuby keeps `Ractor.make_shareable` and `&Ractor.shareable_proc` as written; no other target has `Ractor` (JRuby never shipped it, Spinel's is unchecked).
     if target != crate::build_target::BuildTarget::Ruby {
@@ -187,6 +208,14 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     refused.extend(analyze_and_lower_with_target(app, target));
     refused
+}
+
+/// The targets that write no Ruby hand a block's lone parameter the whole row, whatever stood behind it.
+fn leave_rows_whole(expr: &mut crate::expr::Expr) {
+    if expr.hint() == &Some(crate::expr::IrHint::TakesRowApart) {
+        expr.set_hint(None);
+    }
+    expr.node.for_each_child_mut(&mut leave_rows_whole);
 }
 
 /// What the target's own tree answers, which `check` still reports for the targets that do not: an external include

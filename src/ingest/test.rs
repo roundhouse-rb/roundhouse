@@ -78,6 +78,7 @@ fn ingest_test_classes(
     let result = super::prism::parse(source, file);
     let root = result.node();
     let file_requires = collect_migration_requires(&root, file);
+    let gem_requires = collect_gem_requires(&root);
     let mut top_classes: Vec<ScopedClass<'_>> = Vec::new();
     collect_top_level_classes(&root, &[], &mut top_classes);
     if top_classes.is_empty() {
@@ -99,7 +100,7 @@ fn ingest_test_classes(
             return Ok(Vec::new());
         };
         test_nodes.push(helper_nodes.remove(first));
-        return ingest_test_class(&test_nodes[0], &helper_nodes, &top_level_loads, &file_requires, file).map(|tm| vec![tm]);
+        return ingest_test_class(&test_nodes[0], &helper_nodes, &top_level_loads, &file_requires, &gem_requires, file).map(|tm| vec![tm]);
     }
     // A later class in this file on one of these (or reopening it) sees
     // it left out or kept. Only for this file: the caller's lists are
@@ -108,7 +109,7 @@ fn ingest_test_classes(
     let modules: IngestResult<Vec<TestModule>> = test_nodes
         .iter()
         .map(|class| {
-            let tm = ingest_test_class(class, &helper_nodes, &top_level_loads, &file_requires, file)?;
+            let tm = ingest_test_class(class, &helper_nodes, &top_level_loads, &file_requires, &gem_requires, file)?;
             let name = tm.name.0.as_str().to_string();
             TEST_CONCERNS.with(|c| {
                 let mut c = c.borrow_mut();
@@ -220,11 +221,71 @@ fn normalize_migration_path(raw: String) -> Option<String> {
     }
 }
 
+fn collect_gem_requires(root: &Node<'_>) -> Vec<String> {
+    let Some(program) = root.as_program_node() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for stmt in program.statements().body().iter() {
+        let Some(call) = stmt.as_call_node() else { continue };
+        if call.receiver().is_some() || call.name().as_slice() != b"require" {
+            continue;
+        }
+        let Some(args) = call.arguments() else { continue };
+        let arg_list: Vec<_> = args.arguments().iter().collect();
+        if arg_list.len() != 1 {
+            continue;
+        }
+        let Some(s) = arg_list[0].as_string_node() else { continue };
+        let Ok(feat) = std::str::from_utf8(s.unescaped()) else { continue };
+        let feat = feat.trim();
+        if feat.is_empty() || feat.starts_with('/') || feat.starts_with('.') {
+            continue;
+        }
+        let root_name = feat.split('/').next().unwrap_or(feat);
+        if matches!(
+            root_name,
+            "test_helper"
+                | "rails_helper"
+                | "spec_helper"
+                | "application_system_test_case"
+                | "rails"
+                | "railties"
+                | "active_support"
+                | "active_model"
+                | "active_record"
+                | "active_job"
+                | "active_storage"
+                | "action_controller"
+                | "action_dispatch"
+                | "action_view"
+                | "action_mailer"
+                | "action_cable"
+                | "action_mailbox"
+                | "action_text"
+                | "minitest"
+                | "mocha"
+                | "webmock"
+                | "capybara"
+                | "selenium"
+                | "sqlite3"
+                | "bundler"
+        ) {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == feat) {
+            out.push(feat.to_string());
+        }
+    }
+    out
+}
+
 fn ingest_test_class(
     (scope, class): &ScopedClass<'_>,
     top_level_helper_nodes: &[ScopedClass<'_>],
     top_level_loads: &[Expr],
     file_requires: &[String],
+    gem_requires: &[String],
     file: &str,
 ) -> IngestResult<TestModule> {
     let mut name_path = scope.clone();
@@ -439,6 +500,7 @@ fn ingest_test_class(
         unharnessed: unharnessed_base.map(|b| ClassId(Symbol::from(b.as_str()))),
         top_level_loads: top_level_loads.to_vec(),
         file_requires: file_requires.to_vec(),
+        gem_requires: gem_requires.to_vec(),
     })
 }
 
@@ -588,6 +650,7 @@ fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &Cl
         include_statements: Vec::new(),
         methods: vec![hook],
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -1480,6 +1543,75 @@ fn class_body_statement(
                 if let Some(arg) = args.arguments().iter().next() {
                     if let Some(path) = constant_path_of(&arg) {
                         acc.target = Some(ClassId(Symbol::from(path.join("::"))));
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        if call.receiver().is_none()
+            && matches!(
+                constant_id_str(&call.name()).as_ref(),
+                "attr_reader" | "attr_writer" | "attr_accessor"
+            )
+            && call.block().is_none()
+        {
+            let macro_name = constant_id_str(&call.name());
+            let want_reader = matches!(macro_name.as_ref(), "attr_reader" | "attr_accessor");
+            let want_writer = matches!(macro_name.as_ref(), "attr_writer" | "attr_accessor");
+            if let Some(args) = call.arguments() {
+                for arg in args.arguments().iter() {
+                    let attr = super::util::symbol_value(&arg)
+                        .or_else(|| super::util::string_value(&arg))
+                        .map(Symbol::from);
+                    let Some(attr) = attr else { continue };
+                    let span = Span::synthetic();
+                    if want_reader {
+                        acc.helpers.push(MethodDef {
+                            visibility: crate::dialect::MethodVisibility::Public,
+                            unsupported_formals: None,
+                            has_anonymous_block: false,
+                            name_span: span,
+                            name: attr.clone(),
+                            receiver: MethodReceiver::Instance,
+                            params: Vec::new(),
+                            body: Expr::new(span, ExprNode::Ivar { name: attr.clone() }),
+                            signature: None,
+                            effects: EffectSet::default(),
+                            enclosing_class: Some(name.0.clone()),
+                            kind: AccessorKind::Method,
+                            is_async: false,
+                            mutates_self: false,
+                            block_param: None,
+                        });
+                    }
+                    if want_writer {
+                        let val = Symbol::from("value");
+                        acc.helpers.push(MethodDef {
+                            visibility: crate::dialect::MethodVisibility::Public,
+                            unsupported_formals: None,
+                            has_anonymous_block: false,
+                            name_span: span,
+                            name: Symbol::from(format!("{}=", attr.as_str())),
+                            receiver: MethodReceiver::Instance,
+                            params: vec![crate::dialect::Param::positional(val.clone())],
+                            body: Expr::new(
+                                span,
+                                ExprNode::Assign {
+                                    target: LValue::Ivar { name: attr.clone() },
+                                    value: Expr::new(
+                                        span,
+                                        ExprNode::Var { id: crate::ident::VarId(0), name: val },
+                                    ),
+                                },
+                            ),
+                            signature: None,
+                            effects: EffectSet::default(),
+                            enclosing_class: Some(name.0.clone()),
+                            kind: AccessorKind::Method,
+                            is_async: false,
+                            mutates_self: true,
+                            block_param: None,
+                        });
                     }
                 }
             }

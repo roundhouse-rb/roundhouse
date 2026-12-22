@@ -1,0 +1,6 @@
+admin persisted: <form action="/admin/articles/1" accept-charset="UTF-8" method="post"><input type="hidden" name="_method" value="patch" /><input type="text" value="T" name="article[title]" id="article_title" /></form>
+plain persisted: <form action="/articles/1" accept-charset="UTF-8" method="post"><input type="hidden" name="_method" value="patch" /><input type="text" value="T" name="article[title]" id="article_title" /></form>
+admin new: <form action="/admin/articles" accept-charset="UTF-8" method="post"><input type="text" name="article[title]" id="article_title" /></form>
+plain new: <form action="/articles" accept-charset="UTF-8" method="post"><input type="text" name="article[title]" id="article_title" /></form>
+local admin: <form action="/admin/articles/ID" accept-charset="UTF-8" method="post"><input type="hidden" name="_method" value="patch" /><input type="text" value="T" name="article[title]" id="article_title" /></form>
+local plain: <form action="/articles/ID" accept-charset="UTF-8" method="post"><input type="hidden" name="_method" value="patch" /><input type="text" value="P" name="article[title]" id="article_title" /></form>

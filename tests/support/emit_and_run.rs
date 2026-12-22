@@ -987,6 +987,7 @@ pub mod bundle {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    // Not 16: a larger group has more cases that change what another runs, and each one taken out compiles alone; a CI run's CPU time did not fall.
     const GROUP: usize = 8;
 
     /// The flag a case recorded by `Overlay::native_http_tree` carries: a
@@ -1030,24 +1031,22 @@ pub mod bundle {
     }
 
     // Not one `spin test` per case: it compiles each file as a program of its own, so the group's are required from one.
-    fn build_spin_test(cases: &[&Case]) -> Option<PathBuf> {
-        let overlay = case_overlay(cases)?;
-        let (emitted, errors) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlay.emit_tree(BuildTarget::Spinel))).ok()?;
+    fn build_spin_test(cases: &[&Case]) -> Built {
+        let emitted = match emit(cases) {
+            Built::Tree(tree) => tree,
+            other => return other,
+        };
         let finish = |tree: &Path, ok: bool| {
             if !ok {
                 remove_scratch(tree);
             }
             ok
         };
-        if !errors.is_empty() {
-            finish(&emitted, false);
-            return None;
-        }
         let (mut requires, mut expected) = (String::new(), Vec::new());
         for case in cases {
             let Some(path) = emitted_test_path(&emitted, &case.script) else {
                 finish(&emitted, false);
-                return None;
+                return Built::Failed;
             };
             let rel = path.strip_prefix("test").unwrap_or(&path).with_extension("");
             requires.push_str(&format!("require_relative \"{}\"\n", rel.display()));
@@ -1056,7 +1055,7 @@ pub mod bundle {
                 Ok(bytes) => expected.extend(bytes),
                 Err(_) => {
                     finish(&emitted, false);
-                    return None;
+                    return Built::Failed;
                 }
             }
         }
@@ -1065,15 +1064,18 @@ pub mod bundle {
             || std::fs::write(emitted.join(format!("{bundle}.expected")), expected).is_err()
         {
             finish(&emitted, false);
-            return None;
+            return Built::Failed;
         }
-        let output = Command::new("spin").args(["test", bundle]).current_dir(&emitted).output().ok()?;
+        let Ok(output) = Command::new("spin").args(["test", bundle]).current_dir(&emitted).output() else {
+            finish(&emitted, false);
+            return Built::Failed;
+        };
         let _ = std::fs::write(emitted.join("spin-test.out"), &output.stdout);
         let _ = std::fs::write(emitted.join("spin-test.err"), &output.stderr);
         if !finish(&emitted, output.status.success()) {
-            return None;
+            return Built::Refused(format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
         }
-        Some(emitted)
+        Built::Tree(emitted)
     }
 
     pub fn http_shared(overlay: &Overlay) -> Option<PathBuf> {
@@ -1228,16 +1230,16 @@ pub mod bundle {
         }
     }
 
-    fn build_http(cases: &[&Case]) -> Option<PathBuf> {
-        let edits = merged_edits(cases)?;
-        let empty = cases[0].base.as_os_str() == EMPTY;
-        let overlay = Overlay { base: if empty { scratch_dir() } else { cases[0].base.clone() }, scratch_base: empty, edits, observe_boot: false, rbs: true };
-        let (emitted, errors) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlay.emit_tree(BuildTarget::Spinel))).ok()?;
-        if !errors.is_empty() || spin_build(&emitted).is_err() {
+    fn build_http(cases: &[&Case]) -> Built {
+        let emitted = match emit(cases) {
+            Built::Tree(tree) => tree,
+            other => return other,
+        };
+        if let Err(why) = spin_build(&emitted) {
             remove_scratch(&emitted);
-            return None;
+            return Built::Refused(why);
         }
-        Some(emitted)
+        Built::Tree(emitted)
     }
 
     pub fn collect_dir() -> Option<PathBuf> {
@@ -1379,6 +1381,8 @@ pub mod bundle {
     enum Built {
         Tree(PathBuf),
         EmitErrors,
+        /// Emitted, then refused by the compiler or by its own tests, with what they printed.
+        Refused(String),
         Failed,
     }
 
@@ -1389,15 +1393,61 @@ pub mod bundle {
         Some(Overlay { base: if empty { scratch_dir() } else { cases[0].base.clone() }, scratch_base: empty, edits, observe_boot: false, rbs: true })
     }
 
-    fn build(cases: &[&Case]) -> Built {
+    /// The lines of a refusal that say what was refused.
+    pub fn refusal_lines(output: &str) -> Vec<&str> {
+        // Not the whole output: its warnings run to hundreds of lines, and a `spin test` lists every test that passed.
+        output
+            .lines()
+            .filter(|l| !l.contains("warning:") && (l.contains("error") || (l.starts_with("FAIL ") && l.contains('#'))))
+            .collect()
+    }
+
+    /// Whether a refusal names a file the case writes or the test it runs.
+    pub fn refusal_names(lines: &[&str], paths: &[&str], script: &str) -> bool {
+        let test = Path::new(script).file_stem().filter(|_| script.ends_with("_test.rb")).map(|stem| {
+            let class: String = stem.to_string_lossy().split('_').filter(|w| w.is_ascii() && !w.is_empty()).map(|w| w[..1].to_uppercase() + &w[1..]).collect();
+            format!("FAIL {class}#")
+        });
+        lines.iter().any(|l| paths.iter().any(|p| l.contains(p)) || test.as_ref().is_some_and(|t| l.starts_with(t.as_str())))
+    }
+
+    fn cases_refused<'a>(cases: &[&'a Case], output: &str) -> Vec<&'a Case> {
+        let lines = refusal_lines(output);
+        let mut shown = lines.clone();
+        shown.dedup();
+        for line in shown.iter().take(4) {
+            eprintln!("spinel bundle refused: {}", line.chars().take(300).collect::<String>());
+        }
+        let named: Vec<&Case> = cases
+            .iter()
+            .filter(|case| {
+                let paths: Vec<&str> = case.edits.iter().filter_map(|e| if let Edit::Write { path, .. } = e { Some(path.as_str()) } else { None }).collect();
+                refusal_names(&lines, &paths, &case.script)
+            })
+            .copied()
+            .collect();
+        // Not a file most of them write: it tells no case from the rest.
+        if named.len() * 2 > cases.len() { Vec::new() } else { named }
+    }
+
+    /// The cases' one app emitted, not yet compiled.
+    fn emit(cases: &[&Case]) -> Built {
         let Some(overlay) = case_overlay(cases) else { return Built::Failed };
         let Ok((emitted, errors)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlay.emit_tree(BuildTarget::Spinel))) else {
-            return Built::Failed;
+            return Built::EmitErrors;
         };
         if !errors.is_empty() {
             remove_scratch(&emitted);
             return Built::EmitErrors;
         }
+        Built::Tree(emitted)
+    }
+
+    fn build(cases: &[&Case]) -> Built {
+        let emitted = match emit(cases) {
+            Built::Tree(tree) => tree,
+            other => return other,
+        };
         let mut contract = String::from("require_relative \"boot\"\n");
         for (i, case) in cases.iter().enumerate() {
             contract.push_str(&case_entry(i, &case.script));
@@ -1414,7 +1464,7 @@ pub mod bundle {
         let _ = std::fs::write(emitted.join("compile.stderr"), &compiled.stderr);
         if !compiled.status.success() {
             remove_scratch(&emitted);
-            return Built::Failed;
+            return Built::Refused(String::from_utf8_lossy(&compiled.stderr).into_owned());
         }
         Built::Tree(emitted)
     }
@@ -1466,6 +1516,28 @@ pub mod bundle {
             })
             .copied()
             .collect()
+    }
+
+    /// The cases to take out for the rest to emit without errors.
+    fn cases_apart<'a>(cases: &[&'a Case]) -> Vec<&'a Case> {
+        // Not halves: one case that clashes with another over a constant cost the rest a second build, and an emit takes seconds where a build takes minutes.
+        let emits = |cases: &[&Case]| match emit(cases) {
+            Built::Tree(tree) => {
+                remove_scratch(&tree);
+                true
+            }
+            _ => false,
+        };
+        let (mut rest, mut apart) = (cases.to_vec(), Vec::new());
+        while rest.len() > 1 && !emits(&rest) {
+            let (mut good, mut bad) = (1, rest.len());
+            while bad - good > 1 {
+                let mid = (good + bad) / 2;
+                if emits(&rest[..mid]) { good = mid } else { bad = mid }
+            }
+            apart.push(rest.remove(bad - 1));
+        }
+        apart
     }
 
     pub fn added_methods(find: &str, replace: &str) -> Vec<(String, String)> {
@@ -1543,9 +1615,9 @@ pub mod bundle {
         }
         let start = std::time::Instant::now();
         let built = if cases[0].flags.iter().any(|f| f == HTTP) {
-            build_http(&cases).map_or(Built::Failed, Built::Tree)
+            build_http(&cases)
         } else if cases[0].flags.iter().any(|f| f == SPIN_TEST) {
-            build_spin_test(&cases).map_or(Built::Failed, Built::Tree)
+            build_spin_test(&cases)
         } else {
             build(&cases)
         };
@@ -1554,7 +1626,11 @@ pub mod bundle {
             // Not halved: a case with errors of its own fails every half it is in, and each failed half took the cases beside it alone.
             let isolating = std::time::Instant::now();
             let own = cases_with_own_errors(&cases);
+            let apart = if own.is_empty() { cases_apart(&cases) } else { Vec::new() };
             charge(&cases, isolating.elapsed().as_secs_f64(), seconds, out);
+            if !apart.is_empty() {
+                return build_apart(&cases, apart, out, name, manifest, seconds);
+            }
             if !own.is_empty() {
                 settle(out, &own, None);
                 let rest: Vec<&Case> = cases.iter().filter(|c| !own.iter().any(|o| o.key == c.key)).copied().collect();
@@ -1563,6 +1639,12 @@ pub mod bundle {
                     build_split(rest, out, &format!("{name}e"), manifest, seconds);
                 }
                 return;
+            }
+        }
+        if let Built::Refused(output) = &built {
+            let apart = cases_refused(&cases, output);
+            if !apart.is_empty() {
+                return build_apart(&cases, apart, out, name, manifest, seconds);
             }
         }
         if let Built::Tree(tree) = built {
@@ -1583,6 +1665,14 @@ pub mod bundle {
         let (a, b) = cases.split_at(mid);
         build_split(a.to_vec(), out, &format!("{name}a"), manifest, seconds);
         build_split(b.to_vec(), out, &format!("{name}b"), manifest, seconds);
+    }
+
+    // Not halves: halving a group down to the one case refused built most of the others again.
+    fn build_apart(cases: &[&Case], apart: Vec<&Case>, out: &Path, name: &str, manifest: &std::sync::Mutex<BTreeMap<String, (String, usize)>>, seconds: &Seconds) {
+        let rest: Vec<&Case> = cases.iter().filter(|c| !apart.iter().any(|a| a.key == c.key)).copied().collect();
+        eprintln!("spinel bundle {name}: {} of {} cases do not build beside the rest; built apart", apart.len(), cases.len());
+        build_split(rest, out, &format!("{name}e"), manifest, seconds);
+        build_split(apart, out, &format!("{name}x"), manifest, seconds);
     }
 
     fn read_cases(collected: &Path) -> Vec<Case> {

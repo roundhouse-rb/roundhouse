@@ -651,9 +651,22 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
         return;
     }
     // In `_association_names`' order: `reflect_on_association` reads each by the name's index.
-    let names: Vec<Expr> = model.associations().map(|a| lit_sym(a.name().clone())).collect();
-    let macros: Vec<Expr> = model
-        .associations()
+    // Keep only the final declaration per association name so redeclared associations match
+    // Rails' `@reflections` and `scope_chain`'s last-wins registry.
+    let all_assocs: Vec<_> = model.associations().collect();
+    let mut last_idx_by_name: crate::det::HashMap<&Symbol, usize> = crate::det::HashMap::default();
+    for (idx, a) in all_assocs.iter().enumerate() {
+        last_idx_by_name.insert(a.name(), idx);
+    }
+    let assocs: Vec<_> = all_assocs
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, a)| last_idx_by_name.get(a.name()) == Some(idx))
+        .map(|(_, a)| a)
+        .collect();
+    let names: Vec<Expr> = assocs.iter().map(|a| lit_sym(a.name().clone())).collect();
+    let macros: Vec<Expr> = assocs
+        .iter()
         .map(|a| {
             lit_sym(Symbol::from(match a {
                 Association::BelongsTo { .. } => "belongs_to",
@@ -663,8 +676,8 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
             }))
         })
         .collect();
-    let foreign_keys: Vec<Expr> = model
-        .associations()
+    let foreign_keys: Vec<Expr> = assocs
+        .iter()
         .map(|a| {
             let key = match a {
                 Association::BelongsTo { foreign_key, .. }
@@ -677,10 +690,39 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
             e
         })
         .collect();
-    let polymorphic: Vec<Expr> = model
-        .associations()
+    let polymorphic: Vec<Expr> = assocs
+        .iter()
         .map(|a| {
             let mut e = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: matches!(a, Association::BelongsTo { polymorphic: true, .. }) } });
+            e.ty = Some(Ty::Bool);
+            e
+        })
+        .collect();
+    let class_names: Vec<Expr> = assocs
+        .iter()
+        .map(|a| {
+            let cname = match a {
+                Association::BelongsTo { polymorphic: true, .. } => String::new(),
+                Association::BelongsTo { target, .. }
+                | Association::HasMany { target, .. }
+                | Association::HasOne { target, .. }
+                | Association::HasAndBelongsToMany { target, .. } => target.0.as_str().to_string(),
+            };
+            let mut e = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: cname } });
+            e.ty = Some(Ty::Str);
+            e
+        })
+        .collect();
+    let direct_joinable: Vec<Expr> = assocs
+        .iter()
+        .map(|a| {
+            let ok = match a {
+                Association::BelongsTo { polymorphic: false, scope: None, primary_key: None, .. } => true,
+                Association::HasMany { through: None, as_interface: None, scope: None, primary_key: None, .. } => true,
+                Association::HasOne { through: None, as_interface: None, scope: None, primary_key: None, .. } => true,
+                _ => false,
+            };
+            let mut e = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: ok } });
             e.ty = Some(Ty::Bool);
             e
         })
@@ -690,6 +732,8 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
         ("_association_macros", macros, Ty::Sym),
         ("_association_foreign_keys", foreign_keys, Ty::Str),
         ("_association_polymorphic", polymorphic, Ty::Bool),
+        ("_association_class_names", class_names, Ty::Str),
+        ("_association_direct_joinable", direct_joinable, Ty::Bool),
     ] {
         let name = Symbol::from(name);
         if defines(methods, &name) {

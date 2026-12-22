@@ -517,6 +517,10 @@ class TestBase
       to_html
     end
 
+    def children
+      dom_node.children
+    end
+
     private
 
     def dom_node
@@ -561,10 +565,254 @@ class TestBase
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
 
+  # Minitest's `Test#run` hook so test concerns that wrap a test via
+  # `def run; SomeService.stub(...) { super }; end` run around `setup`,
+  # the test method, and `teardown` just as Minitest executes them.
+  def run
+    @__rh_run_body ? @__rh_run_body.call : self
+  end
+
+  def __rh_run_with(&block)
+    prev = @__rh_run_body
+    @__rh_run_body = block
+    run
+  ensure
+    @__rh_run_body = prev
+  end
+
+  # Preserve the exact `ActiveJob::ENQUEUE_ONLY` nesting depth across nested
+  # `perform_enqueued_jobs` blocks (the shared helper pops unconditionally and
+  # pushes in `ensure`, leaking an extra sentinel whenever a nested call pops
+  # from an already-empty stack).
+  def perform_enqueued_jobs(only: [], &block)
+    if block.nil?
+      ActiveJob.perform_held(only)
+      return nil
+    end
+    saved = ActiveJob::ENQUEUE_ONLY.length
+    ActiveJob::ENQUEUE_ONLY.clear
+    begin
+      block.call
+    ensure
+      ActiveJob::ENQUEUE_ONLY.clear
+      saved.times { ActiveJob.enqueue_without_running }
+    end
+  end
+
+  # Rails' `ActiveSupport::Testing::ErrorReporterAssertions#assert_error_reported`
+  # and `#assert_no_error_reported`.
+  class RoundhouseErrorCollector
+    attr_reader :reports
+
+    def initialize
+      @reports = []
+    end
+
+    def report(error, handled:, severity:, context:, source:)
+      @reports << { error: error, handled: handled, severity: severity, context: context, source: source }
+    end
+  end
+
+  def assert_error_reported(error_class = StandardError, message = nil, &block)
+    collector = RoundhouseErrorCollector.new
+    reporter = defined?(Rails) && Rails.respond_to?(:error) ? Rails.error : ActiveSupport.error_reporter
+    reporter.subscribe(collector)
+    begin
+      yield
+    ensure
+      reporter.unsubscribe(collector)
+    end
+    matched = collector.reports.find { |r| r[:error].is_a?(error_class) }
+    return matched if matched
+    detail = "Expected #{error_class} to be reported, but got #{collector.reports.map { |r| r[:error].class }.inspect}"
+    raise(message ? "#{message}: #{detail}" : detail)
+  end
+
+  def assert_no_error_reported(error_class = Exception, message = nil, &block)
+    collector = RoundhouseErrorCollector.new
+    reporter = defined?(Rails) && Rails.respond_to?(:error) ? Rails.error : ActiveSupport.error_reporter
+    reporter.subscribe(collector)
+    begin
+      yield
+    ensure
+      reporter.unsubscribe(collector)
+    end
+    matched = collector.reports.find { |r| r[:error].is_a?(error_class) }
+    return nil unless matched
+    detail = "Expected no #{error_class} to be reported, but #{matched[:error].class}: #{matched[:error].message} was reported"
+    raise(message ? "#{message}: #{detail}" : detail)
+  end
+
   def self.inherited(subclass)
     super
     subclass.prepend(RoundhouseAfterTeardown)
   end
+end
+
+# CRuby `assert_redirected_to` parity: supports Regexp expectations and
+# Rails' optional 2nd failure-message String argument while retaining the
+# hand-written 2nd ActionResponse form (`assert_redirected_to "/x", res`).
+module RoundhouseRedirectAssertions
+  def assert_redirected_to(expected_path, response_or_message = nil)
+    if response_or_message.respond_to?(:redirect?)
+      response = response_or_message
+      message = nil
+    else
+      response = @__response
+      message = response_or_message
+    end
+    unless response.redirect?
+      detail = "expected a redirect, got status=#{response.status} location=#{response.location.inspect}"
+      raise(message ? "#{message}: #{detail}" : detail)
+    end
+    raw_location = response.location.to_s
+    actual = redirection_url_for_assertion(raw_location)
+    matched = if expected_path.is_a?(Regexp)
+      raw_location.match?(expected_path) || actual.match?(expected_path)
+    else
+      redirection_url_for_assertion(expected_path.to_s) == actual
+    end
+    unless matched
+      detail = "expected redirect to #{expected_path.inspect}, got #{response.location.inspect}"
+      raise(message ? "#{message}: #{detail}" : detail)
+    end
+  end
+end
+
+module RequestDispatch
+  prepend RoundhouseRedirectAssertions
+end
+
+# CRuby `ActionCable::Connection::TestCase#connect` parity: accepts optional
+# path, `headers:`, `params:`, `cookies:`, and `session:` keyword arguments.
+if defined?(ActionCable::Connection::TestCase)
+  module ActionCable
+    module Connection
+      class TestCase
+        def connect(path = "/cable", headers: {}, params: {}, cookies: nil, session: nil)
+          jar = cookies || self.cookies
+          sock = ActionCable::Connection::TestSocket.new(
+            ActionCable::Connection::TestSocket.build_request(path.to_s, cookies: jar)
+          )
+          @__socket = sock
+          conn = ActionCable::Connection.build(jar)
+          path_str = path.to_s
+          path_info, query_string = path_str.split("?", 2)
+          env = {
+            "REQUEST_METHOD" => "GET",
+            "PATH_INFO" => path_info.empty? ? "/cable" : path_info,
+            "QUERY_STRING" => query_string.to_s
+          }
+          ActionDispatch::Http::Headers.new(env).merge!(headers) if headers.is_a?(Hash)
+          req = ActionDispatch::Request.new(env, params.is_a?(Hash) ? params : {})
+          if session.is_a?(Hash)
+            sess = ActionDispatch::Session.new
+            session.each { |k, v| sess[k.to_s] = v }
+            req.session = sess
+          end
+          conn.request = req if conn.respond_to?(:request=)
+          conn.transport = sock
+          conn.connect
+          @__connection = conn
+          nil
+        end
+      end
+    end
+  end
+end
+
+# CRuby RequestDispatch parity:
+# 1. Serve static files under `public/` on GET/HEAD ahead of routing, matching
+#    ActionDispatch::Static (`config.ru` and `integration_session_cruby.rb`).
+# 2. Populate `response.headers["set-cookie"]` from pending cookies and
+#    CookieStore session/flash updates, matching Rack/Rails response headers.
+if defined?(RequestDispatch)
+  module RequestDispatchCrubyParity
+    PUBLIC_MIME_TYPES = {
+      ".html" => "text/html; charset=utf-8",
+      ".htm"  => "text/html; charset=utf-8",
+      ".js"   => "text/javascript; charset=utf-8",
+      ".mjs"  => "text/javascript; charset=utf-8",
+      ".css"  => "text/css; charset=utf-8",
+      ".json" => "application/json; charset=utf-8",
+      ".svg"  => "image/svg+xml",
+      ".png"  => "image/png",
+      ".jpg"  => "image/jpeg",
+      ".jpeg" => "image/jpeg",
+      ".gif"  => "image/gif",
+      ".webp" => "image/webp",
+      ".ico"  => "image/x-icon",
+      ".txt"  => "text/plain; charset=utf-8",
+      ".xml"  => "application/xml; charset=utf-8"
+    }.freeze
+
+    def dispatch_request(method, path, *rest, **kwargs)
+      if (method == "GET" || method == "HEAD") && defined?(ActionController::PublicFiles)
+        match_path = path.to_s.partition("?").first
+        file = ActionController::PublicFiles.lookup(match_path)
+        unless file.empty?
+          full_path = File.join(defined?(Rails) ? Rails.root.to_s : Dir.pwd, "public", file)
+          if File.file?(full_path)
+            ext = File.extname(full_path).downcase
+            ct = PUBLIC_MIME_TYPES.fetch(ext, "application/octet-stream")
+            body = method == "HEAD" ? "" : File.binread(full_path)
+            body = body.force_encoding(Encoding::UTF_8) if ct.include?("charset=utf-8") && body.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+            resp_headers = { "content-type" => ct }
+            @__response = ActionResponse.new(
+              status: 200,
+              body: body,
+              location: nil,
+              flash: ActionDispatch::Flash.new,
+              cookies: ActionController::CookieJar.new({}),
+              content_type: ct,
+              headers: resp_headers,
+            )
+            @response = @__response
+            @html_document = nil
+            return @__response
+          end
+        end
+      end
+      super
+    end
+
+    def run_controller(controller, *rest)
+      session_before = if defined?(ActionDispatch::CookieStore) && @__session
+        ActionDispatch::CookieStore.payload(@__session)
+      end
+      res = super
+      extra = @__response && @__response.instance_variable_get(:@extra_headers)
+      if extra.is_a?(Hash) && !extra.keys.any? { |k| k.to_s.downcase == "set-cookie" }
+        lines = []
+        pending = controller.cookies.pending
+        pending.each do |k, v|
+          if controller.cookies.deleted?(k)
+            lines << "#{k}=; path=/; max-age=0"
+          else
+            lines << "#{k}=#{v}; path=/"
+          end
+        end
+        if defined?(ActionDispatch::CookieStore) && controller.session
+          session_key = Rails.application.session_cookie_key
+          if !pending.key?(session_key)
+            has_flash = controller.flash && !controller.flash.to_persisted.empty?
+            session_after = ActionDispatch::CookieStore.payload(controller.session)
+            if session_after != session_before || has_flash
+              temp = ActionDispatch::Session.new
+              controller.session.to_hash.each { |sk, sv| temp[sk] = sv }
+              ActionDispatch::CookieStore.commit_flash(temp, controller.flash) if has_flash
+              encoded = ActionDispatch::CookieStore.cookie_value(temp, session_key)
+              lines << "#{session_key}=#{encoded}; path=/; httponly"
+            end
+          end
+        end
+        extra["set-cookie"] = lines.join("\n") unless lines.empty?
+      end
+      res
+    end
+  end
+
+  RequestDispatch.prepend(RequestDispatchCrubyParity)
 end
 
 # Populate `request.raw_post` / `RAW_POST_DATA` / `CONTENT_LENGTH` for

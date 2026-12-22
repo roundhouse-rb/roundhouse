@@ -1097,6 +1097,7 @@ mod tests {
             include_statements: Vec::new(),
             methods: vec![callee, forwarder],
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),

@@ -221,6 +221,102 @@ module ActionView
         @template.collection_select(@object_name, method, collection, value_method, text_method, objectify_options(options), @default_html_options.merge(html_options))
       end
 
+      # Item builder yielded by `FormBuilder#collection_check_boxes`.
+      class CollectionCheckBoxBuilder
+        attr_reader :object, :text, :value
+
+        def initialize(form_builder, method, object, value, text, checked, disabled, html_options)
+          @form_builder = form_builder
+          @method = method
+          @object = object
+          @value = value
+          @text = text
+          @checked = checked
+          @disabled = disabled
+          @html_options = html_options
+          sanitized = @value.to_s.downcase.gsub(/\s+/, "_").gsub(/[^-\w]/, "")
+          @input_id = @html_options["id"] || @form_builder.field_id(@method, sanitized)
+        end
+
+        def check_box(extra_html_options = {})
+          merged = @html_options.merge(FormBuilder.stringify(extra_html_options))
+          opts = {
+            "type" => "checkbox",
+            "value" => @value.to_s,
+            "name" => @form_builder.field_name(@method, multiple: true),
+            "id" => @input_id
+          }
+          opts["checked"] = "checked" if @checked
+          opts["disabled"] = "disabled" if @disabled
+          opts.merge!(merged)
+          "<input#{ActionView::ViewHelpers.render_attrs(FormBuilder.tag_options(opts))} />".html_safe
+        end
+        alias_method :checkbox, :check_box
+
+        def label(extra_html_options = {}, &block)
+          opts = { "for" => @input_id }.merge(FormBuilder.stringify(extra_html_options))
+          content = block ? @form_builder.instance_variable_get(:@template).capture(&block) : @text.to_s
+          FormBuilder.tag_html(:label, content, opts)
+        end
+      end
+
+      def collection_check_boxes(method, collection, value_method, text_method, options = {}, html_options = {}, &block)
+        opts = FormBuilder.stringify(options)
+        base_html = FormBuilder.stringify(@default_html_options.merge(html_options || {}))
+        include_hidden = opts.key?("include_hidden") ? opts["include_hidden"] : true
+        has_checked_opt = opts.key?("checked")
+        checked_opt = opts["checked"]
+        selected = if has_checked_opt && !checked_opt.respond_to?(:call)
+          Array(checked_opt)
+        elsif !has_checked_opt && @object && @object.respond_to?(method)
+          Array(@object.public_send(method))
+        else
+          []
+        end
+        selected_strings = selected.map(&:to_s)
+        has_disabled_opt = opts.key?("disabled")
+        disabled_opt = opts["disabled"]
+        disabled_list = has_disabled_opt && !disabled_opt.respond_to?(:call) && disabled_opt != true && disabled_opt != false ? Array(disabled_opt) : nil
+        disabled_strings = disabled_list ? disabled_list.map(&:to_s) : nil
+
+        out = +""
+        if include_hidden
+          hidden_opts = {
+            "type" => "hidden",
+            "name" => field_name(method, multiple: true),
+            "value" => "",
+            "autocomplete" => "off"
+          }
+          hidden_opts["form"] = base_html["form"] if base_html.key?("form")
+          out << "<input#{ActionView::ViewHelpers.render_attrs(FormBuilder.tag_options(hidden_opts))} />"
+        end
+        Array(collection).each do |item|
+          val = value_method.respond_to?(:call) ? value_method.call(item) : item.public_send(value_method)
+          txt = text_method.respond_to?(:call) ? text_method.call(item) : item.public_send(text_method)
+          is_checked = if has_checked_opt && checked_opt.respond_to?(:call)
+            !!checked_opt.call(item)
+          else
+            selected.include?(val) || selected_strings.include?(val.to_s)
+          end
+          is_disabled = if !has_disabled_opt || disabled_opt == false || disabled_opt.nil?
+            false
+          elsif disabled_opt == true
+            true
+          elsif disabled_opt.respond_to?(:call)
+            !!disabled_opt.call(item)
+          else
+            disabled_list.include?(val) || disabled_strings.include?(val.to_s)
+          end
+          builder = CollectionCheckBoxBuilder.new(self, method, item, val, txt, is_checked, is_disabled, base_html)
+          if block
+            out << @template.capture(builder, &block).to_s
+          else
+            out << builder.check_box << builder.label
+          end
+        end
+        out.html_safe
+      end
+
       def label(method, text = nil, options = {}, &block)
         @template.label(@object_name, method, text, objectify_options(options), &block)
       end

@@ -1051,8 +1051,10 @@ module ActionMailer
     end
 
     # Marks a mailer the class side (`Mailer.action(...)`) or `with` built:
-    # its actions run their chains.
+    # its actions run their chains. What a helper kept for the mail before
+    # it (`ActionController::Current.view_state`) is not this one's.
     def __processing
+      Thread.current[:ac_mail_view_state] = nil
       @_processing = true
       self
     end

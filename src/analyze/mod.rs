@@ -2468,6 +2468,7 @@ impl Analyzer {
                 }
             }
         }
+        let gradual = if app.pins_unresolved_params { forwarded_from_uncalled(app) } else { BTreeSet::new() };
         for (owner, methods) in app.library_classes.iter_mut().map(|lc| (&lc.name, &mut lc.methods))
             .chain(app.test_modules.iter_mut().map(|module| (&module.name, &mut module.helpers))) {
             let registered = self.classes.get(owner);
@@ -2491,6 +2492,7 @@ impl Analyzer {
                 let inferred = self.inferred_params.get(&key);
                 let has_params = inferred
                     .is_some_and(|v| !v.iter().all(|t| matches!(t, Ty::Var { .. })));
+                let gradual_ret = gradual.contains(&(key.clone(), None));
 
                 // The registry first: `harvest_returns_to_registry`
                 // already walked this class and wrote the answer every
@@ -2503,7 +2505,8 @@ impl Analyzer {
                     .filter(|t| !matches!(t, Ty::Fn(_)))
                     .cloned()
                     .or_else(|| effective_return_ty(&method.body))
-                    .filter(|t| !matches!(t, Ty::Var { .. } | Ty::Untyped));
+                    .filter(|t| !matches!(t, Ty::Var { .. } | Ty::Untyped))
+                    .filter(|_| !gradual_ret);
 
                 if !has_params && ret.is_none() {
                     continue;
@@ -2534,7 +2537,9 @@ impl Analyzer {
                         // and later varargs of a call land on positions
                         // past it, so `Utils.silence_stream(STDOUT,
                         // STDERR)` once declared `*STDERR streams`.
-                        let ty = if p.rest {
+                        let ty = if gradual.contains(&(key.clone(), Some(i))) {
+                            Ty::Untyped
+                        } else if p.rest {
                             rest_element(inferred.map(|v| v.get(i..).unwrap_or_default()).unwrap_or_default())
                         } else {
                             param_ty_with_default(inferred.and_then(|v| v.get(i)).cloned(), p.default.as_ref(), self.defaulted(&key, i, param_keyword(p)))
@@ -11564,6 +11569,7 @@ mod source_method_index_tests {
             include_statements: Vec::new(),
             methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),
@@ -14472,6 +14478,7 @@ mod concern_method_snapshot_tests {
             include_statements: Vec::new(),
             methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),
@@ -14901,4 +14908,183 @@ mod library_reads_tests {
         let shared = &module_ivars(&after)[&ClassId(Symbol::from("Shared"))].0;
         assert_eq!(shared.len(), 2, "{shared:?}");
     }
+}
+
+/// The slots the signatures leave `untyped` on the Ruby family: a parameter a method nothing in the app calls passes on
+/// as it came (`GadgetMaker.build(value)` handing `value` to `Gadget.new`), followed down further forwards, and the
+/// reader of an ivar such a parameter is assigned to. The join dropped that pending argument beside the typed callers,
+/// so the analysis keeps their type; only the sidecar, which Spinel trusts, stops claiming it.
+fn forwarded_from_uncalled(app: &App) -> BTreeSet<(ParamKey, Option<usize>)> {
+    use crate::dialect::{AccessorKind, MethodDef, MethodReceiver};
+    let sent = sent_calls(app);
+    let called = |owner: &ClassId, m: &MethodDef| {
+        // Not judged by its own name: `initialize` runs from `new`, and a writer from dynamic assignment (`send("#{k}=")`).
+        if m.name.as_str() == "initialize" || m.name.as_str().ends_with('=') || m.kind != AccessorKind::Method {
+            return true;
+        }
+        let short = Symbol::from(owner.0.as_str().rsplit("::").next().unwrap_or(owner.0.as_str()));
+        sent.contains(&(None, m.name.clone()))
+            || match m.receiver {
+                MethodReceiver::Class => sent.contains(&(Some(short), m.name.clone())),
+                MethodReceiver::Instance => sent.contains(&(Some(Symbol::from("")), m.name.clone())),
+            }
+    };
+    let mut defs: Vec<(&ClassId, &MethodDef)> = Vec::new();
+    for lc in &app.library_classes {
+        defs.extend(lc.methods.iter().map(|m| (&lc.name, m)));
+    }
+    for model in &app.models {
+        defs.extend(model.methods().map(|m| (&model.name, m)));
+    }
+    let find = |key: &ParamKey| defs.iter().find(|(o, m)| **o == key.0 && m.name == key.1 && m.receiver == key.2).map(|(_, m)| *m);
+    // The parameter a positional argument binds: the n-th positional one, or the `*rest` it reaches.
+    let slot_of = |m: &MethodDef, pos: usize| {
+        let mut n = 0;
+        for (i, p) in m.params.iter().enumerate() {
+            if p.keyword || p.forwarding {
+                continue;
+            }
+            if p.rest || n == pos {
+                return Some(i);
+            }
+            n += 1;
+        }
+        None
+    };
+    let mut out: BTreeSet<(ParamKey, Option<usize>)> = BTreeSet::new();
+    loop {
+        let before = out.len();
+        for (owner, m) in &defs {
+            let own_key: ParamKey = ((*owner).clone(), m.name.clone(), m.receiver);
+            let uncalled = !called(owner, m);
+            let mut found: Vec<(ParamKey, Option<usize>)> = Vec::new();
+            let mut check = |e: &Expr| {
+                if let ExprNode::Send { recv, method, args, .. } = &*e.node {
+                    let callee: Option<ParamKey> = match recv.as_ref().map(|r| (&*r.node, r.ty.as_ref())) {
+                        None | Some((ExprNode::SelfRef, _)) => Some(((*owner).clone(), method.clone(), m.receiver)),
+                        Some((ExprNode::Const { path }, _)) => {
+                            let id = ClassId(Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")));
+                            Some(if method.as_str() == "new" { (id, Symbol::from("initialize"), MethodReceiver::Instance) } else { (id, method.clone(), MethodReceiver::Class) })
+                        }
+                        Some((_, Some(Ty::Class { id, .. }))) => Some((id.clone(), method.clone(), MethodReceiver::Instance)),
+                        _ => None,
+                    };
+                    if let Some(callee) = callee.filter(|c| *c != own_key) {
+                        for (pos, a) in args.iter().enumerate() {
+                            if matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::Hash { kwargs: true, .. } | ExprNode::KeywordSplat { .. }) {
+                                break;
+                            }
+                            let ExprNode::Var { name, .. } = &*a.node else { continue };
+                            let Some(j) = m.params.iter().position(|p| p.name == *name && !p.keyword) else { continue };
+                            let open = (uncalled && a.ty.as_ref().is_none_or(|t| matches!(t, Ty::Var { .. })))
+                                || out.contains(&(own_key.clone(), Some(j)));
+                            if let Some(i) = open.then(|| find(&callee).and_then(|d| slot_of(d, pos))).flatten() {
+                                found.push((callee.clone(), Some(i)));
+                            }
+                        }
+                    }
+                }
+            };
+            visit_exprs(&m.body, &mut check);
+            out.extend(found);
+        }
+        if out.len() == before {
+            break;
+        }
+    }
+    // The ivar a marked parameter is assigned to as it came, and the reader that answers it.
+    let mut ivars: BTreeSet<(ClassId, Symbol)> = BTreeSet::new();
+    for ((owner, name, side), slot) in out.clone() {
+        let (Some(i), Some(m)) = (slot, find(&(owner.clone(), name, side))) else { continue };
+        let param = m.params[i].name.clone();
+        visit_exprs(&m.body, &mut |e| {
+            if let ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, value } = &*e.node
+                && matches!(&*value.node, ExprNode::Var { name: v, .. } if *v == param)
+            {
+                ivars.insert((owner.clone(), name.clone()));
+            }
+        });
+    }
+    for (owner, m) in &defs {
+        if m.receiver == MethodReceiver::Instance
+            && m.params.is_empty()
+            && matches!(&*m.body.node, ExprNode::Ivar { name } if ivars.contains(&((*owner).clone(), name.clone())))
+        {
+            out.insert((((*owner).clone(), m.name.clone(), m.receiver), None));
+        }
+    }
+    // A method answering such a reader's call as its own (`def self.current_tenant = instance.current_tenant`).
+    loop {
+        let before = out.len();
+        for (owner, m) in &defs {
+            let mut tail = &m.body;
+            while let ExprNode::Seq { exprs } = &*tail.node {
+                let Some(last) = exprs.last() else { break };
+                tail = last;
+            }
+            let ExprNode::Send { recv, method, .. } = &*tail.node else { continue };
+            let callee: Option<ParamKey> = match recv.as_ref().map(|r| (&*r.node, r.ty.as_ref())) {
+                None | Some((ExprNode::SelfRef, _)) => Some(((*owner).clone(), method.clone(), m.receiver)),
+                Some((ExprNode::Const { path }, _)) => {
+                    Some((ClassId(Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"))), method.clone(), MethodReceiver::Class))
+                }
+                Some((_, Some(Ty::Class { id, .. }))) => Some((id.clone(), method.clone(), MethodReceiver::Instance)),
+                _ => None,
+            };
+            if callee.is_some_and(|c| out.contains(&(c, None))) {
+                out.insert((((*owner).clone(), m.name.clone(), m.receiver), None));
+            }
+        }
+        if out.len() == before {
+            break;
+        }
+    }
+    out
+}
+
+fn visit_exprs(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    e.node.for_each_child(&mut |c| visit_exprs(c, f));
+}
+
+/// Every call in the app, keyed by its receiver: `None` for none, the last segment of a
+/// constant one, `""` for any other; and every Symbol literal (`send(:build, …)`) as a receiverless call by that name.
+fn sent_calls(app: &App) -> crate::det::HashSet<(Option<Symbol>, Symbol)> {
+    fn walk(e: &crate::expr::Expr, out: &mut crate::det::HashSet<(Option<Symbol>, Symbol)>) {
+        match &*e.node {
+            ExprNode::Send { recv, method, .. } => {
+                let key = recv.as_ref().map(|r| match &*r.node {
+                    ExprNode::Const { path } => path.last().cloned().unwrap_or_else(|| Symbol::from("")),
+                    _ => Symbol::from(""),
+                });
+                out.insert((key, method.clone()));
+            }
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => {
+                out.insert((None, value.clone()));
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = crate::det::HashSet::default();
+    crate::lower::for_each_hook_body_ref(app, &mut |body| walk(body, &mut out));
+    for view in &app.views {
+        walk(&view.body, &mut out);
+    }
+    for tm in &app.test_modules {
+        tm.setup.iter().for_each(|s| walk(s, &mut out));
+        tm.tests.iter().for_each(|t| walk(&t.body, &mut out));
+        tm.helpers.iter().for_each(|h| walk(&h.body, &mut out));
+    }
+    for program in &app.file_programs {
+        for item in &program.items {
+            if let crate::app::ProgramItem::Statement(stmt) = item {
+                walk(stmt, &mut out);
+            }
+        }
+    }
+    for stmt in &app.boot_program {
+        walk(stmt, &mut out);
+    }
+    out
 }

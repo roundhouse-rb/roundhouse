@@ -665,7 +665,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             } else {
                 seq(inner_stmts)
             };
-            let block_lambda = Expr::new(
+            let mut block_lambda = Expr::new(
                 Span::synthetic(),
                 ExprNode::Lambda { rest_param: rest_param.clone(), extra_params: extra_params.clone(),
                     params: params.clone(),
@@ -675,6 +675,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                     block_style: *block_style,
                 },
             );
+            block_lambda.set_hint(*block.hint());
             vec![Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
@@ -1717,14 +1718,20 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         params.iter().chain(extra_params.iter().map(|p| &p.name)).map(|p| p.as_str().to_string()),
                     )
                 };
-                // A helper a gem mixes into the view (`simple_form_for`): Rails' method, on a view context, whose block's
-                // capture is the template's markup, a safe buffer.
+                // A helper a gem mixes into the view (`simple_form_for`) or a FormBuilder
+                // method that falls through to the runtime builder (`collection_check_boxes`
+                // with dynamic options): Rails' method, whose ERB block captures markup into
+                // a safe buffer.
                 let on_view_context = recv.is_none()
                     && ctx.view_context_helpers.contains(method.as_str())
                     && !ctx.app_helper_names.contains(method.as_str());
+                let on_form_builder = recv
+                    .as_ref()
+                    .and_then(|r| super::form_with::form_param_ref_name(r))
+                    .is_some_and(|name| ctx.form_records.iter().any(|b| b.form_param == name));
                 let mut cap_stmts = vec![assign_accumulator_string_new(cap)];
                 cap_stmts.extend(walk_body(body, &cap_ctx));
-                cap_stmts.push(if on_view_context {
+                cap_stmts.push(if on_view_context || on_form_builder {
                     Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(accumulator_result_ref(cap)), method: Symbol::from("html_safe"), args: Vec::new(), block: None, parenthesized: false })
                 } else {
                     accumulator_result_ref(cap)
@@ -2349,6 +2356,21 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
             call.decisions |= e.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
             return call;
         }
+    }
+    // Expression-position block-less `tag.<element>(...)` (e.g.
+    // `cond ? link_to(...) : tag.span("...", **badge)`): lower to an inline
+    // html-safe string via `ActionView::ViewHelpers.raw(...)`.
+    if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node
+        && matches!(
+            &*r.node,
+            ExprNode::Send { recv: None, method: m, args: tag_args, block: None, .. }
+                if m.as_str() == "tag" && tag_args.is_empty()
+        )
+        && !ctx.is_local("tag")
+    {
+        let mut built = super::form_with::emit_tag_builder_void_or_content_expr(method.as_str(), args, ctx);
+        built.inherit_span(e.span);
+        return built;
     }
     // `turbo_frame_tag(...) [do ... end]` in expression / assignment RHS
     // position (e.g. `<% filter_fields = turbo_frame_tag(...) do %>...<% end %>`).

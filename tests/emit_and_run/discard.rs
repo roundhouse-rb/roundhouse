@@ -75,9 +75,14 @@ class DiscardsControllerTest < ActionDispatch::IntegrationTest
     assert_equal 0, Article.kept.with_discarded.where(title: "No such").count
   end
 
-  test "with_discarded after merge or or fails loudly instead of keeping the merged filter" do
-    assert_raises(NotImplementedError) { Article.where(title: "x").merge(Article.kept).with_discarded.to_a }
+  test "with_discarded takes a merged filter off, and after or it fails loudly instead of keeping it" do
+    gone = Article.create!(title: "Hidden away", body: "This one is discarded.")
+    gone.update_attribute(:discarded_at, Time.current)
+    assert_equal 0, Article.where(title: "Hidden away").merge(Article.kept).count
+    assert_equal 1, Article.where(title: "Hidden away").merge(Article.kept).with_discarded.count
+    gone.destroy!
     assert_raises(NotImplementedError) { Article.kept.or(Article.discarded).with_discarded.to_a }
+    assert_raises(NotImplementedError) { Article.all.merge(Article.kept.or(Article.discarded)).with_discarded.to_a }
     # A merge that contributes no condition does not poison it.
     assert_equal 2, Article.where(title: ["Getting Started with Rails", "Understanding MVC Architecture"]).merge(Article.all).with_discarded.count
   end
@@ -117,7 +122,10 @@ class DiscardsControllerTest < ActionDispatch::IntegrationTest
     assert_not_includes sql, "discarded_at"
     sql = Article.joins(:comments).where(articles: { discarded_at: nil }, comments: { discarded_at: nil }).unscope(where: :discarded_at).to_sql
     assert_not_includes sql, "discarded_at"
-    assert_raises(ArgumentError) { Article.where(discarded_at: nil, title: "x").unscope(where: :discarded_at) }
+    sql = Article.where(discarded_at: nil, title: "x").unscope(where: :discarded_at).to_sql
+    assert_not_includes sql, "discarded_at"
+    assert_includes sql, "title"
+    assert_raises(ArgumentError) { Article.where.not(discarded_at: nil, title: "x").unscope(where: :discarded_at) }
   end
 
   test "association relations take the scopes" do

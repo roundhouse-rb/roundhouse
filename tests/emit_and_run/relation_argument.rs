@@ -70,3 +70,89 @@ fn another_owners_all_extension_leaves_this_association_seeded() {
     run.assert_passes();
     assert!(run.stdout.contains("relation argument passed"), "{}", run.stdout);
 }
+
+/// A concern's controller helper (`scoped(scope)`), spliced into the controller, takes the relation each call hands
+/// it: `scoped(@article.comments)` answers the association's own relation rather than a union over every call, so
+/// the chain reaches that model's scope.
+fn scoped_app() -> emit_and_run::Overlay {
+    app()
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  scope :newest_first, -> { order(created_at: :desc) }\n")
+        .write(
+            "app/controllers/concerns/scoped.rb",
+            "module Scoped\n  extend ActiveSupport::Concern\n\n  private\n\n  def scoped(scope, column: :id)\n    return scope unless params[:only]\n\n    scope.where(column => params[:only])\n  end\nend\n",
+        )
+        .edit("app/controllers/articles_controller.rb", "class ArticlesController < ApplicationController\n", "class ArticlesController < ApplicationController\n  include Scoped\n")
+        .edit("app/controllers/articles_controller.rb", "    @articles = Article.includes(:comments).order(created_at: :desc)", "    @articles = Article.includes(:comments).newest_first")
+        .edit("app/controllers/articles_controller.rb", "  def show\n  end", "  def show\n    @commenters = scoped(@article.comments).by_commenter.map(&:commenter)\n    @first = scoped(@article.comments, column: :article_id).by_commenter.first\n    @oldest = scoped(Article.first.comments).by_commenter.first\n    @mine = scoped(current_article.comments).by_commenter.to_a\n  end")
+        .edit("app/views/articles/show.html.erb", "<h2", "<p id=\"scoped\"><%= @commenters.join(\",\") %>|<%= @first&.commenter %>|<%= @mine.map(&:commenter).join(\",\") %>|<%= @oldest&.commenter %></p>\n<h2")
+        .edit(
+            "test/controllers/articles_controller_test.rb",
+            "    assert_select \"h2\", \"Comments\"\n",
+            "    assert_select \"h2\", \"Comments\"\n    names = @article.comments.order(:commenter).map(&:commenter)\n    assert_select \"#scoped\", \"#{names.join(\",\")}|#{names.first}|#{names.join(\",\")}|#{Article.first.comments.order(:commenter).first&.commenter}\"\n",
+        )
+        .edit("app/controllers/application_controller.rb", "  stale_when_importmap_changes\n", "  stale_when_importmap_changes\n\n  private\n\n  def current_article\n    @current_article ||= Article.find(params.expect(:id)) if params[:id]\n  end\n")
+}
+
+#[test]
+fn a_controller_helper_answers_the_relation_each_call_hands_it() {
+    let errors = scoped_app().check_errors();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let run = scoped_app().run_test("test/controllers/articles_controller_test.rb");
+    run.assert_passes();
+}
+
+/// A model's own query handed to the same helper (`scoped(Article.all)`) is loaded into records in argument
+/// position, so the helper's `where` would meet an Array: reported, not emitted to raise.
+#[test]
+fn a_models_query_handed_to_a_relation_parameter_is_reported() {
+    let errors = scoped_app()
+        .edit("app/controllers/articles_controller.rb", "    @articles = Article.includes(:comments).newest_first", "    @articles = scoped(Article.all).newest_first")
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:#?}");
+}
+
+
+/// The parent controller's memoized helper is typed when the controller is retyped for its library class, so its
+/// association is seeded even when another model declares an association of the same name.
+#[test]
+fn a_parent_helpers_association_is_seeded_beside_a_same_named_one() {
+    let overlay = || {
+        scoped_app()
+            .edit("db/schema.rb", "  create_table \"articles\", force: :cascade do |t|\n", "  create_table \"photos\", force: :cascade do |t|\n    t.string \"name\"\n  end\n\n  create_table \"articles\", force: :cascade do |t|\n")
+            .write("app/models/photo.rb", "class Photo < ApplicationRecord\n  has_many :comments, class_name: \"Article\", foreign_key: :id\nend\n")
+    };
+    let (_, errors) = overlay().emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    overlay().run_test("test/controllers/articles_controller_test.rb").assert_passes();
+}
+
+/// An association read loaded into records first (`comments.select { … }`) is records, not the relation.
+#[test]
+fn an_association_read_loaded_first_is_reported() {
+    let errors = scoped_app()
+        .edit("app/controllers/articles_controller.rb", "    @articles = Article.includes(:comments).newest_first", "    @articles = Article.includes(:comments).newest_first\n    @picked = scoped(Article.first.comments.select { |c| c.body.present? })")
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:#?}");
+}
+
+/// So are records a relation chain on the association was loaded into.
+#[test]
+fn an_association_chain_loaded_first_is_reported() {
+    let errors = scoped_app()
+        .edit("app/controllers/articles_controller.rb", "    @articles = Article.includes(:comments).newest_first", "    @articles = Article.includes(:comments).newest_first\n    @picked = scoped(Article.first.comments.where(commenter: \"a\").select { |c| c.body.present? })")
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:#?}");
+}
+
+/// An association's own scope, and `all`, hand over the relation they answer.
+#[test]
+fn an_association_scope_handed_to_a_helper_runs() {
+    let overlay = || {
+        scoped_app()
+            .edit("app/controllers/articles_controller.rb", "scoped(@article.comments).by_commenter.map", "scoped(@article.comments.by_commenter).map")
+            .edit("app/controllers/articles_controller.rb", "scoped(Article.first.comments)", "scoped(Article.first.comments.all)")
+    };
+    let (_, errors) = overlay().emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    overlay().run_test("test/controllers/articles_controller_test.rb").assert_passes();
+}

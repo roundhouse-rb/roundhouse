@@ -84,19 +84,51 @@ fn used_names(app: &App) -> BTreeSet<String> {
         }
         e.node.for_each_child(&mut |c| walk(c, out));
     }
+    // A reader kept in a local first (`rel = cards; rel.build(...)`): the runtime's proxy builds through the hook too.
+    fn through_local(body: &Expr, out: &mut BTreeSet<String>) {
+        fn locals(e: &Expr, map: &mut std::collections::BTreeMap<String, String>) {
+            if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } = &*e.node
+                && let ExprNode::Send { method: read, args, block: None, .. } = &*value.node
+                && args.is_empty()
+            {
+                map.insert(name.as_str().to_string(), read.as_str().to_string());
+            }
+            e.node.for_each_child(&mut |c| locals(c, map));
+        }
+        fn uses(e: &Expr, map: &std::collections::BTreeMap<String, String>, out: &mut BTreeSet<String>) {
+            if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+                && matches!(method.as_str(), "build" | "<<" | "create" | "create!" | "update")
+                && (method.as_str() != "update" || args.len() == 1)
+                && let ExprNode::Var { name, .. } = &*recv.node
+                && let Some(read) = map.get(name.as_str())
+            {
+                out.insert(read.clone());
+            }
+            e.node.for_each_child(&mut |c| uses(c, map, out));
+        }
+        let mut map = std::collections::BTreeMap::new();
+        locals(body, &mut map);
+        if !map.is_empty() {
+            uses(body, &map, out);
+        }
+    }
     let mut out = BTreeSet::new();
+    let mut each = |body: &Expr, out: &mut BTreeSet<String>| {
+        walk(body, out);
+        through_local(body, out);
+    };
     for model in &app.models {
-        model.methods().for_each(|m| walk(&m.body, &mut out));
+        model.methods().for_each(|m| each(&m.body, &mut out));
     }
     for controller in &app.controllers {
-        controller.actions().for_each(|a| walk(&a.body, &mut out));
-        controller.class_methods().for_each(|m| walk(&m.body, &mut out));
+        controller.actions().for_each(|a| each(&a.body, &mut out));
+        controller.class_methods().for_each(|m| each(&m.body, &mut out));
     }
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| walk(&m.body, &mut out));
+        lc.methods.iter().for_each(|m| each(&m.body, &mut out));
     }
     for view in &app.views {
-        walk(&view.body, &mut out);
+        each(&view.body, &mut out);
     }
     out
 }

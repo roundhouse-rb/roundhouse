@@ -59,7 +59,10 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
                 Some("forwarding declarations in reopened class fragments are not verified")
             } else if method.receiver == MethodReceiver::Class
                 && app.models.iter().any(|m| &m.name == owner)
-                && (crate::lower::scope_chain::mentions_bare_chain_start(&method.body)
+                && (crate::lower::scope_chain::mentions_bare_chain_start(
+                    &method.body,
+                    crate::lower::scope_chain::defines_own_unscoped(&app.models, Some(owner)),
+                )
                     || scoped
                         .iter()
                         .any(|d| &d.model == owner && d.method == method.name))

@@ -203,9 +203,10 @@ require_relative "runtime/multipart"
 # extensions through `Mime::Type` when `attach` omits `content_type:`.
 require_relative "runtime/mime"
 require_relative "runtime/active_storage"
-# Column list and metadata reads without per-load String building.
-require_relative "runtime/active_storage_cruby"
 require_relative "runtime/active_storage_disk"
+# Column list, metadata reads, IO/instrumented upload, and Enumerable parity.
+# Loaded after active_storage_disk so Service#upload extends DiskService's 2-arg form.
+require_relative "runtime/active_storage_cruby"
 # The video previewer over ffmpeg — see the file.
 require_relative "runtime/active_storage_previewer"
 # After action_controller: its require chain loads the shared
@@ -428,3 +429,61 @@ end
 # between them count on this line having run before any dispatch.
 require_relative "app/models"
 require_relative "app/views"
+# In Rails, helper modules included into a view context can dynamically invoke
+# route helpers (e.g. `public_send("#{prefix}_memory_#{tab}_path", ...)`).
+# Delegate unknown `*_path` / `*_url` singleton calls on app helper modules to
+# `RouteHelpers` on CRuby.
+if defined?(RouteHelpers)
+  rh_helper_routes = Module.new do
+    def method_missing(name, *args, **kwargs, &block)
+      if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
+        RouteHelpers.public_send(name, *args, **kwargs, &block)
+      elsif name.end_with?("_url")
+        path_name = :"#{name[0..-5]}_path"
+        if RouteHelpers.respond_to?(path_name)
+          defaults = if defined?(Rails) && Rails.respond_to?(:application) &&
+              Rails.application.respond_to?(:default_url_options)
+            Rails.application.default_url_options || {}
+          else
+            {}
+          end
+          host = kwargs[:host] || defaults[:host] || "example.com"
+          protocol = kwargs[:protocol] || defaults[:protocol] || "http"
+          port = kwargs[:port] || defaults[:port]
+          path_kwargs = kwargs.reject { |k, _| k == :host || k == :protocol || k == :port || k == :only_path }
+          path = if path_kwargs.empty?
+            RouteHelpers.public_send(path_name, *args, &block)
+          else
+            RouteHelpers.public_send(path_name, *args, **path_kwargs, &block)
+          end
+          return path if kwargs[:only_path]
+          proto = protocol.to_s.sub(%r{://\z}, "")
+          origin = port ? "#{proto}://#{host}:#{port}" : "#{proto}://#{host}"
+          "#{origin}#{path}"
+        else
+          super
+        end
+      else
+        super
+      end
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      return true if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
+      return true if name.end_with?("_url") && RouteHelpers.respond_to?(:"#{name[0..-5]}_path")
+      super
+    end
+  end
+  mod_name = Module.instance_method(:name)
+  ObjectSpace.each_object(Module) do |mod|
+    next if mod.is_a?(Class) || mod.frozen?
+    mname = mod_name.bind_call(mod)
+    next unless mname && mname.end_with?("Helper") &&
+      !mname.start_with?("ActionView::", "ActionController::", "ActiveSupport::", "ActiveRecord::")
+    begin
+      mod.extend(rh_helper_routes)
+    rescue FrozenError
+      nil
+    end
+  end
+end

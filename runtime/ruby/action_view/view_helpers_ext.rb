@@ -558,7 +558,19 @@ module ActionView
       time_ago_in_words(from_time, include_seconds: include_seconds)
     end
 
-    def self.distance_of_time_in_words(from_time, to_time, include_seconds: false)
+    # Rails' `normalize_distance_of_time_argument_to_time`: a number, a
+    # Duration (`15.minutes`) among them, is the time that long after the
+    # epoch. The second time is the epoch when left out, so
+    # `distance_of_time_in_words(95)` reads a duration.
+    def self.distance_as_time(value)
+      return value if value.is_a?(Time)
+      return Time.at(value.to_f) if value.is_a?(Numeric) || value.is_a?(ActiveSupport::Duration)
+      value
+    end
+
+    def self.distance_of_time_in_words(from_time, to_time = 0, include_seconds: false)
+      from = distance_as_time(from_time)
+      to = distance_as_time(to_time)
       # Rails writes this as `from_time, to_time = to_time, from_time if
       # from_time > to_time`, reassigning its own parameters through a
       # multiple assignment. Bound to fresh locals instead: with the
@@ -568,11 +580,11 @@ module ActionView
       # standalone, and with a call site, and with none). Two ordinary
       # assignments are clearer than the swap anyway, and not
       # reassigning a parameter is the better habit regardless.
-      earlier = from_time
-      later = to_time
-      if from_time > to_time
-        earlier = to_time
-        later = from_time
+      earlier = from
+      later = to
+      if from > to
+        earlier = to
+        later = from
       end
       # `to_f` rather than Rails' bare `later - earlier`: `Time#-`
       # already RETURNS float seconds, so the arithmetic is identical,
@@ -603,10 +615,10 @@ module ActionView
     # The same words for two NUMBERS of seconds, which Rails accepts in
     # either slot: the authentication generator's reset mailer writes
     # `distance_of_time_in_words(0, @user.password_reset_token_expires_in)`
-    # and means "15 minutes". A separate entry rather than a widened
-    # `from_time`: a Time-or-Integer parameter is a poly slot on spinel.
-    # The view lowering (`view_helpers_call`) routes a call here when both
-    # arguments are typed Integer.
+    # and means "15 minutes". `distance_of_time_in_words` answers them too,
+    # through a parameter that is a poly slot on spinel; the view lowering
+    # (`view_helpers_call`) routes a call here when both arguments are
+    # typed Integer, which needs none.
     def self.distance_of_seconds_in_words(from_seconds, to_seconds, include_seconds: false)
       elapsed = (to_seconds - from_seconds).abs.to_f
       distance_in_words(elapsed, 0, include_seconds)

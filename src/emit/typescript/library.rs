@@ -222,6 +222,7 @@ fn synthesize_module_lc(
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -507,6 +508,7 @@ fn collect_imports_for_function(
         include_spans: Vec::new(),
         include_statements: Vec::new(),
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         methods: vec![crate::dialect::MethodDef {
             visibility: crate::dialect::MethodVisibility::Public,
             unsupported_formals: func.unsupported_formals,

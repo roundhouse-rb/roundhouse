@@ -270,6 +270,12 @@ module ActiveRecord
       self[key]
     end
 
+    # Rails' `ActiveRecord::AttributeMethods#values_at(*methods)`: returns an
+    # Array of values read via each attribute/method name in order.
+    def values_at(*methods)
+      methods.flatten.map { |method| public_send(method) }
+    end
+
     # Rails' `ActiveRecord::Transactions#transaction` instance delegate
     # (`board.transaction { ... }` -> `Board.transaction { ... }`).
     def transaction(isolation: nil, requires_new: nil, joinable: true, &block)
@@ -297,21 +303,92 @@ module ActiveRecord
       Thread.current[:__rh_suppressing_turbo_broadcasts] == true
     end
 
-    # Rails' `attribute_in_database`: parse temporal columns' stored timestamp
-    # strings into zoned `Time` objects, matching `#slice` and column readers.
-    def attribute_in_database(name)
-      val = attribute_was(name.to_s)
-      if val.is_a?(String) && self.class.schema_time_columns.include?(name.to_sym)
+    # Parse stored String values for temporal (`Time` / `Date`) columns when
+    # returned by Dirty readers (`attribute_in_database`, `attribute_before_last_save`,
+    # `attribute_previously_was`, `saved_change_to_attribute`), matching column readers.
+    def _cast_dirty_temporal(name, val)
+      return val unless val.is_a?(String)
+      sym = name.to_sym
+      if self.class.schema_time_columns.include?(sym)
         ActiveSupport.present_db(ActiveSupport.parse_db_time(val))
+      elsif self.class.respond_to?(:schema_date_columns) && self.class.schema_date_columns.include?(sym)
+        ActiveSupport.parse_db_date(val)
       else
         val
       end
+    end
+    private :_cast_dirty_temporal
+
+    # Rails' `attribute_in_database`: parse temporal columns' stored timestamp/date
+    # strings into zoned `Time` / `Date` objects, matching `#slice` and column readers.
+    def attribute_in_database(name)
+      _cast_dirty_temporal(name, attribute_was(name.to_s))
+    end
+
+    if method_defined?(:attribute_previously_was)
+      alias_method :_shared_attribute_previously_was, :attribute_previously_was
+
+      def attribute_previously_was(name)
+        _cast_dirty_temporal(name, _shared_attribute_previously_was(name.to_s))
+      end
+    end
+
+    if method_defined?(:saved_change_to_attribute)
+      alias_method :_shared_saved_change_to_attribute, :saved_change_to_attribute
+
+      def saved_change_to_attribute(name)
+        pair = _shared_saved_change_to_attribute(name.to_s)
+        return nil if pair.nil?
+        [_cast_dirty_temporal(name, pair[0]), _cast_dirty_temporal(name, pair[1])]
+      end
+    end
+
+    # Bulk-insert / upsert SQL serialization: pass Arrays through `encode_written`
+    # first (for PG array columns), a String through the column's type as the
+    # shared body does, then JSON-encode remaining Hash/Array values (JSON /
+    # `serialize ..., coder: JSON` columns) so `insert_all` writes valid JSON
+    # instead of Ruby's `Hash#to_s` / `Array#to_s`.
+    def self._written_sql(column, value)
+      value = encode_written(column, value) if value.is_a?(Array)
+      return _written_text_sql(column.to_sym, value) if value.is_a?(String)
+      value = JSON.generate(value) if value.is_a?(Hash) || value.is_a?(Array)
+      ActiveRecord.adapter.escape_value(value)
     end
 
     # Rails' `ActiveModel::Naming#model_name`: instance delegator to the class's
     # `model_name`, used by form helpers, polymorphic routes, and presenters.
     def model_name
       self.class.model_name
+    end
+  end
+
+  class Connection
+    # Rails' `DatabaseStatements#exec_query(sql, name = "SQL", binds = [], ...)`:
+    # accept the optional log name and bind array, substituting binds through
+    # `ActiveRecord::Base.sanitize_sql` when present.
+    def exec_query(sql, _name = "SQL", binds = [], **_opts)
+      query_sql = if binds.nil? || (binds.respond_to?(:empty?) && binds.empty?)
+        sql
+      else
+        values = binds.map do |bind|
+          if bind.respond_to?(:value_for_database)
+            bind.value_for_database
+          elsif bind.respond_to?(:value)
+            bind.value
+          else
+            bind
+          end
+        end
+        sql_s = sql.to_s
+        unless values.length == 1 && values[0].is_a?(Hash)
+          placeholders = sql_s.gsub(/'(?:''|[^'])*'|"(?:""|[^"])*"/, "").count("?")
+          if placeholders != values.length
+            raise ActiveRecord::StatementInvalid, "wrong number of bind variables (#{values.length} for #{placeholders}) in: #{sql_s}"
+          end
+        end
+        ActiveRecord::Base.sanitize_sql([sql_s] + values)
+      end
+      execute(query_sql)
     end
   end
 
@@ -769,6 +846,16 @@ if defined?(Rails::AppPath)
       def relative_path_from(base_directory)
         to_pathname.relative_path_from(Pathname.new(base_directory.to_s))
       end
+    end
+  end
+end
+
+module ActiveRecord
+  class Connection
+    # Rails' `ActiveRecord::ConnectionAdapters::DatabaseStatements#select_one`:
+    # returns the first row as a column-name Hash, or `nil` when no row matches.
+    def select_one(sql, _name = nil)
+      select_all(sql).to_a.first
     end
   end
 end

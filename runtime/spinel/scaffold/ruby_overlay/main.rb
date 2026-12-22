@@ -381,6 +381,9 @@ module Main
       return not_found_response(format_param, request_path, request, env)
     rescue ActionController::ParameterMissing, ActionController::BadRequest,
            ActionDispatch::Http::Parameters::ParseError => error
+      # Rails 8 `params.expect!` raises `ExpectedParameterMissing < ParameterMissing`,
+      # which is intentionally excluded from the default 400 rescue_responses mapping.
+      raise if Kernel.instance_method(:is_a?).bind_call(error, ActionController::ExpectedParameterMissing)
       # The app's handlers have already run. Rails' rescue_responses map
       # an unhandled ParseError to :bad_request by its exact class name;
       # an application subclass has no default mapping.

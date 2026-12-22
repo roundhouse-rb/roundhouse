@@ -99,6 +99,47 @@ module ActionView
       "<form#{attrs} method=\"#{method == "get" ? "get" : "post"}\">#{extra}#{body}</form>"
     end
 
+    # Rails' `grouped_options_for_select(grouped_options, selected_key = nil,
+    # options = {})`: renders `<optgroup label="...">` around each group's
+    # `options_for_select`, supporting both Hash and Array group lists plus
+    # `prompt:` / `divider:` options (or a String 3rd-argument prompt).
+    def self.grouped_options_for_select(grouped_options, selected_key = nil, options = {})
+      if options.is_a?(String)
+        prompt = options
+        divider = nil
+      elsif options.is_a?(Hash)
+        prompt = options.key?(:prompt) ? options[:prompt] : options["prompt"]
+        divider = options.key?(:divider) ? options[:divider] : options["divider"]
+      else
+        prompt = nil
+        divider = nil
+      end
+      body = +""
+      if prompt
+        prompt_label = prompt.is_a?(String) ? prompt : "Please select"
+        body << "<option value=\"\">#{html_escape(prompt_label)}</option>"
+      end
+      unless grouped_options.nil?
+        grouped_options.each do |container|
+          html_attrs = {}
+          if divider
+            label = divider
+            items = container
+          else
+            label = container[0]
+            items = container[1]
+            if container.is_a?(Array) && container.length > 2 && container[2].is_a?(Hash)
+              container[2].each { |k, v| html_attrs[k.is_a?(Symbol) ? k : k.to_s.to_sym] = v }
+            end
+          end
+          html_attrs = { label: label.to_s }.merge(html_attrs)
+          inner = options_for_select(items, selected_key).to_s
+          body << "<optgroup#{render_attrs(html_attrs)}>#{inner}</optgroup>"
+        end
+      end
+      mark_option_tags(body)
+    end
+
     # Rails' `options_from_collection_for_select(collection, value_method,
     # text_method, selected = nil)`: extracts `[text, value]` pairs from each
     # element (accepting method names or callables) and delegates to

@@ -22,6 +22,12 @@ module ActionController
     end
   end
 
+  # Raised by Rails 8 `params.expect!`: inherits `ParameterMissing` so an
+  # app's `rescue_from ActionController::ParameterMissing` handles it, while
+  # default dispatch excludes it from the 400 Bad Request mapping.
+  class ExpectedParameterMissing < ParameterMissing
+  end
+
   # Named by `rescue_from` clauses (lobsters answers both with a 400 or a
   # 404). No runtime path raises either yet: strong-params filtering
   # does not reject unpermitted keys, and a format an action does not

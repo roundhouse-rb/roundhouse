@@ -52,6 +52,13 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &mut *expr.node else {
         return;
     };
+    // Not for a receiver of unknown type, as `select` below: `Hash#find_all` answers pairs, and an app class may define its own.
+    if method.as_str() == "find_all" && block.is_some() && args.is_empty()
+        && recv.ty.as_ref().is_some_and(|t| matches!(t, Ty::Array { .. } | Ty::Relation { .. }))
+    {
+        *method = Symbol::from("filter");
+        return;
+    }
     if method.as_str() != "select" || block.is_none() || !args.is_empty() {
         return;
     }

@@ -19,7 +19,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/frozen-probe\", to: \"frozen_probes#show\"\n  get \"/frozen-probe/clean\", to: \"frozen_probes#clean\"\n  get \"/frozen-probe/erb-header\", to: \"frozen_probes#erb_header\"\n  get \"/frozen-probe/mutable-json\", to: \"frozen_probes#mutable_json\"\n  get \"/frozen-probe/seg/:name\", to: \"frozen_probes#seg\", as: :frozen_seg\n  direct(:frozen_mut) { |s| s << \"!\"; \"/m/#{s}\" }\n",
+            "  root \"articles#index\"\n  get \"/frozen-probe\", to: \"frozen_probes#show\"\n  get \"/frozen-probe/clean\", to: \"frozen_probes#clean\"\n  get \"/frozen-probe/erb-header\", to: \"frozen_probes#erb_header\"\n  get \"/frozen-probe/mutable-json\", to: \"frozen_probes#mutable_json\"\n  get \"/frozen-probe/assoc-chain\", to: \"frozen_probes#assoc_chain\"\n  get \"/frozen-probe/seg/:name\", to: \"frozen_probes#seg\", as: :frozen_seg\n  direct(:frozen_mut) { |s| s << \"!\"; \"/m/#{s}\" }\n",
         )
         .write(
             "app/helpers/frozen_probes_helper.rb",
@@ -49,6 +49,10 @@ end
   def mutable_json
   end
 
+  def assoc_chain
+    @article = Article.first
+  end
+
   def seg
     render plain: params[:name]
   end
@@ -60,6 +64,12 @@ end
             r#"<p id="clean-static">hello clean</p>
 <p id="clean-count"><%= pluralize(@names.size, "page") %></p>
 <ul id="clean-list"><% @names.each do |name| %><li><a href="<%= ERB::Util.url_encode(name) %>"><%= File.basename(name, ".*") %></a></li><% end %></ul>
+"#,
+        )
+        .write(
+            "app/views/frozen_probes/assoc_chain.html.erb",
+            r#"<p id="assoc-static">hello chain</p>
+<p id="assoc-ids"><%= @article.comments.order(:id).map(&:id).sum %></p>
 "#,
         )
         .write(
@@ -125,6 +135,11 @@ class FrozenProbesControllerTest < ActionDispatch::IntegrationTest
     assert_includes response.body, "<p id=\"short-u\">a%20b%2F%C3%BC%26~x</p>"
     assert_includes response.body, "<p id=\"seg\">/frozen-probe/seg/a%2Fb%3Fc%23d%20jos%C3%A9</p>"
     assert_includes response.body, "<p id=\"direct-mut\">/m/a!</p>"
+
+    get "/frozen-probe/assoc-chain"
+    assert_response :success
+    assert_includes response.body, "<p id=\"assoc-static\">hello chain</p>"
+    assert_match(/<p id="assoc-ids">\d+<\/p>/, response.body)
 
     get "/frozen-probe/erb-header"
     assert_response :success
@@ -197,6 +212,19 @@ fn emitted_views_carry_frozen_string_literal_pragma() {
         "expected frozen File.basename literals:\n{html_rb}"
     );
     assert!(html_rb.contains("erb_url_encode("), "{html_rb}");
+
+    // A clean view whose association chain the relation pass rewrites keeps the pragma: its rebuilt
+    // `io << chunk` appends stay proven appends.
+    let chain_rb = std::fs::read_to_string(ruby_out.join("app/views/frozen_probes/assoc_chain.rb"))
+        .expect("app/views/frozen_probes/assoc_chain.rb");
+    assert!(
+        chain_rb.contains("ActiveRecord::Relation.new(Comment)"),
+        "expected the view's association chain rewritten onto a relation:\n{chain_rb}"
+    );
+    assert!(
+        chain_rb.starts_with("# frozen_string_literal: true\n"),
+        "expected frozen_string_literal pragma on a clean view the relation pass rewrote:\n{chain_rb}"
+    );
 
     // ERB template starting with `# frozen_string_literal: true` text must NOT be treated as a Ruby pragma.
     let erb_header_rb = std::fs::read_to_string(ruby_out.join("app/views/frozen_probes/erb_header.rb"))

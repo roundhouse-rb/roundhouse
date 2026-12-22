@@ -4028,6 +4028,8 @@ fn ingest_call_block(
                             let mut lambda = ingest_block_node_as_lambda(&b, file, true)?;
                             if constant_id_str(&call.name()) == "lambda" {
                                 lambda.set_hint(Some(crate::expr::IrHint::StrictLambdaBlock));
+                            } else {
+                                mark_block_that_takes_a_row_apart(&mut lambda, enclosing_method, &b);
                             }
                             return Ok(Some(lambda));
                         }
@@ -4104,7 +4106,26 @@ fn ingest_call_block(
         enclosing_method,
         "define_method" | "define_singleton_method" | "lambda" | "proc"
     );
-    Ok(Some(ingest_block_node_as_lambda(&b, file, keeps_block)?))
+    let mut block = ingest_block_node_as_lambda(&b, file, keeps_block)?;
+    mark_block_that_takes_a_row_apart(&mut block, enclosing_method, &b);
+    Ok(Some(block))
+}
+
+/// `rows.map { |id, *| … }` and `{ |id,| … }` bind the first of each row,
+/// `{ |id| … }` the row. The unnamed rest is not in the `Lambda`; beside a
+/// lone parameter it is what takes the row apart, so there a hint keeps it.
+/// Only for the methods that yield an element of a list: what another does
+/// with such a block may go by its arity.
+fn mark_block_that_takes_a_row_apart(block: &mut Expr, method: &str, source: &ruby_prism::BlockNode<'_>) {
+    let lone = matches!(&*block.node, ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, .. }
+        if params.len() == 1 && extra_params.is_empty());
+    let unnamed_rest = source
+        .parameters()
+        .and_then(|node| node.as_block_parameters_node()?.parameters())
+        .is_some_and(|pn| pn.rest().is_some() && pn.posts().iter().next().is_none() && pn.block().is_none());
+    if lone && unnamed_rest && crate::expr::ROW_YIELDING_METHODS.contains(&method) {
+        block.set_hint(Some(crate::expr::IrHint::TakesRowApart));
+    }
 }
 
 /// Ingest a literal block's params/body into a `Lambda` `Expr`. Shared

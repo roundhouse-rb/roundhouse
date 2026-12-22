@@ -30,6 +30,7 @@ mod par_render;
 pub(crate) use library::install_lookup_indexes;
 pub(crate) use library::app_presents_time_zoned;
 pub(crate) use library::zoneless_in_time_zone;
+pub(crate) use library::is_time_zone_call;
 pub(crate) use library::{models_class_body_call, replayed_class_body_calls};
 mod rbs;
 /// Host-only, like the `project` tree passes that run it and whose RBS
@@ -365,6 +366,9 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut Vec<LibraryClass>, app: &App) {
     library::apply_has_one_builders(lcs, app);
     // An STI row hydrates as its subclass (no-op for apps with no STI).
     library::apply_sti_hydration(&mut lcs, app);
+    // Rails' `reload` raises `ActiveRecord::RecordNotFound` when the row no
+    // longer exists in the database (after finalizing the statement).
+    library::apply_reload_not_found(&mut lcs, app);
     // belongs_to writers are synthesized by the shared model lowering
     // (lower::model_to_library::associations), alongside the readers.
     // App-helper resolution: bare `avatar_img(...)` → `ApplicationHelper.
@@ -743,7 +747,7 @@ fn lower_controllers_for_spinel_slice(
         routed.entry(r.controller).or_default().insert(r.action);
     }
     let route_ids = crate::lower::routes::ruby_family_helper_id_segments(app);
-    crate::lower::lower_controllers_with_arel_views_assocs_and_routes(
+    let mut lcs = crate::lower::lower_controllers_with_arel_views_assocs_and_routes(
         controllers,
         model_extras,
         crate::lower::controller_to_library::LowerControllerOptions {
@@ -767,7 +771,9 @@ fn lower_controllers_for_spinel_slice(
                 lock.has("jbuilder") && !lock.gemfile_requires.get("jbuilder").is_some_and(|features| features.is_empty())
             }),
         },
-    )
+    );
+    crate::lower::forgery_strategy::state_forgery_strategies(&mut lcs, &app.controllers);
+    lcs
 }
 
 /// Render pre-lowered controller `LibraryClass`es to one
@@ -2003,27 +2009,19 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // that class resolves lexically to the class's own constant
             // first, on both runtimes, and a name the file shares with
             // the runtime is no longer a collision.
-            if !lowered.constants.is_empty() {
-                let mut consts_block = String::new();
-                for (name, value) in &lowered.constants {
-                    let value_s = expr::with_emitted_file(&test_rb_path, || {
-                        super::ruby::expr::emit_expr(value)
-                    });
-                    writeln!(consts_block, "  {} = {}", name.as_str(), value_s).unwrap();
-                }
-                consts_block.push('\n');
-                emitted.content = splice_after_class_header(&emitted.content, &consts_block);
-            }
+            let tm_opt = app.test_modules.iter().find(|tm| tm.name == lc.name);
+            let mut nested_block = String::new();
+            let mut nested_names: crate::det::HashSet<String> = crate::det::HashSet::default();
             // Inner classes (declared inside the test class body in
             // Ruby — `class Validatable; include …; end` inside
             // ValidationsTest) hoist to file scope above the test
-            // class body so test methods that reference them by bare
-            // name resolve. CRuby would also accept the original
-            // nested form, but the IR has already flattened them via
-            // `lower_test_modules_with_inner`; emitting at file scope
-            // mirrors the TS pattern and keeps both targets aligned.
+            // class body on strict targets. On CRuby, body-declared
+            // non-module classes stay nested inside the test class body
+            // so lexical constant lookup (`Reply` inside `FakeSlack`)
+            // and qualified class names (`TokenCacheTest::CodedError`)
+            // match Ruby.
+            let mut companion_block = String::new();
             if !lowered.inner_classes.is_empty() {
-                let mut companion_block = String::new();
                 for inner in &lowered.inner_classes {
                     let inner_rb_path = PathBuf::from("test")
                         .join(format!("{}_inner.rb", test_file_stem(inner.name.0.as_str())));
@@ -2033,8 +2031,30 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                         inner_rb_path.clone(),
                         &fixture_siblings,
                     );
-                    companion_block.push_str(&strip_require_headers(&inner_emitted.content));
-                    companion_block.push('\n');
+                    let stripped = strip_require_headers(&inner_emitted.content);
+                    let keep_nested = cruby
+                        && !inner.is_module
+                        && !inner.name.0.as_str().contains("::")
+                        && tm_opt.is_some_and(|tm| {
+                            tm.body_classes.contains(&inner.name)
+                                && !tm.prepends.iter().any(|(_, m, _)| m == &inner.name)
+                        });
+                    if keep_nested {
+                        nested_names.insert(inner.name.0.as_str().to_string());
+                        for line in stripped.lines() {
+                            if line.is_empty() {
+                                nested_block.push('\n');
+                            } else {
+                                nested_block.push_str("  ");
+                                nested_block.push_str(line);
+                                nested_block.push('\n');
+                            }
+                        }
+                        nested_block.push('\n');
+                    } else {
+                        companion_block.push_str(&stripped);
+                        companion_block.push('\n');
+                    }
                     // RBS sidecar for the inner class. Its `.rb` body is
                     // spliced into the test file above (no standalone
                     // `.rb`), but RBS matches classes by name globally,
@@ -2048,7 +2068,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 // `Bid.prepend(BidHooks)` from the test class body, after
                 // the modules it names: the model keeps them for the run,
                 // as it does when Rails loads the class body.
-                if let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name) {
+                if let Some(tm) = tm_opt {
                     for (model, module, _) in &tm.prepends {
                         writeln!(companion_block, "{}.prepend({})", model.0.as_str(), module.0.as_str()).unwrap();
                     }
@@ -2056,9 +2076,49 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                         companion_block.push('\n');
                     }
                 }
-                // Splice companions ahead of the main class body but
-                // after the file-level `require_relative` headers
-                // produced by `emit_library_class_decl_with_synthesized`.
+            }
+            // Class-body constant assignments (`TABLE = [...]`) go back
+            // INSIDE the test class, at the top of its body — BEFORE
+            // splicing top-level companion classes ahead of it so
+            // `splice_after_class_header` always targets the test class
+            // header itself. When CRuby also nests body classes inside
+            // the test class, keep constants ahead of nested classes
+            // unless a constant value references one of them.
+            let mut consts_block = String::new();
+            let mut consts_ref_nested = false;
+            if !lowered.constants.is_empty() {
+                for (name, value) in &lowered.constants {
+                    let value_s = expr::with_emitted_file(&test_rb_path, || {
+                        super::ruby::expr::emit_expr(value)
+                    });
+                    if !nested_names.is_empty()
+                        && nested_names.iter().any(|n| value_s.contains(n.as_str()))
+                    {
+                        consts_ref_nested = true;
+                    }
+                    writeln!(consts_block, "  {} = {}", name.as_str(), value_s).unwrap();
+                }
+                consts_block.push('\n');
+            }
+            if consts_ref_nested {
+                if !consts_block.is_empty() {
+                    emitted.content = splice_after_class_header(&emitted.content, &consts_block);
+                }
+                if !nested_block.is_empty() {
+                    emitted.content = splice_after_class_header(&emitted.content, &nested_block);
+                }
+            } else {
+                if !nested_block.is_empty() {
+                    emitted.content = splice_after_class_header(&emitted.content, &nested_block);
+                }
+                if !consts_block.is_empty() {
+                    emitted.content = splice_after_class_header(&emitted.content, &consts_block);
+                }
+            }
+            // Splice top-level companions ahead of the main class body
+            // but after the file-level `require_relative` headers
+            // produced by `emit_library_class_decl_with_synthesized`.
+            if !companion_block.is_empty() {
                 emitted.content = splice_after_requires(&emitted.content, &companion_block);
             }
             // Test files need the bootstrap (minitest/autorun + runtime
@@ -2104,13 +2164,26 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 writeln!(preamble, "require_relative \"../fixtures/{stem}\"").unwrap();
             }
             if cruby
-                && let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name)
-                && !tm.file_requires.is_empty()
+                && let Some(tm) = tm_opt
             {
-                let depth = emitted.path.parent().map(|p| p.components().count()).unwrap_or(0);
-                let prefix = "../".repeat(depth);
-                for req in &tm.file_requires {
-                    writeln!(preamble, "require_relative \"{prefix}{req}\"").unwrap();
+                if !tm.file_requires.is_empty() {
+                    let depth = emitted.path.parent().map(|p| p.components().count()).unwrap_or(0);
+                    let prefix = "../".repeat(depth);
+                    for req in &tm.file_requires {
+                        writeln!(preamble, "require_relative \"{prefix}{req}\"").unwrap();
+                    }
+                }
+                for req in &tm.gem_requires {
+                    let root_name = req.split('/').next().unwrap_or(req.as_str());
+                    let allowed = root_name == "puma"
+                        || app
+                            .gem_lock
+                            .as_ref()
+                            .is_some_and(|lock| lock.has(root_name));
+                    let req_line = format!("require \"{req}\"");
+                    if allowed && !emitted.content.contains(&req_line) && !preamble.contains(&req_line) {
+                        writeln!(preamble, "{req_line}").unwrap();
+                    }
                 }
             }
             emitted.content = format!("{preamble}{}", emitted.content);
@@ -2335,10 +2408,35 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
             writeln!(s, "  def __txn_{tm}").unwrap();
             writeln!(s, "    if self.class.use_transactional_tests").unwrap();
             writeln!(s, "      ActiveRecord::Base.transaction(joinable: false) do").unwrap();
-            writeln!(s, "        {tm}").unwrap();
+            writeln!(s, "        __failed_in_body = false").unwrap();
+            writeln!(s, "        begin").unwrap();
+            writeln!(s, "          setup").unwrap();
+            writeln!(s, "          {tm}").unwrap();
+            writeln!(s, "        rescue Exception => __e").unwrap();
+            writeln!(s, "          __failed_in_body = true").unwrap();
+            writeln!(s, "          begin").unwrap();
+            writeln!(s, "            teardown").unwrap();
+            writeln!(s, "          rescue Exception").unwrap();
+            writeln!(s, "          end").unwrap();
+            writeln!(s, "          raise __e").unwrap();
+            writeln!(s, "        end").unwrap();
+            writeln!(s, "        teardown unless __failed_in_body").unwrap();
+            writeln!(s, "        raise ActiveRecord::Rollback").unwrap();
             writeln!(s, "      end").unwrap();
             writeln!(s, "    else").unwrap();
-            writeln!(s, "      {tm}").unwrap();
+            writeln!(s, "      __failed_in_body = false").unwrap();
+            writeln!(s, "      begin").unwrap();
+            writeln!(s, "        setup").unwrap();
+            writeln!(s, "        {tm}").unwrap();
+            writeln!(s, "      rescue Exception => __e").unwrap();
+            writeln!(s, "        __failed_in_body = true").unwrap();
+            writeln!(s, "        begin").unwrap();
+            writeln!(s, "          teardown").unwrap();
+            writeln!(s, "        rescue Exception").unwrap();
+            writeln!(s, "        end").unwrap();
+            writeln!(s, "        raise __e").unwrap();
+            writeln!(s, "      end").unwrap();
+            writeln!(s, "      teardown unless __failed_in_body").unwrap();
             writeln!(s, "    end").unwrap();
             writeln!(s, "  end").unwrap();
         }
@@ -2357,93 +2455,158 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
         // it is safe.
         writeln!(s, "__t = {class_name}.new").unwrap();
         writeln!(s, "__ok = true").unwrap();
-        writeln!(s, "begin").unwrap();
-        // Truncate + fixture-load INSIDE the guard: they are this
-        // shim's spelling of minitest's fixture setup, and a fixture
-        // that fails to load is a per-test error in Rails. Outside
-        // the guard it would abort the file and hide every test
-        // behind it — the exact failure mode this shim exists to end.
-        // Rails' fixture setup: loaded with referential integrity off, then checked. Not around an empty list: a framework test has nothing to reset and loads neither Db nor the helper.
-        if !reset_lines.is_empty() {
-            writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
-            for line in reset_lines {
-                writeln!(s, "    {line}").unwrap();
+        if cruby {
+            writeln!(s, "__ran_body = false").unwrap();
+            writeln!(s, "__did_skip = false").unwrap();
+            writeln!(s, "__did_fail = false").unwrap();
+            if transactional {
+                writeln!(s, "__ran_txn = false").unwrap();
             }
+            writeln!(s, "__run_one = -> {{").unwrap();
+            writeln!(s, "  __ran_body = true").unwrap();
+            writeln!(s, "begin").unwrap();
+            if transactional {
+                writeln!(s, "  __ran_txn = true").unwrap();
+                writeln!(s, "  __t.__txn_{tm}").unwrap();
+            } else {
+                writeln!(s, "  __t.setup").unwrap();
+                writeln!(s, "  __t.{tm}").unwrap();
+            }
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if __e.class.name == \"TestSkipped\"").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_skip = true").unwrap();
+            writeln!(s, "    __skipped = __skipped + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "  else").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_fail = true").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
+            write_failure_origin(&mut s);
             writeln!(s, "  end").unwrap();
-        }
-        writeln!(s, "  __t.setup").unwrap();
-        if transactional {
-            writeln!(s, "  __t.__txn_{tm}").unwrap();
+            writeln!(s, "end").unwrap();
+            if transactional {
+                writeln!(s, "unless __ran_txn").unwrap();
+            }
+            writeln!(s, "begin").unwrap();
+            writeln!(s, "  __t.teardown").unwrap();
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if !__did_fail").unwrap();
+            writeln!(s, "    __skipped = __skipped - 1 if __did_skip").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_fail = true").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(
+                s,
+                "    puts {:?} + __e.message",
+                format!("FAIL {class_name}#{tm}: ")
+            )
+            .unwrap();
+            write_failure_origin(&mut s);
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "end").unwrap();
+            if transactional {
+                writeln!(s, "end").unwrap();
+            }
+            writeln!(s, "}}").unwrap();
+            writeln!(s, "begin").unwrap();
+            if !reset_lines.is_empty() {
+                writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
+                for line in reset_lines {
+                    writeln!(s, "    {line}").unwrap();
+                }
+                writeln!(s, "  end").unwrap();
+            }
+            writeln!(s, "  if __t.respond_to?(:__rh_run_with)").unwrap();
+            writeln!(s, "    __t.__rh_run_with(&__run_one)").unwrap();
+            writeln!(s, "  else").unwrap();
+            writeln!(s, "    __run_one.call").unwrap();
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "  if !__ran_body && __ok").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_fail = true").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(
+                s,
+                "    puts {:?}",
+                format!("FAIL {class_name}#{tm}: test body did not run")
+            )
+            .unwrap();
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if __e.class.name == \"TestSkipped\"").unwrap();
+            writeln!(s, "    if !__did_skip && !__did_fail").unwrap();
+            writeln!(s, "      __ok = false").unwrap();
+            writeln!(s, "      __did_skip = true").unwrap();
+            writeln!(s, "      __skipped = __skipped + 1").unwrap();
+            writeln!(s, "      puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "    end").unwrap();
+            writeln!(s, "  elsif !__did_fail").unwrap();
+            writeln!(s, "    __skipped = __skipped - 1 if __did_skip").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_fail = true").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
+            write_failure_origin(&mut s);
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "end").unwrap();
         } else {
-            writeln!(s, "  __t.{tm}").unwrap();
+            if transactional {
+                writeln!(s, "__ran_txn = false").unwrap();
+            }
+            writeln!(s, "begin").unwrap();
+            // Truncate + fixture-load INSIDE the guard: they are this
+            // shim's spelling of minitest's fixture setup, and a fixture
+            // that fails to load is a per-test error in Rails. Outside
+            // the guard it would abort the file and hide every test
+            // behind it — the exact failure mode this shim exists to end.
+            // Rails' fixture setup: loaded with referential integrity off, then checked. Not around an empty list: a framework test has nothing to reset and loads neither Db nor the helper.
+            if !reset_lines.is_empty() {
+                writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
+                for line in reset_lines {
+                    writeln!(s, "    {line}").unwrap();
+                }
+                writeln!(s, "  end").unwrap();
+            }
+            if transactional {
+                writeln!(s, "  __ran_txn = true").unwrap();
+                writeln!(s, "  __t.__txn_{tm}").unwrap();
+            } else {
+                writeln!(s, "  __t.setup").unwrap();
+                writeln!(s, "  __t.{tm}").unwrap();
+            }
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if __e.class.name == \"TestSkipped\"").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __skipped = __skipped + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "  else").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "end").unwrap();
+            if transactional {
+                writeln!(s, "unless __ran_txn").unwrap();
+            }
+            writeln!(s, "begin").unwrap();
+            writeln!(s, "  __t.teardown").unwrap();
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if __ok").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(
+                s,
+                "    puts {:?} + __e.message",
+                format!("FAIL {class_name}#{tm}: ")
+            )
+            .unwrap();
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "end").unwrap();
+            if transactional {
+                writeln!(s, "end").unwrap();
+            }
         }
-        // `rescue Exception`, not a bare rescue: a bare one catches
-        // StandardError, and an assertion library may deliberately put
-        // its failure OUTSIDE that. `Mocha::ExpectationError <
-        // Exception` exactly so a test's own `rescue => e` cannot
-        // swallow an unmet expectation — and this shim's rescue was
-        // swallowing nothing, it was MISSING it, so the error walked
-        // out of the file and took the remaining tests with it.
-        // Minitest's own runner rescues Exception here for the same
-        // reason.
-        // SKIP BEFORE FAIL, and it is a third outcome rather than a
-        // lenient second. Minitest's `skip` says "this test cannot be
-        // run HERE" — campfire's vips policy test skips the formats
-        // the local libvips did not compile in — and neither answer
-        // the harness could otherwise give is true: counting it failed
-        // reads as a transpiler gap (it took the macOS number to 16 of
-        // 17 and a Linux runner's to 15, for the same emit), and
-        // counting it passed claims a check that never ran. So it is
-        // reported on its own line and taken out of BOTH sides of the
-        // tally by `scripts/app-suite`.
-        // One `rescue Exception`. `TestSkipped < Exception`, and a
-        // framework file never loads the helper that defines that
-        // class — naming it in its own rescue arm raised
-        // `NameError` while handling an ordinary failure. The class
-        // name is the skip signal the helper's `skip` raises.
-        writeln!(s, "rescue Exception => __e").unwrap();
-        writeln!(s, "  if __e.class.name == \"TestSkipped\"").unwrap();
-        writeln!(s, "    __ok = false").unwrap();
-        writeln!(s, "    __skipped = __skipped + 1").unwrap();
-        writeln!(s, "    puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
-        writeln!(s, "  else").unwrap();
-        writeln!(s, "    __ok = false").unwrap();
-        writeln!(s, "    __failed = __failed + 1").unwrap();
-        writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
-        if cruby {
-            write_failure_origin(&mut s);
-        }
-        writeln!(s, "  end").unwrap();
-        writeln!(s, "end").unwrap();
-        // Teardown gets a guard of its OWN, for the reason the comment
-        // above gives for the reset lines: unguarded, a raise here
-        // aborts the FILE and hides every test behind it. It did —
-        // `mocha_verify` raises on an unmet `expects`, which is a
-        // failure of THIS test, and one of them took
-        // `membership_test` from 8 of 9 to 0 of 9.
-        //
-        // Its own begin/end rather than moving it above the rescue:
-        // teardown has to run even when the test raised, or a stub
-        // installed on a real object outlives the test that made it.
-        // `__ok` keeps a test that already failed from being counted
-        // twice — `__failed` is the tally's numerator and must not
-        // exceed the test count.
-        writeln!(s, "begin").unwrap();
-        writeln!(s, "  __t.teardown").unwrap();
-        writeln!(s, "rescue Exception => __e").unwrap();
-        writeln!(s, "  if __ok").unwrap();
-        writeln!(s, "    __failed = __failed + 1").unwrap();
-        writeln!(
-            s,
-            "    puts {:?} + __e.message",
-            format!("FAIL {class_name}#{tm}: ")
-        )
-        .unwrap();
-        if cruby {
-            write_failure_origin(&mut s);
-        }
-        writeln!(s, "  end").unwrap();
-        writeln!(s, "end").unwrap();
     }
     let n = test_methods.len();
     writeln!(s, "if __failed > 0").unwrap();

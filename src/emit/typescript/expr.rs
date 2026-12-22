@@ -1336,7 +1336,7 @@ pub(super) fn collect_reassigned(body: &Expr) -> HashSet<Symbol> {
 fn try_string_builder_stmt(e: &Expr, declared: &mut HashSet<Symbol>) -> Option<Vec<JsStmt>> {
     match e.hint().as_ref()? {
         IrHint::MutableStringLiteral => None, // emitted as the plain literal
-        IrHint::StrictLambdaBlock => None,
+        IrHint::StrictLambdaBlock | IrHint::TakesRowApart => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
                 let escaped = escape_reserved_word(name.as_str());
@@ -2140,14 +2140,6 @@ thread_local! {
     static SPLAT_BLOCK: std::cell::Cell<*const Expr> = const { std::cell::Cell::new(std::ptr::null()) };
 }
 
-/// The Array methods that yield each element as ONE value, the shapes the
-/// analyzer splats across a block's parameters (`block_params_for`).
-const ROW_YIELDING_METHODS: &[&str] = &[
-    "each", "map", "collect", "flat_map", "collect_concat", "select", "filter", "reject", "find", "detect",
-    "sort_by", "group_by", "min_by", "max_by", "partition", "sum", "filter_map", "map!", "collect!", "index",
-    "find_index", "any?", "all?", "none?", "one?", "to_h", "sort_by!", "select!", "reject!", "keep_if", "delete_if",
-];
-
 /// Whether `blk` takes apart each row `recv` yields to `method`, as Ruby
 /// does: an Array of Arrays (or tuples) yielded to a block that takes
 /// more than one parameter (`rows.map { |field, other| … }` binds
@@ -2157,7 +2149,7 @@ fn splats_rows(recv: Option<&Expr>, method: &str, blk: &Expr) -> bool {
     let Some(Ty::Array { elem }) = recv.and_then(|r| strip_nullable(r.ty.as_ref())) else {
         return false;
     };
-    if !matches!(&**elem, Ty::Array { .. } | Ty::Tuple { .. }) || !ROW_YIELDING_METHODS.contains(&method) {
+    if !matches!(&**elem, Ty::Array { .. } | Ty::Tuple { .. }) || !crate::expr::ROW_YIELDING_METHODS.contains(&method) {
         return false;
     }
     if matches!(blk.hint(), Some(crate::expr::IrHint::StrictLambdaBlock)) {

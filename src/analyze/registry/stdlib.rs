@@ -326,6 +326,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "ActiveSupport::SecurityUtils", &[
         ("secure_compare", Ty::Bool), ("fixed_length_secure_compare", Ty::Bool),
     ], &[]);
+    register_stdlib_class(classes, "ActiveSupport::Digest", &[
+        ("hexdigest", Ty::Str),
+        ("hexdigest_from_digest", Ty::Str),
+        ("hash_digest_class", Ty::Untyped),
+    ], &[]);
     register_stdlib_class(classes, "File", &[
         ("read", Ty::Str), ("binread", Ty::Str), ("write", Ty::Int), ("binwrite", Ty::Int),
         ("exist?", Ty::Bool), ("exists?", Ty::Bool), ("file?", Ty::Bool),
@@ -2085,8 +2090,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         let rational = || Ty::Class { id: ClassId(Symbol::from("Rational")), args: vec![].into() };
         register_stdlib_class(classes, "Rational", &[], &[
             ("numerator", Ty::Int), ("denominator", Ty::Int),
-            ("to_i", Ty::Int), ("to_f", Ty::Float), ("to_r", rational()), ("to_s", Ty::Str), ("inspect", Ty::Str),
-            ("+", rational()), ("-", rational()), ("*", rational()), ("/", rational()), ("abs", rational()),
+            ("to_i", Ty::Int), ("to_f", Ty::Float), ("to_r", rational()), ("rationalize", rational()), ("to_s", Ty::Str), ("inspect", Ty::Str),
+            ("+", rational()), ("-", rational()), ("*", rational()), ("/", rational()), ("**", rational()), ("%", rational()),
+            ("-@", rational()), ("+@", rational()), ("abs", rational()),
             ("<", Ty::Bool), ("<=", Ty::Bool), (">", Ty::Bool), (">=", Ty::Bool), ("==", Ty::Bool),
             ("<=>", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
             ("zero?", Ty::Bool), ("negative?", Ty::Bool), ("positive?", Ty::Bool),

@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 require "digest"
 require "securerandom"
+require "tempfile"
+
+require "json"
 
 # Active Storage's per-load string work, on the CRuby/JRuby trees.
 #
@@ -10,6 +13,64 @@ require "securerandom"
 # every avatar and attachment the page touches. Shared runtime/ruby keeps
 # the portable versions for the strict targets and Spinel.
 module ActiveStorage
+  class << self
+    def analyzers
+      @analyzers ||= []
+    end
+
+    attr_writer :analyzers
+  end
+
+  class Analyzer
+    def self.accept?(_blob)
+      false
+    end
+
+    def self.analyze_later?
+      true
+    end
+
+    attr_reader :blob
+
+    def initialize(blob)
+      @blob = blob
+    end
+
+    def metadata
+      {}
+    end
+
+    class NullAnalyzer < Analyzer
+      def self.accept?(_blob)
+        true
+      end
+
+      def self.analyze_later?
+        false
+      end
+    end
+  end
+
+  class Service
+    # Accept either an IO (matching Rails' `service.upload(key, io, checksum:)`)
+    # or a raw String, and instrument `service_upload.active_storage` so tests
+    # subscribing to ActiveStorage upload notifications see each stored key.
+    def upload(key, io, checksum: nil, **_options)
+      payload = { key: key, checksum: checksum, service: "Disk" }
+      write_bytes = lambda do
+        bytes = io.respond_to?(:read) ? io.read : io.to_s
+        ensure_dir(root + "/" + key[0, 2].to_s + "/" + key[2, 2].to_s)
+        File.binwrite(path_for(key), bytes)
+      end
+      if defined?(ActiveSupport::Notifications)
+        ActiveSupport::Notifications.instrument("service_upload.active_storage", payload) { write_bytes.call }
+      else
+        write_bytes.call
+      end
+      nil
+    end
+  end
+
   class Blob
     COLUMNS_BY_ALIAS = {} # rubocop:disable Style/MutableConstant -- a memo, filled once per alias
 
@@ -202,6 +263,12 @@ module ActiveStorage
       alias_method :columns_uncached, :columns
       alias_method :_shared_create_and_upload!, :create_and_upload!
 
+      # Memoize the disk service instance on CRuby so `ActiveStorage::Blob.service.stub(...)`
+      # intercepts uploads through the same object returned to callers.
+      def service
+        @service ||= Service.new
+      end
+
       # The projection depends only on the alias (`"b"`, `"blob"`): built
       # once per alias, and frozen.
       def columns(alias_prefix)
@@ -236,23 +303,60 @@ module ActiveStorage
         ActiveRecord::Base.transaction(isolation: isolation, requires_new: requires_new, joinable: joinable, &block)
       end
 
+      # Pass a StringIO and `checksum:` to `service.upload` on CRuby so Rails
+      # service stubs (`service.stub(:upload, ->(key, io, **) { io.read })`)
+      # and `service_upload.active_storage` subscribers match Rails. Supports
+      # both positional `(data, filename, content_type)` and keyword/Hash
+      # (`io:`, `filename:`, `content_type:`) forms.
       def create_and_upload!(*args, **kwargs)
         if args.length == 3 && kwargs.empty?
-          _shared_create_and_upload!(args[0], args[1], args[2])
+          source = args[0]
+          fname = args[1].to_s
+          raw_type = args[2]
         else
           opts = args.first.is_a?(Hash) ? args.first.merge(kwargs) : kwargs
-          io = opts[:io] || opts["io"]
-          filename = (opts[:filename] || opts["filename"]).to_s
-          raw_type = opts[:content_type] || opts["content_type"]
-          content_type = raw_type.nil? ? ActiveStorage.content_type_for_filename(filename) : raw_type.to_s
-          data = if io.is_a?(String)
-            io
-          else
-            io.rewind if io.respond_to?(:rewind)
-            io.read.to_s
-          end
-          _shared_create_and_upload!(data, filename, content_type)
+          source = opts.key?(:io) || opts.key?("io") ? (opts[:io] || opts["io"]) : args[0]
+          fname = (opts[:filename] || opts["filename"] || args[1]).to_s
+          raw_type = opts.key?(:content_type) ? opts[:content_type] : (opts.key?("content_type") ? opts["content_type"] : args[2])
         end
+        ctype = raw_type.nil? ? ActiveStorage.content_type_for_filename(fname) : raw_type.to_s
+        bytes = if source.is_a?(String)
+          source
+        elsif source.respond_to?(:read)
+          source.rewind if source.respond_to?(:rewind)
+          source.read.to_s
+        else
+          source.to_s
+        end
+        key = generate_key(fname, bytes.bytesize)
+        key = SecureRandom.base36(28) if service.exist?(key)
+        dims = ImageAnalyzer.dimensions(bytes, ctype)
+        metadata = BlobMetadata.new(dims[0], dims[1])
+        checksum = Digest::MD5.base64digest(bytes)
+        existed_before = service.exist?(key)
+        service.upload(key, StringIO.new(bytes), checksum: checksum)
+        begin
+          id = ActiveRecord.adapter.insert("active_storage_blobs", {
+            "key" => key,
+            "filename" => fname,
+            "content_type" => ctype,
+            "metadata" => metadata.to_json,
+            "service_name" => "local",
+            "byte_size" => bytes.bytesize,
+            "checksum" => checksum,
+            "created_at" => ActiveSupport.db_now,
+          })
+        rescue StandardError
+          unless existed_before
+            begin
+              service.delete(key)
+            rescue StandardError
+              nil
+            end
+          end
+          raise
+        end
+        Blob.new(id, key, fname, ctype, bytes.bytesize, metadata, checksum)
       end
 
       def build_after_unfurling(io:, filename:, content_type: nil, identify: true, metadata: nil, record: nil)
@@ -321,6 +425,53 @@ module ActiveStorage
       end
     end
 
+    # Rails' `ActiveStorage::Blob#open(tmpdir: nil, &block)`: streams the
+    # blob's bytes into a Tempfile, rewinds, yields it, and unlinks on exit.
+    def open(tmpdir: nil, &block)
+      ext = File.extname(filename.to_s)
+      base = ["ActiveStorage-#{id}-", ext]
+      tmp = tmpdir ? Tempfile.new(base, tmpdir) : Tempfile.new(base)
+      tmp.binmode
+      tmp.write(download)
+      tmp.rewind
+      if block_given?
+        begin
+          yield tmp
+        ensure
+          tmp.close!
+        end
+      else
+        tmp
+      end
+    end
+
+    def metadata=(value)
+      @metadata = value.is_a?(BlobMetadata) ? value : BlobMetadata.from_hash(value)
+    end
+
+    def analyzed?
+      !!(@metadata && @metadata[:analyzed])
+    end
+
+    def analyze
+      analyzer_class = ActiveStorage.analyzers.detect { |klass| klass.accept?(self) } || ActiveStorage::Analyzer::NullAnalyzer
+      extracted = analyzer_class.new(self).metadata
+      merged = (@metadata ? @metadata.to_h : {}).merge(extracted).merge("analyzed" => true)
+      @metadata = BlobMetadata.from_hash(merged)
+      if @id && @id != 0
+        ActiveRecord.adapter.update("active_storage_blobs", @id, { "metadata" => @metadata.to_json })
+      end
+      nil
+    end
+
+    def analyze_later
+      analyze
+    end
+
+    def persisted?
+      !@id.nil? && @id != 0
+    end
+
     # Rails ActiveRecord value equality: two Blob hydrations of the same
     # persisted row compare equal and hash identically.
     def ==(other)
@@ -355,6 +506,73 @@ module ActiveStorage
       pattern = (INT_FIELD_PATTERNS[name] ||= /"#{Regexp.escape(name)}":(\d+)/)
       m = pattern.match(json)
       m.nil? ? 0 : m[1].to_i
+    end
+
+    def self.from_hash(hash)
+      h = {}
+      (hash || {}).each { |k, v| h[k.to_s] = v }
+      w = h["width"].to_i
+      ht = h["height"].to_i
+      meta = new(w, ht)
+      meta.instance_variable_set(:@extra, h)
+      meta
+    end
+
+    def self.parse(json)
+      return new(0, 0) if json.nil? || json.empty?
+      parsed = JSON.parse(json)
+      return from_hash(parsed) if parsed.is_a?(Hash)
+      new(int_field(json, "width"), int_field(json, "height"))
+    rescue JSON::ParserError
+      new(int_field(json, "width"), int_field(json, "height"))
+    end
+
+    alias_method :rh_shared_bracket, :[]
+    alias_method :rh_shared_to_json, :to_json
+
+    def [](key)
+      k = key.to_s
+      if defined?(@extra) && @extra
+        return @extra[k]
+      end
+      return true if k == "analyzed" || k == "identified"
+      rh_shared_bracket(key.to_sym)
+    end
+
+    def []=(key, value)
+      @extra ||= to_h
+      k = key.to_s
+      @extra[k] = value
+      @width = value.to_i if k == "width"
+      @height = value.to_i if k == "height"
+      value
+    end
+
+    def key?(key)
+      to_h.key?(key.to_s)
+    end
+
+    def to_h
+      base = if defined?(@extra) && @extra
+               @extra.dup
+             else
+               h = { "identified" => true, "analyzed" => true }
+               h["width"] = @width if @width && @width != 0
+               h["height"] = @height if @height && @height != 0
+               h
+             end
+      base
+    end
+
+    def merge(other)
+      merged = to_h
+      (other || {}).each { |k, v| merged[k.to_s] = v }
+      self.class.from_hash(merged)
+    end
+
+    def to_json(*_args)
+      return rh_shared_to_json unless defined?(@extra) && @extra
+      JSON.generate(@extra)
     end
   end
 

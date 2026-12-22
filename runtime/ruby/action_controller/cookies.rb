@@ -573,6 +573,11 @@ module ActionDispatch
       jar
     end
 
+    def cookie_jar=(jar)
+      @env["action_dispatch.cookies"] = jar
+      jar
+    end
+
     # The dispatcher's jar for the controller, unless the env holds one already: the one a gem wrote to above it.
     def adopt_cookie_jar(jar)
       found = @env["action_dispatch.cookies"]

@@ -10,6 +10,26 @@ impl EnumConstants {
             &self.boot_aliases,
             &self.boot_derived,
         );
+        // Propagate directed dependencies into `foreign_rebinding_taint`:
+        // a constant derived from a mutated/tainted source (e.g. an
+        // interpolated regex `/\A#{PREFIX}\z/`) or aliased to a rebound
+        // constant cannot be assumed unchanged.
+        loop {
+            let before = self.foreign_rebinding_taint.len();
+            for (source, target) in &self.foreign_derived {
+                if self.foreign_taint.contains(source) || self.foreign_rebinding_taint.contains(source) {
+                    self.foreign_rebinding_taint.insert(target.clone());
+                }
+            }
+            for (lhs, rhs) in &self.foreign_aliases {
+                if self.foreign_rebinding_taint.contains(rhs) {
+                    self.foreign_rebinding_taint.insert(lhs.clone());
+                }
+            }
+            if self.foreign_rebinding_taint.len() == before {
+                break;
+            }
+        }
         let facts = std::mem::take(&mut self.facts);
         for fact in &facts {
             let SourceFact::Write(subject) = fact else {
@@ -217,8 +237,9 @@ impl EnumConstants {
                 }
                 match &item.recipe {
                     OwnerConstRecipe::Alias(path) => {
-                        let resolved = self.owner_constant(path, &item.owners).and_then(
-                            |(_, src_member, src_table)| {
+                        let resolved = self
+                            .owner_constant(path, &item.owners)
+                            .and_then(|(_, src_member, src_table)| {
                                 let scalar = src_table.scalars.get(&src_member).cloned();
                                 let atom = src_table.atoms.get(&src_member).cloned();
                                 let truth = src_table.truth_values.get(&src_member).copied();
@@ -240,8 +261,16 @@ impl EnumConstants {
                                     scalar, atom, truth, list, frozen_list, range, hash_keys,
                                     integer, regex, from_union,
                                 ))
-                            },
-                        );
+                            })
+                            .or_else(|| {
+                                self.owner_regex_constant(path, &item.owners).and_then(
+                                    |(_, src_member, src_table)| {
+                                        let regex = src_table.regexes.get(&src_member).cloned()?;
+                                        let from_union = src_table.from_union.contains(&src_member);
+                                        Some((None, None, None, None, false, None, None, None, Some(regex), from_union))
+                                    },
+                                )
+                            });
                         if let Some((
                             scalar,
                             atom,

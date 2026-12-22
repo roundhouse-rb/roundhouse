@@ -276,8 +276,8 @@ module ActiveSupport
   end
 end
 
-# Rails' `Time#in_time_zone(zone = Time.zone)` for dynamic/untyped Time values
-# (e.g. Data/Struct fields or plucked timestamps passed into helpers).
+# Rails' `Time#in_time_zone(zone = Time.zone)` and `Time#time_zone` for
+# dynamic/untyped Time values (e.g. Data/Struct fields or plucked timestamps).
 class Time
   unless method_defined?(:in_time_zone)
     def in_time_zone(zone = :__rh_current_zone)
@@ -292,6 +292,44 @@ class Time
         zone.to_s
       end
       ActiveSupport.in_time_zone(self, zone_name)
+    end
+  end
+
+  unless method_defined?(:time_zone)
+    def time_zone
+      name = instance_variable_defined?(:@__rh_time_zone_name) ? @__rh_time_zone_name : nil
+      if name.nil? && ActiveSupport.respond_to?(:current_zone)
+        cur = ActiveSupport.current_zone
+        name = cur.name unless cur.nil?
+      end
+      ActiveSupport::TimeZone.lookup(name || "UTC") || ActiveSupport::TimeZone.lookup("UTC")
+    end
+  end
+end
+
+class Date
+  class << self
+    unless method_defined?(:current)
+      def current
+        if defined?(Time) && Time.respond_to?(:zone) && (z = Time.zone)
+          t = z.now
+          Date.new(t.year, t.month, t.day)
+        else
+          today
+        end
+      end
+    end
+
+    unless method_defined?(:tomorrow)
+      def tomorrow
+        current + 1
+      end
+    end
+
+    unless method_defined?(:yesterday)
+      def yesterday
+        current - 1
+      end
     end
   end
 end

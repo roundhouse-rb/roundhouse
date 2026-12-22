@@ -1001,13 +1001,26 @@ pub(super) fn emit_tag_builder_inline(
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     }
 
-    // The builder's attributes come from the (single) trailing opts hash.
+    // The builder's attributes come from the (single) trailing opts hash
+    // or a keyword-splat hash (`**badge`).
     let mut opts: Vec<(Expr, Expr)> = Vec::new();
     for arg in args {
-        if let ExprNode::Hash { entries, .. } = &*arg.node {
-            for (k, v) in entries {
-                opts.push((k.clone(), v.clone()));
+        match &*arg.node {
+            ExprNode::Hash { entries, .. } => {
+                for (k, v) in entries {
+                    opts.push((k.clone(), v.clone()));
+                }
             }
+            ExprNode::KeywordSplat { value } => {
+                opts.push((arg.clone(), value.clone()));
+            }
+            _ if (arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT) != 0 => {
+                opts.push((
+                    Expr::new(arg.span, ExprNode::KeywordSplat { value: arg.clone() }),
+                    arg.clone(),
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -1040,6 +1053,15 @@ pub(super) fn emit_tag_builder_void_or_content(
                     opts.push((k.clone(), v.clone()));
                 }
             }
+            ExprNode::KeywordSplat { value } => {
+                opts.push((arg.clone(), value.clone()));
+            }
+            _ if (arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT) != 0 => {
+                opts.push((
+                    Expr::new(arg.span, ExprNode::KeywordSplat { value: arg.clone() }),
+                    arg.clone(),
+                ));
+            }
             _ if content.is_none() => content = Some(arg.clone()),
             _ => {}
         }
@@ -1061,6 +1083,67 @@ pub(super) fn emit_tag_builder_void_or_content(
     }
     out.push(accumulator_append_call(lit_str(format!("</{element}>")), ctx));
     out
+}
+
+/// Expression-position block-less `tag.<element>(...)` (e.g. inside a ternary
+/// or helper argument): builds the single interpolated HTML string marked
+/// html-safe via `ActionView::ViewHelpers.raw(...)`.
+pub(super) fn emit_tag_builder_void_or_content_expr(
+    element: &str,
+    args: &[Expr],
+    ctx: &ViewCtx,
+) -> Expr {
+    let mut opts: Vec<(Expr, Expr)> = Vec::new();
+    let mut content: Option<Expr> = None;
+    for arg in args {
+        match &*arg.node {
+            ExprNode::Hash { entries, .. } => {
+                for (k, v) in entries {
+                    opts.push((k.clone(), v.clone()));
+                }
+            }
+            ExprNode::KeywordSplat { value } => {
+                opts.push((arg.clone(), value.clone()));
+            }
+            _ if (arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT) != 0 => {
+                opts.push((
+                    Expr::new(arg.span, ExprNode::KeywordSplat { value: arg.clone() }),
+                    arg.clone(),
+                ));
+            }
+            _ if content.is_none() => content = Some(arg.clone()),
+            _ => {}
+        }
+    }
+    let mut parts: Vec<InterpPart> = Vec::new();
+    parts.push(InterpPart::Text { value: format!("<{element}") });
+    let rewritten: Vec<(Expr, Expr)> = opts
+        .iter()
+        .map(|(k, v)| {
+            if matches!(&*k.node, ExprNode::KeywordSplat { .. }) {
+                (k.clone(), rewrite_helpers_in_expr(v, ctx))
+            } else {
+                (k.clone(), rewrite_helpers_in_expr(&simplify_opts_value(k, v), ctx))
+            }
+        })
+        .collect();
+    super::attr_parts::append_attr_parts(&mut parts, &rewritten);
+    parts.push(InterpPart::Text { value: ">".to_string() });
+    if !is_void_element(element) {
+        if let Some(c) = content {
+            let rewritten_c = rewrite_helpers_in_expr(&c, ctx);
+            let written = match super::walker::safe_buffer_value(&rewritten_c, ctx) {
+                Some(safe) => send(Some(safe), "to_s", Vec::new(), None, false),
+                None => view_helpers_call("html_escape", vec![send(Some(rewritten_c), "to_s", Vec::new(), None, false)]),
+            };
+            parts.push(InterpPart::Expr { expr: written });
+        }
+        parts.push(InterpPart::Text { value: format!("</{element}>") });
+    }
+    view_helpers_call(
+        "raw",
+        vec![Expr::new(Span::synthetic(), ExprNode::StringInterp { parts })],
+    )
 }
 
 /// Rails' `TagBuilder::VOID_ELEMENTS` — elements that never take
@@ -1104,7 +1187,13 @@ fn emit_open_builder_tag(element: &str, opts: &[(Expr, Expr)], ctx: &ViewCtx) ->
     parts.push(InterpPart::Text { value: format!("<{element}") });
     let rewritten: Vec<(Expr, Expr)> = opts
         .iter()
-        .map(|(k, v)| (k.clone(), rewrite_helpers_in_expr(&simplify_opts_value(k, v), ctx)))
+        .map(|(k, v)| {
+            if matches!(&*k.node, ExprNode::KeywordSplat { .. }) {
+                (k.clone(), rewrite_helpers_in_expr(v, ctx))
+            } else {
+                (k.clone(), rewrite_helpers_in_expr(&simplify_opts_value(k, v), ctx))
+            }
+        })
         .collect();
     super::attr_parts::append_attr_parts(&mut parts, &rewritten);
     parts.push(InterpPart::Text { value: ">".to_string() });

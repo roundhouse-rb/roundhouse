@@ -63,7 +63,8 @@ module ActionView
     # the emit side.)
     def self.time_ago_in_words: (::Time from_time, ?include_seconds: bool) -> String
     def self.distance_of_time_in_words_to_now: (::Time from_time, ?include_seconds: bool) -> String
-    def self.distance_of_time_in_words: (::Time from_time, ::Time to_time, ?include_seconds: bool) -> String
+    def self.distance_as_time: (::Time | Integer | Float | ActiveSupport::Duration value) -> ::Time
+    def self.distance_of_time_in_words: (::Time | Integer | Float | ActiveSupport::Duration from_time, ?(::Time | Integer | Float | ActiveSupport::Duration) to_time, ?include_seconds: bool) -> String
     def self.distance_of_seconds_in_words: (Integer from_seconds, Integer to_seconds, ?include_seconds: bool) -> String
     def self.distance_in_words: (Float elapsed, Integer leap_minutes, bool include_seconds) -> String
     def self.strip_tags: (String html) -> String

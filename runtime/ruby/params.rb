@@ -386,17 +386,35 @@ module Params
   # Not `key?` asked of a value that is no Hash: a controller's typed params object answers `delete` and `[]` by
   # either key itself.
   def self.indifferent_delete(hash, key)
-    return nil if hash.nil?
+    raise NoMethodError, "undefined method 'delete' for nil" if hash.nil?
     return hash.delete(key) unless hash.is_a?(Hash)
     return hash.delete(key) if hash.key?(key)
-    hash.delete(key.to_s)
+    key.is_a?(Symbol) ? hash.delete(key.to_s) : nil
   end
 
   def self.indifferent_read(hash, key)
-    return nil if hash.nil?
+    raise NoMethodError, "undefined method '[]' for nil" if hash.nil?
     return hash[key] unless hash.is_a?(Hash)
     return hash[key] if hash.key?(key)
-    hash[key.to_s]
+    key.is_a?(Symbol) ? hash[key.to_s] : hash[key]
+  end
+
+  def self.indifferent_key?(hash, key)
+    return hash.key?(key) unless hash.is_a?(Hash)
+    return true if hash.key?(key)
+    key.is_a?(Symbol) ? hash.key?(key.to_s) : false
+  end
+
+  def self.indifferent_fetch(hash, key)
+    return hash.fetch(key) unless hash.is_a?(Hash)
+    return hash[key] if hash.key?(key)
+    key.is_a?(Symbol) ? hash.fetch(key.to_s) : hash.fetch(key)
+  end
+
+  def self.indifferent_fetch_or(hash, key, default)
+    return hash.fetch(key, default) unless hash.is_a?(Hash)
+    return hash[key] if hash.key?(key)
+    key.is_a?(Symbol) ? hash.fetch(key.to_s, default) : hash.fetch(key, default)
   end
 
   # `params.permit(*names)` over names a program computes (Symbols or Strings): the scalars under them.

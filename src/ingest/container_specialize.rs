@@ -103,6 +103,7 @@ pub(super) fn specialize(app: &mut App) {
                 include_statements: Vec::new(),
                 methods,
                 nullable_columns: Vec::new(),
+                unopened_name_segments: Vec::new(),
                 origin: original.origin.clone(),
                 constants: Vec::new(),
                 conditional_definitions: Vec::new(),

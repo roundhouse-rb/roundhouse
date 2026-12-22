@@ -99,7 +99,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             && let Some(Ty::Class { id, .. }) = &r.ty
             && id.0.as_str() != "ActionView::Helpers::FormBuilder"
             && descends_from_form_builder(app, id)
-            && !matches!(method.as_str(), "object" | "object_name")
+            && !(method.as_str() == "object" || (method.as_str() == "object_name" && app.pins_unresolved_params))
             && (method.as_str() != "index" || overridden(id, "index"))
             && (crate::lower::classify_form_builder_method(method.as_str()).is_none() || overridden(id, method.as_str()))
         {
@@ -116,6 +116,8 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             // A builder subclass's stock fields are expanded as the base's; its own methods are reported above.
             && (id.0.as_str() == "ActionView::Helpers::FormBuilder" || descends_from_form_builder(app, id))
             && !FORM_BUILDER_HANDLED_ELSEWHERE.contains(&method.as_str())
+            // Not served on the strict targets: a url-only form's `object_name` binds Rails' FormBuilder, which only the Ruby family's runtime has.
+            && !(method.as_str() == "object_name" && app.pins_unresolved_params)
         {
             let base = id.0.as_str() == "ActionView::Helpers::FormBuilder";
             let m = method.as_str();
@@ -1147,7 +1149,7 @@ fn controller_shadowed_view_helpers(app: &App) -> Vec<Diagnostic> {
 
 /// Builder methods the view lowering serves outside
 /// `classify_form_builder_method`.
-const FORM_BUILDER_HANDLED_ELSEWHERE: &[&str] = &["object", "object_name", "index"];
+const FORM_BUILDER_HANDLED_ELSEWHERE: &[&str] = &["object", "index"];
 
 /// A `delegated_type` ingest did not expand (`ingest::delegated_type`
 /// fails closed on an option it does not model, or a `types:` list it

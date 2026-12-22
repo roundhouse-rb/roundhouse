@@ -15,6 +15,7 @@
 # write scratch keys into it (`exception_notifier.exception_data`),
 # which the real ENV object would reject for non-String values.
 require "stringio"
+require "uri"
 require_relative "action_dispatch/headers"
 require_relative "action_dispatch/request_path_parameters"
 
@@ -507,6 +508,31 @@ module ActionDispatch
       CgiIo.parse_form_into(query_string, out) unless query_string.empty?
       out
     end
+
+    # Rails' `ActionDispatch::Http::Cache::Request#if_none_match_etags`:
+    # comma-separated ETags from `If-None-Match`, stripped and non-empty.
+    def if_none_match_etags
+      header = @env["HTTP_IF_NONE_MATCH"].to_s
+      return [] if header.empty?
+      etags = []
+      current = +""
+      in_quotes = false
+      header.each_char do |ch|
+        if ch == "\""
+          in_quotes = !in_quotes
+          current << ch
+        elsif ch == "," && !in_quotes
+          token = current.strip
+          etags << token unless token.empty?
+          current = +""
+        else
+          current << ch
+        end
+      end
+      token = current.strip
+      etags << token unless token.empty?
+      etags
+    end
   end
 end
 
@@ -522,6 +548,51 @@ module ActionController
 
     def request=(value)
       @_request = value
+    end
+
+    # Rails 7+ `ActionController::Redirecting#url_from(location)`:
+    # returns `location` when it is a safe internal URL (relative path or
+    # same-origin http/https URL matching this request's host and port),
+    # and `nil` for foreign hosts, non-HTTP(S) schemes, or malformed URIs.
+    def url_from(location)
+      return nil if location.nil?
+      str = location.to_s
+      return nil if str.strip.empty?
+      # Reject protocol-relative ("//host") and backslash-prefixed ("/\host")
+      # bypass forms before URI parsing.
+      return nil if str.start_with?("//", "/\\", "\\")
+      uri = URI.parse(str)
+      return nil if uri.userinfo || uri.opaque
+      if uri.scheme.nil? && uri.host.nil?
+        return str
+      end
+      return nil unless uri.scheme == "http" || uri.scheme == "https"
+      return nil if uri.host.nil? || uri.host.empty?
+
+      req = request
+      req_hostport = if req && req.respond_to?(:host) && !req.host.to_s.empty?
+        req.host.to_s
+      else
+        request_host_for_redirect.to_s
+      end
+      req_host = ActionController.url_host_without_port(req_hostport)
+      req_port = ActionController.url_port_of(req_hostport)
+      req_proto = if req && req.respond_to?(:protocol) && !req.protocol.to_s.empty?
+        req.protocol.to_s.delete_suffix("://")
+      else
+        request_protocol_for_url.delete_suffix("://")
+      end
+      return nil if req_host.empty?
+      return nil unless uri.host.casecmp?(req_host)
+      return nil unless uri.scheme.casecmp?(req_proto)
+
+      uri_port = uri.port
+      expected_port = req_port.empty? ? (req_proto == "https" ? 443 : 80) : req_port.to_i
+      return nil unless uri_port == expected_port
+
+      str
+    rescue URI::InvalidURIError
+      nil
     end
   end
 
@@ -553,5 +624,140 @@ module ActionController
       c = Current.controller
       c.nil? ? nil : c.session
     end
+  end
+
+  unless defined?(ExpectedParameterMissing)
+    class ExpectedParameterMissing < ActionController::ParameterMissing
+    end
+  end
+end
+
+# Rails 8 strong-parameters `params.expect(...)` / `params.expect!(...)` /
+# `params.permit(...)` on CRuby controller param hashes (`@params` is a
+# `HashWithIndifferentAccess` subclass of `Hash`). Covers dynamic or complex
+# filter trees that `controller_to_library::params` leaves for runtime
+# evaluation (arbitrary hashes `credentials: {}`, scalar arrays `ids: []`,
+# arrays of hashes `steps: [[:a, :b]]`, computed key lists, bare scalars).
+class Hash
+  unless method_defined?(:permit)
+    def permit(*filters)
+      rh_permit_filters(self, filters, strict: false)
+    end
+  end
+
+  unless method_defined?(:expect)
+    def expect(*filters)
+      permitted = rh_permit_filters(self, filters, strict: true)
+      keys = filters.flatten.flat_map { |f| f.is_a?(Hash) ? f.keys : f }
+      values = keys.map do |key|
+        k = key.to_s
+        raise ActionController::ParameterMissing.new(key) unless permitted.key?(k)
+        val = permitted[k]
+        if val != false && ActiveSupport.blank?(val)
+          raise ActionController::ParameterMissing.new(key)
+        end
+        val
+      end
+      values.size == 1 ? values.first : values
+    end
+
+    def expect!(*filters)
+      expect(*filters)
+    rescue ActionController::ParameterMissing => e
+      raise ActionController::ExpectedParameterMissing.new(e.param)
+    end
+  end
+
+  private
+
+  def rh_param_has_key?(source, key_str)
+    source.key?(key_str) || source.key?(key_str.to_sym)
+  end
+
+  def rh_param_fetch(source, key_str)
+    return source[key_str] if source.key?(key_str)
+    source[key_str.to_sym]
+  end
+
+  def rh_permitted_scalar?(value)
+    !value.is_a?(Hash) && !value.is_a?(Array)
+  end
+
+  def rh_permit_arbitrary_hash(source)
+    out = ActiveSupport::HashWithIndifferentAccess.new
+    source.each do |k, v|
+      if rh_permitted_scalar?(v)
+        out[k.to_s] = v
+      elsif v.is_a?(Array)
+        out[k.to_s] = v.map { |el| el.is_a?(Hash) ? rh_permit_arbitrary_hash(el) : el }
+      elsif v.is_a?(Hash)
+        out[k.to_s] = rh_permit_arbitrary_hash(v)
+      end
+    end
+    out
+  end
+
+  def rh_permit_filters(source, filters, strict: false)
+    out = ActiveSupport::HashWithIndifferentAccess.new
+    filters.flatten.each do |filter|
+      case filter
+      when Symbol, String
+        key = filter.to_s
+        if rh_param_has_key?(source, key)
+          val = rh_param_fetch(source, key)
+          out[key] = val if rh_permitted_scalar?(val)
+        end
+        prefix = "#{key}("
+        source.each do |sk, sv|
+          sk_s = sk.to_s
+          if sk_s.start_with?(prefix) && sk_s.end_with?(")") && rh_permitted_scalar?(sv)
+            out[sk_s] = sv
+          end
+        end
+      when Hash
+        filter.each do |k, spec|
+          key = k.to_s
+          next unless rh_param_has_key?(source, key)
+          val = rh_param_fetch(source, key)
+          if spec == []
+            if val.is_a?(Array) && val.all? { |el| rh_permitted_scalar?(el) }
+              out[key] = val
+            end
+          elsif spec == {}
+            if val.is_a?(Hash)
+              out[key] = rh_permit_arbitrary_hash(val)
+            end
+          elsif spec.is_a?(Array) && spec.length == 1 && spec[0].is_a?(Array)
+            if val.is_a?(Array)
+              out[key] = val.select { |el| el.is_a?(Hash) }.map { |el| rh_permit_filters(el, spec[0], strict: strict) }
+            elsif val.is_a?(Hash) && !val.empty? && val.keys.all? { |rk| rk.to_s.match?(/\A\d+\z/) }
+              # Rails 8 `params.expect(steps: [[...]])` preserves numeric-keyed
+              # form hashes (`{"0" => {...}, "1" => {...}}`) as a keyed Hash
+              # rather than flattening them into an Array.
+              nested = ActiveSupport::HashWithIndifferentAccess.new
+              val.each do |rk, el|
+                nested[rk.to_s] = rh_permit_filters(el, spec[0], strict: strict) if el.is_a?(Hash)
+              end
+              out[key] = nested
+            end
+          elsif spec.is_a?(Array)
+            if val.is_a?(Hash)
+              out[key] = rh_permit_filters(val, spec, strict: strict)
+            elsif !strict && val.is_a?(Array)
+              out[key] = val.select { |el| el.is_a?(Hash) }.map { |el| rh_permit_filters(el, spec, strict: strict) }
+            end
+          elsif spec.is_a?(Hash)
+            if val.is_a?(Hash)
+              out[key] = rh_permit_filters(val, [spec], strict: strict)
+            end
+          elsif spec.is_a?(Symbol) || spec.is_a?(String)
+            if val.is_a?(Hash)
+              out[key] = rh_permit_filters(val, [spec], strict: strict)
+            end
+          end
+        end
+      end
+    end
+    out
   end
 end

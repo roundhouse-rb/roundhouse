@@ -60,18 +60,31 @@ module ActionDispatch
         File.open(@path, "wb", 0o600) { |f| f.write(@data) }
       end
 
-      def read(length = nil)
+      def read(length = nil, outbuf = nil)
         raise IOError, "closed stream" if @closed
         if length.nil?
           out = @data.byteslice(@pos, @data.bytesize - @pos).to_s
-          @pos = @data.bytesize
-          out
+          if outbuf.nil?
+            @pos = @data.bytesize
+            out
+          else
+            outbuf.replace(out).tap { @pos = @data.bytesize }
+          end
         else
-          return +"" if length == 0
-          return nil if @pos >= @data.bytesize
+          if length == 0
+            return outbuf.nil? ? +"" : outbuf.replace("")
+          end
+          if @pos >= @data.bytesize
+            outbuf.replace("") unless outbuf.nil?
+            return nil
+          end
           out = @data.byteslice(@pos, length).to_s
-          @pos += out.bytesize
-          out
+          if outbuf.nil?
+            @pos += out.bytesize
+            out
+          else
+            outbuf.replace(out).tap { @pos += out.bytesize }
+          end
         end
       end
 

@@ -200,7 +200,28 @@ pub fn lower_test_modules_with_inner_opts(
     // typer sees `Validatable.new()` returning a Validatable.
     let inner_classes_per_module: Vec<Vec<LibraryClass>> = test_modules
         .iter()
-        .map(|tm| tm.inner_classes.clone())
+        .map(|tm| {
+            let mut inners = tm.inner_classes.clone();
+            if ruby_family {
+                for inner in &mut inners {
+                    for method in &mut inner.methods {
+                        for p in &mut method.params {
+                            if p.from_keyword {
+                                p.keyword = true;
+                                p.from_keyword = false;
+                            }
+                            if p.from_kwrest {
+                                p.keyword = true;
+                                p.rest = true;
+                                p.default = None;
+                                p.from_kwrest = false;
+                            }
+                        }
+                    }
+                }
+            }
+            inners
+        })
         .collect();
     for inner in inner_classes_per_module.iter().flatten() {
         let mut info = crate::lower::class_info_from_library_class(inner);
@@ -395,7 +416,7 @@ pub fn lower_test_modules_with_inner_opts(
     // The blank-predicate grounding this registry finally makes
     // possible — see `blank::ground_body`. Built once, outside the
     // per-method loop.
-    let blank_defs = crate::lower::blank::AppDefinitions::from_class_registry(&classes);
+    let blank_defs = crate::lower::blank::AppDefinitions::from_class_registry(&classes, ruby_family);
 
     let own_to_param = if ruby_family { crate::lower::routes::own_to_param_models(models) } else { Default::default() };
     for (idx, mut lc) in all_lcs.into_iter().enumerate() {
@@ -925,6 +946,7 @@ fn build_library_class(
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),

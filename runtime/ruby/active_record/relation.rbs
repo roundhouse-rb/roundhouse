@@ -40,6 +40,8 @@ module ActiveRecord
     # would otherwise fail campfire AOT.
     def initialize: (Base model, ?bool scoped) -> void
     def apply_default_scope!: () -> nil
+    def apply_relation_scopes!: () -> nil
+    def join_scope_sql: () -> String
     def self.unscoped_tables: () -> Array[String]
     # Rails' current scope (`Relation#scoping`): the innermost scoping
     # relation of the model on this thread; see `relation.rb`.
@@ -58,6 +60,7 @@ module ActiveRecord
         bool none,
         bool opaque,
         String? from,
+        String? from_name,
         bool readonly,
         String lock_clause,
         bool friendly,
@@ -103,6 +106,7 @@ module ActiveRecord
     # In-place steps behind the chain methods (each chain method is
     # `spawn` plus one of these); rest args arrive as one list.
     def where_args!: (Hash[String | Symbol, untyped] | String | nil condition, Array[untyped] args) -> Relation
+    def other_table_conditions?: (String | Symbol key, untyped value) -> bool
 
     # Query ivars the body reads after builders write them. Declared so
     # probes / RBS-seeded typing do not freeze on `initialize`'s `nil`
@@ -114,6 +118,7 @@ module ActiveRecord
     @includes: Array[Symbol | Hash[Symbol, Symbol | EagerFilter]]
 
     @from: String?
+    @from_name: String?
     @ctes: Array[String]
     @shared_wheres: bool
     @shared_joins: bool
@@ -137,8 +142,8 @@ module ActiveRecord
     def hash_has_empty_in?: (Hash[untyped, untyped]) -> bool
     def with_recursive: (Hash[Symbol, Array[Relation]] ctes) -> Relation
     def with_recursive!: (Hash[Symbol, Array[Relation]] ctes) -> Relation
-    def from: (String source) -> Relation
-    def from!: (String source) -> Relation
+    def from: (String | Relation source, ?(String | Symbol)? subquery_name) -> Relation
+    def from!: (String | Relation source, ?(String | Symbol)? subquery_name) -> Relation
     def cte_prefix: () -> String
     def from_source: () -> String
     def aggregate_column: (String column) -> String
@@ -175,6 +180,8 @@ module ActiveRecord
     def structural_values: () -> Array[Array[String]]
     def push_where: (String sql) -> Relation
     def push_where_cols: (String sql, Array[String] cols, ?bool null_clause) -> Relation
+    def where_columns: () -> Array[Array[String]]
+    def opaque_wheres?: () -> bool
     def pop_where: () -> String?
     def add_condition: (Hash[String | Symbol, untyped] | String | nil condition, Array[untyped] args, bool negate) -> bool
     def order: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation
@@ -471,7 +478,7 @@ module ActiveRecord
     def sql_unquoted: (String name) -> String
     def pick: (*(String | Symbol) cols) -> untyped
     def ids: () -> Array[Integer]
-    def find: (Integer | Float | String | Array[Integer | Float | String] | nil id) -> untyped
+    def find: (?(Integer | Float | String | Array[Integer | Float | String] | nil) id) ?{ (Base) -> untyped } -> untyped
     def find_primary_key: (Integer | Float | String | Array[Integer | Float | String] | nil id) -> (Base | Array[Base])
     def friendly: () -> Relation
     def friendly!: () -> Relation
@@ -508,6 +515,7 @@ module ActiveRecord
     def bound_exists_sql: (Integer n) -> String
     def hash_conditions: (Hash[String | Symbol, untyped] hash) -> String
     def column_predicate: (String col, Relation | Array[untyped] | Base | String | Integer | Float | bool | nil val) -> String
+    def value_predicate: (String col, String qcol, Relation | Array[untyped] | Base | String | Integer | Float | bool | nil val) -> String
     def range_predicate: (String qcol, untyped range) -> String
     def bounds_predicate: (String qcol, Time | Date | String | Integer | Float | nil lower, Time | Date | String | Integer | Float | nil upper, bool exclusive) -> String
     def range_bound_sql: (untyped bound) -> String?
@@ -526,6 +534,7 @@ module ActiveRecord
     def substitute_named_binds: (String sql, Hash[Symbol, untyped] binds) -> String
     def bound_text: (untyped value) -> String
     def column_bound_value: (String col, untyped val) -> untyped
+    def boolean_column?: (String col) -> bool
     def integer_column?: (String col) -> bool
     def coded_column?: (String col) -> bool
     def coded_predicate: (String col, String qcol, untyped val) -> String

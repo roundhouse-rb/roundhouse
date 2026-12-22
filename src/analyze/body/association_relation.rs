@@ -46,6 +46,32 @@ impl<'a> BodyTyper<'a> {
     /// one, is lowered to its relation. Other records of a model there are ones Rails' `where` would not answer either.
     pub(super) fn relation_argument(&self, arg: &Expr, ctx: &Ctx) -> Option<Result<Ty, ()>> {
         let is_model = |id: &ClassId| self.classes().get(id).is_some_and(|c| c.table.is_some() || c.active_record_model);
+        // A model's own query (`Comment.where(…)`, `Comment.all`): the lowering loads it into records in argument position.
+        let self_ty = if ctx.class_side { None } else { ctx.self_ty.as_ref() };
+        let mut cur = arg;
+        let mut steps: Vec<(&Symbol, bool)> = Vec::new();
+        // Not a has_many read the seed takes (`Article.first.comments`): that one is handed over as its relation.
+        while let ExprNode::Send { recv: Some(r), method, block, .. } = &*cur.node {
+            if self.seeded_has_many_read(cur, self_ty) {
+                break;
+            }
+            steps.push((method, block.is_some()));
+            // Records an association read was loaded into (`comments.where(…).select { … }`) answer no `where` either.
+            if self.seeded_has_many_read(r, self_ty) {
+                let Some(Ty::Array { elem }) = r.ty.as_ref() else { break };
+                let Ty::Class { id: target, .. } = &**elem else { break };
+                if steps.iter().any(|(step, with_block)| *with_block || !self.is_relation_step(target, step)) {
+                    return Some(Err(()));
+                }
+                break;
+            }
+            if let ExprNode::Const { path } = &*r.node
+                && is_model(&ClassId(Symbol::from(path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::"))))
+            {
+                return Some(Err(()));
+            }
+            cur = r;
+        }
         let Some(Ty::Array { elem }) = arg.ty.as_ref() else {
             // A union holding records may be them at run time, and they answer no `where`.
             let records = matches!(arg.ty.as_ref(), Some(Ty::Union { variants }) if variants.iter().any(|v| matches!(v,
@@ -53,7 +79,6 @@ impl<'a> BodyTyper<'a> {
             return records.then_some(Err(()));
         };
         let Ty::Class { id: target, .. } = &**elem else { return None };
-        let self_ty = if ctx.class_side { None } else { ctx.self_ty.as_ref() };
         let seeded = match &*arg.node {
             ExprNode::Var { name, .. } => ctx.has_many_locals.contains_key(name),
             _ => self.seeded_has_many_read(arg, self_ty),

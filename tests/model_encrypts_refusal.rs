@@ -692,7 +692,13 @@ fn qualified_default_scopes_apply_directly_and_through_a_concern() {
         );
         assert_eq!(rows.trim(), r#"["active"]"#);
     }
-    let app = App::new("  self.default_scope { order(:token) }");
+    let app = App::new("  self.default_scope { order(token: :desc) }");
+    let rows = run_model(
+        &app,
+        "Credential.create!(token: 'a')\nCredential.create!(token: 'b')\np Credential.all.map(&:token)",
+    );
+    assert_eq!(rows.trim(), r#"["b", "a"]"#);
+    let app = App::new("  self.default_scope(all_queries: true) { where(token: 'active') }");
     let (ok, err, _) = app.emit("ruby", false);
     assert!(
         !ok && err.contains("credential.rb:2:3: error[unsupported]: default_scope "),

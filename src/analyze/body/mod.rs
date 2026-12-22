@@ -5871,6 +5871,7 @@ fn splat_elements(ty: Ty) -> Option<Ty> {
             .into(),
         }),
         Ty::Union { variants } => variants.into_iter().filter_map(splat_elements).reduce(union_of),
+        Ty::Class { ref id, ref args } if id.0.as_str() == "Range" && !args.is_empty() => Some(args[0].clone()),
         other => Some(other.collection_elem().unwrap_or(other)),
     }
 }
@@ -9565,6 +9566,9 @@ fn never_falsy(ty: &Ty) -> bool {
 
 // Not the `(str, now)` form: only one argument is grounded to `ActiveSupport.parse_time` / `zone_parse`.
 fn time_parse_ty(recv: &Expr, method: &Symbol, args: &[Expr]) -> Option<Ty> {
+    if method.as_str() == "strptime" && args.len() == 2 && crate::emit::ruby::is_time_zone_call(recv) {
+        return Some(Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() });
+    }
     if method.as_str() != "parse" || args.len() != 1 {
         return None;
     }

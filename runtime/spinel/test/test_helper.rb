@@ -144,8 +144,14 @@ require_relative "../runtime/active_storage_processor"
 # created below on the empty file.
 def _test_db_path
   base = File.basename($0, ".rb")
-  Dir.mkdir("tmp") if !Dir.exist?("tmp")
-  Dir.mkdir("tmp/test") if !Dir.exist?("tmp/test")
+  begin
+    Dir.mkdir("tmp") unless Dir.exist?("tmp")
+  rescue Errno::EEXIST
+  end
+  begin
+    Dir.mkdir("tmp/test") unless Dir.exist?("tmp/test")
+  rescue Errno::EEXIST
+  end
   path = "tmp/test/" + base + ".sqlite3"
   [path, path + "-wal", path + "-shm"].each do |f|
     File.delete(f) if File.exist?(f)
@@ -1321,8 +1327,9 @@ class TestBase
   # and `__t.test_X`; we run the DB reset first so user `setup`
   # methods see fresh state. (Subclasses that override `setup`
   # invoke `super` — same Minitest before_setup → setup ordering.)
+  # setup skips the reset inside the test's transaction: the shim reloaded the fixtures before it, and a TRUNCATE there hangs on PostgreSQL.
   def setup
-    SchemaSetup.reset! if defined?(SchemaSetup)
+    SchemaSetup.reset! if defined?(SchemaSetup) && !Db.transaction_open?
     # Each test's integration session starts on Rails' default origin;
     # a test body's `_url` reads it (`RequestDispatch#sync_url_origin`).
     ActionView::ViewHelpers.url_origin = "http://www.example.com" if defined?(ActionView::ViewHelpers)
@@ -1508,6 +1515,54 @@ class TestBase
     matcher = pattern.is_a?(String) ? Regexp.new(Regexp.escape(pattern)) : pattern
     return unless value =~ matcher
     raise(msg || "assert_no_match failed: expected #{value.inspect} not to match #{pattern.inspect}")
+  end
+
+  def assert_in_delta(exp, act, delta = 0.001, msg = nil)
+    n = (exp - act).abs
+    return if delta >= n
+    raise(msg || "Expected |#{exp} - #{act}| (#{n}) to be <= #{delta}")
+  end
+
+  def refute_in_delta(exp, act, delta = 0.001, msg = nil)
+    n = (exp - act).abs
+    return if delta < n
+    raise(msg || "Expected |#{exp} - #{act}| (#{n}) to not be <= #{delta}")
+  end
+  alias assert_not_in_delta refute_in_delta
+
+  def assert_in_epsilon(a, b, epsilon = 0.001, msg = nil)
+    assert_in_delta(a, b, [a.abs, b.abs].min * epsilon, msg)
+  end
+
+  def refute_in_epsilon(a, b, epsilon = 0.001, msg = nil)
+    refute_in_delta(a, b, [a.abs, b.abs].min * epsilon, msg)
+  end
+  alias assert_not_in_epsilon refute_in_epsilon
+
+  def assert_predicate(obj, pred, msg = nil)
+    return if obj.public_send(pred)
+    raise(msg || "Expected #{obj.inspect} to be #{pred}")
+  end
+
+  def refute_predicate(obj, pred, msg = nil)
+    return unless obj.public_send(pred)
+    raise(msg || "Expected #{obj.inspect} to not be #{pred}")
+  end
+  alias assert_not_predicate refute_predicate
+
+  def assert_not_empty(obj, msg = nil)
+    return unless obj.empty?
+    raise(msg || "Expected #{obj.inspect} to not be empty")
+  end
+
+  def assert_not_includes(collection, obj, msg = nil)
+    return unless collection.include?(obj)
+    raise(msg || "Expected #{collection.inspect} to not include #{obj.inspect}")
+  end
+
+  def assert_not_same(exp, act, msg = nil)
+    return unless exp.equal?(act)
+    raise(msg || "Expected #{act.inspect} to not be the same object as #{exp.inspect}")
   end
 
   # ---- ActiveSupport::Testing::Assertions ------------------------
@@ -2927,7 +2982,22 @@ module RequestDispatch
       matched = RouteTable.match_asking(
         method, match_path, [RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table, asked
       )
-      raise "No route matches #{method} #{path}" if matched.nil?
+      if matched.nil?
+        if Rails.application.config_test_show_exceptions == "rescuable"
+          @__response = ActionResponse.new(
+            status: 404,
+            body: "<h1>404 Not Found</h1>",
+            location: nil,
+            flash: ActionDispatch::Flash.new,
+            cookies: ActionController::CookieJar.new({}),
+            content_type: "text/html; charset=utf-8",
+            headers: {},
+          )
+          @response = @__response
+          next [404, { "Content-Type" => "text/html; charset=utf-8" }, [@__response.body]]
+        end
+        raise "No route matches #{method} #{path}"
+      end
       controller = case matched.controller
                    when :articles then ArticlesController.new
                    when :comments then CommentsController.new
@@ -2997,7 +3067,7 @@ module RequestDispatch
       # it does a browser's form post: auction-rails' `submit_form`
       # posts `URI.encode_www_form(pairs)` under that content type.
       CgiIo.parse_form_into(request_body, from_caller) if form_body?(headers)
-    else
+    elsif !params.nil?
       params.each do |k, v|
         key = k.to_s
         if v.is_a?(Hash)
@@ -3100,6 +3170,12 @@ module RequestDispatch
     # REMOTE_ADDR / HTTP_USER_AGENT) but under the four keys the
     # dispatch itself owns.
     request_path, _, request_query = path.partition("?")
+    if (wire_method == "GET" || wire_method == "HEAD") && params.is_a?(Hash) && !params.empty?
+      extra_query = ActiveSupport.to_query(params)
+      if !extra_query.empty?
+        request_query = request_query.empty? ? extra_query : request_query + "&" + extra_query
+      end
+    end
     env = {
       "HTTP_HOST"       => host,
       "REMOTE_ADDR"     => "127.0.0.1",
@@ -3250,7 +3326,7 @@ module RequestDispatch
         controller.render("<h1>404 Not Found</h1>", status: 404, content_type: "text/html; charset=utf-8")
       end
     rescue ActionController::ParameterMissing, ActionController::BadRequest => e
-      raise e unless rescues
+      raise e if !rescues || e.is_a?(ActionController::ExpectedParameterMissing)
       handled_error = true
       controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
     rescue ActionController::UnknownFormat => e
@@ -3319,7 +3395,15 @@ module RequestDispatch
   # left as it is. The one rule the corpus exercises: campfire's
   # direct-upload test PUTs bytes under a `"Content-Type"` header.
   def env_key(name)
-    return name if name == name.upcase && !name.include?("-")
+    if name == name.upcase && !name.include?("-") && (
+         ActionDispatch::Http::Headers::CGI_VARIABLES.include?(name) ||
+         name.start_with?("HTTP_") || name.start_with?("REQUEST_") || name.start_with?("PATH_") ||
+         name.start_with?("QUERY_") || name.start_with?("SCRIPT_") || name.start_with?("SERVER_") ||
+         name.start_with?("REMOTE_") || name.start_with?("RACK_") || name.start_with?("ACTION_DISPATCH") ||
+         name.start_with?("ORIGINAL_")
+       )
+      return name
+    end
     key = name.upcase.tr("-", "_")
     key == "CONTENT_TYPE" || key == "CONTENT_LENGTH" ? key : "HTTP_" + key
   end

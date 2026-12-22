@@ -223,6 +223,7 @@ pub(super) fn collect(
             methods,
             class_ivar_initializers: Vec::new(),
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: Some(LibraryClassOrigin::DataFactory {
                 declaration_span: node_span(&call.as_node(), file),
             }),

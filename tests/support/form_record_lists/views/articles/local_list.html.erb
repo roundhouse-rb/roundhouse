@@ -1,0 +1,1 @@
+<% route = [:admin, @article] %><% if @article.title == "P" %><% route = [@article] %><% end %><%= form_with(model: route) do |f| %><%= f.text_field :title %><% end %>

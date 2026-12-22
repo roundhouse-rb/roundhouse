@@ -165,6 +165,13 @@ pub(in crate::ingest) struct EnumConstants {
     /// Symbols naming safe methods; otherwise `owner` is reflected, as an
     /// unguarded one is. Settled in `finish`.
     guarded_sends: Vec<(String, String, String)>,
+    /// Subset of `foreign_taint` recording only constant rebindings/removals
+    /// and directed dependencies on tainted sources (used for immutable
+    /// `Regexp` constants so a mutable-value escape on an unrelated class's
+    /// same-named constant does not suppress a `Regexp` literal).
+    foreign_rebinding_taint: crate::det::HashSet<String>,
+    foreign_aliases: Vec<(String, String)>,
+    foreign_derived: Vec<(String, String)>,
     snapshot_taint: crate::det::HashSet<String>,
     snapshot_binding_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
@@ -544,6 +551,35 @@ impl EnumConstants {
         }
         let table = self.owner_consts.get(owner)?.as_ref()?;
         Some((owner.to_string(), member.to_string(), table))
+    }
+
+    /// Same lookup as [`Self::owner_constant`] for immutable `Regexp` values:
+    /// a `Regexp` cannot be mutated through a read/escape on another class's
+    /// same-named constant, so only actual rebindings (`foreign_rebinding_taint`),
+    /// reflection, or multiple writes disqualify it.
+    pub(in crate::ingest) fn owner_regex_constant(
+        &self,
+        key: &str,
+        owners: &[String],
+    ) -> Option<(String, String, &super::ClassConsts)> {
+        let name = self.resolve_name(key, owners)?;
+        if !self.namespace_chain_valid(&name) {
+            return None;
+        }
+        let (owner, member) = name.rsplit_once("::")?;
+        let root = owner.split("::").next().unwrap_or(owner);
+        if crate::ruby_core::CORE_CONSTANTS.contains(&root) {
+            return None;
+        }
+        if self.foreign_rebinding_taint.contains(member)
+            || self.reflected.contains("Object")
+            || owner.split("::").any(|segment| self.reflected.contains(segment))
+            || self.write_counts.get(&name) != Some(&1)
+        {
+            return None;
+        }
+        let table = self.owner_consts.get(owner)?.as_ref()?;
+        table.regexes.contains_key(member).then(|| (owner.to_string(), member.to_string(), table))
     }
 
     pub(in crate::ingest) fn snapshot_constant_is_stable(&self, key: &str, owners: &[String]) -> bool {

@@ -158,6 +158,10 @@ module Rails
       File.read(@base)
     end
 
+    def binread
+      File.binread(@base)
+    end
+
     def exist?
       File.exist?(@base)
     end

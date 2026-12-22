@@ -213,6 +213,7 @@ pub mod ivar_yield_helpers;
 mod computed_partials;
 mod yield_partials;
 mod form_partial_record;
+mod form_record_lists;
 pub mod time_tag;
 mod visibility;
 
@@ -235,6 +236,7 @@ pub use library_class::{
     ingest_nested_library_classes, ClassKind,
 };
 pub use model::ingest_model;
+pub(crate) use model::scope_tail_to_relation;
 pub use roda_app::{ingest_roda_app_with_vfs, is_roda_app};
 pub use routes::ingest_routes;
 pub use schema::{
@@ -303,6 +305,7 @@ pub(crate) fn rails_application_class() -> crate::dialect::LibraryClass {
         include_statements: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),

@@ -34,8 +34,11 @@ module Params
   def self.scalar_list: (Hash[String, Roundhouse::ParamValue], String) -> Array[String]
   def self.scalar_list_provided: (Hash[String, Roundhouse::ParamValue], String) -> bool
   def self.nested_provided: (Hash[String, Roundhouse::ParamValue], String, Array[String], String) -> bool
-  def self.indifferent_read: (Hash[untyped, untyped]?, untyped) -> untyped
-  def self.indifferent_delete: (Hash[untyped, untyped]?, untyped) -> untyped
+  def self.indifferent_read: (Hash[untyped, untyped]?, Object) -> untyped
+  def self.indifferent_delete: (Hash[untyped, untyped]?, Object) -> untyped
+  def self.indifferent_key?: (Hash[untyped, untyped], Object) -> bool
+  def self.indifferent_fetch: (Hash[untyped, untyped], Object) -> untyped
+  def self.indifferent_fetch_or: (Hash[untyped, untyped], Object, Object) -> untyped
   def self.permitted_names: (Hash[String, Roundhouse::ParamValue], Array[untyped]) -> Hash[String, Roundhouse::ParamValue]
   def self.allowed_scalars: (Hash[String, Roundhouse::ParamValue], Array[String]) -> Hash[String, Roundhouse::ParamValue]
   def self.numbered: (Hash[String, Roundhouse::ParamValue]) -> bool

@@ -1717,6 +1717,7 @@ fn guard_answer_slots(app: &mut App, slots: &BTreeMap<(String, String, bool), An
         include_statements: Vec::new(),
         methods: vec![clear],
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants,
         unknown_calls: Vec::new(),

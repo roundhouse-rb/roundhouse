@@ -216,6 +216,160 @@ module ActionText
     def to_json(*args)
       as_json.to_json(*args)
     end
+
+    # Match ActionText::PlainTextConversion's handling of inter-block formatting
+    # newlines (e.g. Commonmarker's `<p>...</p>\n<ul>\n<li>um</li>\n</ul>\n`):
+    # skip whitespace-only text nodes containing newlines inside list containers
+    # or immediately after a block-closing newline so list items do not gain
+    # extra blank lines, while preserving preformatted blocks and memoization.
+    if method_defined?(:to_plain_text)
+      alias_method :_shared_to_plain_text, :to_plain_text
+
+      def to_plain_text
+        return @plain_text unless @plain_text.nil?
+        unless @html.include?("\n")
+          @plain_text = _shared_to_plain_text
+          return @plain_text
+        end
+        out = +""
+        names = []
+        starts = []
+        list_names = []
+        list_counts = []
+        skipping = ""
+        skip_depth = 0
+        pre_depth = 0
+        i = 0
+        n = @html.length
+        while i < n
+          c = @html[i, 1].to_s
+          if c == "<" && ActionView::ViewHelpers.tag_open_at?(@html, i)
+            close = @html[i + 1, 1].to_s == "/"
+            name_start = close ? i + 2 : i + 1
+            j = Content.tag_end(@html, i)
+            j = n if j < 0
+            raw = @html[name_start, j - name_start].to_s
+            name = Content.tag_name_of(raw)
+            void = raw[raw.length - 1, 1].to_s == "/"
+            if skipping != ""
+              if close && name == skipping
+                skip_depth -= 1
+                skipping = "" if skip_depth <= 0
+              elsif !close && name == skipping
+                skip_depth += 1
+              end
+            elsif name == "script" || name == "style"
+              unless close || void
+                skipping = name
+                skip_depth = 1
+              end
+            elsif name == "pre"
+              if close
+                pre_depth -= 1 if pre_depth > 0
+              elsif !void
+                pre_depth += 1
+              end
+            elsif name == "br"
+              out << "\n"
+            elsif name == ActionText::Attachment.tag_name
+              unless close
+                out << ActionText::Attachment.new(Content.parse_attributes(raw)).to_plain_text
+                j = Fragment.element_end(@html, i, j, name, raw) - 1
+              end
+            elsif Content.scoped_element(name)
+              if close
+                if !names.empty? && names[-1] == name
+                  start = starts.pop
+                  names.pop
+                  segment = out[start, out.length - start].to_s
+                  if name == "ul" || name == "ol"
+                    list_names.pop
+                    list_counts.pop
+                  end
+                  out = out[0, start].to_s + Content.close_scoped(name, segment, list_names, list_counts)
+                end
+              elsif !void
+                if name == "li" && !list_counts.empty?
+                  list_counts[-1] += 1
+                end
+                if name == "ul" || name == "ol"
+                  list_names << name
+                  list_counts << 0
+                end
+                names << name
+                starts << out.length
+              end
+            end
+            i = j + 1
+          elsif c == "&"
+            stop = Content.entity_end(@html, i)
+            if stop > i
+              out << Content.decode_entity(@html[i, stop - i + 1].to_s) if skipping == ""
+              i = stop + 1
+            else
+              out << c if skipping == ""
+              i += 1
+            end
+          else
+            if skipping == ""
+              start = i
+              i += 1
+              while i < n
+                nc = @html[i, 1].to_s
+                break if nc == "<" || nc == "&"
+                i += 1
+              end
+              chunk = @html[start, i - start].to_s
+              in_list_container = (names[-1] == "ul" || names[-1] == "ol")
+              skip_ws = pre_depth == 0 && chunk.include?("\n") && chunk.match?(/\A[ \t\r\n]+\z/) &&
+                        (in_list_container || out.end_with?("\n"))
+              out << chunk unless skip_ws
+            else
+              i += 1
+            end
+          end
+        end
+        @plain_text = Content.chomp_newlines(out)
+      end
+    end
+  end
+
+  module ContentHelper
+    class << self
+      attr_writer :allowed_tags, :allowed_attributes
+      attr_accessor :scrubber
+    end
+
+    def self.allowed_tags
+      return @allowed_tags unless @allowed_tags.nil?
+      SafeListSanitizer.allowed_tags + [Attachment.tag_name, "figure", "figcaption"] + app_allowed_tags
+    end
+
+    def self.allowed_attributes
+      return @allowed_attributes unless @allowed_attributes.nil?
+      SafeListSanitizer.allowed_attributes + Attachment::ATTRIBUTES + app_allowed_attributes
+    end
+
+    def self.sanitize_action_text_content(html)
+      if @scrubber && defined?(ActionView::ViewHelpers::RH_SAFE_LIST_SANITIZER)
+        ActionView::ViewHelpers::RH_SAFE_LIST_SANITIZER.sanitize(html.to_s, scrubber: @scrubber).to_s
+      else
+        sanitizer.sanitize(html, tags: allowed_tags, attributes: allowed_attributes)
+      end
+    end
+  end
+
+  class SafeListSanitizer
+    if method_defined?(:sanitize)
+      alias_method :_shared_sanitize, :sanitize
+
+      def sanitize(html, tags: nil, attributes: nil, scrubber: nil)
+        if scrubber && defined?(ActionView::ViewHelpers::RH_SAFE_LIST_SANITIZER)
+          return ActionView::ViewHelpers::RH_SAFE_LIST_SANITIZER.sanitize(html.to_s, scrubber: scrubber).to_s
+        end
+        _shared_sanitize(html, tags: tags, attributes: attributes)
+      end
+    end
   end
 end
 

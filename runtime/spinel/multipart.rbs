@@ -8,7 +8,7 @@ module ActionDispatch
       @path: String
       attr_reader path: String
       def initialize: (String data, String original_filename) -> void
-      def read: (?Integer? length) -> String?
+      def read: (?Integer? length, ?String? outbuf) -> String?
       def size: () -> Integer
       def rewind: () -> Integer
       def close: () -> nil

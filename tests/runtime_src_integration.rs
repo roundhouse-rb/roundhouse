@@ -1580,7 +1580,19 @@ fn every_runtime_method_body_concretely_typed() {
     // because a strict target cannot stringify a part narrowed to String (+2 in action_view/view_helpers.rb).
     // MEASURED 1246 with `ActionController::InvalidCrossOriginRequest` (1245): its `initialize(msg = …)` hands the
     // message to `super` as `InvalidAuthenticityToken`'s does (+1 in action_controller/parameter_missing.rb).
-    const CEILING: usize = 1246;
+    // MEASURED 1251 with a multi-column `where` Hash kept as a predicate for each key, and another table's for each
+    // of its columns (+5 in active_record/relation.rb: a mixed value, its key and column on their way into a Hash of
+    // their own). The ceiling is the measure.
+    // MEASURED 1252 with a mail's own view state (1251): `__processing` clears what a helper kept for the mail
+    // before it in `Thread.current`, whose slots have no type (+1 in action_mailer.rb).
+    // MEASURED 1252 with `Relation#find` given a block (+1 in active_record/relation.rb: the block's answer is read
+    // by truthiness, as `detect`'s is). The ceiling is the measure.
+    // MEASURED 1253 merging the two above.
+    // MEASURED 1253 with what was sent cast by its column (1251): `column_bound_value` asks one thing more of its value,
+    // which has no type before it is asked (+1 in active_record/relation.rb), and a bulk write tests what an enum stores
+    // for a label, an Integer or a String (+1 in active_record/connection.rb).
+    // MEASURED 1255 merging that with the two above.
+    const CEILING: usize = 1255;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

@@ -343,7 +343,20 @@ pub enum IrHint {
     /// not splat one yielded Array across its parameters, so the analyzer
     /// binds them positionally. Emitters ignore it.
     StrictLambdaBlock,
+    /// On a `Lambda` ingested from a block `|id, *|` or `|id,|` given to one
+    /// of `ROW_YIELDING_METHODS`: its one parameter takes the first element of
+    /// an Array it is yielded, and anything else as it is. The Ruby output
+    /// writes the comma; for the other targets the session takes the hint off.
+    TakesRowApart,
 }
+
+/// The Array methods that yield each element as ONE value, the shapes the
+/// analyzer splats across a block's parameters (`block_params_for`).
+pub const ROW_YIELDING_METHODS: &[&str] = &[
+    "each", "map", "collect", "flat_map", "collect_concat", "select", "filter", "reject", "find", "detect",
+    "sort_by", "group_by", "min_by", "max_by", "partition", "sum", "filter_map", "map!", "collect!", "index",
+    "find_index", "any?", "all?", "none?", "one?", "to_h", "sort_by!", "select!", "reject!", "keep_if", "delete_if",
+];
 
 /// The core typed λ-calculus. Ruby's ~80 AST node kinds collapse into ~15 here;
 /// everything else lives in the Rails dialect or is handled by normalization.

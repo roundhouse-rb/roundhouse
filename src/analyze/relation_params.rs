@@ -13,7 +13,7 @@
 //! must agree, so a call resolves without its receiver's type.
 
 use crate::app::App;
-use crate::dialect::MethodDef;
+use crate::dialect::Param;
 use crate::expr::{Expr, ExprNode, LValue, Pattern};
 use crate::ident::Symbol;
 
@@ -36,36 +36,44 @@ impl RelationParams {
 }
 
 pub fn relation_params(app: &App) -> RelationParams {
-    let mut by_name: crate::det::HashMap<Symbol, Vec<&MethodDef>> = crate::det::HashMap::default();
+    let mut by_name: crate::det::HashMap<Symbol, Vec<(Vec<Param>, &Expr)>> = crate::det::HashMap::default();
     for def in app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|c| c.methods.iter())) {
-        by_name.entry(def.name.clone()).or_default().push(def);
+        by_name.entry(def.name.clone()).or_default().push((def.params.clone(), &def.body));
     }
     let mut actions = crate::det::HashSet::default();
     for controller in &app.controllers {
         for def in controller.class_methods() {
-            by_name.entry(def.name.clone()).or_default().push(def);
+            by_name.entry(def.name.clone()).or_default().push((def.params.clone(), &def.body));
         }
-        actions.extend(controller.actions().map(|a| a.name.clone()));
+        for action in controller.actions() {
+            let params = action.formal_params();
+            // A controller helper (a concern's `scoped(scope)`) takes an argument; a routed action takes none.
+            if params.first().is_some_and(positional) {
+                by_name.entry(action.name.clone()).or_default().push((params, &action.body));
+            } else {
+                actions.insert(action.name.clone());
+            }
+        }
     }
     // An action's name taken by an app method makes the name ambiguous, not chained.
     by_name.retain(|name, _| !actions.contains(name));
     let mut out = RelationParams::default();
     for (name, defs) in by_name {
-        let Some(first) = defs.first() else { continue };
-        for (index, param) in first.params.iter().enumerate() {
+        let Some((first, _)) = defs.first() else { continue };
+        for (index, param) in first.iter().enumerate() {
             if !positional(param) {
                 break;
             }
             let mut chained = true;
             let mut returned = true;
-            for def in &defs {
-                let Some(p) = def.params.get(index).filter(|p| positional(p)) else {
+            for (params, body) in &defs {
+                let Some(p) = params.get(index).filter(|p| positional(p)) else {
                     chained = false;
                     break;
                 };
-                let aliases = aliases_of(&def.body, &p.name);
-                chained &= aliases.as_ref().is_some_and(|a| calls_builder(&def.body, a));
-                returned &= aliases.as_ref().is_some_and(|a| all_returns_chain(&def.body, a));
+                let aliases = aliases_of(body, &p.name);
+                chained &= aliases.as_ref().is_some_and(|a| calls_builder(body, a));
+                returned &= aliases.as_ref().is_some_and(|a| all_returns_chain(body, a));
             }
             if chained {
                 out.chained.insert((name.clone(), index));

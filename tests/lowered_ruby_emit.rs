@@ -1493,9 +1493,17 @@ fn lowered_article_partial_pluralize_uses_inflector() {
     let files = lowered_real_blog_views();
     let src = find(&files, "app/views/articles/_article.rb");
     // `<%= pluralize(article.comments.size, "comment") %>` →
-    // Inflector's String label entry point, shared with app helpers.
+    // Inflector's String label entry point, shared with app helpers. The
+    // count is the association's `size`: the loaded rows, or a COUNT
+    // (`tests/emit_and_run/has_many_cardinality.rs`).
+    let owner = src
+        .split_once("Inflector.pluralize_formatted((if !((")
+        .and_then(|(_, rest)| rest.split_once(" = article).is_a?(Article))"))
+        .map_or("", |(name, _)| name);
     assert!(
-        src.contains("Inflector.pluralize_formatted(article.comments.size.to_s, \"comment\")"),
+        owner.starts_with("__rh_comments_")
+            && src.contains(&format!("{owner}.comments.size"))
+            && src.contains("end).to_s, \"comment\")"),
         "expected Inflector.pluralize; got:\n{src}",
     );
 }

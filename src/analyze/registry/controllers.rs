@@ -93,9 +93,11 @@ pub(in crate::analyze) fn register(
         ] {
             p.instance_methods.insert(Symbol::from(m), Ty::Bool);
         }
-        for m in ["to_h", "to_unsafe_h", "to_hash", "to_unsafe_hash", "to_hwia", "as_json"] {
-            p.instance_methods.insert(Symbol::from(m), hash_str_untyped.clone());
+        let indifferent_params_hash = crate::analyze::indifferent::of(param_value_ty(true));
+        for m in ["to_h", "to_unsafe_h", "to_hash", "to_unsafe_hash", "to_hwia"] {
+            p.instance_methods.insert(Symbol::from(m), indifferent_params_hash.clone());
         }
+        p.instance_methods.insert(Symbol::from("as_json"), hash_str_untyped.clone());
         p.instance_methods.insert(
             Symbol::from("keys"),
             Ty::Array { elem: std::sync::Arc::new(Ty::Str) },

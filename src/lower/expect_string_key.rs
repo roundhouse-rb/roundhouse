@@ -10,7 +10,7 @@ use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 use crate::ty::Ty;
 
-const CONDITION_METHODS: &[&str] = &["find_by", "find_by!", "find_sole_by", "where", "exists?"];
+pub(super) const CONDITION_METHODS: &[&str] = &["find_by", "find_by!", "find_sole_by", "where", "exists?"];
 
 pub fn apply_expect_string_keys(app: &mut App) {
     let mut string_columns: crate::det::HashMap<String, crate::det::HashSet<String>> = Default::default();
@@ -75,7 +75,7 @@ fn record_model(ty: &Ty, models: &crate::det::HashMap<String, crate::det::HashSe
 }
 
 /// The key of a bare `params.expect(:key)`.
-fn expected_key(v: &Expr) -> Option<Symbol> {
+pub(super) fn expected_key(v: &Expr) -> Option<Symbol> {
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*v.node else { return None };
     if method.as_str() != "expect" {
         return None;

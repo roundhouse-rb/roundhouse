@@ -146,6 +146,7 @@ module ActiveRecord
     def attribute_in_database: (Symbol | String name) -> untyped
     def self.schema_column_types: () -> Hash[Symbol, Symbol]
     def self.schema_integer_query_limits: () -> Hash[Symbol, Integer]
+    def self._condition_model: (String _name) -> Base?
     def self.schema_uuid_query_columns: () -> Array[Symbol]
     def self.schema_json_coder_columns: () -> Array[Symbol]
     def self.type_for_attribute: (String | Symbol name) -> ActiveRecord::Type::Value
@@ -244,7 +245,7 @@ module ActiveRecord
     def self.third_to_last!: () -> Base
     def self.reselect: (*(String | Symbol) specs) -> Relation
     def self.annotate: (*String comments) -> Relation
-    def self.from: (String source) -> Relation
+    def self.from: (String | Relation source, ?(String | Symbol)? subquery_name) -> Relation
     def self.group: (*(String | Symbol) parts) -> Relation
     def self.having: (String condition, *untyped args) -> Relation
     def self.ids: () -> Array[Integer]
@@ -277,6 +278,9 @@ module ActiveRecord
     def self.all: () -> Relation
     def self.unscoped: () ?{ () -> untyped } -> untyped
     def self._default_scope_where: () -> Hash[Symbol, untyped]
+    def self._default_scoped?: () -> bool
+    def self._apply_default_scopes: (Relation relation) -> Relation
+    def self._default_scope_join_sql: () -> String
     def self._read_through_relation?: () -> bool
     def self._find_in_scope: (Integer | Float | String | nil id) -> Base?
     def self.count: () -> Integer
@@ -307,6 +311,7 @@ module ActiveRecord
     def self.decode_plucked: (String | Symbol column, untyped value) -> untyped
     def self.encode_written: (String | Symbol column, untyped value) -> untyped
     def self._written_sql: (String | Symbol column, untyped value) -> String
+    def self._written_text_sql: (Symbol column, String text) -> String
     def save: () -> bool
     def error_full_messages_for: (String attribute) -> Array[String]
     def valid?: () -> bool

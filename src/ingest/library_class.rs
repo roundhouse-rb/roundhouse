@@ -309,6 +309,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             include_spans, include_statements,
             methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants,
             conditional_definitions,
@@ -667,10 +668,9 @@ fn ingest_library_classes_impl(
             out.extend(model_value_classes(&ClassId(Symbol::from(nested_in.unwrap_or_default())), &class, file));
         }
     }
-    for (scope, class) in find_all_classes_with_nesting(&root)
+    for (scope, nesting, class) in find_all_classes_with_nesting(&root)
         .into_iter()
         .filter(|(scope, nesting, class)| walked(scope, nesting, class_name_path(class)))
-        .map(|(scope, _, class)| (scope, class))
     {
         let outer = is_outer(&scope, &class);
         let values = match outer {
@@ -687,8 +687,11 @@ fn ingest_library_classes_impl(
         let (mut lc, struct_base) = match outer {
             true => (None, None),
             false => {
-                let (lc, base) = library_class_and_struct_base(&class, &scope, file)
+                let (mut lc, base) = library_class_and_struct_base(&class, &scope, file)
                     .map_err(|err| super::error_site::at(err, &class.as_node()))?;
+                if let Some(path) = class_name_path(&class) {
+                    record_unopened_name_segments(&mut lc, &scope, &path, &nesting);
+                }
                 (Some(lc), base)
             }
         };
@@ -712,10 +715,9 @@ fn ingest_library_classes_impl(
         out.extend(made.into_iter().map(|(_, c)| c));
         out.extend(values);
     }
-    for (scope, module) in find_all_modules_with_nesting(&root)
+    for (scope, nesting, module) in find_all_modules_with_nesting(&root)
         .into_iter()
         .filter(|(scope, nesting, module)| walked(scope, nesting, module_name_path(module)))
-        .map(|(scope, _, module)| (scope, module))
     {
         // A nested `ClassMethods` is not a namespace of its own — it's
         // ActiveSupport::Concern's class-side carrier, already folded
@@ -728,6 +730,9 @@ fn ingest_library_classes_impl(
         }
         let mut lc = library_class_from_module_node_with_scope(&module, &scope, file)
             .map_err(|err| super::error_site::at(err, &module.as_node()))?;
+        if let Some(path) = module_name_path(&module) {
+            record_unopened_name_segments(&mut lc, &scope, &path, &nesting);
+        }
         let owner = lc.name.clone();
         let structs = struct_constant_classes(&owner, &module.body(), file)?;
         lc.constants.retain(|(name, _)| !structs.iter().any(|(s, _)| s == name));
@@ -1065,6 +1070,7 @@ fn data_block_classes(
             include_spans, include_statements,
             methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants,
             conditional_definitions,
@@ -1198,6 +1204,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         include_spans, include_statements,
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: Some(crate::dialect::LibraryClassOrigin::DataDefine {
             members,
             span: super::util::node_span(&call.as_node(), file),
@@ -1771,6 +1778,7 @@ pub(super) fn library_class_and_struct_base(
             include_spans, include_statements,
             methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants,
             conditional_definitions,
@@ -2732,6 +2740,7 @@ fn struct_library_class(base: ClassId, methods: Vec<MethodDef>, origin: crate::d
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: Some(origin),
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -3193,6 +3202,30 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
     Ok(base.into_iter().chain([class]).collect())
 }
 
+/// Records which segments of a compact declaration's own name the source never opened (`Jquery` and `Rails` in
+/// `module Jquery::Rails`, whose body is lexically inside `Jquery::Rails` alone). The Ruby emit nests every segment, and
+/// uses this to keep a bare `Rails.env` reading the top-level `Rails`. A namespace the source opened itself
+/// (`module Jquery; module Rails`) is not recorded.
+fn record_unopened_name_segments(lc: &mut LibraryClass, scope: &[String], path: &[String], nesting: &[String]) {
+    let full: Vec<&str> = scope.iter().chain(path).map(String::as_str).collect();
+    let mut opened: Vec<String> = nesting.to_vec();
+    opened.push(full.join("::"));
+    lc.unopened_name_segments = (1..full.len())
+        .filter(|&i| !opened.contains(&full[..i].join("::")))
+        // A name an opened scope owns is not the top-level one. In `module X; module Y::Y`, the bare `Y` of a
+        // method is `X::Y`, found through `X` (which the declaration's own path goes through, so it exists),
+        // not `::Y`: rooting it would be as wrong as the nest's `X::Y::Y`. It is left unrecorded, and rooted
+        // only where nothing the source opened owns the name.
+        .filter(|&i| {
+            !nesting.iter().any(|open| {
+                let owned = format!("{open}::{}", full[i]);
+                (1..=full.len()).any(|j| full[..j].join("::") == owned)
+            })
+        })
+        .map(|i| Symbol::from(full[i]))
+        .collect();
+}
+
 /// Same as `library_class_from_node` but for module-as-namespace
 /// declarations — modules whose body has at least one direct `def`,
 /// surfaced via `find_all_modules`. Lowered to a `LibraryClass` with
@@ -3234,6 +3267,7 @@ pub(super) fn library_class_from_module_node_with_scope(
         include_spans, include_statements,
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants,
         conditional_definitions,
@@ -10187,6 +10221,7 @@ fn file_constants_holder(file: &str, constants: &[(Symbol, Expr)]) -> LibraryCla
         include_statements: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: Some(crate::dialect::LibraryClassOrigin::FileConstants),
         constants: Vec::new(),
         conditional_definitions: Vec::new(),

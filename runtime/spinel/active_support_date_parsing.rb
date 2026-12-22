@@ -21,6 +21,27 @@ module ActiveSupport
     nil
   end
 
+  # ActiveSupport::TimeZone#strptime (`Time.zone.strptime`): the format's fields read in the app's zone.
+  def self.zone_strptime(str, format)
+    parts = Date._strptime(str, format)
+    raise ArgumentError, "invalid date" if parts.nil?
+    return nil if parts.empty?
+    seconds = parts[:seconds]
+    return ActiveSupport.present(Time.at(seconds + parts.fetch(:sec_fraction, 0))) if seconds
+    now = ActiveSupport.now
+    year = parts.fetch(:year, now.year)
+    mon = parts.fetch(:mon, now.month)
+    mday = parts.fetch(:mday, parts[:year] || parts[:mon] ? 1 : now.day)
+    hour = parts.fetch(:hour, 0)
+    min = parts.fetch(:min, 0)
+    sec = parts.fetch(:sec, 0)
+    frac = parts[:sec_fraction]
+    nsec = frac ? (frac * 1_000_000_000).to_i : 0
+    offset = parts[:offset]
+    return ActiveSupport.local_time(year, mon, mday, hour, min, sec, nsec) if offset.nil?
+    ActiveSupport.present(Time.at(Time.utc(year, mon, mday, hour, min, sec).to_i - offset, nsec, :nsec))
+  end
+
   def self.format_db_date(value)
     return nil if value.nil?
     return nil if value.is_a?(String) && value == ""

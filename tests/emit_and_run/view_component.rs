@@ -1,4 +1,4 @@
-use super::view_component_gem::{app, KNOWN_GAPS, SCRIPT};
+use super::view_component_gem::{app, with_collection, COLLECTION_EXPECTED, COLLECTION_SCRIPT, KNOWN_GAPS, SCRIPT};
 
 #[test]
 fn a_component_renders_its_template_on_ruby() {
@@ -239,4 +239,16 @@ fn a_components_time_tag_is_lowered_to_the_builder() {
     let source = std::fs::read_to_string(emitted.join("app/models/stamp_component.rb")).expect("component");
     assert!(source.contains("<time"), "{source}");
     assert!(!source.contains("time_tag("), "{source}");
+}
+
+/// `with_collection` builds an `ActionView::PartialIteration` for each collection, which the runtime did not define: the
+/// first collection a component rendered raised "constant not supported". A component asking for its iteration reads it.
+#[test]
+fn a_component_collection_renders_each_item_with_its_iteration_on_ruby() {
+    let Some(app) = app() else { return };
+    let run = with_collection(app).run_ruby(COLLECTION_SCRIPT);
+    let unknown: Vec<_> = run.errors.iter().filter(|e| !KNOWN_GAPS.iter().any(|gap| e.contains(gap))).collect();
+    assert!(unknown.is_empty(), "{unknown:#?}");
+    assert!(run.program_succeeded(), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.stdout, COLLECTION_EXPECTED);
 }

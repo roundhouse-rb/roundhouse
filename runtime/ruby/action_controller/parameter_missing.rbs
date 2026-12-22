@@ -5,6 +5,9 @@ module ActionController
     def param: () -> String
   end
 
+  class ExpectedParameterMissing < ParameterMissing
+  end
+
   class UnpermittedParameters < StandardError
   end
 

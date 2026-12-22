@@ -140,6 +140,180 @@ module ActiveRecord
       rh_shared_select(*specs)
     end
 
+    # Rails' `unscope(*args)`: accepts positional part symbols (`:order`,
+    # `:where`, `:limit`, `:offset`, `:group`, `:having`, `:select`, `:distinct`,
+    # `:joins`, `:includes`, `:preload`, `:eager_load`, `:from`, `:lock`, `:readonly`)
+    # and/or `where: :col` / `where: [:a, :b]` hash forms.
+    alias_method :rh_shared_unscope, :unscope
+
+    def unscope(*parts, **kwargs)
+      rel = unloaded_spawn
+      parts.each do |part|
+        if part.is_a?(Hash)
+          part.each do |k, v|
+            if k.to_sym == :where
+              rel = rel.unscope!(where: v)
+            else
+              rel.send(:unscope_cruby_part!, k.to_sym)
+            end
+          end
+        else
+          rel.send(:unscope_cruby_part!, part.to_sym)
+        end
+      end
+      kwargs.each do |k, v|
+        if k.to_sym == :where
+          rel = rel.unscope!(where: v)
+        else
+          rel.send(:unscope_cruby_part!, k.to_sym)
+        end
+      end
+      rel
+    end
+
+    def unscope_cruby_part!(part)
+      case part
+      when :where, :order, :limit, :offset
+        unscope_part!(part)
+      when :group
+        own_lists
+        @groups = []
+      when :having
+        own_lists
+        @havings = []
+      when :select
+        @select_sql = nil
+      when :distinct
+        @distinct = false
+      when :joins
+        own_lists
+        @joins = []
+      when :includes, :preload, :eager_load
+        own_lists
+        @includes = []
+      when :from
+        @from = nil
+      when :lock, :readonly
+        nil
+      else
+        raise ArgumentError, "Called unscope() with invalid unscoping argument ':#{part}'"
+      end
+      self
+    end
+    private :unscope_cruby_part!
+
+    # Rails' grouped `sum` / `sum_integer`: when `group(...)` is present,
+    # return `{ group_key => sum }` (or `{}` on `none`), matching `grouped_extreme`.
+    alias_method :rh_shared_sum, :sum
+    alias_method :rh_shared_sum_integer, :sum_integer
+
+    def sum(*args, &block)
+      return to_a.sum(*args, &block) if block
+      return to_a.sum if args.empty?
+      expr = args[0]
+      if @groups.length > 0
+        return {} if @null
+        return grouped_sum(expr, false)
+      end
+      rh_shared_sum(expr)
+    end
+
+    def sum_integer(expr)
+      if @groups.length > 0
+        return {} if @null
+        return grouped_sum(expr, true)
+      end
+      rh_shared_sum_integer(expr)
+    end
+
+    def grouped_sum(expr, integer_only)
+      names = []
+      selects = []
+      @groups.each_with_index do |group, index|
+        name = "__rh_group_#{index}"
+        names << name
+        selects << "#{group} AS #{name}"
+      end
+      expr_name = expr.to_s
+      term = expr.is_a?(Symbol) ? aggregate_column(expr_name) : expr_name
+      dist = @distinct && !(expr.is_a?(String) && expr_name.match?(/\bdistinct[\s(]/i)) ? "DISTINCT " : ""
+      selects << "SUM(#{dist}#{term}) AS value"
+      selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
+      scoped = select(selects.join(", "))
+      scoped.clear_ordering
+      rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
+      grouped = {}
+      rows.each do |row|
+        key_values = []
+        names.each_with_index do |name, index|
+          value = row[name]
+          group = @groups[index]
+          group_column = schema_group_column(group)
+          key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
+        end
+        key = names.length == 1 ? key_values[0] : key_values
+        raw_val = row["value"]
+        grouped[key] = if integer_only
+          raw_val.nil? ? 0 : raw_val.to_i
+        elsif raw_val.nil?
+          0
+        elsif raw_val.is_a?(Integer)
+          raw_val
+        else
+          raw_val.to_f
+        end
+      end
+      grouped
+    end
+    private :grouped_sum
+
+    # Rails' `ActiveRecord::Relation#first_or_create!(attributes = nil, &block)`.
+    def first_or_create!(attributes = nil, &block)
+      record = first
+      return record unless record.nil?
+      created = @model.new(scope_attributes.merge(attributes || {}))
+      yield created if block_given?
+      created.save!
+      created
+    end
+
+    # Accept Rails' `batch_size:`, `start:`, `finish:`, `error_on_ignore:` keywords
+    # alongside `order:` on CRuby, and return an Enumerator when no block is given.
+    alias_method :rh_shared_find_each, :find_each
+
+    def find_each(start: nil, finish: nil, batch_size: 1000, error_on_ignore: nil, order: :asc, &block)
+      return enum_for(:find_each, start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order) unless block_given?
+      rel = self
+      pk = "#{@table}.#{@model.primary_key}"
+      rel = rel.where("#{pk} >= ?", start) unless start.nil?
+      rel = rel.where("#{pk} <= ?", finish) unless finish.nil?
+      rel.send(:rh_shared_find_each, order: order, &block)
+    end
+
+    # Dynamic association joins (`joins(:card)`, `joins(card: :column)`,
+    # `left_outer_joins([:column, { card: :board }])`) when the receiver's
+    # model was not statically visible to `lower::scope_chain` (for example,
+    # a relation returned by a helper method). Resolves via `Model._join_tail`
+    # when present and falls back to `reflect_on_association` + target class
+    # metadata so nested Hashes and Arrays compose hop by hop.
+    def joins_specs!(method, specs)
+      raise ArgumentError, "The method .#{method}() must contain arguments." if specs.empty?
+      kind = method == "joins" ? "INNER JOIN" : "LEFT OUTER JOIN"
+      specs.each do |spec|
+        if spec.is_a?(String)
+          joins!(spec)
+        else
+          frags = rh_resolve_join_spec(@model, spec, kind)
+          if frags
+            frags.each { |frag| joins!(frag) }
+          else
+            joins!(spec)
+          end
+        end
+      end
+      self
+    end
+
     # Rails resolves `belongs_to` association names passed to `where` / `find_by` /
     # `where.not` (`where(user: u)`, `where(column: [c1, c2])`, `where(owner: poly)`)
     # into their foreign-key (and polymorphic `*_type`) columns. Lowering rewrites
@@ -241,12 +415,6 @@ module ActiveRecord
       rh_shared_reject(&block)
     end
 
-    alias_method :rh_shared_find_each, :find_each
-    def find_each(order: :asc, &block)
-      return enum_for(:find_each, order: order) unless block_given?
-      rh_shared_find_each(order: order, &block)
-    end
-
     alias_method :rh_shared_detect, :detect
     def detect(&block)
       return to_a.detect unless block_given?
@@ -329,13 +497,6 @@ module ActiveRecord
       else
         to_a.count(*args, &block)
       end
-    end
-
-    alias_method :rh_shared_sum, :sum
-    def sum(*args, &block)
-      return to_a.sum(*args, &block) if block
-      return to_a.sum if args.empty?
-      rh_shared_sum(*args)
     end
 
     def as_json(options = nil)
@@ -505,6 +666,86 @@ module ActiveRecord
 
     def respond_to_missing?(method, include_private = false)
       @model.respond_to?(method) || [].respond_to?(method) || super
+    end
+
+    private
+
+    def rh_resolve_join_spec(from_model, spec, kind)
+      case spec
+      when String
+        [spec]
+      when Symbol
+        frags, _next = rh_resolve_single_join(from_model, spec, kind)
+        frags
+      when Array
+        out = []
+        spec.each do |item|
+          part = rh_resolve_join_spec(from_model, item, kind)
+          return nil if part.nil?
+          out.concat(part)
+        end
+        out
+      when Hash
+        out = []
+        spec.each do |assoc, nested|
+          head, next_model = rh_resolve_single_join(from_model, assoc, kind)
+          return nil if head.nil? || next_model.nil?
+          out.concat(head)
+          tail = rh_resolve_join_spec(next_model, nested, kind)
+          return nil if tail.nil?
+          out.concat(tail)
+        end
+        out
+      end
+    end
+
+    def rh_resolve_single_join(from_model, assoc, kind)
+      return [nil, nil] if from_model.nil?
+      sym = assoc.to_sym
+      target = from_model._association_target_class(sym)
+      if from_model.respond_to?(:_join_tail)
+        tail = from_model._join_tail(sym)
+        unless tail.nil?
+          rendered = kind == "INNER JOIN" ? "#{kind} #{tail}" : "#{kind} #{tail.gsub(" INNER JOIN ", " #{kind} ")}"
+          return [[rendered], target]
+        end
+      end
+      return [nil, nil] unless from_model._association_direct_joinable?(sym)
+      refl = from_model.reflect_on_association(sym)
+      return [nil, nil] if refl.nil? || refl.polymorphic? || target.nil?
+      return [nil, nil] unless target.method(:_default_scope_where).owner == ActiveRecord::Base.singleton_class
+      return [nil, nil] unless target._sti_type_names.empty?
+      fk = refl.foreign_key
+      return [nil, nil] if fk.nil? || fk.empty?
+      adapter = ActiveRecord.adapter
+      from_table = adapter.quote_column_name(from_model.table_name)
+      to_table = adapter.quote_column_name(target.table_name)
+      q_fk = adapter.quote_column_name(fk)
+      frag = case refl.macro
+             when :belongs_to
+               q_pk = adapter.quote_column_name(target.primary_key)
+               "#{kind} #{to_table} ON #{to_table}.#{q_pk} = #{from_table}.#{q_fk}"
+             when :has_many, :has_one
+               q_pk = adapter.quote_column_name(from_model.primary_key)
+               "#{kind} #{to_table} ON #{to_table}.#{q_fk} = #{from_table}.#{q_pk}"
+             else
+               return [nil, nil]
+             end
+      [[frag], target]
+    end
+  end
+
+  module Reflection
+    class AssociationReflection
+      attr_writer :_target_class_name
+
+      def klass
+        cname = @_target_class_name
+        return nil if cname.nil? || cname.empty?
+        Object.const_get(cname)
+      rescue NameError
+        nil
+      end
     end
   end
 
@@ -704,18 +945,197 @@ module ActiveRecord
     end
   end
 
-  # Allow both compiled lambda-arg `after_commit(-> { ... })` and dynamic
-  # block-form `connection.current_transaction.after_commit { ... }` on CRuby.
-  class Connection
-    def current_transaction
-      ActiveRecord::Base.current_transaction
+  class Base
+    def self.find_each(start: nil, finish: nil, batch_size: 1000, error_on_ignore: nil, order: :asc, &block)
+      all.find_each(start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order, &block)
+    end
+
+    def self._association_class_name(name)
+      needle = name.to_s
+      names = _association_names
+      cnames = _association_class_names
+      i = names.length - 1
+      while i >= 0
+        return cnames[i].to_s if names[i].to_s == needle
+        i -= 1
+      end
+      ""
+    end
+
+    def self._association_direct_joinable?(name)
+      needle = name.to_s
+      names = _association_names
+      flags = _association_direct_joinable
+      i = names.length - 1
+      while i >= 0
+        return !!flags[i] if names[i].to_s == needle
+        i -= 1
+      end
+      false
+    end
+
+    def self._association_target_class(name)
+      cname = _association_class_name(name)
+      return nil if cname.empty?
+      Object.const_get(cname)
+    rescue NameError
+      nil
+    end
+
+    class << self
+      alias_method :rh_shared_reflect_on_association, :reflect_on_association
+
+      def reflect_on_association(name)
+        refl = rh_shared_reflect_on_association(name)
+        return nil if refl.nil?
+        refl._target_class_name = _association_class_name(name)
+        refl
+      end
     end
   end
 
+  # Allow both compiled lambda-arg `after_commit(-> { ... })` and dynamic
+  # block-form `connection.current_transaction.after_commit { ... }` on CRuby.
   class Transaction
     def after_commit(work = nil, &block)
       cb = work || block
       ActiveRecord::Base._after_commit(cb) unless cb.nil?
+    end
+
+    # Rails 7.2's `current_transaction.joinable?`.
+    def joinable?
+      depth = Db._txn_depth
+      depth > 0 && ActiveRecord::Base._txn_parent_joinable?(depth)
+    end
+  end
+
+  class Connection
+    ForeignKeyDefinition = Struct.new(:from_table, :to_table, :column, :primary_key, :on_delete, :on_update) unless const_defined?(:ForeignKeyDefinition)
+
+    def tables
+      select_rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").map { |row| row[0].to_s }
+    end
+
+    def open_transactions
+      Db._txn_depth
+    end
+
+    def current_transaction
+      ActiveRecord::Base.current_transaction
+    end
+
+    def query_value(sql)
+      select_value(sql)
+    end
+
+    def quote_table_name(name)
+      "\"#{name.to_s.gsub('"', '""')}\""
+    end
+
+    def quote_column_name(name)
+      "\"#{name.to_s.gsub('"', '""')}\""
+    end
+
+    def update(sql, name = nil, binds = [])
+      exec_update(sql, name, binds)
+    end
+
+    def insert(sql, name = nil, _pk = nil, id_value = nil, _sequence_name = nil, binds = [])
+      exec_update(sql, name, binds)
+      id_value || select_value("SELECT last_insert_rowid()")
+    end
+
+    def foreign_keys(table)
+      rows = select_rows("PRAGMA foreign_key_list(#{quote(table.to_s)})")
+      rows.map do |row|
+        on_del = normalize_fk_action(row[6])
+        on_upd = normalize_fk_action(row[5])
+        ForeignKeyDefinition.new(table.to_s, row[2].to_s, row[3].to_s, row[4].to_s, on_del, on_upd)
+      end
+    end
+
+    def alter_table(_table_name, *_args, **_options)
+      yield if block_given?
+      nil
+    end
+
+    def add_reference(table, ref_name, type: :integer, foreign_key: false, index: true, null: true, polymorphic: false, default: NO_DEFAULT, **_options)
+      if foreign_key && polymorphic
+        raise ArgumentError, "Cannot add a foreign key on a polymorphic reference"
+      end
+      col_name = "#{ref_name}_id"
+      sql_type = case type.to_sym
+      when :string then "varchar"
+      when :integer, :bigint then "integer"
+      else type.to_s
+      end
+      sql = +"ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{quote_column_name(col_name)} #{sql_type}"
+      sql << " DEFAULT " << quote_default_for_ddl(default, type) unless default.equal?(NO_DEFAULT)
+      sql << " NOT NULL" if null == false
+      if foreign_key
+        fk_opts = foreign_key.is_a?(Hash) ? foreign_key : {}
+        to_table = fk_opts[:to_table] || fk_opts["to_table"] || ActiveSupport::Inflector.pluralize(ref_name.to_s)
+        pk = fk_opts[:primary_key] || fk_opts["primary_key"] || "id"
+        on_delete = fk_action_sql(fk_opts[:on_delete] || fk_opts["on_delete"])
+        on_update = fk_action_sql(fk_opts[:on_update] || fk_opts["on_update"])
+        sql << " REFERENCES #{quote_table_name(to_table)} (#{quote_column_name(pk)})"
+        sql << " ON DELETE #{on_delete}" if on_delete
+        sql << " ON UPDATE #{on_update}" if on_update
+        alter_table(table) {}
+      end
+      # Not with foreign keys on: SQLite refuses a REFERENCES column with a default on a table that holds rows.
+      fk_off = foreign_key && !default.equal?(NO_DEFAULT) && !default.nil? && select_value("PRAGMA foreign_keys").to_i == 1
+      begin
+        execute("PRAGMA foreign_keys = OFF") if fk_off
+        execute(sql)
+      ensure
+        execute("PRAGMA foreign_keys = ON") if fk_off
+      end
+      if polymorphic
+        poly_sql = +"ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{quote_column_name("#{ref_name}_type")} varchar"
+        poly_sql << " NOT NULL" if null == false
+        execute(poly_sql)
+      end
+      if index
+        idx_cols = polymorphic ? ["#{ref_name}_type", col_name] : [col_name]
+        idx_opts = index.is_a?(Hash) ? index.transform_keys(&:to_sym) : {}
+        idx_opts = { name: "index_#{table}_on_#{ref_name}" }.merge(idx_opts) if polymorphic
+        add_index(table, idx_cols, **idx_opts)
+      end
+      nil
+    end
+
+    private
+
+    def fk_action_sql(action)
+      return nil if action.nil?
+      case action.to_sym
+      when :cascade then "CASCADE"
+      when :nullify then "SET NULL"
+      when :restrict then "RESTRICT"
+      else raise ArgumentError, "Unsupported foreign key action: #{action.inspect}"
+      end
+    end
+
+    def normalize_fk_action(action)
+      case action.to_s.upcase
+      when "CASCADE" then :cascade
+      when "SET NULL" then :nullify
+      when "RESTRICT" then :restrict
+      else nil
+      end
+    end
+  end
+
+  # Rails' `ActiveRecord::Migration.suppress_messages` / `#suppress_messages`
+  # (used by migration tests to silence DDL log output).
+  class Migration
+    def self.suppress_messages
+      yield
+    end
+
+    def suppress_messages
+      yield
     end
   end
 end

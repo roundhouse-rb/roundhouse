@@ -973,7 +973,17 @@ fn link_to_wrapper_parts(
     string_ok: bool,
 ) -> Option<(Vec<InterpPart>, Vec<InterpPart>)> {
     let url_expr = emit_url_arg(url, ctx, string_ok)?;
-    Some(link_to_wrapper_markup(url_expr, hash_entries(opts)))
+    let entries = hash_entries(opts)
+        .into_iter()
+        .map(|(k, v)| {
+            if matches!(&*k.node, ExprNode::KeywordSplat { .. }) {
+                (k, rewrite_helpers_in_expr(&v, ctx))
+            } else {
+                (k, v)
+            }
+        })
+        .collect();
+    Some(link_to_wrapper_markup(url_expr, entries))
 }
 
 /// The `<a …>` … `</a>` markup, with the URL already resolved —
@@ -1298,10 +1308,17 @@ fn hash_entries(opts: Option<&Expr>) -> Vec<(Expr, Expr)> {
     let Some(o) = opts else {
         return Vec::new();
     };
-    let ExprNode::Hash { entries, .. } = &*o.node else {
-        return Vec::new();
-    };
-    entries.clone()
+    match &*o.node {
+        ExprNode::Hash { entries, .. } => entries.clone(),
+        ExprNode::KeywordSplat { value } => vec![(o.clone(), value.clone())],
+        _ if (o.decisions & crate::expr::ERASED_KEYWORD_SPLAT) != 0 => {
+            vec![(
+                Expr::new(o.span, ExprNode::KeywordSplat { value: o.clone() }),
+                o.clone(),
+            )]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// `RouteHelpers.<model>_path(record.<param>)` for a record whose TYPE

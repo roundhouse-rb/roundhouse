@@ -39,19 +39,22 @@ pub fn gem_locale_files<V: Vfs + ?Sized>(vfs: &V, app_dir: &Path, lock: &Lockfil
     }
     let mut files = Vec::new();
     for (name, dir) in dirs {
-        let globs: Vec<&str> = match NON_ENGINE_LOCALES.iter().find(|(gem, _)| *gem == name) {
-            Some((_, globs)) => globs.to_vec(),
-            None if is_engine(vfs, &dir) => vec!["config/locales/**/*.yml"],
+        let paths: Vec<PathBuf> = match NON_ENGINE_LOCALES.iter().find(|(gem, _)| *gem == name) {
+            Some((_, globs)) => globs.iter().flat_map(|glob| expand(vfs, &dir, glob)).collect(),
             None => {
-                files.extend(entry_load_path_files(vfs, &dir, &name, lock));
-                continue;
+                let own = expand(vfs, &dir, "config/locales/**/*.yml");
+                let added = entry_load_path_files(vfs, &dir, &name, lock);
+                // Not asked of every gem: it reads the gem's whole lib/, and few have a locale it would decide.
+                if (own.is_empty() && added.is_empty()) || !is_engine(vfs, &dir) {
+                    files.extend(added);
+                    continue;
+                }
+                own
             }
         };
-        for glob in globs {
-            for path in expand(vfs, &dir, glob) {
-                if let Ok(source) = vfs.read_to_string(&path) {
-                    files.push((path.display().to_string(), source));
-                }
+        for path in paths {
+            if let Ok(source) = vfs.read_to_string(&path) {
+                files.push((path.display().to_string(), source));
             }
         }
     }

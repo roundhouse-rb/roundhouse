@@ -249,6 +249,7 @@ require_relative "runtime/header_names_cruby"
 require_relative "runtime/rack_static_cruby"
 require_relative "runtime/action_controller_session"
 require_relative "runtime/action_controller_json_render"
+require_relative "runtime/action_controller_json_render_cruby"
 require_relative "runtime/typed_store"
 # has_json (ActiveModel::SchematizedJson) virtual-attribute seam — the
 # JSON sibling of the line above. After runtime/json_builder, whose

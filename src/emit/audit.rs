@@ -492,6 +492,34 @@ pub fn audit(
     sources: &[crate::span::SourceFile],
 ) -> Vec<Diagnostic> {
     let index = Index::of(files);
+    let mut out = sends(&index, classes, models, sources);
+    // After the errors are picked: what the text alone shows stays a warning.
+    for d in written::findings(&index, classes, files) {
+        if !out.iter().any(|o| o.span == d.span && !d.span.is_synthetic() && same_send(&o.kind, &d.kind)) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// The errors of [`audit`], without reading the written files back for its warnings.
+pub fn errors(
+    classes: &[crate::dialect::LibraryClass],
+    files: &[(String, String)],
+    models: &HashSet<&str>,
+    sources: &[crate::span::SourceFile],
+) -> Vec<Diagnostic> {
+    let mut out = sends(&Index::of(files), classes, models, sources);
+    out.retain(|d| d.severity == crate::diagnostic::Severity::Error);
+    out
+}
+
+fn sends(
+    index: &Index,
+    classes: &[crate::dialect::LibraryClass],
+    models: &HashSet<&str>,
+    sources: &[crate::span::SourceFile],
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let mut seen = HashSet::default();
     let mut unsure = HashSet::default();
@@ -509,7 +537,7 @@ pub fn audit(
             } else {
                 Vec::new()
             };
-            let mut walker = Walker { index: &index, out: &mut out, seen: &mut seen, convention: &convention, unsure: &mut unsure, guarded: Vec::new() };
+            let mut walker = Walker { index, out: &mut out, seen: &mut seen, convention: &convention, unsure: &mut unsure, guarded: Vec::new() };
             walker.walk(&m.body, Some((lc.name.0.as_str(), class_side)));
         }
     }
@@ -522,12 +550,6 @@ pub fn audit(
             && !MOCHA_METHODS.contains(&method.as_str())
         {
             d.severity = crate::diagnostic::Severity::Error;
-        }
-    }
-    // After the errors are picked: what the text alone shows stays a warning.
-    for d in written::findings(&index, classes, files) {
-        if !out.iter().any(|o| o.span == d.span && !d.span.is_synthetic() && same_send(&o.kind, &d.kind)) {
-            out.push(d);
         }
     }
     out

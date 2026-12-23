@@ -707,7 +707,7 @@ impl Overlay {
             && roundhouse::emit::audit::gates(target)
         {
             let models = app.models.iter().map(|m| m.name.0.as_str()).collect();
-            emit_diags.extend(roundhouse::emit::audit::audit(&rendered, files, &models, &app.sources));
+            emit_diags.extend(roundhouse::emit::audit::errors(&rendered, files, &models, &app.sources));
         }
         roundhouse::source_gem_shake::demote_unreached_gem_errors(&app, &mut emit_diags);
         errors.extend(emit_diags.into_iter().filter(|d| d.severity == Severity::Error));

@@ -396,58 +396,22 @@ module ActiveRecord
     # Quote-aware named-bind substitution for both Symbol and String keys,
     # skipping single- and double-quoted SQL literals (with doubled-quote
     # escapes) and `::` casts so `:name` inside SQL strings is never rewritten.
+    NAMED_BIND_SCAN = /'(?:''|[^'])*'|"(?:""|[^"])*"|::+|:([a-zA-Z_][a-zA-Z0-9_]*)/.freeze
+
     def substitute_named_binds(sql, binds)
-      out = +""
-      i = 0
-      n = sql.length
-      while i < n
-        ch = sql[i]
-        if ch == "'" || ch == "\""
-          quote = ch
-          out << ch
-          i += 1
-          while i < n
-            c = sql[i]
-            out << c
-            i += 1
-            if c == quote
-              if i < n && sql[i] == quote
-                out << sql[i]
-                i += 1
-              else
-                break
-              end
-            end
-          end
-        elsif ch == ":"
-          if i + 1 < n && sql[i + 1] == ":"
-            out << "::"
-            i += 2
-          elsif (i == 0 || sql[i - 1] != ":") && i + 1 < n && named_bind_start?(sql[i + 1])
-            j = i + 1
-            j += 1 while j < n && named_bind_char?(sql[j])
-            name = sql[i + 1, j - i - 1]
-            key_sym = name.to_sym
-            if binds.key?(key_sym)
-              out << ActiveRecord::Base._escape_sql_bind(binds[key_sym])
-              i = j
-            elsif binds.key?(name)
-              out << ActiveRecord::Base._escape_sql_bind(binds[name])
-              i = j
-            else
-              out << ch
-              i += 1
-            end
-          else
-            out << ch
-            i += 1
-          end
+      return sql unless sql.include?(":")
+      sql.gsub(NAMED_BIND_SCAN) do |match|
+        name = Regexp.last_match(1)
+        if name.nil?
+          match
+        elsif binds.key?(key_sym = name.to_sym)
+          ActiveRecord::Base._escape_sql_bind(binds[key_sym])
+        elsif binds.key?(name)
+          ActiveRecord::Base._escape_sql_bind(binds[name])
         else
-          out << ch
-          i += 1
+          match
         end
       end
-      out
     end
 
     alias_method :rh_shared_find_by, :find_by
@@ -1485,21 +1449,69 @@ module ActiveRecord
             unloaded_persisted = group.reject { |r| r.public_send(loaded_m) || r._primary_key_value.nil? }
             sample_rel = unloaded_persisted.empty? ? nil : assoc_relation.call(unloaded_persisted[0].public_send(name))
             if sample_rel.is_a?(ActiveRecord::Relation)
-              group.each do |r|
-                if r.public_send(loaded_m)
-                  if refl.macro == :has_many && r.respond_to?(target_m)
-                    out.concat(r.public_send(target_m))
-                  elsif refl.macro == :has_one
-                    held = r.public_send(name)
-                    out << held unless held.nil?
+              fk = refl.foreign_key.to_sym
+              fk_str = fk.to_s
+              where_cols = sample_rel.instance_variable_get(:@where_cols)
+              sel_includes_fk = lambda do |rel_sel|
+                rel_sel.nil? || rel_sel.include?("*") || rel_sel.match?(/\b#{Regexp.escape(fk_str)}\b/)
+              end
+              can_batch = refl.macro == :has_many &&
+                refl.options[:through].nil? &&
+                refl.options[:as].nil? &&
+                refl.options[:primary_key].nil? &&
+                !sample_rel.instance_variable_get(:@opaque_wheres) &&
+                sample_rel.instance_variable_get(:@limit).nil? &&
+                sample_rel.instance_variable_get(:@offset).nil? &&
+                sample_rel.instance_variable_get(:@groups).empty? &&
+                sample_rel.instance_variable_get(:@havings).empty? &&
+                scope.instance_variable_get(:@limit).nil? &&
+                scope.instance_variable_get(:@offset).nil? &&
+                scope.instance_variable_get(:@groups).empty? &&
+                scope.instance_variable_get(:@havings).empty? &&
+                sel_includes_fk.call(sample_rel.instance_variable_get(:@select_sql)) &&
+                sel_includes_fk.call(scope.instance_variable_get(:@select_sql)) &&
+                where_cols.is_a?(Array) &&
+                where_cols.count { |cols| cols.length == 1 && cols[0] == fk_str } == 1 &&
+                where_cols.none? { |cols| cols.length > 1 && cols.include?(fk_str) }
+
+              if can_batch
+                ids = unloaded_persisted.map(&:_primary_key_value).uniq
+                batched_rel = sample_rel.unscope(where: fk)
+                batched_rel.instance_variable_set(:@inverse_owner, nil)
+                batched_rel.instance_variable_set(:@inverse_name, nil)
+                fetched = ids.any? ? batched_rel.where(fk => ids).merge(scope).to_a : []
+                grouped = {}
+                fetched.each do |rec|
+                  k = rec.respond_to?(fk) ? rec.public_send(fk) : rec[fk]
+                  (grouped[k] ||= []) << rec
+                end
+                out.concat(fetched)
+                group.each do |r|
+                  if r.public_send(loaded_m)
+                    out.concat(r.public_send(target_m)) if r.respond_to?(target_m)
+                  elsif r._primary_key_value.nil?
+                    r.public_send(setter_m, [])
+                  else
+                    r.public_send(setter_m, grouped[r._primary_key_value] || [])
                   end
-                elsif r._primary_key_value.nil?
-                  r.public_send(setter_m, refl.macro == :has_many ? [] : nil)
-                else
-                  rel = r.equal?(unloaded_persisted[0]) ? sample_rel : assoc_relation.call(r.public_send(name))
-                  rows = rel.is_a?(ActiveRecord::Relation) ? rel.merge(scope).to_a : []
-                  r.public_send(setter_m, refl.macro == :has_many ? rows : rows.first)
-                  out.concat(rows)
+                end
+              else
+                group.each do |r|
+                  if r.public_send(loaded_m)
+                    if refl.macro == :has_many && r.respond_to?(target_m)
+                      out.concat(r.public_send(target_m))
+                    elsif refl.macro == :has_one
+                      held = r.public_send(name)
+                      out << held unless held.nil?
+                    end
+                  elsif r._primary_key_value.nil?
+                    r.public_send(setter_m, refl.macro == :has_many ? [] : nil)
+                  else
+                    rel = r.equal?(unloaded_persisted[0]) ? sample_rel : assoc_relation.call(r.public_send(name))
+                    rows = rel.is_a?(ActiveRecord::Relation) ? rel.merge(scope).to_a : []
+                    r.public_send(setter_m, refl.macro == :has_many ? rows : rows.first)
+                    out.concat(rows)
+                  end
                 end
               end
             else

@@ -9861,7 +9861,12 @@ fn apply_boot_program(files: &mut Vec<(String, String)>, app: &App, target: Requ
             files.retain(|(p, _)| p != "config/initializers.rb");
             for (path, content) in files.iter_mut() {
                 if path == "boot.rb" {
-                    *content = content.replace("\nrequire_relative \"config/initializers\"\n", "");
+                    *content = content
+                        .replace(
+                            "\nRails::Application.with_initializer_key_generator_digest { require_relative \"config/initializers\" }\n",
+                            "",
+                        )
+                        .replace("\nrequire_relative \"config/initializers\"\n", "");
                 }
             }
         }
@@ -9878,9 +9883,14 @@ fn apply_boot_program(files: &mut Vec<(String, String)>, app: &App, target: Requ
     }
     files.retain(|(p, _)| p != "config/initializers.rb");
     files.push(("config/initializers.rb".to_string(), src));
+    let boot_line = if ruby_family {
+        "\nRails::Application.with_initializer_key_generator_digest { require_relative \"config/initializers\" }\n"
+    } else {
+        "\nrequire_relative \"config/initializers\"\n"
+    };
     for (path, content) in files.iter_mut() {
         if path == "boot.rb" && !content.contains("require_relative \"config/initializers\"") {
-            content.push_str("\nrequire_relative \"config/initializers\"\n");
+            content.push_str(boot_line);
         }
     }
 }

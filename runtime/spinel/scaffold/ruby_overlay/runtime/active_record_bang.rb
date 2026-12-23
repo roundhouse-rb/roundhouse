@@ -1585,6 +1585,29 @@ end
 # day/month/year boundary helpers, matching Rails' `TimeWithZone`. Loaded here
 # (after `active_support_ext.rb` and `active_support_calendar.rb`).
 if defined?(ActiveSupport)
+  # Cache parsed TZif `TimeZoneData` objects on CRuby so repeated `in_time_zone`
+  # calls do not re-open and re-parse `/usr/share/zoneinfo/...` on every timestamp.
+  # Keyed by `[tzdir, iana]` so tests overriding `ENV["TZDIR"]` stay isolated, and
+  # only valid `TimeZoneData` instances are cached (invalid names still raise).
+  if ActiveSupport.respond_to?(:find_zone!)
+    module ActiveSupportFindZoneCache
+      ZONE_CACHE = {}
+      ZONE_CACHE_MUTEX = Mutex.new
+
+      def find_zone!(zone)
+        raw = zone.to_s
+        iana = ActiveSupport::ZONE_NAMES[raw] || raw
+        dir = ENV["TZDIR"] || "/usr/share/zoneinfo"
+        key = "#{dir}\0#{iana}"
+        hit = ZONE_CACHE_MUTEX.synchronize { ZONE_CACHE[key] }
+        return hit unless hit.nil?
+        data = super(zone)
+        ZONE_CACHE_MUTEX.synchronize { ZONE_CACHE[key] ||= data }
+      end
+    end
+    ActiveSupport.singleton_class.prepend(ActiveSupportFindZoneCache)
+  end
+
   module ActiveSupport
     def self.local_time_in_zone(zone, y, mo, d, h, mi, s, nsec)
       guess = Time.utc(y, mo, d, h, mi, s).to_i

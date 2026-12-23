@@ -34,8 +34,12 @@ module Rails
       RouteSet
     end
 
-    # Rails' `ActiveSupport::CachingKeyGenerator` backed by PBKDF2-HMAC-SHA256
-    # over `secret_key_base` (Rails 8.1 default digest and 1000 iterations).
+    # Rails' `ActiveSupport::CachingKeyGenerator` over `secret_key_base`
+    # (1000 iterations). Rails 8.1's `active_support.set_key_generator_hash_digest_class`
+    # switches `ActiveSupport::KeyGenerator.hash_digest_class` from SHA1 to SHA256
+    # inside `config.after_initialize` (AFTER `config/initializers/*.rb` run), so an
+    # initializer that calls `Rails.application.key_generator` constructs and caches a
+    # SHA1-backed generator for `secret_key_base`, while callers after boot get SHA256.
     # Cached at the class level because `Rails.application` allocates a fresh
     # `Application` wrapper on each call; secret is snapshotted (`dup.freeze`)
     # so in-place mutations (`Rails.secret_key_base.replace(...)`) invalidate.
@@ -43,19 +47,29 @@ module Rails
       Rails::Application.cached_key_generator(secret_key_base.to_s)
     end
 
+    def self.with_initializer_key_generator_digest
+      prev = @initializer_key_generator_digest
+      @initializer_key_generator_digest = true
+      yield
+    ensure
+      @initializer_key_generator_digest = prev
+    end
+
     def self.cached_key_generator(secret)
       if @key_generator.nil? || @key_generator_secret != secret
         snapshot = secret.dup.freeze
         @key_generator_secret = snapshot
-        @key_generator = KeyGenerator.new(snapshot)
+        digest = @initializer_key_generator_digest ? "SHA1" : "SHA256"
+        @key_generator = KeyGenerator.new(snapshot, digest: digest)
       end
       @key_generator
     end
 
     class KeyGenerator
-      def initialize(secret, iterations: 1000)
+      def initialize(secret, iterations: 1000, digest: "SHA256")
         @secret = secret
         @iterations = iterations
+        @digest = digest
         @cache = {}
       end
 
@@ -66,7 +80,7 @@ module Rails
           salt: salt.to_s,
           iterations: @iterations,
           length: key_size,
-          hash: "SHA256"
+          hash: @digest
         )
       end
     end

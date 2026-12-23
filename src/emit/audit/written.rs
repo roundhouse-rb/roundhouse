@@ -41,8 +41,10 @@ pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String
         held.entry(lc.name.0.as_str()).or_default().push(lc);
     }
     let mixed_in = index.mixed_in();
+    let names: HashSet<&str> = held.keys().map(|name| last_segment(name)).collect();
     let mut out = Vec::new();
-    for (path, text) in files.iter().filter(|(path, _)| path.ends_with(".rb")) {
+    // Not every file: only calls written in a class of `held` are kept, and most of the tree is a runtime that opens none.
+    for (path, text) in files.iter().filter(|(path, text)| path.ends_with(".rb") && opens_one_of(text, &names)) {
         let parsed = ruby_prism::parse(text.as_bytes());
         let mut reader = Reader::new(index, &mixed_in, text);
         reader.visit(&parsed.node());
@@ -56,6 +58,23 @@ pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String
         }
     }
     out
+}
+
+fn last_segment(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// Whether `text` holds a `class` or `module` word followed by a constant ending in one of `names`. Read off the text,
+/// so a comment or a string can say yes for nothing.
+fn opens_one_of(text: &str, names: &HashSet<&str>) -> bool {
+    ["class", "module"].iter().any(|keyword| {
+        text.match_indices(keyword).any(|(at, _)| {
+            let path = text[at + keyword.len()..].trim_start();
+            let end = path.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':')).unwrap_or(path.len());
+            // Not compared where the name goes on past ASCII: which characters Ruby takes there is its own to say.
+            path[end..].starts_with(|c: char| !c.is_ascii()) || names.contains(last_segment(&path[..end]))
+        })
+    })
 }
 
 /// Where the source wrote `call`: the same call in the method as it was
@@ -470,5 +489,19 @@ mod tests {
         let found = super::findings(&super::Index::of(&files), &classes, &files);
         assert_eq!(found.len(), 1);
         assert!(!found[0].span.is_synthetic());
+    }
+
+    #[test]
+    fn a_module_named_past_ascii_is_read() {
+        assert_eq!(findings("module A\u{301}\n  def self.run\n    missing\n  end\nend\n").len(), 1);
+    }
+
+    #[test]
+    fn a_file_is_read_only_if_it_opens_one_of_the_classes() {
+        let names = super::HashSet::from_iter(["Page"]);
+        assert!(super::opens_one_of("class Page\nend\n", &names));
+        assert!(super::opens_one_of("  class ::Admin::Page < Base\n", &names));
+        assert!(super::opens_one_of("module\n  Page\n", &names));
+        assert!(!super::opens_one_of("class PageList\n  Page.new\nend\n", &names));
     }
 }

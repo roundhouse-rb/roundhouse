@@ -46,6 +46,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             model.instance_methods.insert(Symbol::from(m), ty);
         }
         classes
+            .entry(ClassId(Symbol::from("ActiveModel::API")))
+            .or_insert(model.clone());
+        classes
             .entry(ClassId(Symbol::from("ActiveModel::Model")))
             .or_insert(model);
     }

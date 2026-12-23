@@ -20,17 +20,23 @@ const ASSERTIONS: &str = r##"
 def expect(label, got, want)
   raise "#{label}: got #{got.inspect}, want #{want.inspect}" unless got == want
 end
-expect("title", Article.new(title: "12.3abc", body: "a body long enough").title_d.to_s, "0.123e2")
-{ "12.3" => "0.123e2", "abc" => "0.0", "" => "0.0", "1_000.5" => "0.10005e4", "-0.5" => "-0.5e0", "1e3" => "0.1e4", ".5" => "0.5e0", "1__0" => "0.1e1", "1e" => "0.1e1", "+NaN" => "0.0", "12é" => "0.12e2" }.each do |text, want|
+expect("title", Article.new(title: "12.3abc", body: "a body long enough").title_d.to_s, "12.3")
+{ "12.3" => "12.3", "abc" => "0.0", "" => "0.0", "1_000.5" => "1000.5", "-0.5" => "-0.5", "1e3" => "1000.0", ".5" => "0.5", "1__0" => "1.0", "1e" => "1.0", "+NaN" => "0.0", "12é" => "12.0" }.each do |text, want|
   expect(text, Article.loose(text).to_s, want)
 end
-expect("present", Article.maybe(true).to_s, "0.725e1")
+expect("present", Article.maybe(true).to_s, "7.25")
 expect("nil", Article.maybe(false).to_s, "0.0")
-expect("sum", (Article.loose("1.1") + Article.loose("2.2")).to_s, "0.33e1")
-expect("untyped int", Article.any(3).to_s, "0.3e1")
-expect("untyped float", Article.any(0.1).to_s, "0.1e0")
-expect("untyped decimal", Article.any(BigDecimal("2.5")).to_s, "0.25e1")
-expect("untyped string", Article.any("4.5x").to_s, "0.45e1")
+expect("sum", (Article.loose("1.1") + Article.loose("2.2")).to_s, "3.3")
+expect("untyped int", Article.any(3).to_s, "3.0")
+expect("untyped float", Article.any(0.1).to_s, "0.1")
+expect("untyped decimal", Article.any(BigDecimal("2.5")).to_s, "2.5")
+expect("untyped string", Article.any("4.5x").to_s, "4.5")
+price = Article.loose("19.90")
+expect("interpolated", "price: #{price}", "price: 19.9")
+expect("joined", [price, Article.loose("2")].join(", "), "19.9, 2.0")
+expect("json", price.to_json, "\"19.9\"")
+expect("scientific", price.to_s("E"), "0.199e2")
+expect("inspected", price.inspect, "0.199e2")
 puts "to_d passed"
 "##;
 

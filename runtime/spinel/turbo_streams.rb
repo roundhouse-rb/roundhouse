@@ -162,6 +162,10 @@ module Turbo
         StreamName.signed(StreamName.stream_name_from(streamables))
       end
 
+      def verified_stream_name(signed_stream_name)
+        StreamName.verified(signed_stream_name)
+      end
+
       module ClassMethods
         def verified_stream_name_from_params
           StreamName.verified(params[:signed_stream_name])
@@ -244,6 +248,22 @@ module Turbo
   class StreamsChannel < ActionCable::Channel::Base
     include Turbo::Streams::StreamName::ClassMethods
 
+    # Class-level stream-name API (`turbo-rails` extends `Turbo::Streams::StreamName`
+    # onto `Turbo::StreamsChannel` so callers and tests can call
+    # `Turbo::StreamsChannel.signed_stream_name(...)`, `.verified_stream_name(...)`,
+    # and `.stream_name_from(...)`).
+    def self.stream_name_from(streamables)
+      Turbo::Streams::StreamName.stream_name_from(streamables)
+    end
+
+    def self.signed_stream_name(streamables)
+      Turbo::Streams::StreamName.signed(Turbo::Streams::StreamName.stream_name_from(streamables))
+    end
+
+    def self.verified_stream_name(signed_stream_name)
+      Turbo::Streams::StreamName.verified(signed_stream_name)
+    end
+
     # What `lower_channel_names` bakes into an app channel, spelled here
     # by hand because this class is the runtime's, not the app's:
     # `"Turbo::StreamsChannel".sub(/Channel$/, "").gsub("::", ":")
@@ -315,12 +335,74 @@ module Turbo
     # caller's `request_id:` (or any attribute) binds to it rather than
     # landing in `streamables` as a Hash and renaming the stream. The
     # attributes are not yet written onto the element, the gap above.
+    def self._rh_turbo_attributes_html(attrs)
+      return "" if attrs.nil?
+      return attrs if attrs.is_a?(String)
+      return "" unless attrs.is_a?(Hash)
+      out = +""
+      attrs.each do |k, v|
+        next if v.nil? || v == false
+        name = k.to_s.tr("_", "-")
+        if v == true
+          out << %( #{name}="#{name}")
+        else
+          out << %( #{name}="#{ActionView::ViewHelpers.html_escape(v.to_s)}")
+        end
+      end
+      out
+    end
+
+    def self._rh_turbo_target(target, selector: false)
+      return "" if target.nil?
+      if target.is_a?(String) || target.is_a?(Symbol)
+        target.to_s
+      elsif defined?(ActionView::RecordIdentifier) && ActionView::RecordIdentifier.respond_to?(:dom_id)
+        dom = ActionView::RecordIdentifier.dom_id(target)
+        selector ? "##{dom}" : dom
+      elsif target.respond_to?(:id)
+        base = target.class.name.to_s.split("::").last.gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
+        dom = "#{base}_#{target.id}"
+        selector ? "##{dom}" : dom
+      else
+        target.to_s
+      end
+    end
+
+    def self._rh_render_broadcast_partial(partial, locals, **rendering)
+      prev_rendering = Thread.current[:view_broadcast_rendering]
+      prev_controller = defined?(ActionController::Current) ? ActionController::Current.controller : nil
+      prev_req_controller = Thread.current[:view_broadcast_request_controller]
+      begin
+        if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:begin_broadcast_render)
+          ActionView::ViewHelpers.begin_broadcast_render
+        else
+          Thread.current[:view_broadcast_rendering] = true
+        end
+        if respond_to?(:_rh_render_turbo_stream_partial, true)
+          rendered = _rh_render_turbo_stream_partial(partial, locals || {})
+          return rendered.to_s unless rendered.nil?
+        end
+        if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:render_view_dynamic)
+          rendered = ActionView::ViewHelpers.render_view_dynamic(partial: partial, locals: locals || {}, **rendering)
+          return rendered.to_s unless rendered.nil?
+        end
+      ensure
+        Thread.current[:view_broadcast_rendering] = prev_rendering
+        Thread.current[:view_broadcast_request_controller] = prev_req_controller
+        if defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller=)
+          ActionController::Current.controller = prev_controller
+        end
+      end
+      raise "Could not render partial #{partial.inspect} for Turbo::StreamsChannel broadcast"
+    end
+
     def self.broadcast_refresh_to(*streamables, **attributes)
       parts = streamables.flatten.reject do |streamable|
         streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
       end
       return nil if parts.empty?
-      Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "")
+      attr_str = _rh_turbo_attributes_html(attributes)
+      Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "", attributes: attr_str)
     end
 
     def self.broadcast_refresh_later_to(*streamables, **attributes)
@@ -333,6 +415,76 @@ module Turbo
       end
     end
 
+    # turbo-rails `broadcast_action_to(*streamables, action:, target: nil, targets: nil, **rendering)`
+    # and its `_later_to` counterpart. When `targets:` is passed without `target:`,
+    # writes `targets="..."` on the `<turbo-stream>` element.
+    def self.broadcast_action_to(*streamables, action:, target: nil, targets: nil, content: nil, html: nil, partial: nil, locals: {}, attributes: "", **rendering)
+      parts = streamables.flatten.reject do |streamable|
+        streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
+      end
+      return nil if parts.empty?
+      stream = Turbo::Streams::StreamName.stream_name_from(parts)
+      body = if !content.nil?
+        content.to_s
+      elsif !html.nil?
+        html.to_s
+      elsif !partial.nil?
+        _rh_render_broadcast_partial(partial, locals, **rendering)
+      else
+        ""
+      end
+      attr_str = _rh_turbo_attributes_html(attributes)
+      if target.nil? && !targets.nil?
+        raw_targets = _rh_turbo_target(targets, selector: true)
+        extra = %( targets="#{ActionView::ViewHelpers.html_escape(raw_targets)}")
+        Broadcasts.record(action: action.to_sym, stream: stream, target: "", html: body, attributes: "#{attr_str}#{extra}")
+      else
+        raw_target = _rh_turbo_target(target, selector: false)
+        escaped_target = ActionView::ViewHelpers.html_escape(raw_target)
+        Broadcasts.record(action: action.to_sym, stream: stream, target: escaped_target, html: body, attributes: attr_str)
+      end
+    end
+
+    def self.broadcast_action_later_to(*streamables, action:, target: nil, targets: nil, content: nil, html: nil, partial: nil, locals: {}, attributes: "", **rendering)
+      if defined?(ActiveJob) && ActiveJob.enqueue_only
+        ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
+        ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> {
+          broadcast_action_to(*streamables, action: action, target: target, targets: targets, content: content, html: html, partial: partial, locals: locals, attributes: attributes, **rendering)
+        })
+        nil
+      else
+        broadcast_action_to(*streamables, action: action, target: target, targets: targets, content: content, html: html, partial: partial, locals: locals, attributes: attributes, **rendering)
+      end
+    end
+
+    # turbo-rails `broadcast_render_to` / `broadcast_render_later_to`.
+    def self.broadcast_render_to(*streamables, content: nil, html: nil, partial: nil, locals: {}, **rendering)
+      parts = streamables.flatten.reject do |streamable|
+        streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
+      end
+      return nil if parts.empty?
+      stream = Turbo::Streams::StreamName.stream_name_from(parts)
+      body = if !content.nil?
+        content.to_s
+      elsif !html.nil?
+        html.to_s
+      elsif !partial.nil?
+        _rh_render_broadcast_partial(partial, locals, **rendering)
+      else
+        ""
+      end
+      Broadcasts.broadcast_raw(stream: stream, html: body)
+    end
+
+    def self.broadcast_render_later_to(*streamables, **rendering)
+      if defined?(ActiveJob) && ActiveJob.enqueue_only
+        ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
+        ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> { broadcast_render_to(*streamables, **rendering) })
+        nil
+      else
+        broadcast_render_to(*streamables, **rendering)
+      end
+    end
     def self.broadcast_append_to(stream, target:, html:, attributes: "")
       Broadcasts.record(action: :append, stream: stream, target: target, html: html, attributes: attributes)
     end

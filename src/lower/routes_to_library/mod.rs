@@ -663,8 +663,12 @@ fn lower_route_helpers(app: &App, hash_query: bool, id_models: IdModels, cruby: 
     // parameter is a `Hash[Symbol, untyped]` — the one shape
     // `feedback_types_are_performance` says to keep out of a tree that
     // does not need it.
-    if app_splats_into_a_route_helper(app) || app_merges_into_url_options(app) || (hash_query && !app.generated_route_helpers.is_empty()) {
-        funcs.push(build_query_suffix_helper(&module_path));
+    if app_splats_into_a_route_helper(app)
+        || app_merges_into_url_options(app)
+        || view_splits_optional_route_query_hash(app, &funcs)
+        || (hash_query && !app.generated_route_helpers.is_empty())
+    {
+        funcs.push(build_query_suffix_helper(&module_path, hash_query));
     }
     for m in app.generated_route_helpers.iter().filter(|_| hash_query) {
         funcs.push(LibraryFunction {
@@ -2500,14 +2504,19 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
         // does not survive the block-free targets).
         let pair = if key.array {
             let elem = Symbol::from("rh_query_value");
-            let body = send_method(
-                lit_str(format!("{key_name}%5B%5D=")),
-                "+",
-                vec![url_encode(Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Var { id: crate::ident::VarId(0), name: elem.clone() },
-                ))],
-            );
+            let value = url_encode(Expr::new(
+                Span::synthetic(),
+                ExprNode::Var { id: crate::ident::VarId(0), name: elem.clone() },
+            ));
+            // CRuby, where an empty Array was omitted above, writes the
+            // key before the first value and in the separator, not in a
+            // String per element.
+            let pair_key = format!("{key_name}%5B%5D=");
+            let (body, lead, between) = if cruby {
+                (value, pair_key.clone(), format!("&{pair_key}"))
+            } else {
+                (send_method(lit_str(pair_key), "+", vec![value]), String::new(), "&".to_string())
+            };
             let mapped = Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
@@ -2527,11 +2536,16 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
                     parenthesized: false,
                 },
             );
-            let joined = send_method(mapped, "join", vec![lit_str("&".to_string())]);
+            let joined = send_method(mapped, "join", vec![lit_str(between)]);
             let mut parts: Vec<InterpPart> = Vec::new();
             match separator {
-                None => parts.push(InterpPart::Text { value: "?".to_string() }),
-                Some(sep) => parts.push(InterpPart::Expr { expr: sep }),
+                None => parts.push(InterpPart::Text { value: format!("?{lead}") }),
+                Some(sep) => {
+                    parts.push(InterpPart::Expr { expr: sep });
+                    if !lead.is_empty() {
+                        parts.push(InterpPart::Text { value: lead });
+                    }
+                }
             }
             parts.push(InterpPart::Expr { expr: joined });
             with_ty(Expr::new(Span::synthetic(), ExprNode::StringInterp { parts }), Ty::Str)
@@ -3117,6 +3131,61 @@ fn app_merges_into_url_options(app: &App) -> bool {
     app.views.iter().any(|v| walk(&v.body))
 }
 
+/// A view calling an optional-segment route helper (`top(/:length)`) with a
+/// trailing non-keyword Hash or keyword splat in the optional slot —
+/// `view_to_library::helpers::split_route_helper_query_arg` splits it into
+/// `+ RouteHelpers.query_suffix(...)`.
+fn view_splits_optional_route_query_hash(app: &App, funcs: &[LibraryFunction]) -> bool {
+    let arities: crate::det::HashMap<&str, (usize, usize)> = funcs
+        .iter()
+        .filter(|f| f.name.as_str().ends_with("_path"))
+        .map(|f| {
+            let req = f.params.iter().filter(|p| !p.keyword && p.default.is_none() && !p.rest).count();
+            let max = f.params.iter().filter(|p| !p.keyword && !p.rest).count();
+            (f.name.as_str(), (req, max))
+        })
+        .filter(|(_, (req, max))| max > req)
+        .collect();
+    if arities.is_empty() {
+        return false;
+    }
+    fn walk(e: &Expr, arities: &crate::det::HashMap<&str, (usize, usize)>) -> bool {
+        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
+            let m = method.as_str();
+            let path_name = if let Some(stem) = m.strip_suffix("_url") {
+                format!("{stem}_path")
+            } else {
+                m.to_string()
+            };
+            if let Some(&(req, max)) = arities.get(path_name.as_str())
+                && args.len() > req
+                && args.len() <= max
+                && let Some(last) = args.last()
+            {
+                let is_splat = matches!(&*last.node, ExprNode::KeywordSplat { .. });
+                let is_hash_value = !matches!(&*last.node, ExprNode::Hash { kwargs: true, .. })
+                    && (matches!(&*last.node, ExprNode::Hash { kwargs: false, .. })
+                        || last
+                            .ty
+                            .as_ref()
+                            .map(Ty::peel_nilable)
+                            .is_some_and(|ty| matches!(ty, Ty::Hash { .. } | Ty::Record { .. })));
+                if is_splat || is_hash_value {
+                    return true;
+                }
+            }
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| {
+            if !found {
+                found = walk(c, arities);
+            }
+        });
+        found
+    }
+    app.views.iter().any(|v| walk(&v.body, &arities))
+}
+
 fn expr_splats_into_a_route_helper(
     e: &Expr,
     shapes: &crate::det::HashMap<String, Vec<bool>>,
@@ -3165,7 +3234,7 @@ fn expr_splats_into_a_route_helper(
 /// over untyped values is Ruby's to write, and this function is only
 /// the `?` in front of it. A splatted key and a named one still render
 /// identically, because Rails runs both through the same method.
-fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
+fn build_query_suffix_helper(module_path: &[Symbol], optional_default: bool) -> LibraryFunction {
     let params_ref = with_ty(
         Expr::new(
             Span::synthetic(),
@@ -3188,14 +3257,7 @@ fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
             ty,
         )
     };
-    let query_var = with_ty(
-        Expr::new(
-            Span::synthetic(),
-            ExprNode::Var { id: VarId(0), name: Symbol::from("query") },
-        ),
-        Ty::Str,
-    );
-    let rendered = call(
+    let body = call(
         Some(Expr::new(
             Span::synthetic(),
             ExprNode::Const {
@@ -3205,34 +3267,29 @@ fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
                 ],
             },
         )),
-        "to_query",
+        "route_query_suffix",
         vec![params_ref],
         Ty::Str,
     );
-    let assign = Expr::new(
-        Span::synthetic(),
-        ExprNode::Assign {
-            target: crate::expr::LValue::Var { id: VarId(0), name: Symbol::from("query") },
-            value: rendered,
-        },
-    );
-    let with_question = call(
-        Some(lit_str("?".to_string())),
-        "+",
-        vec![query_var.clone()],
+    let default = optional_default.then(|| {
+        with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Hash { entries: Vec::new(), kwargs: false }),
+            Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) },
+        )
+    });
+    let mut sig = fn_sig(
+        vec![(
+            Symbol::from("params"),
+            Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) },
+        )],
         Ty::Str,
     );
-    let tail = with_ty(
-        Expr::new(
-            Span::synthetic(),
-            ExprNode::If {
-                cond: call(Some(query_var), "empty?", vec![], Ty::Bool),
-                then_branch: lit_str(String::new()),
-                else_branch: with_question,
-            },
-        ),
-        Ty::Str,
-    );
+    if optional_default
+        && let Ty::Fn(ref mut f) = sig
+        && let Some(p) = f.params.first_mut()
+    {
+        p.kind = crate::ty::ParamKind::Optional;
+    }
     LibraryFunction {
         module_path: module_path.to_vec(),
         name: Symbol::from("query_suffix"),
@@ -3240,21 +3297,15 @@ fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
         has_anonymous_block: false,
         params: vec![Param {
             name: Symbol::from("params"),
-            default: None,
+            default,
             keyword: false,
             rest: false,
             forwarding: false,
             from_keyword: false,
             from_kwrest: false,
         }],
-        body: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![assign, tail] }),
-        signature: Some(fn_sig(
-            vec![(
-                Symbol::from("params"),
-                Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) },
-            )],
-            Ty::Str,
-        )),
+        body,
+        signature: Some(sig),
         effects: EffectSet::default(),
         is_async: false,
     }

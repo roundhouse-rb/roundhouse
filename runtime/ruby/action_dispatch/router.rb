@@ -907,11 +907,15 @@ module ActionDispatch
       i = 0
       while i < seg_constraints.length
         after_namelen = length_prefix_content_start(seg_constraints, i)
+        return +"" if after_namelen < 0
         namelen = length_prefix_value(seg_constraints, i, after_namelen)
+        return +"" if namelen < 0
         entry_name = seg_constraints[after_namelen, namelen].to_s
         pat_at = after_namelen + namelen
         after_patlen = length_prefix_content_start(seg_constraints, pat_at)
+        return +"" if after_patlen < 0
         patlen = length_prefix_value(seg_constraints, pat_at, after_patlen)
+        return +"" if patlen < 0
         return seg_constraints[after_patlen, patlen].to_s if entry_name == name
         # A counter STEP (`i += advance`), not a fresh absolute
         # assignment (`i = …`) — the same `advance`-variable shape
@@ -1033,7 +1037,9 @@ module ActionDispatch
       i = 1
       while i < pattern.length
         after_len = length_prefix_content_start(pattern, i)
+        return false if after_len < 0
         len = length_prefix_value(pattern, i, after_len)
+        return false if len < 0
         alt = pattern[after_len, len].to_s
         return true if segment_pattern_seq_match(alt, value)
         advance = after_len + len - i
@@ -1052,7 +1058,9 @@ module ActionDispatch
         neg = pattern[pi + 2, 1].to_s
         any = pattern[pi + 3, 1].to_s
         after_len = length_prefix_content_start(pattern, pi + 4)
+        return false if after_len < 0
         len = length_prefix_value(pattern, pi + 4, after_len)
+        return false if len < 0
         text = pattern[after_len, len].to_s
         advance = after_len + len - pi
         consumed = segment_pattern_item_match(tag, quant, neg, any, text, value, vi)

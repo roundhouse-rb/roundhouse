@@ -109,10 +109,15 @@ fn emit_squish_bang(m: &MethodDef) -> String {
     )
 }
 
+fn is_regexp(ty: &Ty) -> bool {
+    matches!(ty, Ty::Class { id, .. } if id.0.as_str() == "Regexp")
+}
+
 /// Parameter-position type: strings borrowed (`&str`) by idiom.
 fn rust_param_ty(ty: &Ty) -> String {
     match ty {
         ty if ty.is_stringish() => "&str".to_string(),
+        ty if is_regexp(ty) => "&regex::Regex".to_string(),
         _ => rust_ty(ty),
     }
 }
@@ -121,6 +126,7 @@ fn rust_param_ty(ty: &Ty) -> String {
 fn rust_return_ty(ty: &Ty) -> String {
     match ty {
         Ty::Nil => "()".to_string(),
+        ty if is_regexp(ty) => "regex::Regex".to_string(),
         _ => rust_ty(ty),
     }
 }

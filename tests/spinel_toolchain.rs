@@ -186,6 +186,26 @@ mod json_changed_in_place;
 mod webauthn_lib;
 #[path = "spinel_toolchain/webauthn_native.rs"]
 mod webauthn_native;
+#[path = "support/duration_calendar_app.rs"]
+mod duration_calendar_app;
+#[path = "spinel_toolchain/duration_calendar.rs"]
+mod duration_calendar;
+#[path = "support/core_ext_calendar_app.rs"]
+mod core_ext_calendar_app;
+#[path = "spinel_toolchain/core_ext_calendar.rs"]
+mod core_ext_calendar;
+#[path = "support/core_ext_calls_app.rs"]
+mod core_ext_calls_app;
+#[path = "spinel_toolchain/core_ext_calls.rs"]
+mod core_ext_calls;
+#[path = "support/to_json_escapes_app.rs"]
+mod to_json_escapes_app;
+#[path = "spinel_toolchain/to_json_escapes.rs"]
+mod to_json_escapes;
+#[path = "support/helper_escaping_app.rs"]
+mod helper_escaping_app;
+#[path = "spinel_toolchain/helper_escaping.rs"]
+mod helper_escaping;
 #[path = "support/view_component_gem.rs"]
 mod view_component_gem;
 #[path = "spinel_toolchain/view_component.rs"]
@@ -294,6 +314,10 @@ mod interpolated_constantize;
 mod built_predicate_send_app;
 #[path = "spinel_toolchain/built_predicate_send.rs"]
 mod built_predicate_send;
+#[path = "support/built_accessor_send_app.rs"]
+mod built_accessor_send_app;
+#[path = "spinel_toolchain/built_accessor_send.rs"]
+mod built_accessor_send;
 #[path = "spinel_toolchain/index_with.rs"]
 mod index_with;
 #[path = "support/redirect_back_host_app.rs"]
@@ -428,6 +452,10 @@ mod sqlite3_batch_transaction_contract;
 mod sqlite3_batch_transaction;
 #[path = "support/update_all_sql_literal.rs"]
 mod update_all_sql_literal_contract;
+#[path = "support/bulk_write_row_selection_app.rs"]
+mod bulk_write_row_selection_app;
+#[path = "spinel_toolchain/bulk_write_row_selection.rs"]
+mod bulk_write_row_selection;
 #[path = "spinel_toolchain/update_all_sql_literal.rs"]
 mod update_all_sql_literal;
 #[path = "support/campfire_caches.rs"]
@@ -674,14 +702,17 @@ fn literal_isolated_engine_mount_dispatches_on_native_http() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn finite_concern_class_configuration_runs_natively() {
-    for (overlay, assertions) in [
-        (class_configuration::overlay(), class_configuration::ASSERTIONS),
-        (class_configuration::empty_overlay(), class_configuration::EMPTY_ASSERTIONS),
-    ] {
-        let run = overlay.run_spinel(assertions);
-        run.assert_passes();
-        assert!(run.stdout.contains("finite class configuration contract passed"));
-    }
+    let run = class_configuration::overlay().run_spinel(class_configuration::ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("finite class configuration contract passed"));
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn an_empty_finite_concern_class_configuration_runs_natively() {
+    let run = class_configuration::empty_overlay().run_spinel(class_configuration::EMPTY_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("finite class configuration contract passed"));
 }
 
 /// The native half of `emit_and_run::dry_initializer_classes_run_lowered`.
@@ -1230,6 +1261,8 @@ mod qualified_loop_constant;
 mod typeid_port;
 #[path = "spinel_toolchain/form_field_empty_value.rs"]
 mod form_field_empty_value;
+#[path = "spinel_toolchain/form_option_presence.rs"]
+mod form_option_presence;
 #[path = "support/form_field_reader_app.rs"]
 mod form_field_reader_app;
 #[path = "spinel_toolchain/form_field_reader.rs"]
@@ -1274,6 +1307,10 @@ mod ivar_yield_helper;
 mod bare_render_app;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/activerecord_import_app.rs"]
+mod activerecord_import_app;
+#[path = "spinel_toolchain/activerecord_import.rs"]
+mod activerecord_import;
 #[path = "support/count_column_app.rs"]
 mod count_column_app;
 #[path = "support/attribute_api_names_app.rs"]
@@ -1286,8 +1323,28 @@ mod has_many_push_answer;
 mod has_many_push_answer_app;
 #[path = "spinel_toolchain/has_many_new_attrs.rs"]
 mod has_many_new_attrs;
+#[path = "support/errors_message_app.rs"]
+mod errors_message_app;
+#[path = "spinel_toolchain/errors_message.rs"]
+mod errors_message;
+#[path = "support/paperclip_app.rs"]
+mod paperclip_app;
+#[path = "spinel_toolchain/paperclip.rs"]
+mod paperclip;
+#[path = "support/aws_s3_app.rs"]
+mod aws_s3_app;
+#[path = "spinel_toolchain/aws_s3.rs"]
+mod aws_s3;
+#[path = "support/paperclip_store_app.rs"]
+mod paperclip_store_app;
+#[path = "spinel_toolchain/paperclip_store.rs"]
+mod paperclip_store;
 #[path = "spinel_toolchain/count_column.rs"]
 mod count_column;
+#[path = "support/optimistic_locking_app.rs"]
+mod optimistic_locking_app;
+#[path = "spinel_toolchain/optimistic_locking.rs"]
+mod optimistic_locking;
 #[path = "spinel_toolchain/attribute_api_attribute_names.rs"]
 mod attribute_api_attribute_names;
 #[path = "support/delegate_block_app.rs"]

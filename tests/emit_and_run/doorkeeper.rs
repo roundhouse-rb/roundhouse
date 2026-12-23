@@ -87,7 +87,9 @@ app = Doorkeeper::Application.create!(name: "probe", redirect_uri: "https://exam
 status, token = call("POST", "/oauth/token", "grant_type=client_credentials&client_id=#{app.uid}&client_secret=#{app.secret}")
 raise "token #{status} #{token}" unless status == 200 && token["token_type"] == "Bearer" && token["expires_in"] == 31556952 && token["scope"] == "read"
 status, info = call("GET", "/oauth/token/info", "", "HTTP_AUTHORIZATION" => "Bearer #{token["access_token"]}")
-raise "info #{status} #{info}" unless status == 200 && info["application"] == { "uid" => app.uid } && info["scope"] == "read" && info["resource_owner_id"].nil?
+# `Doorkeeper::AccessToken#as_json` returns `scope: scopes` (`Doorkeeper::OAuth::Scopes`, an `Enumerable`),
+# which ActiveSupport's `Enumerable#as_json` serializes as an Array on Rails.
+raise "info #{status} #{info}" unless status == 200 && info["application"] == { "uid" => app.uid } && info["scope"] == ["read"] && info["resource_owner_id"].nil?
 status, refused = call("GET", "/oauth/token/info", "", "HTTP_AUTHORIZATION" => "Bearer nope")
 raise "refused #{status} #{refused}" unless status == 401 && refused["error"] == "invalid_token"
 puts "doorkeeper passed"

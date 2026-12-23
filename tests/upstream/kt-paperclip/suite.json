@@ -1,0 +1,35 @@
+{
+  "upstream": "https://github.com/kreeti/kt-paperclip",
+  "tag": "v8.0.0",
+  "commit": "1ab1987e78e223c2c7961f52d9e2ccc07753ed70",
+  "license": "MIT",
+  "runner": "rspec",
+  "jobs": 1,
+  "replaces": [
+    "paperclip",
+    "kt-paperclip"
+  ],
+  "survey": "spec/paperclip/**/*_spec.rb",
+  "files": [
+    "spec/paperclip/attachment_spec.rb",
+    "spec/paperclip/integration_spec.rb",
+    "spec/paperclip/style_spec.rb"
+  ],
+  "extra_files": [
+    "spec/support/assertions.rb",
+    "spec/support/fake_model.rb",
+    "spec/support/fake_rails.rb",
+    "spec/support/mock_url_generator_builder.rb",
+    "spec/support/model_reconstruction.rb",
+    "spec/support/reporting.rb",
+    "spec/support/test_data.rb",
+    "spec/support/matchers/accept.rb",
+    "spec/support/matchers/exist.rb",
+    "spec/support/matchers/have_column.rb",
+    "spec/support/fixtures/12k.png",
+    "spec/support/fixtures/50x50.png",
+    "spec/support/fixtures/5k.png",
+    "spec/support/fixtures/bad.png",
+    "spec/support/fixtures/uppercase.PNG"
+  ]
+}

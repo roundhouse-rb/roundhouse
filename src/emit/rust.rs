@@ -821,6 +821,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             // there is nothing to run, as `ActiveRecord::Base`'s would.
             let validate_call = if has_method("validate") { "self.validate();\n" } else { "" };
             let fill_timestamps_call = if has_method("fill_timestamps") { "self.fill_timestamps(true);\n" } else { "" };
+            let touch_timestamps_call = if has_method("fill_timestamps") { "self.fill_timestamps(false); " } else { "" };
             let destroy_body = format!(
                 "{before}self._adapter_delete();{after}",
                 before = if has_before_destroy { "self.before_destroy(); " } else { "" },
@@ -993,9 +994,9 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                             self.save_after_validation()\n\
                         }}\n\
                         pub fn save_after_validation(&mut self) -> bool {{\n\
-                            if self.id == 0 {{ self.id = self._adapter_insert();{after_create_commit} }}\n\
-                            else if Self::_adapter_exists_by_id_pred(self.id) {{ self._adapter_update();{after_update_commit} }}\n\
-                            else {{ let _ = self._adapter_insert();{after_create_commit} }}\n\
+                            if self.id == 0 {{ {fill_timestamps_call}self.id = self._adapter_insert();{after_create_commit} }}\n\
+                            else if Self::_adapter_exists_by_id_pred(self.id) {{ {touch_timestamps_call}self._adapter_update();{after_update_commit} }}\n\
+                            else {{ {fill_timestamps_call}let _ = self._adapter_insert();{after_create_commit} }}\n\
                             true\n\
                         }}\n\
                         pub fn _insert_row(&mut self) -> bool {{\n\
@@ -1028,6 +1029,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                     after_update_commit = after_update_commit,
                     validate_call = validate_call,
                     fill_timestamps_call = fill_timestamps_call,
+                    touch_timestamps_call = touch_timestamps_call,
                     shim_extras = shim_extras,
                     shim_eq = shim_eq,
                 )

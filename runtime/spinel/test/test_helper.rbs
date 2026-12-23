@@ -77,6 +77,10 @@ module ActiveJob
     def capture_enqueued_jobs: (Array[String] only) { () -> void } -> Array[String]
     def assert_enqueued_jobs: (Integer count, ?only: Array[String]) { () -> void } -> void
     def assert_no_enqueued_jobs: (?only: Array[String]) { () -> void } -> void
+    def clear_enqueued_jobs: () -> nil
+    def enqueued_jobs: () -> Array[Hash[Symbol, untyped]]
+    def performed_jobs: () -> Array[Hash[Symbol, untyped]]
+    def clear_performed_jobs: () -> nil
     def perform_enqueued_jobs: (?only: Array[String]) { () -> void } -> void
     # `args:` is declared and DELIBERATELY unread by the body — the
     # divergence is stated in the .rb beside it. A signature that
@@ -174,6 +178,8 @@ class ActionResponse
 
   def redirect?: () -> bool
   def success?: () -> bool
+  def successful?: () -> bool
+  def ok?: () -> bool
   def unprocessable?: () -> bool
 end
 
@@ -218,6 +224,7 @@ class TestBase
   # to direct `assert <Class> < <Class>` form.)
   def assert_match: (Regexp pattern, String? value, ?String? msg) -> void
   def assert_no_match: (Regexp pattern, String? value, ?String? msg) -> void
+  def refute_match: (Regexp pattern, String? value, ?String? msg) -> void
   def assert_in_delta: (untyped exp, untyped act, ?untyped delta, ?String? msg) -> void
   def refute_in_delta: (untyped exp, untyped act, ?untyped delta, ?String? msg) -> void
   def assert_not_in_delta: (untyped exp, untyped act, ?untyped delta, ?String? msg) -> void
@@ -378,7 +385,7 @@ module RequestDispatch
   def patch: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def put: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def head: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
-  def follow_redirect!: () -> ActionResponse
+  def follow_redirect!: (?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def delete: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def xhr_headers: (Hash[untyped, untyped] headers, bool xhr) -> Hash[untyped, untyped]
 
@@ -391,7 +398,8 @@ module RequestDispatch
     String path,
     Hash[untyped, untyped] params,
     ?Hash[untyped, untyped] headers,
-    ?Symbol? as
+    ?Symbol? as,
+    ?Hash[untyped, untyped] raw_env
   ) -> ActionResponse
 
   def run_controller: (
@@ -406,7 +414,8 @@ module RequestDispatch
     untyped params,
     Hash[untyped, untyped] headers,
     Symbol? as,
-    ?Integer defaults
+    ?Integer defaults,
+    ?Hash[untyped, untyped] raw_env
   ) -> ActionResponse
 
   # Recursive Hash-keys-to-strings. Strictly `(Hash) -> Hash`; non-

@@ -330,6 +330,14 @@ pub const GEM_CATALOG: &[GemClass] = &[
         ],
         instance_methods: &[],
     },
+    // Nokogiri's HTML parser: `Nokogiri::HTML.parse(html)` and
+    // `Nokogiri::HTML.fragment(html)`, the module's own methods (the same as
+    // `HTML5`'s below), the parsed tree unmodeled.
+    GemClass {
+        name: "Nokogiri::HTML",
+        class_methods: &[("parse", GemTy::Untyped), ("fragment", GemTy::Untyped)],
+        instance_methods: &[],
+    },
     // Nokogiri's HTML5 parser (gumbo, vendored by the gem and carried by
     // spinel-nokogiri): `Nokogiri::HTML5.fragment(html)` and the module's
     // Document/DocumentFragment classes. The parsed tree stays unmodeled,
@@ -347,6 +355,29 @@ pub const GEM_CATALOG: &[GemClass] = &[
     GemClass {
         name: "Nokogiri::HTML5::DocumentFragment",
         class_methods: &[("parse", GemTy::Untyped)],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "Nokogiri::HTML::DocumentFragment",
+        class_methods: &[("parse", GemTy::Untyped)],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "Nokogiri::XML::Node",
+        class_methods: &[("new", GemTy::Untyped)],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "Nokogiri::XML::Text",
+        class_methods: &[("new", GemTy::Untyped)],
+        instance_methods: &[],
+    },
+    // marcel — ActiveStorage's MIME type detector (`Marcel::MimeType.for(io, name: ...)`).
+    GemClass {
+        name: "Marcel::MimeType",
+        class_methods: &[
+            ("for", GemTy::Str),
+        ],
         instance_methods: &[],
     },
     // pdf-reader — PDF metadata/text extraction.
@@ -428,6 +459,146 @@ pub const GEM_CATALOG: &[GemClass] = &[
             ("token=", GemTy::Untyped),
             ("enabled?", GemTy::Bool),
         ],
+    },
+    // paper_trail — pure-Ruby runtime/gems/paper_trail package on Ruby, JRuby and Spinel.
+    GemClass {
+        name: "PaperTrail",
+        class_methods: &[
+            ("config", GemTy::Instance("PaperTrail::Config")),
+            ("configuration", GemTy::Instance("PaperTrail::Config")),
+            ("configure", GemTy::Untyped),
+            ("enabled?", GemTy::Bool),
+            ("enabled=", GemTy::Untyped),
+            ("request", GemTy::Instance("PaperTrail::Request")),
+        ],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "PaperTrail::Error",
+        class_methods: &[],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "PaperTrail::Config",
+        class_methods: &[],
+        instance_methods: &[
+            ("enabled", GemTy::Bool),
+            ("enabled=", GemTy::Untyped),
+            ("version_error_behavior", GemTy::Sym),
+            ("version_error_behavior=", GemTy::Untyped),
+            ("has_paper_trail_defaults", GemTy::Untyped),
+            ("has_paper_trail_defaults=", GemTy::Untyped),
+            ("serializer", GemTy::Untyped),
+            ("serializer=", GemTy::Untyped),
+            ("object_changes_adapter", GemTy::Untyped),
+            ("object_changes_adapter=", GemTy::Untyped),
+        ],
+    },
+    GemClass {
+        name: "PaperTrail::Request",
+        class_methods: &[
+            ("whodunnit", GemTy::Untyped),
+            ("whodunnit=", GemTy::Untyped),
+            ("controller_info", GemTy::Untyped),
+            ("controller_info=", GemTy::Untyped),
+            ("enabled?", GemTy::Bool),
+            ("enabled=", GemTy::Untyped),
+            ("disable_model", GemTy::Untyped),
+            ("enable_model", GemTy::Untyped),
+            ("enabled_for_model?", GemTy::Bool),
+            ("with", GemTy::Untyped),
+        ],
+        instance_methods: &[
+            ("whodunnit", GemTy::Untyped),
+            ("whodunnit=", GemTy::Untyped),
+            ("controller_info", GemTy::Untyped),
+            ("controller_info=", GemTy::Untyped),
+            ("enabled?", GemTy::Bool),
+            ("enabled=", GemTy::Untyped),
+            ("disable_model", GemTy::Untyped),
+            ("enable_model", GemTy::Untyped),
+            ("enabled_for_model?", GemTy::Bool),
+            ("with", GemTy::Untyped),
+        ],
+    },
+    GemClass {
+        name: "PaperTrail::ModelConfig",
+        class_methods: &[],
+        instance_methods: &[
+            ("setup", GemTy::Untyped),
+            ("enabled?", GemTy::Bool),
+            ("disable", GemTy::Untyped),
+            ("enable", GemTy::Untyped),
+            ("version_class", GemTy::Untyped),
+        ],
+    },
+    GemClass {
+        name: "PaperTrail::RecordTrail",
+        class_methods: &[],
+        instance_methods: &[
+            ("enabled?", GemTy::Bool),
+            ("save_version?", GemTy::Bool),
+            ("live?", GemTy::Bool),
+            ("originator", GemTy::Untyped),
+            ("previous_version", GemTy::Untyped),
+            ("next_version", GemTy::Untyped),
+        ],
+    },
+    GemClass {
+        name: "PaperTrail::VersionConcern",
+        class_methods: &[],
+        instance_methods: &[
+            ("changeset", GemTy::Untyped),
+            ("item", GemTy::Untyped),
+        ],
+    },
+    // Bundler — Ruby default gem (`Bundler.unbundled_env`).
+    GemClass {
+        name: "Bundler",
+        class_methods: &[
+            ("unbundled_env", GemTy::Untyped),
+            ("with_unbundled_env", GemTy::Untyped),
+            ("original_env", GemTy::Untyped),
+        ],
+        instance_methods: &[],
+    },
+    // Net::BufferedIO — Ruby stdlib `net/protocol`.
+    GemClass {
+        name: "Net::BufferedIO",
+        class_methods: &[],
+        instance_methods: &[
+            ("read", GemTy::Str),
+            ("readline", GemTy::Str),
+            ("write", GemTy::Int),
+            ("close", GemTy::Nil),
+        ],
+    },
+    // Gem::Package::TarReader — Ruby stdlib `rubygems/package`.
+    GemClass {
+        name: "Gem::Package::TarReader",
+        class_methods: &[],
+        instance_methods: &[
+            ("each", GemTy::Untyped),
+            ("close", GemTy::Nil),
+            ("rewind", GemTy::Nil),
+        ],
+    },
+    GemClass {
+        name: "RailsPulse::Remote",
+        class_methods: &[
+            ("enabled?", GemTy::Bool),
+            ("track", GemTy::Untyped),
+        ],
+        instance_methods: &[],
+    },
+    // Puma — Rack server shipped on Ruby/JRuby trees.
+    GemClass {
+        name: "Puma",
+        class_methods: &[
+            ("stats_hash", GemTy::Untyped),
+            ("stats", GemTy::Str),
+        ],
+        instance_methods: &[],
     },
     // sitemap_generator — what the compiled `config/sitemap.rb` (`ingest::sitemap_config`) calls: the
     // `SitemapGenerator::Sitemap` LinkSet's settings and `create`, the yielded LinkSet's `add`, and the Interpreter

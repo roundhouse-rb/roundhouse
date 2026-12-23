@@ -187,7 +187,8 @@ fn resolve_parent(index: &crate::det::HashMap<String, usize>, child: &str, paren
 /// class's source, on its ingested body.
 fn is_tableless_parent(model: &Model) -> bool {
     let includes = model.body.iter().any(|item| {
-        active_model_include(item).is_some_and(|leaf| leaf == "Model" || leaf == "Validations")
+        matches!(item, ModelBodyItem::Unknown { expr, .. }
+            if active_model_includes(expr).any(|leaf| crate::dialect::ACTIVE_MODEL_VALIDATIONS.contains(&leaf)))
     });
     includes && !defines_initialize(model)
 }
@@ -202,7 +203,7 @@ fn inherited_item(item: &ModelBodyItem, own_attributes: &[Symbol]) -> bool {
     match item {
         ModelBodyItem::Validation { .. } | ModelBodyItem::Callback { .. } => true,
         ModelBodyItem::Unknown { expr, .. } => {
-            if active_model_include_expr(expr).is_some() {
+            if active_model_includes(expr).next().is_some() {
                 return true;
             }
             let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return false };
@@ -359,18 +360,13 @@ fn attribute_name(args: &[Expr]) -> Option<Symbol> {
     }
 }
 
-fn active_model_include(item: &ModelBodyItem) -> Option<&str> {
-    let ModelBodyItem::Unknown { expr, .. } = item else { return None };
-    active_model_include_expr(expr)
-}
-
-/// `include ActiveModel::<leaf>`: the leaf.
-fn active_model_include_expr(expr: &Expr) -> Option<&str> {
-    let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return None };
-    if method.as_str() != "include" {
-        return None;
-    }
-    args.iter().find_map(|a| match &*a.node {
+/// `include ActiveModel::<leaf>, …`: each leaf, in the order written.
+fn active_model_includes(expr: &Expr) -> impl Iterator<Item = &str> {
+    let args = match &*expr.node {
+        ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "include" => args.as_slice(),
+        _ => &[],
+    };
+    args.iter().filter_map(|a| match &*a.node {
         ExprNode::Const { path } if path.len() == 2 && path[0].as_str() == "ActiveModel" => Some(path[1].as_str()),
         _ => None,
     })

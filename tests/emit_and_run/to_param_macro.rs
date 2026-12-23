@@ -35,8 +35,7 @@ check("12345678901234567890-x", "-12345678901234567890")
 check("", "")
 check("!!!", "")
 check(nil, "")
-# Rails transliterates first ("-unicode-title"); the runtime's parameterize drops non-ASCII letters.
-check("Ünïcödé Tïtlé", "-n-c-d-t-tl")
+check("Ünïcödé Tïtlé", "-unicode-title")
 # Rails answers nil for an unsaved record; the synthesized default `to_param` answers "" too.
 unsaved = Article.new(title: "David Heinemeier").to_param
 raise "unsaved: #{unsaved.inspect}" unless unsaved == ""

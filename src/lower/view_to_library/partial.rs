@@ -1315,7 +1315,11 @@ pub(super) fn emit_yield(args: &[Expr], ctx: &ViewCtx) -> Expr {
     } else {
         ctx.arg_name.clone()
     };
-    var_ref(Symbol::from(local_name))
+    if super::lazy_layout_body() {
+        view_helpers_call("render_yield", vec![var_ref(Symbol::from(local_name))])
+    } else {
+        var_ref(Symbol::from(local_name))
+    }
 }
 
 /// Build the `Views::<Module>.<partial>(record, …)` call for a named
@@ -1638,6 +1642,49 @@ pub(super) fn emit_layout_block(
         return None;
     }
     let cap = "_layout_body";
+    if super::lazy_layout_body() {
+        let seq_id = ctx.temp_seq.get();
+        ctx.temp_seq.set(seq_id + 1);
+        let cap_var = format!("_layout_body_{seq_id}");
+        let cap_io = format!("_layout_body_io_{seq_id}");
+        let cap_ctx = ViewCtx {
+            accumulator: cap_io.clone(),
+            ..ctx.with_locals(params.iter().map(|p| p.as_str().to_string()))
+        };
+        let mut inner = vec![super::assign_accumulator_string_new(&cap_io)];
+        inner.extend(super::walker::walk_body(body, &cap_ctx));
+        inner.push(var_ref(Symbol::from(cap_io.clone())));
+        let lambda = Expr::new(
+            Span::synthetic(),
+            ExprNode::Lambda {
+                params: Vec::new(),
+                rest_param: None,
+                extra_params: Vec::new(),
+                block_param: None,
+                block_locals: vec![Symbol::from(cap_io)],
+                body: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: inner }),
+                block_style: crate::expr::BlockStyle::Brace,
+            },
+        );
+        let bind_lazy = Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: crate::expr::LValue::Var {
+                    id: crate::ident::VarId(0),
+                    name: Symbol::from(cap_var.clone()),
+                },
+                value: lambda,
+            },
+        );
+        let call = named_partial_call_with_record(
+            layout,
+            None,
+            locals,
+            Some(var_ref(Symbol::from(cap_var))),
+            ctx,
+        )?;
+        return Some(vec![bind_lazy, accumulator_append_call(call, ctx)]);
+    }
     let cap_ctx = ViewCtx {
         accumulator: cap.to_string(),
         ..ctx.with_locals(params.iter().map(|p| p.as_str().to_string()))

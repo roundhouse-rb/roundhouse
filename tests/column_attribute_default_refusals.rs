@@ -125,3 +125,25 @@ fn stamped_temporal_default_is_modelled_on_ruby_and_refused_on_rust() {
     assert!(rust.contains("`attribute :published_at, default:` over a date/time column is lowered for the Ruby-family targets only"), "{rust}");
     let _ = fs::remove_dir_all(&src);
 }
+
+/// An array column's type is its element's, which its default is not cast to.
+#[test]
+fn an_array_columns_default_is_not_cast_to_its_element() {
+    let src = scratch::dir("roundhouse-column-default-array-src");
+    let out = scratch::dir("roundhouse-column-default-array-out");
+    write(&src, "Gemfile", "source \"https://rubygems.org\"\ngem \"rails\"\n");
+    write(&src, "db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"posts\", force: :cascade do |t|\n    t.integer \"tag_ids\", array: true\n    t.integer \"score\"\n  end\nend\n");
+    write(&src, "app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n");
+    write(&src, "app/models/post.rb", "class Post < ApplicationRecord\n  attribute :tag_ids, default: -> { [1] }\n  attribute :score, default: -> { 1 + 1 }\nend\n");
+    let run = Command::new(env!("CARGO_BIN_EXE_roundhouse"))
+        .args(["--target", "ruby", "--allow-unsupported", "-o"])
+        .arg(&out)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let post = fs::read_to_string(out.join("app/models/post.rb")).unwrap();
+    assert!(post.contains("__rh_attr_default_score") && !post.contains("__rh_attr_default_tag_ids"), "{post}");
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&out);
+}

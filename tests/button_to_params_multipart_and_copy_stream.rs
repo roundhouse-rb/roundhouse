@@ -362,7 +362,7 @@ puts "OK"
     let view_src = std::fs::read_to_string(run.emitted.join("app/views/edges/show.rb"))
         .expect("emitted edges view file");
     assert!(
-        !view_src.contains(".present?"),
+        !view_src.replace("ActiveSupport.present?(", "").contains(".present?"),
         "dynamic multipart predicate must rewrite .present? for Spinel:\n{view_src}"
     );
 }

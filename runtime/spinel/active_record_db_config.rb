@@ -134,6 +134,10 @@ module ActiveRecord
       end
     end
 
+    # One object, as Rails' pool is: it holds no state, and an app may ask for it once per row
+    # of a page (Campfire's fragment cache asks whether a transaction is open).
+    DB_POOL = DbPool.new
+
     class SQLite3Adapter
       def self.resolve_path(database, root: nil)
         text = database.to_s
@@ -206,7 +210,7 @@ module ActiveRecord
 
     def self.connection_pool
       raise NotImplementedError, "connection_pool is not carried in an app that routes by role and shard" if Db.connection_slot(false) >= 0
-      ActiveRecord::ConnectionAdapters::DbPool.new
+      ActiveRecord::ConnectionAdapters::DB_POOL
     end
 
     # `name.constantize.instantiate(attributes)` (`lower::record_snapshot`):

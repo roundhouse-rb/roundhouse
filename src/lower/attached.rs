@@ -1241,6 +1241,104 @@ fn push_reader(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol) {
                 target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: fresh.clone() },
                 value: construct,
             }),
+            {
+                let pending_ivar = Symbol::from(format!("{}_pending", attr.as_str()));
+                let pending_local = Symbol::from("pending");
+                syn(ExprNode::Seq {
+                    exprs: vec![
+                        syn(ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: pending_local.clone() },
+                            value: syn(ExprNode::Ivar { name: pending_ivar.clone() }),
+                        }),
+                        syn(ExprNode::If {
+                            cond: syn(ExprNode::Send {
+                                recv: Some(syn(ExprNode::Send {
+                                    recv: Some(var(&pending_local)),
+                                    method: Symbol::from("nil?"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                })),
+                                method: Symbol::from("!"),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            }),
+                            then_branch: syn(ExprNode::Seq {
+                                exprs: vec![
+                                    syn(ExprNode::Send {
+                                        recv: Some(var(&fresh)),
+                                        method: Symbol::from("stage_blob"),
+                                        args: vec![var(&pending_local)],
+                                        block: None,
+                                        parenthesized: true,
+                                    }),
+                                    syn(ExprNode::Assign {
+                                        target: crate::expr::LValue::Ivar { name: pending_ivar },
+                                        value: syn(ExprNode::Lit { value: Literal::Nil }),
+                                    }),
+                                ],
+                            }),
+                            else_branch: {
+                                let carried = Symbol::from("carried");
+                                syn(ExprNode::If {
+                                    cond: syn(ExprNode::Send {
+                                        recv: Some(syn(ExprNode::Send {
+                                            recv: Some(var(&cached)),
+                                            method: Symbol::from("nil?"),
+                                            args: vec![],
+                                            block: None,
+                                            parenthesized: false,
+                                        })),
+                                        method: Symbol::from("!"),
+                                        args: vec![],
+                                        block: None,
+                                        parenthesized: false,
+                                    }),
+                                    then_branch: syn(ExprNode::Seq {
+                                        exprs: vec![
+                                            syn(ExprNode::Assign {
+                                                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: carried.clone() },
+                                                value: syn(ExprNode::Send {
+                                                    recv: Some(var(&cached)),
+                                                    method: Symbol::from("take_staged"),
+                                                    args: vec![],
+                                                    block: None,
+                                                    parenthesized: false,
+                                                }),
+                                            }),
+                                            syn(ExprNode::If {
+                                                cond: syn(ExprNode::Send {
+                                                    recv: Some(syn(ExprNode::Send {
+                                                        recv: Some(var(&carried)),
+                                                        method: Symbol::from("nil?"),
+                                                        args: vec![],
+                                                        block: None,
+                                                        parenthesized: false,
+                                                    })),
+                                                    method: Symbol::from("!"),
+                                                    args: vec![],
+                                                    block: None,
+                                                    parenthesized: false,
+                                                }),
+                                                then_branch: syn(ExprNode::Send {
+                                                    recv: Some(var(&fresh)),
+                                                    method: Symbol::from("stage_blob"),
+                                                    args: vec![var(&carried)],
+                                                    block: None,
+                                                    parenthesized: true,
+                                                }),
+                                                else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+                                            }),
+                                        ],
+                                    }),
+                                    else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+                                })
+                            },
+                        }),
+                    ],
+                })
+            },
             syn(ExprNode::Assign {
                 target: crate::expr::LValue::Ivar { name: cache.clone() },
                 value: var(&fresh),

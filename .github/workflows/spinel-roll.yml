@@ -1,0 +1,94 @@
+name: Spinel roll
+
+# Not master's head in every run: a red check was then what Spinel merged that hour as often as the change under test.
+# Not a pin moved by hand alone: it would fall behind master, and each move would cross more merges.
+
+on:
+  schedule:
+    # Not Full validation's minute (17): both start a Spinel build and the toolchain shards.
+    - cron: '47 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: 'matz/spinel commit to try (default: the head of master)'
+        type: string
+        default: ''
+  # Not left to the next schedule: a change to the roll itself would first run on main.
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/spinel-roll.yml'
+      - 'scripts/ci-spinel-roll*'
+
+permissions:
+  contents: read
+
+# Not cancelled by the next one: a roll that started is two hours of compiles, and the next reads the pin it leaves.
+concurrency:
+  group: spinel-roll-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  candidate:
+    if: github.event_name != 'schedule' || github.repository == 'roundhouse-rb/roundhouse'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      baseline: ${{ steps.revisions.outputs.baseline }}
+      candidate: ${{ steps.revisions.outputs.candidate }}
+      roll: ${{ steps.revisions.outputs.roll }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Name the pinned revision and the candidate
+        id: revisions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.revision }}
+        run: |
+          baseline=$(cat .github/spinel-revision)
+          candidate=${REQUESTED:-$(gh api repos/matz/spinel/commits/master --jq .sha)}
+          [[ "$baseline" =~ ^[0-9a-f]{40}$ && "$candidate" =~ ^[0-9a-f]{40}$ ]]
+          roll=true
+          [ "$candidate" != "$baseline" ] || roll=false
+          { echo "baseline=$baseline"; echo "candidate=$candidate"; echo "roll=$roll"; } >> "$GITHUB_OUTPUT"
+          # shellcheck disable=SC2016
+          printf 'Pinned `%s`, candidate `%s` ([changes](https://github.com/matz/spinel/compare/%s...%s)).\n' \
+            "$baseline" "$candidate" "$baseline" "$candidate" >> "$GITHUB_STEP_SUMMARY"
+
+  validation:
+    needs: candidate
+    if: needs.candidate.outputs.roll == 'true'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      spinel_revision: ${{ needs.candidate.outputs.candidate }}
+      spinel_baseline: ${{ needs.candidate.outputs.baseline }}
+
+  advance:
+    needs: [candidate, validation]
+    if: ${{ !cancelled() && needs.candidate.outputs.roll == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        # Not required: a run that ended before its verdict is reported as blocked below.
+        continue-on-error: true
+        with:
+          name: spinel-roll-verdict
+          path: spinel-roll-verdict
+      - name: Move the pin, or say what holds it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ADVANCE: ${{ needs.validation.outputs.spinel-roll-advance }}
+          BASELINE: ${{ needs.candidate.outputs.baseline }}
+          CANDIDATE: ${{ needs.candidate.outputs.candidate }}
+          # Not from a branch or a fork: there the roll is a dry run.
+          WRITE: ${{ github.repository == 'roundhouse-rb/roundhouse' && github.ref == 'refs/heads/main' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: scripts/ci-spinel-roll-advance.sh

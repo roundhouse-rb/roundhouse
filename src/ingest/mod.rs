@@ -31,6 +31,7 @@ pub(crate) mod gem_package_settings;
 mod graphql_ruby;
 mod guarded_include;
 mod lock_versions;
+pub(crate) mod paperclip;
 mod ruby_conditions;
 pub(crate) mod validates_with;
 pub(crate) mod enumerable_many;

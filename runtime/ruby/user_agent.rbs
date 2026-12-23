@@ -21,6 +21,7 @@ class UserAgent
 
   @tokens: Array[UserAgentToken]
   @kind: String
+  @gecko_browser: String
 
   def initialize: (Array[UserAgentToken] tokens, String kind) -> void
   def self.parse: (String? string) -> UserAgent
@@ -34,6 +35,7 @@ class UserAgent
   def application: () -> UserAgentToken?
   def browser: () -> String
   def gecko_browser: () -> String
+  def self.gecko_name: (Array[UserAgentToken] tokens) -> String
   def version: () -> String
   def webkit_version: () -> String
   def webkit_build: () -> String

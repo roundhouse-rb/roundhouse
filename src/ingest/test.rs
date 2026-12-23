@@ -1647,6 +1647,28 @@ fn class_body_statement(
     // emit can hoist them to file scope as `const NAME =
     // <value>`, which matches Ruby's lexical constant
     // resolution for bare references inside test methods.
+    // A block-bodied `X = Struct.new(…) do def … end end` or
+    // `X = Data.define(…) do def … end end` lifts into `inner_classes` under
+    // a unique hoisted top-level name and binds `X = <Hoisted>` inside the
+    // test class so both bare `X` and `TestClass::X` resolve without colliding
+    // with app models.
+    if let Some(cw) = stmt.as_constant_write_node()
+        && let Ok(raw_name) = std::str::from_utf8(cw.name().as_slice())
+    {
+        let const_name = Symbol::from(raw_name);
+        let hoisted = unique_module_name(hoisted_module_name(name, &const_name), &acc.inner_classes);
+        if let Some(classes) = super::library_class::test_value_class_of(stmt, &hoisted, file) {
+            acc.inner_classes.extend(classes);
+            acc.constants.push((
+                const_name,
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Const { path: vec![hoisted.0] },
+                ),
+            ));
+            return Ok(true);
+        }
+    }
     if let Some(cw) = stmt.as_constant_write_node() {
         let const_name = std::str::from_utf8(cw.name().as_slice())
             .ok()

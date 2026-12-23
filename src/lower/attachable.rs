@@ -271,12 +271,58 @@ pub struct AttachablePartial {
 /// Every class in the app that names an attachment partial by literal —
 /// `to_attachable_partial_path` first, `to_partial_path` otherwise, the
 /// order Rails' `render_action_text_attachment` resolves them in.
-/// Models come through the include chain (`attachable_partials`);
-/// library classes are read directly. Deterministic: models in app
-/// order, then library classes in app order.
+/// Models the sgid names come through the include chain
+/// (`attachable_partials`); classes named by content type are read
+/// directly. Deterministic: models in app order, then library classes.
 pub fn attachable_partial_bindings(app: &App) -> Vec<AttachablePartial> {
+    // A class the node names by content type has no table: a file's own
+    // `include ActiveModel::Model` class is a tableless model, any other a
+    // library class.
+    let mut by_content_type: Vec<AttachablePartial> = Vec::new();
+    let tableless = app.models.iter().filter(|m| tableless_root(app, m)).map(|m| (&m.name, m.methods().collect::<Vec<_>>(), model_constants(m)));
+    let library = app
+        .library_classes
+        .iter()
+        .filter(|lc| !lc.is_module)
+        .map(|lc| (&lc.name, lc.methods.iter().collect::<Vec<_>>(), lc.constants.clone()));
+    for (class, methods, constants) in tableless.chain(library) {
+        if by_content_type.iter().any(|b| b.class == *class) {
+            continue;
+        }
+        let partial = methods
+            .iter()
+            .find_map(|m| partial_path_literal(m))
+            .or_else(|| methods.iter().find_map(|m| literal_of(m, "to_partial_path")));
+        let Some(partial) = partial else { continue };
+        let content_type = methods
+            .iter()
+            .find_map(|m| literal_or_constant_of(m, "attachable_content_type", &constants, Some(class)));
+        // Only a class the framework could hand a node to: one the
+        // sgid names (a model, handled below) or one that builds
+        // itself from the node by content type. A class with
+        // a `to_partial_path` and neither is some other partial owner.
+        if content_type.is_none() {
+            continue;
+        }
+        let has_from_node =
+            methods.iter().any(|m| m.name.as_str() == "from_node" && m.receiver == MethodReceiver::Class);
+        if !has_from_node {
+            continue;
+        }
+        by_content_type.push(AttachablePartial {
+            local: element_of(class),
+            class: class.clone(),
+            partial,
+            content_type,
+            plain_text: methods.iter().any(|m| plain_text_representation(m).is_some()),
+        });
+    }
     let mut out = Vec::new();
     for (class, partial) in attachable_partials(app) {
+        // It builds itself from the node, which has no sgid to find it by.
+        if by_content_type.iter().any(|b| b.class == class) {
+            continue;
+        }
         let plain_text = app
             .models
             .iter()
@@ -290,43 +336,37 @@ pub fn attachable_partial_bindings(app: &App) -> Vec<AttachablePartial> {
             plain_text,
         });
     }
-    for lc in &app.library_classes {
-        if lc.is_module || out.iter().any(|b| b.class == lc.name) {
-            continue;
-        }
-        let partial = lc
-            .methods
-            .iter()
-            .find_map(partial_path_literal)
-            .or_else(|| lc.methods.iter().find_map(|m| literal_of(m, "to_partial_path")));
-        let Some(partial) = partial else { continue };
-        let content_type = lc
-            .methods
-            .iter()
-            .find_map(|m| literal_or_constant_of(m, "attachable_content_type", &lc.constants, Some(&lc.name)));
-        // Only a class the framework could hand a node to: one the
-        // sgid names (a model, handled above) or one that builds
-        // itself from the node by content type. A library class with
-        // a `to_partial_path` and neither is some other partial owner.
-        if content_type.is_none() {
-            continue;
-        }
-        let has_from_node = lc
-            .methods
-            .iter()
-            .any(|m| m.name.as_str() == "from_node" && m.receiver == MethodReceiver::Class);
-        if !has_from_node {
-            continue;
-        }
-        out.push(AttachablePartial {
-            local: element_of(&lc.name),
-            class: lc.name.clone(),
-            partial,
-            content_type,
-            plain_text: lc.methods.iter().any(|m| plain_text_representation(m).is_some()),
-        });
-    }
+    out.extend(by_content_type);
     out
+}
+
+/// Is the model a tableless one: with no superclass, or below a chain of app models that ends in one (a form's
+/// subclass)? An ActiveRecord model's chain ends in `ApplicationRecord`, which `ActiveRecord::Base` follows.
+fn tableless_root(app: &App, model: &Model) -> bool {
+    let mut current = model;
+    for _ in 0..32 {
+        let Some(parent) = &current.parent else { return true };
+        match app.models.iter().find(|m| m.name == *parent) {
+            Some(next) => current = next,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// The constants a model's body assigns, as a library class's `constants`.
+fn model_constants(model: &Model) -> Vec<(Symbol, Expr)> {
+    model
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                ExprNode::Assign { target: crate::expr::LValue::Const { path }, value } => Some((path.last()?.clone(), value.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 /// `model_name.element` for a class: the last segment, snake cased —

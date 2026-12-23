@@ -414,6 +414,15 @@ class RouterTest < Minitest::Test
     assert_equal false, ActionDispatch::Router.segment_pattern_match(pattern, "ab")
   end
 
+  # A raw regexp where a compiled program belongs never came back.
+  def test_segment_pattern_that_is_not_a_program_matches_nothing
+    assert_equal false, ActionDispatch::Router.segment_pattern_match("[a-z]+", "abc")
+    assert_equal false, ActionDispatch::Router.segment_pattern_match("A[a-z]+", "abc")
+    assert_equal false, ActionDispatch::Router.segment_pattern_match("L100-9.abc", "abc")
+    assert_equal "", ActionDispatch::Router.segment_pattern_for("[a-z]+", "token")
+    assert_equal "", ActionDispatch::Router.segment_pattern_for("5.other[a-z]+", "token")
+  end
+
   # `(?:a|ab)c` — different-length branches, tried as whole matches.
   def test_segment_pattern_different_length_alternatives
     pattern = "A8.L1002.ac9.L1003.abc"

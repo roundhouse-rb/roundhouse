@@ -18,6 +18,14 @@ use crate::ident::{ClassId, Symbol, TableRef};
 use crate::span::Span;
 use crate::ty::{FnTy, Row, Ty};
 
+/// The `ActiveModel` modules that bring `valid?`/`errors`: a class with no
+/// superclass that includes one is a tableless model. (`Model` is `API` and
+/// attribute readers by name, and `API` includes `Validations`.)
+pub(crate) const ACTIVE_MODEL_VALIDATIONS: &[&str] = &["Validations", "Model", "API"];
+
+/// Those that bring the attribute-hash constructor too.
+pub(crate) const ACTIVE_MODEL_CONSTRUCTOR: &[&str] = &["Model", "API"];
+
 /// A source comment preserved through the pipeline. We inline comments
 /// on the owning IR node (`leading_comments` / `trailing_comment` fields)
 /// rather than keep a side-table keyed by node identity the way ruby2js
@@ -136,6 +144,10 @@ pub struct Model {
     /// attributes). Stamped by `lower::record_clone` after analysis; the Ruby-family model lowering reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shares_attributes_with_clones: bool,
+    /// activerecord-import's `import` is called on this model (or on one of its STI relatives). Stamped by
+    /// `lower::activerecord_import` after analysis; the Ruby-family model lowering reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported_by_gem: bool,
     /// Rails runs this model's transaction callbacks in reverse declared order: the app's `config.load_defaults` is
     /// before 7.1, or it sets `active_record.run_after_transaction_callbacks_in_order_defined = false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -482,6 +494,15 @@ impl ModelBodyItem {
     }
 }
 
+/// What `belongs_to :x, counter_cache: …` updates on the parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CounterCache {
+    /// `counter_cache: true` — updates `<table_name>_count` on the parent.
+    Default,
+    /// `counter_cache: :custom_count` — updates the named counter column.
+    Column(Symbol),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Association {
@@ -524,6 +545,11 @@ pub enum Association {
         /// ([[feedback_self_describing_ir]]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         touch: Option<Touch>,
+        /// `belongs_to :board, counter_cache: true` / `:custom_count` — Rails
+        /// increments the parent's counter column on create, decrements on
+        /// destroy, and moves the count on foreign-key update.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counter_cache: Option<CounterCache>,
         /// `belongs_to`/`delegated_type` `foreign_type:` — column that
         /// stores the associated class name. `None` means `<name>_type`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -857,6 +883,11 @@ pub enum ValidationRule {
         gte: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lte: Option<f64>,
+        /// `equal_to:` / `other_than:`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eq: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        other_than: Option<f64>,
         /// `allow_nil:` / `allow_blank:`, from the validator's own hash
         /// or the call (the hash wins). `None` is unset: Rails then
         /// validates a nil or blank value like any other.
@@ -1400,6 +1431,16 @@ impl LibraryClass {
         }
     }
 
+    /// The subclass a generated base serves: `X` for the base of a
+    /// `class X < Struct.new(…)` or `class X < Data.define(…)`.
+    pub(crate) fn generated_base_owner(&self) -> Option<&Symbol> {
+        match &self.origin {
+            Some(LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner),
+            Some(LibraryClassOrigin::DataDefine { superclass_of, .. }) => superclass_of.as_ref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn data_class_constant(&self, index: usize) -> bool {
         matches!(&self.origin, Some(LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) if index >= *start)
     }
@@ -1549,6 +1590,10 @@ pub enum LibraryClassOrigin {
         span: Span,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class_constant_start: Option<usize>,
+        /// The full path of `X` when this is the generated base of a
+        /// `class X < Data.define(:a, :b)`, as `StructSuperclass`'s `owner`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        superclass_of: Option<Symbol>,
     },
     /// The `Oj` stand-in an app under `Oj.mimic_JSON` reaches (`ingest::oj`).
     Oj,
@@ -2027,10 +2072,10 @@ pub struct Filter {
     /// Lambda/proc-form `unless:` guard body, negated at the call site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unless_cond_expr: Option<Expr>,
-    /// An `if:`/`unless:` whose value ingest could not read (an Array, a
-    /// callable object): the filter may not run, but no predicate is
-    /// carried, so the dispatch chain still calls it unguarded. Analysis
-    /// that relies on a filter running treats it as guarded.
+    /// An `if:`/`unless:` whose value ingest could not read (a constant, a
+    /// callable object): an ingest gap, and under survey the dispatch
+    /// chain still calls the filter unguarded. Analysis that relies on a
+    /// filter running treats it as guarded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread_guard: bool,
     /// An options container ingest could not decode completely. It may
@@ -2332,6 +2377,13 @@ pub const FORMAT_REQUIREMENT: &str = "(.:format)";
 /// accepted. Not a regex source; the route lowering knows it by name.
 pub const FORMAT_NONE: &str = "";
 
+/// Internal constraint key tracking whether an explicit `format:` option
+/// disabled (`"true"`) or re-enabled (`"false"`) the `(.:format)` extension
+/// segment, kept separate from `FORMAT_REQUIREMENT` (`constraints: { format:
+/// /.../ }`) so a child regex constraint cannot override an enclosing
+/// `format: false`.
+pub const FORMAT_DISABLED: &str = "(.:format:disabled)";
+
 // Schema-v1 scope defaults were strings before their source spans were kept.
 fn deserialize_scope_defaults<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -2398,6 +2450,8 @@ pub enum RouteSpec {
         target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         as_name: Option<Symbol>,
+        #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+        constraints: IndexMap<Symbol, String>,
     },
     /// `resources :name [, only: [...]] [, except: [...]] [do ... end]`.
     /// `only` and `except` are empty-on-default (an empty `only` means

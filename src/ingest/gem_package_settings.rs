@@ -51,10 +51,21 @@ fn literal(node: &Node<'_>) -> bool {
     if let Some(array) = node.as_array_node() {
         return array.elements().iter().all(|e| literal(&e));
     }
+    if let Some(hash) = node.as_hash_node() {
+        return hash.elements().iter().all(|e| {
+            e.as_assoc_node().is_some_and(|a| literal(&a.key()) && literal(&a.value()))
+        });
+    }
+    if let Some(hash) = node.as_keyword_hash_node() {
+        return hash.elements().iter().all(|e| {
+            e.as_assoc_node().is_some_and(|a| literal(&a.key()) && literal(&a.value()))
+        });
+    }
     node.as_string_node().is_some()
         || node.as_symbol_node().is_some()
         || node.as_true_node().is_some()
         || node.as_false_node().is_some()
+        || node.as_nil_node().is_some()
         || node.as_integer_node().is_some()
         || node.as_float_node().is_some()
 }

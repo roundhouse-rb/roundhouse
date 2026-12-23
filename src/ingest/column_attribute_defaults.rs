@@ -52,30 +52,195 @@ pub(crate) fn column_default(
     }
     let (name, ty, options) = match markers::attribute_api_decl(args) {
         Some(decl) => (decl.name.clone(), decl.ty.cloned(), decl.options?),
-        // Not refused for a String default with no type, as a virtual attribute is: the column's type casts it.
+        // Not refused for a String default with no type or a constant/expression
+        // default: the column's type casts it and `readable` validates it below.
         None => match args.as_slice() {
             [name, options] => match &*name.node {
                 ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => (value.clone(), None, options),
                 _ => return None,
             },
+            [name, ty, options] => match (&*name.node, &*ty.node) {
+                (
+                    ExprNode::Lit { value: crate::expr::Literal::Sym { value: name } },
+                    ExprNode::Lit { value: crate::expr::Literal::Sym { value: ty } },
+                ) => (name.clone(), Some(ty.clone()), options),
+                _ => return None,
+            },
             _ => return None,
         },
     };
+    let setter = format!("{}=", name.as_str());
+    if body.iter().any(|item| {
+        matches!(item, ModelBodyItem::Method { method, .. }
+            if method.name.as_str() == setter && method.receiver == crate::dialect::MethodReceiver::Instance)
+    }) {
+        return None;
+    }
     let column = table.columns.iter().find(|c| c.name == name)?;
     // A temporal column only where the caller formats the default (the model's own constructor,
     // `temporal_ok`): the STI subclass path stores it raw, where it would reach the column unformatted.
+    // JSON/JSONB columns store serialized text in the raw slot, so leave array/hash defaults unclaimed
+    // rather than writing unserialized Ruby collections directly.
     let temporal = matches!(column.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time);
-    if (temporal && !temporal_ok) || enums.contains_key(&name) || ty.is_some_and(|ty| !markers::attribute_matches_column(ty.as_str(), column)) {
+    let json = matches!(column.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb);
+    if json || (temporal && !temporal_ok) || enums.contains_key(&name) || ty.is_some_and(|ty| !markers::attribute_matches_column(ty.as_str(), column)) {
         return None;
     }
-    let default = markers::attribute_api_default(options)??;
-    // Not a literal of another type (`"12"` over an integer column): the subclass path writes it uncast.
-    if let ExprNode::Lit { value } = &*default.node
+    let default = column_default_option(options)??;
+    // Not a literal (or local constant bound to a literal) of another type (`"12"` over an integer
+    // column): the subclass path writes it uncast.
+    let literal_check = match &*default.node {
+        ExprNode::Lit { value } => Some(value),
+        ExprNode::Const { path } if path.len() == 1 => local_const_literal(body, &path[0]),
+        _ => None,
+    };
+    if let Some(value) = literal_check
         && !literal_fits(value, &column.col_type)
     {
         return None;
     }
-    readable(&default, class_methods).then_some((name, default))
+    if !readable(&default, class_methods) {
+        return None;
+    }
+    let default = if literal_check.is_some() {
+        default
+    } else {
+        cast_nonliteral_default(default, column)
+    };
+    Some((name, default))
+}
+
+/// Cast a non-literal column default (constant or computed expression) to the
+/// column's runtime type so values like `DEFAULT_WIP = "12"` over an integer
+/// column arrive with the column's type rather than raw uncast values.
+fn cast_nonliteral_default(mut default: Expr, column: &crate::schema::Column) -> Expr {
+    use crate::expr::Literal;
+    use crate::schema::ColumnType;
+    use crate::ty::Ty;
+
+    // Not by the element's type: `[1].to_i` is no method, and `to_s` would write the list's text.
+    if column.array {
+        return default;
+    }
+    let (base_ty, method): (Ty, Option<&str>) = match column.col_type {
+        ColumnType::Integer | ColumnType::BigInt => (Ty::Int, Some("to_i")),
+        ColumnType::Float => (Ty::Float, Some("to_f")),
+        ColumnType::String { .. } | ColumnType::Text | ColumnType::Uuid => (Ty::Str, Some("to_s")),
+        ColumnType::Boolean => (Ty::Bool, None),
+        _ => return default,
+    };
+    let target_ty = if column.nullable {
+        Ty::Union { variants: vec![base_ty.clone(), Ty::Nil].into() }
+    } else {
+        base_ty.clone()
+    };
+    let span = default.span;
+    let temp = Symbol::from(format!("__rh_attr_default_{}", column.name.as_str()));
+    default.ty = Some(Ty::Untyped);
+    let read = || Expr {
+        ty: Some(Ty::Untyped),
+        ..Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: temp.clone() })
+    };
+    let coerced = match method {
+        Some(m) => {
+            let cast_call = Expr {
+                ty: Some(base_ty),
+                ..Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(read()),
+                        method: Symbol::from(m),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                )
+            };
+            if column.nullable {
+                let is_nil = Expr {
+                    ty: Some(Ty::Bool),
+                    ..Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(read()),
+                            method: Symbol::from("nil?"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )
+                };
+                Expr {
+                    ty: Some(target_ty.clone()),
+                    ..Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond: is_nil,
+                            then_branch: Expr { ty: Some(Ty::Nil), ..Expr::new(span, ExprNode::Lit { value: Literal::Nil }) },
+                            else_branch: cast_call,
+                        },
+                    )
+                }
+            } else {
+                cast_call
+            }
+        }
+        None => Expr {
+            ty: Some(target_ty.clone()),
+            ..Expr::new(span, ExprNode::Cast { value: read(), target_ty: target_ty.clone() })
+        },
+    };
+    Expr {
+        ty: Some(target_ty),
+        ..Expr::new(span, ExprNode::Let { id: crate::ident::VarId(0), name: temp, value: default, body: coerced })
+    }
+}
+
+/// Extract the `default:` expression from an `attribute` options Hash for a
+/// schema-backed column. Extends `markers::attribute_api_default` (literals and
+/// zero-arg lambdas) to also accept constant references such as
+/// `default: DEFAULT_WIP`, avoiding arbitrary expressions whose evaluation time
+/// differs between class load and record instantiation.
+fn column_default_option(options: &Expr) -> Option<Option<Expr>> {
+    if let Some(found) = markers::attribute_api_default(options) {
+        return Some(found);
+    }
+    let ExprNode::Hash { entries, .. } = &*options.node else { return None };
+    let entries: Vec<&(Expr, Expr)> = entries
+        .iter()
+        .filter(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == markers::PARENT_ACCESSORS))
+        .collect();
+    let [(key, value)] = entries.as_slice() else { return None };
+    if !matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "default") {
+        return None;
+    }
+    Some(Some(value.clone()))
+}
+
+/// If `name` is assigned a literal (optionally `.freeze`) directly in the model
+/// body, return that literal so `literal_fits` can validate constant defaults.
+fn local_const_literal<'a>(body: &'a [ModelBodyItem], name: &Symbol) -> Option<&'a crate::expr::Literal> {
+    body.iter().rev().find_map(|item| {
+        let ModelBodyItem::Unknown { expr, .. } = item else { return None };
+        let ExprNode::Assign { target: crate::expr::LValue::Const { path }, value } = &*expr.node else {
+            return None;
+        };
+        if path.len() != 1 || &path[0] != name {
+            return None;
+        }
+        let inner = match &*value.node {
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "freeze" && args.is_empty() =>
+            {
+                r
+            }
+            _ => value,
+        };
+        match &*inner.node {
+            ExprNode::Lit { value: lit } => Some(lit),
+            _ => None,
+        }
+    })
 }
 
 /// Whether a literal default is already a value of the column's type.

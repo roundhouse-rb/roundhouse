@@ -7,8 +7,13 @@ impl EnumConstants {
     pub(in crate::ingest) fn finish(&mut self) {
         super::super::ConstTaint::close_aliases(
             &mut self.foreign_taint,
-            &self.boot_aliases,
-            &self.boot_derived,
+            &self.taint_aliases,
+            &self.taint_derived,
+        );
+        super::super::ConstTaint::close_aliases(
+            &mut self.foreign_key_taint,
+            &self.taint_aliases,
+            &self.taint_derived,
         );
         // Propagate directed dependencies into `foreign_rebinding_taint`:
         // a constant derived from a mutated/tainted source (e.g. an

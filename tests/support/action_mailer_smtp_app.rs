@@ -16,6 +16,8 @@ pub fn app() -> emit_and_run::Overlay {
             "  # config.action_mailer.smtp_settings = {",
             "  config.action_mailer.delivery_method = :smtp\n  config.action_mailer.smtp_settings = { address: \"127.0.0.1\", port: Integer(ENV.fetch(\"SMTP_SINK_PORT\")), domain: \"blog.example\" }\n  # config.action_mailer.smtp_settings = {",
         )
+        // Not left out: `initializer_app` writes this file, and in one shared build its settings would send for this app too.
+        .write("config/initializers/email.rb", "# frozen_string_literal: true\n")
 }
 
 /// The same app with lobsters' shape of SMTP setup: an initializer assigning `ActionMailer::Base.smtp_settings` under

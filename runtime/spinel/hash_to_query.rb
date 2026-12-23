@@ -37,6 +37,36 @@ module ActionView
       pairs.join("&")
     end
 
+    def self.to_route_query(params)
+      pairs = []
+      params.each do |key, value|
+        next if value.nil?
+        pair = to_query_value(key.to_s, value)
+        pairs << pair unless pair.empty?
+      end
+      pairs = pairs.sort
+      pairs.join("&")
+    end
+
+    # Rails route-helper query+fragment suffix (`?a=1#anchor`): lifts `:anchor` /
+    # `"anchor"` out of query parameters, omits top-level `nil` entries, and
+    # appends `#<fragment>` after `?query`.
+    def self.route_query_suffix(params)
+      return "" unless params.is_a?(Hash) && !params.empty?
+      anchor = ""
+      rest = {}
+      params.each do |k, v|
+        if k == :anchor || k == "anchor"
+          anchor = v.nil? ? "" : v.to_s
+        elsif !v.nil?
+          rest[k] = v
+        end
+      end
+      query = to_query_pairs(rest, "")
+      out = query.empty? ? "" : "?#{query}"
+      anchor.empty? ? out : "#{out}##{escape_segment(anchor)}"
+    end
+
     def self.to_query_value(name, value)
       case value
       when Hash

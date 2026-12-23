@@ -30,9 +30,75 @@
 # `dom_id` alone: `dom_class` and `RecordIdentifier::JOIN` are the
 # module's other exports and no ingested app has named either.
 module ActionView
+  module ViewHelpers
+    # CRuby extension for non-ActiveRecord `ActiveModel::Model` form objects
+    # and class arguments passed to `dom_id` / `dom_class` (or `lexxy_editor`
+    # input ids): ActiveRecord models synthesize `dom_prefix` and
+    # `dom_record_key`, while plain Ruby form objects expose `model_name`,
+    # `persisted?`, and `to_key`.
+    def self.rh_dom_prefix(record)
+      return record.dom_prefix() if record.respond_to?(:dom_prefix)
+      klass = record.is_a?(Class) ? record : record.class
+      if klass.respond_to?(:model_name)
+        mn = klass.model_name
+        return mn.param_key.to_s if mn.respond_to?(:param_key)
+      end
+      name = klass.name.to_s
+      if defined?(ActiveSupport::Inflector)
+        ActiveSupport::Inflector.underscore(name).tr("/", "_")
+      else
+        name.gsub("::", "_")
+          .gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2')
+          .gsub(/([a-z\d])([A-Z])/, '\1_\2')
+          .tr("-", "_")
+          .downcase
+      end
+    end
+
+    def self.rh_dom_record_key(record)
+      return record.dom_record_key() if record.respond_to?(:dom_record_key)
+      if record.respond_to?(:to_key)
+        key = record.to_key
+        return Array(key).join("_") unless key.nil?
+      end
+      return record.id.to_s if record.respond_to?(:id) && !record.id.nil?
+      nil
+    end
+
+    def self.dom_id(record, suffix = nil)
+      prefix = rh_dom_prefix(record)
+      persisted = if record.is_a?(Class)
+        false
+      elsif record.respond_to?(:persisted?)
+        record.persisted?
+      elsif record.respond_to?(:to_key)
+        !record.to_key.nil?
+      else
+        false
+      end
+      record_key = persisted ? rh_dom_record_key(record) : nil
+      if !persisted || record_key.nil?
+        suffix.nil? ? "new_#{prefix}" : "#{suffix}_#{prefix}"
+      elsif suffix.nil?
+        "#{prefix}_#{record_key}"
+      else
+        "#{suffix}_#{prefix}_#{record_key}"
+      end
+    end
+
+    def self.dom_class(record, prefix = nil)
+      dp = rh_dom_prefix(record)
+      prefix.nil? ? dp : "#{prefix}_#{dp}"
+    end
+  end
+
   module RecordIdentifier
     def self.dom_id(record, suffix = nil)
       ActionView::ViewHelpers.dom_id(record, suffix)
+    end
+
+    def self.dom_class(record, prefix = nil)
+      ActionView::ViewHelpers.dom_class(record, prefix)
     end
   end
 end

@@ -97,9 +97,16 @@ pub(super) fn specialize(app: &mut App) {
 
 type Counts = crate::det::HashMap<String, usize>;
 
-/// A name this pass renames: not the template's `_buf`, nor a `$global`, which the copy reaches as it is.
+/// Ruby's numbered block parameters (`_1`..`_9`) belong to their innermost
+/// enclosing block and must neither be captured as outer locals nor renamed.
+fn is_numbered_param(name: &str) -> bool {
+    matches!(name, "_1" | "_2" | "_3" | "_4" | "_5" | "_6" | "_7" | "_8" | "_9")
+}
+
+/// A name this pass renames: not the template's `_buf`, nor a `$global`, nor
+/// a numbered block parameter (`_1`..`_9`), which the copy reaches as it is.
 fn local(name: &str) -> bool {
-    name != "_buf" && !name.starts_with('$')
+    name != "_buf" && !name.starts_with('$') && !is_numbered_param(name)
 }
 
 struct Cx<'a> {

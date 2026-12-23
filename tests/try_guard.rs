@@ -65,6 +65,29 @@ fn emit(files: &[(&str, &str)]) -> String {
         .join("\n")
 }
 
+/// Campfire's shape: the base every record shares, and three form objects descending from nothing. A form
+/// object is a model wherever its file lives (its `ActionText::Attachment::OpengraphEmbed` is under `lib/`),
+/// so the cover is four tests. Past the bound the nil guard raised on the `:messages` of
+/// `[room, :messages]`, which is campfire's `find_broadcasts_for`.
+#[test]
+fn form_objects_beside_the_record_base_still_narrow_the_universal_method() {
+    let mut files: Vec<(String, String)> = vec![
+        ("app/models/location.rb".into(), "class Location\n  include ActiveModel::Model\nend\n".into()),
+        ("app/models/metadata.rb".into(), "class Metadata\n  include ActiveModel::Model\nend\n".into()),
+        ("lib/rails_ext/embed.rb".into(), "class Embed\n  include ActiveModel::Model\nend\n".into()),
+    ];
+    files.push((
+        "app/models/user.rb".to_string(),
+        "class User < ApplicationRecord\n  def label(s)\n    s.try(:to_gid_param) || s\n  end\nend\n".to_string(),
+    ));
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let src = emit(&refs);
+    for class in ["ApplicationRecord", "Location", "Embed", "Metadata"] {
+        assert!(src.contains(&format!("is_a?({class})")), "{class} is one of the four tests:\n{src}");
+    }
+    assert!(!src.contains("s && s.to_gid_param"), "the nil guard is what raised on a Symbol:\n{src}");
+}
+
 /// `to_gid_param` is synthesized onto EVERY model, so the test is the
 /// base they share — one `is_a?`, not fifteen.
 #[test]
@@ -375,10 +398,13 @@ fn an_object_method_keeps_the_nil_guard() {
 /// `is_a?` on the app's definers alone answered nil for. Past the arms the narrowing writes, the nil guard stands.
 #[test]
 fn an_untyped_receiver_counts_the_runtime_classes_that_answer_the_name() {
-    let src = emit(&[(
+    let src = emit(&[
+        ("app/services/mounted.rb", "class Mounted\n  def relative_url_root\n    \"/m\"\n  end\nend\n"),
+        (
         "app/models/user.rb",
         "class User < ApplicationRecord\n  def relative_url_root\n    \"/u\"\n  end\n\n  def root_of(config)\n    config.try(:relative_url_root)\n  end\nend\n",
-    )]);
+        ),
+    ]);
     assert!(!src.contains("config.is_a?(User)"), "Rails' config answers `relative_url_root` too:\n{src}");
     assert!(src.contains("config && config.relative_url_root"), "{src}");
 }

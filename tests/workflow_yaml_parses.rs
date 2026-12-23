@@ -414,7 +414,7 @@ fn host_libvips_dev_jobs_share_cached_apt_deb_install() {
         (
             "unit",
             "System libvips for the emitted ruby-vips processor",
-            "libvips42",
+            "libvips42 imagemagick",
         ),
         ("campfire-compare", "System libvips", "libvips42 sqlite3"),
         (
@@ -659,12 +659,14 @@ fn head_and_label_changes_replace_the_previous_pr_run_without_draft_churn() {
     assert_eq!(
         ci["concurrency"]["group"].as_str(),
         Some(
-            "validation-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}"
-        )
+            "validation-${{ inputs.spinel_baseline && 'roll-' || '' }}${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}"
+        ),
+        "a Spinel roll is a schedule run on main as Full validation is, and a pull request's dry run beside its own CI"
     );
     assert_eq!(
         ci["concurrency"]["cancel-in-progress"].as_str(),
-        Some("${{ github.event_name == 'pull_request' || github.event_name == 'push' }}")
+        Some("${{ github.event_name == 'pull_request' }}"),
+        "merges arrive faster than a run of main ends, and each cancelled the one before it"
     );
 }
 

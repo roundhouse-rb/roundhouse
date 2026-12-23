@@ -990,8 +990,12 @@ fn core_data_new_remains_unsupported() {
 fn custom_factory_blocks_are_not_silently_discarded() {
     let source = b"class Owner; State = Data.define(:name) do; def label; name; end; end; end";
     assert!(roundhouse::ingest::ingest_library_class(source, "probe.rb").is_err());
+    // A constant the block writes is the owner's, kept there (Ruby's block is a closure).
+    let source = b"class Owner; State = Data.define(:name) do def label; name; end; LIMIT = 4; end; end";
+    let classes = roundhouse::ingest::ingest_library_classes(source, "probe.rb").unwrap();
+    let owner = classes.iter().find(|c| c.name.0.as_str() == "Owner").unwrap();
+    assert!(owner.constants.iter().any(|(name, _)| name.as_str() == "LIMIT"), "{:?}", owner.constants);
     for block in [
-        "def label; name; end; LIMIT = 4",
         "def label; name; end; puts 'side effect'",
         "def other.label; 1; end",
         "|value| value; def label; name; end",

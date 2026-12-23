@@ -35,6 +35,8 @@ class IPAddr
   def self.mask: (Array[Integer] octets, Integer prefix) -> Array[Integer]
   def self.parse_v4: (String text) -> Array[Integer]
   def self.parse_dec_octet: (String part, String text) -> Integer
+  def self.zero_filled?: (String part) -> bool
+  def self.colon_count: (String text) -> Integer
   def self.parse_v6: (String text) -> Array[Integer]
   def self.parse_v6_groups: (String part, String text) -> Array[Integer]
   def self.parse_hex_group: (String group, String text) -> Array[Integer]

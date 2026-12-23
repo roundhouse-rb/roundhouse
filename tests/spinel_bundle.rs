@@ -185,3 +185,311 @@ fn a_refusal_names_the_case_whose_file_or_test_it_reports() {
     assert!(refusal_names(&lines, &[], "test/controllers/singleton_urls_controller_test.rb"));
     assert!(!refusal_names(&lines, &[], "test/controllers/backs_controller_test.rb"));
 }
+
+#[test]
+fn a_case_that_edits_a_file_it_wrote_shares_a_build_as_if_it_wrote_the_result() {
+    let dir = std::env::temp_dir().join(format!("rh-bundle-own-edits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (base, collected) = (dir.join("base"), dir.join("collected"));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&collected).unwrap();
+    let case = |key: &str, edits: serde_json::Value| {
+        let v = serde_json::json!({"key": key, "test": key, "base": base.to_str().unwrap(), "flags": [], "script": "", "edits": edits});
+        std::fs::write(collected.join(format!("{key}.json")), v.to_string()).unwrap();
+    };
+    let write = |content: &str| serde_json::json!({"write": "lib/gem.rb", "content": content});
+    let edit = |find: &str, with: &str| serde_json::json!({"replace": "lib/gem.rb", "find": find, "with": with});
+    case("a_edited", serde_json::json!([write("one\n"), edit("one\n", "one\ntwo\n")]));
+    case("b_whole", serde_json::json!([write("one\ntwo\n")]));
+    case("c_rewritten", serde_json::json!([write("zero\n"), write("one\n"), edit("one\n", "one\ntwo\n")]));
+    case("d_unedited", serde_json::json!([write("one\n")]));
+    case("e_ambiguous", serde_json::json!([write("one\none\n"), edit("one\n", "two\n")]));
+    assert_eq!(
+        emit_and_run::bundle::planned_keys(&collected, &[]),
+        vec![vec!["a_edited", "b_whole", "c_rewritten"], vec!["d_unedited"], vec!["e_ambiguous"]]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn tests_of_one_app_and_script_are_each_planned_and_share_its_build() {
+    let dir = std::env::temp_dir().join(format!("rh-bundle-one-app-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let collected = dir.join("collected");
+    // As two tests collect it: each on a thread of its own name.
+    for test in ["one", "two"] {
+        let dir = collected.clone();
+        std::thread::Builder::new()
+            .name(test.into())
+            .spawn(move || emit_and_run::bundle::record(&dir, &emit_and_run::empty_app(), "puts 1", &[]))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    assert_eq!(std::fs::read_dir(&collected).unwrap().count(), 2);
+    let out = dir.join("bundle-plan.json");
+    emit_and_run::bundle::plan(&collected, &out);
+    let read = |path: &std::path::Path| -> Vec<Vec<String>> { serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap() };
+    assert_eq!(read(&out), vec![vec!["one", "two"]]);
+    // One case, though: the build holds the app once.
+    assert_eq!(read(&emit_and_run::bundle::groups_path(&out)).concat().len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_shard_builds_the_groups_the_plan_made_not_ones_of_its_own_cases() {
+    let dir = std::env::temp_dir().join(format!("rh-bundle-groups-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (base, collected) = (dir.join("base"), dir.join("collected"));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&collected).unwrap();
+    for key in ["a", "b", "c"] {
+        let v = serde_json::json!({
+            "key": key, "test": key, "base": base.to_str().unwrap(), "flags": [], "script": "",
+            "edits": [{"write": format!("app/models/{key}.rb"), "content": "class Probe\nend\n"}],
+        });
+        std::fs::write(collected.join(format!("{key}.json")), v.to_string()).unwrap();
+    }
+    let keys = |groups: &[&[&str]]| {
+        let groups: Vec<Vec<String>> = groups.iter().map(|g| g.iter().map(|k| k.to_string()).collect()).collect();
+        emit_and_run::bundle::planned_keys(&collected, &groups)
+    };
+    assert_eq!(keys(&[]), vec![vec!["a", "b", "c"]], "without a plan the shard groups its own cases");
+    assert_eq!(keys(&[&["a", "c"]]), vec![vec!["a", "c"], vec!["b"]], "the plan's group is built as planned");
+    // Not half a group: `z` is another shard's case, so this shard's own grouping stands.
+    assert_eq!(keys(&[&["a", "z"]]), vec![vec!["a", "b", "c"]]);
+    let out = dir.join("bundle-plan.json");
+    emit_and_run::bundle::plan(&collected, &out);
+    let groups: Vec<Vec<String>> =
+        serde_json::from_str(&std::fs::read_to_string(emit_and_run::bundle::groups_path(&out)).unwrap()).unwrap();
+    assert_eq!(groups, vec![vec!["a", "b", "c"]]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[path = "support/scratch.rs"]
+mod scratch_dirs;
+
+#[test]
+fn a_named_scratch_directory_is_the_same_place_until_it_is_taken() {
+    let name = format!("named-{}", std::process::id());
+    let first = scratch_dirs::dir_named("rh-scratch-named", &name);
+    assert!(first.ends_with(format!("rh-scratch-named-{name}")), "{}", first.display());
+    // Not adopted: a directory that is there, ours or planted, is left alone.
+    let second = scratch_dirs::dir_named("rh-scratch-named", &name);
+    assert_ne!(first, second);
+    assert!(second.is_dir());
+    let token = std::fs::read_to_string(first.join(".scratch-owner")).unwrap();
+    assert!(scratch_dirs::still_owned(&first, &token));
+    std::fs::remove_dir_all(&first).unwrap();
+    assert!(!scratch_dirs::still_owned(&first, &token));
+    let again = scratch_dirs::dir_named("rh-scratch-named", &name);
+    assert_eq!(again, first, "once it is gone the name is free again");
+    assert!(!scratch_dirs::still_owned(&first, &token), "the first maker's exit must leave the next one's tree");
+    for dir in [second, again] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(unix)]
+mod objects {
+    use super::emit_and_run::objects::{compile_in, key};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    /// A scratch tree and a compiler that counts its runs, refuses a tree holding `refuse`, and copies `contract.rb` to `contract`.
+    /// Asked for its load graph, it names the files `graph` lists beside the tree, or fails when there is no such list.
+    struct Fixture {
+        root: PathBuf,
+        compiler: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("rh-objects-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("tree/runtime")).unwrap();
+            std::fs::write(root.join("tree/contract.rb"), "puts 1\n").unwrap();
+            std::fs::write(root.join("tree/runtime/base.rb"), "class Base; end\n").unwrap();
+            let compiler = format!(
+                "#!/bin/sh\nfor arg; do\n  if [ \"$arg\" = --dump-load-graph ]; then\n    [ -f '{graph}' ] || exit 1\n    n=0\n    while read -r name; do echo \"file $n $PWD/$name\"; n=$((n + 1)); done < '{graph}'\n    cat '{sites}' 2> /dev/null\n    exit 0\n  fi\ndone\necho run >> '{runs}'\nif [ -f refuse ]; then echo refused >&2; exit 1; fi\ncat contract.rb > contract\nchmod +x contract\necho \"compiled $*\"\n",
+                graph = root.join("graph").display(),
+                sites = root.join("sites").display(),
+                runs = root.join("runs").display()
+            );
+            std::fs::write(root.join("spinel"), compiler).unwrap();
+            std::fs::set_permissions(root.join("spinel"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            Fixture { compiler: root.join("spinel"), root }
+        }
+
+        fn tree(&self) -> PathBuf {
+            self.root.join("tree")
+        }
+
+        fn store(&self) -> PathBuf {
+            self.root.join("store")
+        }
+
+        fn compile(&self, store: Option<&Path>, toolchain: &str, flags: &[&str]) -> std::process::Output {
+            compile_in(store, toolchain, &self.tree(), self.compiler(), flags).unwrap()
+        }
+
+        fn compiler(&self) -> &str {
+            self.compiler.to_str().unwrap()
+        }
+
+        fn loads(&self, names: &[&str]) {
+            std::fs::write(self.root.join("graph"), names.iter().map(|n| format!("{n}\n")).collect::<String>()).unwrap();
+        }
+
+        fn runs(&self) -> usize {
+            std::fs::read_to_string(self.root.join("runs")).map_or(0, |runs| runs.lines().count())
+        }
+
+        fn marked(&self, what: &str) -> usize {
+            std::fs::read_dir(self.store().join(format!(".{what}"))).map_or(0, |d| d.count())
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn an_unchanged_tree_takes_the_binary_it_compiled_to_before() {
+        let f = Fixture::new("reuse");
+        let store = f.store();
+        let first = f.compile(Some(&store), "rev-a", &["--rbs", "sig"]);
+        assert!(first.status.success());
+        std::fs::remove_file(f.tree().join("contract")).unwrap();
+        // As an artifact's upload leaves the kept binary: without its executable bit.
+        for entry in std::fs::read_dir(&store).unwrap().flatten().filter(|e| e.path().join("contract").is_file()) {
+            std::fs::set_permissions(entry.path().join("contract"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        // Not part of the key: the harness writes these beside the program after each compile.
+        std::fs::write(f.tree().join("compile.stdout"), "left by the first run").unwrap();
+        let second = f.compile(Some(&store), "rev-a", &["--rbs", "sig"]);
+        assert_eq!(f.runs(), 1, "the second compile is the first one's binary");
+        assert!(second.status.success());
+        assert_eq!(second.stdout, first.stdout);
+        assert_eq!(std::fs::read_to_string(f.tree().join("contract")).unwrap(), "puts 1\n");
+        assert_ne!(std::fs::metadata(f.tree().join("contract")).unwrap().permissions().mode() & 0o111, 0);
+        assert_eq!((f.marked("used"), f.marked("new")), (1, 1));
+        let kept = std::fs::read_dir(&store).unwrap().flatten().find(|e| e.path().join("contract").is_file()).unwrap().path();
+        let listing = std::fs::read_to_string(kept.join("listing.txt")).unwrap();
+        assert!(listing.starts_with("toolchain  rev-a\nflags  --rbs sig\n"), "{listing}");
+        assert!(listing.lines().any(|line| line.ends_with("  runtime/base.rb") && line.len() == 64 + 2 + "runtime/base.rb".len()), "{listing}");
+    }
+
+    #[test]
+    fn a_changed_file_flag_or_toolchain_compiles_again() {
+        let f = Fixture::new("changes");
+        let store = f.store();
+        f.compile(Some(&store), "rev-a", &[]);
+        std::fs::write(f.tree().join("runtime/base.rb"), "class Base; def x; end; end\n").unwrap();
+        f.compile(Some(&store), "rev-a", &[]);
+        assert_eq!(f.runs(), 2, "a runtime file changed");
+        f.compile(Some(&store), "rev-a", &["--rbs", "sig"]);
+        assert_eq!(f.runs(), 3, "the flags changed");
+        f.compile(Some(&store), "rev-b", &["--rbs", "sig"]);
+        assert_eq!(f.runs(), 4, "the compiler changed");
+        std::fs::write(f.tree().join("runtime/added.rb"), "").unwrap();
+        f.compile(Some(&store), "rev-b", &["--rbs", "sig"]);
+        assert_eq!(f.runs(), 5, "a file was added");
+        f.compile(Some(&store), "rev-b", &["--rbs", "sig"]);
+        assert_eq!(f.runs(), 5);
+        assert_eq!((f.marked("used"), f.marked("new")), (5, 5));
+    }
+
+    #[test]
+    fn a_failed_compile_is_not_kept() {
+        let f = Fixture::new("failed");
+        let store = f.store();
+        std::fs::write(f.tree().join("refuse"), "").unwrap();
+        let refused = f.compile(Some(&store), "rev-a", &[]);
+        assert!(!refused.status.success());
+        assert_eq!(refused.stderr, b"refused\n");
+        f.compile(Some(&store), "rev-a", &[]);
+        assert_eq!(f.runs(), 2, "the refusal is asked for again");
+        assert_eq!((f.marked("used"), f.marked("new")), (1, 0));
+    }
+
+    #[test]
+    fn without_a_store_every_compile_runs() {
+        let f = Fixture::new("plain");
+        f.compile(None, "", &[]);
+        f.compile(None, "", &[]);
+        assert_eq!(f.runs(), 2);
+        assert!(!f.store().exists());
+    }
+
+    #[test]
+    fn two_fields_do_not_read_as_one_joined_differently() {
+        let f = Fixture::new("fields");
+        let key = |toolchain: &str, flags: &[&str]| key(toolchain, &f.tree(), f.compiler(), flags).unwrap();
+        assert_ne!(key("rev-a", &["ab", "c"]), key("rev-a", &["a", "bc"]));
+        assert_ne!(key("rev-a", &[]), key("rev-ab", &[]));
+        assert_eq!(key("rev-a", &["x"]).len(), 64);
+    }
+
+    #[test]
+    fn a_file_the_contract_does_not_load_leaves_its_binary_in_place() {
+        let f = Fixture::new("graph");
+        let store = f.store();
+        f.loads(&["contract.rb", "runtime/base.rb"]);
+        std::fs::create_dir_all(f.tree().join("test")).unwrap();
+        std::fs::write(f.tree().join("test/test_helper.rb"), "# first\n").unwrap();
+        f.compile(Some(&store), "rev-a", &[]);
+        std::fs::write(f.tree().join("test/test_helper.rb"), "# changed\n").unwrap();
+        std::fs::write(f.tree().join("db_seed.sql"), "INSERT;\n").unwrap();
+        f.compile(Some(&store), "rev-a", &[]);
+        assert_eq!(f.runs(), 1, "neither file is in the load graph");
+        std::fs::write(f.tree().join("runtime/base.rb"), "class Base; def x; end; end\n").unwrap();
+        f.compile(Some(&store), "rev-a", &[]);
+        assert_eq!(f.runs(), 2, "a loaded file changed");
+        let kept = std::fs::read_dir(&store).unwrap().flatten().find(|e| e.path().join("contract").is_file()).unwrap().path();
+        let listing = std::fs::read_to_string(kept.join("listing.txt")).unwrap();
+        assert!(listing.contains("inputs  the load graph\n"), "{listing}");
+        assert!(!listing.contains("test_helper.rb"), "{listing}");
+    }
+
+    #[test]
+    fn a_signature_is_an_input_only_under_rbs() {
+        let f = Fixture::new("rbs");
+        let store = f.store();
+        f.loads(&["contract.rb", "runtime/base.rb"]);
+        std::fs::write(f.tree().join("runtime/base.rbs"), "class Base\nend\n").unwrap();
+        f.compile(Some(&store), "rev-a", &[]);
+        f.compile(Some(&store), "rev-a", &["--rbs", "."]);
+        assert_eq!(f.runs(), 2);
+        std::fs::write(f.tree().join("runtime/base.rbs"), "class Base\n  def x: () -> Integer\nend\n").unwrap();
+        f.compile(Some(&store), "rev-a", &[]);
+        assert_eq!(f.runs(), 2, "without --rbs no signature is read");
+        f.compile(Some(&store), "rev-a", &["--rbs", "."]);
+        assert_eq!(f.runs(), 3, "--rbs reads the directory's signatures");
+    }
+
+    #[test]
+    fn a_require_that_finds_its_file_later_names_another_program() {
+        let f = Fixture::new("sites");
+        f.loads(&["contract.rb", "runtime/base.rb"]);
+        std::fs::write(f.root.join("sites"), "site 0:1 require \"extra\" -> unresolved\n").unwrap();
+        let before = key("rev-a", &f.tree(), f.compiler(), &[]).unwrap();
+        std::fs::write(f.root.join("sites"), "site 0:1 require \"extra\" -> 2\n").unwrap();
+        assert_ne!(before, key("rev-a", &f.tree(), f.compiler(), &[]).unwrap());
+    }
+
+    #[test]
+    fn the_same_tree_in_another_place_has_the_same_name() {
+        let f = Fixture::new("moved");
+        f.loads(&["contract.rb", "runtime/base.rb"]);
+        let here = key("rev-a", &f.tree(), f.compiler(), &[]).unwrap();
+        let there = f.root.join("elsewhere");
+        std::fs::create_dir_all(there.join("runtime")).unwrap();
+        for name in ["contract.rb", "runtime/base.rb"] {
+            std::fs::copy(f.tree().join(name), there.join(name)).unwrap();
+        }
+        assert_eq!(here, key("rev-a", &there, f.compiler(), &[]).unwrap());
+    }
+}

@@ -402,3 +402,72 @@ fn a_content_type_attachable_renders_through_its_own_from_node() {
         "{class}"
     );
 }
+
+/// A form-like class that names its partial as an attachable and builds
+/// itself from the node is dispatched by content type, in `app/models` and
+/// outside it: it has no row for an sgid to find.
+#[test]
+fn a_tableless_attachable_keeps_its_content_type() {
+    for dir in ["app/models", "app/services"] {
+        let path = format!("{dir}/embed.rb");
+        let app = app_with(vec![
+            ("db/schema.rb", SCHEMA),
+            ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+            (
+                "app/models/user.rb",
+                "class User < ApplicationRecord\n  include ActionText::Attachable\n\n  def to_attachable_partial_path\n    \"users/mention\"\n  end\nend\n",
+            ),
+            (
+                &path,
+                "class Embed\n  include ActiveModel::Model\n  include ActionText::Attachable\n  attr_accessor :href\n\n  def self.from_node(node)\n    new(href: node[\"href\"])\n  end\n\n  def attachable_content_type\n    \"application/x-embed\"\n  end\n\n  def to_attachable_partial_path\n    \"embeds/embed\"\n  end\nend\n",
+            ),
+        ]);
+        let bindings: Vec<(String, Option<String>)> = roundhouse::lower::attachable::attachable_partial_bindings(&app)
+            .into_iter()
+            .map(|b| (b.class.0.as_str().to_string(), b.content_type))
+            .collect();
+        assert_eq!(
+            bindings,
+            vec![("User".to_string(), None), ("Embed".to_string(), Some("application/x-embed".to_string()))],
+            "{dir}"
+        );
+    }
+}
+
+/// A form that inherits from another form is as tableless as its parent.
+#[test]
+fn a_tableless_attachable_below_a_form_keeps_its_content_type() {
+    let app = app_with(vec![
+        ("db/schema.rb", SCHEMA),
+        ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ("app/services/base_form.rb", "class BaseForm\n  include ActiveModel::Model\n  attr_accessor :href\nend\n"),
+        (
+            "app/services/embed.rb",
+            "class Embed < BaseForm\n  include ActionText::Attachable\n\n  def self.from_node(node)\n    new(href: node[\"href\"])\n  end\n\n  def attachable_content_type\n    \"application/x-embed\"\n  end\n\n  def to_attachable_partial_path\n    \"embeds/embed\"\n  end\nend\n",
+        ),
+    ]);
+    let bindings: Vec<(String, Option<String>)> = roundhouse::lower::attachable::attachable_partial_bindings(&app)
+        .into_iter()
+        .map(|b| (b.class.0.as_str().to_string(), b.content_type))
+        .collect();
+    assert_eq!(bindings, vec![("Embed".to_string(), Some("application/x-embed".to_string()))]);
+}
+
+/// An ActiveRecord model that also includes the validations module is not tableless: it keeps its sgid.
+#[test]
+fn an_active_record_attachable_with_content_type_hooks_stays_on_its_sgid() {
+    let app = app_with(vec![
+        ("db/schema.rb", SCHEMA),
+        ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n"),
+        (
+            "app/models/user.rb",
+            "class User < ApplicationRecord\n  include ActiveModel::Validations\n  include ActionText::Attachable\n\n  def self.from_node(node)\n    nil\n  end\n\n  def attachable_content_type\n    \"application/x-user\"\n  end\n\n  def to_attachable_partial_path\n    \"users/mention\"\n  end\nend\n",
+        ),
+    ]);
+    let bindings: Vec<(String, Option<String>)> = roundhouse::lower::attachable::attachable_partial_bindings(&app)
+        .into_iter()
+        .map(|b| (b.class.0.as_str().to_string(), b.content_type))
+        .collect();
+    assert_eq!(bindings, vec![("User".to_string(), None)]);
+}

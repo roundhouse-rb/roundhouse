@@ -42,7 +42,8 @@ pub use actions::{
 pub use body::{
     has_toplevel_terminal, is_empty_body, is_response_terminal, HTTP_AUTH_CHALLENGES,
     normalize_action_body,
-    synthesize_deferred_implicit_render, synthesize_implicit_render,
+    synthesize_deferred_implicit_render, synthesize_guarded_implicit_render,
+    synthesize_implicit_render,
     unwrap_respond_to,
 };
 pub use ivars::{walk_controller_ivars, WalkedIvars};

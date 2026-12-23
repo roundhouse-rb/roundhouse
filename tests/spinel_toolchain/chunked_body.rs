@@ -11,6 +11,8 @@ fn generated_controller_receives_decoded_params_and_headers() {
             "  root \"articles#index\"\n",
             "  root \"articles#index\"\n  post '/frames', to: 'frames#echo'\n",
         )
+        // Not left out: a neighbour's boot hooks here, in one shared build, refuse the fiber server this test also starts.
+        .write("config/puma.rb", "# No boot hooks.\n")
         .write(
             "app/controllers/frames_controller.rb",
             r#"

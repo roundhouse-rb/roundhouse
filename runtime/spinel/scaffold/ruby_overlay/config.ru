@@ -16,6 +16,15 @@ require_relative "cable"
 require_relative "runtime/gzip_cache"
 require_relative "runtime/thruster_cache"
 
+# Eager-load controllers in production (matching Rails' `config.eager_load = true`)
+# so clustered Puma workers share controller code via copy-on-write and AOT
+# compilers can see every controller before `run app`.
+if ENV["RAILS_ENV"] == "production" && ENV["ROUNDHOUSE_EAGER_LOAD"] != "0"
+  app_ctrl = File.expand_path("app/controllers/application_controller.rb", __dir__)
+  require app_ctrl if File.file?(app_ctrl)
+  Dir.glob(File.expand_path("app/controllers/**/*.rb", __dir__)).sort.each { |f| require f }
+end
+
 Main.configure_default_adapter!
 
 # Every WebSocket client holds a socket, and all of them live in this

@@ -495,7 +495,7 @@ fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros
             return None;
         }
     }
-    if defines.is_empty() && !macros.iter().any(|m| is_scope(m) || is_assoc_macro(m)) {
+    if defines.is_empty() && !macros.iter().any(|m| is_scope(m) || is_assoc_macro(m) || is_validates_macro(m)) {
         return None;
     }
     let plan = Plan { constant, entries, key_param, value_param, defines, macros };
@@ -506,6 +506,9 @@ fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros
         }
         if is_assoc_macro(m) {
             return assoc_macro_ok(m, &plan, &loop_params);
+        }
+        if is_validates_macro(m) {
+            return validates_macro_ok(m, &plan, &loop_params);
         }
         let mut check = MacroCheck { loop_params: &loop_params, ok: true };
         ruby_prism::Visit::visit(&mut check, &m.as_node());
@@ -520,6 +523,89 @@ fn is_scope(call: &CallNode<'_>) -> bool {
 
 fn is_assoc_macro(call: &CallNode<'_>) -> bool {
     matches!(constant_id_str(&call.name()), "belongs_to" | "has_one" | "has_many")
+}
+
+fn is_validates_macro(call: &CallNode<'_>) -> bool {
+    constant_id_str(&call.name()) == "validates"
+}
+
+/// `validates :"#{kind}_connector", presence: true, if: -> { public_send(:"#{kind}_connector_id").present? }`:
+/// the validated attribute name is decided distinctly per element, and any
+/// option lambda (`if:` / `unless:`) passes `BodyCheck` over the loop params.
+fn validates_macro_ok(call: &CallNode<'_>, plan: &Plan<'_>, loop_params: &[&str]) -> bool {
+    let Some(args) = call.arguments() else { return false };
+    let args: Vec<Node<'_>> = args.arguments().iter().collect();
+    let Some(name) = args.first() else { return false };
+    let keys = match &plan.entries {
+        Entries::Array(k) | Entries::Hash(k) => k,
+    };
+    let mut names: Vec<String> = Vec::new();
+    for key in keys {
+        match name_for(name, &plan.key_param, key.text()) {
+            Some(n) if !names.contains(&n) => names.push(n),
+            _ => return false,
+        }
+    }
+    struct ValidatesCheck<'a> {
+        loop_params: &'a [&'a str],
+        ok: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for ValidatesCheck<'_> {
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            if node.depth() != 0 || !self.loop_params.contains(&constant_id_str(&node.name())) {
+                self.ok = false;
+            }
+        }
+        fn visit_local_variable_write_node(&mut self, _: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            self.ok = false;
+        }
+        fn visit_local_variable_target_node(&mut self, _: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            self.ok = false;
+        }
+        fn visit_block_node(&mut self, _: &ruby_prism::BlockNode<'pr>) {
+            self.ok = false;
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            if node.locals().iter().any(|l| self.loop_params.contains(&constant_id_str(&l)))
+                || required_params(node.parameters()).is_none()
+            {
+                self.ok = false;
+                return;
+            }
+            struct ControlFlowCheck {
+                ok: bool,
+            }
+            impl<'pr> ruby_prism::Visit<'pr> for ControlFlowCheck {
+                fn visit_return_node(&mut self, _: &ruby_prism::ReturnNode<'pr>) {
+                    self.ok = false;
+                }
+                fn visit_next_node(&mut self, _: &ruby_prism::NextNode<'pr>) {
+                    self.ok = false;
+                }
+                fn visit_break_node(&mut self, _: &ruby_prism::BreakNode<'pr>) {
+                    self.ok = false;
+                }
+                fn visit_redo_node(&mut self, _: &ruby_prism::RedoNode<'pr>) {
+                    self.ok = false;
+                }
+                fn visit_retry_node(&mut self, _: &ruby_prism::RetryNode<'pr>) {
+                    self.ok = false;
+                }
+            }
+            let mut check = BodyCheck { depth: 0, loops: 0, loop_params: self.loop_params, ok: true };
+            let mut cf_check = ControlFlowCheck { ok: true };
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(&mut check, &body);
+                ruby_prism::Visit::visit(&mut cf_check, &body);
+            }
+            if !check.ok || !cf_check.ok {
+                self.ok = false;
+            }
+        }
+    }
+    let mut check = ValidatesCheck { loop_params, ok: true };
+    ruby_prism::Visit::visit(&mut check, &call.as_node());
+    check.ok
 }
 
 /// `belongs_to :"#{kind}_connector", class_name: "Connector", optional: true`

@@ -124,6 +124,94 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
 }
 
+/// `Paperclip::Attachment`, for an app with a `has_attached_file`: the surface the shipped runtime declares, so a call
+/// beyond it (`reprocess!`) is an error.
+pub(in crate::analyze) fn register_paperclip(classes: &mut HashMap<ClassId, ClassInfo>, stores: bool) {
+    const RBS: &str = include_str!("../../../runtime/gems/paperclip/paperclip.rbs");
+    let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    // What a written validation asks of the module itself.
+    let module = ClassId(Symbol::from("Paperclip"));
+    if let Some(methods) = parsed.get(&module) {
+        let cls = classes.entry(module).or_default();
+        for name in ["type_among?", "type_allowed?", "type_names", "human_size"].map(Symbol::from) {
+            if let Some(ty) = methods.get(&name) {
+                cls.class_methods.entry(name).or_insert_with(|| ty.clone());
+            }
+        }
+    }
+    let id = ClassId(Symbol::from("Paperclip::Attachment"));
+    let Some(methods) = parsed.get(&id) else { return };
+    let self_ty = Ty::Class { id: id.clone(), args: vec![].into() };
+    let cls = classes.entry(id).or_default();
+    cls.class_methods.entry(Symbol::from("new")).or_insert(self_ty);
+    cls.class_methods.entry(Symbol::from("defaults=")).or_insert(Ty::Untyped);
+    for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_') && !matches!(m.as_str(), "defaults" | "defaults=")) {
+        cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+    }
+    // Shipped only with an attachment whose files are kept here, so a call without one stays an error.
+    if stores
+        && let Ok(parsed) = crate::rbs::parse_app_signatures(include_str!("../../../runtime/gems/paperclip/storing.rbs"))
+        && let Some(methods) = parsed.get(&ClassId(Symbol::from("Paperclip::Attachment")))
+    {
+        for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_')) {
+            cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+        }
+    }
+}
+
+/// aws-sdk-s3's classes, as the shipped runtime declares them: a method beyond those is an error.
+pub(in crate::analyze) fn register_aws_s3(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/gems/aws_sdk_s3/aws_sdk_s3.rbs");
+    let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    for (id, methods) in &parsed {
+        let cls = classes.entry(id.clone()).or_default();
+        for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_') && m.as_str() != "initialize") {
+            cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+        }
+    }
+    let class = |name: &str| ClassId(Symbol::from(name));
+    for name in ["Credentials", "S3::Client", "S3::Resource", "S3::Bucket", "S3::Object", "S3::Presigner"] {
+        let id = class(&format!("Aws::{name}"));
+        let own = Ty::Class { id: id.clone(), args: vec![].into() };
+        classes.entry(id).or_default().class_methods.entry(Symbol::from("new")).or_insert(own);
+    }
+    for name in ["AccessDenied", "Forbidden", "NoSuchBucket", "NoSuchKey", "NotFound", "SlowDown"] {
+        classes.entry(class(&format!("Aws::S3::Errors::{name}"))).or_default().parent = Some(class("Aws::S3::Errors::ServiceError"));
+    }
+    for (name, parent) in [
+        ("S3::Errors::ServiceError", "Aws::Errors::ServiceError"),
+        ("Errors::ServiceError", "StandardError"),
+        ("Errors::MissingCredentialsError", "StandardError"),
+        ("Errors::MissingRegionError", "ArgumentError"),
+    ] {
+        classes.entry(class(&format!("Aws::{name}"))).or_default().parent = Some(class(parent));
+    }
+}
+
+/// activerecord-import's class methods, which every model answers in an app that locks the gem.
+pub(in crate::analyze) fn activerecord_import_methods() -> Vec<(Symbol, Ty)> {
+    let result = Ty::Class { id: ClassId(Symbol::from(crate::lower::activerecord_import::RESULT)), args: vec![].into() };
+    crate::lower::activerecord_import::METHODS.iter().map(|m| (Symbol::from(*m), result.clone())).collect()
+}
+
+/// The same on `ActiveRecord::Base` itself, and the Result's readers.
+pub(in crate::analyze) fn register_activerecord_import(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/gems/activerecord_import/activerecord_import.rbs");
+    let base = classes.entry(ClassId(Symbol::from("ActiveRecord::Base"))).or_default();
+    for (method, ty) in activerecord_import_methods() {
+        base.class_methods.entry(method).or_insert(ty);
+    }
+    let result = ClassId(Symbol::from(crate::lower::activerecord_import::RESULT));
+    let missing_column = classes.entry(ClassId(Symbol::from("ActiveRecord::Import::MissingColumnError"))).or_default();
+    missing_column.parent = Some(ClassId(Symbol::from("StandardError")));
+    let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    let Some(methods) = parsed.get(&result) else { return };
+    let cls = classes.entry(result).or_default();
+    for (m, ty) in methods {
+        cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+    }
+}
+
 pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_connection_surface(classes);
     register_record_key_surface(classes);
@@ -189,6 +277,30 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         for m in ["sanitize_sql", "sanitize_sql_array", "sanitize_sql_for_order", "sanitize_sql_like"] {
             base.class_methods.entry(Symbol::from(m)).or_insert(Ty::Str);
         }
+        // PaperTrail runtime package (`runtime/gems/paper_trail`): model-side
+        // macro and config/record handles. Leave `versions` unregistered on
+        // Base so attribution for unmodeled/non-paper-trail models stays intact.
+        base.class_methods
+            .entry(Symbol::from("has_paper_trail"))
+            .or_insert(Ty::Untyped);
+        base.class_methods
+            .entry(Symbol::from("paper_trail_options"))
+            .or_insert(Ty::Hash {
+                key: std::sync::Arc::new(Ty::Sym),
+                value: std::sync::Arc::new(Ty::Untyped),
+            });
+        base.class_methods
+            .entry(Symbol::from("paper_trail"))
+            .or_insert(Ty::Class {
+                id: ClassId(Symbol::from("PaperTrail::ModelConfig")),
+                args: vec![].into(),
+            });
+        base.instance_methods
+            .entry(Symbol::from("paper_trail"))
+            .or_insert(Ty::Class {
+                id: ClassId(Symbol::from("PaperTrail::RecordTrail")),
+                args: vec![].into(),
+            });
         // Association / ActionText macro helpers call these on the
         // literal Base (and on every model via the AR catalog). Seed
         // Base itself so concern bodies typed with `self =
@@ -753,6 +865,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         );
     }
     register_node(classes, "Arel::Nodes::Predicate", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
+    register_node(classes, "Arel::Nodes::Grouping", &[], &[("expr", Ty::Untyped), ("to_s", Ty::Str), ("to_sql", Ty::Str)]);
     register_node(
         classes,
         "Arel::Nodes::Case",

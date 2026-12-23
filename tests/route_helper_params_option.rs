@@ -88,8 +88,8 @@ fn a_params_option_on_a_route_helper_is_the_query_string() {
         "no helper should grow a parameter named `params`:\n{helpers}"
     );
     assert!(
-        helpers.contains("query = ActionView::ViewHelpers.to_query(params)"),
-        "query_suffix renders through the runtime's to_query:\n{helpers}"
+        helpers.contains("ActionView::ViewHelpers.route_query_suffix(params)"),
+        "query_suffix renders through the runtime's route_query_suffix:\n{helpers}"
     );
 }
 

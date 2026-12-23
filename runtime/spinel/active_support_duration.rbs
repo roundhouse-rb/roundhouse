@@ -5,9 +5,22 @@
 module ActiveSupport
   class Duration
     @seconds: (Integer | Float)
+    @units: Array[Symbol]
+    @counts: Array[Integer | Float]
+    PARTS: Array[Symbol]
 
-    def initialize: ((Integer | Float) seconds) -> void
-    def self.time_operand: (untyped value) -> untyped
+    def initialize: ((Integer | Float) seconds, ?Array[Symbol]? units, ?Array[Integer | Float]? counts) -> void
+    def units: () -> Array[Symbol]
+    def counts: () -> Array[Integer | Float]
+    def self.time_plus: (Time time, untyped other) -> untyped
+    def self.time_minus: (Time time, untyped other) -> untyped
+    def self.after_time: (Time time, Duration duration) -> Time
+    def self.before_time: (Time time, Duration duration) -> Time
+    def moved: (Time time, Integer sign) -> Time
+    def self.move: (Time time, Symbol unit, (Integer | Float) count) -> Time
+    def self.move_days: (Time time, (Integer | Float) count) -> Time
+    def self.merged: ((Integer | Float) value, Array[Symbol] units, Array[Integer | Float] counts, Array[Symbol] more_units, Array[Integer | Float] more_counts, Integer sign) -> Duration
+    def inspect: () -> String
     def self.add: (untyped receiver, Duration duration) -> untyped
     def self.sub: (untyped receiver, Duration duration) -> untyped
     def self.seconds: ((Integer | Float) n) -> Duration
@@ -28,8 +41,10 @@ module ActiveSupport
     def self.year: ((Integer | Float) n) -> Duration
     def ago: () -> Time
     def until: () -> Time
+    def before: () -> Time
     def from_now: () -> Time
     def since: () -> Time
+    def after: () -> Time
     def to_i: () -> Integer
     def to_f: () -> Float
     def zero?: () -> bool

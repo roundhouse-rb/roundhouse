@@ -417,6 +417,30 @@ module ActionView
       to_query_pairs(params, "")
     end
 
+    # Route helper query+fragment suffix (`?a=1#anchor`): extracts `:anchor`
+    # into a `#fragment` instead of encoding it as `?anchor=…`. The ruby family
+    # reopens this in `hash_to_query.rb` to also handle String `"anchor"` keys
+    # and `escape_segment`.
+    def self.route_query_suffix(params)
+      query = to_route_query(params)
+      return "" if query.empty?
+      anchor = ""
+      out = ""
+      # Not an Array of the parts joined at the end: Rust pushes a String where it typed the list `&str`, and Elixir has no `pop`.
+      query.split("&").each do |part|
+        if part.start_with?("anchor=")
+          anchor = part[7, part.length - 7].to_s
+        elsif part == "anchor"
+          anchor = ""
+        elsif out.empty?
+          out = "?" + part
+        else
+          out = out + "&" + part
+        end
+      end
+      anchor.empty? ? out : out + "#" + anchor
+    end
+
     # `NilClass#to_query` is the bare key, no `=`.
     def self.to_query_value(name, value)
       value.nil? ? url_encode(name) : "#{url_encode(name)}=#{url_encode(value.to_s)}"
@@ -432,10 +456,26 @@ module ActionView
     # an interpolation is a String to every one of them. The reopen
     # that renders nesting replaces this method whole.
     def self.to_query_pairs(params, namespace)
+      to_query_pairs_impl(params, namespace, false)
+    end
+
+    # Route-helper query rendering (`RouteHelpers.query_suffix`): like `to_query`
+    # except top-level `nil` entries are omitted, matching Rails' `url_for`
+    # (where `loops_path(filter: nil, modelo: "v360")` renders `"?modelo=v360"`
+    # rather than `"?filter&modelo=v360"`).
+    def self.to_route_query(params)
+      to_query_pairs_impl(params, "", true)
+    end
+
+    def self.to_query_pairs_impl(params, namespace, omit_nil)
       pairs = []
       params.each do |key, value|
         name = namespace.empty? ? key.to_s : "#{namespace}[#{key.to_s}]"
-        pairs << (value.nil? ? "#{url_encode(name)}" : "#{url_encode(name)}=#{url_encode(value.to_s)}")
+        if value.nil?
+          pairs << "#{url_encode(name)}" unless omit_nil
+        else
+          pairs << "#{url_encode(name)}=#{url_encode(value.to_s)}"
+        end
       end
       pairs.join("&")
     end
@@ -1650,6 +1690,15 @@ module ActionView
       return "" if ActionController.forgery_switched_off
       return "" if token_fields_omitted?
       %(<input type="hidden" name="authenticity_token" value="#{html_escape(form_authenticity_token_for(action, method))}"#{hidden_autocomplete_attr} />)
+    end
+
+    def self.csrf_token_hidden_input_with(token)
+      return "" if @broadcast_rendering == true
+      return "" if ActionController.forgery_switched_off
+      return "" if token_fields_omitted?
+      return "" if token.nil? || token.is_a?(FalseClass)
+      return csrf_token_hidden_input if token.is_a?(TrueClass)
+      %(<input type="hidden" name="authenticity_token" value="#{attr_escape(token.to_s)}"#{hidden_autocomplete_attr} />)
     end
 
     # Rails' `autocomplete="off"` on a hidden input, which `load_defaults` 8.1 drops: a view of an app before it turns it

@@ -204,6 +204,11 @@ module ActionView
         @template.hidden_field(@object_name, method, objectify_options(options))
       end
 
+      def file_field(method, options = {})
+        @multipart = true
+        @template.file_field(@object_name, method, objectify_options(options))
+      end
+
       def checkbox(method, options = {}, checked_value = "1", unchecked_value = "0")
         @template.checkbox(@object_name, method, objectify_options(options), checked_value, unchecked_value)
       end

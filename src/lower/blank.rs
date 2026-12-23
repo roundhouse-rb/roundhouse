@@ -16,8 +16,12 @@
 //!   Class w/ own  left as-is when the app class defines the
 //!   definition    predicate itself; grounded via `empty?` when it
 //!                 defines that (`ActiveRecord::Relation` included)
-//!   A record      blank? → `r.nil?` on the Ruby family, unless the model
-//!                 or a module of the app answers `nil?` (a null object)
+//!   A record      blank? → `r.nil?` on the Ruby family, or
+//!                 `ActiveSupport.blank?(r)` where the model, an ancestor of
+//!                 it or a module of the app answers `nil?` (a null object);
+//!                 left as the call it came in as where a class of the app
+//!                 declares the predicate itself above the model, which is
+//!                 the answer Ruby dispatches to
 //!   other Class / blank? → `false` (a non-nil value with no `empty?`
 //!   Int/Float/    is never blank — matches AS, where `0` and
 //!   Sym/Time      `Time.now` are present)
@@ -204,6 +208,26 @@ pub(crate) fn ground_jbuilder_values(body: &mut Expr, defs: &AppDefinitions) -> 
     changed
 }
 
+/// What the app answers for a predicate above a model, where it answers
+/// anything: the two cases want opposite things of this pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answered {
+    /// A class of the app declares the predicate itself, somewhere up the
+    /// model's chain. Ruby dispatches to it, so the call is left as it
+    /// stands and this pass answers nothing over it.
+    Dispatch,
+    /// Nothing up there declares the predicate, but something declares a
+    /// method the shared runtime predicate would reach for a record — an
+    /// `empty?`, or the `respond_to?` family that can put one there — or a
+    /// module of the app declares one of those or the predicate itself,
+    /// which says nothing about THIS model's chain. Then the grounding
+    /// this file already had stands: handing such a record to the shared
+    /// predicate would ask the app a question Rails never asks it, and
+    /// leaving a call the model may not answer would not compile where the
+    /// target needs a method to exist.
+    Keep,
+}
+
 /// Which classes define their own `blank?`/`present?`/`presence`
 /// (leave the dispatch alone) or an `empty?` (ground through it).
 /// Keyed by the class name's last segment — the same resolution
@@ -214,6 +238,27 @@ pub(crate) struct AppDefinitions {
     /// The models, on the Ruby family: there a value typed as a record is
     /// asked whether it is nil, where the others declare it as one.
     records: HashSet<ClassId>,
+    /// The models whose `nil?` the app answers itself: a `nil?` of their
+    /// own body, one they inherit from a class of the app, or one a module
+    /// of the app declares. A `blank?` or `present?` on a record of such a
+    /// model is grounded through the shared runtime predicate — where the
+    /// app answers nothing else for it, which is what the two sets below
+    /// are for — and that is Rails' own answer.
+    /// Not a subset of `records`: the two are read for different questions,
+    /// and a model with its own `nil?` is only in this one.
+    nil_overridden: HashSet<ClassId>,
+    /// What the app answers for `blank?` above a model, and for `present?`,
+    /// where it answers anything at all. An INHERITED method is invisible to
+    /// `own_predicate` and `own_empty`, which hold the class that declares one
+    /// under its own name, so this is what the grounding arm asks before it
+    /// answers over a record: where the app answers for itself, nothing here
+    /// may answer for it. One predicate says nothing about the other —
+    /// `ActiveRecord::Core` declares both, and an app that overrides `blank?`
+    /// leaves `present?` as Rails has it — so they are asked apart.
+    /// `presence` needs neither: the arm does not take it. Both are empty
+    /// where `nil_overridden` is, which is the only thing read beside them.
+    blank_answered: crate::det::HashMap<ClassId, Answered>,
+    present_answered: crate::det::HashMap<ClassId, Answered>,
     /// `(Model, column)` pairs held nilable at `@<col>_raw` for a presence
     /// check (`validations::hold_unset_presence_columns`), whose public getter
     /// returns a non-nil fallback (`0`). `blank?` / `present?` / `presence`
@@ -227,6 +272,93 @@ pub(crate) struct AppDefinitions {
     /// `AlwaysNil`.
     current_attributes: HashSet<String>,
     runtime_strings: bool,
+}
+
+/// The names an ancestry is asked for: `nil?` for the null-object
+/// question, and below it, for each predicate, the methods whose
+/// declaration above a model means the app answers that predicate there.
+const NIL_Q: &[&str] = &["nil?"];
+/// Beside the predicate itself, every method the shared one can reach for
+/// a record: its last arm is `value.respond_to?(:empty?) ? !!value.empty?
+/// : false`, so an app's `empty?` would answer there — where Rails answers
+/// ActiveRecord's `false` and asks nothing — and its `respond_to?`,
+/// `respond_to_missing?` or `method_missing` could put an `empty?` there
+/// that the class does not declare. `own_empty` is blind to an inherited
+/// one for the same reason `own_predicate` is: both hold the class that
+/// declares the method, not the model under it. A model that declares any
+/// of them keeps the answer it has today.
+const BLANK_Q: &[&str] = &["blank?", "empty?", "respond_to?", "respond_to_missing?", "method_missing"];
+const PRESENT_Q: &[&str] =
+    &["present?", "empty?", "respond_to?", "respond_to_missing?", "method_missing"];
+/// The predicate alone, which is the only name whose answer Ruby would
+/// take from the app for this call. A class that declares it up the chain
+/// answers it, so the call is left where it is; the names above it are not
+/// that answer, only the chance of one.
+const BLANK_OWN: &[&str] = &["blank?"];
+const PRESENT_OWN: &[&str] = &["present?"];
+
+/// The same walk over the analyzer's class registry, whose `ClassInfo`
+/// carries the parent it resolves inherited calls through. A class the
+/// registry does not hold ends the walk, so the framework's own classes
+/// above the app's abstract parent are not asked.
+fn registry_chain_declares(
+    classes: &crate::det::HashMap<ClassId, crate::analyze::ClassInfo>,
+    model: &ClassId,
+    names: &[&str],
+) -> bool {
+    let wanted: Vec<Symbol> = names.iter().map(|n| Symbol::from(*n)).collect();
+    let mut at = Some(model.clone());
+    let mut seen: HashSet<ClassId> = HashSet::default();
+    while let Some(name) = at {
+        if !seen.insert(name.clone()) {
+            return false;
+        }
+        let bare = name.0.as_str().trim_start_matches("::");
+        let Some(info) = classes
+            .get(&name)
+            .or_else(|| classes.iter().find(|(id, _)| id.0.as_str().trim_start_matches("::") == bare).map(|(_, i)| i))
+        else {
+            return false;
+        };
+        if wanted.iter().any(|n| info.instance_methods.contains_key(n)) {
+            return true;
+        }
+        at = info.parent.clone();
+    }
+    false
+}
+
+/// Whether a model or a class of the app above it declares one of `names`:
+/// its own body's, or one it inherits from a class of the app, an abstract
+/// parent's (`ApplicationRecord`'s) above all. Ruby resolves the call
+/// through the ancestors, so a method declared up there answers for every
+/// model under it, and a record of a model whose parent declares `nil?` is
+/// a null object as much as one whose own body declares it. The walk stops
+/// at a class the app does not declare, and at a parent it has already
+/// seen, so however deep the chain is it is read to the end and a cycle in
+/// the ingested data cannot spin. A parent is matched with its root off,
+/// since the ingest records one either way: both as `lower::rooted_constants`
+/// does it, whose parent walk this follows.
+fn chain_declares(app: &App, model: &ClassId, names: &[&str]) -> bool {
+    let mut at = Some(model.clone());
+    let mut seen: HashSet<ClassId> = HashSet::default();
+    while let Some(name) = at {
+        if !seen.insert(name.clone()) {
+            return false;
+        }
+        let bare = name.0.as_str().trim_start_matches("::");
+        let same = |id: &ClassId| id.0.as_str().trim_start_matches("::") == bare;
+        let as_model = app.models.iter().find(|m| same(&m.name));
+        if as_model.is_some_and(|m| m.methods().any(|method| names.contains(&method.name.as_str()))) {
+            return true;
+        }
+        let as_class = app.library_classes.iter().find(|lc| same(&lc.name));
+        if as_class.is_some_and(|lc| lc.methods.iter().any(|method| names.contains(&method.name.as_str()))) {
+            return true;
+        }
+        at = as_model.and_then(|m| m.parent.clone()).or_else(|| as_class.and_then(|lc| lc.parent.clone()));
+    }
+    false
 }
 
 impl AppDefinitions {
@@ -269,12 +401,58 @@ impl AppDefinitions {
         } else {
             HashSet::default()
         };
+        let nil_overridden = if ruby_family {
+            classes
+                .iter()
+                .filter(|(id, info)| {
+                    info.active_record_model
+                        && (a_module_answers_nil || registry_chain_declares(classes, id, NIL_Q))
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        } else {
+            HashSet::default()
+        };
+        let a_module_declares = |names: &[&str]| {
+            classes
+                .values()
+                .any(|info| info.is_module && info.instance_methods.keys().any(|n| names.contains(&n.as_str())))
+        };
+        // Only over `nil_overridden`: nothing else is ever looked up here,
+        // and an app with no null object walks no chain at all.
+        let answered_above = |own: &[&str], all: &[&str]| -> crate::det::HashMap<ClassId, Answered> {
+            let a_module_answers = a_module_declares(all);
+            nil_overridden
+                .iter()
+                .filter_map(|id| {
+                    if registry_chain_declares(classes, id, own) {
+                        Some((id.clone(), Answered::Dispatch))
+                    } else if a_module_answers || registry_chain_declares(classes, id, all) {
+                        Some((id.clone(), Answered::Keep))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let blank_answered = answered_above(BLANK_OWN, BLANK_Q);
+        let present_answered = answered_above(PRESENT_OWN, PRESENT_Q);
         let current_attributes: HashSet<String> = classes
             .iter()
             .filter(|(_, info)| info.is_current_attributes)
             .map(|(id, _)| id.0.as_str().trim_start_matches("::").to_string())
             .collect();
-        Self { own_predicate, own_empty, records, held_unset: HashSet::default(), current_attributes, runtime_strings: true }
+        Self {
+            own_predicate,
+            own_empty,
+            records,
+            nil_overridden,
+            blank_answered,
+            present_answered,
+            held_unset: HashSet::default(),
+            current_attributes,
+            runtime_strings: true,
+        }
     }
 
     pub(crate) fn collect(app: &App, runtime_strings: bool) -> Self {
@@ -306,12 +484,13 @@ impl AppDefinitions {
             super::validations::held_unset_columns(&app.models, &app.schema)
                 .into_iter()
                 .collect();
-        // A model that answers `nil?` itself is a null object: Rails' own
-        // `blank?` never asks it, so asking would make a record that is
-        // there blank. A module's `nil?` is the including model's too and
-        // sits in a library class of its own, which the model's methods do
-        // not name, so one anywhere in the app leaves every record to the
-        // fold rather than ground it against a null object's answer.
+        // A model that answers `nil?` itself is a null object, and so is one
+        // whose ancestor or whose module answers it: `nil_overridden` holds
+        // them, and the predicate on such a record goes to the shared runtime
+        // one rather than to a nil test of the app's own. A module's `nil?`
+        // is the including model's too and sits in a library class of its
+        // own, which neither the model's methods nor its ancestors name, so
+        // one anywhere in the app covers every record.
         let a_module_answers_nil = app
             .library_classes
             .iter()
@@ -325,12 +504,63 @@ impl AppDefinitions {
         } else {
             HashSet::default()
         };
+        let nil_overridden = if runtime_strings {
+            app.models
+                .iter()
+                .filter(|m| a_module_answers_nil || chain_declares(app, &m.name, NIL_Q))
+                .map(|m| m.name.clone())
+                .collect()
+        } else {
+            HashSet::default()
+        };
+        // Which models have a predicate of the app's own above them. An
+        // inherited one is invisible to `own_predicate`, which holds the
+        // class that declares it under its own name, and the null-object
+        // idiom is to declare it beside the `nil?` (`def blank? = nil?`):
+        // there Rails answers through that `blank?`, and the nil test the
+        // record already gets answers with it. A module's predicate is the
+        // including model's too, and sits in a class of its own, so one
+        // anywhere in the app covers every record — as with `nil?`.
+        let a_module_declares = |names: &[&str]| {
+            app.library_classes
+                .iter()
+                .any(|lc| lc.is_module && lc.methods.iter().any(|m| names.contains(&m.name.as_str())))
+        };
+        // Only over `nil_overridden`: nothing else is ever looked up here,
+        // and an app with no null object walks no chain at all.
+        let answered_above = |own: &[&str], all: &[&str]| -> crate::det::HashMap<ClassId, Answered> {
+            let a_module_answers = a_module_declares(all);
+            nil_overridden
+                .iter()
+                .filter_map(|id| {
+                    if chain_declares(app, id, own) {
+                        Some((id.clone(), Answered::Dispatch))
+                    } else if a_module_answers || chain_declares(app, id, all) {
+                        Some((id.clone(), Answered::Keep))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let blank_answered = answered_above(BLANK_OWN, BLANK_Q);
+        let present_answered = answered_above(PRESENT_OWN, PRESENT_Q);
         let current_attributes: HashSet<String> = app
             .current_attribute_classes
             .iter()
             .map(|id| id.0.as_str().trim_start_matches("::").to_string())
             .collect();
-        Self { own_predicate, own_empty, records, held_unset, current_attributes, runtime_strings }
+        Self {
+            own_predicate,
+            own_empty,
+            records,
+            nil_overridden,
+            blank_answered,
+            present_answered,
+            held_unset,
+            current_attributes,
+            runtime_strings,
+        }
     }
 }
 
@@ -458,7 +688,7 @@ fn classify(ty: Option<&Ty>, defs: &AppDefinitions) -> Grounding {
             let last = raw.rsplit("::").next().unwrap_or(raw);
             let trimmed = raw.trim_start_matches("::");
             if defs.own_predicate.contains(last)
-                || matches!(trimmed, "ActionText::Content" | "ActionText::RichText" | "ActionText::EncryptedRichText")
+                || matches!(trimmed, "ActionText::Content" | "ActionText::RichText" | "ActionText::EncryptedRichText" | "Paperclip::Attachment")
             {
                 // `ActionText::Content#blank?` and `ActionText::RichText#blank?`
                 // are RUNTIME methods that track plain text / attachments, not
@@ -476,8 +706,11 @@ fn classify(ty: Option<&Ty>, defs: &AppDefinitions) -> Grounding {
                 // Folding either to never-blank would render
                 // errors_for-style guards unconditionally.
                 Container { nilable: false, whitespace: false }
-            } else if last == "ParamValue" {
-                // Not a fold nor the method: a request value is a string, a hash or an array, and only the runtime predicate answers all three.
+            } else if last == "ParamValue" || matches!(raw.trim_start_matches("::"), "Object" | "BasicObject") {
+                // Not a fold nor the method: a request value is a string, a hash or an array,
+                // and `Object` / `BasicObject` is Ruby's top type (e.g. a sentinel default
+                // `UNCHANGED = Object.new.freeze` on a parameter callers also pass `nil` or `""`
+                // to). Only the runtime predicate answers safely for every value.
                 Runtime
             } else {
                 NeverBlank { nilable: false }
@@ -532,8 +765,11 @@ pub(crate) fn is_effect_free_reader(e: &Expr) -> bool {
         | ExprNode::Ivar { .. }
         | ExprNode::SelfRef
         | ExprNode::Const { .. } => true,
-        ExprNode::Send { recv, args, block: None, .. } if args.is_empty() => {
-            recv.as_ref().map_or(true, is_effect_free_reader)
+        // `reload` hits the database and mutates the receiver's attributes in
+        // place, so re-evaluating `record.reload` would discard writes or run
+        // extra queries (e.g. `record.reload.update!(a: 1, b: 2)`).
+        ExprNode::Send { recv, args, block: None, method, .. } if args.is_empty() => {
+            method.as_str() != "reload" && recv.as_ref().map_or(true, is_effect_free_reader)
         }
         // Indexed reads (`params[:preview]`, `cookies[COOKIE]`) are
         // reads all the same — pure receiver + pure index re-evaluate
@@ -726,14 +962,64 @@ fn try_rewrite(
         // A record is asked, where the answer was folded to a constant. Its
         // type is no proof: `relation.find { … }` is typed as `find(id)`,
         // which raises where the block's answers nil, and of a parameter's
-        // callers one hands in a record and another what has no type. A model
-        // with a `nil?` of its own is not among them: see `AppDefinitions`.
+        // callers one hands in a record and another what has no type. How
+        // that nil is asked is the next question, see `nil_overridden`.
         let read = is_effect_free_reader(r);
         let grounding = match (grounding, r.ty.as_ref()) {
             (Grounding::NeverBlank { nilable: false }, Some(Ty::Class { id, .. })) if read && defs.records.contains(id) => {
                 Grounding::NeverBlank { nilable: true }
             }
             (g, _) => g,
+        };
+        // A model whose `nil?` the app answers cannot be asked it: a record
+        // answers `present?` with `true` and `blank?` with `false` by
+        // ActiveRecord's own definition (`active_record/core.rb`), whatever
+        // it says about `nil?`, so a nil test answers for the null object
+        // rather than for whether the record is there. The shared runtime
+        // predicate is what the untyped receivers already use, it asks
+        // neither `nil?` nor an `equal?` the app could reopen as readily,
+        // and it answers for the nil a record's type does not rule out as
+        // well as for the record. A nilable receiver is `Article | Nil`, so
+        // the type is read with `Nil` out. `presence` is left alone: it is
+        // the value itself either way.
+        //
+        // Twice narrowed, because twice the app may answer for itself.
+        // Only where this file would otherwise answer: a NILABLE receiver,
+        // whose nil arm is written whatever its effects, or an effect-free
+        // one, which folds. An EFFECTFUL non-nilable receiver —
+        // `Article.create!(attrs).blank?` — falls through the purity gate
+        // below and keeps the call it came with, and on this family that
+        // call reaches the real method.
+        // And only where the app does not declare THIS predicate above the
+        // model: one it declares there overrides ActiveRecord's, and that
+        // is the answer Rails gives (`blank_answered`, `present_answered`).
+        let answered_above =
+            if matches!(pred, Pred::Blank) { &defs.blank_answered } else { &defs.present_answered };
+        let null_object = match non_nil_ty(r) {
+            Ty::Class { ref id, .. } if defs.nil_overridden.contains(id) => {
+                Some(answered_above.get(id).copied())
+            }
+            _ => None,
+        };
+        let grounding = match (grounding, pred, null_object) {
+            // A class of the app declares the predicate above the model, so
+            // Ruby takes the answer from there and the call has to reach it.
+            // That is what `OwnDispatch` is, and what this pass already
+            // answers for a model that declares one in its own body: an
+            // inherited one is the same answer, one class further up.
+            (_, Pred::Blank | Pred::Present, Some(Some(Answered::Dispatch))) => {
+                Grounding::OwnDispatch
+            }
+            // A null object's record otherwise: the app answers `nil?` for
+            // it, so the nil test this pass would write reads THAT answer,
+            // which Rails never consults for these two. The shared predicate
+            // answers ActiveRecord's own and asks the app nothing.
+            (Grounding::NeverBlank { nilable }, Pred::Blank | Pred::Present, Some(answered))
+                if (nilable || read) && answered != Some(Answered::Keep) =>
+            {
+                Grounding::Runtime
+            }
+            (g, _, _) => g,
         };
         (pred, grounding, r.ty.clone(), read)
     };
@@ -763,7 +1049,20 @@ fn try_rewrite(
             _ => None,
         }
     };
-    let pure_recv = pure_recv || assign_handle.is_some();
+    // The handle stands in for a RE-READ, and only the forms that read the
+    // receiver more than once need one. The folds do the opposite: they drop
+    // the receiver, and an assignment cannot be dropped, because the write
+    // goes with it — `(@selected = article).present?` became a bare `true`
+    // and `@selected` kept its old value, with nothing reported. So the
+    // handle does not make an assignment pure for those; the assignment
+    // stays the receiver and the runtime predicate takes it as an argument,
+    // which reads it exactly once and keeps the write.
+    let folds_recv = matches!(
+        (&grounding, pred),
+        (NeverBlank { nilable: false }, Pred::Blank | Pred::Present) | (AlwaysNil, _)
+    );
+    let assigned_recv = assign_handle.is_some() && folds_recv;
+    let pure_recv = pure_recv || (assign_handle.is_some() && !folds_recv);
     let method_name = match pred {
         Pred::Blank => "blank?",
         Pred::Present => "present?",
@@ -826,7 +1125,10 @@ fn try_rewrite(
         recv_ty.as_ref().map(non_nil_of),
         Some(Ty::Class { .. }) | None
     );
-    if needs_pure && !pure_recv && builtin_recv {
+    // An assignment receiver of a fold takes it too, whatever the type: the
+    // argument position is where a receiver that must not be dropped belongs,
+    // and for a record the helper answers what ActiveRecord answers.
+    if needs_pure && !pure_recv && (builtin_recv || assigned_recv) {
         let span = expr.span;
         let leading_blank_line = expr.leading_blank_line;
         let old = std::mem::replace(&mut *expr.node, ExprNode::SelfRef);
@@ -836,6 +1138,37 @@ fn try_rewrite(
             Pred::Presence => nullable(non_nil_ty(&r)),
         };
         *expr = runtime_predicate(span, r, pred, ret);
+        expr.leading_blank_line = leading_blank_line;
+        return true;
+    }
+    // A `.reload` call on an effect-free reader (`record.reload.present?`):
+    // `is_effect_free_reader` excludes `reload` so multi-occurrence rewrites
+    // never re-run it, but for a non-nil `NeverBlank` model predicate we can
+    // still evaluate `reload` exactly once and lower via `nil?` (`!r.nil?` /
+    // `r.nil?`) without dropping the reload or falling back to dynamic dispatch
+    // that strict targets cannot compile.
+    let is_reload_on_pure = {
+        let ExprNode::Send { recv: Some(r), .. } = &*expr.node else { unreachable!() };
+        matches!(
+            &*r.node,
+            ExprNode::Send { recv, method, args, block: None, .. }
+                if method.as_str() == "reload"
+                    && args.is_empty()
+                    && recv.as_ref().map_or(true, is_effect_free_reader)
+        )
+    };
+    if needs_pure
+        && !pure_recv
+        && is_reload_on_pure
+        && matches!(grounding, NeverBlank { nilable: false })
+        && matches!(pred, Pred::Blank | Pred::Present)
+    {
+        let span = expr.span;
+        let leading_blank_line = expr.leading_blank_line;
+        let old = std::mem::replace(&mut *expr.node, ExprNode::SelfRef);
+        let ExprNode::Send { recv: Some(r), .. } = old else { unreachable!() };
+        *expr = rewrite_never_blank(span, r, pred, true);
+        expr.span = span;
         expr.leading_blank_line = leading_blank_line;
         return true;
     }

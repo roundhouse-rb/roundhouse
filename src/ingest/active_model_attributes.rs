@@ -297,6 +297,17 @@ fn synthesized_source(lc: &LibraryClass, attrs: &[Attr]) -> String {
         }
     }
     body.push_str("  end\n\n");
+    let attr_list = attrs
+        .iter()
+        .map(|a| format!("{:?}", a.name.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "attribute_names") {
+        body.push_str(&format!("  def self.attribute_names\n    [{attr_list}]\n  end\n\n"));
+    }
+    if !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attribute_names") {
+        body.push_str(&format!("  def attribute_names\n    [{attr_list}]\n  end\n\n"));
+    }
     for attr in attrs {
         let a = attr.name.as_str();
         if attr.default.is_some() {

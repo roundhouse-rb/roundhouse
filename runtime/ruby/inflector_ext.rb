@@ -9,14 +9,13 @@ module Inflector
   PARAMETERIZE_RUNS = /-{2,}/.freeze
   PARAMETERIZE_EDGES = /\A-|-\z/.freeze
 
-  # AS `String#parameterize`, default separator: downcase, squash
-  # non-alphanumerics to "-", collapse runs, trim edges. (No
-  # transliteration pass — non-ASCII chars drop like Rails'
-  # post-transliterate "?" placeholders do under gsub.) Separator-kwarg
-  # call sites stay on the CRuby overlay's String reopen; only the
-  # zero-arg form grounds here.
+  # AS `String#parameterize`, default separator: transliterate, downcase,
+  # squash non-alphanumerics to "-", collapse runs, trim edges.
+  # Separator-kwarg call sites stay on the CRuby overlay's String reopen;
+  # only the zero-arg form grounds here.
   def self.parameterize(str)
-    str.downcase
+    ascii = str.ascii_only? ? str : ActiveSupport::Inflector.transliterate(str)
+    ascii.downcase
        .gsub(PARAMETERIZE_SQUASH, "-")
        .gsub(PARAMETERIZE_RUNS, "-")
        .gsub(PARAMETERIZE_EDGES, "")

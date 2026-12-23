@@ -103,6 +103,7 @@ pub fn synthesize_attachment_model(app: &mut App) {
             polymorphic_targets: Vec::new(),
             default: None,
             touch: None,
+            counter_cache: None,
             foreign_type: None,
             primary_key: None,
             scope: None,
@@ -134,6 +135,7 @@ pub fn synthesize_attachment_model(app: &mut App) {
         class_attr_defaults: indexmap::IndexMap::new(),
         lexical_shadows: Vec::new(),
         shares_attributes_with_clones: false,
+        imported_by_gem: false,
         commit_callbacks_reversed,
         singleton_coders: Vec::new(),
     });

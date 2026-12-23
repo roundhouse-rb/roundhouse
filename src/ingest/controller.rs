@@ -7,7 +7,7 @@ use ruby_prism::Node;
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{Action, Comment, Controller, ControllerBodyItem, LayoutCall, LayoutDecl, LayoutValue, RenderTarget};
 use crate::effect::EffectSet;
-use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, LValue, Literal};
 use crate::span::Span;
 use crate::ty::{Row, Ty};
 
@@ -2154,6 +2154,216 @@ fn scope_gap(file: &str, macro_name: &str, key: &str) -> IngestError {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GuardRefusal {
+    RailsRaises,
+    Unread,
+}
+
+fn guard_gap(file: &str, macro_name: &str, key: &str, refusal: GuardRefusal) -> IngestError {
+    let why = match refusal {
+        GuardRefusal::RailsRaises => {
+            "holds a String, for which Rails raises ArgumentError as the class loads (it takes a Symbol, a lambda/proc or an array of them)"
+        }
+        GuardRefusal::Unread => {
+            "is not a Symbol, a lambda/proc or a literal array of them; the filter is refused rather than silently run without its condition"
+        }
+    };
+    IngestError::Unsupported { file: file.into(), message: format!("`{macro_name}` `{key}:` {why}") }
+}
+
+fn unread_options_gap(file: &str, macro_name: &str) -> IngestError {
+    IngestError::Unsupported {
+        file: file.into(),
+        message: format!(
+            "`{macro_name}` takes an argument or option that is not a literal, which may hold its conditions; the filter is refused rather than silently run without them"
+        ),
+    }
+}
+
+pub(super) fn unread_filter_gap(file: &str, filter: &crate::dialect::Filter) -> IngestError {
+    use crate::dialect::FilterKind;
+    let macro_name = match filter.kind {
+        FilterKind::Before => "before_action",
+        FilterKind::Around => "around_action",
+        FilterKind::After => "after_action",
+        FilterKind::Skip => "skip_before_action",
+        FilterKind::SkipAround => "skip_around_action",
+        FilterKind::SkipAfter => "skip_after_action",
+    };
+    let call = format!("{macro_name} :{}", filter.target.as_str());
+    if filter.unread_options {
+        unread_options_gap(file, &call)
+    } else {
+        guard_gap(file, &call, "if:`/`unless", GuardRefusal::Unread)
+    }
+}
+
+#[derive(Default)]
+struct FilterGuards {
+    if_cond: Option<Symbol>,
+    unless_cond: Option<Symbol>,
+    if_cond_expr: Option<Expr>,
+    unless_cond_expr: Option<Expr>,
+}
+
+impl FilterGuards {
+    fn read(&mut self, key: &str, value: &Expr, skip: bool) -> Result<(), GuardRefusal> {
+        let is_if = key == "if";
+        let (cond, cond_expr) = if is_if {
+            (&mut self.if_cond, &mut self.if_cond_expr)
+        } else {
+            (&mut self.unless_cond, &mut self.unless_cond_expr)
+        };
+        (*cond, *cond_expr) = (None, None);
+        let lit_bool = |value: bool| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value } });
+        let elements = match &*value.node {
+            ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } } => &[],
+            ExprNode::Lit { value: Literal::Str { value } } if value.trim().is_empty() => &[],
+            ExprNode::Array { elements, .. } => elements.as_slice(),
+            _ => std::slice::from_ref(value),
+        };
+        if elements.iter().any(|e| matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } })) {
+            return Err(GuardRefusal::RailsRaises);
+        }
+        match elements {
+            // Rails replaces the callback with an unconditional copy here, so the skip must stay and never hold.
+            [] if skip => *cond_expr = Some(lit_bool(!is_if)),
+            [] => {}
+            [only] if ir_symbol(only).is_some() => *cond = ir_symbol(only),
+            _ => {
+                // Rails appends a skip's conditions to the opposite option of the callback, which swaps "all" and "any".
+                let op = if is_if != skip { BoolOpKind::And } else { BoolOpKind::Or };
+                let conds: Option<Vec<Expr>> = elements.iter().map(guard_condition).collect();
+                *cond_expr = conds.ok_or(GuardRefusal::Unread)?.into_iter().reduce(|left, right| {
+                    let surface = BoolOpSurface::Symbol;
+                    Expr::new(Span::synthetic(), ExprNode::BoolOp { op, surface, left, right })
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn guard_condition(e: &Expr) -> Option<Expr> {
+    if let Some(method) = ir_symbol(e) {
+        return Some(Expr::new(
+            e.span,
+            ExprNode::Send { recv: None, method, args: vec![], block: None, parenthesized: false },
+        ));
+    }
+    let lambda = match &*e.node {
+        ExprNode::Send { recv: None, method, args, block: Some(b), .. }
+            if args.is_empty() && matches!(method.as_str(), "lambda" | "proc") =>
+        {
+            b
+        }
+        _ => e,
+    };
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*lambda.node else {
+        return None;
+    };
+    let mut body = without_tail_jump(body);
+    if matches!(&*body.node, ExprNode::Seq { exprs } if exprs.is_empty()) {
+        return Some(Expr::new(body.span, ExprNode::Lit { value: Literal::Bool { value: false } }));
+    }
+    if jumps_out_of_guard(&body) {
+        return None;
+    }
+    // Not extracted without it: the default's code runs before the body in Rails.
+    if extra_params.iter().any(|p| p.default.is_some()) {
+        return None;
+    }
+    let formals = params.iter().chain(rest_param).chain(block_param).chain(extra_params.iter().map(|p| &p.name));
+    if formals.clone().any(|name| reads_local(&body, name)) {
+        let [controller] = params.as_slice() else { return None };
+        if formals.count() != 1 || super::app::body_shadows_param(&body, controller) {
+            return None;
+        }
+        call_on_self(&mut body, controller);
+        super::app::rewrite_var_to_self_ref(&mut body, controller);
+    }
+    Some(body)
+}
+
+fn call_on_self(e: &mut Expr, controller: &Symbol) {
+    e.node.for_each_child_mut(&mut |c| call_on_self(c, controller));
+    if let ExprNode::Send { recv, method, .. } = &mut *e.node
+        && method.as_str().starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && !method.as_str().ends_with('=')
+        && recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Var { name, .. } if name == controller))
+    {
+        // Not `self.params`: the later passes know the request's readers by their receiverless spelling.
+        *recv = None;
+    }
+}
+
+fn without_tail_jump(body: &Expr) -> Expr {
+    match &*body.node {
+        ExprNode::Return { value } | ExprNode::Next { value: Some(value) } => value.clone(),
+        ExprNode::Seq { exprs } if !exprs.is_empty() => {
+            let mut exprs = exprs.clone();
+            let last = exprs.pop().expect("checked non-empty");
+            exprs.push(without_tail_jump(&last));
+            Expr::new(body.span, ExprNode::Seq { exprs })
+        }
+        _ => body.clone(),
+    }
+}
+
+fn jumps_out_of_guard(body: &Expr) -> bool {
+    fn returns(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Return { .. });
+        // A `-> { … }` held as a value keeps its own `return`; one in a call's block leaves the guard.
+        let is_call_block = |c: &Expr| match &*e.node {
+            ExprNode::Send { block: Some(b), method, .. } => std::ptr::eq(b, c) && method.as_str() != "lambda",
+            _ => false,
+        };
+        e.node.for_each_child(&mut |c| match &*c.node {
+            ExprNode::Lambda { body, .. } if is_call_block(c) => found = found || returns(body),
+            ExprNode::Lambda { .. } => {}
+            _ => found = found || returns(c),
+        });
+        found
+    }
+    fn breaks(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Break { .. });
+        if !matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::While { .. }) {
+            e.node.for_each_child(&mut |c| found = found || breaks(c));
+        }
+        found
+    }
+    contains_next_outside_loop_or_block(body) || returns(body) || breaks(body)
+}
+
+fn reads_local(e: &Expr, name: &Symbol) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Var { name: n, .. } if n == name);
+    e.node.for_each_child(&mut |c| found = found || reads_local(c, name));
+    found
+}
+
+fn option_pairs<'a>(options: &Node<'a>) -> (Vec<ruby_prism::AssocNode<'a>>, bool) {
+    let elements = match (options.as_keyword_hash_node(), options.as_hash_node()) {
+        (Some(hash), _) => hash.elements(),
+        (_, Some(hash)) => hash.elements(),
+        _ => return (Vec::new(), false),
+    };
+    let mut pairs = Vec::new();
+    let mut complete = true;
+    for element in elements.iter() {
+        if let Some(pair) = element.as_assoc_node() {
+            pairs.push(pair);
+        } else if let Some(value) = element.as_assoc_splat_node().and_then(|splat| splat.value()) {
+            let (inner, inner_complete) = option_pairs(&value);
+            pairs.extend(inner);
+            complete &= inner_complete;
+        } else {
+            complete = false;
+        }
+    }
+    (pairs, complete)
+}
+
 /// Recognize a controller filter declaration (`before_action`,
 /// `around_action`, `after_action`, `skip_before_action`) and return one
 /// [`Filter`] per leading symbol target, all sharing the call's `only:` /
@@ -2169,11 +2379,12 @@ fn scope_gap(file: &str, macro_name: &str, key: &str) -> IngestError {
 /// round-trip verbatim, and have their ivars harvested directly during
 /// analyze.
 ///
-/// Returns `Err` only for an `only:`/`except:` value
+/// Returns `Err` for an `only:`/`except:` value
 /// `is_recognized_scope_value` declines — never silently, since an
 /// unreadable scope would otherwise read as "every action" (see that
-/// function's doc comment). Every other unmodeled shape still falls
-/// through to `Ok(None)`, unchanged.
+/// function's doc comment) — for a String `if:`/`unless:`, and for a
+/// block or lambda target whose conditions cannot be read. Every other
+/// unmodeled shape still falls through to `Ok(None)`.
 pub(super) fn parse_filter_call(
     stmt: &Node<'_>,
     file: &str,
@@ -2234,13 +2445,12 @@ fn parse_filter_call_with_consts(
     let mut except: Vec<Symbol> = Vec::new();
     let mut only_style = crate::expr::ArrayStyle::default();
     let mut except_style = crate::expr::ArrayStyle::default();
-    let mut if_cond: Option<Symbol> = None;
-    let mut unless_cond: Option<Symbol> = None;
-    let mut if_cond_expr: Option<Expr> = None;
-    let mut unless_cond_expr: Option<Expr> = None;
+    let mut guards = FilterGuards::default();
     let mut unread_guard = false;
     let mut unread_options = false;
     let mut only_present = false;
+    let mut block_target = call.block().is_some_and(|b| b.as_block_node().is_some());
+    let mut unread: Option<IngestError> = None;
 
     for arg in args.arguments().iter() {
         if let Some(sym) = symbol_value(&arg) {
@@ -2255,20 +2465,28 @@ fn parse_filter_call_with_consts(
             ));
             continue;
         }
-        let Some(kh) = arg.as_keyword_hash_node() else {
+        if targets.is_empty() && !block_target && is_lambda_literal(&arg) {
+            block_target = true;
+            continue;
+        }
+        let (pairs, complete) = option_pairs(&arg);
+        // Not read for a block target: ingest writes `**{ if: :a? }, only: :b` as a `merge` call, whose options the lowering never sees.
+        let merged = block_target
+            && arg.as_keyword_hash_node().is_some_and(|hash| {
+                let elements = hash.elements();
+                elements.len() > 1 && elements.iter().any(|e| e.as_assoc_splat_node().is_some())
+            });
+        if !complete || merged {
             unread_guard = true;
             unread_options = true;
-            continue;
-        };
-        for el in kh.elements().iter() {
-            let Some(assoc) = el.as_assoc_node() else {
-                unread_guard = true;
-                unread_options = true;
-                continue;
-            };
+        }
+        for assoc in pairs {
             let Some(key) = symbol_value(&assoc.key()) else {
-                unread_guard = true;
-                unread_options = true;
+                // Rails looks its options up by Symbol, so a String key is one it never reads.
+                if assoc.key().as_string_node().is_none() {
+                    unread_guard = true;
+                    unread_options = true;
+                }
                 continue;
             };
             let value = assoc.value();
@@ -2288,18 +2506,21 @@ fn parse_filter_call_with_consts(
                     except = list;
                     except_style = symbol_list_style(&value);
                 }
-                // Symbol-form guards carry the predicate name;
-                // lambda/proc guards carry their body expression. Any
-                // other value is a guard this cannot read.
-                "if" => {
-                    if_cond = symbol_value(&value).map(|s| Symbol::from(s.as_str()));
-                    if_cond_expr = lambda_body_expr(&value, file);
-                    unread_guard |= if_cond.is_none() && if_cond_expr.is_none();
-                }
-                "unless" => {
-                    unless_cond = symbol_value(&value).map(|s| Symbol::from(s.as_str()));
-                    unless_cond_expr = lambda_body_expr(&value, file);
-                    unread_guard |= unless_cond.is_none() && unless_cond_expr.is_none();
+                "if" | "unless" => {
+                    let read = match ingest_expr(&value, file) {
+                        Ok(value) => guards.read(&key, &value, kind.is_skip()),
+                        Err(_) => Err(GuardRefusal::Unread),
+                    };
+                    match read {
+                        Ok(()) => {}
+                        Err(refusal @ GuardRefusal::RailsRaises) => {
+                            return Err(guard_gap(file, macro_name, &key, refusal));
+                        }
+                        Err(refusal) => {
+                            unread_guard = true;
+                            unread.get_or_insert_with(|| guard_gap(file, macro_name, &key, refusal));
+                        }
+                    }
                 }
                 "prepend" => {
                     if value.as_true_node().is_some() {
@@ -2315,6 +2536,9 @@ fn parse_filter_call_with_consts(
     }
 
     if targets.is_empty() {
+        if block_target && unread_guard {
+            return Err(unread.unwrap_or_else(|| unread_options_gap(file, macro_name)));
+        }
         return Ok(None);
     }
 
@@ -2330,10 +2554,10 @@ fn parse_filter_call_with_consts(
                 except: except.clone(),
                 only_style,
                 except_style,
-                if_cond: if_cond.clone(),
-                unless_cond: unless_cond.clone(),
-                if_cond_expr: if_cond_expr.clone(),
-                unless_cond_expr: unless_cond_expr.clone(),
+                if_cond: guards.if_cond.clone(),
+                unless_cond: guards.unless_cond.clone(),
+                if_cond_expr: guards.if_cond_expr.clone(),
+                unless_cond_expr: guards.unless_cond_expr.clone(),
                 unread_guard,
                 unread_options,
                 only_present,
@@ -2395,10 +2619,7 @@ fn parse_forgery_macro(
     let mut except: Vec<Symbol> = Vec::new();
     let mut only_style = crate::expr::ArrayStyle::default();
     let mut except_style = crate::expr::ArrayStyle::default();
-    let mut if_cond: Option<Symbol> = None;
-    let mut unless_cond: Option<Symbol> = None;
-    let mut if_cond_expr: Option<Expr> = None;
-    let mut unless_cond_expr: Option<Expr> = None;
+    let mut guards = FilterGuards::default();
     let mut only_present = false;
     let mut known_with = true;
     let mut strategy = Symbol::from("null_session");
@@ -2432,19 +2653,12 @@ fn parse_forgery_macro(
                     except = list;
                     except_style = symbol_list_style(&value);
                 }
-                "if" => {
-                    if_cond = symbol_value(&value).map(|s| Symbol::from(s.as_str()));
-                    if_cond_expr = lambda_body_expr(&value, file);
-                    if if_cond.is_none() && if_cond_expr.is_none() {
-                        return Ok(None);
-                    }
-                }
-                "unless" => {
-                    unless_cond = symbol_value(&value).map(|s| Symbol::from(s.as_str()));
-                    unless_cond_expr = lambda_body_expr(&value, file);
-                    if unless_cond.is_none() && unless_cond_expr.is_none() {
-                        return Ok(None);
-                    }
+                "if" | "unless" => {
+                    let read = match ingest_expr(&value, file) {
+                        Ok(value) => guards.read(&key, &value, !protect),
+                        Err(_) => Err(GuardRefusal::Unread),
+                    };
+                    read.map_err(|refusal| guard_gap(file, macro_name, &key, refusal))?;
                 }
                 // `skip_forgery_protection`'s own default; nothing to model.
                 "raise" if !protect => {}
@@ -2481,10 +2695,10 @@ fn parse_forgery_macro(
         except,
         only_style,
         except_style,
-        if_cond,
-        unless_cond,
-        if_cond_expr,
-        unless_cond_expr,
+        if_cond: guards.if_cond,
+        unless_cond: guards.unless_cond,
+        if_cond_expr: guards.if_cond_expr,
+        unless_cond_expr: guards.unless_cond_expr,
         unread_guard: false,
         unread_options: false,
         only_present,
@@ -2621,8 +2835,8 @@ fn ingest_with_options_filter_call(
             None => Ok(vec![ingest_controller_body_item(&stmt, file, Vec::new())?]),
         }
     };
-    // A merged `if:`/`unless:` guard `Filter` cannot carry (an Array,
-    // say) is declined rather than silently dropped.
+    // A merged `if:`/`unless:` that is not a Symbol or a lambda is
+    // declined rather than silently dropped.
     let Some(source) = super::with_options::merged_call_source(call, options, 0, true, file)? else {
         return walk(call.as_node());
     };
@@ -2637,23 +2851,11 @@ fn ingest_with_options_filter_call(
     walk(stmt)
 }
 
-/// Body expression of a lambda/proc-form filter guard (`-> { … }` /
-/// `proc { … }`). None for symbol-form guards or unparseable bodies —
-/// callers fall back to carrying only the symbol name (or nothing).
-fn lambda_body_expr(node: &Node<'_>, file: &str) -> Option<Expr> {
-    let body = if let Some(lambda) = node.as_lambda_node() {
-        lambda.body()?
-    } else if let Some(call) = node.as_call_node() {
-        // `proc { … }` / `lambda { … }` call forms.
-        let name = constant_id_str(&call.name()).to_string();
-        if name != "proc" && name != "lambda" {
-            return None;
-        }
-        call.block()?.as_block_node()?.body()?
-    } else {
-        return None;
-    };
-    ingest_expr(&body, file).ok()
+fn is_lambda_literal(node: &Node<'_>) -> bool {
+    node.as_lambda_node().is_some()
+        || node.as_call_node().is_some_and(|call| {
+            call.receiver().is_none() && call.block().is_some() && matches!(constant_id_str(&call.name()), "lambda" | "proc")
+        })
 }
 
 /// The filter macros whose target may be a lambda/proc/block literal
@@ -2752,8 +2954,7 @@ impl LambdaFilterTarget {
 /// Unwrap a lambda/proc literal already ingested to IR — `-> { … }`
 /// (`ExprNode::Lambda` directly) or `lambda { … }` / `proc { … }` (a
 /// receiverless `Send` to that name carrying the block, itself a
-/// `Lambda`). The IR-level twin of `lambda_body_expr` above, one stage
-/// later and returning the body rather than re-ingesting it.
+/// `Lambda`).
 pub(super) fn ir_lambda_body(e: &Expr) -> Option<Expr> {
     match &*e.node {
         ExprNode::Lambda { body, .. } => Some(body.clone()),
@@ -2973,10 +3174,7 @@ pub(crate) fn lambda_filter_target_with_consts(
     let body = restructure_next_in_block(&body)?;
     let mut only: Vec<Symbol> = Vec::new();
     let mut except: Vec<Symbol> = Vec::new();
-    let mut if_cond: Option<Symbol> = None;
-    let mut unless_cond: Option<Symbol> = None;
-    let mut if_cond_expr: Option<Expr> = None;
-    let mut unless_cond_expr: Option<Expr> = None;
+    let mut guards = FilterGuards::default();
     let mut unread_guard = false;
     let mut unread_options = false;
     let mut only_present = false;
@@ -2999,6 +3197,9 @@ pub(crate) fn lambda_filter_target_with_consts(
             continue;
         };
         for (k, v) in entries {
+            if matches!(&*k.node, ExprNode::Lit { value: Literal::Str { .. } }) {
+                continue;
+            }
             let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
                 unread_guard = true;
                 unread_options = true;
@@ -3022,16 +3223,7 @@ pub(crate) fn lambda_filter_target_with_consts(
                         unread_options = true;
                     }
                 },
-                "if" => {
-                    if_cond = ir_symbol(v);
-                    if_cond_expr = ir_lambda_body(v);
-                    unread_guard |= if_cond.is_none() && if_cond_expr.is_none();
-                }
-                "unless" => {
-                    unless_cond = ir_symbol(v);
-                    unless_cond_expr = ir_lambda_body(v);
-                    unread_guard |= unless_cond.is_none() && unless_cond_expr.is_none();
-                }
+                "if" | "unless" => unread_guard |= guards.read(key.as_str(), v, false).is_err(),
                 "prepend" => match &*v.node {
                     ExprNode::Lit { value: Literal::Bool { value: true } } => prepend = true,
                     ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil } => {}
@@ -3049,10 +3241,10 @@ pub(crate) fn lambda_filter_target_with_consts(
         body,
         only,
         except,
-        if_cond,
-        unless_cond,
-        if_cond_expr,
-        unless_cond_expr,
+        if_cond: guards.if_cond,
+        unless_cond: guards.unless_cond,
+        if_cond_expr: guards.if_cond_expr,
+        unless_cond_expr: guards.unless_cond_expr,
         unread_guard,
         unread_options,
         only_present,
@@ -3177,10 +3369,7 @@ fn around_block_filter_with_consts(
     let mut only: Vec<Symbol> = Vec::new();
     let mut except: Vec<Symbol> = Vec::new();
     let mut only_present = false;
-    let mut if_cond: Option<Symbol> = None;
-    let mut unless_cond: Option<Symbol> = None;
-    let mut if_cond_expr: Option<Expr> = None;
-    let mut unless_cond_expr: Option<Expr> = None;
+    let mut guards = FilterGuards::default();
     for a in args {
         let unwrapped = match &*a.node {
             ExprNode::KeywordSplat { value } => value,
@@ -3205,15 +3394,10 @@ fn around_block_filter_with_consts(
                 "except" if resolve_expr_symbol_list(v, owner, consts).is_some() => {
                     except = resolve_expr_symbol_list(v, owner, consts).expect("checked");
                 }
-                "if" if ir_symbol(v).is_some() => if_cond = ir_symbol(v),
-                "if" if zero_param_lambda_body(v).is_some() => if_cond_expr = zero_param_lambda_body(v),
-                "unless" if ir_symbol(v).is_some() => unless_cond = ir_symbol(v),
-                "unless" if zero_param_lambda_body(v).is_some() => {
-                    unless_cond_expr = zero_param_lambda_body(v)
-                }
+                "if" | "unless" if guards.read(key.as_str(), v, false).is_ok() => {}
                 _ => {
                     return refuse(format!(
-                        "around_action's `{}:` option is not a Symbol/Array-of-Symbols (only/except) or a Symbol/zero-param lambda (if/unless), which this cannot represent",
+                        "around_action's `{}:` option is not a Symbol/Array-of-Symbols (only/except) or a Symbol/lambda/Array of them (if/unless), which this cannot represent",
                         key.as_str()
                     ));
                 }
@@ -3285,10 +3469,10 @@ fn around_block_filter_with_consts(
         except,
         only_style: crate::expr::ArrayStyle::default(),
         except_style: crate::expr::ArrayStyle::default(),
-        if_cond,
-        unless_cond,
-        if_cond_expr,
-        unless_cond_expr,
+        if_cond: guards.if_cond,
+        unless_cond: guards.unless_cond,
+        if_cond_expr: guards.if_cond_expr,
+        unless_cond_expr: guards.unless_cond_expr,
         unread_guard: false,
         unread_options: false,
         only_present,
@@ -3311,38 +3495,6 @@ fn around_block_filter_with_consts(
         effects: EffectSet::pure(),
     };
     Some(Ok((filter, action)))
-}
-
-/// `-> { … }` / `lambda { … }` / `proc { … }` with NO params (and no
-/// rest/keyword/block param) → its body. Stricter than `ir_lambda_body`
-/// (which unwraps regardless of arity): an `if:`/`unless:` guard with a
-/// NAMED param wouldn't be a zero-arg predicate Rails could call the same
-/// way, so this is the check `around_block_filter`'s option validation
-/// needs that `ir_lambda_body` alone doesn't give it.
-fn zero_param_lambda_body(e: &Expr) -> Option<Expr> {
-    fn bare(params: &[Symbol], rest: &Option<Symbol>, blk: &Option<Symbol>, extra: &[crate::dialect::Param]) -> bool {
-        params.is_empty() && rest.is_none() && blk.is_none() && extra.is_empty()
-    }
-    match &*e.node {
-        ExprNode::Lambda { params, rest_param, block_param, extra_params, body, .. }
-            if bare(params, rest_param, block_param, extra_params) =>
-        {
-            Some(body.clone())
-        }
-        ExprNode::Send { recv: None, method, args, block: Some(b), .. }
-            if args.is_empty() && matches!(method.as_str(), "lambda" | "proc") =>
-        {
-            match &*b.node {
-                ExprNode::Lambda { params, rest_param, block_param, extra_params, body, .. }
-                    if bare(params, rest_param, block_param, extra_params) =>
-                {
-                    Some(body.clone())
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
 }
 
 /// `true` when `name` appears in `text` immediately followed (modulo

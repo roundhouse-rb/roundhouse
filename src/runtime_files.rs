@@ -10,6 +10,9 @@ static FILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/runtime_file
 #[cfg(target_arch = "wasm32")]
 static FILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/runtime_const_sources.rs"));
 
+/// The files of [`ruby_sources`], without comment lines and the bodies of multi-line `def`s.
+static DECLARATIONS: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/runtime_declarations.rs"));
+
 /// Directories no walk descends into — the same list the app-directory
 /// walkers in `project.rs` apply, so a scaffold's `static/` or the
 /// `ruby_overlay/` (walked separately) stay out of the base set.
@@ -53,7 +56,14 @@ fn under(dir: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 /// Real framework and shim declarations, without tests or emit scaffolds.
+/// Methods are empty: what reads these asks for constants alone.
 pub(crate) fn ruby_sources() -> impl Iterator<Item = (&'static str, &'static str)> {
+    DECLARATIONS.iter().copied()
+}
+
+/// The files of [`ruby_sources`] as they are written.
+#[cfg(test)]
+pub(crate) fn whole_ruby_sources() -> impl Iterator<Item = (&'static str, &'static str)> {
     FILES
         .iter()
         .filter(|(path, _)| {

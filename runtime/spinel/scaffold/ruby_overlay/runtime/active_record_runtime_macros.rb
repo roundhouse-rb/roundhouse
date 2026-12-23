@@ -23,6 +23,7 @@ module ActiveRecord
       # Rails replaces a symbol registered again, with the later options.
       @__runtime_callbacks[kind].reject! { |callback, _| callback.is_a?(Symbol) && names.include?(callback) }
       @__runtime_callbacks[kind].concat(entries)
+      ActiveRecord::Base.__bump_runtime_callbacks_version!
       __runtime_callbacks_module.module_eval do
         next if method_defined?(kind == :after_initialize ? :initialize : kind, false)
         if kind == :after_initialize
@@ -93,9 +94,37 @@ module ActiveRecord
       end
     end
 
+    NO_RUNTIME_CALLBACKS = [].freeze
+
+    def self.__runtime_callbacks_version
+      @__runtime_callbacks_version ||= 0
+    end
+
+    def self.__bump_runtime_callbacks_version!
+      @__runtime_callbacks_version = (@__runtime_callbacks_version || 0) + 1
+    end
+
     def self.__runtime_callbacks_for(kind)
       own = @__runtime_callbacks ? @__runtime_callbacks[kind] : []
       superclass.respond_to?(:__runtime_callbacks_for) ? superclass.__runtime_callbacks_for(kind) + own : own
+    end
+
+    def self.__resolved_runtime_callbacks_for(kind)
+      ver = ActiveRecord::Base.__runtime_callbacks_version
+      if @__resolved_runtime_callbacks_ver != ver
+        @__resolved_runtime_callbacks = {}
+        @__resolved_runtime_callbacks_ver = ver
+      end
+      cached = @__resolved_runtime_callbacks[kind]
+      return cached unless cached.nil?
+      chain = __runtime_callbacks_for(kind)
+      resolved = if chain.empty?
+        NO_RUNTIME_CALLBACKS
+      else
+        # An ancestor's symbol registered again below is the one entry, at its later place.
+        chain.each_with_index.reject { |(cb, _), i| cb.is_a?(Symbol) && chain[(i + 1)..].any? { |(later, _)| later == cb } }.map(&:first).freeze
+      end
+      @__resolved_runtime_callbacks[kind] = resolved
     end
 
     # The subclass's wrapper runs the whole chain, its ancestors' entries first; an ancestor's own wrapper, reached
@@ -113,9 +142,8 @@ module ActiveRecord
     end
 
     def __run_runtime_callbacks(kind)
-      chain = self.class.__runtime_callbacks_for(kind)
-      # An ancestor's symbol registered again below is the one entry, at its later place.
-      chain = chain.each_with_index.reject { |(cb, _), i| cb.is_a?(Symbol) && chain[(i + 1)..].any? { |(later, _)| later == cb } }.map(&:first)
+      chain = self.class.__resolved_runtime_callbacks_for(kind)
+      return if chain.empty?
       chain.each do |callback, options|
         next unless __runtime_callback_condition(options)
         __call_runtime_callback(callback, kind)

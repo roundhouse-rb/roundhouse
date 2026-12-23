@@ -1,0 +1,54 @@
+{
+  "test/cases/railtie_test.rb": {
+    "RailtieTest#test_GlobalID.app_for_Blog::Application_defaults_to_blog": {
+      "kind": "out_of_scope",
+      "reason": "Boots a Rails::Application subclass so that globalid's Railtie runs its initializers from config.global_id. An emitted tree has no Railties and no initialize!: the compiler reads the application's name and writes Rails::Application#global_id_app."
+    },
+    "RailtieTest#test_GlobalID.app_can_be_set_with_config.global_id.app_=": {
+      "kind": "out_of_scope",
+      "reason": "Boots a Rails::Application subclass so that globalid's Railtie runs its initializers from config.global_id. An emitted tree has no Railties and no initialize!: an app sets the name with GlobalID.app=."
+    },
+    "RailtieTest#test_SignedGlobalID.expires_in_can_be_explicitly_set_to_nil_with_config.global_id.expires_in": {
+      "kind": "out_of_scope",
+      "reason": "Boots a Rails::Application subclass so that globalid's Railtie runs its initializers from config.global_id. An emitted tree has no Railties and no initialize!: an app sets the default expiry with SignedGlobalID.expires_in=."
+    },
+    "RailtieTest#test_GlobalID.use_polymorphic_name_is_off_by_default": {
+      "kind": "out_of_scope",
+      "reason": "Boots a Rails::Application subclass so that globalid's Railtie runs its initializers from config.global_id. An emitted tree has no Railties and no initialize!: the flag is off in the runtime without one."
+    },
+    "RailtieTest#test_GlobalID.use_polymorphic_name_can_be_set_with_config.global_id.use_polymorphic_name_=": {
+      "kind": "out_of_scope",
+      "reason": "Boots a Rails::Application subclass so that globalid's Railtie runs its initializers from config.global_id. An emitted tree has no Railties and no initialize!: an app sets the flag with GlobalID.use_polymorphic_name=."
+    },
+    "RailtieTest#test_config.global_id_can_be_used_to_set_configurations_after_the_railtie_has_been_loaded": {
+      "kind": "out_of_scope",
+      "reason": "Boots a Rails::Application subclass so that globalid's Railtie runs its initializers from config.global_id. An emitted tree has no Railties and no initialize!: there is no before_eager_load hook to set it from."
+    },
+    "RailtieTest#test_config.global_id_can_be_used_to_explicitly_set_SignedGlobalID.expires_in_to_nil_after_the_railtie_has_been_loaded": {
+      "kind": "out_of_scope",
+      "reason": "Boots a Rails::Application subclass so that globalid's Railtie runs its initializers from config.global_id. An emitted tree has no Railties and no initialize!: there is no before_eager_load hook to set it from."
+    },
+    "RailtieTest#test_SignedGlobalID.verifier_defaults_to_Blog::Application.message_verifier(:signed_global_ids)_when_secret_key_base_is_present": {
+      "kind": "out_of_scope",
+      "reason": "Boots a Rails::Application subclass so that globalid's Railtie runs its initializers from config.global_id. An emitted tree has no Railties and no initialize!: SignedGlobalID.verifier derives the same key from the runtime's secret_key_base on first use."
+    },
+    "RailtieTest#test_SignedGlobalID.verifier_can_be_set_with_config.global_id.verifier_=": {
+      "kind": "out_of_scope",
+      "reason": "Boots a Rails::Application subclass so that globalid's Railtie runs its initializers from config.global_id. An emitted tree has no Railties and no initialize!: an app sets the verifier with SignedGlobalID.verifier=."
+    }
+  },
+  "test/cases/verifier_test.rb": {
+    "VerifierTest#test_generates_URL-safe_messages": {
+      "kind": "unsupported",
+      "reason": "The payload is Marshal data, the serializer Rails defaults to outside an app. This runtime's verifiers serialize JSON, as an app on load_defaults 7.1 or later does, and never call Marshal.load on a message."
+    },
+    "VerifierTest#test_verifies_URL-safe_messages": {
+      "kind": "unsupported",
+      "reason": "The payload is Marshal data, the serializer Rails defaults to outside an app. This runtime's verifiers serialize JSON, as an app on load_defaults 7.1 or later does, and never call Marshal.load on a message."
+    },
+    "VerifierTest#test_verifies_non-URL-safe_messages": {
+      "kind": "unsupported",
+      "reason": "The payload is Marshal data, the serializer Rails defaults to outside an app. This runtime's verifiers serialize JSON, as an app on load_defaults 7.1 or later does, and never call Marshal.load on a message."
+    }
+  }
+}

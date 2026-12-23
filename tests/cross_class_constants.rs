@@ -874,6 +874,207 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
     );
 }
 
+#[test]
+fn def_only_class_eval_block_keeps_owner_constants_folding_while_reflecting_eval_taints() {
+    let comment = "class Comment < ApplicationRecord\n  AUTHOR_KINDS = %w[user agent].freeze\nend\n";
+    let widget = "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Comment::AUTHOR_KINDS }\nend\n";
+
+    // A method-definition-only class_eval block (e.g. regexp_parser's
+    // `Comment.class_eval { def human_name; 'comment' end }`) cannot modify constants.
+    let (app, gaps) = ingest(&[
+        ("app/models/comment.rb", comment),
+        ("lib/ext.rb", "module Ext\n  Comment.class_eval { def human_name; 'comment' end }\nend\n"),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert_eq!(rules(&app, "Widget", "kind").len(), 1, "{gaps:?}");
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+
+    // Any constant write, reflection inside a def, eval inside a def, block parameter
+    // default reflection, string eval, or block-pass still taints.
+    for (case, ext) in [
+        ("string eval", "Comment.class_eval(\"AUTHOR_KINDS = []\")\n"),
+        ("const write in block", "Comment.class_eval { AUTHOR_KINDS = [] }\n"),
+        ("reflection inside def", "Comment.class_eval { def sneak; const_set(:AUTHOR_KINDS, []); end }\n"),
+        ("binding.eval inside def", "Comment.class_eval do\n  def self.reset_kinds\n    binding.eval('self.const_set(:AUTHOR_KINDS, [])')\n  end\nend\nComment.reset_kinds\n"),
+        ("block param default reflection", "module Ext\n  Comment.class_exec { |unused = const_set(:AUTHOR_KINDS, [])| def human_name; 'comment'; end }\nend\n"),
+        ("unbound instance_method lookup", "Comment.class_eval do\n  def self.reset_kinds\n    Module.instance_method(:const_set).bind_call(self, :AUTHOR_KINDS, [])\n  end\nend\nComment.reset_kinds\n"),
+        ("unbound public_instance_method lookup", "Comment.class_eval do\n  def self.reset_kinds\n    Module.public_instance_method(:const_set).bind_call(self, :AUTHOR_KINDS, [])\n  end\nend\nComment.reset_kinds\n"),
+        ("block pass", "blk = -> {}; Comment.class_eval(&blk)\n"),
+    ] {
+        let (app, gaps) = ingest(&[
+            ("app/models/comment.rb", comment),
+            ("lib/ext.rb", ext),
+            ("app/models/widget.rb", widget),
+        ]);
+        assert!(rules(&app, "Widget", "kind").is_empty(), "{case}: {gaps:?}");
+        assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")), "{case}: {gaps:?}");
+    }
+}
+
+/// Whether `attr`'s inclusion folded to exactly `values` (an
+/// `InclusionCall` reads the constant when the rule runs instead).
+fn folded(app: &roundhouse::App, model: &str, attr: &str, values: &[&str]) -> bool {
+    matches!(rules(app, model, attr).as_slice(), [ValidationRule::Inclusion { values: folded, .. }]
+        if folded.iter().map(|v| match v { Literal::Str { value } => value.as_str(), _ => "" }).eq(values.iter().copied()))
+}
+
+/// A variable that holds one element of a Hash constant (`label =
+/// CHANNELS.fetch(channel)`), or a mutation through one (`CHANNELS[:a] <<
+/// "!"`), may change that element, never which keys the Hash has: Ruby
+/// freezes a String key, and a Symbol never changes. The keys still fold
+/// into an inclusion's values, in the owner's own body and in another
+/// model. A list read the same way, a key written, and the whole Hash
+/// escaping or mutated leave the rule reading the constant when it runs.
+#[test]
+fn an_element_read_out_of_a_hash_keeps_its_keys_folding() {
+    let persona = "class Persona < ApplicationRecord
+  self.table_name = \"widgets\"
+  CHANNELS = { \"slack\" => \"Slack\", \"email\" => \"E-mail\" }.freeze
+  NAMES = %w[ana bia].freeze
+
+  validates :label, inclusion: { in: CHANNELS.keys }
+
+  def channel_label(channel)
+    label = CHANNELS.fetch(channel)
+    label
+  end
+end
+";
+    let model = "class Widget < ApplicationRecord
+  validates :label, inclusion: { in: Persona::CHANNELS.keys }
+  validates :name, inclusion: { in: Persona::NAMES }
+end
+";
+    let run = |other: &str| {
+        ingest(&[
+            ("app/models/persona.rb", persona),
+            ("app/models/widget.rb", model),
+            ("app/models/channels.rb", other),
+        ])
+    };
+    for other in [
+        "class Channels\n  def self.label(c)\n    label = Persona::CHANNELS.fetch(c)\n    label\n  end\nend\n",
+        "class Channels\n  def self.shout = Persona::CHANNELS[:slack] << \"!\"\nend\n",
+        "class Channels\n  def self.deep\n    x = Persona::CHANNELS.dig(:slack)\n    x\n  end\nend\n",
+    ] {
+        let (app, gaps) = run(other);
+        assert!(folded(&app, "Persona", "label", &["slack", "email"]), "{other} {gaps:?}");
+        assert!(folded(&app, "Widget", "label", &["slack", "email"]), "{other} {gaps:?}");
+        assert!(folded(&app, "Widget", "name", &["ana", "bia"]), "{other} {gaps:?}");
+    }
+    for other in [
+        // A key written: the keys change.
+        "class Channels\n  def self.add\n    Persona::CHANNELS[\"sms\"] = \"SMS\"\n  end\nend\n",
+        // The whole Hash escapes, or is mutated.
+        "class Channels\n  def self.all\n    all = Persona::CHANNELS\n    all\n  end\nend\n",
+        "class Channels\n  def self.add = Persona::CHANNELS.merge!(sms: \"SMS\")\nend\n",
+    ] {
+        let (app, gaps) = run(other);
+        assert!(!folded(&app, "Widget", "label", &["slack", "email"]), "{other} {gaps:?}");
+    }
+    // A list's element is part of the list's value: `NAMES[0] << "!"` changes it.
+    let (app, gaps) = run("class Channels\n  def self.shout = Persona::NAMES[0] << \"!\"\nend\n");
+    assert!(!folded(&app, "Widget", "name", &["ana", "bia"]), "{gaps:?}");
+    assert!(folded(&app, "Widget", "label", &["slack", "email"]), "{gaps:?}");
+}
+
+#[test]
+fn hash_element_read_review_regressions_preserve_soundness() {
+    // 1. `fetch` fallbacks that may return the Hash itself (second arg or block)
+    // must taint the whole Hash rather than only its elements, while a literal
+    // fallback like `fetch(c, "Unknown")` still keeps keys folding.
+    let persona_base = "class Persona < ApplicationRecord
+  self.table_name = \"widgets\"
+  H = { \"a\" => \"A\" }
+  validates :label, inclusion: { in: H.keys }
+  def self.read(k)
+    x = H.fetch(k, \"Unknown\")
+    x
+  end
+end
+";
+    let widget = "class Widget < ApplicationRecord
+  validates :label, inclusion: { in: Persona::H.keys }
+end
+";
+    let (app, gaps) = ingest(&[
+        ("app/models/persona.rb", persona_base),
+        ("app/models/widget.rb", widget),
+    ]);
+    assert!(folded(&app, "Persona", "label", &["a"]), "literal fetch default must fold: {gaps:?}");
+    assert!(folded(&app, "Widget", "label", &["a"]), "literal fetch default must fold cross-class: {gaps:?}");
+
+    for unsafe_fetch in [
+        "class Mut\n  def self.go = Persona::H.fetch(:missing, Persona::H).clear\nend\n",
+        "class Mut\n  def self.go = Persona::H.fetch(:missing) { Persona::H }.clear\nend\n",
+        "class Mut\n  def self.go = Persona::H[:a].fetch(:missing, Persona::H).clear\nend\n",
+    ] {
+        let (app, gaps) = ingest(&[
+            ("app/models/persona.rb", persona_base),
+            ("app/models/widget.rb", widget),
+            ("app/models/mut.rb", unsafe_fetch),
+        ]);
+        assert!(!folded(&app, "Persona", "label", &["a"]), "unsafe fetch must block local fold: {unsafe_fetch} {gaps:?}");
+        assert!(!folded(&app, "Widget", "label", &["a"]), "unsafe fetch must block cross-class fold: {unsafe_fetch} {gaps:?}");
+    }
+
+    // 2. App-wide key taint must invalidate locally retained keys on the owning model.
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/persona.rb",
+            "class Persona < ApplicationRecord\n  self.table_name = \"widgets\"\n  H = { \"a\" => \"A\" }\n  Mutator.add\n  validates :label, inclusion: { in: H.keys }\n  def read(k)\n    x = H.fetch(k)\n    x\n  end\nend\n",
+        ),
+        (
+            "app/models/mutator.rb",
+            "module Mutator\n  def self.add\n    Persona::H[\"b\"] = \"B\"\n  end\nend\n",
+        ),
+    ]);
+    assert!(!folded(&app, "Persona", "label", &["a"]), "foreign key mutation must invalidate owner's local keys: {gaps:?}");
+
+    // 3. Key taint must close across input aliases (`ALIAS = H` in one input,
+    // `Catalog::ALIAS["b"] = "B"` in another).
+    let (app, gaps) = ingest(&[
+        (
+            "app/models/catalog.rb",
+            "module Catalog\n  H = { \"a\" => \"A\" }\n  ALIAS = H\n  def self.read(k)\n    x = H.fetch(k)\n    x\n  end\nend\n",
+        ),
+        (
+            "app/models/mutator.rb",
+            "module Mutator\n  def self.add\n    Catalog::ALIAS[\"b\"] = \"B\"\n  end\nend\n",
+        ),
+        (
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  validates :label, inclusion: { in: Catalog::H.keys }\nend\n",
+        ),
+    ]);
+    assert!(!folded(&app, "Widget", "label", &["a"]), "cross-file input alias key taint must block fold: {gaps:?}");
+
+    // 4. Passing the constant itself to a mutating call on one of its elements
+    // (`H.fetch("a").push(H)` then `H.fetch("a").first.clear`) must taint `H` as a whole.
+    let (app, gaps) = ingest(&[(
+        "app/models/widget.rb",
+        "class Widget < ApplicationRecord\n  H = { \"a\" => [] }\n  H.fetch(\"a\").push(H)\n  H.fetch(\"a\").first.clear\n  validates :label, inclusion: { in: H.keys }\nend\n",
+    )]);
+    assert!(!folded(&app, "Widget", "label", &["a"]), "self-retaining element mutation must block fold: {gaps:?}");
+
+    // 5. Consumed controller key writes (`SourceKind::Mutations`) must invalidate
+    // cross-owner `hash_keys` imports (or report the post-load diagnostic).
+    let (app, gaps) = ingest(&[
+        ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
+        ("app/models/persona.rb", persona_base),
+        ("app/models/widget.rb", widget),
+        (
+            "app/controllers/patch_controller.rb",
+            "class PatchController < ApplicationController\n  def touch\n    Persona::H[\"b\"] = \"B\"\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        !folded(&app, "Widget", "label", &["a"])
+            || gaps.iter().any(|g| g.contains("enum-derived inclusion list changed")),
+        "consumed controller key write must block or diagnose cross-owner key fold: {gaps:?}"
+    );
+}
+
 /// Interpolating another owner's constant into a constant description or schema
 /// (while calling methods on the owner class in the same file) must neither
 /// treat the namespace prefix (`Rule`) as an alias nor propagate mutations of

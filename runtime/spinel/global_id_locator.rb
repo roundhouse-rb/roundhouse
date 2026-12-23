@@ -35,8 +35,29 @@
 # contract and campfire's `room_from` rescues exactly it.
 require_relative "base64"
 
-module GlobalID
+class GlobalID
   module Locator
+    # Rails' `GlobalID::Locator::BaseLocator` / `UnscopedLocator` base classes
+    # for custom locators registered with `GlobalID::Locator.use`.
+    class BaseLocator
+      def locate(gid, options = nil)
+        nil
+      end
+
+      def locate_many(gids, options = nil)
+        []
+      end
+    end
+
+    class UnscopedLocator < BaseLocator
+    end
+
+    # Custom locators are not supported on Spinel (CRuby overrides `.use`
+    # with a real registry); raise instead of silently dropping them.
+    def self.use(_app, _locator = nil)
+      raise NotImplementedError, "GlobalID::Locator.use is not supported on this target"
+    end
+
     # `gid_param` is the urlsafe-base64 form (what a stream name carries);
     # `only` is the model class the caller will accept.
     #

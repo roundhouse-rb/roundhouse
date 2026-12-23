@@ -61,11 +61,11 @@ fn time_arithmetic_reads_numeric_duration_seconds() {
     assert!(errors.is_empty(), "{errors:#?}");
     let source = std::fs::read_to_string(emitted.join("app/models/fractional_clock.rb")).unwrap();
     for expression in [
-        "at + ActiveSupport::Duration.seconds(1.5).value",
-        "at - ActiveSupport::Duration.seconds(1.5).value",
-        "Time.at(10) + FractionalClock::SHIFT.value",
-        "Time.at(10) + ActiveSupport::Duration.seconds(2).value",
-        "Time.at(0) + FractionalClock::INTEGER.value",
+        "ActiveSupport::Duration.after_time(at, ActiveSupport::Duration.seconds(1.5))",
+        "ActiveSupport::Duration.before_time(at, ActiveSupport::Duration.seconds(1.5))",
+        "ActiveSupport::Duration.after_time(Time.at(10), FractionalClock::SHIFT)",
+        "ActiveSupport::Duration.after_time(Time.at(10), ActiveSupport::Duration.seconds(2))",
+        "ActiveSupport::Duration.after_time(Time.at(0), FractionalClock::INTEGER)",
     ] {
         assert!(source.contains(expression), "{expression}: {source}");
     }
@@ -97,11 +97,11 @@ end
     assert!(errors.is_empty(), "{errors:#?}");
     let source = std::fs::read_to_string(emitted.join("test/fractional_clock_test.rb")).unwrap();
     assert!(
-        source.contains("FractionalClock::SHIFT.value"),
+        source.contains("after_time(Time.at(10), FractionalClock::SHIFT)"),
         "{source}"
     );
     assert!(
-        source.contains("ActiveSupport::Duration.seconds(1.5).value"),
+        source.contains("before_time(Time.at(10), ActiveSupport::Duration.seconds(1.5))"),
         "{source}"
     );
     assert!(

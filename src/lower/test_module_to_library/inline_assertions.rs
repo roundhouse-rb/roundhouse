@@ -47,7 +47,28 @@
 
 use crate::expr::{Expr, ExprNode, LValue, Literal, RescueClause};
 use crate::ident::{Symbol, VarId};
+use std::cell::Cell;
+
 use crate::span::Span;
+
+thread_local! {
+    static USE_MINITEST_ASSERTION: Cell<bool> = const { Cell::new(false) };
+}
+
+struct MinitestAssertionGuard(bool);
+
+impl MinitestAssertionGuard {
+    fn enter(on: bool) -> Self {
+        let prev = USE_MINITEST_ASSERTION.with(|c| c.replace(on));
+        Self(prev)
+    }
+}
+
+impl Drop for MinitestAssertionGuard {
+    fn drop(&mut self) {
+        USE_MINITEST_ASSERTION.with(|c| c.set(self.0));
+    }
+}
 
 /// Top-level entry. Walk `body` bottom-up, rewriting recognized
 /// assertion Sends to inline raise statements. Unrecognized Sends
@@ -64,6 +85,18 @@ pub fn inline_assertions(body: &Expr, own: &dyn Fn(&str) -> bool) -> Expr {
 /// nested Seq flattened as a rewrite's result) so the test lowerer
 /// can skip a follow-up typing pass.
 pub fn inline_assertions_in_place(body: &mut Expr, own: &dyn Fn(&str) -> bool) -> bool {
+    inline_assertions_in_place_opts(body, own, false)
+}
+
+/// Like [`inline_assertions_in_place`], optionally raising
+/// `Minitest::Assertion` on CRuby so tests using `assert_raises(Minitest::Assertion)`
+/// catch inlined assertions and `flunk` calls just like Minitest.
+pub fn inline_assertions_in_place_opts(
+    body: &mut Expr,
+    own: &dyn Fn(&str) -> bool,
+    use_minitest_assertion: bool,
+) -> bool {
+    let _guard = MinitestAssertionGuard::enter(use_minitest_assertion);
     walk_inline(body, own, false)
 }
 
@@ -238,7 +271,7 @@ fn rewrite_send(e: &Expr, own: &dyn Fn(&str) -> bool, needs_value: bool) -> Opti
             let msg = args.first().cloned().unwrap_or_else(|| {
                 Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "Epic Fail!".into() } })
             });
-            Some(Expr::new(span, ExprNode::Raise { value: msg }))
+            Some(assertion_raise(span, msg))
         }
         "assert_not" | "refute" if !args.is_empty() => {
             let cond = args[0].clone();
@@ -827,7 +860,13 @@ fn lower_difference(
     let is_control_jump = |expr: &Expr| {
         matches!(
             &*expr.node,
-            ExprNode::Return { .. } | ExprNode::Break { .. } | ExprNode::Next { .. } | ExprNode::Raise { .. }
+            ExprNode::Return { .. }
+                | ExprNode::Break { .. }
+                | ExprNode::Next { .. }
+                | ExprNode::Raise { .. }
+        ) || matches!(
+            &*expr.node,
+            ExprNode::Send { recv: None, method, .. } if method.as_str() == "raise"
         )
     };
     match &*block_body.node {
@@ -916,16 +955,39 @@ fn parse_const_dot_method(s: &str, span: Span) -> Option<Expr> {
 
 // ── small constructors ────────────────────────────────────────────
 
+fn assertion_raise(span: Span, msg: Expr) -> Expr {
+    if USE_MINITEST_ASSERTION.with(Cell::get) {
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("raise"),
+                args: vec![
+                    Expr::new(
+                        span,
+                        ExprNode::Const {
+                            path: vec![Symbol::from("Minitest"), Symbol::from("Assertion")],
+                        },
+                    ),
+                    msg,
+                ],
+                block: None,
+                parenthesized: true,
+            },
+        )
+    } else {
+        Expr::new(span, ExprNode::Raise { value: msg })
+    }
+}
+
 /// `cond ? do-nothing : raise "msg"` rendered via the If form the
 /// Ruby emitter recognizes — single-statement then-branch with empty
 /// else collapses to `then if cond`. So we put the Raise in the
 /// then-branch and the inverted condition in `cond`.
 fn raise_if(span: Span, cond: Expr, msg: String) -> Expr {
-    let raise = Expr::new(
+    let raise = assertion_raise(
         span,
-        ExprNode::Raise {
-            value: Expr::new(span, ExprNode::Lit { value: Literal::Str { value: msg } }),
-        },
+        Expr::new(span, ExprNode::Lit { value: Literal::Str { value: msg } }),
     );
     Expr::new(
         span,

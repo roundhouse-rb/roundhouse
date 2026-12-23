@@ -22,8 +22,12 @@ use super::{lit_str, send, view_helpers_call};
 /// `build_tag_values` does.
 pub(crate) fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr)]) {
     for (k, v) in opts {
-        if matches!(&*k.node, ExprNode::KeywordSplat { .. }) {
-            let mut hash_arg = v.clone();
+        if let ExprNode::KeywordSplat { value } = &*k.node {
+            let mut hash_arg = if matches!(&*v.node, ExprNode::Lit { value: Literal::Nil }) {
+                value.clone()
+            } else {
+                v.clone()
+            };
             hash_arg.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
             parts.push(InterpPart::Expr {
                 expr: view_helpers_call("render_attrs", vec![hash_arg]),
@@ -133,8 +137,8 @@ pub(crate) fn push_escaped_attr(parts: &mut Vec<InterpPart>, key: &str, value: &
         expr: view_helpers_call("html_escape", vec![lit_str_coerce(value.clone())]),
     };
     let close = InterpPart::Text { value: "\"".to_string() };
-    // `class_names` always answers a String, and a nil guard would evaluate its hash twice
-    let never_nil = matches!(&*value.node, ExprNode::Send { method, .. } if method.as_str() == "class_names");
+    // `class_names` / `token_list` always answer a String, and a nil guard would evaluate their hash twice
+    let never_nil = matches!(&*value.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "class_names" | "token_list"));
     if never_nil || matches!(
         &*value.node,
         ExprNode::Lit { .. } | ExprNode::StringInterp { .. }

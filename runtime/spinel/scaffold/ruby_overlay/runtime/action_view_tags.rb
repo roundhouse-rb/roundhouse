@@ -29,11 +29,11 @@ module ActionView
     end
 
     # Rails' FormHelper: each field the `Tags::*` class of its name renders.
-    { text_field: "TextField", password_field: "PasswordField", hidden_field: "HiddenField", email_field: "EmailField",
-      url_field: "UrlField", telephone_field: "TelField", search_field: "SearchField", color_field: "ColorField",
-      number_field: "NumberField", range_field: "RangeField", date_field: "DateField", time_field: "TimeField",
-      datetime_field: "DatetimeLocalField", datetime_local_field: "DatetimeLocalField", month_field: "MonthField",
-      week_field: "WeekField", text_area: "TextArea" }.each do |helper, tag|
+    { text_field: "TextField", password_field: "PasswordField", hidden_field: "HiddenField", file_field: "FileField",
+      email_field: "EmailField", url_field: "UrlField", telephone_field: "TelField", search_field: "SearchField",
+      color_field: "ColorField", number_field: "NumberField", range_field: "RangeField", date_field: "DateField",
+      time_field: "TimeField", datetime_field: "DatetimeLocalField", datetime_local_field: "DatetimeLocalField",
+      month_field: "MonthField", week_field: "WeekField", text_area: "TextArea" }.each do |helper, tag|
       define_method(helper) { |object_name, method, options = {}| Helpers::Tags.const_get(tag).new(object_name, method, self, options).render }
     end
     alias phone_field telephone_field
@@ -382,6 +382,26 @@ module ActionView
         def render
           @options = ActionView::Base.hidden_autocomplete.transform_keys(&:to_sym).merge(@options)
           super
+        end
+      end
+
+      class FileField < TextField
+        def render
+          include_hidden = @options.delete(:include_hidden)
+          include_hidden = @options.delete("include_hidden") if include_hidden.nil?
+          @options.delete(:direct_upload)
+          @options.delete("direct_upload")
+          options = @options.transform_keys(&:to_s)
+          if options["multiple"] && include_hidden
+            hidden_options = options.slice("name", "disabled", "form", "index", "multiple").merge("value" => "", "type" => "hidden")
+            add_default_name_and_field(hidden_options)
+            hidden_options.delete("id")
+            hidden_options.delete("multiple")
+            hidden_options.delete("index")
+            tag("input", hidden_options.merge(ActionView::Base.hidden_autocomplete)) + super
+          else
+            super
+          end
         end
       end
 

@@ -238,6 +238,7 @@ module ActionController
     # keyword form. The Ruby/Spinel options-hash extension has its own
     # signature in runtime/spinel/action_controller_head.rbs.
     def head: (Symbol status, ?content_type: String?, ?location: String?) -> void
+    def render_unsupported_browser: () -> void
     def response: () -> Base
     def redirect?: () -> bool
     # Strict stubs; Ruby/Spinel reopen in conditional_get.rb fills these in.
@@ -272,6 +273,8 @@ module ActionController
     def request_host_for_redirect: () -> String
     def default_url_options: () -> Hash[Symbol, String]
     def request_protocol_for_url: () -> String
+    def turbo_frame_request_id: () -> String?
+    def turbo_frame_request?: () -> bool
     def url_from_path: (String path, ?String? call_protocol, ?(Integer | String)? call_port, ?bool call_port_given) -> String
 
     # Strict targets use Symbols; Ruby/Spinel widens resolve_status.

@@ -111,11 +111,18 @@ impl Edit {
 /// than reopen one: a model that shares a runtime class's name is a
 /// collision this pass leaves as it is.
 pub fn apply_runtime_reopens(files: &mut [(String, String)], models: &HashSet<String>) {
+    let app: Vec<(usize, Vec<Body>)> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, (path, _))| super::class_paths::is_class_file(path) && path.ends_with(".rb"))
+        .map(|(idx, (_, content))| (idx, scan(content)))
+        .collect();
+    let Some(mut read) = reopened(files, &app, models) else { return };
     let mut shipped: HashMap<String, bool> = HashMap::default();
     let mut runtime: Vec<(usize, Vec<Body>)> = Vec::new();
     for (idx, (path, content)) in files.iter().enumerate() {
         if path.starts_with("runtime/") && path.ends_with(".rb") {
-            let bodies = scan(content);
+            let bodies = read.remove(&idx).unwrap_or_else(|| scan(content));
             for body in &bodies {
                 shipped.entry(body.name.clone()).or_insert(body.is_module);
             }
@@ -125,11 +132,8 @@ pub fn apply_runtime_reopens(files: &mut [(String, String)], models: &HashSet<St
 
     let mut overridden: HashSet<MethodKey> = HashSet::default();
     let mut headers: Vec<(usize, (usize, usize))> = Vec::new();
-    for (idx, (path, content)) in files.iter().enumerate() {
-        if !(super::class_paths::is_class_file(path) && path.ends_with(".rb")) {
-            continue;
-        }
-        for body in scan(content) {
+    for (idx, bodies) in &app {
+        for body in bodies {
             if shipped.get(&body.name) != Some(&body.is_module) || models.contains(&body.name) {
                 continue;
             }
@@ -137,7 +141,7 @@ pub fn apply_runtime_reopens(files: &mut [(String, String)], models: &HashSet<St
                 overridden.insert((body.name.clone(), def.class_side, def.name.clone()));
             }
             if let Some(range) = body.superclass {
-                headers.push((idx, range));
+                headers.push((*idx, range));
             }
         }
     }
@@ -214,6 +218,23 @@ pub fn apply_runtime_reopens(files: &mut [(String, String)], models: &HashSet<St
             *content = drop_parents(content, &parents);
         }
     }
+}
+
+/// The bodies of the runtime files that may open a class an app file opens, or `None` where none does. Not left to the
+/// pass itself: it parses the whole runtime, and few apps reopen any of it.
+fn reopened(files: &[(String, String)], app: &[(usize, Vec<Body>)], models: &HashSet<String>) -> Option<HashMap<usize, Vec<Body>>> {
+    let opened: HashSet<&str> =
+        app.iter().flat_map(|(_, bodies)| bodies).filter(|body| !models.contains(&body.name)).map(|body| body.name.as_str()).collect();
+    let last: HashSet<&str> = opened.iter().map(|name| name.rsplit("::").next().unwrap_or(name).trim()).collect();
+    let bodies: HashMap<usize, Vec<Body>> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, (path, content))| {
+            path.starts_with("runtime/") && path.ends_with(".rb") && crate::emit::audit::opens_one_of(content, &last)
+        })
+        .map(|(idx, (_, content))| (idx, scan(content)))
+        .collect();
+    bodies.values().flatten().any(|body| opened.contains(body.name.as_str())).then_some(bodies)
 }
 
 /// Every class and module body in `source`, nested ones included, each

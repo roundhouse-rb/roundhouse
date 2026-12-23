@@ -73,6 +73,15 @@ pub fn try_build_arel_with_assocs(
         return None;
     };
 
+    if let ExprNode::Const { path } = &*recv.node
+        && matches!(method.as_str(), "order" | "limit" | "includes" | "preload" | "eager_load")
+    {
+        let owner = ClassId(crate::ident::Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")));
+        if ClassInfo::source_class_method(registry, &owner, method) {
+            return None;
+        }
+    }
+
     // Chain-modifier arm — recurse into recv, layer this method on top.
     // `try_chain_recv` lets a bare Const recv act as an implicit
     // `Const.all` so `Article.order(...)` (Rails-style) and

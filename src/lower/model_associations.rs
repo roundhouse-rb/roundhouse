@@ -294,6 +294,7 @@ mod tests {
             class_attr_defaults: indexmap::IndexMap::new(),
             lexical_shadows: Vec::new(),
             shares_attributes_with_clones: false,
+            imported_by_gem: false,
             commit_callbacks_reversed: false,
             singleton_coders: Vec::new(),
             sti_subclass_names: Vec::new(),
@@ -338,6 +339,7 @@ mod tests {
             foreign_type: None,
             primary_key: None,
             scope: None,
+            counter_cache: None,
         }
     }
 

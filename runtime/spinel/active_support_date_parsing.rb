@@ -155,6 +155,52 @@ module ActiveSupport
     Date.new(d.year, 12, 31)
   end
 
+  def self.date_beginning_of_quarter(d)
+    Date.new(d.year, d.month - (d.month - 1) % 3, 1)
+  end
+
+  def self.date_end_of_quarter(d)
+    date_end_of_month(date_months_since(date_beginning_of_quarter(d), 2))
+  end
+
+  def self.date_next_quarter(d)
+    date_months_since(d, 3)
+  end
+
+  def self.date_prev_quarter(d)
+    date_months_since(d, -3)
+  end
+
+  def self.date_next_weekday(d)
+    date_days_since(d, d.wday == 5 ? 3 : (d.wday == 6 ? 2 : 1))
+  end
+
+  def self.date_prev_weekday(d)
+    date_days_since(d, d.wday == 1 ? -3 : (d.wday == 0 ? -2 : -1))
+  end
+
+  def self.date_next_occurring(d, wday)
+    date_days_since(d, (wday - d.wday + 6) % 7 + 1)
+  end
+
+  def self.date_prev_occurring(d, wday)
+    date_days_since(d, -((d.wday - wday + 6) % 7 + 1))
+  end
+
+  def self.date_change(d, year, month, day)
+    Date.new(year || d.year, month || d.month, day || d.day)
+  end
+
+  # Not one shift of months: Rails moves the years first, so Feb 29 + 1 year + 1 month is Mar 28.
+  def self.date_advance(d, years, months, weeks, days)
+    moved = d
+    moved = date_months_since(moved, 12 * years) unless years.nil?
+    moved = date_months_since(moved, months) unless months.nil?
+    moved = date_days_since(moved, 7 * weeks) unless weeks.nil?
+    moved = date_days_since(moved, days) unless days.nil?
+    moved
+  end
+
   # Rails Date#today? / yesterday? / tomorrow? / past? / future? compare
   # calendar days against Date.current — not a midnight Time against now.
   def self.date_today?(d, current)

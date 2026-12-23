@@ -216,21 +216,17 @@ class ActiveSupportNumberHelperTest < Minitest::Test
     assert_nil view.number_with_precision(nil)
   end
 
-  def test_unsupported_or_unknown_options_fail_instead_of_being_ignored
-    assert_raises(ArgumentError) do
-      ActiveSupport::NumberHelper.number_to_delimited("1234", mystery: true)
-    end
-    assert_raises(ArgumentError) do
-      ActiveSupport::NumberHelper.number_to_human_size(1234, format: "%n")
-    end
+  def test_options_a_formatter_does_not_read_are_ignored
+    helper = ActiveSupport::NumberHelper
+    assert_equal "1,234", helper.number_to_delimited("1234", mystery: true)
+    assert_equal "1.21 KB", helper.number_to_human_size(1234, format: "%n")
+    assert_equal "123-555-1234", helper.number_to_phone("1235551234", locale: :en)
+    assert_equal "1,234", helper.number_to_delimited("1234", delimiter_pattern: false)
+  end
+
+  def test_option_values_rails_raises_on_raise
     assert_raises(ArgumentError) do
       ActiveSupport::NumberHelper.number_to_human(1234, units: :missing_scope)
-    end
-    assert_raises(ArgumentError) do
-      ActiveSupport::NumberHelper.number_to_phone("1235551234", locale: :en)
-    end
-    assert_raises(ArgumentError) do
-      ActiveSupport::NumberHelper.number_to_delimited("1234", delimiter_pattern: false)
     end
     assert_raises(ArgumentError) do
       ActiveSupport::NumberHelper.number_to_rounded("1.2", round_mode: false)
@@ -238,5 +234,19 @@ class ActiveSupportNumberHelperTest < Minitest::Test
     assert_raises(ArgumentError) do
       ActiveSupport::NumberHelper.number_to_human(1000, units: { unknown: "ignored" })
     end
+  end
+
+  def test_floats_that_are_not_finite
+    helper = ActiveSupport::NumberHelper
+    assert_equal "NaN%", helper.number_to_percentage(Float::NAN)
+    assert_equal "-$Inf", helper.number_to_currency(-Float::INFINITY)
+    assert_equal "Inf", helper.number_to_rounded(Float::INFINITY)
+  end
+
+  def test_an_option_given_as_nil_overrides_the_default
+    helper = ActiveSupport::NumberHelper
+    assert_equal "$1,234.5678", helper.number_to_currency(1234.5678, precision: nil)
+    assert_equal "$1.0", helper.number_to_currency(1, precision: nil)
+    assert_equal "1234.5", helper.number_to_delimited(1234.5, delimiter: nil)
   end
 end

@@ -60,6 +60,8 @@
 #   former, so the divergence lands it in the "treat as private" branch
 #   — the safe direction for a guard, and the one a caller that rescues
 #   nothing would take anyway.
+# * **A bracketed address and a zone id** (`[::1]`, `fe80::1%eth0`). Both
+#   raise `InvalidAddressError`, which a guard treats as blocked.
 # * `to_range`, `succ`, arithmetic, and `to_s`'s compressed IPv6 form.
 #   None is reached by the corpus.
 class IPAddr
@@ -146,11 +148,13 @@ class IPAddr
   # Is `other` inside this network? THE FAMILIES MUST MATCH — a v4
   # network does not include a v6 address, not even the mapped form of
   # one (measured: `10.0.0.0/8` does not include `::ffff:10.1.2.3`).
-  # `@octets` is already masked, so this masks the other side to the
-  # same prefix and compares.
+  # A network wider than this one is not inside it even when the leading
+  # bits agree. `@octets` is already masked, so this masks the other side
+  # to the same prefix and compares.
   def include?(other)
     o = other.octets
     return false if o.length != @octets.length
+    return false if other.prefix < @prefix
     masked = IPAddr.mask(o, @prefix)
     i = 0
     while i < @octets.length
@@ -219,6 +223,7 @@ class IPAddr
   def self.parse_prefix(part, addr)
     raise InvalidAddressError, "invalid address: #{addr}" if part.length == 0
     raise InvalidAddressError, "invalid address: #{addr}" if part.length > 3
+    raise InvalidAddressError, "invalid address: #{addr}" if zero_filled?(part)
     value = 0
     i = 0
     while i < part.length
@@ -267,6 +272,8 @@ class IPAddr
   def self.parse_dec_octet(part, text)
     raise InvalidAddressError, "invalid address: #{text}" if part.length == 0
     raise InvalidAddressError, "invalid address: #{text}" if part.length > 3
+    # Not read as decimal: inet_aton reads it as octal, so 012.0.0.1 would pass as 12.0.0.1 and connect to 10.0.0.1.
+    raise InvalidAddressError, "zero-filled number in IPv4 address is ambiguous: #{text}" if zero_filled?(part)
     value = 0
     i = 0
     while i < part.length
@@ -277,6 +284,10 @@ class IPAddr
     end
     raise InvalidAddressError, "invalid address: #{text}" if value > 255
     value
+  end
+
+  def self.zero_filled?(part)
+    part.length > 1 && part[0, 1] == "0"
   end
 
   # IPv6, including the one elision `::` and the trailing dotted-quad
@@ -292,16 +303,18 @@ class IPAddr
       tail = text[idx + 2, text.length - idx - 2]
       # A second `::` is illegal, and the tail is where it would be.
       raise InvalidAddressError, "invalid address: #{text}" if tail.include?("::")
+      raise InvalidAddressError, "invalid address: #{text}" if head.include?(".")
+      limit = 7
+      limit = 8 if head.length == 0 || tail.length == 0
+      limit = 6 if tail.include?(".")
+      # Not `fill > 0`: the stdlib counts colons, which also refuses `::1:2:3:4:5:1.2.3.4`.
+      raise InvalidAddressError, "invalid address: #{text}" if colon_count(text) > limit
     end
 
     left = parse_v6_groups(head, text)
     right = parse_v6_groups(tail, text)
     fill = 16 - left.length - right.length
-    if elided
-      raise InvalidAddressError, "invalid address: #{text}" if fill < 0
-    else
-      raise InvalidAddressError, "invalid address: #{text}" if fill != 0
-    end
+    raise InvalidAddressError, "invalid address: #{text}" if !elided && fill != 0
 
     out = []
     out.concat(left)
@@ -312,6 +325,16 @@ class IPAddr
     end
     out.concat(right)
     out
+  end
+
+  def self.colon_count(text)
+    count = 0
+    i = 0
+    while i < text.length
+      count += 1 if text[i, 1] == ":"
+      i += 1
+    end
+    count
   end
 
   # One side of a `::`, as OCTETS. Returns an empty list for an empty

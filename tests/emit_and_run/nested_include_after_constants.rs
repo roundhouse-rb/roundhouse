@@ -231,3 +231,64 @@ puts "rooted constant read passed"
         )
         .assert_passes();
 }
+
+/// A top-level concern (under `app/models/concerns/`, not nested under
+/// `Ledger::`) whose module body reads a constant defined above `include`
+/// in `Ledger` splits `ledger.rb` after the constant just like a nested
+/// concern — both when the concern sorts after `ledger` and when it sorts
+/// alphabetically before `ledger` in `app/models.rb`.
+#[test]
+fn a_top_level_concern_reading_an_earlier_constant_runs_on_ruby() {
+    let ledger = "class Ledger < ApplicationRecord\n  TYPES = %w[a b].freeze\n  include LedgerStamping\n  include AlphaStamping\n\n  def label\n    \"#{name}:#{kinds.join(',')}:#{alpha_kinds.join(',')}\"\n  end\nend\n";
+    let ledger_stamping = "module LedgerStamping\n  extend ActiveSupport::Concern\n  KINDS = Ledger::TYPES.map(&:upcase)\n\n  def kinds = KINDS\nend\n";
+    let alpha_stamping = "module AlphaStamping\n  extend ActiveSupport::Concern\n  ALPHA_KINDS = Ledger::TYPES.map { |t| \"alpha_#{t}\" }\n\n  def alpha_kinds = ALPHA_KINDS\nend\n";
+    let build = || {
+        emit_and_run::empty_app()
+            .write(
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+            )
+            .write(
+                "app/controllers/application_controller.rb",
+                "class ApplicationController < ActionController::Base\nend\n",
+            )
+            .write("db/schema.rb", SCHEMA)
+            .write("app/models/ledger.rb", ledger)
+            .write("app/models/concerns/ledger_stamping.rb", ledger_stamping)
+            .write("app/models/concerns/alpha_stamping.rb", alpha_stamping)
+            .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+    };
+    let (tree, errors) = build().emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let text = ledger_file(&tree);
+    let types = line_of(&text, |l| l.trim_start().starts_with("TYPES = "));
+    let req_ledger = line_of(&text, |l| l == "require_relative \"ledger_stamping\"");
+    let req_alpha = line_of(&text, |l| l == "require_relative \"alpha_stamping\"");
+    let inc_ledger = line_of(&text, |l| l.trim() == "include LedgerStamping");
+    let inc_alpha = line_of(&text, |l| l.trim() == "include AlphaStamping");
+    assert!(
+        matches!((types, req_ledger, inc_ledger), (Some(t), Some(r), Some(i)) if t < r && r < i),
+        "LedgerStamping should be required and included after TYPES:\n{text}"
+    );
+    assert!(
+        matches!((types, req_alpha, inc_alpha), (Some(t), Some(r), Some(i)) if t < r && r < i),
+        "AlphaStamping should be required and included after TYPES:\n{text}"
+    );
+    let models_rb = std::fs::read_to_string(tree.join("app/models.rb")).expect("app/models.rb");
+    let ledger_line = line_of(&models_rb, |l| l == "require_relative \"models/ledger\"");
+    let alpha_line = line_of(&models_rb, |l| l == "require_relative \"models/alpha_stamping\"");
+    assert!(
+        matches!((ledger_line, alpha_line), (Some(l), Some(a)) if l < a),
+        "app/models.rb should require ledger before alpha_stamping:\n{models_rb}"
+    );
+    build()
+        .run_ruby(
+            r#"
+raise "kinds: #{Ledger.new.kinds.inspect}" unless Ledger.new.kinds == ["A", "B"]
+raise "alpha_kinds: #{Ledger.new.alpha_kinds.inspect}" unless Ledger.new.alpha_kinds == ["alpha_a", "alpha_b"]
+raise "label: #{Ledger.new(name: "q1").label.inspect}" unless Ledger.new(name: "q1").label == "q1:A,B:alpha_a,alpha_b"
+puts "top-level concern after earlier constant passed"
+"#,
+        )
+        .assert_passes();
+}

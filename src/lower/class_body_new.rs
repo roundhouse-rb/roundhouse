@@ -133,8 +133,13 @@ pub fn apply_class_body_new_lowering(app: &mut App) -> Vec<Diagnostic> {
         } else {
             lc.name.0.as_str().to_string()
         };
-        for (_, value) in &mut lc.constants {
-            rewrite(value, &owner);
+        // A lifted `Data.define(...) do ... end` factory's constants evaluate
+        // inside the factory block before the enclosing constant is bound, so
+        // qualifying bare `new` with the factory's constant name raises NameError.
+        if !matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. })) {
+            for (_, value) in &mut lc.constants {
+                rewrite(value, &owner);
+            }
         }
         for m in &mut lc.methods {
             if matches!(m.receiver, MethodReceiver::Class) {

@@ -103,6 +103,9 @@ fn reproducible(expr: &Expr) -> Option<(Vec<Symbol>, Symbol, Expr, bool)> {
         }
     }
     let (param, body) = with?;
+    if has_nested_lambda_default_next(&body) {
+        return None;
+    }
     Some((attrs, param, body, apply_to_nil))
 }
 
@@ -150,6 +153,7 @@ pub(crate) fn push_normalize_methods(
             } else {
                 crate::lower::case_lambda::subst(&mut normalized, &param, &input);
             }
+            next_to_return(&mut normalized);
             normalized
         };
         let nil_lit = || synthetic(ExprNode::Lit { value: Literal::Nil });
@@ -536,6 +540,72 @@ fn rename_param(e: &mut Expr, param: &Symbol, target: &Symbol) {
 
 fn is_normalizer_call(e: &Expr) -> bool {
     matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str().starts_with("_normalize_"))
+}
+
+/// Whether `expr` contains a `next` inside a nested lambda's parameter
+/// default that targets the enclosing normalizer lambda. Rewriting such a
+/// `next` to `return` would exit the nested lambda rather than the outer
+/// normalizer, so `reproducible` declines the declaration as unsupported.
+fn has_nested_lambda_default_next(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::While { .. } => false,
+        ExprNode::Lambda { extra_params, .. } => extra_params
+            .iter()
+            .any(|p| p.default.as_ref().is_some_and(contains_outer_next)),
+        _ => {
+            let mut found = false;
+            expr.node.for_each_child(&mut |child| {
+                if !found && has_nested_lambda_default_next(child) {
+                    found = true;
+                }
+            });
+            found
+        }
+    }
+}
+
+fn contains_outer_next(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Next { .. } => true,
+        ExprNode::While { .. } => false,
+        ExprNode::Lambda { extra_params, .. } => extra_params
+            .iter()
+            .any(|p| p.default.as_ref().is_some_and(contains_outer_next)),
+        _ => {
+            let mut found = false;
+            expr.node.for_each_child(&mut |child| {
+                if !found && contains_outer_next(child) {
+                    found = true;
+                }
+            });
+            found
+        }
+    }
+}
+
+/// Rewrite top-level `next` in a `normalizes` lambda body to `return`
+/// before inlining it into `def self._normalize_<attr>(value)`: a
+/// lambda's own `next` returns from the lambda, whereas inside a `def`
+/// without an enclosing block it is a Ruby syntax error (`Invalid next`).
+/// Nested lambdas/blocks and `while`/`until` loops (including loop
+/// predicates) own their own `next` and are not entered.
+fn next_to_return(expr: &mut Expr) {
+    match &mut *expr.node {
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
+        ExprNode::Next { value } => {
+            let ret_val = match value.take() {
+                Some(mut v) => {
+                    next_to_return(&mut v);
+                    v
+                }
+                None => synthetic(ExprNode::Lit { value: Literal::Nil }),
+            };
+            *expr.node = ExprNode::Return { value: ret_val };
+        }
+        _ => {
+            expr.node.for_each_child_mut(&mut next_to_return);
+        }
+    }
 }
 
 fn synthetic(node: ExprNode) -> Expr {

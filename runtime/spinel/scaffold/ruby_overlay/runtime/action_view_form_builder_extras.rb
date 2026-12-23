@@ -185,14 +185,30 @@ module ActionView
     # passes through directly; plain Strings are HTML-escaped.
     def self.select_options_for(choices, current)
       return choices.to_s if choices.is_a?(SafeOptionTags)
-      return html_escape(choices) if choices.is_a?(String)
+      return (choices.respond_to?(:html_safe?) && choices.html_safe?) ? choices.to_s : html_escape(choices) if choices.is_a?(String)
       return "" if choices.nil?
 
       out = +""
       choices.each do |choice|
-        label, value = choice.is_a?(Array) ? [choice[0], choice[1]] : [choice, choice]
-        selected = current.to_s == value.to_s ? " selected=\"selected\"" : ""
-        out << "<option#{selected} value=\"#{html_escape(value.to_s)}\">#{html_escape(label.to_s)}</option>"
+        extra_attrs = nil
+        if choice.is_a?(Array)
+          if choice.length >= 3 && choice[2].is_a?(Hash)
+            label, value, extra_attrs = choice[0], choice[1], choice[2]
+          elsif choice.length >= 3 && choice[1].is_a?(Hash)
+            label, extra_attrs, value = choice[0], choice[1], choice[2]
+          elsif choice.length >= 2
+            label, value = choice[0], choice[1]
+          else
+            label = value = choice[0]
+          end
+        else
+          label = value = choice
+        end
+        value_s = value.to_s
+        matched = current.is_a?(Array) ? current.any? { |c| c.to_s == value_s } : current.to_s == value_s
+        selected = matched ? " selected=\"selected\"" : ""
+        attrs_sql = extra_attrs ? render_attrs(extra_attrs) : ""
+        out << "<option#{selected} value=\"#{html_escape(value_s)}\"#{attrs_sql}>#{html_escape(label.to_s)}</option>"
       end
       out
     end

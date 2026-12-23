@@ -1608,12 +1608,15 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
             out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what} is not modeled; the emitted app paginates without it")));
         }
     }
+    out.extend(crate::lower::activerecord_import::refusals(app));
     out.extend(app.gem_middleware_refusals.iter().cloned());
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());
     out.extend(app.current_attribute_refusals.iter().cloned());
     out.extend(app.gem_route_gaps.iter().cloned());
     out.extend(app.sitemap_gaps.iter().cloned());
+    out.extend(app.paperclip_attachments.iter().cloned());
+    out.extend(crate::lower::aws_s3::unmodeled(app));
     // after_initialize bodies are the app's own code run at boot
     // (`ingest::after_initialize`): checked like a model method, not under
     // the library policy, so a call with no runtime behind it is an error.

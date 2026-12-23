@@ -7,14 +7,11 @@
 mod prerequisite;
 use super::encrypted_session_cookie_contract as contract;
 use super::native_http;
-use roundhouse::project::BuildTarget;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn the_session_cookie_is_rails_encrypted_cookie_store_natively() {
-    let (tree, errors) = contract::overlay().emit(BuildTarget::Spinel);
-    assert!(errors.is_empty(), "analysis/emission errors:\n{}", errors.join("\n"));
-    native_http::build(&tree);
+    let tree = contract::overlay().native_http_tree();
     let server = native_http::Server::start_with_env(&tree, &[("SECRET_KEY_BASE", contract::SECRET)]);
 
     let cookie_header = |value: &str| format!("{}={value}", contract::KEY);

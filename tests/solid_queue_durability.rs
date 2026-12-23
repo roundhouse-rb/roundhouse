@@ -113,14 +113,48 @@ puts "in-process job performed"
     run.assert_passes();
 }
 
+// Not an app for each native case: each compiles Solid Queue's sources again (eleven CPU minutes), and they differ only in the job under test.
+// Each case has a job class and an enqueue call of its own in one app, so the six of them share one build.
+fn native_app() -> emit_and_run::Overlay {
+    let tracked_job = |name: &str, line: &str| {
+        TRACKED_JOB.replace("class PayloadJob < ApplicationJob\n", &format!("class {name} < ApplicationJob\n{line}"))
+    };
+    let reopening = |name: &str| format!("class {name} < ApplicationJob\n  def label\n    \"metadata\"\n  end\nend\n");
+    solid_queue_worker::app()
+        .write("app/models/probe_sink.rb", SINK)
+        .write("app/jobs/payload_job.rb", JOB)
+        // Not one reopening: a file read before the job's own and one read after it are the two orders.
+        .write("app/jobs/early_job.rb", &tracked_job("EarlyJob", ""))
+        .write("app/jobs/a_reopen.rb", &reopening("EarlyJob"))
+        .write("app/jobs/late_job.rb", &tracked_job("LateJob", ""))
+        .write("app/jobs/z_reopen.rb", &reopening("LateJob"))
+        .write("app/jobs/inline_job.rb", &tracked_job("InlineJob", "  self.queue_adapter = :inline\n"))
+        .write("app/jobs/held_job.rb", &tracked_job("HeldJob", "  self.queue_adapter = :test\n"))
+        .write("app/jobs/a_other_job.rb", "class OtherJob < ApplicationJob\n  def perform\n    nil\n  end\nend\n")
+        .write("app/jobs/foreign_job.rb", &tracked_job("ForeignJob", "  OtherJob.queue_adapter = :inline\n"))
+        .write(
+            "app/models/enqueues.rb",
+            concat!(
+                "class Enqueues\n",
+                "  def self.serializable\n    PayloadJob.set(queue: :slow).perform_later(7)\n  end\n",
+                "  def self.early\n    EarlyJob.perform_later(7)\n  end\n",
+                "  def self.late\n    LateJob.perform_later(7)\n  end\n",
+                "  def self.inline\n    InlineJob.perform_later({ value: 1 })\n  end\n",
+                "  def self.held\n    HeldJob.perform_later({ value: 1 })\n  end\n",
+                "  def self.foreign\n    ForeignJob.perform_later(7)\n  end\n",
+                "end\n",
+            ),
+        )
+}
+
 #[test]
 #[ignore = "requires Spinel"]
 fn a_serializable_job_uses_solid_queues_records_natively() {
     // The Rails control below verifies the integer payload.
     // The native lane only needs the gem's model sources, not Rails at runtime.
-    let run = app("PayloadJob.set(queue: :slow).perform_later(7)").run_spinel_with_db(r#"
+    let run = native_app().run_spinel_with_db(r#"
 ActiveJob.register_drain
-Enqueues.submit(nil)
+Enqueues.serializable
 raise "no durable job" unless SolidQueue::Job.where(class_name: "PayloadJob").count == 1
 raise "a Proc was queued" unless ActiveJob::PENDING.empty?
 raise "not performed" unless ActiveJob.drain == 1
@@ -175,10 +209,8 @@ fn every_reopening_gets_a_payload_plan_in_both_file_orders() {
 #[test]
 #[ignore = "requires Spinel"]
 fn every_reopening_stores_and_performs_natively() {
-    for prefix in ["a", "z"] {
-        tracked("PayloadJob.perform_later(7)")
-            .write(&format!("app/jobs/{prefix}_reopen.rb"), "class PayloadJob < ApplicationJob\n  def label\n    \"metadata\"\n  end\nend\n")
-            .run_spinel_with_db(STORED).assert_passes();
+    for order in ["early", "late"] {
+        native_app().run_spinel_with_db(&STORED.replace("Enqueues.submit(nil)", &format!("Enqueues.{order}"))).assert_passes();
     }
 }
 
@@ -200,10 +232,9 @@ fn synchronous_invocations_do_not_require_a_durable_payload() {
 #[test]
 #[ignore = "requires Spinel"]
 fn per_job_inline_and_test_dispatch_natively_without_sql_or_pending_work() {
-    for (adapter, ran, held) in [("inline", 1, 0), ("test", 0, 1)] {
-        let job = TRACKED_JOB.replace("class PayloadJob < ApplicationJob\n", &format!("class PayloadJob < ApplicationJob\n  self.queue_adapter = :{adapter}\n"));
-        tracked("PayloadJob.perform_later({ value: 1 })").write("app/jobs/payload_job.rb", &job)
-            .run_spinel_with_db(&format!("ActiveJob.register_drain\nEnqueues.submit(nil)\nraise 'SQL write' unless SolidQueue::Job.count == 0\nraise 'local Proc' unless ActiveJob::PENDING.empty?\nraise 'execution' unless ProbeSink::VALUES.length == {ran}\nraise 'test hold' unless ActiveJob::HELD.length == {held}\n")).assert_passes();
+    for (call, ran, held) in [("inline", 1, 0), ("held", 0, 1)] {
+        native_app()
+            .run_spinel_with_db(&format!("ActiveJob.register_drain\nEnqueues.{call}\nraise 'SQL write' unless SolidQueue::Job.count == 0\nraise 'local Proc' unless ActiveJob::PENDING.empty?\nraise 'execution' unless ProbeSink::VALUES.length == {ran}\nraise 'test hold' unless ActiveJob::HELD.length == {held}\n")).assert_passes();
     }
 }
 
@@ -316,7 +347,7 @@ fn r2_configuring_a_job_does_not_enqueue_it() {
 #[test]
 #[ignore = "requires Spinel"]
 fn r2_foreign_adapter_setter_preserves_durable_storage_natively() {
-    foreign_adapter_app().run_spinel_with_db(FOREIGN_STORED).assert_passes();
+    native_app().run_spinel_with_db(&FOREIGN_STORED.replace("Enqueues.submit(nil)", "Enqueues.foreign")).assert_passes();
 }
 
 /// A bare `NotifyJob` in a setter resolves the way Ruby looks it up from

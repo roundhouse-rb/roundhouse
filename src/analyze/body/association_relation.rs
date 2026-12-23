@@ -46,7 +46,6 @@ impl<'a> BodyTyper<'a> {
     /// one, is lowered to its relation. Other records of a model there are ones Rails' `where` would not answer either.
     pub(super) fn relation_argument(&self, arg: &Expr, ctx: &Ctx) -> Option<Result<Ty, ()>> {
         let is_model = |id: &ClassId| self.classes().get(id).is_some_and(|c| c.table.is_some() || c.active_record_model);
-        // A model's own query (`Comment.where(…)`, `Comment.all`): the lowering loads it into records in argument position.
         let self_ty = if ctx.class_side { None } else { ctx.self_ty.as_ref() };
         let mut cur = arg;
         let mut steps: Vec<(&Symbol, bool)> = Vec::new();
@@ -65,12 +64,22 @@ impl<'a> BodyTyper<'a> {
                 }
                 break;
             }
-            if let ExprNode::Const { path } = &*r.node
-                && is_model(&ClassId(Symbol::from(path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::"))))
-            {
-                return Some(Err(()));
+            if let ExprNode::Const { path } = &*r.node {
+                let model = ClassId(Symbol::from(path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")));
+                if is_model(&model) {
+                    // `arel::RelationArgCalleeSlots` keeps it unloaded in this position.
+                    let relation = !steps.iter().any(|(step, with_block)| *with_block || !self.is_relation_step(&model, step));
+                    return Some(if relation { Ok(Ty::Relation { of: model }) } else { Err(()) });
+                }
             }
             cur = r;
+        }
+        // The lowering follows an instance variable's writes, and refuses one it did not see bound to a relation.
+        if let ExprNode::Ivar { .. } = &*arg.node
+            && let Some(of) = records_or_relation(arg.ty.as_ref())
+            && is_model(&of)
+        {
+            return Some(Ok(Ty::Relation { of }));
         }
         let Some(Ty::Array { elem }) = arg.ty.as_ref() else {
             // A union holding records may be them at run time, and they answer no `where`.
@@ -129,4 +138,32 @@ impl<'a> BodyTyper<'a> {
                 !c.materializing_scopes.contains(method) && matches!(c.class_methods.get(method), Some(Ty::Array { .. } | Ty::Relation { .. }))
             })
     }
+}
+
+/// The model of a value that may be its loaded records, `Array[M]` alone or beside a relation of the same model.
+fn records_or_relation(ty: Option<&Ty>) -> Option<ClassId> {
+    let arms = match ty? {
+        Ty::Union { variants } => &variants[..],
+        one => std::slice::from_ref(one),
+    };
+    let mut model: Option<&ClassId> = None;
+    let mut loaded = false;
+    for arm in arms {
+        let of = match arm {
+            Ty::Relation { of } => of,
+            Ty::Array { elem } => match &**elem {
+                Ty::Class { id, .. } => {
+                    loaded = true;
+                    id
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if model.is_some_and(|m| m != of) {
+            return None;
+        }
+        model = Some(of);
+    }
+    model.filter(|_| loaded).cloned()
 }

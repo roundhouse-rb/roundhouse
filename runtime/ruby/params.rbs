@@ -33,12 +33,22 @@ module Params
   def self.record_list: (Hash[String, Roundhouse::ParamValue] sub, String key, Array[String] allowed) -> (Array[Hash[String, Roundhouse::ParamValue]] | Hash[String, Hash[String, Roundhouse::ParamValue]] | nil)
   def self.scalar_list: (Hash[String, Roundhouse::ParamValue], String) -> Array[String]
   def self.scalar_list_provided: (Hash[String, Roundhouse::ParamValue], String) -> bool
+  def self.scalar_or_list: (Hash[String, Roundhouse::ParamValue], String) -> Roundhouse::ParamValue
+  def self.scalar_or_list_provided: (Hash[String, Roundhouse::ParamValue], String) -> bool
   def self.nested_provided: (Hash[String, Roundhouse::ParamValue], String, Array[String], String) -> bool
   def self.indifferent_read: (Hash[untyped, untyped]?, Object) -> untyped
   def self.indifferent_delete: (Hash[untyped, untyped]?, Object) -> untyped
   def self.indifferent_key?: (Hash[untyped, untyped], Object) -> bool
   def self.indifferent_fetch: (Hash[untyped, untyped], Object) -> untyped
   def self.indifferent_fetch_or: (Hash[untyped, untyped], Object, Object) -> untyped
+  def self.held_key: (Hash[untyped, untyped], Object) -> untyped
+  def self.copied: (Hash[untyped, untyped]) -> Hash[untyped, untyped]
+  def self.indifferent_merge: (Hash[untyped, untyped]?, Hash[Symbol, untyped]) -> Hash[untyped, untyped]
+  def self.indifferent_defaults: (Hash[untyped, untyped]?, Hash[Symbol, untyped]) -> Hash[untyped, untyped]
+  def self.indifferent_except: (Hash[untyped, untyped]?, Array[Symbol]) -> Hash[untyped, untyped]
+  def self.indifferent_slice: (Hash[untyped, untyped]?, Array[Symbol]) -> Hash[untyped, untyped]
+  def self.indifferent_values_at: (Hash[untyped, untyped]?, Array[Symbol]) -> Array[untyped]
+  def self.indifferent_dig: (Hash[untyped, untyped]?, Array[Symbol]) -> untyped
   def self.permitted_names: (Hash[String, Roundhouse::ParamValue], Array[untyped]) -> Hash[String, Roundhouse::ParamValue]
   def self.allowed_scalars: (Hash[String, Roundhouse::ParamValue], Array[String]) -> Hash[String, Roundhouse::ParamValue]
   def self.numbered: (Hash[String, Roundhouse::ParamValue]) -> bool

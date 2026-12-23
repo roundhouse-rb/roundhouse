@@ -796,6 +796,12 @@ fn is_json_string_fixture_expr(expr: &Expr) -> bool {
         {
             true
         }
+        ExprNode::Send { recv: Some(r), method, args, .. }
+            if method.as_str() == "escape_html_entities"
+                && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "JsonBuilder")) =>
+        {
+            args.first().is_some_and(is_json_string_fixture_expr)
+        }
         _ => false,
     }
 }

@@ -1132,6 +1132,19 @@ module ActionController
       nil
     end
 
+    # Default fallback for `allow_browser`: strict targets answer an empty
+    # 406; the CRuby overlay reopens this to render
+    # `public/406-unsupported-browser.html` and instrument
+    # `render_template.action_view` like Rails' ActionPack.
+    def render_unsupported_browser
+      # Not `head(:not_acceptable)`: the Rust emit writes any call of that name for its controller shim, not for this class's method.
+      @status = 406
+      @body = +""
+      @content_type = media_type
+      @performed = true
+      nil
+    end
+
     # `response.headers["Expires"] = …` — Rails actions reach header
     # state through the response object; this controller IS its own
     # response, so `response` returns self and `headers` the extra-header
@@ -1431,6 +1444,19 @@ module ActionController
     # scope Rails' default is http.
     def request_protocol_for_url
       "http://"
+    end
+
+    # turbo-rails `Turbo::Frames::FrameRequest`: the `Turbo-Frame` header
+    # when a request targets a Turbo Frame, nil outside one. `current.rb`
+    # overrides `turbo_frame_request_id` to read `@request.headers`.
+    def turbo_frame_request_id
+      nil
+    end
+
+    def turbo_frame_request?
+      id = turbo_frame_request_id
+      return false if id.nil?
+      !id.to_s.strip.empty?
     end
 
     # A `<x>_url` route helper, which the controller lowerer rewrites to

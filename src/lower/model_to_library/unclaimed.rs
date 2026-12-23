@@ -367,6 +367,9 @@ fn calls(
         if name == "abstract_class=" && super::markers::is_literal_abstract_class_write(expr) {
             continue;
         }
+        if super::adapter_emit::locking::is_setting(expr) {
+            continue;
+        }
         // `include Notifications` — a model concern, spliced by the
         // analyzer (`model_includes` + `concern_model_items`) into the
         // includer's registry and lowered with its methods; nothing is
@@ -504,6 +507,7 @@ mod tests {
             class_attr_defaults: Default::default(),
             lexical_shadows: Vec::new(),
             shares_attributes_with_clones: false,
+            imported_by_gem: false,
             commit_callbacks_reversed: false,
             singleton_coders: Vec::new(),
             sti_subclass_names: Vec::new(),

@@ -86,13 +86,13 @@ fn a_loop_over_names_known_only_at_load_is_a_check_error() {
     }
 }
 
-/// A loop that runs any other class macro per element (a validation, an
-/// attribute, a callback) is not unrolled, and `check` reports the macro
-/// rather than dropping it.
+/// A loop that runs any other unmodeled class macro per element (a custom
+/// validator macro, an attribute, a callback) is not unrolled, and `check`
+/// reports the macro rather than dropping it.
 #[test]
 fn a_loop_of_other_class_macros_is_a_check_error() {
     for (line, call) in [
-        ("  %i[size weight].each { |f| validates f, presence: true }\n", "validates"),
+        ("  %i[size weight].each { |f| validates_each(f) { |r, a, v| r.errors.add(a, :blank) if v.nil? } }\n", "validates_each"),
         ("  %i[note label].each { |f| attribute f, :string }\n", "attribute"),
         ("  %i[size].each do |f|\n    before_save { self[f] = self[f].to_s.strip }\n  end\n", "before_save"),
     ] {

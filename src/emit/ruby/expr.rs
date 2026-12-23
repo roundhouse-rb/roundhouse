@@ -137,6 +137,230 @@ fn source_file_path(e: &Expr) -> Option<String> {
     ))
 }
 
+fn is_source_file_rb(e: &Expr) -> bool {
+    e.decisions & crate::expr::SOURCE_FILE_PATH != 0
+        && matches!(&*e.node, ExprNode::Lit { value: Literal::Str { value } } if value.ends_with(".rb"))
+}
+
+fn is_runtime_path_read(e: &Expr) -> bool {
+    matches!(
+        &*e.node,
+        ExprNode::Send { recv: Some(_), method, args, block: None, .. }
+            if args.is_empty() && matches!(method.as_str(), "path" | "absolute_path")
+    )
+}
+
+/// Top-level rest multi-write (`a, = rhs`, `a, *b = rhs`) desugars to
+/// `__mw_N = rhs; a = __mw_N[0]; ...; __mw_N` (possibly flattened into a
+/// larger `Seq`). In Ruby, a `nil` or non-Array RHS coerces via
+/// `Array.try_convert` (or wraps as `[rhs]`) rather than raising
+/// `NoMethodError: undefined method '[]' for nil`.
+/// Rewrite each top-level `__mw_*` run in a `Seq` to coerce through a
+/// fresh `__rh_ma_<tmp>` while keeping the trailing `__mw_N` value equal
+/// to the original RHS.
+fn emit_coerced_rest_multi_write(exprs: &[Expr]) -> Option<String> {
+    fn is_uncoerced_mw_start(exprs: &[Expr], i: usize) -> Option<Symbol> {
+        let ExprNode::Assign { target: LValue::Var { name: tmp, .. }, value } = &*exprs[i].node else {
+            return None;
+        };
+        if !tmp.as_str().starts_with("__mw_") {
+            return None;
+        }
+        // An explicit Array literal (`a, *b, c = [1, 2, 3, 4]`) is already an
+        // Array and needs no runtime coercion (which also preserves IR
+        // round-trip stability on literal rest multi-writes).
+        if matches!(&*value.node, ExprNode::Array { .. }) {
+            return None;
+        }
+        // Nested rest desugar already emits `__mc_<stem> = Array.try_convert(__mw_<stem>)`.
+        if exprs.get(i + 1).is_some_and(|next| {
+            matches!(&*next.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str().starts_with("__mc_"))
+        }) {
+            return None;
+        }
+        // Only treat as a top-level rest multi-write when the following
+        // statement indexes `tmp` as an array (`__mw_N[0]`, `__mw_N.drop(k)`,
+        // `__mw_N.length`). Named-capture regex matches (`/(?<word>foo)/ =~ s`)
+        // also bind a `__mw_N` MatchData temporary, but read it via `tmp[:word]`
+        // and `tmp.begin(0)` — never integer indexing or array methods.
+        let next = exprs.get(i + 1)?;
+        if is_rest_mw_read(next, tmp) && !is_match_data_read(next, tmp) {
+            Some(tmp.clone())
+        } else {
+            None
+        }
+    }
+
+    fn is_rest_mw_read(e: &Expr, target: &Symbol) -> bool {
+        let mut found = matches!(
+            &*e.node,
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if matches!(&*r.node, ExprNode::Var { name, .. } if name == target)
+                    && ((method.as_str() == "[]"
+                        && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value: Literal::Int { .. } })))
+                        || matches!(method.as_str(), "drop" | "length"))
+        );
+        if !found {
+            e.node.for_each_child(&mut |c| {
+                if !found && is_rest_mw_read(c, target) {
+                    found = true;
+                }
+            });
+        }
+        found
+    }
+
+    fn is_match_data_read(e: &Expr, target: &Symbol) -> bool {
+        let mut found = matches!(
+            &*e.node,
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if matches!(&*r.node, ExprNode::Var { name, .. } if name == target)
+                    && ((method.as_str() == "[]"
+                        && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value: Literal::Sym { .. } })))
+                        || method.as_str() == "begin")
+        );
+        if !found {
+            e.node.for_each_child(&mut |c| {
+                if !found && is_match_data_read(c, target) {
+                    found = true;
+                }
+            });
+        }
+        found
+    }
+
+    fn expr_mentions_var(e: &Expr, target: &Symbol) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Var { name, .. } if name == target);
+        if !found {
+            match &*e.node {
+                ExprNode::Assign { target: lv, .. } | ExprNode::OpAssign { target: lv, .. } => {
+                    found = lvalue_mentions_var(lv, target);
+                }
+                ExprNode::MultiAssign { targets, .. } => {
+                    found = targets.iter().any(|lv| lvalue_mentions_var(lv, target));
+                }
+                _ => {}
+            }
+        }
+        if !found {
+            e.node.for_each_child(&mut |c| {
+                if !found && expr_mentions_var(c, target) {
+                    found = true;
+                }
+            });
+        }
+        found
+    }
+
+    fn lvalue_mentions_var(lv: &LValue, target: &Symbol) -> bool {
+        match lv {
+            LValue::Index { recv, index } => expr_mentions_var(recv, target) || expr_mentions_var(index, target),
+            LValue::Attr { recv, .. } => expr_mentions_var(recv, target),
+            _ => false,
+        }
+    }
+
+    fn replace_var(e: &mut Expr, from: &Symbol, to: &Symbol) -> bool {
+        let mut changed = false;
+        match &mut *e.node {
+            ExprNode::Var { name, .. } if name == from => {
+                *name = to.clone();
+                changed = true;
+            }
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+                changed |= replace_lvalue(target, from, to);
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    changed |= replace_lvalue(t, from, to);
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child_mut(&mut |c| {
+            if replace_var(c, from, to) {
+                changed = true;
+            }
+        });
+        changed
+    }
+
+    fn replace_lvalue(lv: &mut LValue, from: &Symbol, to: &Symbol) -> bool {
+        match lv {
+            LValue::Index { recv, index } => {
+                let a = replace_var(recv, from, to);
+                let b = replace_var(index, from, to);
+                a || b
+            }
+            LValue::Attr { recv, .. } => replace_var(recv, from, to),
+            _ => false,
+        }
+    }
+
+    if !(BODY_STATEMENTS.with(Cell::get) || SPINEL_APP_EMIT.with(Cell::get)) {
+        return None;
+    }
+
+    if !(0..exprs.len()).any(|i| is_uncoerced_mw_start(exprs, i).is_some()) {
+        return None;
+    }
+
+    let mut out = String::new();
+    let last = exprs.len().saturating_sub(1);
+    let mut first = true;
+    let mut i = 0;
+    while i < exprs.len() {
+        let e = &exprs[i];
+        if i < last && crate::expr::is_self_binding(e) {
+            i += 1;
+            continue;
+        }
+        if !first {
+            out.push('\n');
+            if e.leading_blank_line {
+                out.push('\n');
+            }
+            if let Some(m) = super::source_markers::marker_for(&e.span) {
+                out.push_str(&m);
+                out.push('\n');
+            }
+        }
+        first = false;
+        if let Some(tmp) = is_uncoerced_mw_start(exprs, i) {
+            let mc = format!("__rh_mc_{}", tmp.as_str());
+            let ma = Symbol::from(format!("__rh_ma_{}", tmp.as_str()));
+            out.push_str(&emit_expr(e));
+            out.push('\n');
+            out.push_str(&format!(
+                "{mc} = Array.try_convert({t})\n{ma_s} = {mc}.nil? ? [{t}] : {mc}",
+                t = tmp.as_str(),
+                ma_s = ma.as_str()
+            ));
+            i += 1;
+            while i < exprs.len() {
+                if matches!(&*exprs[i].node, ExprNode::Var { name, .. } if name == &tmp) {
+                    out.push('\n');
+                    out.push_str(&emit_expr(&exprs[i]));
+                    i += 1;
+                    break;
+                }
+                if !expr_mentions_var(&exprs[i], &tmp) {
+                    break;
+                }
+                let mut cloned = exprs[i].clone();
+                replace_var(&mut cloned, &tmp, &ma);
+                out.push('\n');
+                out.push_str(&emit_expr(&cloned));
+                i += 1;
+            }
+        } else {
+            out.push_str(&emit_expr(e));
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
 /// Run `f` while emitting a core-class reopen's body (or not). The
 /// library emitter wraps each file, restoring the previous setting
 /// after — nested emits (a synthesized sibling rendered mid-file) do
@@ -186,7 +410,7 @@ pub(crate) fn with_spinel_app_emit<R>(yes: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn spinel_app_emit_enabled() -> bool {
+pub(crate) fn spinel_app_emit_enabled() -> bool {
     SPINEL_APP_EMIT.with(Cell::get) && !BODY_STATEMENTS.with(Cell::get)
 }
 
@@ -516,6 +740,11 @@ fn emit_node(n: &ExprNode) -> String {
             format!("(({}) => {})", emit_expr(value), emit_match_pattern(pattern))
         }
         ExprNode::Seq { exprs } => {
+            if BODY_STATEMENTS.get()
+                && let Some(coerced) = emit_coerced_rest_multi_write(exprs)
+            {
+                return coerced;
+            }
             let mut out = String::new();
             let last = exprs.len().saturating_sub(1);
             let mut first = true;
@@ -1810,6 +2039,17 @@ pub(super) fn emit_send_base(
         // looser OR equal (left-associativity: `a - (b - c)` needs the
         // parens even at equal precedence).
         (Some(r), op) if is_binary_operator(op) && args_s.len() == 1 => {
+            // Comparing a runtime callsite/backtrace path (`loc.path != __FILE__`)
+            // against `__FILE__` asks whether the frame is the currently
+            // executing file, not its pre-relocation source path.
+            if matches!(op, "==" | "!=") {
+                if is_runtime_path_read(r) && is_source_file_rb(&args[0]) {
+                    return format!("{} {op} __FILE__", emit_expr(r));
+                }
+                if is_source_file_rb(r) && is_runtime_path_read(&args[0]) {
+                    return format!("__FILE__ {op} {}", args_s[0]);
+                }
+            }
             let prec = binop_prec(op);
             // Equality/comparison operators are non-associative in Ruby:
             // `a <=> b == 0` does not parse, so an equal-precedence left

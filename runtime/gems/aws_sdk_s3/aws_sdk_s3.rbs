@@ -1,0 +1,171 @@
+module Aws
+  module Errors
+    class ServiceError < StandardError
+      def code: () -> String
+      def initialize: (String code, String message) -> void
+    end
+
+    class MissingCredentialsError < StandardError
+    end
+
+    class MissingRegionError < ArgumentError
+    end
+  end
+
+  class Credentials
+    def access_key_id: () -> String
+    def secret_access_key: () -> String
+    def session_token: () -> String?
+    def initialize: (String access_key_id, String secret_access_key, ?String? session_token) -> void
+  end
+
+  module S3
+    module Errors
+      class ServiceError < Aws::Errors::ServiceError
+      end
+
+      class AccessDenied < ServiceError
+      end
+
+      class Forbidden < ServiceError
+      end
+
+      class NoSuchBucket < ServiceError
+      end
+
+      class NoSuchKey < ServiceError
+      end
+
+      class NotFound < ServiceError
+      end
+
+      class SlowDown < ServiceError
+      end
+
+      def self.raise_for: (String code, String message) -> void
+    end
+
+    class Output
+      def body: () -> ::StringIO
+      def initialize: (Hash[String, String] headers, String body) -> void
+      def etag: () -> String?
+      def content_type: () -> String?
+      def content_length: () -> Integer
+      def cache_control: () -> String?
+      def content_disposition: () -> String?
+      def version_id: () -> String?
+      def last_modified: () -> ::Time?
+      def metadata: () -> Hash[String, String]
+    end
+
+    class CopyResult
+      def etag: () -> String
+      def initialize: (String etag) -> void
+    end
+
+    class CopyOutput
+      def copy_object_result: () -> Aws::S3::CopyResult
+      def initialize: (String etag) -> void
+    end
+
+    class Listed
+      def key: () -> String
+      def size: () -> Integer
+      def etag: () -> String
+      def last_modified: () -> ::Time
+      def initialize: (String key, Integer size, String etag, ::Time last_modified) -> void
+    end
+
+    class ListOutput
+      def contents: () -> Array[Aws::S3::Listed]
+      def key_count: () -> Integer?
+      def is_truncated: () -> bool
+      def next_continuation_token: () -> String?
+      def initialize: (Array[Aws::S3::Listed] contents, Integer? key_count, bool is_truncated, String? next_continuation_token) -> void
+    end
+
+    class Client
+      HEADERS: Hash[Symbol, String]
+      ATTEMPTS: Integer
+      SETTINGS: Array[Symbol]
+      PLACE: Array[Symbol]
+      WRITE: Array[Symbol]
+      LIST: Array[Symbol]
+      SIGN: Array[Symbol]
+
+      def self.check: (String operation, Hash[Symbol, untyped] options, Array[Symbol] known) -> void
+
+      def initialize: (?Hash[Symbol, untyped] options) -> void
+      def put_object: (Hash[Symbol, untyped] options) -> Aws::S3::Output
+      def get_object: (Hash[Symbol, untyped] options) -> Aws::S3::Output
+      def head_object: (Hash[Symbol, untyped] options) -> Aws::S3::Output
+      def delete_object: (Hash[Symbol, untyped] options) -> Aws::S3::Output
+      def copy_object: (Hash[Symbol, untyped] options) -> Aws::S3::CopyOutput
+      def list_objects_v2: (Hash[Symbol, untyped] options) -> Aws::S3::ListOutput
+      NAMED: Hash[String, String]
+      def self.required: (Hash[Symbol, untyped] options, Array[Symbol] names) -> void
+      def self.named: (Symbol option, untyped value) -> String
+      def self.of: (Hash[Symbol, untyped] options) -> Aws::S3::Client
+      def self.unescape: (String text) -> String
+      def self.tag: (String xml, String name) -> String
+      def url_of: (untyped bucket, untyped key) -> String
+      def presigned: (String http_method, untyped bucket, untyped key, Hash[Symbol, untyped] options) -> String
+      def _check: () -> void
+      def _place: (untyped bucket, untyped key) -> Array[String]
+      def _headers: (Hash[Symbol, untyped] options) -> Hash[String, String]
+      def _body: (untyped body) -> untyped
+      def _call: (String http_method, Hash[Symbol, untyped] options, String query, Hash[String, String] headers, untyped body) -> Aws::S3::Output
+      def _send: (String http_method, Hash[Symbol, untyped] options, String query, Hash[String, String] headers, untyped body) -> untyped
+    end
+
+    class Resource
+      def client: () -> Aws::S3::Client
+      def initialize: (?Hash[Symbol, untyped] options) -> void
+      def bucket: (untyped name) -> Aws::S3::Bucket
+    end
+
+    class Bucket
+      def name: () -> String
+      def client: () -> Aws::S3::Client
+      def initialize: (untyped name, ?Hash[Symbol, untyped] options) -> void
+      def object: (untyped key) -> Aws::S3::Object
+      def objects: (?Hash[Symbol, untyped] options) -> Array[Aws::S3::Object]
+      def url: () -> String
+    end
+
+    class Object
+      def bucket_name: () -> String
+      def key: () -> String
+      def client: () -> Aws::S3::Client
+      def initialize: (untyped bucket_name, untyped key, ?Hash[Symbol, untyped] options) -> void
+      def put: (?Hash[Symbol, untyped] options) -> Aws::S3::Output
+      def upload_file: (untyped source, ?Hash[Symbol, untyped] options) -> bool
+      def get: (?Hash[Symbol, untyped] options) -> Aws::S3::Output
+      def delete: (?Hash[Symbol, untyped] options) -> Aws::S3::Output
+      def exists?: () -> bool
+      def copy_to: (untyped target, ?Hash[Symbol, untyped] options) -> Aws::S3::CopyOutput
+      def copy_from: (untyped source, ?Hash[Symbol, untyped] options) -> Aws::S3::CopyOutput
+      def move_to: (untyped target, ?Hash[Symbol, untyped] options) -> Aws::S3::Output
+      def public_url: () -> String
+      def presigned_url: (untyped http_method, ?Hash[Symbol, untyped] options) -> String
+      def size: () -> Integer
+      def content_length: () -> Integer
+      def content_type: () -> String?
+      def etag: () -> String?
+      def last_modified: () -> ::Time?
+      def metadata: () -> Hash[String, String]
+      def _listed: (Integer size) -> Aws::S3::Object
+      def _head: () -> Aws::S3::Output
+      def _here: (Hash[Symbol, untyped] options) -> Hash[Symbol, untyped]
+      def _source: (untyped bucket, untyped key) -> String
+      def _named: (untyped place) -> Hash[Symbol, untyped]
+    end
+
+    class Presigner
+      METHODS: Hash[Symbol, String]
+
+      def initialize: (?Hash[Symbol, untyped] options) -> void
+      def presigned_url: (untyped operation, ?Hash[Symbol, untyped] options) -> String
+    end
+  end
+end

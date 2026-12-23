@@ -68,8 +68,11 @@ module ActionView
     def self.jbuilder_fragment_read: (String key) -> String?
     def self.jbuilder_fragment_write: (String key, String value) -> String
     def self.to_query: (Hash[Symbol, untyped] params) -> String
+    def self.route_query_suffix: (Hash[Symbol, untyped] params) -> String
     def self.to_query_pairs: (Hash[Symbol, untyped] params, String namespace) -> String
     def self.to_query_value: (String name, untyped value) -> String
+    def self.to_route_query: (Hash[Symbol, untyped] params) -> String
+    def self.to_query_pairs_impl: (Hash[Symbol, untyped] params, String namespace, bool omit_nil) -> String
     def self.button_to_attr_escape: (String s) -> String
     def self.button_to_params_opt: (Hash[Symbol, untyped] opts) -> String
     def self.url_for_path: (String path) -> String
@@ -254,6 +257,7 @@ module ActionView
     # rationale.
     def self.csrf_token_hidden_input: () -> String
     def self.csrf_token_hidden_input_for: (String action, String method) -> String
+    def self.csrf_token_hidden_input_with: (untyped token) -> String
     def self.button_to_params: (radio_dynamic_arg params) -> String
     def self.button_to_param_input: (String name, untyped value) -> String
     def self.form_authenticity_token_for: (String action, String method) -> String

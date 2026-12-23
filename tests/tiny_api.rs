@@ -414,7 +414,12 @@ fn emit_spinel(name: &str) -> PathBuf {
     let (files, errors) = emit(&app, BuildTarget::Spinel);
     assert_no_errors("Spinel emission", &errors);
 
-    let scratch = scratch::dir(&format!("roundhouse-tiny-api-spinel-{name}"));
+    // Not a directory named for the process where CI keeps binaries: a `spin build` names its sources by where they stand, and its binary is taken again only in the same place.
+    let scratch = if std::env::var_os("RH_SPINEL_OBJECTS").is_some() {
+        scratch::dir_named("roundhouse-tiny-api-spinel", name)
+    } else {
+        scratch::dir(&format!("roundhouse-tiny-api-spinel-{name}"))
+    };
     roundhouse::project::write_to_dir(&files, &scratch).expect("write the Spinel tree");
     scratch
 }

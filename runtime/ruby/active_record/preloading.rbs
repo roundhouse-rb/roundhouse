@@ -14,6 +14,7 @@ module ActiveRecord
   end
 
   class Base
+    def _reader_replaced?: (Class _declarer, Symbol _reader) -> bool
     def _preload_as_group: (Array[Base] group, Array[untyped] specs) -> void
   end
 end

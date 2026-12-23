@@ -31,7 +31,7 @@ module ActiveSupport
     def self.monotonic_now: () -> Float
     def self.instrument: (String name, ?untyped? payload) ?{ (untyped payload) -> untyped } -> untyped
     def self.publish: (String name, Float start, Float finish, Hash[Symbol, untyped] payload) -> nil
-    def self.sql: (String statement) -> nil
+    def self.sql: (String statement, ?Float spent) -> nil
     def self.subscribed: (untyped callback, String name, ?monotonic: bool) { () -> untyped } -> untyped
 
     class Event

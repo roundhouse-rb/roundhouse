@@ -1071,6 +1071,11 @@ module Rails
       Rails.application.eager_load
     end
 
+    # `config.enable_reloading` — transpiled apps never reload source files at runtime.
+    def enable_reloading
+      false
+    end
+
     def action_controller
       @action_controller
     end
@@ -1138,7 +1143,11 @@ end
 # name is half the URI. A fuller GlobalID — `Locator.locate`, which the
 # subscribe side needs to turn a name back into a record — would earn its
 # own file; minting alone does not.
-module GlobalID
+class GlobalID
+  def self.app
+    Rails.application.global_id_app
+  end
+
   # `record.to_gid_param`, spelled from parts the caller already knows.
   # globalid 1.3.0:
   #

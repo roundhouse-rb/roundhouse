@@ -290,6 +290,38 @@ class Routing(unittest.TestCase):
         self.assertNotIn("browser-smoke-typescript", plan["jobs"])
         self.assertNotIn("compare-extra", plan["jobs"])
 
+    def test_a_pull_request_changing_shared_code_compiles_the_strict_targets(self):
+        for path in ["runtime/ruby/active_record.rb", "runtime/ruby/active_record.rbs", "src/lower/rails.rs"]:
+            with self.subTest(path=path):
+                plan = ci.select([path], pull_request=True)
+                self.assertEqual(plan["strict_compile"], ci.STRICT_COMPILE_TARGETS)
+                self.assertIn("strict-compile", plan["required"])
+                push = ci.select([path])
+                self.assertEqual(push["strict_compile"], [])
+                self.assertNotIn("strict-compile", push["jobs"])
+        for path in ["src/analyze/call.rs", "runtime/spinel/net_http.rb", "docs/ci/README.md"]:
+            with self.subTest(path=path):
+                self.assertNotIn("strict-compile", ci.select([path], pull_request=True)["jobs"])
+
+    def test_strict_compile_leaves_out_only_what_a_required_job_builds(self):
+        plan = ci.select(["src/lower/rails.rs", "src/emit/rust.rs"], pull_request=True)
+        self.assertEqual(plan["compare"], ["rust"])
+        self.assertEqual(plan["strict_compile"], ["swift", "elixir"])
+        full = ci.select(["src/lower/rails.rs"], full=True, pull_request=True)
+        self.assertEqual(full["strict_compile"], ["swift", "elixir"])
+        # compare-extra builds Swift and Elixir here, but is advisory.
+        extras = ci.select(["runtime/ruby/action_controller/base.rb"], pull_request=True)
+        self.assertIn("compare-extra", extras["advisory"])
+        self.assertEqual(extras["strict_compile"], ci.STRICT_COMPILE_TARGETS)
+        self.assertIn("strict-compile", extras["required"])
+
+    def test_a_failed_strict_compile_fails_the_summary(self):
+        plan = ci.select(["src/lower/rails.rs"], pull_request=True)
+        needs = {job: {"result": "success"} for job in [*plan["jobs"], "plan", "compact-required"]}
+        self.assertEqual(ci.check_results(plan, needs)[0], [])
+        needs["strict-compile"]["result"] = "failure"
+        self.assertTrue(any("strict-compile" in f for f in ci.check_results(plan, needs)[0]))
+
     def test_writebook_inventory_is_not_selected_by_paths_or_full_validation(self):
         for paths, options in [
             (["tests/writebook.rs"], {}),
@@ -1059,6 +1091,12 @@ class Routing(unittest.TestCase):
                 plan = ci.select([path])
                 self.assertIn("spinel-framework", plan["jobs"])
                 self.assertIn("spinel_pg_db", plan["spinel_tests"])
+
+    def test_the_emit_and_run_harness_selects_what_its_module_does(self):
+        module, harness = (ci.select([path]) for path in (
+            "tests/support/emit_and_run.rs", "tests/support/emit_and_run/harness.rs"))
+        for key in ("jobs", "spinel_tests"):
+            self.assertEqual(harness[key], module[key])
 
     def test_param_binds_owns_lowering_drivers_and_database_runtime(self):
         for path in [
@@ -2137,6 +2175,50 @@ class Results(unittest.TestCase):
         )
         self.assertEqual(merged, {"toolchain": {}, "framework": {"slow": 200, "quick": 500, "new": 90}})
 
+    def test_a_reused_builds_seconds_only_raise_its_last_value(self):
+        records = [
+            {"kind": "toolchain", "name": "heavy", "seconds": 4, "ok": True, "cpu": 6, "reused": True},
+            {"kind": "toolchain", "name": "grown", "seconds": 300, "ok": True, "cpu": 200, "reused": True},
+            {"kind": "toolchain", "name": "new", "seconds": 4, "ok": True, "cpu": 6, "reused": True},
+            {"kind": "toolchain", "name": "compiled", "seconds": 300, "ok": True, "cpu": 200},
+        ]
+        # As a test stopped at the deadline leaves it: seconds, and no CPU seconds.
+        records.append({"kind": "toolchain", "name": "stopped", "seconds": 4, "ok": True, "cpu": 6, "reused": True})
+        previous = {name: 100 for name in ("grown", "compiled")} | {"heavy": 600}
+        merged = ci.merge_timings({"toolchain": {**previous, "stopped": 600}, "toolchain_cpu": previous}, records)
+        self.assertEqual(merged["toolchain"], {"heavy": 600, "grown": 200, "compiled": 200, "stopped": 600})
+        self.assertEqual(merged["toolchain_cpu"], {"heavy": 600, "grown": 150, "compiled": 150})
+
+    def test_timed_marks_a_suite_one_of_whose_tests_reused_a_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "records.jsonl"
+            env = {**os.environ, "CI_SPINEL_TIMINGS_OUT": str(out)}
+            Path(f"{out}.reused").write_text("one::a\n")
+            for suite in ("one", "two"):
+                cases = Path(tmp) / suite
+                cases.mkdir()
+                (cases / "k.json").write_text(json.dumps({"test": f"{suite}::a"}))
+                subprocess.run(
+                    ["python3", spec.origin, "timed", "--kind", "framework", "--name", suite, "--charge-cases", str(cases), "--", "true"],
+                    env=env, check=True,
+                )
+            reused = {r["name"]: r.get("reused") for r in map(json.loads, out.read_text().splitlines())}
+            self.assertEqual(reused, {"one": True, "two": None})
+
+    def test_run_tests_marks_the_tests_whose_build_was_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "records.jsonl"
+            env = {**os.environ, "CI_SPINEL_TIMINGS_OUT": str(out)}
+            env.pop("RH_SPINEL_BUNDLE", None)
+            # As the harness does: the test names itself while it runs.
+            subprocess.run(
+                ["python3", spec.origin, "run-tests", "--kind", "toolchain", "--parallel", "2",
+                 "--", "sh", "-c", '[ "$1" != a ] || echo a >> "$CI_SPINEL_TIMINGS_OUT.reused"', "sh"],
+                input="a\nb\n", capture_output=True, text=True, env=env, check=True,
+            )
+            reused = {r["name"]: r.get("reused") for r in map(json.loads, out.read_text().splitlines())}
+            self.assertEqual(reused, {"a": True, "b": None})
+
     def test_timing_commands_record_runs_and_keep_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "CI_SPINEL_TIMINGS_OUT": f"{tmp}/runs/toolchain-0.jsonl"}
@@ -2723,6 +2805,85 @@ class ProjectScope(unittest.TestCase):
             self.assertIsNone(
                 ci.changed_inputs({"before": base}, "push", git("rev-parse", "HEAD"))[1]
             )
+
+
+class SpinelPin(unittest.TestCase):
+    def plan_outputs(self, **env):
+        with git_repository() as (root, git):
+            (root / "README.md").write_text("base\n")
+            git("add", ".")
+            git("commit", "-m", "base")
+            event_path = root / "event.json"
+            event_path.write_text("{}")
+            output = subprocess.check_output(
+                ["python3", "-B", ci.__file__, "plan"],
+                env={
+                    **{k: v for k, v in os.environ.items() if not k.startswith("CI_SPINEL_")},
+                    "GITHUB_EVENT_PATH": str(event_path),
+                    "GITHUB_EVENT_NAME": "schedule",
+                    "GITHUB_REF": "refs/heads/main",
+                    "GITHUB_SHA": git("rev-parse", "HEAD"),
+                    "GITHUB_REPOSITORY": ci.CANONICAL_REPOSITORY,
+                    "GITHUB_OUTPUT": os.devnull,
+                    "GITHUB_STEP_SUMMARY": os.devnull,
+                    "CI_PUBLISH": "false",
+                    **env,
+                },
+                text=True,
+                stderr=subprocess.PIPE,
+            )
+        return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+
+    def test_the_repository_pin_is_a_commit(self):
+        self.assertRegex(ci.pinned_spinel(), r"\A[0-9a-f]{40}\Z")
+
+    def test_a_pin_that_is_not_a_commit_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pin = Path(directory) / "spinel-revision"
+            for text in ["master\n", "", "a" * 39 + "\n"]:
+                with self.subTest(text=text):
+                    pin.write_text(text)
+                    with self.assertRaises(ValueError):
+                        ci.pinned_spinel(pin)
+            pin.write_text("b" * 40 + "\n")
+            self.assertEqual(ci.pinned_spinel(pin), "b" * 40)
+
+    def test_a_run_without_a_requested_revision_builds_the_pin(self):
+        outputs = self.plan_outputs(CI_FULL="true")
+        self.assertEqual(outputs["spinel-revision"], ci.pinned_spinel())
+
+    def test_a_requested_revision_must_be_a_commit(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.plan_outputs(CI_FULL="true", CI_SPINEL_REVISION="master")
+
+    def test_a_roll_runs_the_gem_suites_unrequired_and_leaves_room_for_the_second_run(self):
+        plain = self.plan_outputs(CI_FULL="false")
+        roll = self.plan_outputs(CI_FULL="false", CI_SPINEL_REVISION="a" * 40, CI_SPINEL_BASELINE="b" * 40)
+        self.assertNotIn("spinel-toolchain", json.loads(plain["jobs"]))
+        self.assertEqual(roll["spinel-revision"], "a" * 40)
+        self.assertEqual(roll["spinel-gems"], "true")
+        self.assertEqual(roll["spinel-advisory"], "true")
+        plan = json.loads(roll["plan"])
+        for job in ["spinel-build", "spinel-toolchain", "spinel-framework", "spinel-compare"]:
+            with self.subTest(job=job):
+                self.assertIn(job, plan["jobs"])
+                self.assertIn(job, plan["advisory"])
+                self.assertNotIn(job, plan["required"])
+        self.assertEqual(set(json.loads(roll["spinel-tests"])), set(ci.SPINEL_TESTS))
+        added = ci.math.ceil(ci.SPINEL_ROLL_RECHECK_STEPS * ci.SPINEL_ROLL_RECHECK_SECONDS / 60) + ci.SPINEL_ROLL_SETUP_MINUTES
+        with patch.dict(os.environ, {"CI_SPINEL_BASELINE": ""}):
+            self.assertEqual(ci.spinel_roll_minutes(), 0)
+            plain_budget = ci.spinel_budget(600, 600, 1)
+        with patch.dict(os.environ, {"CI_SPINEL_BASELINE": "b" * 40}):
+            rolled = ci.spinel_budget(600, 600, 1)
+            capped = ci.spinel_budget(10**5, 600, 1)
+        self.assertEqual(rolled["budget"], plain_budget["budget"] * ci.SPINEL_ROLL_BUDGET_FACTOR)
+        self.assertEqual(rolled["timeout_minutes"], ci.math.ceil(rolled["budget"] / 60) + 1 + added)
+        self.assertEqual(capped["budget"], ci.SPINEL_BUDGET_CAP)
+
+    def test_a_roll_baseline_must_be_a_commit(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.plan_outputs(CI_FULL="false", CI_SPINEL_REVISION="a" * 40, CI_SPINEL_BASELINE="master")
 
 
 if __name__ == "__main__":

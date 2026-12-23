@@ -109,3 +109,26 @@ fn the_roda_emit_passes_allow_nil_and_allow_blank_to_sequel() {
         assert!(model.contains(line), "{line:?} in:\n{model}");
     }
 }
+
+/// Every bound the parser keeps reaches Sequel: one it left out would accept a record Rails rejects, with no warning.
+#[test]
+fn the_roda_emit_writes_every_numericality_bound() {
+    use roundhouse::project::BuildTarget;
+    let (emitted, errors) = app()
+        .write(
+            "app/models/policy.rb",
+            "class Policy < ApplicationRecord\n  validates :min_favs, numericality: { equal_to: 3, allow_nil: true }\n  validates :age, numericality: { other_than: 0 }\n  validates :rank, numericality: { in: 1...5 }\nend\n",
+        )
+        .emit(BuildTarget::Roda);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let model = std::fs::read_dir(emitted.join("models")).expect("the emitted models");
+    let model: String = model.flatten().filter_map(|f| std::fs::read_to_string(f.path()).ok()).collect();
+    for line in [
+        "validates_operator :==, 3, :min_favs, allow_nil: true",
+        "validates_operator :!=, 0, :age\n",
+        "validates_operator :>=, 1, :rank\n",
+        "validates_operator :<, 5, :rank\n",
+    ] {
+        assert!(model.contains(line), "{line:?} in:\n{model}");
+    }
+}

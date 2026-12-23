@@ -67,26 +67,40 @@ module ActiveSupport
       values.nil? ? fallback : values
     end
 
-    def self.validate_options(options, allowed)
-      options.each do |key, value|
-        value
-        unless key.is_a?(Symbol) && allowed.include?(key)
-          raise ArgumentError, "unknown number option: #{key}"
-        end
+    # Not `to_s`: a BigDecimal's is scientific without Active Support's reopen.
+    def self.decimal_input(number)
+      if number.is_a?(String) || number.is_a?(Integer) || number.is_a?(Float) || number.is_a?(Rational)
+        number
+      elsif number.respond_to?(:to_d)
+        fixed_point_text(number.to_d.to_s)
+      elsif number.is_a?(Numeric)
+        fixed_point_text(number.to_s)
+      else
+        number
       end
-      options
+    end
+
+    def self.non_finite?(text)
+      text == "NaN" || text == "Infinity" || text == "-Infinity"
+    end
+
+    # `BigDecimal#to_s("F")` of a decimal's text.
+    def self.fixed_point_text(text)
+      return text if non_finite?(text)
+      parts = expand_decimal(text).split(".", 2)
+      whole = parts[0].to_s
+      sign = whole.start_with?("-") ? "-" : ""
+      whole = whole.sub(/\A[-+]?0*/, "")
+      fraction = parts.length > 1 ? parts[1].to_s.sub(/0+\z/, "") : ""
+      sign + (whole.empty? ? "0" : whole) + "." + (fraction.empty? ? "0" : fraction)
     end
 
     def self.number_to_currency(number, options = {})
       return nil if number.nil?
       options = symbolize_options(options)
-      allowed = [:locale, :precision, :unit, :separator, :delimiter, :format,
-                 :negative_format, :significant, :strip_insignificant_zeros, :round_mode]
-      validate_options(options, allowed)
       profile = locale_profile(options)
       unit = options.fetch(:unit, translated_option(profile, :currency, :unit, "$"))
-      precision = options[:precision]
-      precision = translated_option(profile, :currency, :precision, 2) if precision.nil?
+      precision = options.fetch(:precision, translated_option(profile, :currency, :precision, 2))
       format_string = options.fetch(:format, translated_option(profile, :currency, :format, "%u%n"))
       default_negative_format = translated_option(profile, :currency, :negative_format, "-%u%n")
       default_negative_format = "-#{format_string}" if options.key?(:format)
@@ -99,6 +113,11 @@ module ActiveSupport
         strip_insignificant_zeros: options.fetch(:strip_insignificant_zeros, false),
         round_mode: options.fetch(:round_mode, :default),
       }
+      # Not left to number_to_rounded: with no precision it keeps the input's own spelling, and Rails hands it a BigDecimal.
+      if precision.nil?
+        number = decimal_input(number)
+        number = fixed_point_text(numeric_text(number).strip) if !non_finite?(number.to_s) && (!number.is_a?(String) || valid_decimal_string?(number))
+      end
       amount = number_to_rounded(number, rounded_options)
       selected_format = amount.start_with?("-") ? negative_format : format_string
       selected_format.gsub("%n", amount.start_with?("-") ? amount[1, amount.length - 1].to_s : amount).gsub("%u", unit)
@@ -107,8 +126,6 @@ module ActiveSupport
     def self.number_to_percentage(number, options = {})
       return nil if number.nil?
       options = symbolize_options(options)
-      validate_options(options, [:locale, :precision, :separator, :delimiter, :format,
-                                 :significant, :strip_insignificant_zeros, :round_mode])
       profile = locale_profile(options)
       precision = options.fetch(:precision, translated_option(profile, :percentage, :precision, 3))
       amount = number_to_rounded(number, {
@@ -127,8 +144,6 @@ module ActiveSupport
     def self.number_to_human(number, options = {})
       return nil if number.nil?
       options = symbolize_options(options)
-      validate_options(options, [:locale, :precision, :significant, :strip_insignificant_zeros,
-                                 :separator, :delimiter, :format, :units, :round_mode])
       return number.to_s if number.is_a?(String) && !valid_decimal_string?(number)
       profile = locale_profile(options)
       human = profile[:human]
@@ -221,8 +236,6 @@ module ActiveSupport
     def self.number_to_human_size(number, options = {})
       return nil if number.nil?
       options = symbolize_options(options)
-      validate_options(options, [:locale, :precision, :significant, :strip_insignificant_zeros,
-                                 :separator, :delimiter, :round_mode])
       return number.to_s if number.is_a?(String) && !valid_decimal_string?(number)
       profile = locale_profile(options)
       human = profile[:human]
@@ -279,13 +292,12 @@ module ActiveSupport
     def self.number_to_phone(number, options = {})
       return nil if number.nil?
       options = symbolize_options(options)
-      validate_options(options, [:area_code, :delimiter, :country_code, :extension, :pattern])
-      digits = number.to_s
+      digits = decimal_input(number).to_s.strip
       extension = options[:extension]
-      extension_text = extension.nil? ? "" : " x #{extension}"
+      extension_text = extension.nil? || extension.to_s.strip.empty? ? "" : " x #{extension}"
       country = options[:country_code]
-      country_text = country.nil? || country.to_s.strip.empty? ? "" : "+#{country}#{options.fetch(:delimiter, "-")}"
-      delimiter = options.fetch(:delimiter, "-")
+      country_text = country.nil? || country.to_s.strip.empty? ? "" : "+#{country}#{options[:delimiter] || "-"}"
+      delimiter = options[:delimiter] || "-"
       if options[:area_code]
         pattern = options.fetch(:pattern, /(\d{1,3})(\d{3})(\d{4}$)/)
         digits = digits.gsub(pattern, "(\\1) \\2#{delimiter}\\3")
@@ -367,12 +379,11 @@ module ActiveSupport
     def self.number_to_delimited(number, options = {})
       return nil if number.nil?
       options = symbolize_options(options)
-      validate_options(options, [:locale, :separator, :delimiter, :delimiter_pattern])
       return number.to_s if number.is_a?(String) && !valid_decimal_string?(number)
       formats = locale_format(options)
-      separator = options[:separator] || formats[:separator]
-      delimiter = options[:delimiter] || formats[:delimiter]
-      value = number.to_s
+      separator = options.fetch(:separator, formats[:separator]).to_s
+      delimiter = options.fetch(:delimiter, formats[:delimiter]).to_s
+      value = decimal_input(number).to_s
       sign = ""
       if value.start_with?("-", "+")
         sign = value[0, 1].to_s
@@ -381,7 +392,7 @@ module ActiveSupport
       parts = value.split(".")
       integer = parts[0].to_s
       pattern = options[:delimiter_pattern]
-      if options.key?(:delimiter_pattern) && !pattern.nil?
+      if pattern
         unless pattern.is_a?(Regexp)
           raise ArgumentError, "delimiter_pattern must be a Regexp"
         end
@@ -407,11 +418,11 @@ module ActiveSupport
         number = number.strip if valid_decimal_string?(number)
       end
       options = symbolize_options(options)
-      validate_options(options, [:locale, :precision, :round_mode, :significant,
-                                 :separator, :delimiter, :strip_insignificant_zeros])
       return number.to_s if number.is_a?(String) && !valid_decimal_string?(number)
+      number = decimal_input(number)
       formats = locale_format(options)
       precision = options.fetch(:precision, 3)
+      return number.to_s.sub("inity", "") if !precision.nil? && non_finite?(number.to_s)
       unless precision.nil? || precision.is_a?(Integer)
         raise ArgumentError, "precision must be an Integer or nil"
       end
@@ -443,7 +454,7 @@ module ActiveSupport
           precision = display_precision
         end
       end
-      decimal = options[:separator] || formats[:separator]
+      decimal = options.fetch(:separator, formats[:separator]).to_s
       delimiter = options[:delimiter] || ""
       pieces = fixed.split(".")
       integer = pieces[0].to_s

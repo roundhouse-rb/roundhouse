@@ -74,7 +74,7 @@ fn expansion(app: &App, controller: &Controller, expr: &Expr) -> Option<Expr> {
     let only = actions.iter().map(|a| format!(":{}", a.as_str())).collect::<Vec<_>>().join(", ");
     let mut options = format!("only: [{only}]");
     for (key, _) in &guards {
-        options.push_str(&format!(", {key}: {}", if *key == "if" { IF_HOLE } else { UNLESS_HOLE }));
+        options.push_str(&format!(", {key}: :{}", if *key == "if" { IF_HOLE } else { UNLESS_HOLE }));
     }
     let src = format!("  after_action({options}) {{ cache_page(nil, nil, {level}) }}\n");
     let body = super::controller_macro_synth::reingest_controller_body(controller.name.0.as_str(), "<caches_page>", &src)?;
@@ -158,7 +158,7 @@ fn sets_page_cache_compression(controller: &Controller) -> bool {
 }
 
 fn fill(e: &mut Expr, hole: &str, value: &Expr) {
-    if matches!(&*e.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == hole) {
+    if matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == hole) {
         *e = value.clone();
         return;
     }

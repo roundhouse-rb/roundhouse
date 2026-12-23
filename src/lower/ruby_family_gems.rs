@@ -12,6 +12,8 @@
 
 use crate::App;
 use crate::build_target::BuildTarget;
+use crate::dialect::ModelBodyItem;
+use crate::expr::ExprNode;
 
 /// (root constant, gem, what a reference would be written against).
 const GEMS: &[(&str, &str, &str)] = &[
@@ -22,12 +24,14 @@ const GEMS: &[(&str, &str, &str)] = &[
     ("JWT", "jwt", "a missing token codec"),
     ("RestClient", "rest-client", "a missing HTTP client"),
     ("ElasticAPM", "elastic-apm", "a missing APM agent"),
+    ("Puma", "puma", "a missing Puma server"),
 ];
 
 /// As [`GEMS`], for the gems spinel also ships, as a spin package.
 const SPIN_PACKAGED: &[(&str, &str, &str)] = &[
     ("WebAuthn", "webauthn", "a missing passkey verifier"),
     ("RailsPulse", "rails_pulse", "a missing RailsPulse telemetry package"),
+    ("PaperTrail", "paper_trail", "a missing PaperTrail auditing package"),
 ];
 
 /// Targets that run the real gem: Ruby and JRuby load it via
@@ -39,6 +43,33 @@ fn ships_gem(target: BuildTarget) -> bool {
         target,
         BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog | BuildTarget::Futamura
     )
+}
+
+/// A model's `has_paper_trail`, which names no constant of the gem's.
+fn is_audit_macro(item: &ModelBodyItem) -> bool {
+    matches!(item, ModelBodyItem::Unknown { expr, .. }
+        if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0
+            && matches!(&*expr.node, ExprNode::Send { method, .. } if method.as_str() == "has_paper_trail"))
+}
+
+fn refuse_audit_macros(app: &mut App, target: BuildTarget) {
+    let refusal = crate::lower::gem_refusal::Refusal {
+        root: "PaperTrail",
+        construct: "has_paper_trail",
+        why: "is the paper_trail gem's, which only the ruby, jruby and spinel trees ship. \
+              No version of a record would be written",
+        raised: "paper_trail is not shipped on this target",
+    };
+    for model in &mut app.models {
+        model.body.retain(|item| {
+            let ModelBodyItem::Unknown { expr, .. } = item else { return true };
+            if !is_audit_macro(item) {
+                return true;
+            }
+            crate::lower::gem_refusal::report_decl(expr.span, target.as_str(), &refusal, "has_paper_trail");
+            false
+        });
+    }
 }
 
 /// `None` when `app` is already what `target` should emit. `Some` is a
@@ -56,10 +87,14 @@ pub fn without_unshipped_gems(app: &App, target: BuildTarget) -> Option<App> {
         .filter(|((root, _, _), _)| !(target == BuildTarget::Spinel && matches!(*root, "Faye" | "EventMachine")))
         .filter(|((root, _, _), _)| crate::lower::gem_refusal::mentions(app, root))
         .collect();
-    if named.is_empty() {
+    let audits = target != BuildTarget::Spinel && app.models.iter().any(|m| m.body.iter().any(is_audit_macro));
+    if named.is_empty() && !audits {
         return None;
     }
     let mut app = app.clone();
+    if audits {
+        refuse_audit_macros(&mut app, target);
+    }
     for ((root, gem, missing), shipped_by) in named {
         crate::lower::gem_refusal::refuse_references(
             &mut app,

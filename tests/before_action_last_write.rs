@@ -138,12 +138,10 @@ fn a_runtime_guarded_later_filter_joins_the_earlier_write() {
 }
 
 #[test]
-fn a_guard_ingest_cannot_read_still_joins() {
-    // `if: [:enabled?]` is a Rails guard that ingest does not read; the
-    // filter may still be skipped, so its write must not replace.
+fn a_filter_guarded_by_a_list_still_joins() {
     let filters = "  before_action :one\n  before_action :two, if: [:enabled?]";
     assert_eq!(posts_x(filters, S), "Integer | String");
-    let filters = "  before_action :one\n  before_action(unless: [:enabled?]) { @x = \"s\" }";
+    let filters = "  before_action :one\n  before_action(unless: [:enabled?, :other?]) { @x = \"s\" }";
     assert_eq!(posts_x(filters, "    nil"), "Integer | String");
 }
 
@@ -172,23 +170,38 @@ fn a_guarded_join_retains_the_union_dispatch_limitation() {
 }
 
 #[test]
-fn unread_option_containers_mark_a_guard_and_keep_the_placement_fallback() {
-    use roundhouse::dialect::ControllerBodyItem;
-    for options in ["{ if: :enabled? }", "**{ if: :enabled? }", "OPTIONS"] {
+fn a_literal_option_container_is_read_as_keywords() {
+    for options in ["{ if: :enabled? }", "**{ if: :enabled? }"] {
         let filters = format!("  before_action :one\n  before_action :two, {options}");
-        let source = posts(&filters, S);
-        let f = files(&[("posts", &source)], "posts/index", "<%= @x.upcase %>");
-        assert_eq!(view_x(&f, "posts/index"), "Integer", "{options}");
-        let tree = f.iter().map(|(p, c)| (PathBuf::from(p), c.clone().into_bytes())).collect();
-        let app = ingest_app_from_tree(tree).expect("ingest tree");
-        let filter = app.controllers.iter().flat_map(|c| &c.body).find_map(|item| {
-            match item {
-                ControllerBodyItem::Filter { filter, .. } if filter.target.as_str() == "two" => Some(filter),
-                _ => None,
-            }
-        }).expect("two callback");
-        assert!(filter.unread_guard && filter.unread_options, "{options}");
+        assert_eq!(posts_x(&filters, S), "Integer | String", "{options}");
     }
+}
+
+#[test]
+fn an_unread_option_container_is_a_gap_and_marks_a_guard() {
+    use roundhouse::dialect::ControllerBodyItem;
+    use roundhouse::ingest::survey;
+    let source = posts("  before_action :one\n  before_action :two, OPTIONS", S);
+    let f = files(&[("posts", &source)], "posts/index", "<%= @x.upcase %>");
+    let tree: std::collections::HashMap<_, _> =
+        f.iter().map(|(p, c)| (PathBuf::from(p), c.clone().into_bytes())).collect();
+    let refused = ingest_app_from_tree(tree.clone()).err().expect("strict ingest refuses").to_string();
+    assert!(refused.contains("`before_action :two` takes an argument or option that is not a literal"), "{refused}");
+    survey::activate();
+    let app = ingest_app_from_tree(tree);
+    let gaps = survey::drain();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    let app = app.expect("survey ingest");
+    let filter = app
+        .controllers
+        .iter()
+        .flat_map(|c| &c.body)
+        .find_map(|item| match item {
+            ControllerBodyItem::Filter { filter, .. } if filter.target.as_str() == "two" => Some(filter),
+            _ => None,
+        })
+        .expect("two callback");
+    assert!(filter.unread_guard && filter.unread_options);
 }
 
 #[test]

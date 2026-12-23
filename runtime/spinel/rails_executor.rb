@@ -24,6 +24,10 @@ module Rails
   end
 
   class Executor
+    def active?
+      Db.in_lease?
+    end
+
     def wrap
       if Db.in_lease?
         yield

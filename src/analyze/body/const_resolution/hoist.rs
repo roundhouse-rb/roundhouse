@@ -52,27 +52,31 @@ pub(super) fn nested_namespaces_index(declared: &[&str]) -> HashMap<Box<str>, Ve
 pub(super) fn runtime_value_types() -> &'static HashMap<String, Arc<Ty>> {
     static VALUES: std::sync::OnceLock<HashMap<String, Arc<Ty>>> = std::sync::OnceLock::new();
     VALUES.get_or_init(|| {
-        let mut values: HashMap<String, Arc<Ty>> = HashMap::default();
-        let mut ambiguous = crate::det::HashSet::default();
-        for (_, text) in crate::runtime_files::ruby_sources() {
-            let (_, owners) = crate::runtime_src::parse_module_constant_tables(text, true);
-            for (owner, constants) in owners {
-                for (name, ty) in constants {
-                    let name = format!("{}::{}", owner.0.as_str(), name.as_str());
-                    if ambiguous.contains(&name) {
-                        continue;
-                    }
-                    if values.get(&name).is_some_and(|previous| **previous != ty) {
-                        values.remove(&name);
-                        ambiguous.insert(name);
-                    } else {
-                        values.insert(name, Arc::new(ty));
-                    }
+        value_types(crate::runtime_files::ruby_sources())
+    })
+}
+
+pub(super) fn value_types<'a>(sources: impl Iterator<Item = (&'a str, &'a str)>) -> HashMap<String, Arc<Ty>> {
+    let mut values: HashMap<String, Arc<Ty>> = HashMap::default();
+    let mut ambiguous = crate::det::HashSet::default();
+    for (_, text) in sources {
+        let (_, owners) = crate::runtime_src::parse_module_constant_tables(text, true);
+        for (owner, constants) in owners {
+            for (name, ty) in constants {
+                let name = format!("{}::{}", owner.0.as_str(), name.as_str());
+                if ambiguous.contains(&name) {
+                    continue;
+                }
+                if values.get(&name).is_some_and(|previous| **previous != ty) {
+                    values.remove(&name);
+                    ambiguous.insert(name);
+                } else {
+                    values.insert(name, Arc::new(ty));
                 }
             }
         }
-        values
-    })
+    }
+    values
 }
 
 #[cfg(test)]

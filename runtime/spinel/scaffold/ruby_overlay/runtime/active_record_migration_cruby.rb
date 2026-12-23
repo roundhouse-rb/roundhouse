@@ -264,6 +264,7 @@ module ActiveRecord
       end
 
       def reset_column_information
+        @__rh_column_defaults = nil
         @__dyn_columns_meta = nil
         __dyn_columns_meta unless ActiveRecord.adapter.nil?
         nil
@@ -563,7 +564,33 @@ module ActiveRecord
   end
 
   class Base
+    @@__cruby_reset_tables = {}
+
+    def self.__cruby_table_reset?(tbl)
+      !tbl.nil? && @@__cruby_reset_tables[tbl.to_s] == true
+    end
+
+    def self.__cruby_clear_local_column_metadata
+      @__rh_column_defaults = nil
+      @__cruby_schema_column_names = nil
+      @__cruby_column_names_reset = true
+      @__cruby_schema_col_set = nil
+      @__cruby_schema_non_pk_pairs = nil
+      nil
+    end
+
     def self.reset_column_information
+      __cruby_clear_local_column_metadata
+      tbl = (table_name.to_s if respond_to?(:table_name) && !table_name.nil?)
+      if tbl && !tbl.empty?
+        @@__cruby_reset_tables[tbl] = true
+        if respond_to?(:descendants)
+          descendants.each do |sub|
+            sub_tbl = (sub.table_name.to_s if sub.respond_to?(:table_name) && !sub.table_name.nil?)
+            sub.__cruby_clear_local_column_metadata if sub_tbl == tbl
+          end
+        end
+      end
       nil
     end
 
@@ -574,7 +601,7 @@ module ActiveRecord
           extend(DynamicTableModel::ClassMethods)
           include(DynamicTableModel::InstanceMethods)
         end
-        reset_column_information
+        __cruby_clear_local_column_metadata
       end
       @__dynamic_table_name
     end

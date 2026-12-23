@@ -46,6 +46,41 @@ pub(in crate::analyze) fn register(
         .iter()
         .flat_map(crate::analyze::model_includes)
         .collect();
+    // Modules mixed in exclusively by controllers (`app/controllers/concerns/`):
+    // like `model_concerns` above, a concern shared by several controllers keeps
+    // its own `self_ty` when typed, so `params`, `request`, `session`, etc.
+    // would stay unknown and poison any callee they flow into (e.g.
+    // `ListSearch.from_params(params)`). Seed the standard ActionController
+    // request/context readers via `or_insert` so the module's own definitions win.
+    let controller_names: crate::det::HashSet<ClassId> =
+        app.controllers.iter().map(|c| c.name.clone()).collect();
+    let controller_concerns: crate::det::HashSet<ClassId> = app
+        .includers_of_modules()
+        .into_iter()
+        .filter(|(_, includers)| {
+            !includers.is_empty() && includers.iter().all(|id| controller_names.contains(id))
+        })
+        .map(|(m, _)| m)
+        .collect();
+    const CONTROLLER_CONCERN_SURFACE: &[&str] = &[
+        "params", "request", "session", "cookies", "flash",
+        "response", "headers", "action_name", "controller_name", "controller_path",
+    ];
+    let controller_surface: Vec<(Symbol, Ty)> = classes
+        .get(&ClassId(Symbol::from("ActionController::Base")))
+        .map(|acb| {
+            CONTROLLER_CONCERN_SURFACE
+                .iter()
+                .filter_map(|&name| {
+                    let sym = Symbol::from(name);
+                    acb.class_methods
+                        .get(&sym)
+                        .or_else(|| acb.instance_methods.get(&sym))
+                        .map(|ty| (sym, ty.clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     for lc in &app.library_classes {
         // A file of constants alone declares no class: `RemoteThing =
@@ -82,6 +117,11 @@ pub(in crate::analyze) fn register(
                 if let Some(ty) = ar_instance_ty(kind) {
                     cls.instance_methods.entry(Symbol::from(entry.name)).or_insert(ty);
                 }
+            }
+        }
+        if lc.is_module && controller_concerns.contains(&lc.name) {
+            for (name, ty) in &controller_surface {
+                cls.instance_methods.entry(name.clone()).or_insert_with(|| ty.clone());
             }
         }
         // A helper module's own `include`s carry transitively to

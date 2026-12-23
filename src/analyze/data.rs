@@ -179,6 +179,17 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
                 "file-level Data factories require the built-in Data"));
             continue;
         }
+        // `class X < Data.define(…)` in a namespace with its own `Data`: only the built-in one is emitted.
+        if let Some((_, span)) = factory.data_define()
+            && factory.generated_base_owner().is_some()
+            && !span.file.0.checked_sub(1).and_then(|i| app.sources.get(i as usize))
+                .is_some_and(|s| s.text[span.start as usize..].starts_with("::"))
+            && !resolver.is_runtime_class(Span { end: span.start + "Data".len() as u32, ..span }, &[Symbol::from("Data")], "Data")
+        {
+            diagnostics.push(Diagnostic::unsupported(span, None, "Data.define",
+                "a Data.define superclass requires the built-in Data"));
+            continue;
+        }
         let Some(LibraryClassOrigin::DataFactory { declaration_span }) = factory.origin else {
             continue;
         };
@@ -199,12 +210,16 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
 }
 
 /// `new`, `with` and one reader per member, on the class that a
-/// factory creates. The result is the instance type.
+/// factory creates. The result is the instance type. On the
+/// generated base of a `class X < Data.define(…)`, `new` and `with` answer
+/// the receiver's class: `X`, or a subclass of it.
 fn add_data_methods(app: &App, info: &mut ClassInfo, id: &ClassId, members: impl IntoIterator<Item = Symbol>) -> Ty {
     let instance = Ty::Class {
         id: id.clone(),
         args: vec![].into(),
     };
+    let base = app.library_classes.iter().any(|class| class.name == *id && class.generated_base_owner().is_some());
+    let answer = if base { Ty::SelfInstance } else { instance.clone() };
     // A source definition replaces the generated method, so its return
     // starts unknown and harvest reads the last definition's body. One
     // that calls `super` keeps the generated return.
@@ -214,10 +229,13 @@ fn add_data_methods(app: &App, info: &mut ClassInfo, id: &ClassId, members: impl
             .filter(|method| method.name.as_str() == name && method.receiver == receiver)
             .last()
             .is_some_and(|method| method.signature.is_none() && !super::expr_calls_super(&method.body));
-        if replaced { Ty::Untyped } else { instance.clone() }
+        if replaced { Ty::Untyped } else { answer.clone() }
     };
     info.class_methods
         .insert(Symbol::from("new"), generated("new", MethodReceiver::Class));
+    info.class_methods
+        .entry(Symbol::from("members"))
+        .or_insert_with(|| Ty::Array { elem: std::sync::Arc::new(Ty::Sym) });
     info.declares_constructor = true;
     // A member declaration establishes a reader, not its value type.
     // Data has no generated writers. A block method of the same name
@@ -225,6 +243,15 @@ fn add_data_methods(app: &App, info: &mut ClassInfo, id: &ClassId, members: impl
     for member in members {
         info.instance_methods.entry(member).or_insert(Ty::Untyped);
     }
+    info.instance_methods
+        .entry(Symbol::from("members"))
+        .or_insert_with(|| Ty::Array { elem: std::sync::Arc::new(Ty::Sym) });
+    info.instance_methods
+        .entry(Symbol::from("to_h"))
+        .or_insert_with(|| Ty::Hash {
+            key: std::sync::Arc::new(Ty::Sym),
+            value: std::sync::Arc::new(Ty::Untyped),
+        });
     info.instance_methods.entry(Symbol::from("with")).or_insert_with(|| generated("with", MethodReceiver::Instance));
     instance
 }

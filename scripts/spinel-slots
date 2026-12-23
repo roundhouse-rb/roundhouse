@@ -10,6 +10,28 @@ case "${1:-}" in
   # Not behind a slot: `spin` reads the compiler's version before each build, and that compiles nothing.
   --version|-v) exec "$real" "$@" ;;
 esac
+# Not behind a slot either: the harness asks what a contract loads before each compile, and a kept binary would wait for a compile it does not need.
+case " $* " in
+  *" --dump-load-graph "*) exec "$real" "$@" ;;
+esac
+
+# Not a slot for a compile the store already holds: `spin build` and `spin test` name their sources by where they stand, and a test built in the same place from the same files is the same binary (scripts/ci-spinel-objects.py take).
+tool=${RH_SPINEL_OBJECTS_TOOL:-}
+pending=
+if [ -n "$tool" ] && [ -n "${RH_SPINEL_OBJECTS:-}" ]; then
+  pending=$(mktemp "${TMPDIR:-/tmp}/spinel-objects.XXXXXX")
+  # shellcheck disable=SC2086
+  if python3 "$tool" take --real "$real" --pending "$pending" -- --jobs=1 "$@" ${SPINEL_SLOTS_FLAGS:-}; then
+    rm -f "$pending"
+    exit 0
+  fi
+  [ -s "$pending" ] || { rm -f "$pending"; pending=; }
+fi
+
+# Not the runner's whole memory for one compile: one cc1 took 15 of its 16 GB (aasm's C), the runner was shut down, and its shard left no result.
+# Not ten gigabytes: the limit is on address space, and view_component's cc1, which holds under 8 GB, ran out of it there.
+# Not fatal where the shell cannot set it (macOS): the limit is the runner's guard, not the compile's.
+ulimit -v "${SPINEL_SLOTS_KB:-13631488}" 2> /dev/null || true
 
 while :; do
   i=0
@@ -18,6 +40,8 @@ while :; do
     if flock -n 9; then
       # Not closed before exec: the compiler inherits fd 9, so the slot stays held until it exits. Not split: one slot is one cc1.
       # Not before "$@": the last -O spinel reads wins, and a caller's own flags would undo the job's.
+      # shellcheck disable=SC2086
+      [ -z "$pending" ] || exec python3 "$tool" keep --real "$real" --pending "$pending" -- --jobs=1 "$@" ${SPINEL_SLOTS_FLAGS:-}
       # shellcheck disable=SC2086
       exec "$real" --jobs=1 "$@" ${SPINEL_SLOTS_FLAGS:-}
     fi

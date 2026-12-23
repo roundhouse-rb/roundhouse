@@ -66,13 +66,33 @@ class ActiveSupportInflectionsTest < Minitest::Test
         ActiveSupport::Inflector.upcase_first(text), "upcase_first(#{text.inspect})"
       assert_equal ActiveSupport::Inflector.rails_814_downcase_first(text),
         ActiveSupport::Inflector.downcase_first(text), "downcase_first(#{text.inspect})"
+      assert_equal ActiveSupport::Inflector.rails_814_upcase_first(text),
+        ActiveSupport.upcase_first(text), "ActiveSupport.upcase_first(#{text.inspect})"
+      assert_equal ActiveSupport::Inflector.rails_814_downcase_first(text),
+        ActiveSupport.downcase_first(text), "ActiveSupport.downcase_first(#{text.inspect})"
     end
+    assert_raises(NoMethodError) { ActiveSupport.upcase_first(nil) }
+    assert_raises(NoMethodError) { ActiveSupport.downcase_first(nil) }
+    refute ActiveSupport.upcase_first("".freeze).frozen?, "upcase_first('') should return an unfrozen copy"
+    refute ActiveSupport.downcase_first("".freeze).frozen?, "downcase_first('') should return an unfrozen copy"
   end
 
   def test_ordinalize_matches_rails_integer_rules
     [-113, -103, -23, -13, -12, -11, -3, -2, -1, 0, 1, 2, 3, 4, 10, 11, 12, 13, 14, 20, 21, 22, 23, 101, 111, 112, 113].each do |number|
       expected = number.rails_814_ordinalize
       assert_equal expected, ActiveSupport::Inflector.ordinalize(number), "ordinalize(#{number})"
+    end
+  end
+
+  def test_a_strings_singular_follows_every_default_rule
+    {
+      "status" => "status", "statuses" => "status", "people" => "person", "children" => "child", "mice" => "mouse", "movies" => "movie",
+      "oxen" => "ox", "news" => "news", "series" => "series", "aliases" => "alias", "buses" => "bus", "analysis" => "analysis",
+      "matrix" => "matrix", "quizzes" => "quiz", "wolves" => "wolf", "lives" => "life", "shoes" => "shoe", "photo" => "photo",
+      "potatoes" => "potato", "databases" => "database", "axes" => "axis", "addresses" => "address",
+    }.each do |word, singular|
+      assert_equal singular, ActiveSupport::Inflector.singularize(word)
+      assert_equal singular, ActiveSupport.singularize(word)
     end
   end
 end

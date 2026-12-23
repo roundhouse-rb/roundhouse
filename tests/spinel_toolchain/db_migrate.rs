@@ -48,8 +48,26 @@ fn db_migrate_brings_an_earlier_database_forward_keeping_its_rows() {
         .remove("db/schema.rb")
         .emit(BuildTarget::Spinel);
     assert!(errors.is_empty(), "v1 errors:\n{}", errors.join("\n"));
-    native_http::build(&v1);
-    // in the v1 tree, which outlives the v2 build below
+
+    // v2: two more migrations; one changes a column SQLite cannot alter in place
+    let (v2, errors) = emit_and_run::real_blog()
+        .remove("db/schema.rb")
+        .write(
+            "db/migrate/20991231000001_add_subtitle_to_articles.rb",
+            "class AddSubtitleToArticles < ActiveRecord::Migration[8.1]\n  def change\n    add_column :articles, :subtitle, :string, default: \"\", null: false\n  end\nend\n",
+        )
+        .write(
+            "db/migrate/20991231000002_comment_defaults.rb",
+            "class CommentDefaults < ActiveRecord::Migration[8.1]\n  def change\n    add_index :articles, :title\n    change_column_default :comments, :commenter, from: nil, to: \"anonymous\"\n  end\nend\n",
+        )
+        .emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "v2 errors:\n{}", errors.join("\n"));
+    std::thread::scope(|s| {
+        s.spawn(|| native_http::build(&v1));
+        s.spawn(|| native_http::build(&v2));
+    });
+
+    // the database v1 leaves
     let db = v1.join("migrate_test.sqlite3");
     let prepared = blog(&v1, &db, &["db:prepare"]);
     assert!(prepared.status.success(), "db:prepare: {}", text(&prepared));
@@ -66,21 +84,6 @@ fn db_migrate_brings_an_earlier_database_forward_keeping_its_rows() {
         "INSERT INTO articles (title, body, created_at, updated_at) VALUES ('Kept', 'A body that stays', '2026-01-01', '2026-01-01');\
          INSERT INTO comments (article_id, commenter, body, created_at, updated_at) VALUES (1, 'ann', 'hi', '2026-01-01', '2026-01-01')",
     );
-
-    // v2: two more migrations; one changes a column SQLite cannot alter in place
-    let (v2, errors) = emit_and_run::real_blog()
-        .remove("db/schema.rb")
-        .write(
-            "db/migrate/20991231000001_add_subtitle_to_articles.rb",
-            "class AddSubtitleToArticles < ActiveRecord::Migration[8.1]\n  def change\n    add_column :articles, :subtitle, :string, default: \"\", null: false\n  end\nend\n",
-        )
-        .write(
-            "db/migrate/20991231000002_comment_defaults.rb",
-            "class CommentDefaults < ActiveRecord::Migration[8.1]\n  def change\n    add_index :articles, :title\n    change_column_default :comments, :commenter, from: nil, to: \"anonymous\"\n  end\nend\n",
-        )
-        .emit(BuildTarget::Spinel);
-    assert!(errors.is_empty(), "v2 errors:\n{}", errors.join("\n"));
-    native_http::build(&v2);
 
     // the server does not migrate: the pending ones are named, nothing changes
     let port = std::net::TcpListener::bind("127.0.0.1:0")

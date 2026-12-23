@@ -20,7 +20,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  patch \"/renaming\", to: \"renamings#update\"\n  get \"/renaming\", to: \"renamings#show\"\n  get \"/renaming/by_title\", to: \"renamings#by_title\"\n  post \"/renaming\", to: \"renamings#move\"\n  post \"/renaming/all\", to: \"renamings#move_all\"\n  post \"/renaming/by_id\", to: \"renamings#move_by_id\"\n",
+            "  root \"articles#index\"\n  patch \"/renaming\", to: \"renamings#update\"\n  get \"/renaming\", to: \"renamings#show\"\n  get \"/renaming/by_title\", to: \"renamings#by_title\"\n  post \"/renaming\", to: \"renamings#move\"\n  post \"/renaming/all\", to: \"renamings#move_all\"\n  post \"/renaming/by_id\", to: \"renamings#move_by_id\"\n  post \"/renaming/either\", to: \"renamings#move_either\"\n",
         )
         .write(
             "app/controllers/renamings_controller.rb",
@@ -56,6 +56,11 @@ fn app() -> emit_and_run::Overlay {
   def move_by_id
     Comment.where(commenter: "Ann").update_all(note_id: params.expect(:note_id), article_id: params.expect(:article_id))
     render plain: Comment.order(:id).pluck(:commenter, :article_id, :note_id).inspect
+  end
+
+  def move_either
+    Comment.where(commenter: "Ann").update_all(article_id: params[:swap] == "yes" ? params.expect(:article_id) : params.expect(:note_id))
+    render plain: Comment.order(:id).pluck(:commenter, :article_id).inspect
   end
 
   def move_all
@@ -154,6 +159,23 @@ class RenamingsControllerTest < ActionDispatch::IntegrationTest
     post "/renaming/by_id", params: { article_id: "#{to.id}-a-slug", note_id: "9" }
     assert_response :success
     assert_equal [ [ "Ann", to.id, 9 ] ], Comment.order(:id).pluck(:commenter, :article_id, :note_id)
+  end
+
+  test "a key a condition picks stands where the condition stands" do
+    from, to = Article.order(:id).first(2)
+    Comment.delete_all
+    kept = from.comments.create!(commenter: "Ann", body: "Nice")
+    [ { swap: "yes" }, { swap: "no" }, { swap: "yes", article_id: { a: "b" } } ].each do |sent|
+      post "/renaming/either", params: sent
+      assert_response :bad_request
+      assert_equal from.id, Comment.find(kept.id).article_id
+    end
+    post "/renaming/either", params: { swap: "yes", article_id: "#{to.id}-a-slug" }
+    assert_response :success
+    assert_equal [ [ "Ann", to.id ] ], Comment.order(:id).pluck(:commenter, :article_id)
+    post "/renaming/either", params: { swap: "no", note_id: from.id.to_s }
+    assert_response :success
+    assert_equal [ [ "Ann", from.id ] ], Comment.order(:id).pluck(:commenter, :article_id)
   end
 
   test "one that was not sent, or is no scalar, is a bad request" do
@@ -459,4 +481,67 @@ fn a_target_without_the_exception_reads_it_as_an_id() {
     assert!(errors.is_empty(), "{errors:?}");
     let controller = std::fs::read_to_string(emitted.join("src/controllers/articles_controller.rs")).unwrap();
     assert!(controller.contains("fn rename") && !controller.contains("require_key"), "{controller}");
+}
+
+const KEYS: &str = "test/controllers/keys_controller_test.rb";
+
+/// A schema that keys a table on a String `id`: `:id` is then the text that
+/// was sent, wherever the action reads it, a local in between included.
+fn string_id() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit(
+            "db/schema.rb",
+            "  add_foreign_key \"comments\", \"articles\"\n",
+            "  create_table \"tickets\", id: :string, force: :cascade do |t|\n    t.string \"label\"\n  end\n\n  add_foreign_key \"comments\", \"articles\"\n",
+        )
+        .write("app/models/ticket.rb", "class Ticket < ApplicationRecord\nend\n")
+        .edit(
+            "config/routes.rb",
+            "  root \"articles#index\"\n",
+            "  root \"articles#index\"\n  get \"/key\", to: \"keys#show\"\n  get \"/key/held\", to: \"keys#held\"\n",
+        )
+        .write(
+            "app/controllers/keys_controller.rb",
+            r##"class KeysController < ApplicationController
+  def show = render(plain: Ticket.find(params.expect(:id)).label)
+
+  def held
+    key = params.expect(:id)
+    render plain: "#{Ticket.find(key).label} #{Ticket.where(id: key).count}"
+  end
+end
+"##,
+        )
+        .write(
+            KEYS,
+            r##"require "test_helper"
+
+class KeysControllerTest < ActionDispatch::IntegrationTest
+  setup { Ticket.create!(id: "t-9", label: "Ninth") }
+
+  test "a String `id` the schema declares is the text that was sent" do
+    get "/key", params: { id: "t-9" }
+    assert_response :success
+    assert_equal "Ninth", response.body
+    get "/key/held", params: { id: "t-9" }
+    assert_response :success
+    assert_equal "Ninth 1", response.body
+  end
+
+  test "and a request without it is a bad request there too" do
+    [ "/key", "/key/held" ].each do |path|
+      get path
+      assert_response :bad_request
+      get path, params: { id: { a: "b" } }
+      assert_response :bad_request
+    end
+  end
+end
+"##,
+        )
+}
+
+#[test]
+fn a_string_id_the_schema_declares_is_what_was_sent() {
+    string_id().run_test(KEYS).assert_passes();
 }

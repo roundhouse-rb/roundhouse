@@ -8,9 +8,9 @@ use super::emit_and_run;
 /// `unless:` use the same guard as `validate :method`, and (the
 /// lambda-condition follow-up) a zero-arity lambda `if:` now guards the
 /// same way — `:note` below, with dedicated coverage in
-/// `validates_lambda_conditions.rs`. `equal_to`, `other_than`,
-/// `uniqueness: { conditions: }` stay diagnostics and are not
-/// enforced; comparison is (`validates_comparison.rs`) (plain `uniqueness:` is covered by
+/// `validates_lambda_conditions.rs`. `equal_to` and `other_than` run
+/// (`numericality_equal_to_other_than.rs`); `uniqueness: { conditions: }`
+/// stays a diagnostic and is not enforced; comparison is (`validates_comparison.rs`) (plain `uniqueness:` is covered by
 /// `validates_uniqueness.rs`).
 const MODEL: &str = r#"class Article < ApplicationRecord
   has_many :comments, dependent: :destroy
@@ -62,7 +62,7 @@ fn validates_numericality_inclusion_and_format_reject_on_save() {
         .run_ruby(r##"
 base = {
   title: "Ok", body: "0123456789", price: 5, rating: 2, color: "red", stock: 2, score: 1.5,
-  inventory_count: 0, ceiling: 1, parity: 9,
+  inventory_count: 0, ceiling: 1, parity: 1,
   code: "ABC", max_stock: 10, kind: "one", sku: "12", status: "draft",
   label: "", extra: "", note: "", tag: "ab", level: 1, cap: 1
 }
@@ -107,9 +107,10 @@ _, ceil_hi = messages(base.merge(ceiling: 11))
 raise "ceiling 11: #{ceil_hi.inspect}" unless ceil_hi.any? { |m| m.include?("less than or equal to 10") }
 refute_save(base.merge(title: "Neg", inventory_count: -1), "greater than or equal to 0")
 refute_save(base.merge(title: "Ceil", ceiling: 11), "less than or equal to 10")
-# equal_to / other_than are not lowered. The call warns and does not run.
+# equal_to / other_than run: 2 is neither equal to 1 nor other than 2.
 valid, msgs = messages(base.merge(title: "Parity", parity: 2))
-raise "equal_to ran: #{msgs.inspect}" unless valid
+raise "parity: #{msgs.inspect}" if valid
+raise "parity: #{msgs.inspect}" unless msgs.include?("Parity must be equal to 1") && msgs.include?("Parity must be other than 2")
 
 # inclusion: array and integer range, and validates_inclusion_of.
 _, color = messages(base.merge(color: "green"))
@@ -166,14 +167,11 @@ puts "validates options passed"
         .edit("db/schema.rb", SCHEMA_FIND, SCHEMA_REPLACE)
         .write("app/models/article.rb", MODEL)
         .ingest_warnings();
-    for needle in [
-        "equal_to",
-        "other_than",
-        "uniqueness",
-    ] {
-        assert!(
-            warnings.iter().any(|message| message.contains(needle)),
-            "missing warning {needle} in {warnings:?}"
-        );
+    assert!(
+        warnings.iter().any(|message| message.contains("uniqueness")),
+        "missing warning uniqueness in {warnings:?}"
+    );
+    for lowered in ["equal_to", "other_than"] {
+        assert!(!warnings.iter().any(|message| message.contains(lowered)), "{lowered} lowers: {warnings:?}");
     }
 }

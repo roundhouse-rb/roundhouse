@@ -186,29 +186,56 @@ pub fn app_broadcasts_live(app: &crate::app::App) -> bool {
 /// the second stripped `/cable` from a refresh-only app: its refreshes
 /// were logged and reached no browser.
 fn is_live_broadcast_call(expr: &Expr) -> bool {
-    if let ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node {
-        let names_streams_channel = matches!(
-            &*recv.node,
-            ExprNode::Const { path } if path.len() >= 2
-                && path[path.len() - 1].as_str() == "StreamsChannel"
-                && matches!(path[path.len() - 2].as_str(), "Turbo" | "::Turbo")
-        );
-        if names_streams_channel && method.as_str().starts_with("broadcast_") {
+    if let ExprNode::Send { recv, method, .. } = &*expr.node {
+        if matches!(
+            method.as_str(),
+            "broadcast_replace_to"
+                | "broadcast_replace_later_to"
+                | "broadcast_update_to"
+                | "broadcast_update_later_to"
+                | "broadcast_append_to"
+                | "broadcast_append_later_to"
+                | "broadcast_prepend_to"
+                | "broadcast_prepend_later_to"
+                | "broadcast_remove_to"
+                | "broadcast_before_to"
+                | "broadcast_after_to"
+                | "broadcast_action_to"
+                | "broadcast_action_later_to"
+                | "broadcast_render_to"
+                | "broadcast_render_later_to"
+                | "broadcast_replace"
+                | "broadcast_replace_later"
+                | "broadcast_update"
+                | "broadcast_update_later"
+                | "broadcast_remove"
+        ) {
             return true;
         }
-        let names_broadcasts = matches!(
-            &*recv.node,
-            ExprNode::Const { path } if path.last().is_some_and(|s| {
-                // A rooted reference (`::Broadcasts`, which
-                // `apply_view_constant_rooting` may have stamped) names
-                // the same module.
-                matches!(s.as_str(), "Broadcasts" | "::Broadcasts")
-            })
-        );
-        if names_broadcasts
-            && matches!(method.as_str(), "append" | "prepend" | "replace" | "remove")
-        {
-            return true;
+        if let Some(recv) = recv {
+            let names_streams_channel = matches!(
+                &*recv.node,
+                ExprNode::Const { path } if path.len() >= 2
+                    && path[path.len() - 1].as_str() == "StreamsChannel"
+                    && matches!(path[path.len() - 2].as_str(), "Turbo" | "::Turbo")
+            );
+            if names_streams_channel && method.as_str().starts_with("broadcast_") {
+                return true;
+            }
+            let names_broadcasts = matches!(
+                &*recv.node,
+                ExprNode::Const { path } if path.last().is_some_and(|s| {
+                    // A rooted reference (`::Broadcasts`, which
+                    // `apply_view_constant_rooting` may have stamped) names
+                    // the same module.
+                    matches!(s.as_str(), "Broadcasts" | "::Broadcasts")
+                })
+            );
+            if names_broadcasts
+                && matches!(method.as_str(), "append" | "prepend" | "replace" | "remove")
+            {
+                return true;
+            }
         }
     }
     let mut found = false;

@@ -245,12 +245,23 @@ fn with_format_requirement(
     let scope_constraint = scope_defaults.iter().rev().find(|(n, _)| n == SCOPE_FORMAT_CONSTRAINT_KEY).map(|(_, (v, _))| v);
     // A string `format: "rss"` is the route's own option too, though it marks no `FORMAT_OPTION_GIVEN`.
     let own_option = own || constraints.contains_key(&Symbol::from("format"));
+    let format_disabled = constraints
+        .get(&Symbol::from(crate::dialect::FORMAT_DISABLED))
+        .is_some_and(|v| v == "true");
     if own_option
         && scope_constraint.is_some()
         && refused.is_none()
-        && constraints.get(&Symbol::from(crate::dialect::FORMAT_REQUIREMENT)).is_some_and(|v| v == crate::dialect::FORMAT_NONE)
+        && (format_disabled
+            || constraints.get(&Symbol::from(crate::dialect::FORMAT_REQUIREMENT)).is_some_and(|v| v == crate::dialect::FORMAT_NONE))
     {
         return (Vec::new(), Some(("format".to_string(), crate::dialect::FORMAT_NONE.to_string())));
+    }
+    if format_disabled {
+        if refused.is_some() {
+            return (seg_patterns, refused);
+        }
+        seg_patterns.push(("format".to_string(), crate::lower::segment_pattern::NEVER.to_string()));
+        return (seg_patterns, None);
     }
     let scoped = || scope_defaults.iter().rev().find(|(n, _)| !own && n == crate::dialect::FORMAT_REQUIREMENT).map(|(_, (v, _))| v);
     let Some(src) = scope_constraint.filter(|_| own_option).or_else(|| constraints.get(&Symbol::from(crate::dialect::FORMAT_REQUIREMENT)).or_else(scoped)) else {
@@ -612,7 +623,13 @@ impl Ctx {
     /// An explicit `defaults: { format: }` first, then a scope's `format: "json"` unless the route named its own.
     fn default_format_for(&self, own_format_option: bool) -> Option<Symbol> {
         let last = |key: &str| self.param_defaults.iter().rev().find(|(n, _)| n == key).map(|(_, (v, _))| Symbol::from(v.as_str()));
-        last("format").or_else(|| if own_format_option { None } else { last(SCOPE_FORMAT_KEY) })
+        last("format").or_else(|| {
+            if own_format_option {
+                None
+            } else {
+                last(SCOPE_FORMAT_KEY).filter(|fmt| fmt.as_str() != crate::dialect::FORMAT_NONE)
+            }
+        })
     }
 
     /// `account_bot_` — every enclosing level's singular, in order.
@@ -978,7 +995,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
         // hand-built or deserialized table from emitting `:` as a
         // controller symbol.
         RouteSpec::Root { target, .. } if target.is_empty() => {}
-        RouteSpec::Root { target, as_name } => {
+        RouteSpec::Root { target, as_name, constraints } => {
             let (controller_name, action_name) = target
                 .split_once('#')
                 .map(|(c, a)| (c.to_string(), a.to_string()))
@@ -1013,7 +1030,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             // named once, on the longest, as an explicit route is.
             let variants = expand_optional_paths(&path);
             // Not without the scope's format (`namespace :api, format: "json"`): Rails refuses `/api.xml` here too.
-            let (seg_patterns, refused) = with_format_requirement(&indexmap::IndexMap::new(), &ctx.param_defaults, (Vec::new(), None));
+            let (seg_patterns, refused) = with_format_requirement(constraints, &ctx.param_defaults, (Vec::new(), None));
             let shortest = variants.last().cloned().unwrap_or_else(|| path.clone());
             let optional = variants.len() > 1;
             for (i, vpath) in variants.into_iter().enumerate() {

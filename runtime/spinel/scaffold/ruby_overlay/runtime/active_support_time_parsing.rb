@@ -274,6 +274,92 @@ module ActiveSupport
       Time.local(year, mon, mday, hour, min, sec, usec) rescue nil
     end
   end
+
+  def self.resolve_zone_local(data, y, mo, d, h, mi, s, nsec)
+    guess = Time.utc(y, mo, d, h, mi, s).to_i
+    epoch = guess - data.offset_at(guess - data.offset_at(guess))
+    if epoch + data.offset_at(epoch) != guess
+      # Spring-forward DST gap (e.g. 02:30 in America/New_York): advance by
+      # an hour until the wall time exists, matching Rails' TimeWithZone.
+      later = guess
+      tries = 0
+      while epoch + data.offset_at(epoch) != later && tries < 24
+        later += 3600
+        epoch = later - data.offset_at(later - data.offset_at(later))
+        tries += 1
+      end
+    else
+      # Fall-back repeated wall time: prefer the earlier (daylight) instant.
+      [3600, 1800].each do |step|
+        earlier = epoch - step
+        if earlier + data.offset_at(earlier) == guess
+          epoch = earlier
+          break
+        end
+      end
+    end
+    ActiveSupport.present_in_zone(Time.at(epoch, nsec, :nsec), data)
+  end
+
+  class TimeZone
+    unless respond_to?(:[])
+      def self.[](name)
+        lookup(name)
+      end
+    end
+
+    unless method_defined?(:local)
+      def local(*args)
+        t = Time.utc(*args)
+        ActiveSupport.resolve_zone_local(@data, t.year, t.month, t.day, t.hour, t.min, t.sec, t.nsec)
+      end
+    end
+
+    def parse(str, now = self.now)
+      parts = Date._parse(str.to_s, false)
+      return nil if parts.empty?
+      return ActiveSupport.present_in_zone(Time.at(parts[:seconds] + parts.fetch(:sec_fraction, 0)), @data) if parts[:seconds]
+      year = parts.fetch(:year, now.year)
+      mon = parts.fetch(:mon, now.month)
+      mday = parts.fetch(:mday, parts[:year] || parts[:mon] ? 1 : now.day)
+      sec = parts.fetch(:sec, 0) + parts.fetch(:sec_fraction, 0)
+      unless parts[:offset]
+        nsec = ((sec - sec.to_i) * 1_000_000_000).to_i
+        return ActiveSupport.resolve_zone_local(@data, year, mon, mday, parts.fetch(:hour, 0), parts.fetch(:min, 0), sec.to_i, nsec)
+      end
+      ActiveSupport.present_in_zone(Time.new(year, mon, mday, parts.fetch(:hour, 0), parts.fetch(:min, 0), sec, parts[:offset]), @data)
+    end
+  end
+end
+
+class Time
+  unless respond_to?(:zone)
+    def self.zone
+      data = ActiveSupport.current_zone
+      return nil if data.nil?
+      pair = Thread.current[:rh_time_zone_name]
+      name = if pair && pair[0].equal?(data)
+        pair[1]
+      elsif data.equal?(ActiveSupport::DEFAULT_ZONE[0])
+        Rails.application.config_time_zone
+      else
+        data.name
+      end
+      ActiveSupport::TimeZone.new(name, data)
+    end
+
+    def self.zone=(value)
+      if value.nil?
+        Thread.current[:rh_time_zone] = nil
+        Thread.current[:rh_time_zone_name] = nil
+      else
+        display = value.is_a?(ActiveSupport::TimeZone) ? value.name : value.to_s
+        data = ActiveSupport.find_zone!(display)
+        Thread.current[:rh_time_zone] = data
+        Thread.current[:rh_time_zone_name] = [data, display]
+      end
+    end
+  end
 end
 
 # Rails' `Time#in_time_zone(zone = Time.zone)` and `Time#time_zone` for

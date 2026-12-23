@@ -153,6 +153,9 @@ pub fn apply_kwsplat_expansion(app: &mut App) -> Vec<Diagnostic> {
     // Project ordinary producers through the same source contract first;
     // `apply_post_analyze_lowerings_for` deduplicates across passes.
     let mut diags = super::forwarding::apply(app);
+    // Unflatten test helpers that require keyword parameters before inspecting
+    // their call sites here, so erased `**` splats targeting them stay intact.
+    super::helper_kwargs::unflatten_test_helpers(app);
     let sigs = collect_signatures(app);
     super::for_each_hook_body(app, &mut |body| rewrite(body, &sigs, &mut diags));
     apply_to_self_sends(app, &sigs, &mut diags);
@@ -342,6 +345,13 @@ fn rewrite_self_sends(expr: &mut Expr, helpers: &HashMap<Symbol, Vec<Param>>, di
     }
     let Some(params) = helpers.get(method) else { return };
     restore_kwrest_splat(args, params);
+    // Flattened keyword parameters still use the established positional ABI
+    // (e.g. `def beat(**fields)` called with `beat(**opts)` -> `beat(opts)`).
+    if params.iter().any(|p| p.from_keyword || p.from_kwrest) && params.iter().all(|p| !p.keyword) {
+        for arg in args.iter_mut() {
+            arg.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+        }
+    }
 }
 
 /// Every instance method an app class declares, plus every controller
@@ -573,7 +583,8 @@ fn restore_kwrest_splat(args: &mut Vec<Expr>, params: &[Param]) {
     // merge chain ingest desugared it into did (`**payload, badge: b` →
     // `payload.merge({ badge: b })`). Only EXPANSION restates the hash
     // per keyword and needs a pure read.
-    let hash = args.pop().expect("checked above");
+    let mut hash = args.pop().expect("checked above");
+    hash.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
     args.push(Expr::new(
         hash.span,
         ExprNode::KeywordSplat { value: hash },

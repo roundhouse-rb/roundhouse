@@ -302,7 +302,11 @@ fn emit_models(app: &App) -> Vec<EmittedFile> {
                 "models/{}.rb",
                 naming::snake_case(m.name.0.as_str())
             )),
-            content: model_for(m, &app.schema),
+            // Not the reader written for a `has_attached_file`, whose runtime this tree does not ship.
+            content: match crate::ingest::paperclip::as_declared(app, m) {
+                Some(declared) => model_for(&declared, &app.schema),
+                None => model_for(m, &app.schema),
+            },
         })
         .collect()
 }
@@ -465,7 +469,7 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                                 ));
                             }
                         }
-                        ValidationRule::Numericality { only_integer, gt, lt, gte, lte, allow_nil, allow_blank, .. } => {
+                        ValidationRule::Numericality { only_integer, gt, lt, gte, lte, eq, other_than, allow_nil, allow_blank, in_range } => {
                             let helper =
                                 if *only_integer { "validates_integer" } else { "validates_numeric" };
                             // Sequel's helpers skip nil under `allow_nil:` and
@@ -486,29 +490,24 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                             ));
                             // `validates_numeric` ignores `:greater_than`.
                             // `validates_operator` is the comparison Sequel runs.
-                            if let Some(n) = gt {
-                                validate_lines.push(format!(
-                                    "    validates_operator :>, {n}, :{}{opts}{custom}",
-                                    validation.attribute
-                                ));
+                            for (operator, bound) in
+                                [(">", gt), ("<", lt), (">=", gte), ("<=", lte), ("==", eq), ("!=", other_than)]
+                            {
+                                if let Some(n) = bound {
+                                    validate_lines.push(format!(
+                                        "    validates_operator :{operator}, {n}, :{}{opts}{custom}",
+                                        validation.attribute
+                                    ));
+                                }
                             }
-                            if let Some(n) = lt {
-                                validate_lines.push(format!(
-                                    "    validates_operator :<, {n}, :{}{opts}{custom}",
-                                    validation.attribute
-                                ));
-                            }
-                            if let Some(n) = gte {
-                                validate_lines.push(format!(
-                                    "    validates_operator :>=, {n}, :{}{opts}{custom}",
-                                    validation.attribute
-                                ));
-                            }
-                            if let Some(n) = lte {
-                                validate_lines.push(format!(
-                                    "    validates_operator :<=, {n}, :{}{opts}{custom}",
-                                    validation.attribute
-                                ));
+                            if let Some(range) = in_range {
+                                let last = if range.exclusive { "<" } else { "<=" };
+                                for (operator, n) in [(">=", &range.begin), (last, &range.end)] {
+                                    validate_lines.push(format!(
+                                        "    validates_operator :{operator}, {n}, :{}{opts}{custom}",
+                                        validation.attribute
+                                    ));
+                                }
                             }
                         }
                         ValidationRule::Inclusion { values, range } => {

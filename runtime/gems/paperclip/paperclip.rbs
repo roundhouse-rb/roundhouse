@@ -1,0 +1,72 @@
+module Paperclip
+  def self.type_among?: (untyped type, Array[untyped] given) -> bool
+  def self.type_allowed?: (untyped type, Array[untyped] given) -> bool
+  def self.type_names: (Array[untyped] given) -> String
+  def self.human_size: (untyped size) -> String
+
+  class Style
+    def name: () -> Symbol
+    def geometry: () -> untyped
+    def format: () -> untyped
+    def initialize: (Symbol name, untyped given, untyped record) -> void
+    def []: (Symbol key) -> untyped
+  end
+
+  class Attachment
+    DEFAULT_OPTIONS: Hash[Symbol, untyped]
+    TOKENS: Array[String]
+
+    def self.defaults: () -> Hash[Symbol, untyped]
+    def self.defaults=: (Hash[Symbol, untyped] options) -> Hash[Symbol, untyped]
+    def initialize: (String name, untyped instance, Hash[Symbol, untyped] options) -> void
+    def name: () -> Symbol
+    def instance: () -> untyped
+    def options: () -> Hash[Symbol, untyped]
+    def url: (?untyped style_name, ?untyped options) -> String
+    def expiring_url: (?untyped _time, ?untyped style_name) -> String
+    def path: (?untyped style_name) -> String?
+    def to_s: (?untyped style_name) -> String
+    def as_json: (?untyped options) -> String
+    def default_style: () -> untyped
+    def styles: () -> Hash[Symbol, Paperclip::Style]
+    def original_filename: () -> untyped
+    def size: () -> untyped
+    def content_type: () -> untyped
+    def fingerprint: () -> untyped
+    def created_at: () -> Integer?
+    def updated_at: () -> Integer?
+    def file?: () -> bool
+    def present?: () -> bool
+    def blank?: () -> bool
+    def empty?: () -> bool
+    def presence: () -> Paperclip::Attachment?
+    def exists?: (?untyped _style_name) -> bool
+    def s3?: () -> bool
+    def hash_key: (?untyped style_name) -> String
+    def bucket_name: () -> String
+    def s3_host_name: () -> String
+    def s3_host_alias: () -> String
+    def _style: (untyped style_name) -> String
+    def _waiting_size: () -> Integer?
+    def _merged: (Hash[Symbol, untyped] defaults, Hash[Symbol, untyped] given) -> Hash[Symbol, untyped]
+    def _with_storage: (Hash[Symbol, untyped] options) -> Hash[Symbol, untyped]
+    def _pattern: (untyped option) -> String
+    def _path_option: () -> String
+    def _called: (untyped option) -> untyped
+    def _credential: (Symbol key) -> untyped
+    def _entry: (untyped given, String name) -> untyped
+    def _default_url: () -> String
+    def _read: (String attribute) -> untyped
+    def _epoch: (String attribute) -> Integer?
+    def _time: (String attribute) -> untyped
+    def _escape: (String url) -> String
+    def _interpolate: (String pattern, String style) -> String
+    def _token: (String token, String style) -> String
+    def _protocol: (String style) -> String
+    def _aliased_key: (String style) -> String
+    def _key: (String style) -> String
+    def _basename: () -> String
+    def _extension: (String style) -> String
+    def _id_partition: (untyped id) -> String
+  end
+end

@@ -1583,6 +1583,25 @@ pub(super) fn emit_send(
                 let lhs_v = if int_lhs && float_rhs { format!("float64({lhs_v})") } else { lhs_v };
                 return format!("{lhs_v} {op} {}", args_s[0]);
             }
+            // A number column against a Float literal (numericality's
+            // `equal_to:` / `other_than:`): an Integer side widens as for an
+            // ordering, and a nullable column equals no number when nil, as
+            // in Ruby. Its field read runs nothing, so reading it twice is safe.
+            if matches!(op, "==" | "!=") && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Float { .. } }) {
+                let rhs = &args_s[0];
+                let nullable = nullable_field_go_ty(r);
+                if let Some(ptr @ ("*int64" | "*float64")) = nullable.as_deref() {
+                    let v = if ptr == "*int64" { format!("float64(*{lhs})") } else { format!("*{lhs}") };
+                    return if op == "==" {
+                        format!("({lhs} != nil && {v} == {rhs})")
+                    } else {
+                        format!("({lhs} == nil || {v} != {rhs})")
+                    };
+                }
+                if matches!(r.ty.as_ref(), Some(Ty::Int)) {
+                    return format!("float64({lhs}) {op} {rhs}");
+                }
+            }
             // Two nullable string columns compare by content, and nil equals
             // only nil. Read from the columns, not the analyzer's types: a nil
             // check narrows a local's reader to String, and its Go field stays

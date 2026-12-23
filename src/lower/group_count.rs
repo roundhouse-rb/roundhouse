@@ -20,6 +20,7 @@ use crate::ty::Ty;
 
 pub fn apply_group_count_lowering(app: &mut App) {
     super::for_each_hook_body(app, &mut rewrite);
+    super::for_each_test_body(app, &mut rewrite);
 }
 
 /// The two parts of a grouped-count chain, for the callers that need
@@ -118,20 +119,65 @@ pub fn group_in_relation_chain(expr: &Expr) -> Option<GroupedCount<'_>> {
     }
 }
 
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
+pub(crate) fn rewrite_body(expr: &mut Expr) -> bool {
+    let mut changed = false;
+    expr.node.for_each_child_mut(&mut |c| {
+        if rewrite_body(c) {
+            changed = true;
+        }
+    });
+    rewrite_node(expr) || changed
 }
 
-pub(crate) fn rewrite_node(expr: &mut Expr) {
+fn rewrite(expr: &mut Expr) {
+    let _ = rewrite_body(expr);
+}
+
+/// `rel.group(:col).sum(:n)` / `.count(:n)` → the runtime's Hash-answering twin. Not the Integer sum by the column
+/// name: the typer read the schema, and its value type is what callers were checked against.
+fn rewrite_column_aggregate(expr: &mut Expr) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else { return false };
+    if !takes_column(args) || group_in_relation_chain(recv).is_none() || !may_be_relation(recv) {
+        return false;
+    }
+    let (name, value) = match method.as_str() {
+        "count" | "count_of" => ("group_count_of", Ty::Int),
+        "sum" if matches!(&expr.ty, Some(Ty::Hash { value, .. }) if matches!(**value, Ty::Int)) => ("group_sum_integer", Ty::Int),
+        "sum" => ("group_sum", Ty::Float),
+        _ => return false,
+    };
+    let ExprNode::Send { method, .. } = &mut *expr.node else { unreachable!() };
+    *method = Symbol::from(name);
+    if !matches!(expr.ty, Some(Ty::Hash { .. })) {
+        expr.ty = Some(Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(value) });
+    }
+    true
+}
+
+/// Not an app class with a `group` of its own, which answers `sum` itself.
+fn may_be_relation(recv: &Expr) -> bool {
+    recv.ty.as_ref().is_none_or(|t| t.is_unknown() || super::relation_select_block::relation_shaped(t))
+}
+
+/// One positional column or SQL string, as Rails' `sum` and `count` take it.
+pub(crate) fn takes_column(args: &[Expr]) -> bool {
+    matches!(args, [a] if !matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::Hash { .. } | ExprNode::KeywordSplat { .. }))
+}
+
+pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
+    if rewrite_column_aggregate(expr) {
+        return true;
+    }
     // The SOURCE spelling only — `grouped_count_parts` accepts both, so
     // a second pass over an already-renamed tree is a no-op rather than
     // a rename of a rename.
     let is_source_count = matches!(
         &*expr.node,
-        ExprNode::Send { method, .. } if method.as_str() == "count"
+        // `size` on a relation not loaded yet is Rails' `count(:all)`.
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if matches!(method.as_str(), "count" | "size") && args.is_empty() && group_in_relation_chain(recv).is_some() && may_be_relation(recv)
     );
-    if is_source_count && grouped_count_parts(expr).is_some() {
+    if is_source_count {
         let ExprNode::Send { method, .. } = &mut *expr.node else { unreachable!() };
         *method = Symbol::from("group_count");
         // The rename is the only thing that knows this call is no longer
@@ -158,5 +204,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
                 value: std::sync::Arc::new(Ty::Int),
             });
         }
+        return true;
     }
+    false
 }

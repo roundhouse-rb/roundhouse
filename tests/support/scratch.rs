@@ -27,13 +27,21 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The roots this copy of the module made, removed at exit.
-static CREATED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// The roots this copy of the module made, removed at exit: a named one
+/// with the token written inside it.
+static CREATED: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
+
+const OWNER: &str = ".scratch-owner";
+
+/// Whether the named root at `dir` is still the one that was given `token`.
+pub fn still_owned(dir: &std::path::Path, token: &str) -> bool {
+    std::fs::read_to_string(dir.join(OWNER)).is_ok_and(|held| held == token)
+}
 
 /// Remove `dir` when the process exits, unless `ROUNDHOUSE_KEEP_EMITTED`
 /// is set. libtest runs the tests on other threads and then exits, failed
 /// or not, so `atexit` sees every tree; a test's panic does not skip it.
-fn remove_at_exit(dir: &std::path::Path) {
+fn remove_at_exit(dir: &std::path::Path, token: Option<String>) {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     #[cfg(unix)]
     REGISTER.call_once(|| {
@@ -42,14 +50,17 @@ fn remove_at_exit(dir: &std::path::Path) {
                 return;
             }
             let created = std::mem::take(&mut *CREATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-            for dir in created {
-                let _ = std::fs::remove_dir_all(dir);
+            for (dir, token) in created {
+                // Not by its path alone: once its test removed a named root, another process may have made the name its own.
+                if token.is_none_or(|token| still_owned(&dir, &token)) {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
             }
         }
         // SAFETY: registers a plain function with no captured state.
         unsafe { libc::atexit(remove_created) };
     });
-    CREATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(dir.to_path_buf());
+    CREATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((dir.to_path_buf(), token));
 }
 
 /// A fresh, exclusively created directory named `{prefix}-{pid}-{n}`.
@@ -58,6 +69,33 @@ pub fn dir(prefix: &str) -> PathBuf {
         .canonicalize()
         .expect("canonicalize the system temp directory");
     dir_in(&base, prefix)
+}
+
+/// As [`dir`], named `{prefix}-{name}` where that name is free, so that the same
+/// inputs stand in the same place run after run. A name that exists is not
+/// adopted, as in [`dir`]: a fresh `{prefix}-{pid}-{n}` is made instead.
+pub fn dir_named(prefix: &str, name: &str) -> PathBuf {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .expect("canonicalize the system temp directory");
+    let dir = base.join(format!("{prefix}-{name}"));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(&dir) {
+        Ok(()) => {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let token = format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            // Not beside the root: a token outside it would outlive the root, and read as ours after another process took the name.
+            std::fs::write(dir.join(OWNER), &token).expect("write the named scratch directory's owner");
+            remove_at_exit(&dir, Some(token));
+            dir
+        }
+        Err(_) => dir_in(&base, prefix),
+    }
 }
 
 /// As [`dir`], under `base` instead of the system temp directory.
@@ -87,7 +125,7 @@ pub fn dir_in(base: &std::path::Path, prefix: &str) -> PathBuf {
         }
         match builder.create(&dir) {
             Ok(()) => {
-                remove_at_exit(&dir);
+                remove_at_exit(&dir, None);
                 return dir;
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,

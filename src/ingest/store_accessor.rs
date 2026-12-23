@@ -59,6 +59,10 @@ pub(crate) fn claims(model: &Model, schema: &Schema, expr: &Expr) -> bool {
     accessors(model, schema, expr).is_some()
 }
 
+pub(super) fn reader_names(model: &Model, schema: &Schema, expr: &Expr) -> Vec<String> {
+    accessors(model, schema, expr).map(|(_, keys)| keys.into_iter().map(|(_, accessor)| accessor).collect()).unwrap_or_default()
+}
+
 /// The column, and per key its accessor's name, of a `store_accessor` this pass expands.
 fn accessors(model: &Model, schema: &Schema, expr: &Expr) -> Option<(String, Vec<(String, String)>)> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { return None };

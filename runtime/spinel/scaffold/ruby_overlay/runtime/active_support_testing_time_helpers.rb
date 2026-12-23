@@ -155,7 +155,7 @@ module ActiveSupport
           end
         elsif date_or_time.is_a?(String)
           # `Time.zone.parse(date_or_time)`.
-          now = Time.respond_to?(:zone) ? Time.zone.parse(date_or_time) : ActiveSupport.zone_parse(date_or_time)
+          now = Time.respond_to?(:zone) && Time.zone ? Time.zone.parse(date_or_time) : ActiveSupport.zone_parse(date_or_time)
         else
           now = date_or_time
           now = now.to_time unless now.is_a?(Time)

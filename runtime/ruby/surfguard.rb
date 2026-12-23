@@ -144,6 +144,8 @@ module Surfguard
   # the two embedded forms DNS never legitimately returns are refused
   # first, whatever they wrap.
   def self.blocked_ipaddr?(ipaddr)
+    # Not left to the ranges: 0.0.0.0/0 is inside none of them, and `to_s` drops the prefix, so it would pass as 0.0.0.0.
+    return true if ipaddr.prefix != ipaddr.octets.length * 8
     if ipaddr.ipv4_mapped? || ipaddr.ipv4_compat?
       true
     elsif ipaddr.ipv4?

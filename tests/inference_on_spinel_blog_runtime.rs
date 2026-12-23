@@ -839,7 +839,26 @@ fn untyped_subexpressions_baseline() {
     // its value on to the model the condition is on (+10, in active_record/connection.rb and relation.rb);
     // connection.rbs and relation.rbs type them for the RBS-paired gate.
     // MEASURED 1670 merging the two above.
-    const CEILING: usize = 1670;
+    // MEASURED 1673 on `joins_with_kind!` / `join_fragment_for` / `join_already_present?` consulting
+    // `@model._join_tail(spec)` and deduplicating join kinds (+3, in active_record/relation.rb); relation.rbs and
+    // base.rbs type them for the RBS-paired gate.
+    // +15 for the grouped aggregates: `group_sum`, `group_sum_integer`, `group_count_of` and their shared SQL take a
+    // column or an SQL string, which this probe reads without its RBS, as `sum`'s `expr` is read.
+    // MEASURED 1688 merging the two above.
+    // MEASURED 1690 with `increment!` and its kin (+2, in active_record/connection.rb): the attribute's name and the
+    // amount are read here without their RBS.
+    // +9 for appending `select(*specs)` / `append_select_specs!` (switching internal projection helpers to `reselect`
+    // leaves `select` / `append_select_specs!` unseeded in active_record/relation.rb); relation.rbs types them.
+    // +2 on `create_or_find_by` / `create_or_find_by!` yielding to an optional block
+    // (`yield created` in `active_record/connection.rb`); connection.rbs types the block for the RBS-paired gate.
+    // +21 on `merge!` carrying joins, groups, havings, CTEs, distinct, limit and offset (active_record/relation.rb): its `other` is unseeded here; relation.rbs types it.
+    // +12 from `#2882` (`Relation#from` wildcard projection in `active_record/relation.rb`) combined with `#3040` (`merge!`) on `main` (measured 1734).
+    // +3 on savepoint/outer transaction non-local exit handling in `active_record/connection.rb`:
+    // +1 on savepoint release error re-raise (`rescue Exception => e ... raise e` in `ensure`) and
+    // +2 on body-error guards so deferred touch flushes run inside a protected inner `ensure`
+    // before outer savepoint release / `COMMIT` cleanup.
+    // +3 with `restore_attributes` over a declared default (active_record/).
+    const CEILING: usize = 1740;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

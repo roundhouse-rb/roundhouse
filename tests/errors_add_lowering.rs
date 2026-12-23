@@ -143,7 +143,7 @@ end
 }
 
 #[test]
-fn non_message_options_keep_dispatch_with_residue() {
+fn a_strict_error_keeps_dispatch_and_is_an_error() {
     let (out, diags) = lower_and_emit(
         r#"
 class Story
@@ -157,8 +157,8 @@ end
         out.contains("errors.add"),
         "unrecognized option set must keep its dynamic call:\n{out}"
     );
-    assert_eq!(diags.len(), 1, "expected one residue entry: {diags:?}");
-    assert!(diags[0].message.contains("unrecognized arg shape"), "{:?}", diags[0].message);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].message.contains("`strict:` raises the error"), "{:?}", diags[0].message);
 }
 
 #[test]

@@ -3,8 +3,10 @@
 //! hydrates about 130. The baseline is the snapshot of `attributes` (its
 //! own Hash, each Array value copied) with the typed_store text written
 //! into it; a model with no typed_store column adds nothing. So two Hashes
-//! per row (the one `attributes` builds and the snapshot), where an empty
-//! typed_store Hash and the merge of the two made four.
+//! per call (the one `attributes` builds and the snapshot), where an empty
+//! typed_store Hash and the merge of the two made four. A model whose
+//! `attributes` is a table of plain values takes one per row, without
+//! this call (`record_reads_per_row.rs`).
 
 use super::emit_and_run;
 

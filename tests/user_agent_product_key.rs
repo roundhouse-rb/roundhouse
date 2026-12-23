@@ -3,8 +3,8 @@
 //! is parsed (runtime/ruby/user_agent.rb), instead of lowercasing both
 //! sides on every comparison. A page asks again for every browser
 //! predicate — campfire's PWA partials call `platform.chrome?`,
-//! `firefox?`, `safari?`… a dozen times per render, and on a Gecko agent
-//! each `browser` walks every `GECKO_BROWSERS` name against every token.
+//! `firefox?`, `safari?`… a dozen times per render, and the search for a
+//! Gecko agent's name walks every `GECKO_BROWSERS` name against every token.
 //!
 //! The answers must not move: the table below was produced by the
 //! previous implementation over the same agents.
@@ -51,15 +51,15 @@ raise "case-insensitive product?" unless UserAgent.product?(tokens, "CriOs") && 
 raise "case-insensitive find_product" unless UserAgent.find_product(tokens, "SAFARI")&.product == "Safari"
 raise "absent product" if UserAgent.product?(tokens, "Firefox") || UserAgent.find_product(tokens, "Firefox")
 
-# The allocation half. A Gecko agent's `browser` walks GECKO_BROWSERS
-# against every token: lowercasing both sides on each comparison cost 14
-# objects per call here; one key per searched name costs 4.
-firefox = UserAgent.parse(EXPECTED[0][0])
-10.times { firefox.browser }
+# The allocation half. The search for a Gecko agent's name walks
+# GECKO_BROWSERS against every token: lowercasing both sides on each
+# comparison cost 14 objects per search here; one key per name costs 4.
+firefox = UserAgent.parse(EXPECTED[0][0]).instance_variable_get(:@tokens)
+10.times { UserAgent.gecko_name(firefox) }
 before = GC.stat(:total_allocated_objects)
-100.times { firefox.browser }
+100.times { UserAgent.gecko_name(firefox) }
 per_call = (GC.stat(:total_allocated_objects) - before) / 100.0
-raise "browser allocates #{per_call} objects per call (want <= 6)" unless per_call <= 6
+raise "gecko_name allocates #{per_call} objects per call (want <= 6)" unless per_call <= 6
 puts "ALL OK"
 "##;
     let out = Command::new("ruby")

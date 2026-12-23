@@ -67,6 +67,12 @@ module ActionController
       @watch_disk
     end
 
+    # An app that writes files under public/ as it runs, another worker's too: a miss looks at the disk from the start.
+    def self.watch!
+      @watch_disk = true
+      nil
+    end
+
     # Forget what the first lookup decided, after the settings change (the tests).
     def self.reset_watch!
       @watch_disk = nil

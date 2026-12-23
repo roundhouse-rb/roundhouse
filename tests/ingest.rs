@@ -1322,7 +1322,7 @@ class Widget < ApplicationRecord
   # A bound computed from neither a literal, a Symbol, a lambda nor a value constant.
   validates :stock, comparison: { less_than_or_equal_to: Time.now }
   validates :price, numericality: { greater_than: 0, odd: true }
-  validates :bounded, numericality: { equal_to: 1, other_than: 2 }
+  validates :bounded, numericality: { equal_to: :one, other_than: :two }
   # A two-parameter lambda would splice an unbound parameter into `def
   # validate`; a String condition names a method Rails resolves at
   # runtime that this build does not model. Both stay the reported gap

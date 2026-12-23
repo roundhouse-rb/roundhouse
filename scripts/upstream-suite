@@ -1,0 +1,177 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Run a gem's own test files, unmodified, against the runtime an emitted
+# Ruby tree ships, and hold the result to a ledger.
+#
+#   scripts/upstream-suite                          every suite, against its ledger
+#   scripts/upstream-suite activesupport            one suite
+#   scripts/upstream-suite activesupport number     files whose path contains "number"
+#
+#   --tree DIR        a tree already emitted (default: emit the suite's app)
+#   --roundhouse BIN  the compiler that emits it (default: target/{release,debug})
+#   -j N              test files run at once (default 4)
+#   -v                every failing assertion of a test, not only the first
+#   --survey DIR      run files from an upstream checkout that are not vendored
+#                     yet; prints counts and never consults the ledger
+#   --vendor DIR      copy the suite's listed files out of an upstream checkout
+#
+# A suite is a directory under tests/upstream/; docs/development/upstream-suites.md
+# says what goes in it and how to add one for another gem.
+
+require "fileutils"
+require "json"
+require "open3"
+require "optparse"
+require "rbconfig"
+require "tmpdir"
+
+ROOT = File.expand_path("..", __dir__)
+SUITES = File.join(ROOT, "tests/upstream")
+WORKER = File.join(__dir__, "lib/upstream_suite/worker.rb")
+KINDS = %w[unsupported out_of_scope].freeze
+FILE_TIMEOUT = 60
+
+class Suite
+  attr_reader :name, :dir, :config
+
+  def initialize(name)
+    @name = name
+    @dir = File.join(SUITES, name)
+    @config = JSON.parse(File.read(File.join(@dir, "suite.json")))
+  end
+
+  def files = config.fetch("files")
+  def runner = config.fetch("runner", "minitest")
+  # Files the tests read (fixtures, a shared context), vendored with them.
+  def extra_files = config.fetch("extra_files", [])
+  def vendor = File.join(dir, "vendor")
+  def ledger_path = File.join(dir, "ledger.json")
+  def ledger = File.exist?(ledger_path) ? JSON.parse(File.read(ledger_path)) : {}
+
+  # Upstream's files with ours laid over them, so a test's own
+  # `require_relative "abstract_unit"` reaches the suite's stand-in.
+  def stage(from, into)
+    FileUtils.cp_r("#{from}/.", into)
+    support = File.join(dir, "support")
+    FileUtils.cp_r("#{support}/.", into) if File.directory?(support)
+  end
+end
+
+def emit(suite, options, into)
+  binary = options[:roundhouse] || %w[release debug].map { |p| File.join(ROOT, "target", p, "roundhouse") }.find { |p| File.exist?(p) }
+  abort "upstream-suite: no roundhouse binary; build one or pass --roundhouse / --tree" unless binary
+  app = File.join(ROOT, suite.config.fetch("app"))
+  out, status = Open3.capture2e({ "ROUNDHOUSE_NO_TREESHAKE" => "1" }, binary, "--target", "ruby", app, "-o", into)
+  abort "upstream-suite: emitting #{app} failed\n#{out}" unless status.success?
+  into
+end
+
+# One entry per file: { "Class#test_name" => { "status" => "pass" | "fail",
+# "messages" => [...] } }, or a String when the file never finished its tests.
+def run_files(suite, tree, stage, files, options)
+  out = File.join(File.dirname(stage), "out")
+  FileUtils.mkdir_p(out)
+  job = { tree: tree, stage: stage, out: out, files: files, runner: suite.runner, timeout: FILE_TIMEOUT,
+          jobs: suite.config.fetch("jobs", options[:jobs]),
+          replaces: suite.config.fetch("replaces"), all_failures: !!options[:verbose] }
+  env = { "RAILS_ENV" => "test", "SECRET_KEY_BASE" => "upstream-suite",
+          "UPSTREAM_SUITE_RUNTIME" => File.join(ROOT, "runtime") }
+  log, status = Open3.capture2e(env, RbConfig.ruby, WORKER, stdin_data: JSON.generate(job), chdir: stage)
+  abort "upstream-suite: the emitted tree did not boot\n#{log}" unless status.success?
+  files.each_index.map do |i|
+    result = File.join(out, "#{i}.json")
+    File.exist?(result) ? JSON.parse(File.read(result)) : File.read(File.join(out, "#{i}.log")).lines.first(12).join
+  end
+end
+
+def check(file, results, entries)
+  problems = []
+  entries.each do |test, entry|
+    unless KINDS.include?(entry["kind"]) && !entry["reason"].to_s.empty?
+      problems << "#{test}: a ledger entry needs a kind (#{KINDS.join(" or ")}) and a reason"
+    end
+    case results.dig(test, "status")
+    when "pass" then problems << "#{test}: passes now; remove its ledger entry"
+    when nil then problems << "#{test}: in the ledger, but the file has no such test"
+    end
+  end
+  results.each do |test, result|
+    next if result["status"] == "pass" || entries.key?(test)
+    problems << "#{test}:\n#{result["messages"].map { |m| m.gsub(/^/, "      ") }.join("\n")}"
+  end
+  problems
+end
+
+def run_suite(suite, filters, options)
+  survey = options[:survey]
+  source = survey || suite.vendor
+  files = if survey
+    Dir.glob("#{suite.config.fetch("survey")}", base: survey).sort
+  else
+    suite.files
+  end
+  files = files.select { |f| filters.any? { |x| f.include?(x) } } unless filters.empty?
+  abort "upstream-suite: no file of #{suite.name} matches #{filters.join(" ")}" if files.empty?
+  ledger = suite.ledger
+  failed = false
+  Dir.mktmpdir("upstream-suite") do |tmp|
+    tree = if options[:tree] then File.expand_path(options[:tree])
+           elsif suite.config["app"] then emit(suite, options, File.join(tmp, "tree"))
+           end
+    stage = File.join(tmp, "stage")
+    FileUtils.mkdir_p(stage)
+    suite.stage(source, stage)
+    outcomes = run_files(suite, tree, stage, files, options)
+    files.zip(outcomes) do |file, results|
+      if results.is_a?(String)
+        puts "#{file}: did not load\n#{results.gsub(/^/, "      ")}"
+        failed = true
+        next
+      end
+      passed = results.count { |_, r| r["status"] == "pass" }
+      entries = ledger.fetch(file, {})
+      kinds = entries.values.group_by { |e| e["kind"] }.map { |k, v| "#{v.size} #{k}" }
+      puts "#{file}: #{passed}/#{results.size} pass#{kinds.empty? || survey ? "" : " (ledger: #{kinds.join(", ")})"}"
+      if survey
+        results.each { |t, r| puts "  #{t}: #{r["messages"].join("\n").lines.first(options[:verbose] ? 400 : 3).join("    ")}" if r["status"] != "pass" } if options[:verbose] || !filters.empty?
+        next
+      end
+      problems = results.empty? ? ["the file defined no test"] : check(file, results, entries)
+      problems.each { |p| puts "  #{p}" }
+      failed ||= problems.any?
+    end
+  end
+  (ledger.keys - suite.files).each do |file|
+    puts "#{file}: in the ledger, but not a file of the suite"
+    failed = true
+  end
+  !failed || !!survey
+end
+
+options = { jobs: 4 }
+parser = OptionParser.new do |o|
+  o.banner = "Usage: scripts/upstream-suite [SUITE [FILTER...]] [options]"
+  o.on("--tree DIR") { |v| options[:tree] = v }
+  o.on("--roundhouse BIN") { |v| options[:roundhouse] = File.expand_path(v) }
+  o.on("-j", "--jobs N", Integer) { |v| options[:jobs] = v }
+  o.on("-v", "--verbose") { options[:verbose] = true }
+  o.on("--survey DIR") { |v| options[:survey] = File.expand_path(v) }
+  o.on("--vendor DIR") { |v| options[:vendor] = File.expand_path(v) }
+end
+args = parser.parse(ARGV)
+names = Dir.children(SUITES).select { |n| File.exist?(File.join(SUITES, n, "suite.json")) }.sort
+name = args.shift
+abort "upstream-suite: no suite #{name}; there are: #{names.join(", ")}" if name && !names.include?(name)
+abort "upstream-suite: --survey and --vendor need a suite" if name.nil? && (options[:survey] || options[:vendor])
+
+suites = (name ? [name] : names).map { |n| Suite.new(n) }
+if options[:vendor]
+  (suites.first.files + suites.first.extra_files).each do |file|
+    to = File.join(suites.first.vendor, file)
+    FileUtils.mkdir_p(File.dirname(to))
+    FileUtils.cp(File.join(options[:vendor], file), to)
+  end
+  exit
+end
+exit suites.map { |s| run_suite(s, args, options) }.all?

@@ -1,0 +1,32 @@
+{
+  "upstream": "https://github.com/rails/globalid",
+  "tag": "v1.5.0",
+  "commit": "79974ffff36d26e68ad1b340fbbeae20f21a5322",
+  "license": "MIT",
+  "app": "fixtures/tiny-api",
+  "replaces": [
+    "global_id",
+    "globalid",
+    "active_support",
+    "active_model",
+    "rails"
+  ],
+  "survey": "test/cases/*_test.rb",
+  "extra_files": [
+    "MIT-LICENSE",
+    "test/models/composite_primary_key_model.rb",
+    "test/models/person.rb",
+    "test/models/person_model.rb"
+  ],
+  "files": [
+    "test/cases/fixture_set_test.rb",
+    "test/cases/global_id_test.rb",
+    "test/cases/global_identification_test.rb",
+    "test/cases/global_locator_test.rb",
+    "test/cases/pattern_matching_test.rb",
+    "test/cases/railtie_test.rb",
+    "test/cases/signed_global_id_test.rb",
+    "test/cases/uri_gid_test.rb",
+    "test/cases/verifier_test.rb"
+  ]
+}

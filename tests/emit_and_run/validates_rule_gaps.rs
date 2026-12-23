@@ -55,10 +55,12 @@ const COMMENT: &str = r#"class Comment < ApplicationRecord
   validates :body, presence: true, length: { in: BODY_RANGE }
   validates :author, presence: true, length: { in: 1..20, too_long: "is long", too_short: "is short" }
   validates :signature, presence: true, length: { maximum: ->(_comment) { 20 } }
-  validates :rank, presence: true, numericality: { other_than: 0 }
+  validates :rank, presence: true, numericality: { other_than: :rank_floor }
   validates :email, presence: true, email: true
   validates :subtitle, presence: true, length: { maximum: 5 }, on: :publish
   validates :terms_of_service, acceptance: true, nowhere: true
+
+  def rank_floor = 0
 end
 "#;
 

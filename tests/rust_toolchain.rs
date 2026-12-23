@@ -634,6 +634,47 @@ async fn a_missing_record_is_rescued_to_404() {
     );
 }
 
+/// `save` stamps both timestamps on insert and moves `updated_at` alone on update (#1807); it wrote them empty.
+#[test]
+#[ignore]
+fn save_fills_the_timestamps() {
+    let (emitted, errors) = emit_and_run::real_blog().emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    std::fs::create_dir_all(emitted.join("tests")).expect("tests dir");
+    std::fs::write(
+        emitted.join("tests/save_stamps.rs"),
+        r#"use app::db::{self, Db};
+use app::models::article::Article;
+use app::schema_sql;
+
+#[test]
+fn a_saved_record_has_its_timestamps() {
+    db::setup_test_db(schema_sql::CREATE_TABLES);
+    let mut article = Article::new(std::collections::HashMap::new());
+    article.title = Some("Title".to_string());
+    article.body = Some("Long enough body text".to_string());
+    assert!(article.save());
+    let count = |filter: &str| {
+        let stmt = Db::prepare(&format!("SELECT COUNT(*) FROM articles WHERE {filter}"));
+        assert!(Db::step_pred(stmt));
+        let n = Db::column_int(stmt, 0);
+        Db::finalize(stmt);
+        n
+    };
+    assert_eq!(count("created_at > '2020' AND updated_at > '2020'"), 1);
+    Db::exec("UPDATE articles SET created_at = '2021-01-01 00:00:00', updated_at = '2021-01-01 00:00:00'");
+    let mut stored = Article::find(article.id);
+    stored.title = Some("Another title".to_string());
+    assert!(stored.save());
+    assert_eq!(count("title = 'Another title' AND created_at LIKE '2021-01-01%' AND updated_at > '2022'"), 1);
+}
+"#,
+    )
+    .expect("write test");
+    let output = Command::new("cargo").args(["test", "--test", "save_stamps"]).current_dir(&*emitted).output().expect("run cargo test");
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}
+
 /// A non-block `content_tag` with options renders as Rails 8.1.4 does
 /// (#1780): the app's integration test, run by `cargo test`. Rust's
 /// test emit has no `assert_includes`; the probe defines it.

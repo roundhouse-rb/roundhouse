@@ -118,6 +118,16 @@ pub(super) fn push_select_alias_methods(methods: &mut Vec<MethodDef>, model: &Mo
         src.push_str(&format!("    self.{n} = row[{n:?}] if row.key?({n:?})\n"));
     }
     src.push_str("    nil\n  end\n");
+    if !readers.is_empty() {
+        let arms = readers
+            .iter()
+            .map(|n| format!("{:?}", n.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        src.push_str(&format!(
+            "  def self._rh_selected_alias_reader?(name)\n    case name\n    when {arms}\n      true\n    else\n      false\n    end\n  end\n"
+        ));
+    }
     for name in &readers {
         let n = name.as_str();
         src.push_str(&format!(

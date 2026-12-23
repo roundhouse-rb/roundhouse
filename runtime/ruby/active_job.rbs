@@ -65,11 +65,15 @@ module ActiveJob
 
   module QueueAdapters
     class AsyncAdapter
+      def initialize: (?untyped? options) -> void
     end
   end
 
   class Base
     def self.queue_as: (?Symbol? name) -> nil
+    def self.queue_adapter_name: () -> String
+    def self.queue_adapter=: (untyped value) -> nil
+    def self.log_arguments=: (bool value) -> nil
     def self.enqueue_after_transaction_commit=: (bool value) -> nil
     def self.retry_on: (untyped error, ?untyped? opts) -> nil
     def self.discard_on: (untyped error) -> nil

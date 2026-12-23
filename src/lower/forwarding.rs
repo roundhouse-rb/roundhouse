@@ -150,6 +150,7 @@ pub(super) fn project_with_plans(
         e: &mut Expr,
         plans: &crate::det::HashMap<crate::span::Span, KeywordPolicy>,
         names: &ConstructorNames,
+        in_test_class: bool,
     ) {
         if plans.get(&e.span) == Some(&KeywordPolicy::NativeLibrary) {
             e.decisions |= crate::expr::NATIVE_KEYWORD_ARGUMENTS;
@@ -162,7 +163,9 @@ pub(super) fn project_with_plans(
             // decides there whether the Hash stays positional, expands
             // to keywords or is restored as `**`. Only a call it cannot
             // resolve keeps the source's splat in emitted Ruby: a dynamic
-            // `send`, or a receiver with no class type.
+            // `send`, a receiver with no class type, or a receiverless
+            // self-send inside a test class (whose helper signature may
+            // keep keyword parameters or live on a parent test base).
             let mut callee_unresolved = false;
             let (args, constructor_splat) = match &mut *e.node {
                 ExprNode::Send {
@@ -171,9 +174,16 @@ pub(super) fn project_with_plans(
                     callee_unresolved = matches!(
                         method.as_str(),
                         "send" | "public_send" | "__send__"
-                    ) || recv.as_ref().is_some_and(|recv| {
-                        !matches!(recv.ty, Some(crate::ty::Ty::Class { .. }))
-                    });
+                    ) || match recv.as_ref() {
+                        Some(recv) => {
+                            if in_test_class && matches!(&*recv.node, ExprNode::SelfRef) {
+                                true
+                            } else {
+                                !matches!(recv.ty, Some(crate::ty::Ty::Class { .. }))
+                            }
+                        }
+                        None => in_test_class,
+                    };
                     let constructor_splat = method.as_str() == "new"
                         && args
                             .iter()
@@ -220,9 +230,46 @@ pub(super) fn project_with_plans(
                 crate::expr::ExprCold::update(&mut e.cold, |cold| cold.keyword_splat = true);
             }
         }
-        e.node.for_each_child_mut(&mut |c| project(c, plans, names));
+        e.node.for_each_child_mut(&mut |c| project(c, plans, names, in_test_class));
     }
-    super::for_each_forwarding_body(app, &mut |e| project(e, plans, names));
+    super::for_each_hook_body(app, &mut |e| project(e, plans, names, false));
+    for view in &mut app.views {
+        project(&mut view.body, plans, names, false);
+    }
+    for tm in &mut app.test_modules {
+        if let Some(setup) = tm.setup.as_mut() {
+            project(setup, plans, names, true);
+        }
+        for test in &mut tm.tests {
+            project(&mut test.body, plans, names, true);
+        }
+        for (_, value) in &mut tm.constants {
+            project(value, plans, names, true);
+        }
+        for method in &mut tm.helpers {
+            project(&mut method.body, plans, names, true);
+            for default in method.params.iter_mut().filter_map(|p| p.default.as_mut()) {
+                project(default, plans, names, true);
+            }
+        }
+        for class in &mut tm.inner_classes {
+            for method in &mut class.methods {
+                project(&mut method.body, plans, names, false);
+                for default in method.params.iter_mut().filter_map(|p| p.default.as_mut()) {
+                    project(default, plans, names, false);
+                }
+            }
+            for (_, value) in &mut class.constants {
+                project(value, plans, names, false);
+            }
+            for call in &mut class.unknown_calls {
+                project(call, plans, names, false);
+            }
+            for initializer in &mut class.class_ivar_initializers {
+                project(initializer, plans, names, false);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

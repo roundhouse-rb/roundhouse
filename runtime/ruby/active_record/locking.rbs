@@ -1,0 +1,18 @@
+module ActiveRecord
+  class Base
+    def self._lock_column: () -> String
+    def self._lock_bump_sql: () -> String
+    def _adapter_update_row: () -> void
+    def _adapter_touch_row: () -> void
+    def _adapter_delete_row: () -> void
+    def _adapter_update_locked: () -> void
+    def _adapter_touch_locked: () -> void
+    def _adapter_delete_locked: () -> void
+    def _move_lock: (String action) { () -> void } -> void
+    def _delete_row_at_lock: () -> void
+    def _note_lock: () -> void
+    def _direct_write_landed?: () -> bool
+    def _held_lock: () -> Integer?
+    def _hold_lock: (Integer? value) -> void
+  end
+end

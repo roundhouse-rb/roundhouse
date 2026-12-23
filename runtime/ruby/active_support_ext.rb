@@ -447,7 +447,9 @@ module ActiveSupport
   # "ar_messages" or "am_messages" (<scope>.errors.messages.<kind>),
   # "attributes.<attr>" (errors.attributes.<attr>.<kind>) and "messages"
   # (errors.messages.<kind>), each with ".one" / ".other" / ".zero" plural
-  # forms. A String `message` is used as given. The attribute is named by
+  # forms. A String `message` is used as given; `options["message"]` stands
+  # in for all but the model's own text for that attribute, as in Rails.
+  # The attribute is named by
   # the model's translated names (`names`), else humanized. Answers the
   # error's detail; the call site pushes it and its full message onto the
   # record's errors.
@@ -455,6 +457,8 @@ module ActiveSupport
     count = options["count"]
     if kind.nil?
       template = message.to_s
+    elsif options.key?("message")
+      template = error_template(overrides, name + "." + kind, count) || options["message"].to_s
     else
       scoped = overrides["__scope"] == "activemodel" ? "am_messages" : "ar_messages"
       template = error_template(overrides, name + "." + kind, count) ||
@@ -471,14 +475,19 @@ module ActiveSupport
     # winning.
     unless kind.nil?
       values = { "attribute" => human, "model" => names.key?("__model") ? names["__model"].to_s : "" }
+      values["value"] = options["__value"].to_s if options.key?("__value")
       options.each { |key, value| values[key] = value }
       text = interpolate(template, values)
     end
+    # Rails compares an error's options without these.
+    implied = 0
+    implied += 1 if options.key?("message")
+    implied += 1 if options.key?("__value")
     full = text
     unless name == "base"
       full = before + human + between + text + after
     end
-    ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.empty?)
+    ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.length == implied)
   end
 
   # I18n's interpolation, in one pass as its `gsub` makes: each `%{name}`
@@ -760,6 +769,130 @@ module ActiveSupport
     return list.map { |element| keys.map { |key| element[key] } } if keys.length > 1
 
     list.map { |element| element[keys[0]] }
+  end
+
+  # The receiver-first forms of ActiveSupport's Array, String, Hash and Integer methods (`lower::core_ext_calls`).
+  def self.array_from(list, position)
+    list[position, list.length] || []
+  end
+
+  def self.array_to(list, position)
+    return list.take(position + 1) if position >= 0
+
+    list[0..position] || []
+  end
+
+  def self.in_groups_of(list, number, fill_with = nil)
+    raise ArgumentError, "Group size must be a positive integer, was #{number.inspect}" if number.to_i <= 0
+
+    # `to_a` here and below: the list may be a Relation, which Rails has delegate these to its records.
+    padded = list.to_a.dup
+    unless fill_with == false
+      while padded.length % number != 0
+        padded << fill_with
+      end
+    end
+    groups = padded.each_slice(number).to_a
+    return groups unless block_given?
+
+    groups.each { |group| yield group }
+    padded
+  end
+
+  def self.in_groups(list, number, fill_with = nil)
+    list = list.to_a
+    division = list.length / number
+    modulo = list.length % number
+    groups = []
+    start = 0
+    number.times do |index|
+      length = division + (modulo > 0 && modulo > index ? 1 : 0)
+      group = list[start, length] || []
+      group << fill_with if fill_with != false && modulo > 0 && length == division
+      groups << group
+      start = start + length
+    end
+    groups.each { |group| yield group } if block_given?
+    groups
+  end
+
+  def self.array_split(list, value = nil)
+    array_split_by(list) { |element| element == value }
+  end
+
+  def self.array_split_by(list)
+    groups = []
+    group = []
+    # Not the list itself: the block may change it, and Rails walks a copy.
+    list.to_a.dup.each do |element|
+      if yield element
+        groups << group
+        group = []
+      else
+        group << element
+      end
+    end
+    groups << group
+  end
+
+  def self.array_extract!(list)
+    extracted = []
+    list.reject! do |element|
+      taken = yield element
+      extracted << element if taken
+      taken
+    end
+    extracted
+  end
+
+  def self.in_order_of(list, series, filter)
+    return list.sort_by { |element| series.index(yield(element)) || series.length } unless filter
+
+    groups = list.group_by { |element| yield element }
+    ordered = []
+    series.each { |value| ordered.concat(groups[value] || []) }
+    ordered
+  end
+
+  def self.pick(list, keys)
+    # Not `first.nil?`: Rails asks whether anything in the list is truthy, and a leading nil then raises.
+    return nil if list.none?
+
+    first = list.first
+    keys.length > 1 ? keys.map { |key| first[key] } : first[keys[0]]
+  end
+
+  # Not a leading space count: Rails indents with the character the text already uses.
+  def self.indent(text, amount, indent_string = nil, indent_empty_lines = false)
+    unit = indent_string || text[/^[ \t]/] || " "
+    pad = unit * amount
+    text.lines.map { |line| indent_empty_lines || line != "\n" ? pad + line : line }.join
+  end
+
+  def self.ordinal(number)
+    ActiveSupport::Inflector.ordinalize(number).delete_prefix(number.to_s)
+  end
+
+  def self.string_from(text, position)
+    text[position, text.length]
+  end
+
+  def self.string_to(text, position)
+    position = position + text.length if position < 0
+    text[0, position + 1] || +""
+  end
+
+  def self.hash_slice!(hash, keys)
+    omitted = hash.except(*keys)
+    kept = hash.slice(*keys)
+    # Not `replace`: it takes the default of the Hash it is given.
+    hash.clear
+    kept.each { |key, value| hash[key] = value }
+    omitted
+  end
+
+  def self.multiple_of?(number, divisor)
+    divisor == 0 ? number == 0 : number % divisor == 0
   end
 
   # AS `Enumerable#many?`: the materialized no-block form is a length
@@ -1690,7 +1823,23 @@ module ActiveSupport
   end
 
   def self.days_since(t, n = 1)
-    local_on(civil_days(t.year, t.month, t.day) + n, t.hour, t.min, t.sec, t.nsec)
+    day = Time.at((civil_days(t.year, t.month, t.day) + n) * 86_400).utc
+    civil_time(t, day.year, day.month, day.day, t.hour, t.min, t.sec, t.nsec)
+  end
+
+  # Not `local_time` for every receiver: it reads the clock in the app's zone, and a UTC time's is not.
+  def self.civil_time(t, year, month, day, hour, min, sec, nsec)
+    return local_time(year, month, day, hour, min, sec, nsec) if current_zone.nil? && !t.utc?
+    change_time(t, year, month, day, hour, min, sec, nil, nsec)
+  end
+
+  # Not `t + seconds` alone: that keeps the offset `t` had, and the zone's may have changed since.
+  def self.elapsed(t, seconds)
+    return t if seconds == 0
+    moved = t + seconds
+    zone = current_zone
+    return moved if t.utc? || zone.nil? || zone.offset_at(t.to_i) != t.utc_offset
+    present_in_zone(moved, zone)
   end
 
   def self.days_ago(t, n = 1)
@@ -1719,7 +1868,7 @@ module ActiveSupport
     y = total / 12
     m = total % 12 + 1
     last = days_in_month(y, m)
-    local_time(y, m, t.day > last ? last : t.day, t.hour, t.min, t.sec, t.nsec)
+    civil_time(t, y, m, t.day > last ? last : t.day, t.hour, t.min, t.sec, t.nsec)
   end
 
   def self.months_ago(t, n = 1)
@@ -1779,36 +1928,37 @@ module ActiveSupport
   end
 
   def self.beginning_of_minute(t)
-    local_time(t.year, t.month, t.day, t.hour, t.min, 0, 0)
+    civil_time(t, t.year, t.month, t.day, t.hour, t.min, 0, 0)
   end
 
   def self.end_of_minute(t)
-    local_time(t.year, t.month, t.day, t.hour, t.min, 59, 999_999_999)
+    civil_time(t, t.year, t.month, t.day, t.hour, t.min, 59, 999_999_999)
   end
 
   def self.beginning_of_hour(t)
-    local_time(t.year, t.month, t.day, t.hour, 0, 0, 0)
+    civil_time(t, t.year, t.month, t.day, t.hour, 0, 0, 0)
   end
 
   def self.end_of_hour(t)
-    local_time(t.year, t.month, t.day, t.hour, 59, 59, 999_999_999)
+    civil_time(t, t.year, t.month, t.day, t.hour, 59, 59, 999_999_999)
   end
 
   def self.beginning_of_day(t)
-    local_time(t.year, t.month, t.day, 0, 0, 0, 0)
+    civil_time(t, t.year, t.month, t.day, 0, 0, 0, 0)
   end
 
   def self.end_of_day(t)
-    local_time(t.year, t.month, t.day, 23, 59, 59, 999_999_999)
+    civil_time(t, t.year, t.month, t.day, 23, 59, 59, 999_999_999)
   end
 
   def self.noon(t)
-    local_time(t.year, t.month, t.day, 12, 0, 0, 0)
+    civil_time(t, t.year, t.month, t.day, 12, 0, 0, 0)
   end
 
   # Not Sunday: `Date.beginning_of_week` defaults to Monday.
   def self.beginning_of_week(t, start = 1)
-    local_on(civil_days(t.year, t.month, t.day) - (t.wday + 7 - start) % 7, 0, 0, 0, 0)
+    day = days_since(t, -((t.wday + 7 - start) % 7))
+    civil_time(t, day.year, day.month, day.day, 0, 0, 0, 0)
   end
 
   def self.end_of_week(t, start = 1)
@@ -1824,19 +1974,78 @@ module ActiveSupport
   end
 
   def self.beginning_of_month(t)
-    local_time(t.year, t.month, 1, 0, 0, 0, 0)
+    civil_time(t, t.year, t.month, 1, 0, 0, 0, 0)
   end
 
   def self.end_of_month(t)
-    local_time(t.year, t.month, days_in_month(t.year, t.month), 23, 59, 59, 999_999_999)
+    civil_time(t, t.year, t.month, days_in_month(t.year, t.month), 23, 59, 59, 999_999_999)
   end
 
   def self.beginning_of_year(t)
-    local_time(t.year, 1, 1, 0, 0, 0, 0)
+    civil_time(t, t.year, 1, 1, 0, 0, 0, 0)
   end
 
   def self.end_of_year(t)
-    local_time(t.year, 12, 31, 23, 59, 59, 999_999_999)
+    civil_time(t, t.year, 12, 31, 23, 59, 59, 999_999_999)
+  end
+
+  def self.beginning_of_quarter(t)
+    civil_time(t, t.year, t.month - (t.month - 1) % 3, 1, 0, 0, 0, 0)
+  end
+
+  def self.end_of_quarter(t)
+    month = t.month - (t.month - 1) % 3 + 2
+    civil_time(t, t.year, month, days_in_month(t.year, month), 23, 59, 59, 999_999_999)
+  end
+
+  def self.quarter(t)
+    (t.month + 2) / 3
+  end
+
+  def self.next_quarter(t)
+    months_since(t, 3)
+  end
+
+  def self.prev_quarter(t)
+    months_since(t, -3)
+  end
+
+  def self.next_weekday(t)
+    days_since(t, t.wday == 5 ? 3 : (t.wday == 6 ? 2 : 1))
+  end
+
+  def self.prev_weekday(t)
+    days_since(t, t.wday == 1 ? -3 : (t.wday == 0 ? -2 : -1))
+  end
+
+  def self.next_occurring(t, wday)
+    days_since(t, (wday - t.wday + 6) % 7 + 1)
+  end
+
+  def self.prev_occurring(t, wday)
+    days_since(t, -((t.wday - wday + 6) % 7 + 1))
+  end
+
+  def self.seconds_since_midnight(t)
+    t.to_i - beginning_of_day(t).to_i + t.usec / 1_000_000.0
+  end
+
+  def self.seconds_until_end_of_day(t)
+    end_of_day(t).to_i - t.to_i
+  end
+
+  # Not one shift of months: Rails moves the years first, so Feb 29 + 1 year + 1 month is Mar 28.
+  def self.advance_time(t, years, months, weeks, days, hours, minutes, seconds)
+    year = t.year + (years || 0)
+    day = [t.day, days_in_month(year, t.month)].min
+    total = year * 12 + t.month - 1 + (months || 0)
+    year = total / 12
+    month = total % 12 + 1
+    day = [day, days_in_month(year, month)].min
+    # Resolved in the zone once, at the end: a clock change on a day passed over on the way must not move the hour.
+    date = Time.at((civil_days(year, month, day) + 7 * (weeks || 0) + (days || 0)) * 86_400).utc
+    moved = civil_time(t, date.year, date.month, date.day, t.hour, t.min, t.sec, t.nsec)
+    elapsed(moved, (hours || 0) * 3600 + (minutes || 0) * 60 + (seconds || 0))
   end
 
   def self.same_day?(a, b)
@@ -2234,21 +2443,25 @@ module ActiveSupport
     Time.at(n)
   end
 
-  # Not `Time.local`: under `use_zone` the civil value belongs to that zone, resolved twice to settle an offset change.
+  # Not `Time.local`: under `use_zone` the civil value belongs to that zone.
   def self.local_time(y, mo, d, h, mi, s, nsec)
     zone = current_zone
     return Time.at(Time.local(y, mo, d, h, mi, s).to_i, nsec, :nsec) if zone.nil?
     guess = Time.utc(y, mo, d, h, mi, s).to_i
-    epoch = guess - zone.offset_at(guess - zone.offset_at(guess))
+    # Not the offset at the guess: on a day the clock changes the time may come twice or not at all. Rails takes the
+    # first of two, and past a gap the one the old offset names, so the old offset is tried first.
+    old = guess - zone.offset_at(guess - 86_400)
+    new = guess - zone.offset_at(guess + 86_400)
+    epoch = old != new && old + zone.offset_at(old) != guess && new + zone.offset_at(new) == guess ? new : old
     present_in_zone(Time.at(epoch, nsec, :nsec), zone)
   end
 
   # Not `number.to_s` with commas everywhere: only an all-digit integer part takes them, so `1.0e+20` and `Infinity` pass through.
-  def self.number_delimited(number)
+  def self.number_delimited(number, delimiter = ",", separator = ".")
     text = number.to_s
     dot_at = text.index(".")
     int = dot_at.nil? ? text : text[0, dot_at].to_s
-    rest = dot_at.nil? ? "" : text[dot_at, text.length - dot_at].to_s
+    rest = dot_at.nil? ? "" : text[dot_at + 1, text.length - dot_at - 1].to_s
     sign = int.start_with?("-") ? "-" : ""
     digits = sign == "" ? int : int[1, int.length - 1].to_s
     return text unless digits.match?(/\A\d+\z/)
@@ -2256,11 +2469,12 @@ module ActiveSupport
     i = 0
     n = digits.length
     while i < n
-      out << "," if i > 0 && (n - i) % 3 == 0
+      out << delimiter if i > 0 && (n - i) % 3 == 0
       out << digits[i]
       i = i + 1
     end
-    sign + out + rest
+    frac = dot_at.nil? ? "" : separator + rest
+    sign + out + frac
   end
 
   # bigdecimal/util's `String#to_d` (`BigDecimal.interpret_loosely`): leading whitespace skipped, a sign, then the
@@ -2456,6 +2670,11 @@ module ActiveSupport
     def now
       t = Time.now
       ActiveSupport.present_in_zone(t, @data)
+    end
+
+    # Rails' `TimeZone#at(secs)`: the epoch instant presented in this zone.
+    def at(secs)
+      ActiveSupport.present_in_zone(Time.at(secs), @data)
     end
 
     # Rails' `TimeZone#iso8601(str)`: an ISO 8601 date and time read in

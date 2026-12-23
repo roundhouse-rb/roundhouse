@@ -32,6 +32,9 @@ pub(crate) struct IvarNameEnv<'a> {
     /// {}`), keyed by method name: an index write through one
     /// (`_kinds[k] = v`) is a write to that ivar's hash.
     pub hash_readers: Option<&'a HashMap<Symbol, Symbol>>,
+    /// An index write whose key has no type leaves the hash's key pending
+    /// (`App::pins_unresolved_params`), not String.
+    pub untyped_keys: bool,
 }
 
 impl IvarNameEnv<'static> {
@@ -41,6 +44,7 @@ impl IvarNameEnv<'static> {
         lookup: None,
         models_by_ivar: None,
         hash_readers: None,
+        untyped_keys: false,
     };
 }
 
@@ -106,6 +110,7 @@ pub(crate) fn binding_from_send(stmt: &Expr, self_ty: Option<&Ty>) -> Option<(Sy
         lookup: None,
         models_by_ivar: None,
         hash_readers: None,
+        untyped_keys: false,
     };
     let name = fold_ivar_name(&args[0], &env)?;
     let ty = args[1].ty.clone().filter(|t| !t.is_open())?;
@@ -249,9 +254,8 @@ fn fold_send(
         // segment is not an ivar ident — `is_ivar_ident` fails closed
         // rather than flattening to `_` and seeding the wrong name.
         "underscore" if args.is_empty() => naming::underscore(s),
-        // Fold only when `naming` agrees with the grounded runtime's
-        // regular-suffix chop. Irregular / uncountable answers must
-        // stay unresolved until the runtime table matches (inv. 6).
+        // Fold only when `naming` agrees with the regular suffixes: an
+        // app's own inflection is not in the runtime's table (inv. 6).
         "singularize" if args.is_empty() => {
             let named = naming::singularize(s);
             if named != runtime_singularize(s) {
@@ -290,8 +294,9 @@ fn fold_send(
     Some(Folded::Str(out))
 }
 
-/// Regular-suffix singularize — must stay byte-identical to
-/// `ActiveSupport.singularize` in `runtime/ruby/active_support_ext.rb`.
+/// The regular suffixes alone. Not the runtime's whole table: it does not
+/// read an app's own inflections, and `naming` does, so a name is folded
+/// only where no rule beyond these had a say.
 fn runtime_singularize(s: &str) -> String {
     if s.is_empty() {
         return s.to_string();
@@ -489,6 +494,7 @@ end
             lookup: Some(&lookup),
             models_by_ivar: Some(&models),
             hash_readers: None,
+        untyped_keys: false,
         };
 
         let mut ivars = HashMap::default();

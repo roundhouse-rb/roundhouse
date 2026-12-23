@@ -469,6 +469,10 @@ fn rewrite_to_fs(expr: &mut Expr, formats: &TimeFormats) {
         },
         _ => return,
     };
+    // Not a time's format: `Range#to_fs(:db)` writes a SQL BETWEEN, and has no runtime here.
+    if matches!(recv.ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "Range") {
+        return decline(expr, "a Range's formats are not lowered");
+    }
     let recv = recv.clone();
     let span = expr.span;
     let bare = args.is_empty();

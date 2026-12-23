@@ -43,12 +43,16 @@ end
 }
 
 #[test]
-fn other_formats_and_untyped_receivers_stay() {
+fn other_formats_go_to_the_number_helper_and_untyped_receivers_stay() {
     let out = lower_and_emit(
         r#"
 class Report
   def phone
     5551234.to_fs(:phone)
+  end
+
+  def unknown
+    5551234.to_fs(:roman)
   end
 
   def total(count)
@@ -57,7 +61,8 @@ class Report
 end
 "#,
     );
-    assert!(out.contains("5551234.to_fs(:phone)"), "{out}");
+    assert!(out.contains("ActiveSupport::NumberHelper.number_to_phone(5551234)"), "{out}");
+    assert!(out.contains("5551234.to_fs(:roman)"), "{out}");
     assert!(out.contains("count.to_fs(:delimited)"), "{out}");
     assert!(!out.contains("number_delimited"), "{out}");
 }

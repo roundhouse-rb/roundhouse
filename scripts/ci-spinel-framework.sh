@@ -19,9 +19,11 @@ deadline=$(( $(date +%s) + budget ))
 # Not -O2: these suites judge behavior, and cc at -O2 was over a third of their CPU. A `spin build` finds the
 # spinel beside it and keeps -O2, as do spinel-smoke, spinel-compare and the Campfire lanes. Empty keeps the default.
 opt=${CI_SPINEL_OPT-0}
+# Not the runner's cc, which is gcc: at -O0 it takes over twice clang's seconds and memory on these trees' C. Empty keeps the default.
+cc=${CI_SPINEL_CC-clang}
 if [ -n "$opt" ] && real=$(command -v spinel); then
   mkdir -p "$tmp/shim"
-  printf '#!/bin/sh\nexec "%s" -O%s "$@"\n' "$real" "$opt" > "$tmp/shim/spinel"
+  printf '#!/bin/sh\nexec "%s" -O%s %s "$@"\n' "$real" "$opt" "${cc:+--cc=$cc}" > "$tmp/shim/spinel"
   chmod +x "$tmp/shim/spinel"
   export PATH="$tmp/shim:$PATH"
 fi

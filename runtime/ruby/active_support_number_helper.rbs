@@ -18,7 +18,9 @@ module ActiveSupport
     def self.locale_profile: (number_options options) -> locale_profile
     def self.locale_format: (number_options options) -> locale_format
     def self.translated_option: (locale_profile profile, Symbol namespace, Symbol key, number_option_value fallback) -> number_option_value
-    def self.validate_options: (Hash[Symbol, number_option_value] options, Array[Symbol] allowed) -> Hash[Symbol, number_option_value]
+    def self.decimal_input: (Integer | Float | ::Rational | ::BigDecimal | String number) -> number_input
+    def self.fixed_point_text: (String text) -> String
+    def self.non_finite?: (String text) -> bool
     def self.number_to_currency: (number_value number, ?number_options options) -> String?
     def self.number_to_delimited: (number_value number, ?number_options options) -> String?
     def self.number_to_human: (number_value number, ?number_options options) -> String?

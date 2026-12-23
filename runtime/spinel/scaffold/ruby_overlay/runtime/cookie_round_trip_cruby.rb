@@ -43,6 +43,21 @@ module CookieJarPermanentExpiresMemo
 end
 ActionController::CookieJar.singleton_class.prepend(CookieJarPermanentExpiresMemo) if defined?(ActionController::CookieJar)
 
+# Re-tag valid UTF-8 bytes that arrived as ASCII-8BIT (for instance TEXT columns
+# stored via SQLite `X'...'` hex literals to preserve embedded NUL bytes) before
+# JSON-escaping so `Array#join` in `ActionController::JsonRender.emit_json`
+# never raises `Encoding::CompatibilityError` against UTF-8 sibling fields.
+module JsonRenderUtf8Overlay
+  def quote_json(s)
+    if s.is_a?(String) && s.encoding == Encoding::BINARY
+      utf8 = s.dup.force_encoding(Encoding::UTF_8)
+      s = utf8 if utf8.valid_encoding?
+    end
+    super(s)
+  end
+end
+ActionController::JsonRender.singleton_class.prepend(JsonRenderUtf8Overlay) if defined?(ActionController::JsonRender)
+
 # Rails' CookieJar#[]= / PermanentCookieJar#[]= accept an options Hash
 # (`{ value: "1", same_site: :lax, httponly: true, secure: true, expires: t }`)
 # in addition to plain values. Unwrap Hash writes on CRuby so cookie flags and
@@ -275,7 +290,9 @@ module Turbo
         attr_str << " request-id=\"#{ActionView::ViewHelpers.html_escape(rid.to_s)}\"" if rid && !rid.to_s.empty?
         attrs.each do |k, v|
           next if v.nil?
-          attr_str << " #{k.to_s.tr('_', '-')}=\"#{ActionView::ViewHelpers.html_escape(v.to_s)}\""
+          attr_name = k.to_s.tr("_", "-")
+          next if attr_name.downcase == "action"
+          attr_str << ActionView::ViewHelpers.tag_attr(attr_name, v)
         end
         Broadcasts.record(
           action: :refresh,

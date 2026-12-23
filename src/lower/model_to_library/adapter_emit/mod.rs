@@ -50,11 +50,14 @@ use crate::ty::Ty;
 use super::{fn_sig, ty_of_column};
 
 mod exists;
+pub(crate) mod locking;
+mod activerecord_import;
 use exists::{synth_adapter_any, synth_adapter_exists_by_id};
 pub(super) mod uniqueness;
 
 pub(super) fn push_adapter_methods(
     methods: &mut Vec<MethodDef>,
+    models: &[Model],
     model: &Model,
     table: &Table,
     schema: &Schema,
@@ -66,9 +69,20 @@ pub(super) fn push_adapter_methods(
     methods.push(synth_adapter_all(owner, table, schema));
     methods.push(synth_adapter_last(owner, table, schema));
     methods.push(synth_adapter_insert(owner, table, schema, writes_supplied_keys));
-    methods.push(synth_adapter_update(owner, table, schema, writes_supplied_keys));
-    methods.push(synth_adapter_touch(owner, table, schema));
-    methods.push(synth_adapter_delete(owner, table, schema));
+    // A strict target's runtime counts no changed rows: `project` reports the model there.
+    let locked = locking::lock_column(models, model, table).filter(|_| writes_supplied_keys);
+    let mut writes = vec![
+        synth_adapter_update(owner, table, schema, writes_supplied_keys, locked),
+        synth_adapter_touch(owner, table, schema, locked),
+        synth_adapter_delete(owner, table, schema, locked),
+    ];
+    if let Some(column) = locked {
+        locking::guard_writes(owner, &mut writes, column);
+    } else if writes_supplied_keys && locking::parent_locks(models, model, schema) {
+        let none = locking::lock_column_method(owner, &writes[0], "");
+        writes.push(none);
+    }
+    methods.extend(writes);
     methods.push(synth_adapter_count(owner, table, schema));
     methods.push(synth_adapter_any(owner, table, schema));
     methods.push(synth_adapter_exists_by_id(owner, table, schema, param_binds));
@@ -80,6 +94,9 @@ pub(super) fn push_adapter_methods(
     }
     methods.push(synth_adapter_reload(model, table, param_binds));
     methods.push(synth_columns_sql(owner, table));
+    if model.imported_by_gem && writes_supplied_keys {
+        activerecord_import::push_import_methods(methods, model, table);
+    }
     methods.push(synth_hydrate_all(owner));
 }
 
@@ -715,7 +732,7 @@ fn hydrate_generated_after_insert(
 /// another process changed since the record loaded keeps that write
 /// unless this record changed it too. The strict targets' runtime
 /// tracks no changes, so they keep the full-row write.
-fn synth_adapter_update(owner: &ClassId, table: &Table, schema: &Schema, partial: bool) -> MethodDef {
+fn synth_adapter_update(owner: &ClassId, table: &Table, schema: &Schema, partial: bool, locked: Option<&crate::schema::Column>) -> MethodDef {
     // Same storage-ivar convention as `synth_adapter_insert`.
     let assignments: Vec<Assignment> = table
         .columns
@@ -731,7 +748,7 @@ fn synth_adapter_update(owner: &ClassId, table: &Table, schema: &Schema, partial
     let op = ArelOp::Update(Update {
         table: TableRef(table.name.clone()),
         assignments,
-        conditions: Some(eq_id_ivar(table)),
+        conditions: Some(locking::of_version(eq_id_ivar(table), table, locked)),
     });
 
     MethodDef {
@@ -783,21 +800,22 @@ fn synth_adapter_update(owner: &ClassId, table: &Table, schema: &Schema, partial
 /// which a message's `belongs_to :room, touch: true` reaches — is
 /// overwritten with the stale in-memory value. A table without
 /// `updated_at` has nothing to write.
-fn synth_adapter_touch(owner: &ClassId, table: &Table, schema: &Schema) -> MethodDef {
+fn synth_adapter_touch(owner: &ClassId, table: &Table, schema: &Schema, locked: Option<&crate::schema::Column>) -> MethodDef {
     let assignments: Vec<Assignment> = table
         .columns
         .iter()
-        .filter(|c| c.name.as_str() == "updated_at" && c.generated.is_none())
+        .filter(|c| (c.name.as_str() == "updated_at" || locked.is_some_and(|l| l.name == c.name)) && c.generated.is_none())
         .map(|c| Assignment {
             column: c.name.clone(),
             value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column(c) },
         })
         .collect();
-    let has_assignments = !assignments.is_empty();
+    // Not a touch of the version alone, which Rails makes on no table without a timestamp.
+    let has_assignments = assignments.iter().any(|a| a.column.as_str() == "updated_at");
     let op = ArelOp::Update(Update {
         table: TableRef(table.name.clone()),
         assignments,
-        conditions: Some(eq_id_ivar(table)),
+        conditions: Some(locking::of_version(eq_id_ivar(table), table, locked)),
     });
     MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
@@ -824,10 +842,10 @@ fn synth_adapter_touch(owner: &ClassId, table: &Table, schema: &Schema) -> Metho
 
 /// `def _adapter_delete` — instance method; reads @id.
 /// See `synth_adapter_insert` for the receiver-rationale.
-fn synth_adapter_delete(owner: &ClassId, table: &Table, schema: &Schema) -> MethodDef {
+fn synth_adapter_delete(owner: &ClassId, table: &Table, schema: &Schema, locked: Option<&crate::schema::Column>) -> MethodDef {
     let op = ArelOp::Delete(Delete {
         table: TableRef(table.name.clone()),
-        conditions: Some(eq_id_ivar(table)),
+        conditions: Some(locking::of_version(eq_id_ivar(table), table, locked)),
     });
 
     MethodDef {
@@ -1011,6 +1029,7 @@ fn synth_adapter_reload(model: &Model, table: &Table, param: bool) -> MethodDef 
     // the attachment proxies and unsaved attachment assignments.
     let mut clear_assoc = super::associations::clear_loaded_flag_assigns(model);
     clear_assoc.extend(crate::lower::attached::reload_resets(model));
+    clear_assoc.extend(crate::lower::rich_text::reload_resets(model));
 
     // SQL: "SELECT <cols> FROM <table> WHERE id = " + Db.escape_int(@id) + " LIMIT 1"
     let cols_csv: String = table

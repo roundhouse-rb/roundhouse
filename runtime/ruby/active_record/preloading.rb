@@ -36,6 +36,14 @@ module ActiveRecord
   end
 
   class Base
+    # Whether this record answers `reader` with another method than the one of `declarer`, the class that declares the
+    # association: a stub, a method given to it alone, one of a class below or of a module put before. The CRuby overlay
+    # asks the record. Spinel gives a record only a method the source spells, which the compiler finds
+    # (`AssocRegistry::own_readers`).
+    def _reader_replaced?(_declarer, _reader)
+      false
+    end
+
     def _preload_as_group(group, specs)
       self.class.preload_associations(group, specs)
     end

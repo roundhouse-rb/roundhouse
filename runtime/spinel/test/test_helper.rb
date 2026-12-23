@@ -877,6 +877,21 @@ module ActiveJob
       nil
     end
 
+    # Rails' `enqueued_jobs` / `performed_jobs` / `clear_performed_jobs`:
+    # the CRuby overlay (`test_support_cruby.rb`) widens entries with class
+    # objects, string keys, and captured arguments.
+    def enqueued_jobs
+      ActiveJob::HELD_NAMES.map { |name| { job: name } }
+    end
+
+    def performed_jobs
+      []
+    end
+
+    def clear_performed_jobs
+      nil
+    end
+
     # The suite runs under the `:test` adapter (see the block comment
     # above), so a job enqueued outside one of these blocks has NOT
     # run. Rails drains its queue here; we hold no arguments to replay,
@@ -1185,6 +1200,14 @@ class ActionResponse
 
   def success?
     @status >= 200 && @status < 300
+  end
+
+  def successful?
+    success?
+  end
+
+  def ok?
+    @status == 200
   end
 
   def unprocessable?
@@ -1516,6 +1539,7 @@ class TestBase
     return unless value =~ matcher
     raise(msg || "assert_no_match failed: expected #{value.inspect} not to match #{pattern.inspect}")
   end
+  alias_method :refute_match, :assert_no_match
 
   def assert_in_delta(exp, act, delta = 0.001, msg = nil)
     n = (exp - act).abs
@@ -2717,15 +2741,15 @@ module RequestDispatch
   # `as: :turbo_stream` is turbo-rails' encoder: params unchanged, the
   # Accept header naming a stream then HTML (`dispatch_request`).
   def get(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
-    dispatch_request("GET", path, params, xhr_headers(headers.merge(env), xhr), as)
+    dispatch_request("GET", path, params, xhr_headers(headers, xhr), as, env)
   end
 
   def post(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
-    dispatch_request("POST", path, params, xhr_headers(headers.merge(env), xhr), as)
+    dispatch_request("POST", path, params, xhr_headers(headers, xhr), as, env)
   end
 
   def patch(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
-    dispatch_request("PATCH", path, params, xhr_headers(headers.merge(env), xhr), as)
+    dispatch_request("PATCH", path, params, xhr_headers(headers, xhr), as, env)
   end
 
   # Rails' integration tests define all five verbs plus `head`; the four
@@ -2733,15 +2757,15 @@ module RequestDispatch
   # `put account_user_url(...)` is the first `put` in the corpus, and it
   # failed as a missing METHOD rather than as an unrouted request.
   def put(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
-    dispatch_request("PUT", path, params, xhr_headers(headers.merge(env), xhr), as)
+    dispatch_request("PUT", path, params, xhr_headers(headers, xhr), as, env)
   end
 
   def delete(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
-    dispatch_request("DELETE", path, params, xhr_headers(headers.merge(env), xhr), as)
+    dispatch_request("DELETE", path, params, xhr_headers(headers, xhr), as, env)
   end
 
   def head(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
-    dispatch_request("HEAD", path, params, xhr_headers(headers.merge(env), xhr), as)
+    dispatch_request("HEAD", path, params, xhr_headers(headers, xhr), as, env)
   end
 
   # Rails' `xhr: true` on an integration verb (`Integration::Session#
@@ -2780,11 +2804,11 @@ module RequestDispatch
   # both are Rails' own contract, not a subset: `follow_redirect!` is
   # defined as "the browser follows a 3xx", and a browser follows one
   # with a GET.
-  def follow_redirect!
+  def follow_redirect!(params: {}, headers: {}, env: {}, xhr: false, as: nil)
     unless @__response.redirect?
       raise "follow_redirect! called at a non-redirect response (status=#{@__response.status})"
     end
-    get(@__response.location)
+    get(@__response.location, params: params, headers: headers, env: env, xhr: xhr, as: as)
   end
 
   # The browser. An integration test's requests share cookie state the
@@ -2892,13 +2916,32 @@ module RequestDispatch
     ""
   end
 
+  # Overridden in test_support_cruby.rb to defer malformed JSON parse errors
+  # until `params` is actually read (matching Rails' lazy `request_parameters`
+  # so endpoints like MCP that parse `request.raw_post` directly still run).
+  def bad_json_params(merged)
+    merged
+  end
+
+  def defer_bad_json?
+    false
+  end
+
   def form_body?(headers)
     type = +""
     headers.each { |k, v| type = v.to_s if env_key(k.to_s) == "CONTENT_TYPE" }
     type.split(";").first.to_s.strip.downcase == "application/x-www-form-urlencoded"
   end
 
-  def dispatch_request(method, path, params, headers = {}, as = nil)
+  # Does the request declare a JSON body (with or without a charset),
+  # matching `CgiIo.parse_request` (`application/json`).
+  def json_body?(headers)
+    type = +""
+    headers.each { |k, v| type = v.to_s if env_key(k.to_s) == "CONTENT_TYPE" }
+    type.start_with?("application/json")
+  end
+
+  def dispatch_request(method, path, params, headers = {}, as = nil, raw_env = {})
     path = integration_request_path(path)
     # turbo-rails' `as: :turbo_stream` encoder: the params travel as
     # they are, and the request accepts a stream first, then HTML,
@@ -2933,7 +2976,7 @@ module RequestDispatch
     # `room_messages_url(@room, before: @messages.third)`, which is how
     # a query string reaches a test path at all: a route helper renders
     # its non-segment options into one.
-    match_path, _, query = path.partition("?")
+    match_path, _, query = path.partition("#")[0].partition("?")
     # A form's hidden `_method` carries the real verb (Rack's
     # MethodOverride), exactly as both production dispatchers apply it
     # after the body parse. campfire's fetch-metadata test posts
@@ -2943,7 +2986,7 @@ module RequestDispatch
     if method == "POST" && params.is_a?(Hash)
       override = (params[:_method] || params["_method"]).to_s.upcase
       method = override if override == "PUT" || override == "PATCH" || override == "DELETE"
-    elsif method == "POST" && params.is_a?(String) && form_body?(headers)
+    elsif method == "POST" && params.is_a?(String) && (form_body?(headers) || form_body?(raw_env))
       # The same override read from a form-encoded String body.
       body_params = stringify_keys({})
       CgiIo.parse_form_into(params.to_s, body_params)
@@ -2953,6 +2996,7 @@ module RequestDispatch
     # What a request constraint asks before its route is chosen (`RouteTable.match_asking`).
     asked_env = { "HTTP_HOST" => host, "REMOTE_ADDR" => "127.0.0.1" }
     headers.each { |k, v| asked_env[env_key(k.to_s)] = v.to_s }
+    raw_env.each { |k, v| asked_env[k.to_s] = v }
     asked_env["HTTPS"] = "on" if https?
     asked = ActionDispatch::Request.for(asked_env, {})
     last_segment = match_path.split("/").last.to_s
@@ -2960,7 +3004,7 @@ module RequestDispatch
       last_segment.include?(".") ? last_segment.split(".").last.to_s : "",
       asked_env.fetch("HTTP_ACCEPT", "").to_s,
       asked_env.fetch("HTTP_X_REQUESTED_WITH", "").to_s,
-      as == :json ? "application/json" : ""
+      (as == :json || json_body?(headers)) ? "application/json" : ""
     )
     # Through the gem middleware's stack, as Rails' integration tests run the request: what a
     # middleware sets in the env (`env["warden"]`) is the request's, and one may answer it itself.
@@ -3003,7 +3047,7 @@ module RequestDispatch
                    when :comments then CommentsController.new
                    else ActiveStorage::Routes.instantiate_controller(matched.controller)
                    end
-      run_controller(controller, matched.action, matched.path_params, matched.req_format, method, wire_method, path, query, params, headers, as, matched.defaults)
+      run_controller(controller, matched.action, matched.path_params, matched.req_format, method, wire_method, path, query, params, headers, as, matched.defaults, raw_env)
       [@__response.status, @__response.headers, [@__response.body.to_s]]
     end
     return @__response if @__routed
@@ -3029,7 +3073,7 @@ module RequestDispatch
   # the action run inside a connection lease, and the response kept.
   # `dispatch_request` comes here after the router matched the path;
   # ActionController::TestCase#process with the controller it holds.
-  def run_controller(controller, action, path_params, req_format, method, wire_method, path, query, params, headers, as, defaults = -1)
+  def run_controller(controller, action, path_params, req_format, method, wire_method, path, query, params, headers, as, defaults = -1, raw_env = {})
     # A route's own format is `params[:format]` too when the path carried none, as both dispatchers write it (main.rb).
     path_params["format"] = req_format.to_s if path_params.fetch("format", "").empty? && !req_format.nil?
     # Test fixtures pass Symbol-keyed nested hashes (`{article: {title:
@@ -3060,13 +3104,30 @@ module RequestDispatch
     CgiIo.parse_form_into(query, from_query) unless query.empty?
     from_caller = stringify_keys({})
     request_body = +""
+    bad_json = false
     stringify_scalars = as != :json || wire_method == "GET"
     if params.is_a?(String)
       request_body = params.to_s
       # Rack parses a form-urlencoded String body into the params, as
       # it does a browser's form post: auction-rails' `submit_form`
       # posts `URI.encode_www_form(pairs)` under that content type.
-      CgiIo.parse_form_into(request_body, from_caller) if form_body?(headers)
+      if form_body?(headers) || form_body?(raw_env)
+        CgiIo.parse_form_into(request_body, from_caller)
+      elsif (as == :json || json_body?(headers) || json_body?(raw_env)) && !request_body.strip.empty?
+        # Rails parses a JSON String body (`params: payload.to_json,
+        # headers: { "Content-Type" => "application/json" }`) into params
+        # just like `as: :json` with a Hash.
+        begin
+          parsed = JSON.parse(request_body)
+          if parsed.is_a?(Hash)
+            parsed.each { |k, v| from_caller[k.to_s] = CgiIo.json_munge(v) }
+          else
+            from_caller["_json"] = CgiIo.json_munge(parsed)
+          end
+        rescue JSON::ParserError
+          bad_json = true
+        end
+      end
     elsif !params.nil?
       params.each do |k, v|
         key = k.to_s
@@ -3108,7 +3169,7 @@ module RequestDispatch
     # Rails' `params.merge!(path_parameters)`: the route's own segments win over both.
     path_params.each { |k, v| merged[k.to_s] = v }
     RouteTable.route_defaults(defaults, merged, path_params)
-    controller.params  = merged
+    controller.params  = bad_json ? bad_json_params(merged) : merged
     controller.path_parameters = path_params
     controller.session = @__session ||= ActionDispatch::Session.new
     # Not the last request's Flash itself: Rails carries only what it set (`to_persisted`), so a shown message is gone on the next page.
@@ -3147,6 +3208,7 @@ module RequestDispatch
     # URL pinned a format, and `respond_to` / an implicit render
     # negotiate over the header's formats, the path's extension first.
     accept = ""
+    raw_env.each { |k, v| accept = v.to_s if k.to_s == "HTTP_ACCEPT" }
     headers.each { |k, v| accept = v.to_s if env_key(k.to_s) == "HTTP_ACCEPT" }
     controller.request_format = :turbo_stream if path_format.empty? && controller.request_format == :html && accept.include?("text/vnd.turbo-stream.html")
     controller.accepts_any_format = !accept.include?(",") && accept.split(";", 2)[0].to_s.strip == "*/*"
@@ -3169,7 +3231,7 @@ module RequestDispatch
     # applied OVER the defaults below (so a test can override
     # REMOTE_ADDR / HTTP_USER_AGENT) but under the four keys the
     # dispatch itself owns.
-    request_path, _, request_query = path.partition("?")
+    request_path, _, request_query = path.partition("#")[0].partition("?")
     if (wire_method == "GET" || wire_method == "HEAD") && params.is_a?(Hash) && !params.empty?
       extra_query = ActiveSupport.to_query(params)
       if !extra_query.empty?
@@ -3182,12 +3244,14 @@ module RequestDispatch
       "HTTP_USER_AGENT" => "Roundhouse Test",
     }
     headers.each { |k, v| env[env_key(k.to_s)] = v.to_s }
+    raw_env.each { |k, v| env[k.to_s] = v }
     env["HTTPS"] = "on" if https?
     env["CONTENT_TYPE"] = "application/json" if as == :json
     env["REQUEST_METHOD"] = method
     env["PATH_INFO"]      = request_path
     env["QUERY_STRING"]   = request_query
     controller.request = ActionDispatch::Request.for(env, merged)
+    controller.request.path_parameters = path_params
     req_ext = if !path_format.empty?
       path_format
     elsif !req_format.nil?
@@ -3230,6 +3294,8 @@ module RequestDispatch
       params.each do |k, v|
         if v.is_a?(Hash)
           body_params[k.to_s] = stringify_keys(v)
+        elsif v.is_a?(Array)
+          body_params[k.to_s] = stringify_list(v)
         else
           body_params[k.to_s] = v
         end
@@ -3244,9 +3310,12 @@ module RequestDispatch
         end
       end
     end
-    # A form-encoded String body is the body's params too, as the
-    # production dispatcher records its parsed body (main.rb).
-    controller.request.request_parameters = from_caller if params.is_a?(String) && form_body?(headers)
+    # A form-encoded or JSON String body is the body's params too, as the
+    # production dispatcher records its parsed body (main.rb), so
+    # ParamsWrapper can wrap flat keys from raw JSON posts too.
+    if params.is_a?(String) && (form_body?(headers) || as == :json || json_body?(headers))
+      controller.request.request_parameters = from_caller
+    end
     # The query string's params alone (`request.query_parameters`), by the
     # parser the merge above already used.
     CgiIo.parse_form_into(request_query, controller.request.query_parameters) unless request_query.empty?
@@ -3294,6 +3363,7 @@ module RequestDispatch
     rescues = Rails.application.config_test_show_exceptions != "none"
     handled_error = false
     begin
+      raise ActionController::BadRequest.new("Invalid JSON body") if bad_json && !defer_bad_json?
       if Db.in_lease?
         cached = Db.query_cache_enabled?
         Db.query_cache_begin unless cached
@@ -3333,7 +3403,11 @@ module RequestDispatch
       raise e unless rescues
       handled_error = true
       controller.render(controller.unacceptable_body, status: 406, content_type: controller.unacceptable_content_type)
-    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidCrossOriginRequest => e
+    rescue ActiveRecord::StaleObjectError => e
+      raise e unless rescues
+      handled_error = true
+      controller.render("<h1>409 Conflict</h1>", status: 409, content_type: "text/html; charset=utf-8")
+    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken, ActionController::InvalidCrossOriginRequest => e
       raise e unless rescues
       handled_error = true
       controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")

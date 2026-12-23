@@ -94,6 +94,16 @@ module Arel
       end
     end
 
+    # Parenthesised SQL expression (`Arel::Nodes::Grouping.new(expr)`).
+    class Grouping < Predicate
+      attr_reader :expr
+
+      def initialize(expr)
+        @expr = expr
+        super("(#{expr})")
+      end
+    end
+
     # `Ascending.new(attr).nulls_first` — an ORDER BY term. `expr` is the
     # node it orders by, as in Rails' Arel::Nodes::Unary, so a reader of
     # `relation.order_values` can ask which column a term sorts on.

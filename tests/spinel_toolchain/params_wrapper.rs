@@ -42,15 +42,16 @@ fn a_wrapped_empty_body_is_refused_natively() {
         .edit(
             "app/controllers/articles_controller.rb",
             "    @article = Article.new(article_params)\n",
-            "    params.require(:article)\n    @article = Article.new(title: \"Guarded only by require\", body: \"A body long enough\")\n",
+            // Not for every create: tests sharing the build create articles of their own.
+            "    if params[:only_require]\n      params.require(:article)\n      @article = Article.new(title: \"Guarded only by require\", body: \"A body long enough\")\n    else\n      @article = Article.new(article_params)\n    end\n",
         )
         .native_http_tree();
     let mut server = native_http::Server::start(&tree);
     server.take_session("/articles/new");
     for (name, body) in [("empty body", ""), ("{}", "{}"), ("article: {}", r#"{"article":{}}"#)] {
-        let response = server.post("/articles.json", JSON, body);
+        let response = server.post("/articles.json?only_require=1", JSON, body);
         assert_eq!(response.status, 400, "{name}: {}\n{}", response.body, server.log());
     }
-    let nested = server.post("/articles.json", JSON, r#"{"article":{"title":"x"}}"#);
+    let nested = server.post("/articles.json?only_require=1", JSON, r#"{"article":{"title":"x"}}"#);
     assert_eq!(nested.status, 201, "{}\n{}", nested.body, server.log());
 }

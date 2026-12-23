@@ -93,6 +93,14 @@ module ActiveStorage
       end
     end
 
+    def self.find(id)
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT " + columns("b") + ' FROM "active_storage_blobs" b WHERE b.id = ' +
+        ActiveRecord.adapter.escape_value(id) + " LIMIT 1"
+      )
+      rows.length == 0 ? nil : from_row(rows[0])
+    end
+
     def persisted?
       !@id.nil? && @id != 0
     end
@@ -102,7 +110,7 @@ module ActiveStorage
       data = @pending_upload_data
       if !data.nil?
         @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, data.bytesize) : SecureRandom.base36(28) if @key.nil? || @key.empty?
-        Blob.service.upload(@key, data)
+        Blob.service.upload(@key, StringIO.new(data), checksum: @checksum)
       elsif @key.nil? || @key.empty?
         @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, @byte_size.to_i) : SecureRandom.base36(28)
       end
@@ -380,9 +388,7 @@ module ActiveStorage
         dims = defined?(ImageAnalyzer) && ImageAnalyzer.respond_to?(:dimensions) ? ImageAnalyzer.dimensions(data, ctype) : [0, 0]
         meta = metadata.is_a?(BlobMetadata) ? metadata : BlobMetadata.new(dims[0], dims[1])
         checksum = Digest::MD5.base64digest(data)
-        blob = Blob.new(0, key, fname, ctype, data.bytesize, meta, checksum)
-        blob.instance_variable_set(:@pending_upload_data, data)
-        blob
+        Blob.new(0, key, fname, ctype, data.bytesize, meta, checksum)
       end
 
       # ActiveRecord-compatible `Blob.find_by(id: ...)` / `find_by(key: ...)`
@@ -423,6 +429,116 @@ module ActiveStorage
         rows = adapter.select_rows(sql)
         rows.empty? ? nil : from_row(rows[0])
       end
+
+      # CRuby override of `Blob.from_io_hash` supporting `metadata:` and
+      # `identify:` options in addition to `io:`, `filename:`, and `content_type:`.
+      def from_io_hash(value)
+        value.each_key do |key|
+          name = key.to_s
+          return nil unless name == "io" || name == "filename" || name == "content_type" || name == "metadata" || name == "identify"
+        end
+        io = value[:io]
+        io = value["io"] if io.nil?
+        raw_name = value[:filename]
+        raw_name = value["filename"] if raw_name.nil?
+        return nil if io.nil? || raw_name.nil?
+        filename = raw_name.to_s
+        raw_type = value[:content_type]
+        raw_type = value["content_type"] if raw_type.nil?
+        content_type = raw_type.nil? ? ActiveStorage.content_type_for_filename(filename) : raw_type.to_s
+        data = io.is_a?(String) ? io : io.read.to_s
+        blob = Blob.create_and_upload!(data, filename, content_type)
+        raw_meta = value[:metadata]
+        raw_meta = value["metadata"] if raw_meta.nil?
+        if raw_meta.is_a?(Hash) && !raw_meta.empty?
+          merged = blob.metadata.to_h
+          raw_meta.each { |k, v| merged[k.to_s] = v }
+          meta = BlobMetadata.from_hash(merged)
+          ActiveRecord.adapter.update("active_storage_blobs", blob.id, { "metadata" => meta.to_json })
+          blob.instance_variable_set(:@metadata, meta)
+        end
+        blob
+      end
+    end
+    def _assign_blob_update_attrs(attrs)
+      return [] unless attrs.is_a?(Hash) && !attrs.empty?
+      adapter = ActiveRecord.adapter
+      assignments = []
+      attrs.each do |k, v|
+        col = k.to_s
+        raise ArgumentError, "Unknown ActiveStorage::Blob column: #{col}" unless BLOB_COLUMNS.include?(col) && col != "id"
+        db_val = if col == "metadata" && !v.is_a?(String)
+          if v.nil?
+            "{}"
+          elsif v.respond_to?(:to_json) && !v.is_a?(Hash)
+            v.to_json
+          else
+            JSON.generate(v)
+          end
+        else
+          v
+        end
+        assignments << "#{adapter.quote_column_name(col)} = #{adapter.escape_value(db_val)}"
+        case col
+        when "key" then @key = db_val.to_s
+        when "filename" then @filename = db_val.to_s
+        when "content_type" then @content_type = db_val&.to_s
+        when "byte_size" then @byte_size = db_val.to_i
+        when "metadata"
+          @metadata = if v.is_a?(BlobMetadata)
+            v
+          elsif v.is_a?(Hash)
+            BlobMetadata.from_hash(v)
+          else
+            BlobMetadata.parse(db_val.to_s)
+          end
+        when "checksum" then @checksum = db_val&.to_s
+        end
+      end
+      assignments
+    end
+    private :_assign_blob_update_attrs
+
+    def update(attrs = {})
+      assignments = _assign_blob_update_attrs(attrs)
+      return save unless persisted?
+      return true if assignments.empty?
+      adapter = ActiveRecord.adapter
+      sql = "UPDATE active_storage_blobs SET #{assignments.join(", ")} WHERE id = #{adapter.escape_value(@id)}"
+      ActiveRecord::Base.connection.execute(sql)
+      true
+    end
+
+    def update!(attrs = {})
+      assignments = _assign_blob_update_attrs(attrs)
+      return save! unless persisted?
+      return true if assignments.empty?
+      adapter = ActiveRecord.adapter
+      sql = "UPDATE active_storage_blobs SET #{assignments.join(", ")} WHERE id = #{adapter.escape_value(@id)}"
+      ActiveRecord::Base.connection.execute(sql)
+      true
+    end
+
+    # Rails' `ActiveStorage::Blob#upload_without_unfurling(io)`: writes raw
+    # bytes to the storage service for an already-built/saved blob without
+    # re-running metadata unfurling.
+    def upload_without_unfurling(io)
+      io.rewind if io.respond_to?(:rewind)
+      data = io.is_a?(String) ? io : io.read.to_s
+      if @key.nil? || @key.empty?
+        key = Blob.generate_key(@filename, data.bytesize)
+        key = SecureRandom.base36(28) if Blob.service.exist?(key)
+        @key = key
+      end
+      Blob.service.upload(@key, StringIO.new(data))
+      self
+    end
+
+    # Rails' `has_many :attachments` on `ActiveStorage::Blob`: returns a
+    # queryable collection over `active_storage_attachments WHERE blob_id = id`
+    # so cleanup helpers (`blob.attachments.exists?`, `.count`, `.to_a`) work.
+    def attachments
+      BlobAttachmentsRelation.new(self)
     end
 
     # Rails' `ActiveStorage::Blob#open(tmpdir: nil, &block)`: streams the
@@ -481,6 +597,63 @@ module ActiveStorage
 
     def hash
       !@id.nil? && @id != 0 ? [self.class, @id].hash : super
+    end
+  end
+
+  class BlobAttachmentsRelation
+    include Enumerable
+
+    def initialize(blob)
+      @blob = blob
+    end
+
+    def exists?
+      return false if @blob.id.nil? || @blob.id == 0
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT 1 AS one FROM active_storage_attachments WHERE blob_id = " +
+        ActiveRecord.adapter.escape_value(@blob.id) + " LIMIT 1"
+      )
+      !rows.empty?
+    end
+
+    def count(*args, &block)
+      return to_a.count(*args, &block) if block_given? || !args.empty?
+      return 0 if @blob.id.nil? || @blob.id == 0
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT COUNT(*) AS c FROM active_storage_attachments WHERE blob_id = " +
+        ActiveRecord.adapter.escape_value(@blob.id)
+      )
+      rows.empty? ? 0 : rows[0]["c"].to_i
+    end
+    alias size count
+    alias length count
+
+    def any?(*args, &block)
+      return to_a.any?(*args, &block) if block_given? || !args.empty?
+      exists?
+    end
+
+    def empty?
+      !exists?
+    end
+
+    def none?(*args, &block)
+      return to_a.none?(*args, &block) if block_given? || !args.empty?
+      !exists?
+    end
+
+    def to_a
+      return [] if @blob.id.nil? || @blob.id == 0
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT id FROM active_storage_attachments WHERE blob_id = " +
+        ActiveRecord.adapter.escape_value(@blob.id) + " ORDER BY id"
+      )
+      rows.map { |row| ManyAttachment.new(row["id"].to_i, @blob) }
+    end
+
+    def each(&block)
+      return to_a.each unless block_given?
+      to_a.each(&block)
     end
   end
 
@@ -551,6 +724,14 @@ module ActiveStorage
     def key?(key)
       to_h.key?(key.to_s)
     end
+    alias_method :include?, :key?
+
+    def fetch(key, *rest, &block)
+      return self[key] if key?(key)
+      return yield(key) if block
+      return rest[0] unless rest.empty?
+      raise KeyError, "key not found: #{key.inspect}"
+    end
 
     def to_h
       base = if defined?(@extra) && @extra
@@ -583,6 +764,19 @@ module ActiveStorage
     # Not the shared runtime's loops on CRuby: Enumerable's keep the blockless Enumerator and `find`'s fallback.
     remove_method :select, :reject, :find, :filter_map
 
+    NO_ROWS = [].freeze
+
+    # The rows a proxy starts with are never handed out: `attachments` answers `@rows` only once
+    # `_preload_rows` replaced them. So every proxy starts with the same empty Array, and a page
+    # that preloads the attachments of its rows makes none it throws away.
+    def initialize(record_type, record_id, name)
+      @record_type = record_type
+      @record_id = record_id
+      @name = name
+      @rows = NO_ROWS
+      @rows_loaded = false
+    end
+
     def each(&block)
       return attachments.each unless block_given?
       attachments.each(&block)
@@ -599,6 +793,54 @@ module ActiveStorage
 
     def count(*args, &block)
       attachments.count(*args, &block)
+    end
+  end
+end
+
+module ActionText
+  module Attachable
+    LOCATOR_NAME = "attachable" unless const_defined?(:LOCATOR_NAME)
+
+    # Rails' `ActionText::Attachable.from_attachable_sgid(sgid, options = {})`:
+    # resolves a signed attachable SGID to its record (including
+    # `ActiveStorage::Blob` and app models via `Attachable.locate`).
+    def self.from_attachable_sgid(sgid, options = {})
+      token = sgid.to_s
+      return nil if token.empty?
+      model_name = ActionText::SignedGlobalId.model_of(token)
+      id = ActionText::SignedGlobalId.id_of(token)
+      return nil if model_name.empty? || id == 0
+      return ActiveStorage::Blob.find_by(id: id) if model_name == "ActiveStorage::Blob"
+      located = ActionText::Attachable.locate(model_name, id)
+      return located unless located.nil?
+      klass = begin
+        Object.const_get(model_name)
+      rescue NameError
+        nil
+      end
+      klass && klass.respond_to?(:find_by) ? klass.find_by(id: id) : nil
+    end
+
+    # Rails' `ActionText::Attachable.from_node(node)`: resolves an
+    # `<action-text-attachment>` DOM node (Nokogiri or `ActionText::Node`) to
+    # its attachable record, falling back to `Attachment#attachable`.
+    def self.from_node(node)
+      sgid = if node.respond_to?(:[])
+        node["sgid"]
+      elsif node.respond_to?(:attributes)
+        attr = node.attributes["sgid"]
+        attr.respond_to?(:value) ? attr.value : attr
+      end
+      if sgid && !sgid.to_s.empty?
+        found = from_attachable_sgid(sgid.to_s)
+        return found unless found.nil?
+      end
+      attrs = if node.respond_to?(:attributes) && node.attributes.is_a?(Hash)
+        node.attributes.transform_values { |v| v.respond_to?(:value) ? v.value : v.to_s }
+      else
+        { "sgid" => sgid.to_s }
+      end
+      ActionText::Attachment.new(attrs).attachable
     end
   end
 end

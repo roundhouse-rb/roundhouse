@@ -278,7 +278,7 @@ fn includes_active_model_model(model: &crate::dialect::Model) -> bool {
             && args.iter().any(|a| matches!(&*a.node,
                 ExprNode::Const { path } if path.len() == 2
                     && path[0].as_str() == "ActiveModel"
-                    && path[1].as_str() == "Model"))
+                    && crate::dialect::ACTIVE_MODEL_CONSTRUCTOR.contains(&path[1].as_str())))
     })
 }
 

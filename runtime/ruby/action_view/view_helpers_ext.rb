@@ -172,6 +172,23 @@ module ActionView
       tokens.uniq.join(" ")
     end
 
+    def self.token_list(*args)
+      class_names(*args)
+    end
+
+    # turbo-rails `Turbo::Frames::FrameRequest` helpers exposed to views and helpers.
+    def self.turbo_frame_request_id
+      request = ActionController::Current.request
+      return nil if request.nil?
+      request.headers["Turbo-Frame"]
+    end
+
+    def self.turbo_frame_request?
+      id = turbo_frame_request_id
+      return false if id.nil?
+      !id.to_s.strip.empty?
+    end
+
     def self.number_helper_for_template(method, value, options = {})
       ActionView::Helpers::NumberHelper.template_number_helper(method, value, options)
     end
@@ -266,6 +283,54 @@ module ActionView
       end
     end
 
+    def self.check_box_tag_build(name, value, is_checked, opts)
+      name_s = name.to_s
+      attrs = {}
+      attrs[:type] = "checkbox"
+      attrs[:name] = name_s unless name.nil?
+      attrs[:id] = sanitize_to_id(name_s)
+      attrs[:value] = value.to_s unless value.nil?
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          attrs[k.to_sym] = v
+        end
+      end
+      attrs[:checked] = "checked" if is_checked
+      "<input#{render_attrs(attrs)}>"
+    end
+
+    # Bare `check_box_tag name[, value[, checked]][, opts]` — Rails'
+    # `FormTagHelper#check_box_tag` for helper bodies and dynamic calls.
+    def self.check_box_tag(name, *args)
+      if args.length > 3
+        raise ArgumentError, "wrong number of arguments (given #{args.length + 1}, expected 1..4)"
+      end
+      if args.length == 0
+        check_box_tag_build(name, "1", false, nil)
+      elsif args.length == 1
+        a0 = args[0]
+        if a0.is_a?(Hash)
+          check_box_tag_build(name, "1", false, a0)
+        else
+          check_box_tag_build(name, a0, false, nil)
+        end
+      elsif args.length == 2
+        a0 = args[0]
+        a1 = args[1]
+        if a1.is_a?(Hash)
+          check_box_tag_build(name, a0, false, a1)
+        else
+          check_box_tag_build(name, a0, !attr_falsy?(a1), nil)
+        end
+      else
+        a0 = args[0]
+        a1 = args[1]
+        a2 = args[2]
+        is_checked = !attr_falsy?(a1)
+        check_box_tag_build(name, a0, is_checked, a2.is_a?(Hash) ? a2 : nil)
+      end
+    end
+
     # `hidden_field_tag "boost[content]", "\u{1F389}"` →
     # `<input type="hidden" name="boost[content]" id="boost_content" value="\u{1F389}" />`
     #
@@ -303,6 +368,88 @@ module ActionView
       end
       attrs[:autocomplete] = "off" unless hidden_autocomplete_attr.empty? || attrs.key?(:autocomplete) || attrs.key?("autocomplete")
       "<input#{render_attrs(attrs)} />"
+    end
+
+    # Shared builder for the bare (builder-less) `<input type="…">` helpers
+    # (`text_field_tag`, `number_field_tag`, `search_field_tag`, `date_field_tag`,
+    # etc.), matching `hidden_field_tag`'s attribute order and id derivation.
+    def self.input_field_tag(type, name, value = nil, opts = {})
+      attrs = {}
+      attrs[:type] = type
+      unless name.nil?
+        name_s = name.to_s
+        attrs[:name] = name_s
+        attrs[:id] = sanitize_to_id(name_s)
+      end
+      attrs[:value] = value.to_s unless value.nil?
+      opts.to_h.each do |k, v|
+        attrs[k] = v
+      end
+      "<input#{render_attrs(attrs)} />"
+    end
+
+    def self.text_field_tag(name, value = nil, opts = {})
+      input_field_tag("text", name, value, opts)
+    end
+
+    def self.password_field_tag(name, value = nil, opts = {})
+      input_field_tag("password", name, value, opts)
+    end
+
+    def self.email_field_tag(name, value = nil, opts = {})
+      input_field_tag("email", name, value, opts)
+    end
+
+    def self.number_field_tag(name, value = nil, opts = {})
+      input_field_tag("number", name, value, opts)
+    end
+
+    def self.search_field_tag(name, value = nil, opts = {})
+      input_field_tag("search", name, value, opts)
+    end
+
+    def self.telephone_field_tag(name, value = nil, opts = {})
+      input_field_tag("tel", name, value, opts)
+    end
+
+    def self.tel_field_tag(name, value = nil, opts = {})
+      input_field_tag("tel", name, value, opts)
+    end
+
+    def self.url_field_tag(name, value = nil, opts = {})
+      input_field_tag("url", name, value, opts)
+    end
+
+    def self.date_field_tag(name, value = nil, opts = {})
+      input_field_tag("date", name, value, opts)
+    end
+
+    def self.time_field_tag(name, value = nil, opts = {})
+      input_field_tag("time", name, value, opts)
+    end
+
+    def self.datetime_local_field_tag(name, value = nil, opts = {})
+      input_field_tag("datetime-local", name, value, opts)
+    end
+
+    def self.month_field_tag(name, value = nil, opts = {})
+      input_field_tag("month", name, value, opts)
+    end
+
+    def self.week_field_tag(name, value = nil, opts = {})
+      input_field_tag("week", name, value, opts)
+    end
+
+    def self.color_field_tag(name, value = nil, opts = {})
+      input_field_tag("color", name, value, opts)
+    end
+
+    def self.range_field_tag(name, value = nil, opts = {})
+      input_field_tag("range", name, value, opts)
+    end
+
+    def self.file_field_tag(name, opts = {})
+      input_field_tag("file", name, nil, opts)
     end
 
     # `text_area_tag(name, content, rows: 5)` — Rails' `content_tag

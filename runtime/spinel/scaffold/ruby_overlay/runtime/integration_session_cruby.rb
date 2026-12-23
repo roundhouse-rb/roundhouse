@@ -54,7 +54,7 @@ module ActionDispatch
       end
 
       def process(verb, path)
-        path_info, _, query = path.partition("?")
+        path_info, _, query = path.partition("#")[0].partition("?")
         env = {
           "REQUEST_METHOD" => verb,
           "PATH_INFO" => path_info,

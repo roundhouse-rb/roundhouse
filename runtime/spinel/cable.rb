@@ -108,7 +108,10 @@ module Cable
     request.request_method = req.verb
     request.path = req.path
     request.query_string = req.raw_query
-    request.remote_ip = req.remote_host
+    request.remote_ip = ActionDispatch::Request.resolve_remote_ip(
+      req.remote_host,
+      req.req_headers.fetch("x-forwarded-for", "")
+    )
     request.host = req.req_headers.fetch("host", "localhost")
     request.referer = req.req_headers.fetch("referer", "")
     request.user_agent = req.req_headers.fetch("user-agent", "")

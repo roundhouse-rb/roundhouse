@@ -21,11 +21,18 @@ fn a_gem_class_reopened_for_a_constant_and_an_include_runs_natively() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn a_gem_class_reopened_in_an_initializer_runs_natively() {
-    for app in [contract::initializer_app(), contract::compact_initializer_app()] {
-        let run = app.run_spinel(contract::LOCAL_ASSERTIONS);
-        run.assert_passes();
-        assert!(run.stdout.contains("reopen passed"), "{}", run.stdout);
-    }
+    let run = contract::initializer_app().run_spinel(contract::LOCAL_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("reopen passed"), "{}", run.stdout);
+}
+
+// Not a loop in the test above: a shared build is planned from the first app a test compiles, so the second compiled alone.
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn a_gem_class_reopened_compactly_in_an_initializer_runs_natively() {
+    let run = contract::compact_initializer_app().run_spinel(contract::LOCAL_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("reopen passed"), "{}", run.stdout);
 }
 
 #[test]
@@ -39,9 +46,15 @@ fn a_gem_class_class_evaled_in_an_initializer_runs_natively() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn a_gem_class_class_evaled_in_to_prepare_runs_natively() {
-    for app in [contract::to_prepare_class_eval_app(), contract::to_prepare_class_eval_before_later_reopen_app()] {
-        let run = app.run_spinel(contract::LOCAL_ASSERTIONS);
-        run.assert_passes();
-        assert!(run.stdout.contains("reopen passed"), "{}", run.stdout);
-    }
+    let run = contract::to_prepare_class_eval_app().run_spinel(contract::LOCAL_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("reopen passed"), "{}", run.stdout);
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn a_gem_class_class_evaled_in_to_prepare_before_a_later_reopening_runs_natively() {
+    let run = contract::to_prepare_class_eval_before_later_reopen_app().run_spinel(contract::LOCAL_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("reopen passed"), "{}", run.stdout);
 }

@@ -88,12 +88,16 @@ mod test_helper_reopens;
 mod collection_select;
 #[path = "emit_and_run/collection_check_boxes.rs"]
 mod collection_check_boxes;
+#[path = "emit_and_run/sibling_module_calls.rs"]
+mod sibling_module_calls;
 #[path = "emit_and_run/scheduled_jobs.rs"]
 mod scheduled_jobs;
 #[path = "emit_and_run/recurring_tasks.rs"]
 mod recurring_tasks;
 #[path = "emit_and_run/inertia_runtime_props.rs"]
 mod inertia_runtime_props;
+#[path = "emit_and_run/grouped_aggregates.rs"]
+mod grouped_aggregates;
 #[path = "emit_and_run/form_builder_fields.rs"]
 mod form_builder_fields;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]
@@ -231,6 +235,12 @@ mod job_argument_string_cruby;
 mod sanitize_to_id_cruby;
 #[path = "emit_and_run/attachment_preload_objects.rs"]
 mod attachment_preload_objects;
+#[path = "emit_and_run/hash_ivar_untyped_key.rs"]
+mod hash_ivar_untyped_key;
+#[path = "emit_and_run/has_many_lazy_relation.rs"]
+mod has_many_lazy_relation;
+#[path = "emit_and_run/record_reads_per_row.rs"]
+mod record_reads_per_row;
 #[path = "emit_and_run/sanitize_sql_cruby.rs"]
 mod sanitize_sql_cruby;
 #[path = "emit_and_run/errors_created_on_first_read.rs"]
@@ -279,6 +289,8 @@ mod source_gem_autoload;
 mod source_gem_load_order;
 #[path = "emit_and_run/gem_file_statements.rs"]
 mod gem_file_statements;
+#[path = "emit_and_run/untyped_block_argument.rs"]
+mod untyped_block_argument;
 #[path = "emit_and_run/uncalled_config_writers.rs"]
 mod uncalled_config_writers;
 #[path = "emit_and_run/gem_mailer_reach.rs"]
@@ -417,8 +429,16 @@ mod interpolated_constantize_app;
 mod built_predicate_send_app;
 #[path = "emit_and_run/built_predicate_send.rs"]
 mod built_predicate_send;
+#[path = "support/built_accessor_send_app.rs"]
+mod built_accessor_send_app;
+#[path = "emit_and_run/alias_method_targets.rs"]
+mod alias_method_targets;
+#[path = "emit_and_run/built_accessor_send.rs"]
+mod built_accessor_send;
 #[path = "emit_and_run/time_zone_default.rs"]
 mod time_zone_default;
+#[path = "emit_and_run/form_option_presence.rs"]
+mod form_option_presence;
 #[path = "emit_and_run/view_presence_url_encode.rs"]
 mod view_presence_url_encode;
 #[path = "emit_and_run/controller_translate.rs"]
@@ -435,8 +455,16 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
+#[path = "support/activerecord_import_app.rs"]
+mod activerecord_import_app;
+#[path = "emit_and_run/activerecord_import.rs"]
+mod activerecord_import;
 #[path = "emit_and_run/relation_parts.rs"]
 mod relation_parts;
+#[path = "support/optimistic_locking_app.rs"]
+mod optimistic_locking_app;
+#[path = "emit_and_run/optimistic_locking.rs"]
+mod optimistic_locking;
 #[path = "support/relation_fork.rs"]
 mod relation_fork_contract;
 #[path = "emit_and_run/relation_fork.rs"]
@@ -461,6 +489,8 @@ mod helper_translate;
 mod helper_escape;
 #[path = "emit_and_run/helper_escape_args.rs"]
 mod helper_escape_args;
+#[path = "emit_and_run/helper_name_on_ancestor.rs"]
+mod helper_name_on_ancestor;
 #[path = "emit_and_run/helper_memo_per_request.rs"]
 mod helper_memo_per_request;
 #[path = "emit_and_run/controller_view_assigns.rs"]
@@ -700,6 +730,8 @@ mod request_optional_port;
 mod request_port;
 #[path = "emit_and_run/action_dispatch_request_put.rs"]
 mod action_dispatch_request_put;
+#[path = "emit_and_run/action_dispatch_request_remote_ip.rs"]
+mod action_dispatch_request_remote_ip;
 #[path = "emit_and_run/action_mailer_smtp.rs"]
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
@@ -832,6 +864,8 @@ mod validates_options;
 mod validates_uniqueness;
 #[path = "emit_and_run/validates_inclusion_constants.rs"]
 mod validates_inclusion_constants;
+#[path = "emit_and_run/redefined_private_method.rs"]
+mod redefined_private_method;
 #[path = "emit_and_run/uniqueness_default_scoped.rs"]
 mod uniqueness_default_scoped;
 #[path = "emit_and_run/uniqueness_association_attribute.rs"]
@@ -886,8 +920,12 @@ mod respond_to_fold;
 mod attribute_api_boolean_cast;
 #[path = "emit_and_run/hash_fetch_one_arg.rs"]
 mod hash_fetch_one_arg;
+#[path = "emit_and_run/data_factory_qualified_constant.rs"]
+mod data_factory_qualified_constant;
 #[path = "emit_and_run/numericality_unknown_option.rs"]
 mod numericality_unknown_option;
+#[path = "emit_and_run/numericality_equal_to_other_than.rs"]
+mod numericality_equal_to_other_than;
 #[path = "emit_and_run/belongs_to_nil_writer.rs"]
 mod belongs_to_nil_writer;
 #[path = "emit_and_run/model_defined_guard.rs"]
@@ -900,6 +938,8 @@ mod validates_constant_splat;
 mod cross_class_constants;
 #[path = "emit_and_run/regex_literal_hash_guard.rs"]
 mod regex_literal_hash_guard;
+#[path = "emit_and_run/stdlib_values.rs"]
+mod stdlib_values;
 #[path = "emit_and_run/numericality_allow_nil_blank.rs"]
 mod numericality_allow_nil_blank;
 #[path = "emit_and_run/stdlib_email_regexp.rs"]
@@ -910,6 +950,12 @@ mod constant_arithmetic_bounds;
 mod validates_symbol_or_conditions;
 #[path = "emit_and_run/private_helper_escape.rs"]
 mod private_helper_escape;
+#[path = "emit_and_run/data_block_constants.rs"]
+mod data_block_constants;
+#[path = "support/bulk_write_row_selection_app.rs"]
+mod bulk_write_row_selection_app;
+#[path = "emit_and_run/bulk_write_row_selection.rs"]
+mod bulk_write_row_selection;
 #[path = "emit_and_run/has_many_delete_all.rs"]
 mod has_many_delete_all;
 #[path = "emit_and_run/has_many_build_through_local.rs"]
@@ -1721,7 +1767,8 @@ fn rails_public_path_joins() {
 ",
         )
         .run_ruby(
-            r#"raise "logo_path: #{Article.logo_path}" unless Article.logo_path == "public/images/logo.png"
+            r#"expected = File.join(Dir.pwd, "public/images/logo.png")
+raise "logo_path: #{Article.logo_path}" unless Article.logo_path == expected
 puts "public_path passed"
 "#,
         );
@@ -7245,8 +7292,8 @@ end
 class DecimalsControllerTest < ActionDispatch::IntegrationTest
   test "decimal arithmetic matches CRuby" do
     get "/decimal", params: { f: "2.5", i: "3", a: "0.1", b: "0.2", exps: "1.0e-5,1e20,-1.0e-10,1.2345678901234567e20,-1.2345678901234567e-20" }
-    assert_equal "0.75e1 0.5945e1 0.22e0 0.156e1 2 1 0.16e1 0.945e0 0.4665e1 1.555 true 0.3e0 0.1555e1 2 0.1555e1 " \
-      "0.1e-4,0.1e21,-0.1e-9,0.1234567890123456e21,-0.1234567890123456e-19", response.body
+    assert_equal "7.5 5.945 0.22 1.56 2 1 1.6 0.945 4.665 1.555 true 0.3 1.555 2 1.555 " \
+      "0.00001,100000000000000000000.0,-0.0000000001,123456789012345600000.0,-0.00000000000000000001234567890123456", response.body
   end
 end
 "#,
@@ -7333,7 +7380,7 @@ fn range_and_to_d_rewrites_reach_test_bodies() {
 class RewritesInTestsTest < ActiveSupport::TestCase
   test "range and decimal calls in a test body" do
     assert_equal [4], (1..3).filter_map { |i| i.even? ? i * 2 : nil }
-    assert_equal "0.25e1", 2.5.to_d.to_s
+    assert_equal "2.5", 2.5.to_d.to_s
   end
 end
 "#,
@@ -7386,6 +7433,7 @@ fn rails_exception_classes_answer_their_status() {
     when "not_saved" then raise ActiveRecord::RecordNotSaved.new("not saved", Article.new)
     when "invalid" then Article.new(title: "").save!
     when "token" then raise ActionController::InvalidAuthenticityToken
+    when "stale" then raise ActiveRecord::StaleObjectError.new(Article.new, "update")
     when "readonly"
       begin
         raise ActiveRecord::ReadOnlyRecord, "frozen"
@@ -7409,6 +7457,7 @@ end
   "/fail/not_saved" => 422,
   "/fail/invalid" => 422,
   "/fail/token" => 422,
+  "/fail/stale" => 409,
   "/fail/none" => 200,
   "/fail/readonly" => 200,
 }.each do |path, want|
@@ -7419,6 +7468,43 @@ _, body = call("/fail/readonly")
 raise "readonly body #{body.inspect}" unless body.include?("frozen")
 "##,
         )
+        .assert_passes();
+}
+
+/// The same mapping inside an integration test, whose request helper answers it itself (#1519).
+#[test]
+fn an_integration_test_answers_rails_rescue_responses() {
+    emit_and_run::real_blog()
+        .edit(
+            "config/routes.rb",
+            "  root \"articles#index\"\n",
+            "  root \"articles#index\"\n  get \"/fail/:kind\", to: \"failures#show\"\n",
+        )
+        .write(
+            "app/controllers/failures_controller.rb",
+            r#"class FailuresController < ApplicationController
+  def show
+    raise ActionController::InvalidAuthenticityToken if params[:kind] == "token"
+    raise ActiveRecord::StaleObjectError.new(Article.new, "update")
+  end
+end
+"#,
+        )
+        .write(
+            "test/controllers/failures_controller_test.rb",
+            r#"require "test_helper"
+
+class FailuresControllerTest < ActionDispatch::IntegrationTest
+  test "rescued" do
+    get "/fail/token"
+    assert_response 422
+    get "/fail/stale"
+    assert_response :conflict
+  end
+end
+"#,
+        )
+        .run_test("test/controllers/failures_controller_test.rb")
         .assert_passes();
 }
 
@@ -17108,6 +17194,18 @@ end
 mod pagy;
 #[path = "emit_and_run/pagy9.rs"]
 mod pagy9;
+#[path = "support/paperclip_app.rs"]
+mod paperclip_app;
+#[path = "emit_and_run/paperclip.rs"]
+mod paperclip;
+#[path = "support/aws_s3_app.rs"]
+mod aws_s3_app;
+#[path = "emit_and_run/aws_s3.rs"]
+mod aws_s3;
+#[path = "support/paperclip_store_app.rs"]
+mod paperclip_store_app;
+#[path = "emit_and_run/paperclip_store.rs"]
+mod paperclip_store;
 #[path = "support/preload_scope_order_app.rs"]
 mod preload_scope_order_app;
 #[path = "emit_and_run/preload_scope_order.rs"]
@@ -17116,8 +17214,16 @@ mod preload_scope_order;
 mod yield_partial_render;
 #[path = "emit_and_run/string_bytes.rs"]
 mod string_bytes;
+#[path = "support/helper_escaping_app.rs"]
+mod helper_escaping_app;
+#[path = "emit_and_run/helper_escaping.rs"]
+mod helper_escaping;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
 mod class_body_unknown_call;
+#[path = "support/to_json_escapes_app.rs"]
+mod to_json_escapes_app;
+#[path = "emit_and_run/to_json_escapes.rs"]
+mod to_json_escapes;
 #[path = "emit_and_run/string_to_d.rs"]
 mod string_to_d;
 #[path = "emit_and_run/current_delegate_method.rs"]
@@ -21703,6 +21809,22 @@ mod class_macros;
 mod class_macro_locals;
 #[path = "emit_and_run/accessor_override.rs"]
 mod accessor_override;
+#[path = "emit_and_run/counter_cache_updates.rs"]
+mod counter_cache_updates;
+#[path = "emit_and_run/own_presence_method.rs"]
+mod own_presence_method;
+#[path = "emit_and_run/global_id_objects.rs"]
+mod global_id_objects;
+#[path = "emit_and_run/global_id_only.rs"]
+mod global_id_only;
+#[path = "emit_and_run/preloader_scope.rs"]
+mod preloader_scope;
+#[path = "emit_and_run/where_associated.rs"]
+mod where_associated;
+#[path = "emit_and_run/turbo_frame_record_options.rs"]
+mod turbo_frame_record_options;
+#[path = "emit_and_run/broadcast_render_streamables.rs"]
+mod broadcast_render_streamables;
 #[path = "emit_and_run/reset_counters.rs"]
 mod reset_counters;
 #[path = "emit_and_run/console_only_definitions.rs"]
@@ -21884,6 +22006,8 @@ mod stub_facade_source_gem;
 mod helper_render_partial;
 #[path = "emit_and_run/interpolated_partial.rs"]
 mod interpolated_partial;
+#[path = "emit_and_run/deep_hash_transforms.rs"]
+mod deep_hash_transforms;
 #[path = "emit_and_run/indifferent_ivar.rs"]
 mod indifferent_ivar;
 #[path = "emit_and_run/library_class_state.rs"]
@@ -23148,6 +23272,20 @@ mod controller_append_callbacks;
 mod routing_method_boot_state;
 #[path = "emit_and_run/boot_base_mixins.rs"]
 mod boot_base_mixins;
+#[path = "support/duration_calendar_app.rs"]
+mod duration_calendar_app;
+#[path = "emit_and_run/duration_value.rs"]
+mod duration_value;
+#[path = "emit_and_run/duration_calendar.rs"]
+mod duration_calendar;
+#[path = "support/core_ext_calendar_app.rs"]
+mod core_ext_calendar_app;
+#[path = "emit_and_run/core_ext_calendar.rs"]
+mod core_ext_calendar;
+#[path = "support/core_ext_calls_app.rs"]
+mod core_ext_calls_app;
+#[path = "emit_and_run/core_ext_calls.rs"]
+mod core_ext_calls;
 #[path = "emit_and_run/array_grep_extract_options.rs"]
 mod array_grep_extract_options;
 #[path = "emit_and_run/load_time_string_definer.rs"]
@@ -23172,6 +23310,8 @@ mod serializable_resource_as_json;
 mod belongs_to_target;
 #[path = "emit_and_run/has_one_writer.rs"]
 mod has_one_writer;
+#[path = "emit_and_run/has_one_attribute.rs"]
+mod has_one_attribute;
 #[path = "emit_and_run/has_one_validate.rs"]
 mod has_one_validate;
 #[path = "emit_and_run/has_many_target.rs"]
@@ -23318,6 +23458,10 @@ mod errors_delete_type;
 
 #[path = "emit_and_run/errors_copy.rs"]
 mod errors_copy;
+#[path = "support/errors_message_app.rs"]
+mod errors_message_app;
+#[path = "emit_and_run/errors_message.rs"]
+mod errors_message;
 
 #[path = "emit_and_run/errors_computed_field.rs"]
 mod errors_computed_field;
@@ -23720,6 +23864,8 @@ mod unreachable_partials;
 mod mixed_in_constants;
 #[path = "emit_and_run/struct_predicate_members.rs"]
 mod struct_predicate_members;
+#[path = "emit_and_run/data_superclass.rs"]
+mod data_superclass;
 #[path = "emit_and_run/data_class_shapes.rs"]
 mod data_class_shapes;
 #[path = "emit_and_run/params_compact_blank.rs"]
@@ -23738,6 +23884,10 @@ mod yjit_boot;
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]
 mod empty_base_list_override;
+#[path = "emit_and_run/record_instance_methods.rs"]
+mod record_instance_methods;
+#[path = "emit_and_run/subclass_redeclared_association.rs"]
+mod subclass_redeclared_association;
 #[path = "emit_and_run/relation_argument.rs"]
 mod relation_argument;
 #[path = "emit_and_run/relation_beside_a_join.rs"]
@@ -24036,6 +24186,10 @@ mod route_files_contract;
 mod route_files;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
+#[path = "emit_and_run/marked_for_destruction.rs"]
+mod marked_for_destruction;
+#[path = "emit_and_run/module_self_signature.rs"]
+mod module_self_signature;
 #[path = "emit_and_run/nested_record_form.rs"]
 mod nested_record_form;
 #[path = "support/erb_util_json_escape.rs"]
@@ -24287,6 +24441,8 @@ gem_reader!(a_gems_shipped_sig_does_not_vouch_for_an_app_reopening, memoized_rea
 /// the framework's beside it.
 gem_reader!(a_relative_name_the_app_shadows_is_not_the_view_context, memoized_reader::RELATIVE_SHADOWED);
 gem_reader!(a_rooted_name_is_the_view_context_beside_a_shadow, memoized_reader::ROOTED_BESIDE_SHADOW);
+#[path = "emit_and_run/handed_values.rs"]
+mod handed_values;
 /// `class ::GemPresenter::Base` is that class, whatever module it is written in.
 gem_reader!(an_absolute_owner_is_declared_from_inside_another_module, memoized_reader::ABSOLUTE_OWNER);
 

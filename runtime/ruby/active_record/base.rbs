@@ -112,6 +112,7 @@ module ActiveRecord
 
   class Base
     def self.sanitize_sql_like: (String value, ?String escape_character) -> String
+    def self.suppressing_turbo_broadcasts?: () -> bool
     def self.like_escapes_doubled: (String value, String escape_character) -> String
     def self.like_wildcards_marked: (String source, String escape_character) -> String
     def self.like_replacement: (String source, Integer index, String escape_character) -> String
@@ -173,6 +174,7 @@ module ActiveRecord
     def self._association_macros: () -> Array[Symbol]
     def self._association_foreign_keys: () -> Array[String]
     def self._association_polymorphic: () -> Array[bool]
+    def self._association_counter_caches: () -> Array[String]
     def self._association_class_names: () -> Array[String]
     def self._association_direct_joinable: () -> Array[bool]
     def self.reflect_on_association: (Symbol | String name) -> ActiveRecord::Reflection::AssociationReflection?
@@ -200,6 +202,7 @@ module ActiveRecord
     # synthesizes per-model overrides, this default is a no-op.
     def self.preload_associations: (Array[untyped] _records, Array[untyped] _specs) -> void
     def self._eager_load_joins: (Array[untyped] _specs, String _conditions, String _joined) -> Array[String]
+    def self._join_tail: (Symbol _assoc) -> String?
 
     # Subclass-overridden instance API. `attributes` returns the
     # column hash for adapter writes; `assign_from_row` populates
@@ -233,7 +236,7 @@ module ActiveRecord
     def attribute_will_change!: (Symbol | String name) -> nil
     def clear_attribute_change: (String name) -> nil
     def restore_attribute!: (String name) -> nil
-    def restore_attributes: () -> Array[String]
+    def restore_attributes: (?Array[String | Symbol]? attributes) -> Array[String | Symbol]
     def id_previously_changed?: () -> bool
     def previously_new_record?: () -> bool
 
@@ -388,6 +391,7 @@ module ActiveRecord
     def stamps_timestamps?: () -> bool
 
     def valid?: () -> bool
+    def invalid?: () -> bool
     def validate!: () -> bool
 
     # Equality protocol intentionally not defined here — see comment

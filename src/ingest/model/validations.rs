@@ -341,6 +341,8 @@ pub(super) fn parse_validates_call(
             lt: None,
             gte: None,
             lte: None,
+            eq: None,
+            other_than: None,
             allow_nil: None,
             allow_blank: None,
             in_range: None,
@@ -992,6 +994,8 @@ fn parse_of_options<'a>(
     let mut lt: Option<f64> = None;
     let mut gte: Option<f64> = None;
     let mut lte: Option<f64> = None;
+    let mut eq: Option<f64> = None;
+    let mut other_than: Option<f64> = None;
     let mut inclusion: Option<InclusionSpec> = None;
     let mut with_pattern: Option<(String, String)> = None;
     let mut without_pattern: Option<(String, String)> = None;
@@ -1063,9 +1067,19 @@ fn parse_of_options<'a>(
                     None => gaps.push("numericality: less_than_or_equal_to".to_string()),
                 }
             }
-            "equal_to" | "other_than" if matches!(kind, ValidatesKind::Numericality) => {
+            "equal_to" if matches!(kind, ValidatesKind::Numericality) => {
                 saw_rule_key = true;
-                gaps.push(format!("numericality: {key}"));
+                match bound_value(&value, class_consts) {
+                    Some(n) => eq = Some(n),
+                    None => gaps.push("numericality: equal_to".to_string()),
+                }
+            }
+            "other_than" if matches!(kind, ValidatesKind::Numericality) => {
+                saw_rule_key = true;
+                match bound_value(&value, class_consts) {
+                    Some(n) => other_than = Some(n),
+                    None => gaps.push("numericality: other_than".to_string()),
+                }
             }
             "in" | "within" if matches!(kind, ValidatesKind::Inclusion | ValidatesKind::Exclusion) => {
                 saw_rule_key = true;
@@ -1110,6 +1124,8 @@ fn parse_of_options<'a>(
             lt,
             gte,
             lte,
+            eq,
+            other_than,
             allow_nil: None,
             allow_blank: None,
             in_range: None,
@@ -1405,6 +1421,8 @@ fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassC
             lt: None,
             gte: None,
             lte: None,
+            eq: None,
+            other_than: None,
             allow_nil: None,
             allow_blank: None,
             in_range: None,
@@ -1421,6 +1439,8 @@ fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassC
     let mut lt = None;
     let mut gte = None;
     let mut lte = None;
+    let mut eq = None;
+    let mut other_than = None;
     let mut allow_nil = None;
     let mut allow_blank = None;
     let mut in_range = None;
@@ -1430,6 +1450,8 @@ fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassC
         lt: None,
         gte: None,
         lte: None,
+        eq: None,
+        other_than: None,
         allow_nil: None,
         allow_blank: None,
         in_range: None,
@@ -1471,7 +1493,14 @@ fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassC
                 Some(range) => in_range = Some(range),
                 None => gaps.push("numericality: in".to_string()),
             },
-            "equal_to" | "other_than" => gaps.push(format!("numericality: {key}")),
+            "equal_to" => match bound_value(&child, class_consts) {
+                Some(n) => eq = Some(n),
+                None => gaps.push("numericality: equal_to".to_string()),
+            },
+            "other_than" => match bound_value(&child, class_consts) {
+                Some(n) => other_than = Some(n),
+                None => gaps.push("numericality: other_than".to_string()),
+            },
             "on" => match context_guard(&child) {
                 Some(guard) => built.on_guard = Some(guard),
                 None => gaps.push("on".to_string()),
@@ -1502,6 +1531,8 @@ fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassC
         lt,
         gte,
         lte,
+        eq,
+        other_than,
         allow_nil,
         allow_blank,
         in_range,
@@ -1847,12 +1878,13 @@ fn resolve_format_regex(
 /// unescaped `/…\/…/` source equals Ruby's `Regexp#source`, `\#`
 /// included). Any other constant stays the gap; a method that builds a
 /// regex is [`stdlib_regexp_call`]'s.
+/// `URI::MailTo::EMAIL_REGEXP.source` on Ruby 4.0, shared between validation
+/// format folding and the post-analyze lowering for general constant reads.
+pub(crate) const URI_MAILTO_EMAIL_REGEXP_SOURCE: &str = r"\A[a-zA-Z0-9.!\#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\z";
+
 fn stdlib_regexp_constant(node: &Node<'_>, class_consts: &super::ClassConsts) -> Option<(String, String)> {
     let (source, flags) = match stdlib_path(node, class_consts)?.as_str() {
-        "URI::MailTo::EMAIL_REGEXP" => (
-            r"\A[a-zA-Z0-9.!\#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\z",
-            "",
-        ),
+        "URI::MailTo::EMAIL_REGEXP" => (URI_MAILTO_EMAIL_REGEXP_SOURCE, ""),
         _ => return None,
     };
     Some((source.to_string(), flags.to_string()))
@@ -2101,6 +2133,11 @@ fn inclusion_values(node: &Node<'_>, class_consts: &super::ClassConsts) -> Optio
     }
     if node.as_array_node().is_some() {
         return class_consts.list(node).map(InclusionSpec::List);
+    }
+    // Integer endpoints that fold (`1..MAX_POSITION`, `(LIMIT - 2)..LIMIT`),
+    // as numericality's `in:` reads them; a Float literal end falls through.
+    if let Some(range) = class_consts.range(node) {
+        return Some(InclusionSpec::Range(range));
     }
     let range = node.as_range_node()?;
     let left = number_value(&range.left()?)?;

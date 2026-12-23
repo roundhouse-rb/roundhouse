@@ -232,6 +232,15 @@ pub struct App {
     /// What `config/sitemap.rb` asks of sitemap_generator that the compiled config does not carry (`ingest::sitemap_config`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sitemap_gaps: Vec<crate::diagnostic::Diagnostic>,
+    /// Each `has_attached_file` whose reader `ingest::paperclip` wrote, as the error that says what it does not do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paperclip_attachments: Vec<crate::diagnostic::Diagnostic>,
+    /// Some attachment's files are stored by the emitted app (`runtime/gems/paperclip/storing.rb`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paperclip_stores: bool,
+    /// Each such model's declarations and what was written for them, for a target that leaves them to a person (Roda).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paperclip_sources: Vec<(crate::ident::ClassId, Vec<crate::ingest::paperclip::Replaced>)>,
     /// `RouteHelpers` methods a gem's load generates from its route tables (Devise's `new_session_path(resource_or_scope)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generated_route_helpers: Vec<crate::dialect::MethodDef>,
@@ -1384,11 +1393,95 @@ impl App {
 
     pub(crate) fn model_param_key(&self, name: &str) -> String {
         let name = name.trim_start_matches("::");
+        if let Some(explicit) = self.explicit_model_name(name) {
+            return crate::naming::model_param_key(explicit);
+        }
         let relative = self.isolated_namespaces.iter()
             .filter_map(|namespace| name.strip_prefix(namespace.as_str()).and_then(|tail| tail.strip_prefix("::")))
             .min_by_key(|tail| tail.len()).unwrap_or(name);
         crate::naming::model_param_key(relative)
     }
+
+    /// `def self.model_name; ActiveModel::Name.new(self, nil, "Loop"); end`
+    /// on a model or form/library class: Rails derives the param key from the
+    /// explicit name literal (`"Loop"` -> `"loop"`) rather than the class name.
+    fn explicit_model_name(&self, name: &str) -> Option<&str> {
+        for model in &self.models {
+            if model.name.0.as_str() == name {
+                if let Some(lit) = explicit_model_name_of_methods(model.methods()) {
+                    return Some(lit);
+                }
+            }
+        }
+        for lc in &self.library_classes {
+            if lc.name.0.as_str() == name {
+                if let Some(lit) = explicit_model_name_of_methods(lc.methods.iter()) {
+                    return Some(lit);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Extract the literal model name from a `def self.model_name; ActiveModel::Name.new(...); end`
+/// method on a model or form/library class. Recognizes both the pre-lowering 3-arg Rails form
+/// `ActiveModel::Name.new(self, nil, "Loop")` and the post-`lower_active_model_name` 6-arg form
+/// `ActiveModel::Name.new("Loop", ...)`.
+pub(crate) fn explicit_model_name_of_methods<'a>(
+    methods: impl Iterator<Item = &'a crate::dialect::MethodDef>,
+) -> Option<&'a str> {
+    use crate::dialect::MethodReceiver;
+    use crate::expr::{Expr, ExprNode, Literal};
+
+    fn extract_literal_name(expr: &Expr) -> Option<&str> {
+        match &*expr.node {
+            ExprNode::Seq { exprs } => exprs.last().and_then(extract_literal_name),
+            ExprNode::Return { value } => extract_literal_name(value),
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "new" =>
+            {
+                let ExprNode::Const { path } = &*r.node else { return None };
+                let segs: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+                if segs != ["ActiveModel", "Name"] {
+                    return None;
+                }
+                match args.as_slice() {
+                    [klass, ns, name]
+                        if matches!(&*klass.node, ExprNode::SelfRef)
+                            && matches!(&*ns.node, ExprNode::Lit { value: Literal::Nil }) =>
+                    {
+                        match &*name.node {
+                            ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() => {
+                                Some(value.as_str())
+                            }
+                            _ => None,
+                        }
+                    }
+                    [name, _, _, _, _, _] => match &*name.node {
+                        ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() => {
+                            Some(value.as_str())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    for m in methods {
+        if m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name" {
+            if let Some(lit) = extract_literal_name(&m.body) {
+                return Some(lit);
+            }
+        }
+    }
+    None
+}
+
+impl App {
 
     /// Module → the one non-module class that includes it, directly or
     /// through another module; absent when none or several do. A
@@ -1623,6 +1716,9 @@ impl App {
             current_attribute_refusals: Vec::new(),
             gem_route_gaps: Vec::new(),
             sitemap_gaps: Vec::new(),
+            paperclip_attachments: Vec::new(),
+            paperclip_stores: false,
+            paperclip_sources: Vec::new(),
             generated_route_helpers: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),

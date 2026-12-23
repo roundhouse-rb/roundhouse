@@ -62,11 +62,11 @@ fn uncertain_time_operands_only_use_helpers_on_ruby_family_targets() {
             BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel
         ) {
             assert!(
-                ruby.contains("Time.utc(2026, 1, 2) - ActiveSupport::Duration.time_operand(value)"),
+                ruby.contains("ActiveSupport::Duration.time_minus(Time.utc(2026, 1, 2), value)"),
                 "{target:?}: {ruby}"
             );
             assert!(
-                ruby.contains("Time.utc(2026, 1, 2) + ActiveSupport::Duration.time_operand(value)"),
+                ruby.contains("ActiveSupport::Duration.time_plus(Time.utc(2026, 1, 2), value)"),
                 "{target:?}: {ruby}"
             );
         } else {
@@ -78,7 +78,7 @@ fn uncertain_time_operands_only_use_helpers_on_ruby_family_targets() {
                 ruby.contains("Time.utc(2026, 1, 2) + value"),
                 "{target:?}: {ruby}"
             );
-            assert!(!ruby.contains("time_operand"), "{target:?}: {ruby}");
+            assert!(!ruby.contains("time_plus") && !ruby.contains("time_minus"), "{target:?}: {ruby}");
         }
     }
     let (emitted, errors) = emit_and_run::empty_app()
@@ -91,7 +91,7 @@ fn uncertain_time_operands_only_use_helpers_on_ruby_family_targets() {
         crystal.contains("Time.utc(2026_i64, 1_i64, 2_i64) - value"),
         "{crystal}"
     );
-    assert!(!crystal.contains("time_operand"), "{crystal}");
+    assert!(!crystal.contains("time_plus") && !crystal.contains("time_minus"), "{crystal}");
 }
 
 #[test]
@@ -100,22 +100,22 @@ fn duration_locals_and_aliases_use_runtime_time_operands() {
     assert!(errors.is_empty(), "{errors:#?}");
     let ruby = std::fs::read_to_string(emitted.join("app/models/local_duration_clock.rb")).unwrap();
     assert!(
-        ruby.contains("at + ActiveSupport::Duration.time_operand(delay)"),
+        ruby.contains("ActiveSupport::Duration.time_plus(at, delay)"),
         "{ruby}"
     );
     assert!(
-        ruby.contains("at - ActiveSupport::Duration.time_operand(copy)"),
+        ruby.contains("ActiveSupport::Duration.time_minus(at, copy)"),
         "{ruby}"
     );
     assert!(ruby.contains("delay.to_i == 7200"), "{ruby}");
     assert_eq!(
-        ruby.matches("at + ActiveSupport::Duration.time_operand(delay)")
+        ruby.matches("ActiveSupport::Duration.time_plus(at, delay)")
             .count(),
         5,
         "{ruby}"
     );
     assert_eq!(
-        ruby.matches("at - ActiveSupport::Duration.time_operand(copy)")
+        ruby.matches("ActiveSupport::Duration.time_minus(at, copy)")
             .count(),
         2,
         "{ruby}"
@@ -229,16 +229,16 @@ end
     let ruby = std::fs::read_to_string(emitted.join("app/models/duration_controls.rb")).unwrap();
     assert!(!ruby.contains("delay.to_i"), "{ruby}");
     assert!(
-        ruby.contains("at + ActiveSupport::Duration.time_operand(delay)"),
+        ruby.contains("ActiveSupport::Duration.time_plus(at, delay)"),
         "{ruby}"
     );
     assert!(
-        ruby.contains("at - ActiveSupport::Duration.time_operand(delay)"),
+        ruby.contains("ActiveSupport::Duration.time_minus(at, delay)"),
         "{ruby}"
     );
     assert!(ruby.contains("CustomClock.new + delay"), "{ruby}");
     assert!(ruby.contains("at + 7"), "{ruby}");
-    assert!(!ruby.contains("time_operand(7)"), "{ruby}");
+    assert!(!ruby.contains("time_plus(at, 7)") && !ruby.contains("time_minus(at, 7)"), "{ruby}");
     emit_and_run::empty_app()
         .write("app/models/duration_controls.rb", controls)
         .run_ruby(

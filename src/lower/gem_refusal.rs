@@ -208,7 +208,7 @@ fn resolves_in_scope(owner: &str, name: &str, known: &crate::det::HashSet<String
     false
 }
 
-fn report_decl(span: Span, target: &str, refusal: &Refusal<'_>, name: &str) {
+pub(crate) fn report_decl(span: Span, target: &str, refusal: &Refusal<'_>, name: &str) {
     crate::emit::diagnostics::report_unsupported(
         span,
         target,

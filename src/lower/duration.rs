@@ -45,7 +45,8 @@
 //! byte-parity while the AOT tree stops raising:
 //!
 //! - `after?` / `before?` → `>` / `<` (AS's readable comparators).
-//! - `<t> - <dur>` / `+` → the Duration's numeric `.value`.
+//! - `<t> - <dur>` / `+` → `Duration.before_time(t, dur)` / `after_time`,
+//!   which move by the calendar; the numeric `.value` on a strict target.
 //! - `<time> <op> <bare dur>` → the ajd-vs-seconds arithmetic Rails
 //!   reaches through `Time#<=>` → `to_datetime <=> other` →
 //!   `Duration#coerce`. That comparison EVALUATES under Rails rather
@@ -404,6 +405,23 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
             .as_ref()
             .and_then(|r| r.ty.as_ref())
             .is_some_and(is_definitely_time_ty);
+        if time_operands {
+            // Not `.value`: a month is no fixed number of seconds.
+            let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *expr.node else { unreachable!() };
+            let plus = method.as_str() == "+";
+            let helper = match (recv_is_definitely_time, plus) {
+                (true, true) => "after_time",
+                (true, false) => "before_time",
+                (false, true) => "add",
+                (false, false) => "sub",
+            };
+            let operands = vec![take(recv), take(&mut args[0])];
+            *expr.node = duration_call(expr.span, helper, operands);
+            if recv_is_definitely_time {
+                expr.ty = Some(Ty::Time);
+            }
+            return;
+        }
         let dur = take(&mut args[0]);
         let span = dur.span;
         args[0] = Expr::new(
@@ -491,30 +509,10 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
     }
     let recv_is_time_only = recv.ty.as_ref().is_some_and(is_time_only_ty);
     let operand = take(&mut args[0]);
-    let span = operand.span;
-    let mut duration = Expr::new(
-        span,
-        ExprNode::Const {
-            path: vec![Symbol::from("ActiveSupport"), Symbol::from("Duration")],
-        },
-    );
-    duration.ty = Some(Ty::Class {
-        id: ClassId(Symbol::from("ActiveSupport::Duration")),
-        args: vec![].into(),
-    });
-    let mut wrapped_operand = Expr::new(
-        span,
-        ExprNode::Send {
-            recv: Some(duration),
-            method: Symbol::from("time_operand"),
-            args: vec![operand.clone()],
-            block: None,
-            parenthesized: true,
-        },
-    );
-    wrapped_operand.ty = Some(Ty::Untyped);
+    let helper = if method.as_str() == "+" { "time_plus" } else { "time_minus" };
     if recv_is_time_only {
-        args[0] = wrapped_operand;
+        let receiver = take(recv);
+        *expr.node = duration_call(expr.span, helper, vec![receiver, operand]);
         return;
     }
 
@@ -557,16 +555,7 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
         },
     );
     cond.ty = Some(Ty::Bool);
-    let mut then_branch = Expr::new(
-        expr_span,
-        ExprNode::Send {
-            recv: Some(recv_ref.clone()),
-            method: op.clone(),
-            args: vec![wrapped_operand],
-            block: None,
-            parenthesized: false,
-        },
-    );
+    let mut then_branch = Expr::new(expr_span, duration_call(expr_span, helper, vec![recv_ref.clone(), operand.clone()]));
     then_branch.ty = expr_ty.clone();
     let mut else_branch = Expr::new(
         expr_span,
@@ -581,6 +570,14 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
     else_branch.ty = expr_ty.clone();
     *expr = Expr::new(expr_span, ExprNode::If { cond, then_branch, else_branch });
     expr.ty = expr_ty;
+}
+
+/// `ActiveSupport::Duration.<method>(args)`.
+fn duration_call(span: crate::span::Span, method: &str, args: Vec<Expr>) -> ExprNode {
+    let path = vec![Symbol::from("ActiveSupport"), Symbol::from("Duration")];
+    let mut duration = Expr::new(span, ExprNode::Const { path });
+    duration.ty = Some(Ty::Class { id: ClassId(Symbol::from("ActiveSupport::Duration")), args: vec![].into() });
+    ExprNode::Send { recv: Some(duration), method: Symbol::from(method), args, block: None, parenthesized: true }
 }
 
 fn is_typed_duration(expr: &Expr) -> bool {

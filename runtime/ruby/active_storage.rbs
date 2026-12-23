@@ -176,6 +176,14 @@ module ActiveStorage
     end
   end
 
+  class Analyzer
+    def self.accept?: (untyped blob) -> bool
+
+    class NullAnalyzer < ActiveStorage::Analyzer
+      def self.accept?: (untyped blob) -> bool
+    end
+  end
+
   class Previewer
     def self.poster: (String path) -> String
 
@@ -267,6 +275,7 @@ module ActiveStorage
     def variations: () -> Array[ActiveStorage::Variation]
     def record_id: () -> Integer?
     def take_staged: () -> ActiveStorage::Blob?
+    def stage_blob: (ActiveStorage::Blob blob) -> nil
     def take_replaced: () -> bool
     def load_row: () -> nil
     def _preload_row: (Integer attachment_id, ActiveStorage::Blob? blob) -> nil

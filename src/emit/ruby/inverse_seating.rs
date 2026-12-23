@@ -40,13 +40,21 @@ pub(crate) fn apply(lcs: &mut [LibraryClass], app: &App) {
             let seat = seat_method(&inv.inverse);
             if !own(&inv.name) {
                 if let Some(reader) = instance_method(lc, &inv.name) {
-                    seat_tail(&mut reader.body, &seat, inv.arity);
+                    seat_tail(&mut reader.body, &seat, inv.arity, &inv.name);
                 }
             }
             let preload = Symbol::from(format!("_preload_{}", inv.name.as_str()));
             if !own(&preload) {
                 if let Some(setter) = instance_method(lc, &preload) {
                     seat_param(setter, &seat, inv.arity);
+                }
+            }
+            if matches!(inv.arity, Arity::One) {
+                let writer = Symbol::from(format!("{}=", inv.name.as_str()));
+                if !own(&writer) {
+                    if let Some(setter) = instance_method(lc, &writer) {
+                        seat_writer(setter, &seat);
+                    }
                 }
             }
         }
@@ -127,7 +135,17 @@ fn inverses(app: &App) -> Vec<Inverse> {
                     Arity::One,
                 ),
                 Association::BelongsTo { target, foreign_key, .. } => {
-                    (target, foreign_key, belongs_to_inverse(&app.models, model, assoc), Arity::One)
+                    let inv = explicit_inverse(&app.models, model, assoc)
+                        .filter(|inv_name| {
+                            app.models.iter().find(|tm| &tm.name == target).is_some_and(|tm| {
+                                tm.associations()
+                                    .filter(|a| a.name() == inv_name)
+                                    .last()
+                                    .is_some_and(|a| matches!(a, Association::HasOne { .. }))
+                            })
+                        })
+                        .or_else(|| belongs_to_inverse(&app.models, model, assoc));
+                    (target, foreign_key, inv, Arity::One)
                 }
                 Association::HasAndBelongsToMany { .. } => continue,
             };
@@ -186,10 +204,18 @@ fn push_parsed(lc: &mut LibraryClass, src: &str) {
 }
 
 /// The statement seating `self` on `value` (a list or one record or nil).
-fn seat_stmt(value: Expr, seat: &Symbol, arity: Arity) -> Expr {
-    let src = match arity {
-        Arity::Many => format!("def __seat(v)\n  v.each {{ |r| r.{seat}(self) }}\nend\n"),
-        Arity::One => format!("def __seat(v)\n  v.{seat}(self) unless v.nil?\nend\n"),
+/// When a has_many reader hands back a lazy `ActiveRecord::Relation`
+/// (from `_association_proxy`), attach the inverse via `_inversed_from`
+/// rather than enumerating with `.each` — enumerating eagerly would load
+/// and cache the entire association even on `.exists?` / `.where(...)` /
+/// `.count`, causing both extra queries and stale caches.
+fn seat_stmt(value: Expr, seat: &Symbol, arity: Arity, assoc_name: Option<&Symbol>) -> Expr {
+    let src = match (arity, assoc_name) {
+        (Arity::Many, Some(assoc)) => format!(
+            "def __seat(v)\n  if v.is_a?(ActiveRecord::Relation)\n    v._inversed_from(self, :{assoc})\n  else\n    v.each {{ |r| r.{seat}(self) }}\n  end\nend\n"
+        ),
+        (Arity::Many, None) => format!("def __seat(v)\n  v.each {{ |r| r.{seat}(self) }}\nend\n"),
+        (Arity::One, _) => format!("def __seat(v)\n  v.{seat}(self) unless v.nil?\nend\n"),
     };
     let mut body = crate::runtime_src::parse_methods(&src).expect("seat statement parses").remove(0).body;
     replace_var(&mut body, "v", &value);
@@ -208,10 +234,10 @@ fn replace_var(expr: &mut Expr, name: &str, with: &Expr) {
 /// the last statement of nested sequences, so every path that reaches the
 /// end of the reader seats what it answers. An early `return` (the cache
 /// guard, an unsaved owner) answers records that are already seated.
-fn seat_tail(body: &mut Expr, seat: &Symbol, arity: Arity) {
+fn seat_tail(body: &mut Expr, seat: &Symbol, arity: Arity, assoc_name: &Symbol) {
     if let ExprNode::Seq { exprs } = &mut *body.node {
         if let Some(last) = exprs.last_mut() {
-            seat_tail(last, seat, arity);
+            seat_tail(last, seat, arity, assoc_name);
         }
         return;
     }
@@ -224,7 +250,7 @@ fn seat_tail(body: &mut Expr, seat: &Symbol, arity: Arity) {
         ExprNode::Seq {
             exprs: vec![
                 Expr::new(span, ExprNode::Assign { target: LValue::Var { id: VarId(0), name: var }, value }),
-                seat_stmt(read.clone(), seat, arity),
+                seat_stmt(read.clone(), seat, arity, Some(assoc_name)),
                 read,
             ],
         },
@@ -235,7 +261,7 @@ fn seat_tail(body: &mut Expr, seat: &Symbol, arity: Arity) {
 fn seat_param(setter: &mut MethodDef, seat: &Symbol, arity: Arity) {
     let Some(param) = setter.params.first() else { return };
     let read = Expr::new(setter.body.span, ExprNode::Var { id: VarId(0), name: param.name.clone() });
-    let stmt = seat_stmt(read, seat, arity);
+    let stmt = seat_stmt(read, seat, arity, None);
     let span = setter.body.span;
     let old = std::mem::replace(&mut setter.body, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
     let mut exprs = match *old.node {
@@ -249,5 +275,25 @@ fn seat_param(setter: &mut MethodDef, seat: &Symbol, arity: Arity) {
     }
     exprs.push(stmt);
     exprs.push(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }));
+    setter.body = Expr::new(span, ExprNode::Seq { exprs });
+}
+
+/// `def <name>=(value) … end` for a singular association (`belongs_to` with a
+/// `has_one` inverse, or `has_one` with a `belongs_to` inverse) seats `self`
+/// on `value` when assigned, matching Rails' `SingularAssociation#replace`.
+fn seat_writer(setter: &mut MethodDef, seat: &Symbol) {
+    let Some(param) = setter.params.first() else { return };
+    let read = Expr::new(setter.body.span, ExprNode::Var { id: VarId(0), name: param.name.clone() });
+    let src = format!("def __seat(v)\n  v.{seat}(self) if !v.nil? && v.respond_to?(:{seat})\nend\n");
+    let mut stmt = crate::runtime_src::parse_methods(&src).expect("seat writer parses").remove(0).body;
+    replace_var(&mut stmt, "v", &read);
+    let span = setter.body.span;
+    let old = std::mem::replace(&mut setter.body, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+    let mut exprs = match *old.node {
+        ExprNode::Seq { exprs } => exprs,
+        _ => vec![old],
+    };
+    exprs.push(stmt);
+    exprs.push(read);
     setter.body = Expr::new(span, ExprNode::Seq { exprs });
 }

@@ -37,8 +37,8 @@ fn active_record_duration_constants_are_unwrapped_for_time_arithmetic() {
     let (emitted, errors) = app().emit(BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
     let ruby = std::fs::read_to_string(emitted.join("app/models/retry_clock.rb")).unwrap();
-    assert!(ruby.contains("STALE_LEASE.value"), "{ruby}");
-    assert!(ruby.contains("SHIFT.value"), "{ruby}");
+    assert!(ruby.contains("before_time(now, RetryClock::STALE_LEASE)"), "{ruby}");
+    assert!(ruby.contains("after_time(now, RetryClock::SHIFT)"), "{ruby}");
 }
 
 #[test]

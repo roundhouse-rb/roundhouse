@@ -101,6 +101,7 @@ pub fn ingest_sequel_model(
         class_attr_defaults: indexmap::IndexMap::new(),
         lexical_shadows: Vec::new(),
         shares_attributes_with_clones: false,
+        imported_by_gem: false,
         commit_callbacks_reversed: false,
         singleton_coders: Vec::new(),
         sti_subclass_names: Vec::new(),
@@ -299,6 +300,7 @@ fn parse_sequel_association(
             // Sequel has no `touch:` on the association; its equivalent
             // is the `touch` plugin, declared on the model.
             touch: None,
+            counter_cache: None,
             foreign_type: None,
             primary_key: None,
             scope: None,

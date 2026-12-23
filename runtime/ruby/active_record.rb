@@ -10,6 +10,7 @@ require_relative "active_record/base"
 # (`connection`/`transaction`); loading it first would define an empty
 # Base the real one then clobbers.
 require_relative "active_record/connection"
+require_relative "active_record/locking"
 # Rails' db:migrate / db:prepare (Migrations.all, Schema.statements).
 require_relative "active_record/migrator"
 # Signed ids (`record.signed_id` / `Model.find_signed`) — like

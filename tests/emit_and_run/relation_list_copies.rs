@@ -108,3 +108,53 @@ fn a_spawned_relation_copies_only_the_lists_it_writes() {
         .run_ruby(SCRIPT)
         .assert_passes();
 }
+
+const NEW: &str = r##"
+LISTS = %i[@wheres @where_cols @where_null @joins @orders @groups @havings @ctes @includes @references @annotations @hash_columns].freeze
+lists = ->(rel) { LISTS.map { |iv| rel.instance_variable_get(iv) } }
+fresh = -> { ActiveRecord::Relation.new(Article) }
+arrays = lambda do |&blk|
+  blk.call
+  GC.start
+  GC.disable
+  before = ObjectSpace.count_objects[:T_ARRAY]
+  100.times { blk.call }
+  (ObjectSpace.count_objects[:T_ARRAY] - before) / 100.0
+ensure
+  GC.enable
+end
+# The one left is the model's answer to its STI names.
+made = arrays.() { fresh.() } - arrays.() { Article._sti_type_names }
+raise "FAILED: a new relation makes #{made} Arrays, want 0" unless made == 0
+made = arrays.() { fresh.().order!(:id) }
+ordered = arrays.() { fresh.().tap(&:own_orders).order!(:id) }
+raise "FAILED: a new relation's order makes #{made} Arrays, #{ordered} when its list was its own" unless made == ordered
+
+# The first write to each list of a new relation: what it holds is what it holds when every list was its own.
+writes = {
+  "where!" => ->(r) { r.where!(title: "a") }, "where! SQL" => ->(r) { r.where!("title = ?", "a") }, "order!" => ->(r) { r.order!(:id) },
+  "where" => ->(r) { r.where(title: "a") }, "where.not" => ->(r) { r.where.not(title: "a") }, "order" => ->(r) { r.order(title: :desc) },
+  "joins" => ->(r) { r.joins(:comments) }, "group" => ->(r) { r.group(:title) }, "having" => ->(r) { r.group(:title).having("COUNT(*) > ?", 1) },
+  "includes" => ->(r) { r.includes(:comments) }, "references" => ->(r) { r.references("comments") }, "annotate" => ->(r) { r.annotate("why") },
+  "with_recursive" => ->(r) { r.with_recursive(tree: [Article.where(id: 1), Article.where(id: 2)]) },
+  "merge" => ->(r) { r.merge(Article.where(body: "m").order(:title).references("comments")) },
+  "or" => ->(r) { r.or(Article.where(title: "o")) }, "and" => ->(r) { r.and(Article.where(body: "n")) }, "none" => ->(r) { r.none },
+  "unscope" => ->(r) { r.unscope(where: :title) }, "reorder" => ->(r) { r.reorder(:title) }, "limit" => ->(r) { r.limit(2) },
+}
+writes.each do |name, write|
+  got, want = write.(fresh.()), write.(fresh.().tap(&:own_lists))
+  raise "FAILED: #{name} on a new relation holds #{lists.(got).inspect}, want #{lists.(want).inspect}" unless lists.(got) == lists.(want)
+  raise "FAILED: #{name} on a new relation reads #{got.to_sql}, want #{want.to_sql}" unless got.to_sql == want.to_sql
+  raise "FAILED: #{name} wrote in the next relation's lists: #{lists.(fresh.()).inspect}" unless lists.(fresh.()).all?(&:empty?)
+end
+raise "FAILED: a list every new relation shares can be written" unless lists.(fresh.()).all?(&:frozen?)
+found = [fresh.().exists?(5), fresh.().find_by(id: 1), fresh.().second_to_last, fresh.().to_a]
+raise "FAILED: the finders on a new relation: #{found.inspect}" unless found == [false, nil, nil, []]
+puts "new relation ok"
+"##;
+
+/// A page builds about ten relations, each with twelve lists it mostly never writes.
+#[test]
+fn a_new_relation_makes_no_list_before_it_writes_one() {
+    emit_and_run::real_blog().run_ruby(NEW).assert_passes();
+}

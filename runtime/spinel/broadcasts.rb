@@ -120,6 +120,15 @@ module Broadcasts
     nil
   end
 
+  # Broadcast a pre-rendered `<turbo-stream>` document directly over the
+  # transport without wrapping it in another `<turbo-stream>` action element.
+  def self.broadcast_raw(stream:, html:)
+    entry = { action: :render, stream: stream, target: "", html: html, attributes: "" }
+    log_append(entry)
+    TRANSPORTS[0].broadcast(stream, html)
+    nil
+  end
+
   # Compose the actual <turbo-stream> markup. Pure: doesn't touch the
   # log — used by tests and (eventually) by transport layers that
   # need to ship the fragment over the wire.
@@ -144,7 +153,13 @@ module Broadcasts
       # No target and no template: turbo-rails' `turbo_stream_refresh_tag`.
       %(<turbo-stream#{attributes} action="refresh"></turbo-stream>)
     elsif action == "remove"
-      %(<turbo-stream#{attributes} action="remove" target="#{target}"></turbo-stream>)
+      if target.empty? && attributes.include?("targets=")
+        %(<turbo-stream#{attributes} action="remove"></turbo-stream>)
+      else
+        %(<turbo-stream#{attributes} action="remove" target="#{target}"></turbo-stream>)
+      end
+    elsif target.empty? && attributes.include?("targets=")
+      %(<turbo-stream#{attributes} action="#{action}"><template>#{html}</template></turbo-stream>)
     else
       %(<turbo-stream#{attributes} action="#{action}" target="#{target}"><template>#{html}</template></turbo-stream>)
     end

@@ -247,10 +247,32 @@ impl SqliteVisitor {
     }
 }
 
+impl SqliteVisitor {
+    /// Like [`ArelVisitor::visit`], but respects each queried model's
+    /// `ClassInfo::ignored_columns` so `SELECT <cols>` projections stay aligned
+    /// with `<Model>.from_stmt(stmt)` (including eager-load preloads and STI
+    /// models sharing a table) while keeping the full table available for
+    /// WHERE/ORDER/FK metadata.
+    pub(crate) fn visit_with_registry(
+        &self,
+        op: &ArelOp,
+        schema: &Schema,
+        owner: &ClassId,
+        registry: &crate::det::HashMap<ClassId, crate::analyze::ClassInfo>,
+    ) -> Expr {
+        match op {
+            ArelOp::Select(s) => visit_select(s, schema, owner, Some(registry), self.param_binds),
+            ArelOp::Insert(i) => visit_insert(i, schema),
+            ArelOp::Update(u) => visit_update(u, schema),
+            ArelOp::Delete(d) => visit_delete(d, schema),
+        }
+    }
+}
+
 impl ArelVisitor for SqliteVisitor {
     fn visit(&self, op: &ArelOp, schema: &Schema, owner: &ClassId) -> Expr {
         match op {
-            ArelOp::Select(s) => visit_select(s, schema, owner, self.param_binds),
+            ArelOp::Select(s) => visit_select(s, schema, owner, None, self.param_binds),
             ArelOp::Insert(i) => visit_insert(i, schema),
             ArelOp::Update(u) => visit_update(u, schema),
             ArelOp::Delete(d) => visit_delete(d, schema),
@@ -262,8 +284,15 @@ impl ArelVisitor for SqliteVisitor {
 // Select — four result shapes, dispatched by ColumnSpec + LimitSpec
 // ---------------------------------------------------------------------------
 
-fn visit_select(sel: &Select, schema: &Schema, owner: &ClassId, param: bool) -> Expr {
+fn visit_select(
+    sel: &Select,
+    schema: &Schema,
+    owner: &ClassId,
+    registry: Option<&crate::det::HashMap<ClassId, crate::analyze::ClassInfo>>,
+    param: bool,
+) -> Expr {
     let table = lookup_table(schema, &sel.table.0);
+    let ignored = registry.and_then(|r| r.get(owner)).map(|ci| &ci.ignored_columns);
     match &sel.columns {
         ColumnSpec::Count => emit_count(sel, table, param),
         ColumnSpec::Exists => emit_exists(sel, table, param),
@@ -271,9 +300,9 @@ fn visit_select(sel: &Select, schema: &Schema, owner: &ClassId, param: bool) -> 
         // from `LIMIT 1` — `find_by(x)` and `.limit(1)` render the same
         // SQL and mean different things. See `Select::single_record`.
         ColumnSpec::All if sel.single_record => {
-            emit_single_hydrate(sel, table, owner, param)
+            emit_single_hydrate(sel, table, ignored, owner, param)
         }
-        ColumnSpec::All => emit_multi_hydrate(sel, table, owner, schema, param),
+        ColumnSpec::All => emit_multi_hydrate(sel, table, ignored, owner, schema, registry, param),
         ColumnSpec::Pluck(col) => emit_pluck(sel, table, col, param),
         ColumnSpec::GroupCount(col) => emit_group_count(sel, table, col, param),
         ColumnSpec::Named(_) => {
@@ -304,14 +333,20 @@ fn visit_select(sel: &Select, schema: &Schema, owner: &ClassId, param: bool) -> 
 
 /// `SELECT <cols> FROM <table> [WHERE …] LIMIT 1` →
 /// nilable single-instance hydrate.
-fn emit_single_hydrate(sel: &Select, table: &Table, owner: &ClassId, param: bool) -> Expr {
+fn emit_single_hydrate(
+    sel: &Select,
+    table: &Table,
+    ignored: Option<&crate::det::HashSet<Symbol>>,
+    owner: &ClassId,
+    param: bool,
+) -> Expr {
     let stmt = Symbol::from("stmt");
     let result = Symbol::from("result");
     let db = ClassId(Symbol::from(DB_MOD));
     let read_id = next_read_id();
 
     let mut binds = Vec::new();
-    let sql = compose_sql_select(sel, table, param, &mut binds, read_id);
+    let sql = compose_sql_select_with_ignored(sel, table, ignored, param, &mut binds, read_id);
     let prepare = emit_prepare(&stmt, sql, &binds, read_id);
     let result_init = assign_var(&result, nil_lit());
 
@@ -346,8 +381,10 @@ fn emit_single_hydrate(sel: &Select, table: &Table, owner: &ClassId, param: bool
 fn emit_multi_hydrate(
     sel: &Select,
     table: &Table,
+    ignored: Option<&crate::det::HashSet<Symbol>>,
     owner: &ClassId,
     schema: &Schema,
+    registry: Option<&crate::det::HashMap<ClassId, crate::analyze::ClassInfo>>,
     param: bool,
 ) -> Expr {
     let stmt = Symbol::from("stmt");
@@ -356,7 +393,7 @@ fn emit_multi_hydrate(
     let read_id = next_read_id();
 
     let mut binds = Vec::new();
-    let sql = compose_sql_select(sel, table, param, &mut binds, read_id);
+    let sql = compose_sql_select_with_ignored(sel, table, ignored, param, &mut binds, read_id);
     let prepare = emit_prepare(&stmt, sql, &binds, read_id);
     // Empty Array literal carries an explicit `Array<Owner>` type
     // annotation so strict-target emit (Crystal `[] of Owner`)
@@ -417,7 +454,7 @@ fn emit_multi_hydrate(
     stmts.push(while_loop);
     stmts.push(finalize);
     for directive in &sel.preloads {
-        push_preload_stmts(&mut stmts, directive, schema, owner, &results);
+        push_preload_stmts(&mut stmts, directive, schema, registry, owner, &results);
     }
     stmts.push(var_ref(&results));
     seq(stmts)
@@ -435,12 +472,16 @@ fn push_preload_stmts(
     out: &mut Vec<Expr>,
     directive: &PreloadDirective,
     schema: &Schema,
+    registry: Option<&crate::det::HashMap<ClassId, crate::analyze::ClassInfo>>,
     parent_owner: &ClassId,
     parent_results: &Symbol,
 ) {
     let _ = parent_owner;
     let db = ClassId(Symbol::from(DB_MOD));
     let target_table = lookup_table(schema, &directive.target_table.0);
+    let target_ignored = registry
+        .and_then(|r| r.get(&directive.target_class))
+        .map(|ci| &ci.ignored_columns);
     let assoc = directive.name.as_str();
 
     let ids = Symbol::from(format!("__{}_ids", assoc));
@@ -481,7 +522,7 @@ fn push_preload_stmts(
     let sql = concat_chain(vec![
         lit_str(format!(
             "SELECT {} FROM {} WHERE {} IN (",
-            select_cols_csv(target_table),
+            select_cols_csv_excluding(target_table, target_ignored),
             crate::naming::sql_ident(target_table.name.as_str()),
             crate::naming::sql_ident(directive.foreign_key.as_str()),
         )),
@@ -1130,8 +1171,19 @@ fn compose_sql_select(
     binds: &mut Vec<Bind>,
     read_id: usize,
 ) -> Expr {
+    compose_sql_select_with_ignored(sel, table, None, param, binds, read_id)
+}
+
+fn compose_sql_select_with_ignored(
+    sel: &Select,
+    table: &Table,
+    ignored: Option<&crate::det::HashSet<Symbol>>,
+    param: bool,
+    binds: &mut Vec<Bind>,
+    read_id: usize,
+) -> Expr {
     let cols_csv = match &sel.columns {
-        ColumnSpec::All => select_cols_csv(table),
+        ColumnSpec::All => select_cols_csv_excluding(table, ignored),
         ColumnSpec::Named(refs) => refs
             .iter()
             .map(|r| crate::naming::sql_ident(r.column.as_str()))
@@ -1288,7 +1340,7 @@ fn push_value_segment(segments: &mut Vec<Expr>, val: &Value, param: bool, binds:
 /// `Db.escape_<ty>(<expr>)` for a Runtime value; literals stringify
 /// inline. Callers that already split literal vs runtime can call
 /// `push_value_segment` instead.
-fn escape_value(db: &ClassId, val: &Value) -> Expr {
+pub(crate) fn escape_value(db: &ClassId, val: &Value) -> Expr {
     match val {
         Value::SqlDefault { expr, ty, sql } => Expr::new(Span::synthetic(), ExprNode::If {
             cond: send_to(expr.clone(), "nil?", vec![], true),
@@ -1344,10 +1396,14 @@ fn model_from_stmt(owner: &ClassId, stmt: &Symbol) -> Expr {
     )
 }
 
-fn select_cols_csv(table: &Table) -> String {
+fn select_cols_csv_excluding(
+    table: &Table,
+    ignored: Option<&crate::det::HashSet<Symbol>>,
+) -> String {
     table
         .columns
         .iter()
+        .filter(|c| !ignored.is_some_and(|set| set.contains(&c.name)))
         .map(|c| crate::naming::sql_ident(c.name.as_str()))
         .collect::<Vec<_>>()
         .join(", ")

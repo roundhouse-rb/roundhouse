@@ -251,12 +251,13 @@ fn module_defines(app: &App, name: &Symbol, method: &Symbol) -> bool {
 /// to keep JSON fragments in its bounded store; the suite's
 /// `fragment_rendering_test` reads them back as cache hits through the
 /// prepended pair.
-const RUNTIME_MIXIN_TARGETS: [&str; 5] = [
+const RUNTIME_MIXIN_TARGETS: [&str; 6] = [
     "Turbo::StreamsChannel",
     "ActiveStorage::DirectUploadsController",
     "ActiveStorage::DiskController",
     "WebPush::Request",
     "JbuilderTemplate",
+    "ActiveRecord::Connection",
 ];
 
 /// The runtime controllers whose `process_action` asks

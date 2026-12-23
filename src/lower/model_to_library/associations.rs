@@ -610,6 +610,7 @@ pub(super) fn push_association_methods(
                         foreign_key,
                         &owner_key,
                         as_interface.as_ref(),
+                        runtime_relation,
                     ));
                     let call = Expr::new(
                         Span::synthetic(),
@@ -698,6 +699,23 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
             e
         })
         .collect();
+    let counter_caches: Vec<Expr> = assocs
+        .iter()
+        .map(|a| {
+            let col = match a {
+                Association::BelongsTo { counter_cache: Some(crate::dialect::CounterCache::Default), .. } => {
+                    format!("{}_count", crate::naming::rails_table_name(model.name.0.as_str()))
+                }
+                Association::BelongsTo { counter_cache: Some(crate::dialect::CounterCache::Column(c)), .. } => {
+                    c.as_str().to_string()
+                }
+                _ => String::new(),
+            };
+            let mut e = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: col } });
+            e.ty = Some(Ty::Str);
+            e
+        })
+        .collect();
     let class_names: Vec<Expr> = assocs
         .iter()
         .map(|a| {
@@ -732,6 +750,7 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
         ("_association_macros", macros, Ty::Sym),
         ("_association_foreign_keys", foreign_keys, Ty::Str),
         ("_association_polymorphic", polymorphic, Ty::Bool),
+        ("_association_counter_caches", counter_caches, Ty::Str),
         ("_association_class_names", class_names, Ty::Str),
         ("_association_direct_joinable", direct_joinable, Ty::Bool),
     ] {
@@ -1649,6 +1668,7 @@ fn synth_has_one_autosave(
     foreign_key: &Symbol,
     owner_key: &Symbol,
     as_interface: Option<&Symbol>,
+    runtime_relation: super::RuntimeRelation,
 ) -> MethodDef {
     let cache = || Expr::new(Span::synthetic(), ExprNode::Ivar { name: cache_ivar(name) });
     let loaded = Expr::new(Span::synthetic(), ExprNode::Ivar { name: loaded_ivar(name) });
@@ -1720,11 +1740,29 @@ fn synth_has_one_autosave(
             parenthesized: false,
         },
     ));
+    let mut saved = seq(stmts);
+    // Not on a strict target, whose runtime has no mark to read (its use is refused there).
+    if runtime_relation == super::RuntimeRelation::Present {
+        let on_child = |method: &str| {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(cache()), method: Symbol::from(method), args: vec![], block: None, parenthesized: false },
+            )
+        };
+        saved = Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond: on_child("marked_for_destruction?"),
+                then_branch: on_child("destroy"),
+                else_branch: saved,
+            },
+        );
+    }
     let body = Expr::new(
         Span::synthetic(),
         ExprNode::If {
             cond,
-            then_branch: seq(stmts),
+            then_branch: saved,
             else_branch: nil_lit(),
         },
     );

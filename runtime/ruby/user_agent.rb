@@ -115,6 +115,8 @@ class UserAgent
   def initialize(tokens, kind)
     @tokens = tokens
     @kind = kind
+    # Looked for once, as the family is: a page asks the browser's name for every predicate.
+    @gecko_browser = kind == "gecko" ? UserAgent.gecko_name(tokens) : ""
   end
 
   # Tokenize, then classify once. The gem re-derives the browser family
@@ -259,8 +261,12 @@ class UserAgent
   end
 
   def gecko_browser
+    @gecko_browser
+  end
+
+  def self.gecko_name(tokens)
     GECKO_BROWSERS.each do |name|
-      return name if UserAgent.product?(@tokens, name)
+      return name if product?(tokens, name)
     end
     ""
   end

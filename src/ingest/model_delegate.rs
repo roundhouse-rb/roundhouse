@@ -277,6 +277,13 @@ fn inherited_reader_targets(
                 names.insert(name);
             }
         }
+        // `attr_accessor :topic` / `attr_reader :topic` is still a class-body call here: its reader is lowered later.
+        for reader in crate::lower::model_to_library::markers::attr_declared(m, true) {
+            let name = reader.as_str().to_string();
+            if shadowed.insert(name.clone()) && !associations.contains(&name) {
+                names.insert(name);
+            }
+        }
         let mut concern_seen = HashSet::default();
         let mut concern_pending = crate::analyze::model_includes(m);
         while let Some(concern) = concern_pending.pop() {

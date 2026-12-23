@@ -93,7 +93,8 @@ class IPAddrTest < Minitest::Test
   REJECTED = [
     "", "1.2.3", "1.2.3.4.5", "1.2.3.256", "1.2.3.a",
     "::1::2", "fffff::1", "g::1", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9",
-    "hello", "300.1.1.1"
+    "hello", "300.1.1.1", "012.0.0.1", "1.2.3.00", "::ffff:012.0.0.1",
+    "1.2.3.4::", "1.2.3.4::1", "1:2:3::4:5:6:7:8", "::1:2:3:4:5:1.2.3.4"
   ].freeze
 
   def test_a_malformed_address_raises_the_error_the_app_rescues
@@ -199,6 +200,90 @@ class IPAddrTest < Minitest::Test
     refute IPAddr.new("::/0").include?(IPAddr.new("1.2.3.4"))
   end
 
+  def test_a_wider_network_is_not_inside_a_narrower_one
+    refute IPAddr.new("10.0.0.0/24").include?(IPAddr.new("10.0.0.0/8"))
+    refute IPAddr.new("::/128").include?(IPAddr.new("::/28"))
+    assert IPAddr.new("10.0.0.0/8").include?(IPAddr.new("10.0.0.0/8"))
+    assert IPAddr.new("10.0.0.0/8").include?(IPAddr.new("10.9.0.0/16"))
+  end
+
+  # ── against the stdlib itself ─────────────────────────────────────
+  #
+  # The tables above only hold the inputs somebody thought of, so this
+  # half asks Ruby's own class about generated ones.
+
+  # Not `require "ipaddr"`: the port already holds the top-level name, and the stdlib would reopen it.
+  # Not a $LOAD_PATH lookup either: the load path can answer with the port.
+  STDLIB = Module.new.tap { |m|
+    path = File.join(RbConfig::CONFIG["rubylibdir"], "ipaddr.rb")
+    m.module_eval(File.read(path), path)
+  }.const_get(:IPAddr)
+
+  OCTETS = [0, 1, 9, 10, 12, 16, 31, 32, 100, 127, 128, 169, 172, 192, 168, 254, 255, 256].freeze
+  GROUPS = %w[0 1 ff ffff FE80 fc00 fdff febf 64 ff9b a00 7f00 00ab 12345].freeze
+
+  def generated_v4(rng)
+    count = rng.rand(25) == 0 ? 3 : 4
+    Array.new(count) {
+      octet = OCTETS.sample(random: rng).to_s
+      rng.rand(15) == 0 ? "0#{octet}" : octet
+    }.join(".")
+  end
+
+  def generated_v6(rng)
+    groups = Array.new(rng.rand(10)) { GROUPS.sample(random: rng) }
+    groups[-1] = generated_v4(rng) if !groups.empty? && rng.rand(4) == 0
+    return groups.join(":") if rng.rand(4) == 0
+    split = rng.rand(groups.length + 1)
+    "#{groups[0, split].join(":")}::#{groups[split..].join(":")}"
+  end
+
+  def generated_addresses(count)
+    rng = Random.new(20261224)
+    Array.new(count) {
+      text = rng.rand(2) == 0 ? generated_v4(rng) : generated_v6(rng)
+      width = text.include?(":") ? 131 : 35
+      prefix = rng.rand(12) == 0 ? "0#{rng.rand(10)}" : rng.rand(width).to_s
+      rng.rand(3) == 0 ? "#{text}/#{prefix}" : text
+    }.uniq
+  end
+
+  def answers(klass, text)
+    ip = klass.new(text)
+    octets = klass == STDLIB ? ip.hton.bytes : ip.octets
+    # The stdlib tests only the low 48 bits for the mapped form, so it calls bda8::ffff:127.0.0.1 a loopback; not copied.
+    return [octets, ip.prefix] if octets.length == 16 && octets[10, 2] == [255, 255] && !ip.ipv4_mapped?
+    [octets, ip.prefix, ip.loopback?, ip.private?, ip.link_local?, ip.ipv4_mapped?, ip.ipv4_compat?]
+  rescue klass::Error
+    :rejected
+  end
+
+  def test_generated_addresses_match_the_stdlib
+    list = generated_addresses(20_000)
+    accepted = list.count { |text| answers(STDLIB, text) != :rejected }
+    assert_operator accepted, :>, 5_000
+    assert_operator list.length - accepted, :>, 2_000
+    mismatches = list.reject { |text| answers(IPAddr, text) == answers(STDLIB, text) }
+    assert_empty mismatches.first(10)
+  end
+
+  def test_generated_networks_match_the_stdlib_on_include
+    list = generated_addresses(1_500).reject { |text| answers(STDLIB, text) == :rejected }.first(250)
+    ports = list.map { |text| IPAddr.new(text) }
+    originals = list.map { |text| STDLIB.new(text) }
+    mismatches = []
+    inside = 0
+    list.each_index do |i|
+      list.each_index do |j|
+        want = originals[i].include?(originals[j])
+        inside += 1 if want && i != j
+        mismatches << "#{list[i]} include? #{list[j]}" if ports[i].include?(ports[j]) != want
+      end
+    end
+    assert_operator inside, :>, 100
+    assert_empty mismatches.first(10)
+  end
+
   # `::a.b.c.d`, the deprecated IPv4-COMPATIBLE form — not the mapped
   # one, whose octets 10 and 11 are 0xff. `::` and `::1` are excluded,
   # matching the stdlib's `@addr < 2` test.
@@ -224,7 +309,7 @@ class IPAddrTest < Minitest::Test
   # campfire rescues instead of the stdlib's `InvalidPrefixError`.
   BAD_PREFIXES = [
     "1.2.3.4/255.255.0.0", "1.2.3.4/", "1.2.3.4/abc", "1.2.3.4/33",
-    "::1/129", "1.2.3.4/-1"
+    "::1/129", "1.2.3.4/-1", "1.2.3.4/08", "1.2.3.4/00"
   ].freeze
 
   def test_a_prefix_this_port_cannot_answer_raises

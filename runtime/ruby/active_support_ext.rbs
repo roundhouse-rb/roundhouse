@@ -108,6 +108,21 @@ module ActiveSupport
   def self.assert_valid_keys: (Hash[Symbol, untyped] hash, Array[untyped] valid_keys) -> Hash[Symbol, untyped]
   def self.extract_options!: (untyped list) -> Hash[untyped, untyped]
   def self.pluck: (untyped list, *(Symbol | String | Integer) keys) -> Array[untyped]
+  def self.array_from: (untyped list, Integer position) -> untyped
+  def self.array_to: (untyped list, Integer position) -> untyped
+  def self.in_groups_of: (untyped list, Integer number, ?untyped fill_with) ?{ (untyped) -> untyped } -> untyped
+  def self.in_groups: (untyped list, Integer number, ?untyped fill_with) ?{ (untyped) -> untyped } -> untyped
+  def self.array_split: (untyped list, ?untyped value) -> untyped
+  def self.array_split_by: (untyped list) { (untyped) -> untyped } -> untyped
+  def self.array_extract!: (untyped list) { (untyped) -> untyped } -> untyped
+  def self.in_order_of: (untyped list, untyped series, bool filter) { (untyped) -> untyped } -> untyped
+  def self.pick: (untyped list, Array[untyped] keys) -> untyped
+  def self.indent: (String text, Integer amount, ?String? indent_string, ?bool indent_empty_lines) -> String
+  def self.ordinal: (Integer number) -> String
+  def self.string_from: (String text, Integer position) -> String?
+  def self.string_to: (String text, Integer position) -> String
+  def self.hash_slice!: (untyped hash, Array[untyped] keys) -> untyped
+  def self.multiple_of?: (Integer number, Integer divisor) -> bool
   # The lowerer routes Array receivers here, Relation receivers to
   # `size > 1` (campfire `@room.users.many?`), and Array/Relation unions
   # the same way. An Array contract cannot coerce an association into
@@ -181,6 +196,8 @@ module ActiveSupport
   def self.tomorrow: (Time t) -> Time
   def self.weeks_since: (Time t, ?Integer n) -> Time
   def self.weeks_ago: (Time t, ?Integer n) -> Time
+  def self.civil_time: (Time t, Integer year, Integer month, Integer day, Integer hour, Integer min, Integer sec, Integer nsec) -> Time
+  def self.elapsed: (Time t, (Integer | Float) seconds) -> Time
   def self.months_since: (Time t, ?Integer n) -> Time
   def self.months_ago: (Time t, ?Integer n) -> Time
   def self.years_since: (Time t, ?Integer n) -> Time
@@ -207,6 +224,18 @@ module ActiveSupport
   def self.end_of_month: (Time t) -> Time
   def self.beginning_of_year: (Time t) -> Time
   def self.end_of_year: (Time t) -> Time
+  def self.beginning_of_quarter: (Time t) -> Time
+  def self.end_of_quarter: (Time t) -> Time
+  def self.quarter: (Time t) -> Integer
+  def self.next_quarter: (Time t) -> Time
+  def self.prev_quarter: (Time t) -> Time
+  def self.next_weekday: (Time t) -> Time
+  def self.prev_weekday: (Time t) -> Time
+  def self.next_occurring: (Time t, Integer wday) -> Time
+  def self.prev_occurring: (Time t, Integer wday) -> Time
+  def self.seconds_since_midnight: (Time t) -> Float
+  def self.seconds_until_end_of_day: (Time t) -> Integer
+  def self.advance_time: (Time t, Integer? years, Integer? months, Integer? weeks, Integer? days, Integer? hours, Integer? minutes, Integer? seconds) -> Time
   def self.same_day?: (Time a, Time b) -> bool
   def self.today?: (Time t, Time now) -> bool
   def self.yesterday?: (Time t, Time now) -> bool
@@ -241,6 +270,7 @@ module ActiveSupport
     def formatted_offset: () -> String
     def to_s: () -> String
     def now: () -> Time
+    def at: (Integer | Float secs) -> Time
     def iso8601: (String str) -> Time
     def tzinfo: () -> TimeZoneInfo
   end
@@ -263,7 +293,7 @@ module ActiveSupport
   def self.zone_name: (TimeZone? zone) -> String?
   def self.time_at_epoch: (Integer n) -> Time
   def self.local_time: (Integer y, Integer mo, Integer d, Integer h, Integer mi, Integer s, Integer nsec) -> Time
-  def self.number_delimited: (Integer | Float number) -> String
+  def self.number_delimited: (Integer | Float number, ?String delimiter, ?String separator) -> String
   # underscore / remove / demodulize / singularize / humanize / titleize
   # — declared on active_support_inflections.rbs (Ruby/Spinel scaffold;
   # strict targets literalize controller_name/path instead).

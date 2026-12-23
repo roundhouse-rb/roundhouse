@@ -548,9 +548,10 @@ pub(super) fn push_schema_methods(
     // format intrinsic; hydration writes stored text via `<col>_raw=`
     // directly. Date seams are native-Ruby-only for now.
     // `normalizes` — the class method the column writers below call.
-    // JSON / serialized columns carry arbitrary Ruby values (Array/Hash/etc.)
-    // rather than plain Strings, so pass `Ty::Untyped` so `normalizes` does not
-    // cast them with `.to_s` before running the lambda.
+    // JSON, serialized, store, has_json, and temporal columns store text/ints in
+    // the DB slot while exposing their decoded Ruby value (Array/Hash/Date/Time/Duration)
+    // to `normalizes`, so pass their logical type rather than the raw storage
+    // slot type to avoid coercing non-String values to String before normalizing.
     crate::lower::normalizes::push_normalize_methods(
         methods,
         model,
@@ -558,8 +559,15 @@ pub(super) fn push_schema_methods(
             .columns
             .iter()
             .map(|c| {
-                let ty = if ColumnSlot::classify(c, model).is_json() {
+                let slot = ColumnSlot::classify(c, model);
+                let ty = if slot.is_json()
+                    || slot.is_serialized()
+                    || slot.is_store()
+                    || crate::lower::has_json::declares(model, &c.name)
+                {
                     Ty::Untyped
+                } else if let Some((logical_ty, _, _)) = slot.temporal_seam() {
+                    logical_ty
                 } else {
                     super::ty_of_column_slot(c)
                 };
@@ -2222,10 +2230,13 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
     let col_ty = super::ty_of_column_slot(col);
     let slot = ColumnSlot::classify(col, model);
     let json_assignment = if raw_inputs {
+        let raw_val = with_ty(var_ref(value_param.clone()), Ty::Untyped);
+        let input = crate::lower::normalizes::normalized_write(model, &col.name, raw_val.clone())
+            .unwrap_or(raw_val);
         crate::lower::has_json::column_assign(
             model,
             &col.name,
-            with_ty(var_ref(value_param.clone()), Ty::Untyped),
+            input,
             col_ty.clone(),
         )
     } else {
@@ -2247,8 +2258,7 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
     let value = with_ty(var_ref(value_param.clone()), value_ty.clone());
     let mut normalized_bind = None;
     let rhs = if let Some(assigned) = json_assignment {
-        crate::lower::normalizes::normalized_write(model, &col.name, assigned.clone())
-            .unwrap_or(assigned)
+        assigned
     } else if slot.is_json() {
         let value = crate::lower::normalizes::normalized_write(model, &col.name, value.clone()).unwrap_or(value);
         slot.json_dump(value.clone()).unwrap_or(value)
@@ -3257,6 +3267,8 @@ pub(crate) fn is_pending_change_spelling(name: &str) -> bool {
         || (name.starts_with("restore_") && name.ends_with('!'))
         || name.ends_with("_will_change!")
         || name.ends_with("_change")
+        || name.ends_with("_change_to_be_saved")
+        || name.ends_with("_previous_change")
         || name.ends_with("_in_database")
         || name.starts_with("saved_change_to_")
         || name.ends_with("_before_last_save")
@@ -3279,8 +3291,12 @@ fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
         // `<col>_change`, `<col>_in_database`, `saved_change_to_<col>` and `<col>_before_last_save`: the pair pending,
         // the stored value, the last save's pair and the value before it.
         (Symbol::from(format!("{n}_change")), "attribute_change", Ty::Untyped),
+        (Symbol::from(format!("{n}_change_to_be_saved")), "attribute_change", Ty::Untyped),
+        (Symbol::from(format!("{n}_previous_change")), "saved_change_to_attribute", Ty::Untyped),
         (Symbol::from(format!("{n}_in_database")), "attribute_in_database", Ty::Untyped),
         (Symbol::from(format!("saved_change_to_{n}")), "saved_change_to_attribute", Ty::Untyped),
+        // ActiveModel::Dirty's name for that same pair.
+        (Symbol::from(format!("{n}_previous_change")), "saved_change_to_attribute", Ty::Untyped),
         (Symbol::from(format!("{n}_before_last_save")), "attribute_before_last_save", Ty::Untyped),
     ]
 }
@@ -3352,9 +3368,7 @@ fn demanded_names(models: &[Model]) -> std::rc::Rc<crate::det::HashSet<Symbol>> 
 /// callers in practice are the models' own validations and callbacks
 /// (lobsters' User `username_changed?`, campfire's Room `type_was`),
 /// sometimes on another model's record. A library class's sends reach
-/// it through `mixin_sends`. A controller or view calling
-/// `<col>_changed?` is not seen; that is a runtime NoMethodError, the
-/// state every such call was in before this synthesis existed.
+/// it through `mixin_sends`, and so do a controller's and a view's.
 fn model_body_names(models: &[Model]) -> crate::det::HashSet<Symbol> {
     #[cfg(test)]
     lookup_test_support::BUILDS.with(|n| n.set(n.get() + 1));
@@ -3991,28 +4005,35 @@ fn synth_initialize(
                 })));
                 continue;
             }
-            let json_assign = crate::lower::has_json::column_assign(
-                model,
-                &col.name,
-                if nullable {
-                    lookup.clone()
-                } else {
-                    Expr::new(
-                        Span::synthetic(),
-                        ExprNode::BoolOp {
-                            op: crate::expr::BoolOpKind::Or,
-                            surface: crate::expr::BoolOpSurface::Symbol,
-                            left: lookup.clone(),
-                            right: default.clone(),
-                        },
-                    )
-                },
-                super::ty_of_column_slot(col),
-            );
-            let json_assign_is_none = json_assign.is_none();
+            let has_json_normalized = runtime_relation == super::RuntimeRelation::Present
+                && crate::lower::has_json::declares(model, &col.name)
+                && crate::lower::normalizes::normalizations(model).contains_key(&col.name);
+            let json_assign = if has_json_normalized {
+                None
+            } else {
+                crate::lower::has_json::column_assign(
+                    model,
+                    &col.name,
+                    if nullable {
+                        lookup.clone()
+                    } else {
+                        Expr::new(
+                            Span::synthetic(),
+                            ExprNode::BoolOp {
+                                op: crate::expr::BoolOpKind::Or,
+                                surface: crate::expr::BoolOpSurface::Symbol,
+                                left: lookup.clone(),
+                                right: default.clone(),
+                            },
+                        )
+                    },
+                    super::ty_of_column_slot(col),
+                )
+            };
+            let json_assign_is_none = json_assign.is_none() && !has_json_normalized;
             let value = if let Some(assign) = json_assign {
                 assign
-            } else if column.is_json() {
+            } else if column.is_json() || has_json_normalized {
                 if nullable {
                     lookup
                 } else {
@@ -4500,7 +4521,7 @@ fn synth_initialize(
             .collect();
         for field in virtual_writer_fields(model, table) {
             // Not a has_many with a writer: it is assigned below, once, after the association state is set up.
-            if handled.contains(&field) || has_many_assigned_by_writer(model, through_joins).contains(&field) {
+            if handled.contains(&field) || associations_assigned_by_writer(model, through_joins, runtime_relation).contains(&field) {
                 continue;
             }
             let lookup = Expr::new(
@@ -4551,12 +4572,16 @@ fn synth_initialize(
     // an empty shell until its columns land, and the factory fires the
     // hook itself once they have.
     let mut assoc_writes: Vec<Expr> = Vec::new();
-    // A has_many's writer, as Rails' `new(tags: [...])` assigns through it: a through association's collection writer,
+    // A has_many's or has_one's writer, as Rails' `new(tags: [...])` assigns through it: a through association's collection writer,
     // or one the model has, after the association state is set up and before `after_initialize`. Not skipped as an unknown key: the records were dropped silently (lobsters' /cabinet builds
     // `Story.new(tags: [Tag.last])` and rendered no tag).
-    let assigned = has_many_assigned_by_writer(model, through_joins);
+    let assigned = associations_assigned_by_writer(model, through_joins, runtime_relation);
     for assoc in model.associations() {
-        let Association::HasMany { name, target, .. } = assoc else { continue };
+        let (name, target, many) = match assoc {
+            Association::HasMany { name, target, .. } => (name, target, true),
+            Association::HasOne { name, target, .. } => (name, target, false),
+            _ => continue,
+        };
         let writer = Symbol::from(format!("{}=", name.as_str()));
         if !assigned.contains(name) {
             continue;
@@ -4569,7 +4594,10 @@ fn synth_initialize(
             Span::synthetic(),
             ExprNode::Cast {
                 value: lookup,
-                target_ty: Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: target.clone(), args: vec![].into() }) },
+                target_ty: {
+                    let record = Ty::Class { id: target.clone(), args: vec![].into() };
+                    if many { Ty::Array { elem: std::sync::Arc::new(record) } } else { record }
+                },
             },
         );
         let assign = Expr::new(
@@ -4581,7 +4609,13 @@ fn synth_initialize(
             Span::synthetic(),
             ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("[]"), args: vec![lit_sym(name.clone())], block: None, parenthesized: false },
         );
-        assoc_writes.push(guard_unless_nil(present, assign));
+        // Rails assigns a nil has_one too, which leaves the association loaded.
+        assoc_writes.push(if many {
+            guard_unless_nil(present, assign)
+        } else {
+            let given = bool_send(var_ref(attrs.clone()), "key?", lit_sym(name.clone()));
+            Expr::new(Span::synthetic(), ExprNode::If { cond: given, then_branch: assign, else_branch: nil_lit() })
+        });
     }
 
     stmts.extend(assoc_writes);
@@ -5161,10 +5195,11 @@ fn synth_index_read(owner: &ClassId, table: &Table, model: &Model, runtime_relat
     // `synth_index_read`'s bug when its permit list has no scalar keys
     // (`tests/params_all_non_scalar_keys.rs`). Same `Ty::Untyped`
     // signature either way.
-    // #1556 retains selected aliases during instantiate. Read that same
-    // row for a non-column key; calling the named reader here would let
+    // #1556 retains selected aliases during instantiate (and the CRuby overlay
+    // retains any dynamically selected alias beyond schema columns). Read that
+    // same row for a non-column key; calling the named reader here would let
     // an application method shadow the selected attribute, unlike Rails.
-    if ruby_family && !model.select_aliases.is_empty() && !arms.is_empty() {
+    if ruby_family && !arms.is_empty() {
         let selected = || Expr::new(Span::synthetic(), ExprNode::Ivar { name: Symbol::from("__selected_aliases") });
         arms.push(crate::expr::Arm {
             pattern: crate::expr::Pattern::Wildcard,
@@ -5441,6 +5476,8 @@ fn push_enum_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: &
 fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: &Table) {
     let decls = crate::lower::serialize::coded_serialize_decls(model);
     let det_encrypts = crate::lower::encrypts::deterministic_encrypts_decls(model);
+    let json_serialized = crate::lower::serialize::json_serialize_columns(model);
+    let json_stored = crate::lower::serialize::json_store_columns(model);
     let coded = |c: &Column| {
         decls.iter().any(|d| d.column == c.name) || det_encrypts.iter().any(|d| d.column == c.name)
     };
@@ -5462,11 +5499,58 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
     };
     let mut body = empty_values();
     for decl in det_encrypts.iter().rev() {
-        let encrypted = column_slot::encrypt_query_values_call(
-            Span::synthetic(),
-            with_ty(var_ref(value.clone()), Ty::Untyped),
-            decl.opts,
-        );
+        let encrypted = if json_serialized.contains(&decl.column) || json_stored.contains(&decl.column) {
+            let dump_method = if json_stored.contains(&decl.column) { "dump_store" } else { "dump" };
+            let d_var = Symbol::from("d");
+            let dump = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] })),
+                        method: Symbol::from(dump_method),
+                        args: vec![with_ty(var_ref(value.clone()), Ty::Untyped)],
+                        block: None,
+                        parenthesized: true,
+                    },
+                ),
+                dumped_ty.clone(),
+            );
+            let assign_d = with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: d_var.clone() }, value: dump }),
+                dumped_ty.clone(),
+            );
+            let is_nil = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(with_ty(var_ref(d_var.clone()), dumped_ty.clone())),
+                        method: Symbol::from("nil?"),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                ),
+                Ty::Bool,
+            );
+            let enc_call = column_slot::encrypt_query_values_call(
+                Span::synthetic(),
+                with_ty(var_ref(d_var), Ty::Str),
+                decl.opts,
+            );
+            with_ty(
+                seq(vec![
+                    assign_d,
+                    with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: empty_values(), else_branch: enc_call }), values_ty.clone()),
+                ]),
+                values_ty.clone(),
+            )
+        } else {
+            column_slot::encrypt_query_values_call(
+                Span::synthetic(),
+                with_ty(var_ref(value.clone()), Ty::Untyped),
+                decl.opts,
+            )
+        };
         let is_col = with_ty(
             Expr::new(
                 Span::synthetic(),
@@ -5514,14 +5598,22 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
             ),
             Ty::Bool,
         );
-        let single = with_ty(
-            Expr::new(Span::synthetic(), ExprNode::Array { elements: vec![with_ty(var_ref(d_var), Ty::Str)], style: ArrayStyle::Brackets }),
-            values_ty.clone(),
-        );
+        let encoded = if let Some(enc) = det_encrypts.iter().find(|e| e.column == decl.column) {
+            column_slot::encrypt_query_values_call(
+                Span::synthetic(),
+                with_ty(var_ref(d_var), Ty::Str),
+                enc.opts,
+            )
+        } else {
+            with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Array { elements: vec![with_ty(var_ref(d_var), Ty::Str)], style: ArrayStyle::Brackets }),
+                values_ty.clone(),
+            )
+        };
         let wrapped = with_ty(
             seq(vec![
                 assign_d,
-                with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: empty_values(), else_branch: single }), values_ty.clone()),
+                with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: empty_values(), else_branch: encoded }), values_ty.clone()),
             ]),
             values_ty.clone(),
         );
@@ -7019,15 +7111,35 @@ pub(super) fn permitted_assocs(
 /// synthesized one (lobsters' `def category_name=`; `permit_writer_filter`
 /// holds the pair together). A `belongs_to` name is in the set too; the
 /// callers that route it differently skip it themselves.
-/// The has_many names `new(attrs)` assigns through the association's writer: a through association's collection
-/// writer, or one the model defines.
-fn has_many_assigned_by_writer(model: &Model, through_joins: &super::associations::ThroughJoins) -> Vec<Symbol> {
+/// The has_many and has_one names `new(attrs)` assigns through the association's writer: a through association's
+/// collection writer, an autosaved has_one's, or one the model defines (`ingest::has_one_write` writes it there).
+fn associations_assigned_by_writer(
+    model: &Model,
+    through_joins: &super::associations::ThroughJoins,
+    runtime_relation: super::RuntimeRelation,
+) -> Vec<Symbol> {
+    let defined = |name: &Symbol| super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", name.as_str())));
     model
         .associations()
         .filter_map(|assoc| match assoc {
-            Association::HasMany { name, .. }
-                if through_joins.writer(name)
-                    || super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", name.as_str()))) =>
+            Association::HasMany { name, .. } if through_joins.writer(name) || defined(name) => Some(name.clone()),
+            Association::HasOne { name, through: None, .. } if runtime_relation == super::RuntimeRelation::Present && defined(name) => Some(name.clone()),
+            _ => None,
+        })
+        .chain(autosaved_has_ones(model, runtime_relation))
+        .collect()
+}
+
+/// A has_one whose writer the shared lowerer synthesizes. Not on a strict target, where the slot it is handed is untyped.
+fn autosaved_has_ones(model: &Model, runtime_relation: super::RuntimeRelation) -> Vec<Symbol> {
+    if runtime_relation != super::RuntimeRelation::Present {
+        return Vec::new();
+    }
+    model
+        .associations()
+        .filter_map(|assoc| match assoc {
+            Association::HasOne { name, autosave: true, through: None, .. }
+                if !super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", name.as_str()))) =>
             {
                 Some(name.clone())
             }
@@ -7166,6 +7278,10 @@ fn synth_mass_attribute_writer(model: &Model, table: &Table) -> MethodDef {
             writes.push((field, send(self_ref(), &setter, vec![raw()])));
         }
     }
+    for name in autosaved_has_ones(model, super::RuntimeRelation::Present) {
+        let setter = format!("{}=", name.as_str());
+        writes.push((name, send(self_ref(), &setter, vec![raw()])));
+    }
     let unknown = send(
         self_ref(),
         "_unknown_mass_attribute",
@@ -7269,6 +7385,44 @@ fn synth_update_hash(
     };
 
     let mut stmts: Vec<Expr> = Vec::new();
+    let assoc_names: std::collections::BTreeSet<Symbol> = model
+        .associations()
+        .into_iter()
+        .filter_map(|a| match a {
+            Association::BelongsTo { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let column_names: std::collections::BTreeSet<Symbol> =
+        table.columns.iter().map(|c| c.name.clone()).collect();
+    let ruby_belongs_to_writers: Vec<(Symbol, Symbol)> =
+        if runtime_relation == super::RuntimeRelation::Present {
+            model
+                .associations()
+                .into_iter()
+                .filter_map(|assoc| {
+                    let Association::BelongsTo { name, foreign_key, polymorphic, polymorphic_targets, .. } = assoc else {
+                        return None;
+                    };
+                    if column_names.contains(name) {
+                        return None;
+                    }
+                    let writer = Symbol::from(format!("{}=", name.as_str()));
+                    let has_writer = if *polymorphic {
+                        !polymorphic_targets.is_empty()
+                            || super::associations::model_defines_instance_method(model, &writer)
+                    } else {
+                        table.columns.iter().any(|c| &c.name == foreign_key)
+                            || super::associations::model_defines_instance_method(model, &writer)
+                    };
+                    has_writer.then(|| (name.clone(), writer))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let ordered_dispatch = !ruby_belongs_to_writers.is_empty();
+    let mut ordered_arms: Vec<crate::expr::Arm> = Vec::new();
 
     for col in &table.columns {
         if col.name.as_str() == "id" {
@@ -7299,14 +7453,21 @@ fn synth_update_hash(
         // zero. See `enum_label_cast`.
         // A has_json column takes a whole Hash here (`update!(settings:
         // { … })`) — Rails' per-key cast-and-merge, through the seam.
-        let slot_value = crate::lower::has_json::column_assign(
-            model,
-            &col.name,
-            lookup(&col.name),
-            slot_ty.clone(),
-        )
+        let has_json_normalized = runtime_relation == super::RuntimeRelation::Present
+            && crate::lower::has_json::declares(model, &col.name)
+            && crate::lower::normalizes::normalizations(model).contains_key(&col.name);
+        let slot_value = if has_json_normalized {
+            None
+        } else {
+            crate::lower::has_json::column_assign(
+                model,
+                &col.name,
+                lookup(&col.name),
+                slot_ty.clone(),
+            )
+        }
         .or_else(|| enum_writer_input(model, col, lookup(&col.name), runtime_relation))
-        .or_else(|| column.is_json().then(|| lookup(&col.name)))
+        .or_else(|| (column.is_json() || has_json_normalized).then(|| lookup(&col.name)))
         .unwrap_or_else(|| {
             let target_ty = if cruby_unset_defaults && !matches!(slot_ty, Ty::Union { .. }) {
                 Ty::Union { variants: vec![slot_ty.clone(), Ty::Nil].into() }
@@ -7329,22 +7490,14 @@ fn synth_update_hash(
             },
         );
 
-        stmts.push(when_present(&col.name, raw_assign));
-        if column.is_temporal() {
+        let normalize_assign = if column.is_temporal() {
             // Normalize a native `Time` into the raw ISO-text slot
             // through the slot's formatter, the same funnel
             // `synth_initialize` uses. `update! last_active_at:
             // Time.now` is the campfire shape, and without this the slot
             // keeps a Time whose `to_s` is not Rails' storage form.
-            //
-            // A SIBLING statement, not nested inside the `key?` guard.
-            // Its own nil check already subsumes the key check — an
-            // absent key reads nil — and flat statements are what every
-            // other synthesizer here emits. Nesting an `If` in
-            // then-position is a shape the python emitter renders on one
-            // line (`if a: if b: …`), which is a syntax error.
             let normalized = column.format_cast(lookup(&col.name)).expect("temporal format");
-            let normalize_assign = Expr::new(
+            Some(Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
                     recv: Some(self_ref()),
@@ -7353,57 +7506,88 @@ fn synth_update_hash(
                     block: None,
                     parenthesized: false,
                 },
-            );
-            // Guarded by `attrs.key?`, the PATCH test the slot write
-            // above uses — NOT a nil test on the value. It used to be
-            // `!Cast(attrs[:col], slot).nil?` (a raw `nil?` on an untyped
-            // hash value is a rust gap), and on the ruby family a Cast to
-            // a String slot renders `.to_s`, which is never nil: every
-            // `update!(status: …)` ran `format_db_time(nil)` into the
-            // NOT NULL `created_at` and wrote it back EMPTY. Found by
-            // once-campfire-rust's model scenario
-            // (scripts/campfire-db-differential): every user a ban, an
-            // unban or a deactivation touched lost its created_at.
-            stmts.push(when_present(&col.name, normalize_assign));
+            ))
+        } else {
+            None
+        };
+
+        if ordered_dispatch {
+            let body = match normalize_assign {
+                Some(norm) => seq(vec![raw_assign, norm]),
+                None => raw_assign,
+            };
+            ordered_arms.push(crate::expr::Arm {
+                pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: col.name.clone() } },
+                guard: None,
+                body,
+            });
+        } else {
+            stmts.push(when_present(&col.name, raw_assign));
+            if let Some(norm) = normalize_assign {
+                // A SIBLING statement, not nested inside the `key?` guard.
+                // Nesting an `If` in then-position is a shape the python
+                // emitter renders on one line (`if a: if b: …`), which is a
+                // syntax error.
+                stmts.push(when_present(&col.name, norm));
+            }
         }
     }
 
-    // Association-object keys (`membership.update!(room: other_room)`)
-    // are DELIBERATELY not assignable here — the name is claimed so it
-    // can't fall through to the virtual-writer loop, and nothing is
-    // emitted for it.
-    //
-    // `synth_initialize` does support them, reading `attrs[:room].id`
-    // through a `Cast` to the target class. That only compiles because
-    // rust routes the constructor through a let-binding path that
-    // strips the statement: an attrs Hash is `HashMap<String,
-    // serde_json::Value>` on every strict target, and a model instance
-    // cannot be a `serde_json::Value`. Emitting it from an ordinary
-    // method makes the impossibility a compile error instead of a
-    // silently-dropped statement.
-    //
-    // THE COST WAS NOT NIL, and this note used to say it was: the key
-    // was SILENTLY DROPPED. campfire's `rooms(:designers).update!
-    // creator: users(:jz)` wrote nothing, `can_administer?` stayed
-    // false, and the test read as a permissions failure with nothing
-    // pointing at mass assignment.
-    //
-    // `lower::assoc_attr_key` closes it at the CALL SITE — the one
-    // place the record is still a typed expression rather than a hash
-    // value — rewriting the key to the foreign-key column and the value
-    // to its `id`, so what arrives here is an Integer and goes through
-    // the column loop above. Giving the attrs Hash a value type that
-    // can carry a record is still the deeper fix, and still a change to
-    // the whole mass-assignment seam (initialize included) rather than
-    // to `update` alone.
-    let assoc_names: std::collections::BTreeSet<Symbol> = model
-        .associations()
-        .into_iter()
-        .filter_map(|a| match a {
-            Association::BelongsTo { name, .. } => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
+    // Association-object keys (`membership.update!(room: other_room)`):
+    // on strict targets (`RuntimeRelation::Absent`) the attrs Hash is
+    // `HashMap<String, serde_json::Value>` and cannot carry a record
+    // instance, so `lower::assoc_attr_key` rewrites call sites and the
+    // key is claimed here to keep it out of the virtual-writer loop.
+    // On the Ruby family (`RuntimeRelation::Present`), `attrs` is a
+    // plain Ruby Hash that CAN hold records (including through dynamic
+    // `**{ vm: vm }.merge(...)` splats call-site rewriting cannot see),
+    // so dispatch column and `belongs_to` keys together in `attrs`
+    // iteration order so `{ vm: a, vm_id: b.id }` preserves the later
+    // key's value just like Rails' `assign_attributes`.
+    if ordered_dispatch {
+        for (name, writer) in ruby_belongs_to_writers {
+            let assign = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(self_ref()),
+                    method: writer,
+                    args: vec![lookup(&name)],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            ordered_arms.push(crate::expr::Arm {
+                pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: name } },
+                guard: None,
+                body: assign,
+            });
+        }
+        let key = Symbol::from("__rh_attr_key");
+        let key_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: key.clone() });
+        let case = Expr::new(Span::synthetic(), ExprNode::Case { scrutinee: key_ref, arms: ordered_arms });
+        let block = Expr::new(
+            Span::synthetic(),
+            ExprNode::Lambda {
+                params: vec![key],
+                rest_param: None,
+                extra_params: Vec::new(),
+                block_param: None,
+                block_locals: Vec::new(),
+                body: case,
+                block_style: Default::default(),
+            },
+        );
+        stmts.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(var_ref(attrs.clone())),
+                method: Symbol::from("each_key"),
+                args: Vec::new(),
+                block: Some(block),
+                parenthesized: false,
+            },
+        ));
+    }
 
     // Everything else the model can be assigned through: `attr_accessor`
     // / `attr_writer` virtuals, `typed_store` attrs, the Attributes API,
@@ -7421,7 +7605,14 @@ fn synth_update_hash(
     let typed_store: std::collections::BTreeSet<Symbol> =
         crate::lower::typed_store::typed_store_decls(&model.body).into_iter().flat_map(|(_, attrs)| attrs.into_iter().map(|a| a.name)).collect();
     let mut typed_store_arms: Vec<crate::expr::Arm> = Vec::new();
-    for field in virtual_writer_fields(model, table) {
+    let has_ones: Vec<Symbol> = model
+        .associations()
+        .filter_map(|a| match a {
+            Association::HasOne { name, through: None, .. } if runtime_relation == super::RuntimeRelation::Present => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    for field in virtual_writer_fields(model, table).into_iter().chain(autosaved_has_ones(model, runtime_relation)) {
         if assoc_names.contains(&field) {
             continue;
         }
@@ -7458,7 +7649,8 @@ fn synth_update_hash(
             typed_store_arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: field.clone() } }, guard: None, body: assign });
             continue;
         }
-        stmts.push(if password_field {
+        // A nil has_one is assigned: it takes the old target off.
+        stmts.push(if password_field || has_ones.contains(&field) {
             when_present(&field, assign)
         } else {
             guard_unless_nil(lookup(&field), assign)

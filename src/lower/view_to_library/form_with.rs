@@ -288,10 +288,34 @@ fn emit_form_inline(
         ));
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     }
-    let form_param = params
-        .first()
-        .cloned()
-        .unwrap_or_else(|| Symbol::from("form"));
+    let form_param = params.first().cloned().unwrap_or_else(|| {
+        // Parameterless `form_with ... do ... end` must not shadow an existing
+        // template local or `@ivar` parameter (e.g. `@form` -> `form`). Use a
+        // non-underscore-prefixed name so targets like Elixir (--warnings-as-errors)
+        // never warn on reads of generated `<name>_method`/`<name>_action` locals.
+        let taken = |cand: &str| {
+            ctx.locals.iter().any(|l| l == cand)
+                || ctx.ivar_params.iter().any(|l| l == cand)
+                || ctx.assigned_locals.iter().any(|l| l == cand)
+        };
+        let collides = |cand: &str| {
+            taken(cand)
+                || taken(&format!("{cand}_method"))
+                || taken(&format!("{cand}_action"))
+                || taken(&format!("{cand}_record"))
+        };
+        if !collides("form") {
+            Symbol::from("form")
+        } else {
+            let mut name = "rh_form".to_string();
+            let mut n = 1usize;
+            while collides(&name) {
+                name = format!("rh_form_{n}");
+                n += 1;
+            }
+            Symbol::from(name)
+        }
+    });
 
     // A form_for record is often a helper (Devise's `resource`), which a local of its name would not call.
     let record_local = find_kwarg_local_name(args).filter(|name| form_for.is_none() || ctx.locals.iter().any(|l| l == name));
@@ -438,6 +462,17 @@ fn emit_form_inline(
             {
                 *mp_val = var_ref.clone();
             }
+        }
+        if !entries.iter().any(|(k, _)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "allow_method_names_outside_object")
+        }) {
+            entries.push((
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from("allow_method_names_outside_object") } },
+                ),
+                Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+            ));
         }
         let options = Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: false });
         Expr::new(
@@ -709,12 +744,7 @@ fn bind_form_options_if_needed(
     }
 
     fn rewrite_opt(e: &Expr, ctx: &ViewCtx) -> Expr {
-        super::predicates::rewrite_predicates(
-            &rewrite_helpers_in_expr(e, ctx),
-            &ctx.nullable_locals,
-            &ctx.reference_reads,
-            &ctx.nilable_scalar_reads,
-        )
+        super::predicates::rewrite_predicates_in(&rewrite_helpers_in_expr(e, ctx), ctx)
     }
     fn bind_val(
         e: Expr,
@@ -823,12 +853,9 @@ fn emit_open_form_tag_led(
     lead: &[(Expr, Expr)],
 ) {
     let multipart = match multipart {
-        MultipartAttr::Dynamic(cond) => MultipartAttr::Dynamic(super::predicates::rewrite_predicates(
-            &rewrite_helpers_in_expr(&cond, ctx),
-            &ctx.nullable_locals,
-            &ctx.reference_reads,
-            &ctx.nilable_scalar_reads,
-        )),
+        MultipartAttr::Dynamic(cond) => MultipartAttr::Dynamic(
+            super::predicates::rewrite_predicates_in(&rewrite_helpers_in_expr(&cond, ctx), ctx),
+        ),
         other => other,
     };
     let mut parts: Vec<InterpPart> = vec![InterpPart::Text { value: "<form".to_string() }];
@@ -1001,8 +1028,7 @@ pub(super) fn emit_tag_builder_inline(
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     }
 
-    // The builder's attributes come from the (single) trailing opts hash
-    // or a keyword-splat hash (`**badge`).
+    // The builder's attributes come from trailing opts hashes and keyword splats (`**attrs`).
     let mut opts: Vec<(Expr, Expr)> = Vec::new();
     for arg in args {
         match &*arg.node {
@@ -1024,11 +1050,12 @@ pub(super) fn emit_tag_builder_inline(
         }
     }
 
+    let tag_name = element.replace('_', "-");
     let mut out: Vec<Expr> = Vec::new();
-    out.push(emit_open_builder_tag(element, &opts, ctx));
+    out.push(emit_open_builder_tag(&tag_name, &opts, ctx));
     let inner_ctx = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
     out.extend(walk_body(body, &inner_ctx));
-    out.push(accumulator_append_call(lit_str(format!("</{element}>")), ctx));
+    out.push(accumulator_append_call(lit_str(format!("</{tag_name}>")), ctx));
     out
 }
 
@@ -1067,8 +1094,9 @@ pub(super) fn emit_tag_builder_void_or_content(
         }
     }
 
-    let mut out: Vec<Expr> = vec![emit_open_builder_tag(element, &opts, ctx)];
-    if is_void_element(element) {
+    let tag_name = element.replace('_', "-");
+    let mut out: Vec<Expr> = vec![emit_open_builder_tag(&tag_name, &opts, ctx)];
+    if is_void_element(&tag_name) {
         return out;
     }
     if let Some(c) = content {
@@ -1081,7 +1109,7 @@ pub(super) fn emit_tag_builder_void_or_content(
         };
         out.push(accumulator_append_call(written, ctx));
     }
-    out.push(accumulator_append_call(lit_str(format!("</{element}>")), ctx));
+    out.push(accumulator_append_call(lit_str(format!("</{tag_name}>")), ctx));
     out
 }
 
@@ -1210,6 +1238,21 @@ fn emit_open_builder_tag(element: &str, opts: &[(Expr, Expr)], ctx: &ViewCtx) ->
 fn route_helperize(url: Expr, route_helpers: &impl Fn() -> Expr, ctx: &ViewCtx) -> Expr {
     if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*url.node {
         let m = method.as_str();
+        // A view local variable (`type_path`) or app helper (`memory_tab_path`)
+        // shadows `RouteHelpers` for `*_path`/`*_url`: leave it for normal
+        // local / helper resolution, while letting record locals (`url: comment`,
+        // `url: new_message`) fall through to the record-path resolver below.
+        let is_route_name = m.ends_with("_path") || m.ends_with("_url");
+        if is_route_name
+            && !ctx.model_singulars.contains(m)
+            && !ctx.ivar_models.contains_key(m)
+            && ((args.is_empty()
+                && (ctx.locals.iter().any(|l| l == m)
+                    || ctx.assigned_locals.iter().any(|l| l == m)))
+                || ctx.app_helper_names.contains(m))
+        {
+            return rewrite_helpers_in_expr(&url, ctx);
+        }
         // A record local in segment position projects to its id, the
         // same `rewrite_path_arg` every other url-position helper call
         // goes through. `form_with model: @bot, url: account_bot_path(@bot)`
@@ -1217,15 +1260,49 @@ fn route_helperize(url: Expr, route_helpers: &impl Fn() -> Expr, ctx: &ViewCtx) 
         // CRuby interpolated its inspect into the action, spinel raised
         // `no implicit conversion of User into Integer` — campfire's
         // bot edit page.
-        let route_args = super::helpers::rewrite_path_args(m, args, ctx);
+        let (seg_args, trailing_query) =
+            super::helpers::split_route_helper_query_arg(m, args, ctx);
+        let route_args = super::helpers::rewrite_path_args(m, seg_args, ctx);
         if m.ends_with("_path") {
-            return send(Some(route_helpers()), m, route_args, None, true);
+            let base = send(Some(route_helpers()), m, route_args, None, true);
+            return match trailing_query {
+                Some(extra) => send(
+                    Some(base),
+                    "+",
+                    vec![send(
+                        Some(route_helpers()),
+                        "query_suffix",
+                        vec![super::helpers::route_query_suffix_arg(extra, ctx)],
+                        None,
+                        true,
+                    )],
+                    None,
+                    false,
+                ),
+                None => base,
+            };
         }
         // `_url` absolute variants: RouteHelpers only generates `_path`
         // functions — the shared absolute-interp grounding (lobsters'
         // keybase form posts to `keybase_proofs_url`).
         if let Some(stem) = m.strip_suffix("_url") {
-            return super::absolute_url_interp(stem, route_args);
+            let base = super::absolute_url_interp(stem, route_args);
+            return match trailing_query {
+                Some(extra) => send(
+                    Some(base),
+                    "+",
+                    vec![send(
+                        Some(route_helpers()),
+                        "query_suffix",
+                        vec![super::helpers::route_query_suffix_arg(extra, ctx)],
+                        None,
+                        true,
+                    )],
+                    None,
+                    false,
+                ),
+                None => base,
+            };
         }
     }
     // A bare local/ivar `url:` naming a KNOWN MODEL is Rails'
@@ -2466,6 +2543,7 @@ mod tests {
             form_records: Vec::new(),
             nullable_locals: Default::default(),
             reference_reads: Default::default(),
+            model_classes: Default::default(),
             reference_targets: Default::default(),
             nested_record_classes: Default::default(),
             nilable_scalar_reads: Default::default(),
@@ -2488,11 +2566,16 @@ mod tests {
             direct_route_helpers: Default::default(),
             i18n: Default::default(),
             route_helper_arity: Default::default(),
+            route_helper_max_arity: Default::default(),
             form_wrappers: Default::default(),
             builder_overrides: Default::default(),
             hidden_autocomplete: false,
             nested_attributes: Default::default(),
             form_with_entry: true,
+            dynamic_form_fields: false,
+            app_has_custom_any: false,
+            app_has_own_blank: false,
+            ground_blank_calls: false,
             model_param_keys: Default::default(),
             stylesheets: Vec::new(),
             lexxy: false,

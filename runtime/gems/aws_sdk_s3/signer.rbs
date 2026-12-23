@@ -1,0 +1,22 @@
+module Aws
+  module S3
+    class Signer
+      ALGORITHM: String
+      UNSIGNED: String
+
+      def initialize: (String access_key_id, String secret_access_key, String session_token, String region) -> void
+      def sign: (String http_method, String host, String path, String query, Hash[String, String] headers, String content_sha256, ::Time time) -> Hash[String, String]
+      def presign: (String http_method, String host, String path, String query, Hash[String, String] headers, Integer expires_in, ::Time time) -> String
+      def self.sha256: (String data) -> String
+      def self.sha256_of: (untyped body) -> String
+      def self.escape: (untyped text) -> String
+      def self.escape_path: (String path) -> String
+      def _signature: (String http_method, String path, String query, Hash[String, String] headers, String content_sha256, String stamp) -> String
+      def _sorted: (String query) -> String
+      def _names: (Hash[String, String] headers) -> String
+      def _scope: (String stamp) -> String
+      def _credential: (String stamp) -> String
+      def _hmac: (String key, String text) -> String
+    end
+  end
+end

@@ -15,6 +15,7 @@
 # `RouteTable`: a nested `RouteTable` hides the emitted top-level
 # `RouteTable` that `recognize_path` reads.
 require "uri"
+require "openssl"
 
 module ActionController
   # Raised by `recognize_path` for a verb that Rails does not accept.
@@ -31,6 +32,57 @@ module Rails
 
     def routes
       RouteSet
+    end
+
+    # Rails' `ActiveSupport::CachingKeyGenerator` over `secret_key_base`
+    # (1000 iterations). Rails 8.1's `active_support.set_key_generator_hash_digest_class`
+    # switches `ActiveSupport::KeyGenerator.hash_digest_class` from SHA1 to SHA256
+    # inside `config.after_initialize` (AFTER `config/initializers/*.rb` run), so an
+    # initializer that calls `Rails.application.key_generator` constructs and caches a
+    # SHA1-backed generator for `secret_key_base`, while callers after boot get SHA256.
+    # Cached at the class level because `Rails.application` allocates a fresh
+    # `Application` wrapper on each call; secret is snapshotted (`dup.freeze`)
+    # so in-place mutations (`Rails.secret_key_base.replace(...)`) invalidate.
+    def key_generator
+      Rails::Application.cached_key_generator(secret_key_base.to_s)
+    end
+
+    def self.with_initializer_key_generator_digest
+      prev = @initializer_key_generator_digest
+      @initializer_key_generator_digest = true
+      yield
+    ensure
+      @initializer_key_generator_digest = prev
+    end
+
+    def self.cached_key_generator(secret)
+      if @key_generator.nil? || @key_generator_secret != secret
+        snapshot = secret.dup.freeze
+        @key_generator_secret = snapshot
+        digest = @initializer_key_generator_digest ? "SHA1" : "SHA256"
+        @key_generator = KeyGenerator.new(snapshot, digest: digest)
+      end
+      @key_generator
+    end
+
+    class KeyGenerator
+      def initialize(secret, iterations: 1000, digest: "SHA256")
+        @secret = secret
+        @iterations = iterations
+        @digest = digest
+        @cache = {}
+      end
+
+      def generate_key(salt, key_size = 64)
+        key = [salt.to_s, key_size]
+        @cache[key] ||= OpenSSL::KDF.pbkdf2_hmac(
+          @secret,
+          salt: salt.to_s,
+          iterations: @iterations,
+          length: key_size,
+          hash: @digest
+        )
+      end
     end
 
     # Rack interface (`Puma::Server.new(Rails.application, ...)`): lazily
@@ -78,6 +130,34 @@ module Rails
 
       def self.url_helpers
         UrlHelpers
+      end
+
+      RoutePathSpec = Struct.new(:spec)
+      RouteDescriptor = Struct.new(:verb, :path, :defaults, :name, :internal)
+
+      # Rails' `Rails.application.routes.routes` enumerable of route objects
+      # exposing `verb`, `path.spec.to_s`, `defaults` (`{ controller:, action: }`),
+      # `name`, and `internal`.
+      def self.routes
+        (drawn_table + ActiveStorage::Routes.table).map do |route|
+          ctrl = CONTROLLER_PATHS[route.controller] ||
+                 (defined?(::RouteTable) && ::RouteTable.const_defined?(:CONTROLLER_PATHS) ? ::RouteTable::CONTROLLER_PATHS[route.controller] : nil) ||
+                 route.controller.to_s
+          defaults = if route.controller == :roundhouse_redirects
+            {}
+          else
+            { controller: ctrl, action: route.action.to_s }
+          end
+          spec_str = route.pattern.to_s
+          spec_str = "#{spec_str}(.:format)" unless spec_str.include?("(.:format)")
+          RouteDescriptor.new(
+            route.verb.to_s,
+            RoutePathSpec.new(spec_str),
+            defaults,
+            nil,
+            route.controller.to_s.start_with?("active_storage_")
+          )
+        end
       end
 
       # Rails' `recognize_path` for one path. The result has Symbol

@@ -91,13 +91,11 @@ end
         .expect("token_cache.rb emitted");
 
     assert!(
-        cache_rb.contains("ActiveSupport::Duration.time_operand(TokenCache::GRACE)")
-            || cache_rb.contains("TokenCache::GRACE.value")
-            || cache_rb.contains("ActiveSupport::Duration.sub(Time.now.utc - TokenCache::FRESH_FOR.value, TokenCache::GRACE)"),
+        cache_rb.contains("ActiveSupport::Duration.before_time(ActiveSupport::Duration.before_time(ActiveSupport.now, TokenCache::FRESH_FOR), TokenCache::GRACE)"),
         "expected chained `Time.current - FRESH_FOR - GRACE` to unwrap GRACE:\n{cache_rb}"
     );
     assert!(
-        cache_rb.contains("TokenCache::REFRESH_BEFORE.value")
+        cache_rb.contains("ActiveSupport::Duration.before_time(entry[:expires_at], TokenCache::REFRESH_BEFORE)")
             || cache_rb.contains("ActiveSupport::Duration.sub(entry[:expires_at], TokenCache::REFRESH_BEFORE)"),
         "expected `entry[:expires_at] - REFRESH_BEFORE` to handle Time unwrap safely:\n{cache_rb}"
     );
@@ -175,6 +173,7 @@ end
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let script = r#"
 require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/active_support_duration"
+require_relative "runtime/ruby/active_support_ext"
 
 class CustomClock
   def +(other)
@@ -351,7 +350,7 @@ end
         .expect("mixed_duration.rb emitted");
     assert!(
         mixed_rb.contains("recv.is_a?(Time)")
-            && mixed_rb.contains("ActiveSupport::Duration.time_operand(bag[:offset])")
+            && mixed_rb.contains("ActiveSupport::Duration.time_minus(recv, bag[:offset])")
             && !mixed_rb.contains("ActiveSupport::Duration.sub(recv"),
         "expected runtime Time guard for mixed receiver with untyped operand:\n{mixed_rb}"
     );

@@ -52,7 +52,9 @@ class CountColumnTest < ActiveSupport::TestCase
     assert_equal 0, Comment.having("COUNT(*) > 10").count(:commenter)
     assert_equal 4, Comment.having("COUNT(*) > 1").count(:commenter)
     assert_equal 0, Comment.having("COUNT(*) > 10").count
-    assert_raises(NotImplementedError) { Comment.group(:body).count(:all) }
+    assert_equal({ "one" => 1, "two" => 3 }, Comment.group(:body).count(:all))
+    grouped = Comment.group(:body)
+    assert_raises(NotImplementedError) { grouped.count(:all) }
     assert_equal 2, Comment.limit(2).count
     assert_equal 1, Comment.offset(3).count
     assert_equal 0, Comment.limit(0).count

@@ -197,6 +197,46 @@ enum Kind {
     BelongsTo,
 }
 
+/// The child's `belongs_to` that Rails sets to the owner when a record of the owner's association `name` is built
+/// or assigned.
+pub(super) fn inverse_name(
+    model: &Model,
+    name: &Symbol,
+    foreign_key: &Symbol,
+    as_interface: Option<&Symbol>,
+    target_model: &Model,
+    sources: &[crate::span::SourceFile],
+) -> Option<String> {
+    target_model.associations().find_map(|a| match (a, as_interface) {
+        (Association::BelongsTo { name, polymorphic: true, .. }, Some(as_name)) if name == as_name => {
+            Some(name.as_str().to_string())
+        }
+        // The owner's reflection decides, as `build` sets the
+        // inverse from it: an `inverse_of:` name there, or
+        // Rails' inference, which neither side's `foreign_key:`
+        // nor `inverse_of: false` allows. The child's own
+        // `inverse_of:` name doesn't. Without one, a child built
+        // on a new owner is validated without its owner, so its
+        // "must exist" stands.
+        (Association::BelongsTo { name: inverse_name, foreign_key: fk, polymorphic: false, .. }, None) if fk == foreign_key => {
+            let span_of = |m: &Model, n: &Symbol| m.spanned_associations().find(|(_, a)| a.name() == n).map(|(s, _)| s);
+            let owner_span = span_of(model, name);
+            let child_span = span_of(target_model, inverse_name);
+            let option = |span: Option<crate::span::Span>, key: &str| span.and_then(|s| declared_value(sources, s, key));
+            let owner_inverse = option(owner_span, "inverse_of");
+            let child_inverse = option(child_span, "inverse_of");
+            let has = |span: Option<crate::span::Span>, key: &str| option(span, key).is_some();
+            let inferred = owner_inverse.is_none()
+                && !has(owner_span, "foreign_key")
+                && !has(child_span, "foreign_key")
+                && child_inverse != Some(OptionValue::Off);
+            let named = owner_inverse == Some(OptionValue::Name(inverse_name.as_str().to_string()));
+            (inferred || named).then(|| inverse_name.as_str().to_string())
+        }
+        _ => None,
+    })
+}
+
 fn targets(
     model: &Model,
     names: &[Symbol],
@@ -262,36 +302,7 @@ fn targets(
             // polymorphic: true` is the inverse, and its `_type` column holds
             // the owner's `polymorphic_name` (its STI base class).
             let inverse = (kind != Kind::BelongsTo)
-                .then(|| {
-                    target_model.associations().find_map(|a| match (a, as_interface) {
-                        (Association::BelongsTo { name, polymorphic: true, .. }, Some(as_name)) if name == as_name => {
-                            Some(name.as_str().to_string())
-                        }
-                        // The owner's reflection decides, as `build` sets the
-                        // inverse from it: an `inverse_of:` name there, or
-                        // Rails' inference, which neither side's `foreign_key:`
-                        // nor `inverse_of: false` allows. The child's own
-                        // `inverse_of:` name doesn't. Without one, a child built
-                        // on a new owner is validated without its owner, so its
-                        // "must exist" stands.
-                        (Association::BelongsTo { name: inverse_name, foreign_key: fk, polymorphic: false, .. }, None) if fk == foreign_key => {
-                            let span_of = |m: &Model, n: &Symbol| m.spanned_associations().find(|(_, a)| a.name() == n).map(|(s, _)| s);
-                            let owner_span = span_of(model, name);
-                            let child_span = span_of(target_model, inverse_name);
-                            let option = |span: Option<crate::span::Span>, key: &str| span.and_then(|s| declared_value(sources, s, key));
-                            let owner_inverse = option(owner_span, "inverse_of");
-                            let child_inverse = option(child_span, "inverse_of");
-                            let has = |span: Option<crate::span::Span>, key: &str| option(span, key).is_some();
-                            let inferred = owner_inverse.is_none()
-                                && !has(owner_span, "foreign_key")
-                                && !has(child_span, "foreign_key")
-                                && child_inverse != Some(OptionValue::Off);
-                            let named = owner_inverse == Some(OptionValue::Name(inverse_name.as_str().to_string()));
-                            (inferred || named).then(|| inverse_name.as_str().to_string())
-                        }
-                        _ => None,
-                    })
-                })
+                .then(|| inverse_name(model, name, foreign_key, as_interface.as_ref(), target_model, sources))
                 .flatten();
             let polymorphic_type = as_interface.as_ref().map(|as_name| {
                 // An STI subclass is a library class inheriting this
@@ -316,7 +327,7 @@ fn targets(
 }
 
 /// `"comments"` → `"Comments"`, as `humanize` reads an association name.
-fn humanize(name: &str) -> String {
+pub(super) fn humanize(name: &str) -> String {
     let spaced = name.replace('_', " ");
     let mut chars = spaced.chars();
     match chars.next() {
@@ -329,7 +340,7 @@ fn humanize(name: &str) -> String {
 /// imports them: "Comments body can't be blank", key `comments.body`,
 /// each distinct message once (`added`, the calling method's list of the
 /// messages it has added).
-fn copied_errors(name: &str, human: &str, skip_inverse: &str) -> String {
+pub(super) fn copied_errors(name: &str, human: &str, skip_inverse: &str) -> String {
     format!(
         "      child.errors.each do |error|\n        attribute = error.attribute.to_s\n{skip_inverse}        full = \"{human} \" + attribute.tr(\"_\", \" \") + \" \" + error.message\n        next if added.include?(full)\n        added << full\n        errors << full\n        error_details << ActiveRecord::ErrorDetail.new(\"{name}.\" + attribute, error.type.to_s, error.message, full, true, true)\n      end\n"
     )
@@ -341,7 +352,9 @@ fn copied_errors(name: &str, human: &str, skip_inverse: &str) -> String {
 /// `__autosave_<name>_save` marker makes the reader keep what it loads
 /// (`lower::model_to_library::associations`), so once `<name>_loaded?`
 /// the reader answers those objects, the ones the app edited, without a
-/// query; read through it, the children are typed.
+/// query; read through it, the children are typed. A child marked for
+/// destruction is not validated, is destroyed ahead of the others' saves
+/// and leaves the collection.
 pub(crate) fn autosave_source(name: &str, class: &str, human: &str, skip_inverse: &str, staged: bool) -> String {
     let copied = copied_errors(name, human, skip_inverse);
     // Under nested attributes, a loaded child the writer holds is checked by
@@ -356,7 +369,7 @@ pub(crate) fn autosave_source(name: &str, class: &str, human: &str, skip_inverse
         (String::new(), String::new())
     };
     format!(
-        "  def __autosave_{name}_valid\n    return unless {name}_loaded?\n    added = []\n    {name}.each do |entry|\n      next unless entry.is_a?({class})\n      child = entry\n{skip_valid}      next unless child.changed?\n      next if child.valid?\n{copied}    end\n  end\n\n  validate :__autosave_{name}_valid\n\n  def __autosave_{name}_save\n    return unless {name}_loaded?\n    {name}.each do |child|\n{skip_save}      child.save! if child.changed?\n    end\n  end\n\n  after_save :__autosave_{name}_save\n\n"
+        "  def __autosave_{name}_valid\n    return unless {name}_loaded?\n    added = []\n    {name}.each do |entry|\n      next unless entry.is_a?({class})\n      child = entry\n{skip_valid}      next if child.marked_for_destruction?\n      next unless child.changed?\n      next if child.valid?\n{copied}    end\n  end\n\n  validate :__autosave_{name}_valid\n\n  def __autosave_{name}_save\n    return unless {name}_loaded?\n    __rh_kept = []\n    __rh_gone = []\n    {name}.each {{ |child| child.marked_for_destruction? ? __rh_gone << child : __rh_kept << child }}\n    unless __rh_gone.empty?\n      __rh_gone.each {{ |child| child.destroy! if child.persisted? }}\n      _preload_{name}(__rh_kept)\n    end\n    {name}.each do |child|\n{skip_save}      child.save! if child.changed?\n    end\n  end\n\n  after_save :__autosave_{name}_save\n\n"
     )
 }
 
@@ -427,7 +440,7 @@ fn source(target: &Target) -> String {
     };
     let writer = if *kind == Kind::HasMany {
         format!(
-            "  def {name}_attributes=(attributes)\n    {ivar} = [] if {ivar}.nil?\n    {doomed} = [] if {doomed}.nil?\n    entries = attributes.is_a?(Hash) ? attributes.values : attributes\n{limit_check}    entries.each do |entry|\n      {decode}      if id.nil? || id.to_s.empty?\n{skip_inner}        unless destroy\n          child = {class}.new(attrs)\n          child.{foreign_key} = self.id unless new_record?\n          {ivar} << child\n        end\n      else\n        existing = nil\n        {name}.each {{ |record| existing = record if record.id.to_s == id.to_s }}\n        {not_found} if existing.nil?\n{skip_inner}        if destroy\n          {doomed} << existing\n        else\n          attrs.each {{ |key, value| existing[key] = value }}\n          {ivar} << existing\n        end\n      end\n    end\n  end\n\n"
+            "  def {name}_attributes=(attributes)\n    {ivar} = [] if {ivar}.nil?\n    {doomed} = [] if {doomed}.nil?\n    entries = attributes.is_a?(Hash) ? attributes.values : attributes\n{limit_check}    entries.each do |entry|\n      {decode}      if id.nil? || id.to_s.empty?\n{skip_inner}        unless destroy\n          child = {class}.new(attrs)\n          child.{foreign_key} = self.id unless new_record?\n          {ivar} << child\n        end\n      else\n        existing = nil\n        {name}.each {{ |record| existing = record if record.id.to_s == id.to_s }}\n        {not_found} if existing.nil?\n{skip_inner}        if destroy\n          existing.mark_for_destruction\n          {doomed} << existing\n        else\n          attrs.each {{ |key, value| existing[key] = value }}\n          {ivar} << existing\n        end\n      end\n    end\n  end\n\n"
         )
     } else {
         // has_one: the record already there is replaced by the one built.
@@ -444,27 +457,41 @@ fn source(target: &Target) -> String {
         // pending is reset only once the entry is accepted, so an entry
         // that raises `RecordNotFound` changes nothing.
         format!(
-            "  def {name}_attributes=(attributes)\n    entry = attributes\n    built = {built}\n    {decode}    if id.nil? || id.to_s.empty?\n{skip_outer}      {ivar} = []\n      {doomed} = []\n      unless destroy\n        if built.nil?\n          built = {class}.new(attrs)\n{set_key}          {built} = built\n{replace_old}        else\n          attrs.each {{ |key, value| built[key] = value }}\n        end\n      end\n      {ivar} << built unless built.nil?\n    else\n      {not_found} unless built.nil?\n      existing = {name}\n      {not_found} if existing.nil? || existing.id.to_s != id.to_s\n{skip_outer}      {ivar} = []\n      {doomed} = []\n      if destroy\n        {doomed} << existing\n      else\n        attrs.each {{ |key, value| existing[key] = value }}\n        {ivar} << existing\n      end\n    end\n  end\n\n"
+            "  def {name}_attributes=(attributes)\n    entry = attributes\n    built = {built}\n    {decode}    if id.nil? || id.to_s.empty?\n{skip_outer}      {ivar} = []\n      {doomed} = []\n      unless destroy\n        if built.nil?\n          built = {class}.new(attrs)\n{set_key}          {built} = built\n{replace_old}        else\n          attrs.each {{ |key, value| built[key] = value }}\n        end\n      end\n      {ivar} << built unless built.nil?\n    else\n      {not_found} unless built.nil?\n      existing = {name}\n      {not_found} if existing.nil? || existing.id.to_s != id.to_s\n{skip_outer}      {ivar} = []\n      {doomed} = []\n      if destroy\n        existing.mark_for_destruction\n        {doomed} << existing\n      else\n        attrs.each {{ |key, value| existing[key] = value }}\n        {ivar} << existing\n      end\n    end\n  end\n\n"
         )
     };
     let skip_inverse = inverse
         .as_ref()
-        .map(|inverse| format!("        next if attribute == \"{inverse}\"\n"))
+        .map(|inverse| format!("        next if attribute == \"{inverse}\" && error.type.to_s == \"blank\"\n"))
         .unwrap_or_default();
     let copied = copied_errors(name, &human, &skip_inverse);
     let validate = format!(
-        "  def __nested_{name}_valid\n    return if {ivar}.nil?\n    added = []\n    {ivar}.each do |entry|\n      next unless entry.is_a?({class})\n      child = entry\n      next if child.valid?\n{copied}    end\n  end\n\n  validate :__nested_{name}_valid\n\n"
+        "  def __nested_{name}_valid\n    return if {ivar}.nil?\n    added = []\n    {ivar}.each do |entry|\n      next unless entry.is_a?({class})\n      child = entry\n      next if child.marked_for_destruction?\n      next if child.valid?\n{copied}    end\n  end\n\n  validate :__nested_{name}_valid\n\n"
     );
     let validate = if *kind == Kind::HasMany { validate + &autosave_source(name, class, &human, &skip_inverse, true) } else { validate };
+    // Rails destroys a has_many's records with `destroy!`, so one that refuses rolls the save back, and a singular
+    // target with `destroy`.
+    let destroy_call = if *kind == Kind::HasMany { "destroy!" } else { "destroy" };
+    // Not one whose mark `reload` took off. A singular target still loaded is destroyed below, once.
+    let still_doomed = if *kind == Kind::HasMany {
+        "record.marked_for_destruction? && !record.destroyed?".to_string()
+    } else {
+        format!("record.marked_for_destruction? && !record.destroyed? && !({name}_loaded? && record.equal?(self.{name}))")
+    };
     let destroy_doomed = format!(
-        "    unless {doomed}.nil?\n      gone = {doomed}\n      {doomed} = nil\n      gone.each {{ |record| record.destroy }}\n    end\n"
+        "    unless {doomed}.nil?\n      __rh_gone = {doomed}\n      {doomed} = nil\n      __rh_gone.each {{ |record| record.{destroy_call} if {still_doomed} }}\n    end\n"
+    );
+    // A singular target the app itself marked: nested attributes autosave it.
+    let destroy_marked = |clear: &str, destroy: &str| format!(
+        "    if {name}_loaded?\n      __rh_target = {name}\n      if !__rh_target.nil? && __rh_target.marked_for_destruction?\n{clear}        {destroy}\n      end\n    end\n"
     );
     let save = match kind {
         Kind::BelongsTo => format!(
-            "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        child.save!\n        self.{foreign_key} = child.id\n      end\n    end\n    self.{foreign_key} = nil unless {doomed}.nil? || {doomed}.empty?\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_marked\n    !{doomed}.nil? && !{doomed}.empty?\n  end\n\n"
+            "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.save!\n        self.{foreign_key} = child.id\n      end\n    end\n{destroy_target}    self.{foreign_key} = nil if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_marked\n    return true if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n    return false unless {name}_loaded?\n    __rh_target = {name}\n    !__rh_target.nil? && __rh_target.marked_for_destruction?\n  end\n\n",
+            destroy_target = destroy_marked(&format!("        self.{foreign_key} = nil\n"), "throw :abort if __rh_target.persisted? && !__rh_target.destroy")
         ),
         Kind::HasMany | Kind::HasOne => {
-            let reset = if *kind == Kind::HasMany { format!("    reload_{name}\n") } else { String::new() };
+            let reset = if *kind == Kind::HasMany { format!("    reload_{name}\n") } else { destroy_marked("", "__rh_target.destroy if __rh_target.persisted?") };
             let set_type = polymorphic_type
                 .as_ref()
                 .map(|(column, owner_type)| format!("        child.{column} = \"{owner_type}\"\n"))
@@ -491,7 +518,7 @@ fn source(target: &Target) -> String {
                 )
             };
             replace_old + &format!(
-                "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        child.{foreign_key} = id\n{set_type}        child.save!\n      end\n    end\n{destroy_doomed}{reset}  end\n\n  after_save :__nested_{name}_save\n\n"
+                "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.{foreign_key} = id\n{set_type}        child.save!\n      end\n    end\n{destroy_doomed}{reset}  end\n\n  after_save :__nested_{name}_save\n\n"
             )
         }
     };
@@ -671,12 +698,12 @@ fn belongs_to_autosave_source(name: &str, foreign_key: &str, assoc_pk: &str, hum
     } else {
         let copied = copied_errors(name, human, "");
         format!(
-            "  def __autosave_{name}_valid\n    return if @__autosave_{name}_validating\n    return unless {name}_loaded?\n    child = {name}\n    return if child.nil?\n    return unless child.new_record? || child.changed?\n    @__autosave_{name}_validating = true\n    begin\n      return if child.valid?\n      added = []\n{copied}    ensure\n      @__autosave_{name}_validating = false\n    end\n  end\n\n  validate :__autosave_{name}_valid\n\n"
+            "  def __autosave_{name}_valid\n    return if @__autosave_{name}_validating\n    return unless {name}_loaded?\n    child = self.{name}\n    return if child.nil?\n    return if child.marked_for_destruction?\n    return unless child.new_record? || child.changed?\n    @__autosave_{name}_validating = true\n    begin\n      return if child.valid?\n      added = []\n{copied}    ensure\n      @__autosave_{name}_validating = false\n    end\n  end\n\n  validate :__autosave_{name}_valid\n\n"
         )
     };
     let save_call = if skip_validate { "save!(validate: false)" } else { "save!" };
     format!(
-        "{valid_block}  def __autosave_{name}_save\n    return unless {name}_loaded?\n    child = {name}\n    return if child.nil?\n    return unless child.new_record? || child.changed?\n    child.{save_call}\n    self.{foreign_key} = child.{assoc_pk} if self.{foreign_key} != child.{assoc_pk}\n  end\n\n  before_save :__autosave_{name}_save\n\n"
+        "{valid_block}  def __autosave_{name}_save\n    return unless {name}_loaded?\n    child = self.{name}\n    return if child.nil?\n    if child.marked_for_destruction?\n      self.{foreign_key} = nil\n      throw :abort if child.persisted? && !child.destroy\n      return\n    end\n    return unless child.new_record? || child.changed?\n    child.{save_call}\n    self.{foreign_key} = child.{assoc_pk} if self.{foreign_key} != child.{assoc_pk}\n  end\n\n  before_save :__autosave_{name}_save\n\n  def __autosave_{name}_marked\n    return false unless {name}_loaded?\n    child = self.{name}\n    !child.nil? && child.marked_for_destruction?\n  end\n\n"
     )
 }
 

@@ -168,23 +168,48 @@ fn a_sorbet_annotation_on_a_model_is_not_reported_as_unlowered_dsl() {
 }
 
 #[test]
-fn a_tableless_active_model_under_lib_stays_a_library_class() {
-    // The narrower rule, and why it is narrower. `classify_class_file`
-    // also answers `Model` for a superclass-less class that includes
-    // `ActiveModel::Model` — a TABLELESS model. Outside `app/models`
-    // that is left as a library class on purpose: a reopen of a
-    // framework class from `lib/` includes things the emit handles its
-    // own way, and routing it to the model path breaks that. The
-    // existing `active_model_model_library_class` cases caught this
-    // when the first version of this change was too broad.
-    let emitted = emitted(
-        &[(
-            "lib/rails_ext/embed.rb",
-            "class Embed\n  include ActiveModel::Model\n\n  def label\n    \"x\"\n  end\nend\n",
-        )],
-        "embed.rb",
-    );
-    assert!(emitted.contains("def label"), "got:\n{emitted}");
-    // A model would have been given a table's accessors; this has none.
-    assert!(!emitted.contains("def note"), "got:\n{emitted}");
+fn a_tableless_active_model_is_one_in_any_directory() {
+    for path in ["app/models/embed.rb", "app/services/embed.rb", "lib/rails_ext/embed.rb"] {
+        let emitted = emitted(
+            &[(path, "class Embed\n  include ActiveModel::Model\n\n  attr_accessor :href\n  validates :href, presence: true\n\n  def label\n    \"x\"\n  end\nend\n")],
+            "embed.rb",
+        );
+        assert!(emitted.contains("def label"), "{path}:\n{emitted}");
+        assert!(emitted.contains("def error_details"), "{path}:\n{emitted}");
+        assert!(!emitted.contains("include ActiveModel"), "{path}:\n{emitted}");
+        // No table, so no table's accessors.
+        assert!(!emitted.contains("def note"), "{path}:\n{emitted}");
+    }
+}
+
+/// A gem file a form requires loads at boot, as one a plain service requires does.
+#[test]
+fn a_gem_file_a_form_requires_is_loaded_at_boot() {
+    for include in ["", "  include ActiveModel::Model\n"] {
+        let form = format!("require \"tally/extras\"\n\nclass CountForm\n{include}  attr_accessor :name\n\n  def label\n    \"n\"\n  end\nend\n");
+        let files = [
+            ("Gemfile", "gem \"tally\", path: \"vendor/tally\", require: false\n"),
+            ("Gemfile.lock", "PATH\n  remote: vendor/tally\n  specs:\n    tally (0.1.0)\n\nGEM\n  specs:\n\nDEPENDENCIES\n  tally!\n"),
+            ("vendor/tally/tally.gemspec", "Gem::Specification.new do |s|\n  s.name = \"tally\"\n  s.version = \"0.1.0\"\nend\n"),
+            ("vendor/tally/lib/tally.rb", "module Tally\n  LOADED = []\nend\n"),
+            ("vendor/tally/lib/tally/extras.rb", "require \"tally\"\nTally::LOADED << :extras\n"),
+            ("app/services/count_form.rb", form.as_str()),
+        ];
+        let tree = files.iter().map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec())).collect();
+        let app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+        assert!(app.boot_gem_entries.iter().any(|e| e.ends_with("tally/extras.rb")), "{include:?}: {:?}", app.boot_gem_entries);
+    }
+}
+
+/// Where a class sits in a namespace does not decide whether it is a model: campfire's
+/// `ActionText::Attachment::OpengraphEmbed` in `lib/` is one, as the same form in `app/services` is.
+#[test]
+fn a_form_under_a_framework_namespace_is_a_model() {
+    let form = "class ActionText::Attachment::OpengraphEmbed\n  include ActiveModel::Model\n  attr_accessor :href\nend\n";
+    for path in ["lib/rails_ext/opengraph_embed.rb", "app/services/opengraph_embed.rb"] {
+        let tree = [(PathBuf::from(path), form.as_bytes().to_vec())].into_iter().collect();
+        let app = ingest_app_from_tree(tree).expect("ingest");
+        let models: Vec<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
+        assert_eq!(models, ["ActionText::Attachment::OpengraphEmbed"], "{path}");
+    }
 }

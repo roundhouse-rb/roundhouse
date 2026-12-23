@@ -2,12 +2,10 @@
 //! class, not a tableless model.
 //!
 //! The tableless-model path (`ingest::library_class::classify_class_file`
-//! → `ClassKind::Model`) only looks at `app/models/`. campfire reopens
-//! `ActionText::Attachment::OpengraphEmbed` from `lib/rails_ext/`, so it
-//! is a library class no matter what it includes, and the `include`
-//! survived into the emit — where `ActiveModel` is defined nowhere and
-//! the class raised `NameError` at load time. That was one of the six
-//! constants blocking a stub-free campfire boot.
+//! → `ClassKind::Model`) takes a file's primary class, so one nested in
+//! another class is a library class whatever it includes. Its `include`
+//! survived into the emit, where `ActiveModel` is defined nowhere and the
+//! class raised `NameError` at load time.
 //!
 //! What the pass owes the class is the three methods the module
 //! actually supplies at our call sites: the attribute-hash constructor,
@@ -26,7 +24,7 @@ fn emitted(lib_src: &str) -> (String, Vec<String>) {
         PathBuf::from("db/schema.rb"),
         b"ActiveRecord::Schema.define do\n  create_table \"posts\", force: :cascade do |t|\n    t.string \"body\", null: false\n  end\nend\n".to_vec(),
     );
-    tree.insert(PathBuf::from("lib/embed.rb"), lib_src.as_bytes().to_vec());
+    tree.insert(PathBuf::from("lib/embed.rb"), format!("class Host\n  def host\n    1\n  end\n\n{lib_src}end\n").into_bytes());
     let mut app = ingest_app_from_tree(tree).expect("ingest");
     let diags = roundhouse::session::analyze_and_lower(&mut app);
     let out = emit_library(&app)
@@ -109,4 +107,21 @@ end
     assert!(!src.contains("def initialize(attrs"), "{src}");
     assert_eq!(residue.len(), 1, "{residue:?}");
     assert!(residue[0].contains("its own initialize"), "{residue:?}");
+}
+
+/// Analysis types `errors` from the module, so only this pass can say the
+/// emitted class has none.
+#[test]
+fn a_read_of_errors_is_an_error() {
+    let mut tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    tree.insert(
+        PathBuf::from("app/services/host.rb"),
+        b"class Host\n  def host\n    1\n  end\n\n  class Form\n    include ActiveModel::Model\n    attr_accessor :title\n\n    def problems\n      errors.full_messages\n    end\n  end\nend\n".to_vec(),
+    );
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    let diags = roundhouse::session::analyze_and_lower(&mut app);
+    assert!(
+        diags.iter().any(|d| d.severity == roundhouse::diagnostic::Severity::Error && d.message.contains("reads `errors`")),
+        "{diags:?}"
+    );
 }

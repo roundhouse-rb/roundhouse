@@ -598,6 +598,7 @@ fn transpile(
     // queue_adapter :sidekiq is honored on the Ruby family only; the other
     // targets say once that the app's jobs run in process there.
     analyze_diags.extend(roundhouse::lower::job_payload::sidekiq_adapter_target_warning(&app, target));
+    analyze_diags.extend(roundhouse::lower::counter_cache_target::counter_cache_target_warnings(&app, target));
 
     // A diagnostic whose root cause is a recorded ingest gap is OUR
     // coverage problem, not the app's: the nil placeholder survey mode
@@ -849,7 +850,7 @@ fn transpile(
     // They never became `EmittedFile`s (that type's content is a
     // `String`), so before this they were dropped without a word.
     let assets = project::write_binary_assets(&app.binary_assets, &files, out)?;
-    if target == BuildTarget::Futamura {
+    if matches!(target, BuildTarget::Futamura | BuildTarget::Ruby | BuildTarget::Jruby) {
         project::copy_exec_bits(input, &files, out)?;
     }
     eprintln!(

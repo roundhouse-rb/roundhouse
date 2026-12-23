@@ -5,28 +5,32 @@
 
 use super::{emit_and_run, native_http};
 
-/// Builds a real-blog probe route; `wrapping` controls ParamsWrapper.
-fn probe_app(wrapping: bool) -> emit_and_run::Overlay {
-    let app = emit_and_run::real_blog()
-        .edit(
-            "app/controllers/articles_controller.rb",
-            "\n  private\n",
-            "\n  def request_probe\n    render plain: JSON.generate({ \"body\" => request.request_parameters, \"params\" => params }), content_type: \"application/json\"\n  end\n\n  private\n",
-        )
+const PROBE: &str = "  def request_probe\n    render plain: JSON.generate({ \"body\" => request.request_parameters, \"params\" => params }), content_type: \"application/json\"\n  end\n";
+
+/// A real-blog probe route whose controller wraps its parameters.
+fn wrapping_app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit("app/controllers/articles_controller.rb", "\n  private\n", &format!("\n{PROBE}\n  private\n"))
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
             "  root \"articles#index\"\n  post \"/__json_params/:id\", to: \"articles#request_probe\"\n",
-        );
-    if wrapping {
-        app
-    } else {
-        app.edit(
-            "app/controllers/articles_controller.rb",
-            "class ArticlesController < ApplicationController\n",
-            "class ArticlesController < ApplicationController\n  wrap_parameters false\n",
         )
-    }
+}
+
+/// The same probe without the wrapping.
+fn unwrapped_app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        // Not `wrap_parameters false` on ArticlesController: a test sharing the build posts it JSON that Rails wraps.
+        .write(
+            "app/controllers/unwrapped_probes_controller.rb",
+            &format!("class UnwrappedProbesController < ApplicationController\n  wrap_parameters false\n\n{PROBE}end\n"),
+        )
+        .edit(
+            "config/routes.rb",
+            "  root \"articles#index\"\n",
+            "  root \"articles#index\"\n  post \"/__unwrapped_params/:id\", to: \"unwrapped_probes#request_probe\"\n",
+        )
 }
 
 /// Checks the native response and decodes its JSON, including server logs
@@ -49,13 +53,13 @@ fn decoded(response: &native_http::Response, log: &str) -> serde_json::Value {
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn json_body_values_and_source_precedence_match_rails_natively() {
     const JSON: &str = "application/json";
-    let tree = probe_app(false).native_http_tree();
+    let tree = unwrapped_app().native_http_tree();
     let mut server = native_http::Server::start(&tree);
     server.take_session("/articles/new");
 
     let body = r#"{"title":"body-title","body":"body-content","collision":"body","id":"body","body_only":"kept","_method":"DELETE","integer":17,"decimal":2.5,"enabled":true,"disabled":false,"nullable":null,"empty_object":{},"empty_array":[],"nested":{"object":{"empty":{}},"array":[1,false,null,{"value":2.5},[],{}]},"array":["x",2,true,null,{},[]]}"#;
     let response = server.post(
-        "/__json_params/path?collision=query&id=query&query_only=query",
+        "/__unwrapped_params/path?collision=query&id=query&query_only=query",
         JSON,
         body,
     );
@@ -114,7 +118,7 @@ fn json_body_values_and_source_precedence_match_rails_natively() {
     assert!(merged["nullable"].is_null());
 
     // ActionDispatch wraps a non-Hash JSON root under `_json`.
-    let top_level = server.post("/__json_params/root", JSON, r#"[1,false,null,{"x":[]},{}]"#);
+    let top_level = server.post("/__unwrapped_params/root", JSON, r#"[1,false,null,{"x":[]},{}]"#);
     let top_level = decoded(&top_level, &server.log());
     assert_eq!(
         top_level["body"]["_json"],
@@ -124,7 +128,7 @@ fn json_body_values_and_source_precedence_match_rails_natively() {
     // URL-encoded fields remain strings, with the existing form/query/path
     // precedence and body-only request_parameters behavior.
     let form = server.post(
-        "/__json_params/path?collision=query&id=query&query_only=query",
+        "/__unwrapped_params/path?collision=query&id=query&query_only=query",
         "application/x-www-form-urlencoded",
         "collision=form&id=form&form_only=form",
     );
@@ -142,7 +146,7 @@ fn json_body_values_and_source_precedence_match_rails_natively() {
         "--{boundary}\r\nContent-Disposition: form-data; name=\"collision\"\r\n\r\nform-data\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"id\"\r\n\r\nform-data\r\n--{boundary}--\r\n"
     );
     let multipart = server.post(
-        "/__json_params/path?collision=query&id=query&query_only=query",
+        "/__unwrapped_params/path?collision=query&id=query&query_only=query",
         &format!("multipart/form-data; boundary={boundary}"),
         &multipart_body,
     );
@@ -164,7 +168,7 @@ fn json_body_values_and_source_precedence_match_rails_natively() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn params_wrapper_uses_body_values_when_query_and_path_collide() {
-    let tree = probe_app(true).native_http_tree();
+    let tree = wrapping_app().native_http_tree();
     let mut server = native_http::Server::start(&tree);
     server.take_session("/articles/new");
 

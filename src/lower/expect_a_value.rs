@@ -12,9 +12,13 @@
 //! the schema's `create_table primary_key:`), and a bulk write, whose
 //! values the runtime casts by the column anyway. A bulk write is where the
 //! 0 would be stored on every matched row, so there the key is required and
-//! a request without it is the bad request Rails answers. Elsewhere, a
-//! `find` or a value the action holds first, the Integer is main's reading
-//! and stays.
+//! a request without it is the bad request Rails answers. A key is an id
+//! only where the column of that name is an integer in every table that has
+//! one, `:id` included: a schema that keys a table on a String `id` makes
+//! `:id` the text that was sent, wherever it is read. A value a condition
+//! picks stands where the `if` stands, and is read for that place. What
+//! stays the Integer is a value the action holds in a local first, where
+//! nothing says what will take it: that is main's reading.
 
 use crate::app::App;
 use crate::dialect::ControllerBodyItem;
@@ -114,8 +118,13 @@ impl Columns {
         columns
     }
 
+    /// `:id` and an `…_id` key, where the column of that name is an integer
+    /// in every table that has one. A schema that keys a table on a String
+    /// `id` (`create_table "passes", id: :string`) makes `:id` no id either,
+    /// so a key a `find` is handed through a local is still what was sent,
+    /// which is the record Rails finds.
     fn names_an_id(&self, key: &str) -> bool {
-        key == "id" || key.ends_with("_id") && self.all.get(key) == Some(&true)
+        (key == "id" || key.ends_with("_id")) && self.all.get(key) == Some(&true)
     }
 
     fn rewrite(&self, expr: &mut Expr, place: Place<'_>) {
@@ -157,6 +166,15 @@ impl Columns {
                     self.rewrite(arg, argument);
                 }
                 [recv, block].into_iter().flatten().for_each(|e| self.rewrite(e, Place::Value));
+            }
+            // A value a condition picks (`update_all(article_id: moved ?
+            // params.expect(:to) : params.expect(:from))`) stands where the
+            // `if` stands, so each branch is read as the place it answers
+            // for, and the condition itself is a value like any other.
+            ExprNode::If { cond, then_branch, else_branch } => {
+                self.rewrite(cond, Place::Value);
+                self.rewrite(then_branch, place);
+                self.rewrite(else_branch, place);
             }
             node => node.for_each_child_mut(&mut |c| self.rewrite(c, Place::Value)),
         }

@@ -340,6 +340,11 @@ pub(in crate::analyze) fn register(
     for m in ["action_name", "controller_name", "controller_path"] {
         app_ctrl.class_methods.insert(Symbol::from(m), Ty::Str);
     }
+    app_ctrl.class_methods.insert(Symbol::from("turbo_frame_request?"), Ty::Bool);
+    app_ctrl.class_methods.insert(
+        Symbol::from("turbo_frame_request_id"),
+        Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
+    );
     app_ctrl.class_methods.insert(Symbol::from("default_render"), Ty::Nil);
     // Route URL helpers (controller side — `redirect_to articles_url`).
     for name in route_helper_names {
@@ -426,6 +431,16 @@ pub(in crate::analyze) fn register(
         request.instance_methods.insert(Symbol::from("content_length"), Ty::Int);
         // Rails' `request.format` is the negotiated `Mime::Type` (`== :json` holds), as the runtime answers.
         request.instance_methods.insert(Symbol::from("format"), Ty::Class { id: ClassId(Symbol::from("Mime::Type")), args: vec![].into() });
+        request.instance_methods.insert(
+            Symbol::from("content_mime_type"),
+            Ty::Union {
+                variants: vec![
+                    Ty::Class { id: ClassId(Symbol::from("Mime::Type")), args: vec![].into() },
+                    Ty::Nil,
+                ]
+                .into(),
+            },
+        );
         // An empty class is a key two middlewares write differently: no type is its.
         for (key, class) in app.rack_env_writes.iter().filter(|(_, class)| !class.is_empty()) {
             request.env_keys.insert(key.clone(), Ty::Class { id: ClassId(Symbol::from(class.as_str())), args: vec![].into() });

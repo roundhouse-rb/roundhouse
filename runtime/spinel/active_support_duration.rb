@@ -14,10 +14,9 @@
 # On the CRuby/JRuby trees the overlay file replaces this one wholesale
 # (same emitted path, dedupe-last-wins), so the two never coexist.
 #
-# Seconds-based. days/hours/minutes/weeks are exact; months/years use
-# Rails' average-length constants (a month is 1/12 of a 365.2425-day
-# year) — close enough for the comparisons the corpus makes, not a
-# calendar engine.
+# Rails' two views of one duration: `value`, its seconds (a month is 1/12
+# of a 365.2425-day year), which comparisons and `to_i` read, and its
+# parts in the order they were added, which a Time moves by.
 module ActiveSupport
   class Duration
     SECONDS_PER_MINUTE = 60
@@ -27,123 +26,173 @@ module ActiveSupport
     SECONDS_PER_MONTH = 2629746
     SECONDS_PER_YEAR = 31556952
 
-    def initialize(seconds)
+    # Not one Hash of parts: a Hash with Integer or Float values is boxed here, and the order is what `since` needs.
+    def initialize(seconds, units = nil, counts = nil)
       @seconds = seconds
+      @units = units || [:seconds]
+      @counts = counts || [seconds]
     end
 
-    def self.time_operand(value)
-      value.is_a?(Duration) ? value.seconds : value
+    def units
+      @units
+    end
+
+    def counts
+      @counts
+    end
+
+    def self.time_plus(time, other)
+      other.is_a?(Duration) ? other.moved(time, 1) : time + other
+    end
+
+    def self.time_minus(time, other)
+      other.is_a?(Duration) ? other.moved(time, -1) : time - other
+    end
+
+    def self.after_time(time, duration)
+      duration.moved(time, 1)
+    end
+
+    def self.before_time(time, duration)
+      duration.moved(time, -1)
+    end
+
+    # Not `time + seconds`: Rails moves by the calendar, so Jan 31 + 1.month is the last day of February.
+    def moved(time, sign)
+      i = 0
+      while i < @units.length
+        time = Duration.move(time, @units[i], @counts[i] * sign)
+        i = i + 1
+      end
+      time
+    end
+
+    def self.move(time, unit, count)
+      case unit
+      when :years then ActiveSupport.months_since(time, (count * 12).to_i)
+      when :months then ActiveSupport.months_since(time, count.to_i)
+      when :weeks then Duration.move_days(time, count * 7)
+      when :days then Duration.move_days(time, count)
+      when :hours then ActiveSupport.elapsed(time, count * SECONDS_PER_HOUR)
+      when :minutes then ActiveSupport.elapsed(time, count * SECONDS_PER_MINUTE)
+      else ActiveSupport.elapsed(time, count)
+      end
+    end
+
+    def self.move_days(time, count)
+      whole = count.floor
+      moved = ActiveSupport.days_since(time, whole)
+      whole == count ? moved : ActiveSupport.elapsed(moved, (count - whole) * SECONDS_PER_DAY)
     end
 
     def self.add(receiver, duration)
-      receiver.is_a?(Time) ? receiver + duration.value : receiver + duration
+      return duration.moved(receiver, 1) if receiver.is_a?(Time)
+      return receiver + duration.value if receiver.is_a?(Integer) || receiver.is_a?(Float)
+
+      receiver + duration
     end
 
     def self.sub(receiver, duration)
       if receiver.is_a?(Time)
-        receiver - duration.value
+        duration.moved(receiver, -1)
       elsif receiver.is_a?(Integer) || receiver.is_a?(Float)
         receiver - duration.value
       elsif receiver.is_a?(ActiveSupport::Duration)
-        # Keep to_i/to_f on the poly receiver for Spinel compatibility;
-        # compare `i.to_f == f` (not `f == i`) so Integers above 2**53 keep
-        # exact integer subtraction while fractional Floats still take `f`.
-        f = receiver.to_f
-        i = receiver.to_i
-        if i.to_f == f
-          new(i - duration.value)
-        else
-          new(f - duration.value)
-        end
+        merged(receiver.seconds - duration.seconds, receiver.units, receiver.counts, duration.units, duration.counts, -1)
       else
         raise TypeError, "cannot subtract ActiveSupport::Duration from #{receiver.class}"
       end
     end
 
     def self.seconds(n)
-      new(n)
+      new(n, [:seconds], [n])
     end
 
     def self.second(n)
-      new(n)
+      new(n, [:seconds], [n])
     end
 
     def self.minutes(n)
-      new(n * SECONDS_PER_MINUTE)
+      new(n * SECONDS_PER_MINUTE, [:minutes], [n])
     end
 
     def self.minute(n)
-      new(n * SECONDS_PER_MINUTE)
+      new(n * SECONDS_PER_MINUTE, [:minutes], [n])
     end
 
     def self.hours(n)
-      new(n * SECONDS_PER_HOUR)
+      new(n * SECONDS_PER_HOUR, [:hours], [n])
     end
 
     def self.hour(n)
-      new(n * SECONDS_PER_HOUR)
+      new(n * SECONDS_PER_HOUR, [:hours], [n])
     end
 
     def self.days(n)
-      new(n * SECONDS_PER_DAY)
+      new(n * SECONDS_PER_DAY, [:days], [n])
     end
 
     def self.day(n)
-      new(n * SECONDS_PER_DAY)
+      new(n * SECONDS_PER_DAY, [:days], [n])
     end
 
     def self.weeks(n)
-      new(n * SECONDS_PER_WEEK)
+      new(n * SECONDS_PER_WEEK, [:weeks], [n])
     end
 
     def self.week(n)
-      new(n * SECONDS_PER_WEEK)
+      new(n * SECONDS_PER_WEEK, [:weeks], [n])
     end
 
     def self.fortnights(n)
-      new(n * SECONDS_PER_WEEK * 2)
+      new(n * SECONDS_PER_WEEK * 2, [:weeks], [n * 2])
     end
 
     def self.fortnight(n)
-      new(n * SECONDS_PER_WEEK * 2)
+      new(n * SECONDS_PER_WEEK * 2, [:weeks], [n * 2])
     end
 
     def self.months(n)
-      new(n * SECONDS_PER_MONTH)
+      new(n * SECONDS_PER_MONTH, [:months], [n])
     end
 
     def self.month(n)
-      new(n * SECONDS_PER_MONTH)
+      new(n * SECONDS_PER_MONTH, [:months], [n])
     end
 
     def self.years(n)
-      new(n * SECONDS_PER_YEAR)
+      new(n * SECONDS_PER_YEAR, [:years], [n])
     end
 
     def self.year(n)
-      new(n * SECONDS_PER_YEAR)
+      new(n * SECONDS_PER_YEAR, [:years], [n])
     end
 
-    # A Time minus seconds is a Time, so `ago`/`from_now` (and the
-    # Rails aliases `until`/`since`) stay Time-typed for callers like
-    # `created_at > 70.days.ago`.
     # `ActiveSupport.now`, not `Time.now` — the runtime's one clock, so
     # `travel_to` in a test moves what `70.days.ago` means. See the
     # TEST CLOCK block in active_support_time_parsing.rb.
     def ago
-      ActiveSupport.now.utc - @seconds
+      moved(ActiveSupport.now, -1).utc
     end
 
     def until
-      ActiveSupport.now.utc - @seconds
+      moved(ActiveSupport.now, -1).utc
+    end
+
+    def before
+      moved(ActiveSupport.now, -1).utc
     end
 
     def from_now
-      ActiveSupport.now.utc + @seconds
+      moved(ActiveSupport.now, 1).utc
     end
 
     def since
-      ActiveSupport.now.utc + @seconds
+      moved(ActiveSupport.now, 1).utc
+    end
+
+    def after
+      moved(ActiveSupport.now, 1).utc
     end
 
     def to_i
@@ -232,27 +281,74 @@ module ActiveSupport
     # Arithmetic with a number or another duration, mirroring the Ruby overlay
     # (`1.hour + 15`, `7.seconds - 0.5`, `1.hour / 30.minutes`).
     def +(other)
-      Duration.new(@seconds + Duration.value_of(other))
+      value = Duration.value_of(other)
+      return Duration.merged(@seconds + value, @units, @counts, other.units, other.counts, 1) if other.is_a?(Duration)
+
+      Duration.merged(@seconds + value, @units, @counts, [:seconds], [value], 1)
     end
 
     def -(other)
-      Duration.new(@seconds - Duration.value_of(other))
+      value = Duration.value_of(other)
+      return Duration.merged(@seconds - value, @units, @counts, other.units, other.counts, -1) if other.is_a?(Duration)
+
+      Duration.merged(@seconds - value, @units, @counts, [:seconds], [value], -1)
+    end
+
+    # Rails' merge: a unit both have keeps its place, and one that comes to zero is dropped.
+    def self.merged(value, units, counts, more_units, more_counts, sign)
+      units = units.dup
+      counts = counts.dup
+      more_units.each_with_index do |unit, i|
+        at = units.index(unit)
+        if at.nil?
+          units << unit
+          counts << more_counts[i] * sign
+        else
+          counts[at] = counts[at] + more_counts[i] * sign
+        end
+      end
+      kept_units = []
+      kept_counts = []
+      units.each_with_index do |unit, i|
+        next if counts[i] == 0
+
+        kept_units << unit
+        kept_counts << counts[i]
+      end
+      new(value, kept_units, kept_counts)
     end
 
     def *(other)
-      Duration.new(@seconds * Duration.value_of(other))
+      factor = Duration.value_of(other)
+      Duration.new(@seconds * factor, @units, @counts.map { |count| count * factor })
     end
 
     def /(other)
-      if other.is_a?(Duration)
-        @seconds / other.seconds
-      else
-        Duration.new(@seconds / Duration.value_of(other))
-      end
+      return @seconds / other.seconds if other.is_a?(Duration)
+
+      divisor = Duration.value_of(other)
+      Duration.new(@seconds / divisor, @units, @counts.map { |count| count / divisor })
     end
 
     def -@
-      Duration.new(-@seconds)
+      Duration.new(-@seconds, @units, @counts.map { |count| -count })
+    end
+
+    PARTS = [:years, :months, :weeks, :days, :hours, :minutes, :seconds].freeze
+
+    def inspect
+      shown = []
+      PARTS.each do |unit|
+        at = @units.index(unit)
+        next if at.nil?
+
+        shown << (@counts[at] == 1 ? "1 #{unit.to_s.chop}" : "#{@counts[at]} #{unit}")
+      end
+      return "#{@seconds} seconds" if shown.empty?
+      return shown[0] if shown.length == 1
+      return "#{shown[0]} and #{shown[1]}" if shown.length == 2
+
+      "#{shown[0, shown.length - 1].join(", ")}, and #{shown[shown.length - 1]}"
     end
 
     # Rails parity, the overlay's rule: a Duration IS its seconds count

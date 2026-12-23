@@ -66,9 +66,11 @@ use crate::ty::Ty;
 /// the statement that would otherwise not compile.
 const ASSIGNERS: &[&str] = &["update", "update!", "assign_attributes"];
 
-/// belongs_to name -> its foreign-key column, when every model
-/// declaring the name agrees on it. A disagreement removes the entry.
-type BelongsTo = HashMap<Symbol, Symbol>;
+/// belongs_to name -> (foreign-key column, nullable_fk), when every model
+/// declaring the name agrees on the foreign key. A disagreement removes the entry;
+/// `nullable_fk` is true only when every declaring model allows NULL (`optional: true`
+/// or nullable FK column in schema).
+type BelongsTo = HashMap<Symbol, (Symbol, bool)>;
 
 /// Class-level lookups that take a CONDITION hash. `where` is not here:
 /// `scope_chain` already translates its keys wherever it seeds a
@@ -78,9 +80,19 @@ type BelongsTo = HashMap<Symbol, Symbol>;
 /// `WHERE user = '#<User…>'`.
 const FINDERS: &[&str] = &["find_by", "find_by!", "exists?"];
 
-/// Per-model belongs_to name -> foreign key, polymorphic ones left out
+/// Per-model belongs_to name -> (foreign key, nullable_fk), polymorphic ones left out
 /// (their condition needs the type column too).
-type ModelBelongsTo = HashMap<crate::ident::ClassId, HashMap<Symbol, Symbol>>;
+type ModelBelongsTo = HashMap<crate::ident::ClassId, HashMap<Symbol, (Symbol, bool)>>;
+fn fk_is_nullable(app: &App, model: &crate::dialect::Model, fk: &Symbol, optional: bool) -> bool {
+    if optional {
+        return true;
+    }
+    app.schema
+        .tables
+        .get(&model.table.0)
+        .and_then(|t| t.columns.iter().find(|c| &c.name == fk))
+        .is_some_and(|c| c.nullable)
+}
 
 /// `bind_temps`: the target renders a temp bound inside an expression
 /// (`(t = v) && t.id`), as the Ruby family and Spinel do.
@@ -88,8 +100,12 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
     let mut per_model: ModelBelongsTo = HashMap::default();
     for m in &app.models {
         for a in m.associations() {
-            if let Association::BelongsTo { name, foreign_key, polymorphic: false, .. } = a {
-                per_model.entry(m.name.clone()).or_default().insert(name.clone(), foreign_key.clone());
+            if let Association::BelongsTo { name, foreign_key, polymorphic: false, optional, .. } = a {
+                let nullable = fk_is_nullable(app, m, foreign_key, *optional);
+                per_model
+                    .entry(m.name.clone())
+                    .or_default()
+                    .insert(name.clone(), (foreign_key.clone(), nullable));
             }
         }
     }
@@ -101,14 +117,23 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
     let mut conflicted: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     for m in &app.models {
         for a in m.associations() {
-            if let Association::BelongsTo { name, foreign_key, .. } = a {
-                match table.get(name) {
-                    Some(existing) if existing != foreign_key => {
+            if let Association::BelongsTo { name, foreign_key, polymorphic, optional, .. } = a {
+                // Polymorphic belongs_to writes both `<name>_id` and `<name>_type`;
+                // rewriting only the foreign key would leave `<name>_type` stale.
+                if *polymorphic {
+                    conflicted.insert(name.clone());
+                    continue;
+                }
+                let nullable = fk_is_nullable(app, m, foreign_key, *optional);
+                match table.get_mut(name) {
+                    Some((existing, _)) if existing != foreign_key => {
                         conflicted.insert(name.clone());
                     }
-                    Some(_) => {}
+                    Some((_, all_nullable)) => {
+                        *all_nullable = *all_nullable && nullable;
+                    }
                     None => {
-                        table.insert(name.clone(), foreign_key.clone());
+                        table.insert(name.clone(), (foreign_key.clone(), nullable));
                     }
                 }
             }
@@ -130,7 +155,7 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
         return Vec::new();
     }
     let mut diags = Vec::new();
-    super::for_each_hook_body(app, &mut |b| rewrite(b, &table, None, bind_temps, &mut diags));
+    super::for_each_hook_body(app, &mut |b| rewrite_body(b, &table, None, bind_temps, &mut diags));
     // A receiverless `update!(winning_bid: w)` is the record's own: only a
     // model's INSTANCE method rewrites it, and only by that model's
     // belongs_to — never a library class's `update(user: u)` by some
@@ -138,20 +163,24 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
     let no_receivered = BelongsTo::default();
     for model in &mut app.models {
         let Some(names) = per_model.get(&model.name) else { continue };
-        let own: HashMap<Symbol, Symbol> =
+        let own: BelongsTo =
             names.iter().filter(|(n, _)| !conflicted.contains(*n)).map(|(n, fk)| (n.clone(), fk.clone())).collect();
         if own.is_empty() {
             continue;
         }
         for method in model.methods_mut() {
             if method.receiver == crate::dialect::MethodReceiver::Instance {
-                rewrite(&mut method.body, &no_receivered, Some(&own), bind_temps, &mut diags);
+                let mut used = collect_local_names(&method.body);
+                for p in &method.params {
+                    used.insert(p.name.as_str().to_string());
+                }
+                rewrite(&mut method.body, &no_receivered, Some(&own), bind_temps, &mut used, &mut diags);
             }
         }
     }
-    super::for_each_test_body(app, &mut |b| rewrite(b, &table, None, bind_temps, &mut diags));
+    super::for_each_test_body(app, &mut |b| rewrite_body(b, &table, None, bind_temps, &mut diags));
     for view in &mut app.views {
-        rewrite(&mut view.body, &table, None, bind_temps, &mut diags);
+        rewrite_body(&mut view.body, &table, None, bind_temps, &mut diags);
     }
     diags
 }
@@ -191,17 +220,78 @@ fn rewrite_conditions(expr: &mut Expr, per_model: &ModelBelongsTo) {
     let ExprNode::Hash { entries, .. } = &mut *args[0].node else { return };
     for (k, _) in entries.iter_mut() {
         let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { continue };
-        let Some(fk) = belongs.get(key) else { continue };
+        let Some((fk, _)) = belongs.get(key) else { continue };
         let mut new_key = Expr::new(k.span, ExprNode::Lit { value: Literal::Sym { value: fk.clone() } });
         new_key.ty = Some(Ty::Sym);
         *k = new_key;
     }
 }
 
+fn collect_local_names(expr: &Expr) -> crate::det::HashSet<String> {
+    fn walk(e: &Expr, out: &mut crate::det::HashSet<String>) {
+        match &*e.node {
+            ExprNode::Var { name, .. } => {
+                out.insert(name.as_str().to_string());
+            }
+            ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. } => {
+                out.insert(name.as_str().to_string());
+            }
+            ExprNode::Let { name, .. } => {
+                out.insert(name.as_str().to_string());
+            }
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
+                for p in params {
+                    out.insert(p.as_str().to_string());
+                }
+                if let Some(r) = rest_param {
+                    out.insert(r.as_str().to_string());
+                }
+                for p in extra_params {
+                    out.insert(p.name.as_str().to_string());
+                }
+                if let Some(b) = block_param {
+                    out.insert(b.as_str().to_string());
+                }
+                for l in block_locals {
+                    out.insert(l.as_str().to_string());
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = crate::det::HashSet::default();
+    walk(expr, &mut out);
+    out
+}
+
+fn fresh_assoc_temp(used: &mut crate::det::HashSet<String>) -> Symbol {
+    let mut i = 0usize;
+    loop {
+        let candidate = format!("__assoc_key_{i}");
+        if used.insert(candidate.clone()) {
+            return Symbol::from(candidate);
+        }
+        i += 1;
+    }
+}
+
+fn rewrite_body(expr: &mut Expr, table: &BelongsTo, implicit: Option<&BelongsTo>, bind_temps: bool, diags: &mut Vec<Diagnostic>) {
+    let mut used = collect_local_names(expr);
+    rewrite(expr, table, implicit, bind_temps, &mut used, diags);
+}
+
 /// `implicit`: the owning model's own belongs_to, which a receiverless
 /// call (`update!(winning_bid: w)` in its method) is rewritten by.
-fn rewrite(expr: &mut Expr, table: &BelongsTo, implicit: Option<&HashMap<Symbol, Symbol>>, bind_temps: bool, diags: &mut Vec<Diagnostic>) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, table, implicit, bind_temps, diags));
+fn rewrite(
+    expr: &mut Expr,
+    table: &BelongsTo,
+    implicit: Option<&BelongsTo>,
+    bind_temps: bool,
+    used: &mut crate::det::HashSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    expr.node.for_each_child_mut(&mut |c| rewrite(c, table, implicit, bind_temps, used, diags));
     let table = match &*expr.node {
         ExprNode::Send { recv: Some(_), method, args, block: None, .. }
             if ASSIGNERS.contains(&method.as_str()) && args.len() == 1 && matches!(&*args[0].node, ExprNode::Hash { .. }) =>
@@ -223,12 +313,22 @@ fn rewrite(expr: &mut Expr, table: &BelongsTo, implicit: Option<&HashMap<Symbol,
         let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
             continue;
         };
-        let Some(fk) = table.get(key) else { continue };
+        let Some((fk, nullable_fk)) = table.get(key) else { continue };
         if matches!(&*v.node, ExprNode::Lit { value: Literal::Nil }) {
-            diags.push(residue(&*k, key.as_str(), "an explicit nil writes NULL, not an id"));
+            if *nullable_fk {
+                // `record.update!(parent: nil)` on a nullable foreign key writes
+                // SQL NULL directly: rewrite the key to `parent_id` and keep `nil`.
+                let mut new_key =
+                    Expr::new(k.span, ExprNode::Lit { value: Literal::Sym { value: fk.clone() } });
+                new_key.ty = Some(Ty::Sym);
+                *k = new_key;
+            } else {
+                diags.push(residue(&*k, key.as_str(), "an explicit nil is left to the writer"));
+            }
             continue;
         }
-        let nilable = matches!(&v.ty, Some(Ty::Union { variants }) if variants.iter().any(|t| matches!(t, Ty::Nil)));
+        let nilable = matches!(&v.ty, Some(Ty::Union { variants }) if variants.iter().any(|t| matches!(t, Ty::Nil)))
+            || (bind_temps && *nullable_fk && !matches!(&*v.node, ExprNode::Lit { .. }));
         let plain = matches!(&*v.node, ExprNode::Var { .. } | ExprNode::Ivar { .. });
         // A nilable call is bound once to a temp inside the argument, which
         // a strict target's emitter does not render (Rust writes the
@@ -249,43 +349,75 @@ fn rewrite(expr: &mut Expr, table: &BelongsTo, implicit: Option<&HashMap<Symbol,
         );
         id_read.ty = Some(Ty::Int);
         // A value that may be nil (`winner = high_bid`) writes NULL when it
-        // is, as Rails' association writer does: `w && w.id`, ingest's
-        // spelling of `w&.id`. A value that is not a plain read is bound once
-        // first (`(__assoc_key17 = high_bid) && __assoc_key17.id`), as
-        // ingest binds a safe-nav receiver: it is not evaluated twice.
+        // is, as Rails' association writer does, while distinguishing `false`
+        // from `nil` (so `false` still fails `.id` rather than casting to 0).
+        // A value that is not a plain read is bound once in a fresh `Let` local
+        // so it is not evaluated twice and cannot collide with locals in scope.
         if nilable {
-            let (left, right) = if plain {
-                (v.clone(), id_read)
-            } else {
-                let temp = Symbol::from(format!("__assoc_key{}", v.span.end));
-                let mut read = Expr::new(v.span, ExprNode::Var { id: crate::ident::VarId(0), name: temp.clone() });
-                read.ty = v.ty.clone();
-                let mut bound = Expr::new(v.span, ExprNode::Assign {
-                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: temp },
-                    value: v.clone(),
-                });
-                bound.ty = v.ty.clone();
-                let mut id_of_temp = Expr::new(span, ExprNode::Send {
-                    recv: Some(read),
-                    method: Symbol::from("id"),
-                    args: vec![],
-                    block: None,
-                    parenthesized: false,
-                });
-                id_of_temp.ty = Some(Ty::Int);
-                (bound, id_of_temp)
+            let opt_int = Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() };
+            let nil_lit = Expr {
+                ty: Some(Ty::Nil),
+                ..Expr::new(span, ExprNode::Lit { value: Literal::Nil })
             };
-            let mut guarded = Expr::new(
-                span,
-                ExprNode::BoolOp {
-                    op: crate::expr::BoolOpKind::And,
-                    surface: crate::expr::BoolOpSurface::Symbol,
-                    left,
-                    right,
-                },
-            );
-            guarded.ty = Some(Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() });
-            id_read = guarded;
+            if plain {
+                let is_nil = Expr {
+                    ty: Some(Ty::Bool),
+                    ..Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(v.clone()),
+                            method: Symbol::from("nil?"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )
+                };
+                id_read = Expr {
+                    ty: Some(opt_int),
+                    ..Expr::new(span, ExprNode::If { cond: is_nil, then_branch: nil_lit, else_branch: id_read })
+                };
+            } else {
+                let temp = fresh_assoc_temp(used);
+                let read = || Expr {
+                    ty: v.ty.clone(),
+                    ..Expr::new(v.span, ExprNode::Var { id: crate::ident::VarId(0), name: temp.clone() })
+                };
+                let is_nil = Expr {
+                    ty: Some(Ty::Bool),
+                    ..Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(read()),
+                            method: Symbol::from("nil?"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )
+                };
+                let id_of_temp = Expr {
+                    ty: Some(Ty::Int),
+                    ..Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(read()),
+                            method: Symbol::from("id"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )
+                };
+                let check = Expr {
+                    ty: Some(opt_int.clone()),
+                    ..Expr::new(span, ExprNode::If { cond: is_nil, then_branch: nil_lit, else_branch: id_of_temp })
+                };
+                id_read = Expr {
+                    ty: Some(opt_int),
+                    ..Expr::new(v.span, ExprNode::Let { id: crate::ident::VarId(0), name: temp, value: v.clone(), body: check })
+                };
+            }
         }
         *v = id_read;
         let mut new_key =

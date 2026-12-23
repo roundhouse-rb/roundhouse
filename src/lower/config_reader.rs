@@ -69,6 +69,8 @@ pub fn apply_config_reader_lowering(app: &mut App) {
 /// ([`super::symbolize_keys::guards_untyped_keys`]).
 pub(crate) fn apply_config_reader_lowering_for(app: &mut App, target: crate::build_target::BuildTarget) {
     let key_guard = super::symbolize_keys::guards_untyped_keys(target);
+    let preserve_native_keys = app.native_object_extend;
+    let custom_as_json = super::symbolize_keys::app_defines_as_json(app);
     // Reader name -> the type of the value it answers, from the lifted
     // method's own body. Stamped onto each rewritten read for the same
     // reason the synthesized `application` hop below is stamped: this
@@ -104,13 +106,13 @@ pub(crate) fn apply_config_reader_lowering_for(app: &mut App, target: crate::bui
     // equivalent: config peels outermost-first (longest chain wins),
     // then cable/credentials apply post-order on the way back. Tests
     // see the config rewrite and the cable mount path.
-    super::for_each_hook_body(app, &mut |e| rewrite_fused(e, &lifted, true, key_guard));
+    super::for_each_hook_body(app, &mut |e| rewrite_fused(e, &lifted, true, key_guard, preserve_native_keys, custom_as_json));
     super::for_each_test_body(app, &mut |e| {
         rewrite(e, &lifted);
         rewrite_cable_tree(e);
     });
     for view in &mut app.views {
-        rewrite_fused(&mut view.body, &lifted, true, key_guard);
+        rewrite_fused(&mut view.body, &lifted, true, key_guard, preserve_native_keys, custom_as_json);
     }
 }
 
@@ -122,25 +124,27 @@ fn rewrite_fused(
     lifted: &[(crate::ident::Symbol, Option<crate::ty::Ty>)],
     cable_and_credentials: bool,
     key_guard: bool,
+    preserve_native_keys: bool,
+    custom_as_json: bool,
 ) {
     unwrap_config_tap(expr);
     if rewrite_write_here(expr, lifted) {
-        super::symbolize_keys::rewrite_node(expr, key_guard);
+        super::symbolize_keys::rewrite_node_with_options(expr, key_guard, preserve_native_keys, custom_as_json);
         // rewrite_write_here only config-rewrites the value. Cable,
         // credentials, and nested symbolize_keys used to reach it
         // on their own walks; apply them to the new arguments.
         if let ExprNode::Send { args, .. } = &mut *expr.node {
             for arg in args {
-                rewrite_fused(arg, lifted, cable_and_credentials, key_guard);
+                rewrite_fused(arg, lifted, cable_and_credentials, key_guard, preserve_native_keys, custom_as_json);
             }
         }
         return;
     }
     if rewrite_here(expr, lifted) {
-        super::symbolize_keys::rewrite_node(expr, key_guard);
+        super::symbolize_keys::rewrite_node_with_options(expr, key_guard, preserve_native_keys, custom_as_json);
         return;
     }
-    expr.node.for_each_child_mut(&mut |c| rewrite_fused(c, lifted, cable_and_credentials, key_guard));
+    expr.node.for_each_child_mut(&mut |c| rewrite_fused(c, lifted, cable_and_credentials, key_guard, preserve_native_keys, custom_as_json));
     if cable_and_credentials {
         rewrite_cable_node(expr);
         rewrite_credentials_node(expr);
@@ -150,7 +154,7 @@ fn rewrite_fused(
     // this walk peels the `config` chain. Post-order on the parent
     // (`hash.symbolize_keys`) sees the rewritten, typed child. Tests
     // never ran `symbolize_keys`, so they stay on `rewrite` above.
-    super::symbolize_keys::rewrite_node(expr, key_guard);
+    super::symbolize_keys::rewrite_node_with_options(expr, key_guard, preserve_native_keys, custom_as_json);
 }
 
 /// The type a reader answers: its body's, or its last statement's when
@@ -547,7 +551,7 @@ mod framework_default_tests {
         let config = send(send(rails, "application"), "config");
         let mut read = send(config, "content_security_policy_nonce_generator");
 
-        rewrite_fused(&mut read, &[], false, true);
+        rewrite_fused(&mut read, &[], false, true, false, false);
 
         assert!(matches!(&*read.node, ExprNode::Lit { value: Literal::Nil }));
     }

@@ -42,16 +42,35 @@ use crate::app::App;
 use crate::expr::{Expr, ExprNode};
 use crate::ty::Ty;
 
+pub(crate) fn app_defines_as_json(app: &App) -> bool {
+    use crate::dialect::MethodReceiver;
+    app.library_classes.iter().any(|lc| {
+        lc.methods.iter().any(|m| {
+            m.receiver == MethodReceiver::Instance
+                && m.name.as_str() == "as_json"
+                && !m.name_span.is_synthetic()
+        })
+    }) || app.models.iter().any(|model| {
+        model.methods().any(|m| {
+            m.receiver == MethodReceiver::Instance
+                && m.name.as_str() == "as_json"
+                && !m.name_span.is_synthetic()
+        })
+    })
+}
+
 pub fn apply_symbolize_keys_grounding(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
+    let preserve_native_keys = app.native_object_extend;
+    let custom_as_json = app_defines_as_json(app);
+    super::for_each_hook_body(app, &mut |e| rewrite_with_options(e, preserve_native_keys, custom_as_json));
     for view in &mut app.views {
-        rewrite(&mut view.body);
+        rewrite_with_options(&mut view.body, preserve_native_keys, custom_as_json);
     }
 }
 
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr, true);
+fn rewrite_with_options(expr: &mut Expr, preserve_native_keys: bool, custom_as_json: bool) {
+    expr.node.for_each_child_mut(&mut |c| rewrite_with_options(c, preserve_native_keys, custom_as_json));
+    rewrite_node_with_options(expr, true, preserve_native_keys, custom_as_json);
 }
 
 /// Whether the untyped guard applies: only the targets that ship the
@@ -262,6 +281,15 @@ fn plain_hash_guard(expr: &Expr, r: &Expr, converted: Expr) -> Expr {
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool) {
+    rewrite_node_with_options(expr, untyped_guard, false, false);
+}
+
+pub(crate) fn rewrite_node_with_options(
+    expr: &mut Expr,
+    untyped_guard: bool,
+    preserve_native_keys: bool,
+    custom_as_json: bool,
+) {
     // A `**h.symbolize_keys` argument that `lower::forwarding` made
     // positional is marked on the node in argument position, and the
     // Ruby emitter writes the `**` back from that mark. Whatever replaces
@@ -367,6 +395,8 @@ pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool) {
                     || is_request_params(r)
                     || is_open_value(r)) =>
         {
+            let open_only = !matches!(r.ty.as_ref(), Some(Ty::Hash { .. } | Ty::Array { .. }))
+                && !is_request_params(r);
             let ty = match r.ty.as_ref() {
                 Some(Ty::Array { .. }) => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
                 Some(Ty::Hash { .. }) => Ty::Hash {
@@ -379,26 +409,82 @@ pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool) {
                 },
                 _ => Ty::Untyped,
             };
-            let mut call = Expr::new(
-                expr.span,
-                ExprNode::Send {
-                    recv: Some(Expr::new(
-                        expr.span,
-                        ExprNode::Const {
-                            path: vec![
-                                crate::ident::Symbol::from("ActiveSupport"),
-                                crate::ident::Symbol::from("JSON"),
-                            ],
-                        },
-                    )),
-                    method: crate::ident::Symbol::from("jsonable"),
-                    args: vec![r.clone()],
-                    block: None,
-                    parenthesized: true,
-                },
-            );
-            call.ty = Some(ty);
-            Some(call)
+            let jsonable_call = |arg: Expr| {
+                let mut call = Expr::new(
+                    expr.span,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(
+                            expr.span,
+                            ExprNode::Const {
+                                path: vec![
+                                    crate::ident::Symbol::from("ActiveSupport"),
+                                    crate::ident::Symbol::from("JSON"),
+                                ],
+                            },
+                        )),
+                        method: crate::ident::Symbol::from("jsonable"),
+                        args: vec![arg],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                call.ty = Some(ty.clone());
+                call
+            };
+            // When the app defines a custom `def as_json`, an untyped container
+            // read (`items[0].as_json`, `fetch(...).as_json`, `dig(...).as_json`)
+            // may hold an app object with its own serializer; dispatch to it if
+            // `respond_to?(:as_json)` before falling back to `ActiveSupport::JSON.jsonable`.
+            if open_only && custom_as_json {
+                let tmp = crate::ident::Symbol::from("__rh_as_json_recv");
+                let assign = Expr::new(
+                    expr.span,
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: tmp.clone() },
+                        value: r.clone(),
+                    },
+                );
+                let tmp_ref = || Expr::new(expr.span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp.clone() });
+                let responds = Expr::new(
+                    expr.span,
+                    ExprNode::Send {
+                        recv: Some(tmp_ref()),
+                        method: crate::ident::Symbol::from("respond_to?"),
+                        args: vec![Expr::new(
+                            expr.span,
+                            ExprNode::Lit {
+                                value: crate::expr::Literal::Sym { value: crate::ident::Symbol::from("as_json") },
+                            },
+                        )],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                let direct = Expr::new(
+                    expr.span,
+                    ExprNode::Send {
+                        recv: Some(tmp_ref()),
+                        method: crate::ident::Symbol::from("as_json"),
+                        args: vec![],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                let mut branch = Expr::new(
+                    expr.span,
+                    ExprNode::If {
+                        cond: responds,
+                        then_branch: direct,
+                        else_branch: jsonable_call(tmp_ref()),
+                    },
+                );
+                branch.ty = Some(ty);
+                let mut seq = Expr::new(expr.span, ExprNode::Seq { exprs: vec![assign, branch] });
+                seq.ty = Some(Ty::Untyped);
+                Some(seq)
+            } else {
+                Some(jsonable_call(r.clone()))
+            }
         }
         // ActiveSupport's deep transforms on a typed Hash, block kept:
         // `ActiveSupport.deep_transform_values!(h) { |v| … }`.
@@ -430,7 +516,11 @@ pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool) {
             if method.as_str() == "stringify_keys" && args.is_empty() =>
         {
             match r.ty.as_ref() {
-                Some(Ty::Hash { key, .. }) if **key == Ty::Str => Some(r.clone()),
+                // On CRuby/JRuby (`preserve_native_keys`), keep `.stringify_keys`
+                // rather than erasing it on a `Hash[String, _]` type: an untyped
+                // value's `.to_h` may carry symbol keys at runtime, and Rails'
+                // `stringify_keys` also returns a distinct Hash copy.
+                Some(Ty::Hash { key, .. }) if **key == Ty::Str && !preserve_native_keys => Some(r.clone()),
                 Some(Ty::Hash { key, value }) if **key == Ty::Sym => {
                     let value = value.clone();
                     let mut call = active_support_call(expr.span, "stringify_keys", r.clone());
@@ -457,7 +547,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool) {
                 other => other,
             };
             match hash_ty {
-                Some(Ty::Hash { key, .. }) if **key == Ty::Sym && matches!(r.ty, Some(Ty::Hash { .. })) => {
+                Some(Ty::Hash { key, .. }) if **key == Ty::Sym && matches!(r.ty, Some(Ty::Hash { .. })) && !(preserve_native_keys && method.as_str() == "symbolize_keys") => {
                     Some(r.clone())
                 }
                 // A String-keyed receiver: the real conversion, through

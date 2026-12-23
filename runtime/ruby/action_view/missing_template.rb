@@ -10,4 +10,9 @@
 module ActionView
   class MissingTemplate < StandardError
   end
+
+  class Template
+    class Error < StandardError
+    end
+  end
 end

@@ -132,3 +132,17 @@ module ActiveSupport
     end
   end
 end
+
+# Rails' `ToJsonWithActiveSupportEncoder`, for a receiver `lower::to_json` left alone: a page holds the text in a
+# `<script>`, and `</script>` inside a String would close it.
+module ActiveSupport
+  module ToJsonEscapingEntities
+    def to_json(state = nil, *)
+      # Not inside another document: the generator passes its state, and the outer call escapes the whole.
+      return super if state.is_a?(::JSON::State)
+      return super() if state.is_a?(Hash) && state[:escape] == false
+      JsonBuilder.escape_html_entities(super)
+    end
+  end
+end
+[String, Symbol, Array, Hash].each { |owner| owner.prepend(ActiveSupport::ToJsonEscapingEntities) }

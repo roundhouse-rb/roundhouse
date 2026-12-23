@@ -87,14 +87,34 @@ pub fn apply_object_extend_stub_for(
         let extend_defined =
             extend_defined_names(library_classes.iter().chain(tm.inner_classes.iter()));
         let home_constants: Vec<Symbol> = tm.constants.iter().map(|(name, _)| name.clone()).collect();
+        if let Some(setup) = &mut tm.setup {
+            let mut absolute = classes.clone();
+            absolute.extend(base_modules.iter().cloned());
+            hoist_anonymous_classes(
+                setup,
+                &mut tm.inner_classes,
+                &mut classes,
+                &tm.name,
+                &home_constants,
+                &absolute,
+            );
+        }
         for t in &mut tm.tests {
             let mut modules = base_modules.clone();
             let mut absolute = classes.clone();
             absolute.extend(modules.iter().cloned());
-            let added = hoist_anonymous_modules(
+            let mut added = hoist_anonymous_modules(
                 &mut t.body,
                 &mut tm.inner_classes,
                 &mut modules,
+                &tm.name,
+                &home_constants,
+                &absolute,
+            );
+            added += hoist_anonymous_classes(
+                &mut t.body,
+                &mut tm.inner_classes,
+                &mut classes,
                 &tm.name,
                 &home_constants,
                 &absolute,
@@ -110,8 +130,18 @@ pub fn apply_object_extend_stub_for(
                 }
             }
         }
-        if !native {
-            for m in &mut tm.helpers {
+        for m in &mut tm.helpers {
+            let mut absolute = classes.clone();
+            absolute.extend(base_modules.iter().cloned());
+            hoist_anonymous_classes(
+                &mut m.body,
+                &mut tm.inner_classes,
+                &mut classes,
+                &tm.name,
+                &home_constants,
+                &absolute,
+            );
+            if !native {
                 stub_sites(&mut m.body, &mut diags);
             }
         }
@@ -1818,7 +1848,101 @@ fn collect_one_statement(expr: &Expr, out: &mut Vec<(Symbol, Vec<(MethodVisibili
     }
 }
 
-fn module_new_methods(expr: &Expr) -> Option<Vec<(MethodVisibility, MethodDef)>> {
+/// `Class.new([Parent]) { def ... }` becomes a real named class on `inner`
+/// and the `Class.new` expression is replaced in-place by that constant, so
+/// `Class.new(SimpleDelegator) { def mask(text) ... end }.new(obj)` lowers
+/// cleanly without hitting `nested def` stubbing.
+fn hoist_anonymous_classes(
+    body: &mut Expr,
+    inner: &mut Vec<LibraryClass>,
+    classes: &mut HashSet<String>,
+    home: &ClassId,
+    home_constants: &[Symbol],
+    absolute: &HashSet<String>,
+) -> usize {
+    let before = inner.len();
+    let mut n = 0u32;
+    fn walk(
+        expr: &mut Expr,
+        inner: &mut Vec<LibraryClass>,
+        classes: &mut HashSet<String>,
+        home: &ClassId,
+        home_constants: &[Symbol],
+        absolute: &HashSet<String>,
+        n: &mut u32,
+    ) {
+        if let Some((parent, parent_span, methods)) = class_new_methods(expr)
+            && parent.as_ref().is_none_or(|p| {
+                let first_seg = p.0.as_str().split("::").next().unwrap_or("");
+                !inner.iter().any(|lc| lc.name == *p || lc.name.0.as_str() == first_seg)
+                    && !home_constants.iter().any(|c| c.as_str() == first_seg)
+            })
+        {
+            let owner_tag: String = home
+                .0
+                .as_str()
+                .replace("::", "__")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let name = loop {
+                *n += 1;
+                let candidate = format!("RhAnon_{owner_tag}_Class{n}");
+                if !inner.iter().any(|lc| lc.name.0.as_str() == candidate)
+                    && !classes.contains(&candidate)
+                {
+                    break candidate;
+                }
+            };
+            let id = ClassId(Symbol::from(name.as_str()));
+            let mut defs = Vec::new();
+            let mut anchored = true;
+            for (vis, mut def) in methods {
+                if !anchor_method(&mut def, home, home_constants, absolute) {
+                    anchored = false;
+                    break;
+                }
+                def.visibility = vis;
+                def.enclosing_class = Some(id.0.clone());
+                defs.push(def);
+            }
+            if anchored && !defs.is_empty() {
+                inner.push(LibraryClass {
+                    name: id,
+                    is_module: false,
+                    parent,
+                    parent_span,
+                    includes: Vec::new(),
+                    include_spans: Vec::new(),
+                    include_statements: Vec::new(),
+                    methods: defs,
+                    nullable_columns: Vec::new(),
+                    unopened_name_segments: Vec::new(),
+                    origin: None,
+                    constants: Vec::new(),
+                    conditional_definitions: Vec::new(),
+                    unknown_calls: Vec::new(),
+                    class_ivar_initializers: Vec::new(),
+                });
+                classes.insert(name.clone());
+                *expr = Expr::new(
+                    expr.span,
+                    ExprNode::Const {
+                        path: vec![Symbol::from(name.as_str())],
+                    },
+                );
+                return;
+            }
+        }
+        expr.node.for_each_child_mut(&mut |c| {
+            walk(c, inner, classes, home, home_constants, absolute, n);
+        });
+    }
+    walk(body, inner, classes, home, home_constants, absolute, &mut n);
+    inner.len() - before
+}
+
+fn class_new_methods(expr: &Expr) -> Option<(Option<ClassId>, Span, Vec<(MethodVisibility, MethodDef)>)> {
     let ExprNode::Send {
         recv: Some(recv),
         method,
@@ -1829,9 +1953,28 @@ fn module_new_methods(expr: &Expr) -> Option<Vec<(MethodVisibility, MethodDef)>>
     else {
         return None;
     };
-    if method.as_str() != "new" || !args.is_empty() || !const_is(recv, "Module") {
+    if method.as_str() != "new" || args.len() > 1 || !const_is(recv, "Class") {
         return None;
     }
+    let (parent, parent_span) = match args.as_slice() {
+        [] => (None, Span::synthetic()),
+        [sup] => match &*sup.node {
+            ExprNode::Const { path } if !path.is_empty() => {
+                let joined: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+                if joined.is_empty() {
+                    return None;
+                }
+                (Some(ClassId(Symbol::from(joined.join("::").as_str()))), sup.span)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let methods = block_def_methods(block)?;
+    Some((parent, parent_span, methods))
+}
+
+fn block_def_methods(block: &Expr) -> Option<Vec<(MethodVisibility, MethodDef)>> {
     let ExprNode::Lambda {
         params,
         rest_param,
@@ -1875,6 +2018,23 @@ fn module_new_methods(expr: &Expr) -> Option<Vec<(MethodVisibility, MethodDef)>>
         }
     }
     if out.is_empty() { None } else { Some(out) }
+}
+
+fn module_new_methods(expr: &Expr) -> Option<Vec<(MethodVisibility, MethodDef)>> {
+    let ExprNode::Send {
+        recv: Some(recv),
+        method,
+        args,
+        block: Some(block),
+        ..
+    } = &*expr.node
+    else {
+        return None;
+    };
+    if method.as_str() != "new" || !args.is_empty() || !const_is(recv, "Module") {
+        return None;
+    }
+    block_def_methods(block)
 }
 
 fn visibility_name(name: &str) -> Option<MethodVisibility> {

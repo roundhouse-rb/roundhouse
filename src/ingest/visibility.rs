@@ -30,6 +30,8 @@ pub(super) struct Visibility {
     known: HashMap<(bool, String), Vec<usize>>,
     changed: HashSet<(bool, String)>,
     accessors: HashSet<(bool, String)>,
+    /// Instance methods a `module_function :name` has copied to the class side.
+    copied: HashSet<String>,
     defaults: HashMap<usize, MethodVisibility>,
     inherited: Vec<(bool, String, usize)>,
     /// Walking a concern's `ClassMethods` carrier, whose body is the
@@ -760,20 +762,16 @@ impl Visibility {
             matches!((self.alternatives.get(&a), self.alternatives.get(&b)), (Some((sa, ba)), Some((sb, bb))) if sa == sb && ba != bb)
         };
         if let Some(previous) = self.known.get(&key).filter(|previous| !previous.iter().all(|p| alternative(*p, offset))) {
-            // A repeated ordinary constructor has the same implicit
-            // visibility on every definition. Keep the pre-existing duplicate
-            // bodies so semantic consumers (e.g. Alba's evidence gate) can
-            // reject them; a visibility marker still makes them ambiguous.
-            let implicit = if !class_side && PRIVATE_HOOKS.contains(&name.as_str()) {
-                MethodVisibility::Private
-            } else {
-                MethodVisibility::Public
-            };
+            // A redefinition under the visibility every earlier definition
+            // has (two `def`s below one `private`) is the same method
+            // replaced: each `def` takes the visibility in effect where it
+            // is, so they agree. Keep the pre-existing duplicate bodies so
+            // semantic consumers (e.g. Alba's evidence gate) can reject them;
+            // a named marker or a different visibility is still ambiguous.
             if self.changed.contains(&key)
-                || visibility != implicit
                 || previous
                     .iter()
-                    .any(|p| self.values[&(*p, name.clone())] != implicit)
+                    .any(|p| self.values[&(*p, name.clone())] != visibility)
             {
                 return Err(Self::unsupported(
                     file,
@@ -1224,6 +1222,11 @@ impl Visibility {
                 let name = constant_id_str(&def.name()).to_string();
                 let side = class_side || def.receiver().is_some();
                 let key = (side, name.clone());
+                // `module_function :name` copied the definition so far: a later `def` replaces the instance
+                // method alone, but the library walk promotes every `def` of the name.
+                if !side && self.copied.contains(&name) {
+                    return Err(Self::unsupported(file, format!("ambiguous visibility for redefined method `{name}`")));
+                }
                 // The established attr-reader → custom-def override is
                 // unambiguous, unlike multiple source defs around markers.
                 if self.accessors.remove(&key) && !self.changed.contains(&key) {
@@ -1329,6 +1332,9 @@ impl Visibility {
                         let Some(copied) = symbol_or_string_value(&arg) else {
                             continue;
                         };
+                        if self.known.contains_key(&(false, copied.clone())) {
+                            self.copied.insert(copied.clone());
+                        }
                         if self.known.contains_key(&(false, copied.clone()))
                             && !self.known.contains_key(&(true, copied.clone()))
                         {

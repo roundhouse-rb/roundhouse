@@ -26,6 +26,16 @@ module ActiveSupport
   def self.date_end_of_month: (Date d) -> Date
   def self.date_beginning_of_year: (Date d) -> Date
   def self.date_end_of_year: (Date d) -> Date
+  def self.date_beginning_of_quarter: (Date d) -> Date
+  def self.date_end_of_quarter: (Date d) -> Date
+  def self.date_next_quarter: (Date d) -> Date
+  def self.date_prev_quarter: (Date d) -> Date
+  def self.date_next_weekday: (Date d) -> Date
+  def self.date_prev_weekday: (Date d) -> Date
+  def self.date_next_occurring: (Date d, Integer wday) -> Date
+  def self.date_prev_occurring: (Date d, Integer wday) -> Date
+  def self.date_change: (Date d, Integer? year, Integer? month, Integer? day) -> Date
+  def self.date_advance: (Date d, Integer? years, Integer? months, Integer? weeks, Integer? days) -> Date
   def self.date_today?: (Date d, Date current) -> bool
   def self.date_yesterday?: (Date d, Date current) -> bool
   def self.date_tomorrow?: (Date d, Date current) -> bool

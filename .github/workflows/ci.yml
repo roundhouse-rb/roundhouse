@@ -19,21 +19,30 @@ on:
       spinel_revision:
         type: string
         default: ''
+      # Not for a caller other than spinel-roll.yml: with it set the Spinel lanes report and no longer fail the run.
+      spinel_baseline:
+        type: string
+        default: ''
     outputs:
       complete:
         value: ${{ jobs.ci-summary.outputs.complete }}
+      spinel-roll-advance:
+        value: ${{ jobs.spinel-roll-verdict.outputs.advance }}
       publication-ready:
         value: ${{ jobs.compact-required.outputs.passed == 'true' && jobs.assemble-site.outputs.ready == 'true' }}
 
 # Separate from the full-ci caller's lock: workflow_call inherits its context.
 # Push-to-main is the Ruby floor plus path-owned lanes (Spinel when the
 # diff owns it); the broad Spinel suite and extra-language matrix ride
-# Full validation. Cancel superseded SHAs so merge trains do not stack.
+# Full validation. A superseded PR run is cancelled. A push run is not: GitHub
+# keeps one run going and only the newest one waiting, so merge trains do not stack.
 # Scheduled/manual full-ci is the extra-SDK + broad Spinel ledger and
 # keeps its own lock.
 concurrency:
-  group: validation-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  # Not Full validation's group: both are schedule runs on main, and a roll would wait behind it or replace its pending run.
+  group: validation-${{ inputs.spinel_baseline && 'roll-' || '' }}${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # Not pushes to main too: with a merge every few minutes, 6 of 60 of their runs finished.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -85,6 +94,7 @@ jobs:
       jobs: ${{ steps.plan.outputs.jobs }}
       extra-compare: ${{ steps.plan.outputs.extra-compare }}
       compare: ${{ steps.plan.outputs.compare }}
+      strict-compile: ${{ steps.plan.outputs.strict-compile }}
       smoke: ${{ steps.plan.outputs.smoke }}
       smoke-extra: ${{ steps.plan.outputs.smoke-extra }}
       extras-advisory: ${{ steps.plan.outputs.extras-advisory }}
@@ -122,6 +132,7 @@ jobs:
           CI_FULL: ${{ inputs.full || false }}
           CI_PUBLISH: ${{ inputs.publish || false }}
           CI_SPINEL_REVISION: ${{ inputs.spinel_revision }}
+          CI_SPINEL_BASELINE: ${{ inputs.spinel_baseline }}
           CI_SPINEL_TIMINGS_FILE: .ci-timings/spinel-timings.json
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-plan.py plan
@@ -385,24 +396,27 @@ jobs:
     outputs:
       artifact-id: ${{ steps.toolchain.outputs.artifact-id }}
       execution: ${{ steps.result.outputs.status }}
-    # Tracks moving matz/spinel master. Advisory (continue-on-error) on
-    # main/Full/unknown; ci:spinel focus sets spinel-advisory=false so the
-    # CORE lane is merge-gate required for the fix round.
+    # Builds the plan's revision: the pin (.github/spinel-revision), or a
+    # roll's candidate. Advisory (continue-on-error) on main/Full/unknown;
+    # ci:spinel focus sets spinel-advisory=false so the CORE lane is
+    # merge-gate required for the fix round.
     continue-on-error: ${{ needs.plan.outputs.spinel-advisory == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
+      SPINEL_REVISION: ${{ needs.plan.outputs.spinel-revision }}
+      SPINEL_DIST: spinel-dist
       SCCACHE_DIR: ${{ github.workspace }}/.spinel-sccache
       SCCACHE_CACHE_SIZE: "256M"
       # Preprocess each time: Spinel uses conditional __has_include headers.
       SCCACHE_DIRECT: "false"
       SCCACHE_IDLE_TIMEOUT: "0"
       MAKEFLAGS: "-j4"
-    steps:
+    steps: &spinel-build-steps
       - uses: actions/checkout@v7
         with:
           repository: matz/spinel
-          ref: ${{ needs.plan.outputs.spinel-revision }}
+          ref: ${{ env.SPINEL_REVISION }}
           path: spinel-src
       - name: Set up sccache
         id: sccache
@@ -423,12 +437,12 @@ jobs:
       - name: Restore Spinel compiler cache
         if: steps.sccache.outcome == 'success'
         # Persist only sccache's C compilation store, not build outputs.
-        # A new key saves refreshed entries as unpinned Spinel advances;
         # sccache validates compiler, flags, source and header contents.
+        # Not a key per run: each run saved 265 MB under a new name, 17 of them were 4.5 GB of the repository's 10 GB, and every other cache was dropped within the hour.
         uses: actions/cache@v6
         with:
           path: ${{ env.SCCACHE_DIR }}
-          key: spinel-sccache-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: spinel-sccache-${{ runner.os }}-${{ runner.arch }}-${{ env.SPINEL_REVISION }}
           restore-keys: spinel-sccache-${{ runner.os }}-${{ runner.arch }}-
       - name: Start sccache server
         if: steps.sccache.outcome == 'success'
@@ -495,7 +509,7 @@ jobs:
         id: toolchain
         uses: actions/upload-artifact@v7
         with:
-          name: spinel-dist
+          name: ${{ env.SPINEL_DIST }}
           path: spinel-dist
           retention-days: 1
       - &advisory-result
@@ -505,6 +519,27 @@ jobs:
         env:
           STATUS: ${{ job.status }}
         run: echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+
+  # Not built inside spinel-build: every Spinel shard would wait for two compilers in a row.
+  spinel-build-baseline:
+    name: spinel-build (pinned compiler)
+    needs: plan
+    if: ${{ inputs.spinel_baseline != '' && contains(fromJSON(needs.plan.outputs.jobs), 'spinel-build') }}
+    outputs:
+      artifact-id: ${{ steps.toolchain.outputs.artifact-id }}
+      execution: ${{ steps.result.outputs.status }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SPINEL_REVISION: ${{ inputs.spinel_baseline }}
+      SPINEL_DIST: spinel-dist-baseline
+      SCCACHE_DIR: ${{ github.workspace }}/.spinel-sccache
+      SCCACHE_CACHE_SIZE: "256M"
+      SCCACHE_DIRECT: "false"
+      SCCACHE_IDLE_TIMEOUT: "0"
+      MAKEFLAGS: "-j4"
+    steps: *spinel-build-steps
 
   # -------------------------------------------------------------------
   # Library correctness. Runs the default (non-ignored) test suite:
@@ -540,11 +575,6 @@ jobs:
             python3 scripts/ci-unit-tests.py build \
               --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
               --inventory "$RUNNER_TEMP/unit-tests/inventory.json" --shard-count 5
-      - name: Check documentation tests
-        run: |
-          python3 scripts/ci-resources.py --out "$RUNNER_TEMP/unit-build-resources/docs" -- \
-            cargo test --locked --doc \
-              --config 'profile.test.package.roundhouse.opt-level=0'
       - name: Upload current-run test bundle
         id: unit-tests
         uses: actions/upload-artifact@v7
@@ -608,7 +638,8 @@ jobs:
         timeout-minutes: 20
         uses: ./.github/actions/ci-apt-install-cached
         with:
-          packages: libvips42
+          # imagemagick: kt-paperclip's own specs (tests/upstream/kt-paperclip) make their styles with it.
+          packages: libvips42 imagemagick
       - name: Install gems used by emitted Ruby and Campfire harness tests
         run: |
           gem install --no-document rails-html-sanitizer sqlite3 bcrypt rack ruby-vips markly faraday faraday-multipart faraday-retry retryable jwt rest-client elastic-apm webauthn
@@ -616,6 +647,8 @@ jobs:
           gem install --no-document net-smtp
           # mocha: an emitted RSpec suite's rspec-mocks chains run through it (tests/emit_and_run/rspec_specs.rs).
           gem install --no-document mocha
+          # rspec: gems' own specs (tests/upstream).
+          gem install --no-document rspec -v 3.13.2
           # The Rails the fixture locks (see generate-fixture), whole: the native Rails controls need
           # actionpack, actionview, actioncable and railties too, and skip without them.
           gem install --no-document rails -v 8.1.4
@@ -659,12 +692,23 @@ jobs:
           gem install --no-document sorbet-runtime -v 0.5.11934
           # Digest::BLAKE3, which the digest Ruby bundles (3.2.1) lacks (tests/binary_digest.rs).
           gem install --no-document digest -v 3.3.0
-      - name: Download current-run test bundle
+      # Not left to the job's own limit: this 1 GB download, 107 s at the longest of 583, once hung until unit was stopped at 40 minutes.
+      - &unit-test-bundle
+        name: Download current-run test bundle
+        id: unit-test-bundle
+        continue-on-error: true
+        timeout-minutes: 4
         uses: actions/download-artifact@v8
-        with:
+        with: &unit-test-bundle-source
           artifact-ids: ${{ needs.unit-build.outputs.unit-test-artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/unit-tests
+      - &unit-test-bundle-again
+        name: Download current-run test bundle again
+        if: ${{ steps.unit-test-bundle.outcome != 'success' }}
+        timeout-minutes: 8
+        uses: actions/download-artifact@v8
+        with: *unit-test-bundle-source
       - name: Validate coverage and run this test partition
         env:
           # A test that skips passes, and nextest keeps a passing test's output to itself:
@@ -749,6 +793,10 @@ jobs:
             echo "rustc_release=$(rustc -vV | awk '/^release:/{print $2}')"
             ./roundhouse-debug-bin/roundhouse --version | sed 's/^/version=/'
           } | tee roundhouse-debug-bin/identity.txt
+      # Not in unit-build, whose own profile compiled the library again for this while every unit shard waited.
+      # Not after the upload: rerunning a job that failed here would then upload the same artifact name again.
+      - name: Check documentation tests
+        run: cargo test --locked --doc --profile dev
       - name: Upload current-run debug roundhouse binary
         id: roundhouse-bin
         uses: actions/upload-artifact@v7
@@ -1020,15 +1068,16 @@ jobs:
   # direct ivar write is idiomatic-ctor Ruby and (b)'s sidecar is typed
   # surface we want anyway, so neither is reverted. continue-on-error
   # stays ON for the same structural reason as spinel-toolchain below:
-  # every spinel job tracks matz/spinel master UNPINNED, so it surfaces
-  # regressions without letting upstream churn gate unrelated work.
+  # every spinel job has been advisory since Spinel was tracked unpinned
+  # (it is pinned now, .github/spinel-revision), so it surfaces
+  # regressions without gating unrelated work.
   # `ar_base` is disabled in-test (b453fcf) pending real-sqlite
   # rewiring of the test_helper.
   spinel-framework:
     name: spinel-framework (suite, ${{ matrix.shard }})
     # Needs the real-blog fixture: date_columns_spinel overlays it.
     # Advisory unless ci:spinel focus hardens CORE (+ this suite).
-    needs: [generate-fixture, spinel-build, plan]
+    needs: [generate-fixture, spinel-build, spinel-build-baseline, plan]
     if: ${{ !cancelled() && contains(fromJSON(needs.plan.outputs.jobs), 'spinel-framework') && needs.generate-fixture.result == 'success' && needs.spinel-build.outputs.artifact-id != '' }}
     # The plan balances the selected suites over up to five shards by their
     # recorded durations; each shard reports its own output key, as
@@ -1065,6 +1114,7 @@ jobs:
       MAKEFLAGS: "-j4"
       # Not the test profile's opt-level 1, as in spinel-toolchain: Spinel and cc are the run here.
       CARGO_PROFILE_TEST_OPT_LEVEL: "0"
+      SPINEL_OBJECTS_CACHE: spinel-objects-framework-${{ needs.plan.outputs.spinel-revision }}
     steps:
       - uses: actions/checkout@v7
       - name: Check out spinel-pg (pinned)
@@ -1101,6 +1151,33 @@ jobs:
           slots=$(awk -v cores="$(nproc)" '/^MemTotal:/ { n = int($2 / 1024 / 1024 / 3.5); if (n < 1) n = 1; if (n > cores) n = cores; print n }' /proc/meminfo)
           { echo "SPINEL_SLOTS_REAL=$PWD/spinel-dist/spinel-real"; echo "SPINEL_SLOTS=$slots"; echo "SPINEL_SLOTS_DIR=$RUNNER_TEMP/spinel-slots"; } >> "$GITHUB_ENV"
           echo "$PWD/spinel-dist" >> $GITHUB_PATH
+      # Not a compile of every tree in every run, as in spinel-toolchain: most suites stopped at this lane's budget were compiling a tree an earlier run had compiled.
+      - name: Restore the binaries unchanged trees compiled to
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects
+          key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
+          restore-keys: ${{ env.SPINEL_OBJECTS_CACHE }}-
+      # Not a whole store of its own for each pull request: one is several hundred megabytes, and a few of them at once pushed the repository's cache past its 10 GB, where it drops what runs still use.
+      - name: Restore the binaries this branch added
+        if: ${{ github.ref != 'refs/heads/main' }}
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects-added
+          key: added-${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
+          restore-keys: added-${{ env.SPINEL_OBJECTS_CACHE }}-
+      - name: Name what a compile depends on outside its tree
+        run: |
+          python3 scripts/ci-spinel-objects.py add --store "$RUNNER_TEMP/spinel-objects" --added "$RUNNER_TEMP/spinel-objects-added"
+          echo "RH_SPINEL_OBJECTS=$RUNNER_TEMP/spinel-objects" >> "$GITHUB_ENV"
+          # Not the harness's compiles alone: `spin build`, `spin test` and the suites that call the compiler themselves reach it through the slots wrapper.
+          echo "RH_SPINEL_OBJECTS_TOOL=$GITHUB_WORKSPACE/scripts/ci-spinel-objects.py" >> "$GITHUB_ENV"
+          # Not the restored marks: they name what earlier runs used, and this shard would report all of it as its own.
+          rm -rf "$RUNNER_TEMP/spinel-objects/.used" "$RUNNER_TEMP/spinel-objects/.new"
+          # Not the revision alone: the runner image's C compiler and libraries are in the binary, and so is the -O the script's shim adds (CI_SPINEL_OPT), which no flag of the harness names.
+          echo "RH_SPINEL_OBJECTS_KEY=$(cat spinel-dist/revision.txt) ${ImageOS:-} ${ImageVersion:-} -O${CI_SPINEL_OPT-0} --cc=${CI_SPINEL_CC-clang}" >> "$GITHUB_ENV"
       # Full runs select all native suites; targeted runs select their owners.
       # Continue after a failing suite without losing its failure status.
       - name: Run selected native framework checks
@@ -1116,6 +1193,49 @@ jobs:
           CI_SPINEL_TIMINGS_OUT: ${{ runner.temp }}/spinel-timings/framework-${{ matrix.shard }}.jsonl
           CI_SPINEL_FRAMEWORK_BUDGET: ${{ matrix.budget }}
         run: scripts/ci-spinel-framework.sh
+      - &roll-baseline
+        name: Download the pinned Spinel
+        if: ${{ !cancelled() && inputs.spinel_baseline != '' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: spinel-dist-baseline
+          path: spinel-dist-baseline
+      # Not the shard's verdict alone: a suite the pinned Spinel fails too is not the candidate's failure.
+      - name: Run this shard's failures again on both revisions
+        if: ${{ !cancelled() && inputs.spinel_baseline != '' }}
+        env:
+          TESTS: ${{ join(matrix.tests, ' ') }}
+          SPINEL_PG_DIR: ${{ github.workspace }}/spinel-pg
+          ROUNDHOUSE_PG_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+          ROUNDHOUSE_PG_TEST_REQUIRED: "1"
+          CI_SPINEL_TIMINGS: ${{ needs.plan.outputs.spinel-timings }}
+          CI_SPINEL_ROLL_OUT: ${{ runner.temp }}/spinel-roll
+          CI_SPINEL_ROLL_CANDIDATE: ${{ github.workspace }}/spinel-dist
+          CI_SPINEL_ROLL_BASELINE: ${{ github.workspace }}/spinel-dist-baseline
+        run: |
+          # shellcheck disable=SC2086
+          printf '%s\n' $TESTS | scripts/ci-spinel-roll-recheck.sh framework ${{ matrix.shard }} "$RUNNER_TEMP/spinel-timings/framework-${{ matrix.shard }}.jsonl"
+      - name: Upload the roll's records
+        if: ${{ always() && inputs.spinel_baseline != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: spinel-roll-framework-${{ matrix.shard }}
+          path: ${{ runner.temp }}/spinel-roll
+          if-no-files-found: ignore
+          retention-days: 3
+      # Not this shard's failure: its tests have their answer, and what is lost is a later run's saved compile.
+      - name: Set aside what this shard compiled
+        if: ${{ always() }}
+        continue-on-error: true
+        run: python3 scripts/ci-spinel-objects.py pack --store "$RUNNER_TEMP/spinel-objects" --out "$RUNNER_TEMP/spinel-objects-new" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        continue-on-error: true
+        with:
+          name: spinel-objects-framework-${{ matrix.shard }}
+          path: ${{ runner.temp }}/spinel-objects-new
+          if-no-files-found: ignore
+          retention-days: 1
       # Not !cancelled(): a job past its limit reads as cancelled, and its finished suites' seconds still count.
       - name: Upload recorded test seconds
         if: ${{ always() }}
@@ -1209,8 +1329,8 @@ jobs:
   #
   # This is the REQUIRED lane (CRuby emit). The binary job below —
   # campfire-spinel-compare — walks the same cable path under three GC
-  # modes (default, minor-gc, verify-gen) and stays advisory, because
-  # spinel is tracked unpinned.
+  # modes (default, minor-gc, verify-gen) and stays advisory, as every
+  # spinel job has since Spinel was tracked unpinned.
   campfire-compare:
     needs: [build-roundhouse, plan]
     # Require the producer's debug binary artifact id so a missing
@@ -1440,8 +1560,8 @@ jobs:
   # campfire-spinel-compare: the same equivalence, with the compiled
   # binary as the emit lane — Rails' broadcast frames vs the binary's.
   # `continue-on-error` for the same reason spinel-framework is:
-  # spinel is tracked unpinned, and upstream churn must not gate
-  # unrelated work — with the known cost that a break here is invisible
+  # the spinel jobs stayed advisory when Spinel was pinned, so they do not
+  # gate unrelated work — with the known cost that a break here is invisible
   # in the run conclusion, so check these modes BY NAME when campfire
   # moves.
   #
@@ -2027,9 +2147,9 @@ jobs:
 
   spinel-toolchain:
     name: spinel-toolchain (suite, ${{ matrix.shard }})
-    # Tracks matz/spinel master UNPINNED. Advisory unless ci:spinel focus
-    # hardens the CORE lane (spinel-advisory=false).
-    needs: [generate-fixture, spinel-build, spinel-toolchain-build, spinel-toolchain-plan, plan]
+    # Advisory unless ci:spinel focus hardens the CORE lane
+    # (spinel-advisory=false).
+    needs: [generate-fixture, spinel-build, spinel-build-baseline, spinel-toolchain-build, spinel-toolchain-plan, plan]
     if: ${{ !cancelled() && contains(fromJSON(needs.plan.outputs.jobs), 'spinel-toolchain') && needs.generate-fixture.result == 'success' && needs.spinel-build.outputs.artifact-id != '' && needs.spinel-toolchain-build.outputs.artifact-id != '' && needs.spinel-toolchain-plan.outputs.artifact-id != '' }}
     # Five shards, balanced by `ci-plan.py toolchain-shard` on recorded
     # seconds: a new test lands on the lightest shard instead of growing a
@@ -2059,6 +2179,8 @@ jobs:
       # run_spinel_slim probes compile alone on PRs and pushes; scheduled
       # Full validation compiles each inside the whole blog's boot instead.
       ROUNDHOUSE_SPINEL_SLIM: ${{ inputs.full && '0' || '1' }}
+      # Not one store for both: Full validation's trees hold the whole blog's boot, and each run would drop the other's binaries as unused.
+      SPINEL_OBJECTS_CACHE: spinel-objects-toolchain-${{ inputs.full && 'full' || 'slim' }}-${{ needs.plan.outputs.spinel-revision }}
     steps:
       # Not left to timeout-minutes: a job stopped there uploads no seconds, so the planner kept the shard as it was. Not earlier than a minute before it: shards that used to pass near 24 minutes would fail.
       - name: Set this shard's deadline
@@ -2101,17 +2223,45 @@ jobs:
           chmod +x spinel-dist/spinel spinel-dist/spin spinel-dist/spinel_rbs_extract spinel-dist/spinel-cext-build
           echo "$PWD/spinel-dist" >> $GITHUB_PATH
       # Not -O2, as in spinel-framework: these tests judge behavior. `spin build` runs spinel-dist/spinel, which takes -O0 from SPINEL_SLOTS_FLAGS.
+      # Not the runner's cc, which is gcc: on real-blog's 30 MB of C it takes 48 s and 1.7 GB where clang takes 18 s and 0.7 GB, and on the 230 MB of the aasm test it runs out of 14 GB where clang holds 7.9.
       - name: Compile with spinel at -O0
         run: |
           # One gate every compile passes, as `spin build` and the -O0 shim both run spinel-dist/spinel: slots of about 3.5 GB each, at most one per core.
           mv spinel-dist/spinel spinel-dist/spinel-real
           cp scripts/spinel-slots spinel-dist/spinel
           slots=$(awk -v cores="$(nproc)" '/^MemTotal:/ { n = int($2 / 1024 / 1024 / 3.5); if (n < 1) n = 1; if (n > cores) n = cores; print n }' /proc/meminfo)
-          { echo "SPINEL_SLOTS_REAL=$PWD/spinel-dist/spinel-real"; echo "SPINEL_SLOTS=$slots"; echo "SPINEL_SLOTS_DIR=$RUNNER_TEMP/spinel-slots"; echo "SPINEL_SLOTS_FLAGS=-O0"; } >> "$GITHUB_ENV"
+          { echo "SPINEL_SLOTS_REAL=$PWD/spinel-dist/spinel-real"; echo "SPINEL_SLOTS=$slots"; echo "SPINEL_SLOTS_DIR=$RUNNER_TEMP/spinel-slots"; echo "SPINEL_SLOTS_FLAGS=-O0 --cc=clang"; } >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/spinel-shim"
           printf '#!/bin/sh\nexec "%s" -O0 "$@"\n' "$PWD/spinel-dist/spinel" > "$RUNNER_TEMP/spinel-shim/spinel"
           chmod +x "$RUNNER_TEMP/spinel-shim/spinel"
           echo "$RUNNER_TEMP/spinel-shim" >> "$GITHUB_PATH"
+      # Not a compile of every tree in every run: on one Spinel revision, a tree that did not change compiles to the binary it did before (tests/support/emit_and_run.rs `objects`).
+      - name: Restore the binaries unchanged trees compiled to
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects
+          key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
+          restore-keys: ${{ env.SPINEL_OBJECTS_CACHE }}-
+      # Not a whole store of its own for each pull request: one is several hundred megabytes, and a few of them at once pushed the repository's cache past its 10 GB, where it drops what runs still use.
+      - name: Restore the binaries this branch added
+        if: ${{ github.ref != 'refs/heads/main' }}
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects-added
+          key: added-${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
+          restore-keys: added-${{ env.SPINEL_OBJECTS_CACHE }}-
+      - name: Name what a compile depends on outside its tree
+        run: |
+          python3 scripts/ci-spinel-objects.py add --store "$RUNNER_TEMP/spinel-objects" --added "$RUNNER_TEMP/spinel-objects-added"
+          echo "RH_SPINEL_OBJECTS=$RUNNER_TEMP/spinel-objects" >> "$GITHUB_ENV"
+          # Not the harness's compiles alone: `spin build`, `spin test` and the suites that call the compiler themselves reach it through the slots wrapper.
+          echo "RH_SPINEL_OBJECTS_TOOL=$GITHUB_WORKSPACE/scripts/ci-spinel-objects.py" >> "$GITHUB_ENV"
+          # Not the restored marks: they name what earlier runs used, and this shard would report all of it as its own.
+          rm -rf "$RUNNER_TEMP/spinel-objects/.used" "$RUNNER_TEMP/spinel-objects/.new"
+          # Not the revision alone: the runner image's C compiler and libraries and the -O0 the shim adds are in the binary too.
+          echo "RH_SPINEL_OBJECTS_KEY=$(cat spinel-dist/revision.txt) ${ImageOS:-} ${ImageVersion:-} ${SPINEL_SLOTS_FLAGS:-}" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.spinel-toolchain-plan.outputs.artifact-id }}
@@ -2161,6 +2311,7 @@ jobs:
           start=$(date +%s)
           mapfile -t mine < <(printf '%s\n' "${all[@]}" | python3 scripts/ci-plan.py toolchain-shard --shard ${{ matrix.shard }} --units "$RUNNER_TEMP/bundle-plan/bundle-plan.json")
           test "${#mine[@]}" -gt 0
+          printf '%s\n' "${mine[@]}" > "$RUNNER_TEMP/planned.txt"
           mkdir -p "$RUNNER_TEMP/bundle-cases"
           printf '%s\n' "${mine[@]}" | python3 -c 'import json, pathlib, shutil, sys
           mine = set(sys.stdin.read().split())
@@ -2179,7 +2330,9 @@ jobs:
           alone=$!
           left=$(( CI_SPINEL_DEADLINE - $(date +%s) ))
           # Not run bare: the tests it builds for are charged a share of its CPU seconds, which the plan balances on.
+          # Not groups this shard makes of its own cases: the plan's are the same whichever tests share the shard, and so are their trees.
           [ "$left" -le 0 ] || RH_SPINEL_BUNDLE_COLLECT="$RUNNER_TEMP/bundle-cases" RH_SPINEL_BUNDLE_OUT="$RUNNER_TEMP/spinel-bundles" \
+            RH_SPINEL_BUNDLE_GROUPS="$RUNNER_TEMP/bundle-plan/bundle-groups.json" \
             python3 scripts/ci-plan.py cpu-of --out "$RUNNER_TEMP/spinel-bundles/cpu.json" -- \
             timeout "$left" "$SPINEL_TOOLCHAIN_BIN" --ignored --exact spinel_bundle_build --nocapture || true
           echo "bundled in $(( $(date +%s) - start ))s"
@@ -2201,6 +2354,42 @@ jobs:
           test -x "$TINY_API_BIN"
           python3 scripts/ci-plan.py timed --kind toolchain --name tiny_api -- \
             "$TINY_API_BIN" --ignored --nocapture spinel_gate_
+      - *roll-baseline
+      # Not the shard's verdict alone: a test the pinned Spinel fails too is not the candidate's failure.
+      - name: Run this shard's failures again on both revisions
+        if: ${{ !cancelled() && inputs.spinel_baseline != '' }}
+        env:
+          RUST_MIN_STACK: "33554432"
+          CI_SPINEL_TIMINGS: ${{ needs.plan.outputs.spinel-timings }}
+          CI_SPINEL_ROLL_OUT: ${{ runner.temp }}/spinel-roll
+          CI_SPINEL_ROLL_CANDIDATE: ${{ github.workspace }}/spinel-dist
+          CI_SPINEL_ROLL_BASELINE: ${{ github.workspace }}/spinel-dist-baseline
+        run: |
+          # Not a list without this shard's tests: tiny_api alone would read as a shard with nothing else to pass.
+          test -s "$RUNNER_TEMP/planned.txt"
+          { cat "$RUNNER_TEMP/planned.txt"; [ "${{ matrix.shard }}" != 4 ] || echo tiny_api; } |
+            scripts/ci-spinel-roll-recheck.sh toolchain ${{ matrix.shard }} "$RUNNER_TEMP/spinel-timings/toolchain-${{ matrix.shard }}.jsonl"
+      - name: Upload the roll's records
+        if: ${{ always() && inputs.spinel_baseline != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: spinel-roll-toolchain-${{ matrix.shard }}
+          path: ${{ runner.temp }}/spinel-roll
+          if-no-files-found: ignore
+          retention-days: 3
+      # Not this shard's failure: its tests have their answer, and what is lost is a later run's saved compile.
+      - name: Set aside what this shard compiled
+        if: ${{ always() }}
+        continue-on-error: true
+        run: python3 scripts/ci-spinel-objects.py pack --store "$RUNNER_TEMP/spinel-objects" --out "$RUNNER_TEMP/spinel-objects-new" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        continue-on-error: true
+        with:
+          name: spinel-objects-toolchain-${{ matrix.shard }}
+          path: ${{ runner.temp }}/spinel-objects-new
+          if-no-files-found: ignore
+          retention-days: 1
       # Not !cancelled(), as in spinel-framework: a shard past its limit reads as cancelled, and its finished tests' seconds still count.
       - name: Upload recorded test seconds
         if: ${{ always() }}
@@ -2347,6 +2536,7 @@ jobs:
         id: budgets
         env:
           CI_SPINEL_TIMINGS: ${{ needs.plan.outputs.spinel-timings }}
+          CI_SPINEL_BASELINE: ${{ inputs.spinel_baseline }}
         run: python3 scripts/ci-plan.py toolchain-budgets --units "$RUNNER_TEMP/bundle-plan/bundle-plan.json" < "$RUNNER_TEMP/bundle-plan/tests.txt"
       - name: Upload the toolchain plan
         id: upload
@@ -2389,12 +2579,8 @@ jobs:
           name: real-blog-fixture
       - name: Extract fixture
         run: tar -xzf real-blog.tar.gz
-      - name: Download current-run test bundle
-        uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.unit-build.outputs.unit-test-artifact-id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/unit-tests
+      - *unit-test-bundle
+      - *unit-test-bundle-again
       - name: Refresh apt index
         if: matrix.target == 'crystal'
         run: sudo apt-get update -qq
@@ -2520,6 +2706,17 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/rust_toolchain-real_blog_begin_rescue_runs.json" \
             --select rust_toolchain::real_blog_begin_rescue_runs
+      - name: cargo test --test rust_toolchain save_fills_the_timestamps
+        if: ${{ !cancelled() && matrix.target == 'rust' }}
+        env:
+          # One target for every emitted project these steps build, so the dependency graph compiles once.
+          CARGO_BUILD_TARGET_DIR: ${{ runner.temp }}/emitted-rust-target
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/rust_toolchain-save_fills_the_timestamps.json" \
+            --select rust_toolchain::save_fills_the_timestamps
       - name: cargo test --test rust_toolchain real_blog_rescue_from_runs
         if: ${{ !cancelled() && matrix.target == 'rust' }}
         env:
@@ -3025,6 +3222,77 @@ jobs:
         target: ${{ fromJSON(needs.plan.outputs.extra-compare) }}
     steps: *compare-steps
 
+  # strict-compile: real-blog emitted for a typed target and compiled, on a pull request that changes
+  # runtime/ruby/ or src/lower/. Not a compare leg: no Rails server, HTTP diff or framework suite.
+  strict-compile:
+    needs: [generate-fixture, plan, unit-build]
+    if: ${{ contains(fromJSON(needs.plan.outputs.jobs), 'strict-compile') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.strict-compile) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-nextest
+      - uses: actions/download-artifact@v8
+        with:
+          name: real-blog-fixture
+      - name: Extract fixture
+        run: tar -xzf real-blog.tar.gz
+      - *unit-test-bundle
+      - *unit-test-bundle-again
+      - *swift-platform
+      # Restored, never saved: a copy per pull request would push the other caches out of the repository's 10 GB.
+      - name: Restore Swift toolchain
+        if: matrix.target == 'swift'
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/swift-toolchain
+          key: swift-toolchain-${{ runner.os }}-${{ steps.swift-platform.outputs.release }}-${{ runner.arch }}-6.4.1
+      - *swift-install
+      - name: Install libsqlite3-dev (Swift CSQLite systemLibrary)
+        if: matrix.target == 'swift'
+        timeout-minutes: 8
+        run: |
+          "$GITHUB_WORKSPACE/scripts/ci-apt-install" libsqlite3-dev
+      - name: Restore SwiftPM checkouts
+        if: matrix.target == 'swift'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/org.swift.swiftpm
+            ~/.swiftpm
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-swift6.4-${{ hashFiles('src/emit/swift/package.rs') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-${{ runner.arch }}-swift6.4-
+      - name: Install Elixir
+        if: matrix.target == 'elixir'
+        uses: erlef/setup-beam@v1
+        with:
+          elixir-version: '1.18'
+          otp-version: '27'
+      - name: Compile the emitted real-blog
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          case "$TARGET" in
+            rust) test=rust_toolchain::real_blog_cargo_test_passes ;;
+            swift) test=swift_toolchain::real_blog_swift_builds ;;
+            elixir) test=elixir_toolchain::real_blog_mix_compile_passes ;;
+            *) echo "::error::no compile test for $TARGET"; exit 1 ;;
+          esac
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/strict-compile/$TARGET.json" \
+            --select "$test"
+
   # compare-ruby: same shape as every other compare-* — Puma+Rack
   # server bound to :3000 via ruby_overlay's config.ru, hit over
   # HTTP. Two ruby setups: the fixture's Gemfile (Rails reference)
@@ -3059,12 +3327,8 @@ jobs:
           name: roundhouse-debug-bin
           path: roundhouse-debug-bin
       - *stage-roundhouse-debug-bin
-      - name: Download current-run test bundle
-        uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.unit-build.outputs.unit-test-artifact-id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/unit-tests
+      - *unit-test-bundle
+      - *unit-test-bundle-again
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ env.MRI_RUBY }}
@@ -3118,12 +3382,8 @@ jobs:
           name: real-blog-fixture
       - name: Extract fixture
         run: tar -xzf real-blog.tar.gz
-      - name: Download current-run test bundle
-        uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.unit-build.outputs.unit-test-artifact-id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/unit-tests
+      - *unit-test-bundle
+      - *unit-test-bundle-again
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ env.MRI_RUBY_NEXT }}
@@ -3174,12 +3434,8 @@ jobs:
           name: roundhouse-debug-bin
           path: roundhouse-debug-bin
       - *stage-roundhouse-debug-bin
-      - name: Download current-run test bundle
-        uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.unit-build.outputs.unit-test-artifact-id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/unit-tests
+      - *unit-test-bundle
+      - *unit-test-bundle-again
       # JRuby 10 requires Java 21+ (it refuses to boot on older JDKs).
       # setup-ruby provisions JRuby but not the JDK, so pin Java first.
       - uses: actions/setup-java@v6
@@ -3527,7 +3783,7 @@ jobs:
   # assets, like jruby) so Build is the bare native compile. Toolchain =
   # spinel on PATH + a C compiler + libsqlite3-dev (the binary links
   # -lsqlite3) + Node for Playwright. Advisory (continue-on-error) like every
-  # spinel job — it tracks matz/spinel master UNPINNED. needs spinel-build
+  # spinel job. needs spinel-build
   # for the compiler and build-site for the published spinel.tgz.
   spinel-smoke:
     name: spinel-smoke
@@ -3610,7 +3866,7 @@ jobs:
   #
   # It also builds campfire/docker.tgz — the same program after `spin
   # pack`, with a Dockerfile — when the spinel toolchain is available.
-  # spinel-build is advisory (matz/spinel master, unpinned), so the
+  # spinel-build is advisory, so the
   # download is tolerant and the script skips the Docker archive with a
   # warning when `spin` is not on PATH: a red spinel build must not stop
   # the source archive from publishing.
@@ -3855,9 +4111,9 @@ jobs:
   # exists because every runner exits 0 having run nothing, and Playwright
   # is as capable of that as `dotnet test` was.
   #
-  # Advisory (continue-on-error) like every spinel job — it tracks
-  # matz/spinel master UNPINNED, so a red here can be upstream drift
-  # rather than our regression. Read it job-by-job; a green RUN does not
+  # Advisory (continue-on-error) like every spinel job. Spinel roll
+  # (spinel-roll.yml) does not judge this lane, so a red here can be a
+  # roll rather than our regression. Read it job-by-job; a green RUN does not
   # mean this passed.
   campfire-smoke:
     name: campfire-smoke
@@ -4423,6 +4679,144 @@ jobs:
   # Report actual per-archive outcomes, including failed/unavailable advisory
   # consumers. A report is not a passing validation or an execution receipt.
   # Only main saves: a PR's cache would not reach other PRs, and its failures are not main's.
+  # Not the shards' seconds: a runner's speed moves them by more than a tenth, and the counting compiler's units do not move.
+  spinel-roll-work:
+    name: spinel-roll (compile work)
+    needs: [plan, generate-fixture, build-roundhouse]
+    if: ${{ !cancelled() && inputs.spinel_baseline != '' && needs.plan.result == 'success' && needs.generate-fixture.result == 'success' && needs.build-roundhouse.outputs.roundhouse-bin-artifact-id != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: real-blog-fixture
+      - name: Extract fixture
+        run: tar -xzf real-blog.tar.gz
+      - uses: actions/download-artifact@v8
+        with:
+          name: roundhouse-debug-bin
+          path: roundhouse-debug-bin
+      - *stage-roundhouse-debug-bin
+      # Not the runner's system Ruby: Spinel's build generates headers with it.
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ env.MRI_RUBY }}
+      - name: Count each revision's compile work on real-blog
+        env:
+          CANDIDATE: ${{ needs.plan.outputs.spinel-revision }}
+          BASELINE: ${{ inputs.spinel_baseline }}
+        run: scripts/ci-spinel-roll-work.sh "$CANDIDATE" "$BASELINE" "$RUNNER_TEMP/spinel-roll-work"
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: spinel-roll-work
+          path: ${{ runner.temp }}/spinel-roll-work
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Not the lanes' own results: a test that fails on both revisions must not hold the pin.
+  spinel-roll-verdict:
+    name: spinel-roll (verdict)
+    needs: [plan, spinel-build, spinel-build-baseline, spinel-framework, spinel-toolchain, spinel-compare, spinel-roll-work]
+    if: ${{ !cancelled() && inputs.spinel_baseline != '' && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      advance: ${{ steps.verdict.outputs.advance }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: spinel-roll-*
+          path: spinel-roll
+          merge-multiple: true
+      - name: Compare the candidate with the pinned Spinel
+        id: verdict
+        env:
+          CANDIDATE: ${{ needs.plan.outputs.spinel-revision }}
+          BASELINE: ${{ inputs.spinel_baseline }}
+          FRAMEWORK_SHARDS: ${{ needs.plan.outputs.spinel-framework-shards }}
+          BUILD: ${{ needs.spinel-build.outputs.execution }}
+          BUILD_BASELINE: ${{ needs.spinel-build-baseline.outputs.execution }}
+          COMPARE: ${{ needs.spinel-compare.outputs.execution }}
+        run: |
+          python3 scripts/ci-spinel-roll.py verdict --dir spinel-roll --toolchain-shards 5 \
+            --framework-shards "$FRAMEWORK_SHARDS" --candidate "$CANDIDATE" --baseline "$BASELINE" \
+            --lane "spinel-build=$BUILD" --lane "spinel-build (pinned compiler)=$BUILD_BASELINE" --lane "spinel-compare=$COMPARE" \
+            --out spinel-roll-verdict >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: spinel-roll-verdict
+          path: spinel-roll-verdict
+          retention-days: 7
+
+  # Not saved by each shard: a test moves between shards as their seconds are rebalanced, and its binary must be where it lands.
+  spinel-objects:
+    name: spinel-objects (${{ matrix.kind }})
+    needs: [plan, spinel-toolchain, spinel-framework]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (contains(fromJSON(needs.plan.outputs.jobs), 'spinel-toolchain') || contains(fromJSON(needs.plan.outputs.jobs), 'spinel-framework')) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [toolchain, framework]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Not one store for both lanes, nor for both kinds of toolchain run: Full validation's toolchain trees hold the whole blog's boot, and each would drop the others' binaries as unused.
+      SPINEL_OBJECTS_CACHE: spinel-objects-${{ matrix.kind }}${{ matrix.kind == 'toolchain' && (inputs.full && '-full' || '-slim') || '' }}-${{ needs.plan.outputs.spinel-revision }}
+      PLANNED: ${{ contains(fromJSON(needs.plan.outputs.jobs), format('spinel-{0}', matrix.kind)) }}
+    steps:
+      - uses: actions/checkout@v7
+        if: ${{ env.PLANNED == 'true' }}
+      - name: Restore the binaries unchanged trees compiled to
+        if: ${{ env.PLANNED == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects
+          key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
+          restore-keys: ${{ env.SPINEL_OBJECTS_CACHE }}-
+      - name: Restore the binaries this branch added
+        if: ${{ env.PLANNED == 'true' && github.ref != 'refs/heads/main' }}
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects-added
+          key: added-${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
+          restore-keys: added-${{ env.SPINEL_OBJECTS_CACHE }}-
+      - uses: actions/download-artifact@v8
+        if: ${{ env.PLANNED == 'true' }}
+        with:
+          pattern: spinel-objects-${{ matrix.kind }}-*
+          path: ${{ runner.temp }}/spinel-objects-shards
+      - name: Add what the shards compiled, and drop what was used longest ago
+        id: merge
+        if: ${{ env.PLANNED == 'true' }}
+        env:
+          # Not main's store written from a branch: a branch keeps what it compiled beside it, and reads both.
+          BRANCH: ${{ github.ref != 'refs/heads/main' }}
+        run: |
+          if [ "$BRANCH" = true ]; then
+            python3 scripts/ci-spinel-objects.py merge --store "$RUNNER_TEMP/spinel-objects-added" --base "$RUNNER_TEMP/spinel-objects" --shards "$RUNNER_TEMP/spinel-objects-shards" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            python3 scripts/ci-spinel-objects.py merge --store "$RUNNER_TEMP/spinel-objects" --shards "$RUNNER_TEMP/spinel-objects-shards" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Keep the binaries for the next run
+        if: ${{ steps.merge.outputs.changed == 'true' && github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects
+          key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Keep the binaries this branch added for its next run
+        if: ${{ steps.merge.outputs.changed == 'true' && github.ref != 'refs/heads/main' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects-added
+          key: added-${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}-${{ github.run_attempt }}
+
   spinel-timings:
     needs: [plan, spinel-framework, spinel-toolchain]
     if: ${{ !cancelled() && needs.plan.result == 'success' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (contains(fromJSON(needs.plan.outputs.jobs), 'spinel-toolchain') || contains(fromJSON(needs.plan.outputs.jobs), 'spinel-framework')) }}
@@ -4741,7 +5135,7 @@ jobs:
   # Informational validation summary; no branch-protection or merge policy.
   ci-summary:
     name: CI summary
-    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site]
+    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, strict-compile, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-work, spinel-roll-verdict, spinel-objects]
     # Report selected failures and expected skips; stop on workflow cancellation.
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest

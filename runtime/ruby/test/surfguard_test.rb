@@ -107,7 +107,11 @@ class SurfguardTest < Minitest::Test
     ["::ffff:0:127.0.0.1", true],
     ["::ffff:0:192.168.0.1", true],
     ["::ffff:0:8.8.8.8", false],
-    ["not-an-address", true],  ].freeze
+    ["not-an-address", true],
+    ["12.0.0.1", false],
+    ["012.0.0.1", true],
+    ["1.2.3.4::", true],
+  ].freeze
 
   def test_blocked_address_matches_the_gem
     mismatches = CASES.reject { |addr, blocked| Surfguard.blocked_address?(addr) == blocked }
@@ -127,6 +131,17 @@ class SurfguardTest < Minitest::Test
   # `surfguard.rb`.
   def test_resolve_public_ips_is_empty_for_a_blocked_literal
     assert_equal [], Surfguard.resolve_public_ips("169.254.169.254")
+  end
+
+  # A CIDR string names a network, not a destination, so the port refuses
+  # all of them. Not in CASES: this rule is the port's own.
+  def test_a_network_is_not_a_public_address
+    %w[0.0.0.0/0 8.8.8.8/0 127.0.0.1/1 10.0.0.0/4 8.8.8.8/24 ::/0 ::1/0 2606:4700::/32].each do |text|
+      assert Surfguard.blocked_address?(text), text
+      assert_equal [], Surfguard.resolve_public_ips(text), text
+    end
+    refute Surfguard.blocked_address?("8.8.8.8/32")
+    refute Surfguard.blocked_address?("2606:4700:4700::1111/128")
   end
 
   # The ordering rule `resolve_public_ips` implements — IPv4 ahead of

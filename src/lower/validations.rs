@@ -31,6 +31,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::dialect::{Model, ValidationRule};
+use crate::expr::Literal;
 use crate::ident::Symbol;
 
 /// One attribute with all the checks its validations expand into. The
@@ -290,6 +291,8 @@ fn lit_to_inclusion_value(lit: &crate::expr::Literal) -> Option<InclusionValue> 
 /// so the check cannot fire and the record saves a 0 Rails would have
 /// refused. Those are reported once per validation, as
 /// `uniqueness_gaps_for_target` does, so the emit does not claim them.
+/// `inclusion:` in an enum's labels is the same where one of them stores
+/// 0: the unassigned column reads as that label.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn presence_gaps_for_target(
     app: &crate::App,
@@ -302,10 +305,24 @@ pub fn presence_gaps_for_target(
         let held_table = held.tables.get(&model.table.0);
         for item in &model.body {
             let crate::dialect::ModelBodyItem::Validation { validation, .. } = item else { continue };
-            if !validation.rules.iter().any(|r| matches!(r, ValidationRule::Presence)) {
+            let presence = validation.rules.iter().any(|r| matches!(r, ValidationRule::Presence));
+            if !presence && !includes_label_stored_as_zero(model, validation) {
                 continue;
             }
             let Some(column) = table.columns.iter().find(|c| c.name == validation.attribute) else { continue };
+            if !presence {
+                if starts_at_zero(column) {
+                    let mut d = crate::diagnostic::Diagnostic::unsupported(
+                        item.span(),
+                        Some(Symbol::from(target.as_str())),
+                        format!("validates :{}, inclusion:", validation.attribute.as_str()),
+                        "this target holds the NOT NULL enum column as a number that starts at 0, which one of the listed labels stores, so a record that never assigned it passes the check and saves that label where Rails rejects it",
+                    );
+                    d.severity = crate::diagnostic::Severity::Warning;
+                    out.push(d);
+                }
+                continue;
+            }
             let is_held = held_table
                 .and_then(|t| t.columns.iter().find(|c| c.name == column.name))
                 .is_some_and(|c| c.unset_until_assigned);
@@ -320,6 +337,58 @@ pub fn presence_gaps_for_target(
             );
             d.severity = crate::diagnostic::Severity::Warning;
             out.push(d);
+        }
+    }
+    out
+}
+
+/// Whether `label` stores what a label missing from `listed` stores too
+/// (`{ early: 1, late: 1 }` and `["late"]`).
+pub(crate) fn shares_value_with_unlisted(label: &str, listed: &[Literal], mapping: &[(String, Literal)]) -> bool {
+    let Some((_, stored)) = mapping.iter().find(|(l, _)| l == label) else { return false };
+    mapping.iter().any(|(other, value)| {
+        value == stored && !listed.iter().any(|v| matches!(v, Literal::Str { value } if value == other))
+    })
+}
+
+/// `inclusion:` / `exclusion:` over some, not all, of an enum's labels that
+/// store one value. Rails validates the label assigned, and the slot holds
+/// only the value, so the check cannot tell them apart. Not where the model
+/// writes its own reader, which the check then reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn enum_alias_gaps_for_target(
+    app: &crate::App,
+    target: crate::build_target::BuildTarget,
+) -> Vec<crate::diagnostic::Diagnostic> {
+    let mut out = Vec::new();
+    for model in &app.models {
+        for item in &model.body {
+            let crate::dialect::ModelBodyItem::Validation { validation, .. } = item else { continue };
+            let Some(mapping) = model.enums.get(&validation.attribute) else { continue };
+            // The enum's own `validate: true` lists stored values.
+            if item.span().is_synthetic() && model.enum_validated.contains(&validation.attribute)
+                || model.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name == validation.attribute)
+            {
+                continue;
+            }
+            for rule in &validation.rules {
+                let (kind, values) = match rule {
+                    ValidationRule::Inclusion { values, range: None } => ("inclusion", values),
+                    ValidationRule::Exclusion { values, range: None } => ("exclusion", values),
+                    _ => continue,
+                };
+                if !values.iter().any(|v| matches!(v, Literal::Str { value } if shares_value_with_unlisted(value, values, mapping))) {
+                    continue;
+                }
+                let mut d = crate::diagnostic::Diagnostic::unsupported(
+                    item.span(),
+                    Some(Symbol::from(target.as_str())),
+                    format!("validates :{}, {kind}:", validation.attribute.as_str()),
+                    "a listed enum label stores the same value as one the list leaves out, and the record holds only that value, so the check cannot tell them apart; the listed one is treated as not in the list",
+                );
+                d.severity = crate::diagnostic::Severity::Warning;
+                out.push(d);
+            }
         }
     }
     out
@@ -366,6 +435,25 @@ pub fn acceptance_gaps_for_target(
 /// so the check rejects a record that never set it, where a strict
 /// target's number field starts at 0.
 fn presence_reads_unset(model: &crate::dialect::Model, column: &crate::schema::Column) -> bool {
+    starts_at_zero(column)
+        && model.validations().any(|v| v.attribute == column.name && v.rules.iter().any(|r| matches!(r, ValidationRule::Presence)))
+}
+
+/// Whether `validation` lists, by its label, an enum value stored as 0. The
+/// enum's own `validate: true` lists stored values, not labels.
+#[cfg(not(target_arch = "wasm32"))]
+fn includes_label_stored_as_zero(model: &crate::dialect::Model, validation: &crate::dialect::Validation) -> bool {
+    let Some(mapping) = model.enums.get(&validation.attribute) else { return false };
+    validation.rules.iter().any(|rule| {
+        matches!(rule, ValidationRule::Inclusion { values, range: None } if mapping.iter().any(|(label, stored)| {
+            matches!(stored, Literal::Int { value: 0 }) && values.iter().any(|v| matches!(v, Literal::Str { value } if value == label))
+        }))
+    })
+}
+
+/// A NOT NULL number column with no default, which `new` starts at 0 where
+/// Rails reads nil.
+fn starts_at_zero(column: &crate::schema::Column) -> bool {
     use crate::schema::ColumnType;
     let numeric = matches!(
         column.col_type,
@@ -377,7 +465,6 @@ fn presence_reads_unset(model: &crate::dialect::Model, column: &crate::schema::C
         && column.default.is_none()
         && column.default_expression.is_none()
         && column.generated.is_none()
-        && model.validations().any(|v| v.attribute == column.name && v.rules.iter().any(|r| matches!(r, ValidationRule::Presence)))
 }
 
 /// The `presence_reads_unset` columns this model's lowering can hold

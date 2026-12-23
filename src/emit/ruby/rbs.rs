@@ -6,6 +6,7 @@
 //! layout, but Steep / TypeProf auto-discover `sig/` by convention —
 //! so this layout costs zero extra config for either consumer.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -100,6 +101,70 @@ pub(super) fn emit_library_class_rbs_with_factories(
     let path = sig_path_for(rb_path);
     let content = if lc.is_file_constants() { render_file_constants(lc, classes) } else { render_class(lc, classes, factories) };
     EmittedFile { path, content }
+}
+
+/// `lc` as its sidecar declares it. A parameter that takes a class (`singleton(Article)`) is left untyped where a
+/// module's own method passes its `self`: Spinel compiles that method for the module too, whose `self` it types as an
+/// instance, and refuses the call against the class the including class's copy passes.
+pub(super) fn with_module_self_params_untyped<'a>(
+    lc: &'a LibraryClass,
+    app: &crate::App,
+) -> std::borrow::Cow<'a, LibraryClass> {
+    let takes_class = |m: &MethodDef| {
+        m.receiver == MethodReceiver::Class
+            && matches!(&m.signature, Some(Ty::Fn(f)) if f.params.iter().any(|p| is_class_object(&p.ty)))
+    };
+    // Not a walk of the app for every class: few declare such a parameter.
+    if !lc.methods.iter().any(takes_class) {
+        return std::borrow::Cow::Borrowed(lc);
+    }
+    // The position `self` takes, or none where a splat ahead of it moves it.
+    fn walk(e: &Expr, owner: &crate::ident::ClassId, out: &mut Vec<(crate::ident::Symbol, Option<usize>)>) {
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+            && matches!(&*recv.node, ExprNode::Const { .. })
+            && matches!(&recv.ty, Some(Ty::Class { id, .. }) if id == owner)
+        {
+            let splat = args.iter().position(|a| matches!(&*a.node, ExprNode::Splat { .. })).unwrap_or(args.len());
+            let selves = args.iter().enumerate().filter(|(_, a)| matches!(&*a.node, ExprNode::SelfRef));
+            out.extend(selves.map(|(i, _)| (method.clone(), (i < splat).then_some(i))));
+        }
+        e.node.for_each_child(&mut |c| walk(c, owner, out));
+    }
+    let mut passed = Vec::new();
+    for module in app.library_classes.iter().filter(|m| m.is_module) {
+        for method in module.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
+            walk(&method.body, &lc.name, &mut passed);
+        }
+    }
+    if passed.is_empty() {
+        return std::borrow::Cow::Borrowed(lc);
+    }
+    let mut out = lc.clone();
+    for method in out.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class) {
+        let Some(Ty::Fn(f)) = &method.signature else { continue };
+        let mut f = (**f).clone();
+        let mut params = f.params.to_vec();
+        let rest = params.iter().position(|p| matches!(p.kind, ParamKind::Rest)).unwrap_or(params.len());
+        for (i, param) in params.iter_mut().enumerate() {
+            if is_class_object(&param.ty) && passed.iter().any(|(name, at)| *name == method.name && at.is_none_or(|at| at >= rest || at == i)) {
+                param.ty = Ty::Untyped.into();
+            }
+        }
+        f.params = params.into();
+        method.signature = Some(Ty::Fn(f.into()));
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Nothing but a class at run time. Not a union with an instance (`singleton(A) | B`), which holds the module's self too.
+fn is_class_object(ty: &Ty) -> bool {
+    match ty {
+        Ty::Class { id, args } => id.0.as_str() == "Class" && args.len() == 1,
+        Ty::Union { variants } => {
+            variants.iter().any(is_class_object) && variants.iter().all(|v| matches!(v, Ty::Nil) || is_class_object(v))
+        }
+        _ => false,
+    }
 }
 
 /// A file of constants alone declares no class: each constant at the top
@@ -462,13 +527,54 @@ fn widened_returns(lc: &LibraryClass) -> std::collections::BTreeSet<(bool, Strin
     out
 }
 
+/// Whether RBS reads `name` bare. Its identifiers are ASCII, Ruby's are not.
+fn is_rbs_ident(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A method name as a declaration spells it: Phlex's `def 🦺` is quoted.
+fn method_name(name: &str) -> Cow<'_, str> {
+    let operator = name.starts_with(|c: char| c.is_ascii_punctuation() && c != '_');
+    if operator || is_rbs_ident(name.strip_suffix(['?', '!', '=']).unwrap_or(name)) {
+        name.into()
+    } else {
+        format!("`{name}`").into()
+    }
+}
+
+/// A record key with its separator. `"aria-sort": T` does not parse, and
+/// `"aria-sort" => T` would be a String key.
+fn record_key(name: &str) -> String {
+    if is_rbs_ident(name.strip_suffix(['?', '!']).unwrap_or(name)) {
+        format!("{name}:")
+    } else {
+        // Not `{:?}`: RBS does not read its `\u{…}`, and reads `\0` with the digits after it.
+        let quoted = name.replace('\\', r"\\").replace('"', r#"\""#).replace('\0', r"\x00");
+        format!(":\"{quoted}\" =>")
+    }
+}
+
+/// Whether a rendered type is the bare name of a class, `A::B` or `::A`.
+fn is_class_name(ty: &str) -> bool {
+    ty.strip_prefix("::")
+        .unwrap_or(ty)
+        .split("::")
+        .all(|seg| is_rbs_ident(seg) && seg.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
+/// A positional parameter's name, which RBS lets a signature leave out.
+fn positional(ty: &str, name: &str) -> String {
+    if is_rbs_ident(name) { format!("{ty} {name}") } else { ty.to_string() }
+}
+
 fn render_attr_reader(m: &MethodDef, enclosing: &[&str]) -> String {
     let ty = match &m.signature {
         Some(Ty::Fn(fn_ty)) if reads_unassigned_ivar(m, &fn_ty.ret) => "untyped".to_string(),
         Some(Ty::Fn(fn_ty)) => ty_to_rbs_in(&fn_ty.ret, enclosing),
         _ => "untyped".to_string(),
     };
-    format!("attr_reader {}: {}", m.name.as_str(), ty)
+    format!("attr_reader {}: {}", method_name(m.name.as_str()), ty)
 }
 
 fn render_attr_writer(m: &MethodDef, enclosing: &[&str]) -> String {
@@ -480,7 +586,7 @@ fn render_attr_writer(m: &MethodDef, enclosing: &[&str]) -> String {
         _ => "untyped".to_string(),
     };
     let bare = m.name.as_str().trim_end_matches('=');
-    format!("attr_writer {}: {}", bare, ty)
+    format!("attr_writer {}: {}", method_name(bare), ty)
 }
 
 fn render_def(m: &MethodDef, enclosing: &[&str]) -> String {
@@ -506,7 +612,7 @@ fn render_def(m: &MethodDef, enclosing: &[&str]) -> String {
         }
         _ => render_untyped_fallback(m),
     };
-    format!("def {receiver_prefix}{}: {sig}", m.name.as_str())
+    format!("def {receiver_prefix}{}: {sig}", method_name(m.name.as_str()))
 }
 
 fn render_untyped_fallback(m: &MethodDef) -> String {
@@ -523,13 +629,13 @@ fn render_untyped_fallback(m: &MethodDef) -> String {
             if p.forwarding {
                 "*untyped, **untyped".to_string()
             } else if p.keyword && p.rest {
-                format!("**untyped {name}")
+                format!("**{}", positional("untyped", name))
             } else if p.keyword {
                 format!("{optional}{name}: untyped")
             } else if p.rest {
-                format!("*untyped {name}")
+                format!("*{}", positional("untyped", name))
             } else {
-                format!("{optional}untyped {name}")
+                format!("{optional}{}", positional("untyped", name))
             }
         })
         .collect();
@@ -614,12 +720,12 @@ fn render_typed_params(params: &[Param], enclosing: &[&str]) -> String {
             ty = "untyped".to_string();
         }
         let part = match p.kind {
-            ParamKind::Required => format!("{ty} {name}"),
-            ParamKind::Optional => format!("?{ty} {name}"),
-            ParamKind::Rest => format!("*{ty} {name}"),
+            ParamKind::Required => positional(&ty, name),
+            ParamKind::Optional => format!("?{}", positional(&ty, name)),
+            ParamKind::Rest => format!("*{}", positional(&ty, name)),
             ParamKind::Keyword { required: true } => format!("{name}: {ty}"),
             ParamKind::Keyword { required: false } => format!("?{name}: {ty}"),
-            ParamKind::KeywordRest => format!("**{ty} {name}"),
+            ParamKind::KeywordRest => format!("**{}", positional(&ty, name)),
             ParamKind::Block => continue,
         };
         parts.push(part);
@@ -722,15 +828,18 @@ fn ty_to_rbs_in(ty: &Ty, enclosing: &[&str]) -> String {
             let inner: Vec<String> = row
                 .fields
                 .iter()
-                .map(|(k, v)| format!("{}: {}", k.as_str(), rbs(v)))
+                .map(|(k, v)| format!("{} {}", record_key(k.as_str()), rbs(v)))
                 .collect();
             format!("{{ {} }}", inner.join(", "))
         }
         Ty::Union { variants } => render_union(variants, enclosing),
         // The class object itself (`class_object_return_ty`), which RBS
-        // spells `singleton(C)`; `Class[C]` is not an RBS type.
+        // spells `singleton(C)`; `Class[C]` is not an RBS type. It takes a
+        // class name only: `singleton(untyped)` and `singleton(Hash[K, V])`
+        // do not parse, and there the class object is a `Class`.
         Ty::Class { id, args } if id.0.as_str() == "Class" && args.len() == 1 => {
-            format!("singleton({})", rbs(&args[0]))
+            let of = rbs(&args[0]);
+            if is_class_name(&of) { format!("singleton({of})") } else { core("Class") }
         }
         // The source ENV protocol has no runtime class; Spinel passes its Hash snapshot.
         Ty::Class { id, args } if id.0.as_str() == "_RoundhouseEnvironment" && args.is_empty() => {
@@ -840,5 +949,55 @@ mod tests {
             Param { name: Symbol::from("opts"), ty: hash.into(), kind: ParamKind::KeywordRest },
         ];
         assert_eq!(render_typed_params(&params, &[]), "Hash[Symbol, String] mapping, **String opts");
+    }
+
+    // #2640: spellings `spinel_rbs_extract` refuses, which stop `spin build`.
+    #[test]
+    fn a_class_object_of_no_known_class_is_a_class() {
+        let class = |name: &str, args: Vec<Ty>| Ty::Class { id: crate::ident::ClassId(Symbol::from(name)), args: args.into() };
+        let object_of = |ty: Ty| ty_to_rbs(&class("Class", vec![ty]));
+        assert_eq!(object_of(Ty::Untyped), "Class");
+        assert_eq!(object_of(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }), "Class");
+        assert_eq!(object_of(Ty::Array { elem: std::sync::Arc::new(Ty::Str) }), "Class");
+        assert_eq!(object_of(class("_RoundhouseEnvironment", vec![])), "Class");
+        assert_eq!(object_of(Ty::Str), "singleton(String)");
+        assert_eq!(object_of(class("Admin::Story", vec![])), "singleton(Admin::Story)");
+        assert_eq!(object_of(class("Story", vec![])), "singleton(Story)");
+    }
+
+    #[test]
+    fn a_record_key_that_is_no_identifier_is_a_quoted_symbol() {
+        let fields = [("class", Ty::Str), ("ok?", Ty::Str), ("aria-sort", Ty::Str), ("é", Ty::Str)]
+            .into_iter()
+            .map(|(k, v)| (Symbol::from(k), v))
+            .collect::<indexmap::IndexMap<_, _>>();
+        assert_eq!(
+            ty_to_rbs(&Ty::Record { row: crate::ty::Row { fields: fields.into(), rest: None } }),
+            r#"{ class: String, ok?: String, :"aria-sort" => String, :"é" => String }"#,
+        );
+    }
+
+    #[test]
+    fn a_quoted_record_key_escapes_only_what_rbs_reads_back() {
+        assert_eq!(record_key("a\01"), r#":"a\x001" =>"#);
+        assert_eq!(record_key("a\u{303}o"), ":\"a\u{303}o\" =>");
+        assert_eq!(record_key(r#"a"b\c"#), r#":"a\"b\\c" =>"#);
+    }
+
+    #[test]
+    fn a_method_name_that_is_no_ascii_identifier_is_quoted() {
+        for bare in ["save", "save!", "ok?", "name=", "_x", "[]=", "==", "!", "<=>", "Integer"] {
+            assert_eq!(method_name(bare), bare);
+        }
+        for quoted in ["🦺", "é?", "aria-x"] {
+            assert_eq!(method_name(quoted), format!("`{quoted}`"));
+        }
+    }
+
+    #[test]
+    fn a_positional_name_rbs_cannot_spell_is_left_out() {
+        let param = |name: &str, kind| Param { name: Symbol::from(name), ty: Ty::Str.into(), kind };
+        let params = [param("título", ParamKind::Required), param("ação", ParamKind::Optional), param("b", ParamKind::Rest)];
+        assert_eq!(render_typed_params(&params, &[]), "String, ?String, *String b");
     }
 }

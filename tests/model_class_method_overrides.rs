@@ -330,3 +330,22 @@ puts "Class methods keep the relation each branch returns"
 "#)
         .assert_passes();
 }
+
+#[test]
+fn a_model_class_method_named_like_a_chain_step_runs() {
+    let methods = ["order", "limit", "includes", "preload", "eager_load"];
+    let defs: String = methods.iter().map(|m| format!("  def self.{m}(name)\n    find_by(name: name)\n  end\n\n")).collect();
+    let calls = methods.iter().map(|m| format!("Widget.{m}(name).name")).collect::<Vec<_>>().join(", ");
+    emit_and_run::empty_app()
+        .write("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\n  create_table :widgets do |t|\n    t.string :name\n  end\nend\n")
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n")
+        .write("app/models/widget.rb", &format!("class Widget < ApplicationRecord\n{defs}end\n"))
+        .write("app/models/chain_probe.rb", &format!("class ChainProbe\n  def self.names(name)\n    [{calls}]\n  end\nend\n"))
+        .run_ruby(r#"
+["one", "two"].each { |name| Widget.create!(name: name) }
+got = ChainProbe.names("two")
+raise "got #{got.inspect}" unless got == ["two"] * 5
+puts "own chain-named class methods run"
+"#)
+        .assert_passes();
+}

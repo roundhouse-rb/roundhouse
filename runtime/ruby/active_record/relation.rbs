@@ -71,6 +71,7 @@ module ActiveRecord
     # Rails' Relation#spawn — copy query state onto a fresh Relation so
     # a scope fork cannot mutate its caller's accumulators.
     def spawn: () -> Relation
+    def _start_lists: () -> nil
     def share_lists: () -> nil
     def unloaded_spawn: () -> Relation
     def own_lists: () -> Relation
@@ -148,6 +149,7 @@ module ActiveRecord
     def from_source: () -> String
     def aggregate_column: (String column) -> String
     def from_names_table?: () -> bool
+    def from_contains_join?: () -> bool
     def word_char?: (String char) -> bool
 
     # The association scope (`where_scope`) and what it presets on a
@@ -239,7 +241,13 @@ module ActiveRecord
     def joins: (*(String | Symbol) specs) -> Relation
     def joins_specs!: (String method, Array[String | Symbol] specs) -> Relation
     def joins!: (String | Symbol spec) -> Relation
+    def joins_with_kind!: (String kind, String | Symbol spec) -> Relation
+    def append_join_clauses!: (String frag) -> nil
+    def split_join_clauses: (String frag) -> Array[String]
+    def normalize_join_kind: (String frag) -> String
+    def join_already_present?: (String frag) -> bool
     def join_fragment: (String | Symbol spec) -> String
+    def join_fragment_for: (String kind, String | Symbol spec) -> String
     def left_outer_joins: (*(String | Symbol) specs) -> Relation
     def left_joins: (*(String | Symbol) specs) -> Relation
     # Two methods sharing a name: field args PROJECT columns and keep
@@ -251,7 +259,9 @@ module ActiveRecord
     # same method under Ruby's other name and DOES declare the block
     # shape, so a strict target that needs it has a spelling.
     def select: (*(String | Symbol) specs) -> Relation
+    def append_select_specs!: (Array[String | Symbol] specs) -> Relation
     def select_specs!: (Array[String | Symbol] specs) -> Relation
+    private def format_select_specs: (Array[String | Symbol] specs) -> String
     def reselect: (*(String | Symbol) specs) -> Relation
     def distinct: (?(bool | Symbol | String) value) -> Relation
     def distinct!: (?(bool | Symbol | String) value) -> Relation
@@ -274,6 +284,7 @@ module ActiveRecord
     def merge_reference_names!: (Relation other) -> nil
     def merge: (Relation other) -> Relation
     def merge!: (Relation other) -> Relation
+    def merge_row_selection!: (Relation other) -> nil
     def merge_orders!: (Relation other) -> nil
     def merge_through_scope: (Relation? other) -> Relation
     def qualify_order_term: (String term, String table) -> String
@@ -282,6 +293,11 @@ module ActiveRecord
     def reordering?: () -> bool
     def table_sql: () -> String
     def having_clauses: () -> Array[String]
+    def join_clauses: () -> Array[String]
+    def group_clauses: () -> Array[String]
+    def cte_clauses: () -> Array[String]
+    def distinct_value: () -> bool
+    def select_sql_value: () -> String?
     def unscope: (?where: Symbol | String | Array[Symbol | String]?) -> Relation
     def unscope!: (?where: Symbol | String | Array[Symbol | String]?) -> Relation
     def unscope_where: () -> Relation
@@ -424,10 +440,17 @@ module ActiveRecord
     def maximum: (String | Symbol expr) -> untyped
     private def extreme: (String | Symbol expr, String function) -> untyped
     private def grouped_extreme: (String column, String function) -> Hash[untyped, untyped]
+    private def extreme_cast_column: (String column) -> Symbol?
     private def schema_group_column: (String group) -> Symbol?
-    private def cast_schema_value: (untyped value, Symbol column) -> untyped
+    private def cast_schema_value: (untyped value, Symbol? column) -> untyped
     private def cast_schema_date: (untyped value) -> untyped
     def group_count: () -> Hash[untyped, Integer]
+    private def grouped_key: (Hash[String, untyped] row) -> untyped
+    def group_sum: (String | Symbol expr) -> Hash[untyped, Float]
+    def group_sum_integer: (String | Symbol expr) -> Hash[untyped, Integer]
+    def group_count_of: (String | Symbol column) -> Hash[untyped, Integer]
+    private def grouped_aggregate_sql: (String function, String | Symbol expr) -> String
+    private def grouped_alias: (String function, String | Symbol expr) -> String
     def async_count: (?(Symbol | String)? column) -> Promise
     def empty?: () -> bool
     def any?: () ?{ (Base) -> bool } -> bool
@@ -453,7 +476,7 @@ module ActiveRecord
     def touch_all: (?Symbol? name) -> Integer
     # The WHERE a bulk write takes — a plain clause, or an
     # `IN (SELECT …)` subquery when the scope carries a join.
-    def scoped_write_where: () -> String
+    def scoped_write_where: (bool group_joined) -> String
     # `pluck`/`pick` hand back whatever the COLUMN holds — Integer for an
     # INTEGER column, Float for REAL, String for TEXT, nil for NULL —
     # because they read straight through `select_rows` without a cast.

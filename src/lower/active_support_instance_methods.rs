@@ -16,9 +16,10 @@ const OBJECT: &[&str] = &[
 /// The names of [`OBJECT`] the emitted Ruby gives every object: what the Ruby target's overlay
 /// (`runtime/spinel/scaffold/ruby_overlay/runtime/active_support_core_ext.rb`) defines on `Object`. A call of one
 /// of the others on a core value has nothing to dispatch to (`7.duplicable?` raises there), so the `try` guard does
-/// not count them. A test holds this list to the overlay.
+/// not count them. Nor what `active_support_core_ext_cruby.rb` adds (`duplicable?`): one guard is written for every
+/// Ruby tree, and Spinel's has no such file. A test holds this list to the overlay.
 const OBJECT_IN_EMITTED_RUBY: &[&str] =
-    &["blank?", "deep_dup", "presence", "present?", "to_param", "try", "try!", "with_options"];
+    &["blank?", "deep_dup", "html_safe?", "presence", "present?", "to_param", "try", "try!", "with_options"];
 
 /// Added to `Hash`, beyond [`OBJECT`].
 const HASH: &[&str] = &[
@@ -125,7 +126,7 @@ mod tests {
         }
     }
 
-    /// The methods the overlay's `class Object` bodies define, read off its source.
+    /// The methods the overlay's `class Object` bodies define, read off its source, and the module it includes there.
     fn overlay_object_methods() -> Vec<String> {
         let path = "runtime/spinel/scaffold/ruby_overlay/runtime/active_support_core_ext.rb";
         let source = crate::runtime_files::read_to_string(path).expect("the overlay is embedded");
@@ -135,7 +136,7 @@ mod tests {
             let indent = line.len() - line.trim_start().len();
             let text = line.trim();
             match body_indent {
-                None if text == "class Object" => body_indent = Some(indent + 2),
+                None if matches!(text, "class Object" | "module ActiveSupport::Tryable") => body_indent = Some(indent + 2),
                 Some(body) if indent + 2 == body && text == "end" => body_indent = None,
                 Some(body) if indent == body => {
                     if let Some(rest) = text.strip_prefix("def ") {

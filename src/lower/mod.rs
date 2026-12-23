@@ -60,6 +60,7 @@ pub use as_json_writer::WRITER_METHOD as JSON_WRITER_METHOD;
 mod as_json_value;
 pub mod active_model_model;
 pub mod encrypts;
+pub(crate) mod core_ext_calls;
 pub mod enumerable_ext;
 mod fused;
 pub mod time_calendar;
@@ -96,6 +97,8 @@ pub mod stub_const;
 pub mod webmock;
 pub mod global_id_locate;
 pub mod record_snapshot;
+pub mod activerecord_import;
+pub mod aws_s3;
 pub mod record_clone;
 pub mod array_ordinal;
 pub mod each_with_index;
@@ -114,6 +117,7 @@ pub mod errors_index;
 pub mod job_class_side;
 pub mod transaction_after_commit;
 pub mod module_mattr_storage;
+pub mod counter_cache_target;
 pub mod job_payload;
 mod recurring_tasks;
 pub mod sidekiq_native;
@@ -147,6 +151,7 @@ pub mod expect_string_key;
 pub(crate) mod forgery_strategy;
 pub mod defined_ivar_memo;
 pub mod defined_const_fold;
+mod csp_targets;
 mod diverging_args;
 pub mod controller_class_render;
 pub mod dirty_predicate_kwargs;
@@ -199,6 +204,7 @@ pub mod kwsplat;
 pub mod arel_sql_order;
 pub mod literal_append;
 pub mod html_safe;
+pub(crate) mod markup_text;
 pub mod rails_cache;
 pub mod session_options;
 pub mod status_literal;
@@ -678,6 +684,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // turns `Model.create!(p.merge(...)) { }` into the `Model.new(...)`
     // shape this pass matches.
     ("params_merge", &["create_block"]),
+    // A merge into a permitted params object is `params_merge`'s, by its `merge`.
+    ("params_keyed_calls", &["params_permit", "params_merge"]),
     // Reads `render json: <expr>` while it is still spelled that way,
     // and rewrites the sites it can serve to `render plain:
     // <v>.as_json_str` before `controller_to_library` lowers whatever
@@ -804,6 +812,10 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // the test tree, answered from the analyzer's registry for a target
     // with no runtime method table (`respond_to.rs`).
     ("respond_to", &[]),
+    // Lower general reads of `URI::MailTo::EMAIL_REGEXP` to its Regexp literal
+    // so every target (Spinel, Rust, TypeScript, …) emits a concrete regex
+    // rather than an undefined `EMAIL_REGEXP` identifier.
+    ("stdlib_regexp_consts", &[]),
 ];
 
 /// True iff `POST_ANALYZE_PASS_ORDER` is a valid topological order —
@@ -909,6 +921,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     diverging_args::apply(app);
     ran!("diverging_args");
     let mut diags = unported_rails_subclasses::apply_unported_rails_subclass_drop(app);
+    diags.extend(csp_targets::apply(app, target));
     ran!("unported_rails_subclasses");
     spliced_concern_bodies::apply_spliced_concern_body_prune(app);
     ran!("spliced_concern_bodies");
@@ -1003,7 +1016,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     stub_const::apply_stub_const_lowering(app);
     ran!("stub_const");
     crate::timings::phase("post-analyze: fused context rewrites", || {
-        fused::apply_fused_context_rewrites(app, matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel));
+        fused::apply_fused_context_rewrites(
+            app,
+            matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel),
+            matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
+        );
     });
     ran!("time_current");
     ran!("webmock");
@@ -1012,6 +1029,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("try_guard");
     record_snapshot::apply_record_snapshot_lowering(app);
     record_clone::mark_cloned_models(app);
+    activerecord_import::mark_imported_models(app);
     ran!("record_snapshot");
     method_missing_calls::apply_method_missing_calls(app, registry, target);
     dynamic_try::apply_dynamic_try(app, registry, target);
@@ -1144,6 +1162,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("create_block");
     diags.extend(params_merge::apply_params_merge_lowering(app));
     ran!("params_merge");
+    params_permit::apply_keyed_calls_on_parameters(app);
+    ran!("params_keyed_calls");
     diags.extend(as_json_poro::implicit_serializer_renders(app));
     as_json_poro::apply_as_json_synthesis(app, registry);
     ran!("as_json_poro");
@@ -1213,6 +1233,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("relation_residue");
     respond_to::apply(app, registry, target);
     ran!("respond_to");
+    lower_stdlib_regexp_consts(app);
+    ran!("stdlib_regexp_consts");
     #[cfg(debug_assertions)]
     debug_assert_eq!(
         executed,
@@ -1224,6 +1246,42 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     );
     crate::analyze::dedup_keyword_refusals(&mut diags);
     diags
+}
+
+/// Lower general reads of `URI::MailTo::EMAIL_REGEXP` to a concrete `Regexp`
+/// literal so every target (Spinel, Rust, TypeScript, …) emits a valid regex
+/// instead of referencing an undefined `EMAIL_REGEXP` identifier.
+/// Skips lowering when the app itself defines `URI` or `URI::MailTo`, or when
+/// the resolved expression was not typed as `Regexp`.
+fn lower_stdlib_regexp_consts(app: &mut crate::App) {
+    let app_shadows_uri = app.library_classes.iter().any(|c| matches!(c.name.0.as_str(), "URI" | "URI::MailTo"))
+        || app.models.iter().any(|m| matches!(m.name.0.as_str(), "URI" | "URI::MailTo"))
+        || app.controllers.iter().any(|c| matches!(c.name.0.as_str(), "URI" | "URI::MailTo"))
+        || app.test_modules.iter().flat_map(|tm| tm.inner_classes.iter()).any(|c| matches!(c.name.0.as_str(), "URI" | "URI::MailTo"));
+    if app_shadows_uri {
+        return;
+    }
+    fn rewrite(expr: &mut crate::expr::Expr) {
+        let is_email_regexp = matches!(&*expr.node, crate::expr::ExprNode::Const { path }
+            if path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(["URI", "MailTo", "EMAIL_REGEXP"]))
+            && expr.ty.as_ref().is_none_or(|ty| {
+                matches!(ty, crate::ty::Ty::Class { id, .. } if id.0.as_str() == "Regexp")
+            });
+        if is_email_regexp {
+            *expr.node = crate::expr::ExprNode::Lit {
+                value: crate::expr::Literal::Regex {
+                    pattern: crate::ingest::model::URI_MAILTO_EMAIL_REGEXP_SOURCE.to_string(),
+                    flags: String::new(),
+                },
+            };
+            return;
+        }
+        expr.node.for_each_child_mut(&mut rewrite);
+    }
+    for_each_emit_body(app, &mut rewrite);
+    for stmt in &mut app.boot_program {
+        rewrite(stmt);
+    }
 }
 
 /// Every app body the post-analyze hook owns: model methods, scope
@@ -1341,6 +1399,9 @@ pub(crate) fn for_each_test_body(
     for tm in &mut app.test_modules {
         if let Some(setup) = &mut tm.setup {
             f(setup);
+        }
+        for (_, value) in &mut tm.constants {
+            f(value);
         }
         for t in &mut tm.tests {
             f(&mut t.body);

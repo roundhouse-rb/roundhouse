@@ -52,6 +52,14 @@ rails generate scaffold Article title:string body:text
 # Generate Comment scaffold (will be nested under articles)
 rails generate scaffold Comment article:references commenter:string body:text
 
+# Not the second each scaffold ran: a fixture made again carried other versions into every emitted tree
+# (config/migrations.rb, db/seed.sql), and a Spinel tree that changed was compiled again, not taken from the store.
+version=0
+for migration in db/migrate/*.rb; do
+  version=$((version + 1))
+  mv "$migration" "db/migrate/$(printf '202401010000%02d' "$version")_${migration#db/migrate/*_}"
+done
+
 # Remove unused scaffold-generated comment views (only _comment partial is needed)
 rm -f app/views/comments/index.html.erb app/views/comments/show.html.erb
 rm -f app/views/comments/new.html.erb app/views/comments/edit.html.erb

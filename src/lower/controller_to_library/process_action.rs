@@ -1832,20 +1832,8 @@ fn cond_from_guards(
             parenthesized: false,
         })
     };
-    let negate = |e: Expr| {
-        syn(ExprNode::Send {
-            recv: Some(e),
-            method: Symbol::from("!"),
-            args: vec![],
-            block: None,
-            parenthesized: false,
-        })
-    };
     if let Some(name) = if_cond {
         conds.push(predicate(name));
-    }
-    if let Some(name) = unless_cond {
-        conds.push(negate(predicate(name)));
     }
     // `request.format.<pred>?` in these exprs is rewritten once over
     // the finished `process_action` body in `synthesize_process_action`
@@ -1854,6 +1842,9 @@ fn cond_from_guards(
     // and leave block-form filter / rescue bodies still raw.
     if let Some(c) = if_cond_expr {
         conds.push(c.clone());
+    }
+    if let Some(name) = unless_cond {
+        conds.push(negate(predicate(name)));
     }
     if let Some(c) = unless_cond_expr {
         conds.push(negate(c.clone()));
@@ -1866,6 +1857,28 @@ fn cond_from_guards(
             right: r,
         })
     })
+}
+
+fn negate(e: Expr) -> Expr {
+    match &*e.node {
+        // Not `!(a || b)`: the typed targets emit an `||` as a nil default, which drops its right side.
+        ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. } => syn(ExprNode::BoolOp {
+            op: crate::expr::BoolOpKind::And,
+            surface: crate::expr::BoolOpSurface::Symbol,
+            left: negate(left.clone()),
+            right: negate(right.clone()),
+        }),
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. } if method.as_str() == "!" && args.is_empty() => {
+            inner.clone()
+        }
+        _ => syn(ExprNode::Send {
+            recv: Some(e),
+            method: Symbol::from("!"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        }),
+    }
 }
 
 /// `[:a, :b].include?(action_name)` — or for `except:`,

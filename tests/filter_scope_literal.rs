@@ -931,7 +931,7 @@ fn invoked_callable_defaults_and_ir_proc_calls_invalidate_constants() {
 
     // Deferred callable defaults must NOT invalidate class-body constants in Prism or IR.
     let deferred = filters(
-        "  ACTIONS = [:show]\n  DEFERRED_LAMBDA = ->(unused = ACTIONS.clear) { true }\n  DEFERRED_PROC = proc { |unused = ACTIONS.clear| true }\n  before_action :reject, only: ACTIONS, if: ->(unused = ACTIONS.clear) { true }\n  rate_limit to: 2, within: 1.minute, only: ACTIONS\n  def reject; head :unauthorized; end\n",
+        "  ACTIONS = [:show]\n  DEFERRED_LAMBDA = ->(unused = ACTIONS.clear) { true }\n  DEFERRED_PROC = proc { |unused = ACTIONS.clear| true }\n  before_action :reject, only: ACTIONS, if: -> { ACTIONS.clear; true }\n  rate_limit to: 2, within: 1.minute, only: ACTIONS\n  def reject; head :unauthorized; end\n",
     );
     assert_eq!(deferred.len(), 2, "{deferred:#?}");
     for f in &deferred {

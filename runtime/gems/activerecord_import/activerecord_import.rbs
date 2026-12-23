@@ -1,0 +1,56 @@
+module ActiveRecord
+  module Import
+    SQLITE_ROWS: Integer
+
+    class MissingColumnError < StandardError
+      def initialize: (String name, Integer index) -> void
+    end
+
+    class Result
+      def failed_instances: () -> Array[untyped]
+      def num_inserts: () -> Integer
+      def ids: () -> Array[untyped]
+      def results: () -> Array[untyped]
+      def affected_rows: () -> Integer?
+      def initialize: (Array[untyped] failed_instances, Integer num_inserts, Array[untyped] ids) -> void
+    end
+  end
+
+  class Base
+    def self.import: (untyped columns_or_rows, ?untyped rows, ?validate: untyped, ?validate_uniqueness: untyped, ?raise_error: untyped, ?all_or_none: untyped, ?timestamps: untyped, ?batch_size: untyped, ?on_duplicate_key_update: untyped, ?on_duplicate_key_ignore: untyped, ?ignore: untyped) -> ActiveRecord::Import::Result
+    def self.import!: (untyped columns_or_rows, ?untyped rows, ?validate: untyped, ?validate_uniqueness: untyped, ?raise_error: untyped, ?all_or_none: untyped, ?timestamps: untyped, ?batch_size: untyped, ?on_duplicate_key_update: untyped, ?on_duplicate_key_ignore: untyped, ?ignore: untyped) -> ActiveRecord::Import::Result
+    def self.bulk_import: (untyped columns_or_rows, ?untyped rows, ?validate: untyped, ?validate_uniqueness: untyped, ?raise_error: untyped, ?all_or_none: untyped, ?timestamps: untyped, ?batch_size: untyped, ?on_duplicate_key_update: untyped, ?on_duplicate_key_ignore: untyped, ?ignore: untyped) -> ActiveRecord::Import::Result
+    def self.bulk_import!: (untyped columns_or_rows, ?untyped rows, ?validate: untyped, ?validate_uniqueness: untyped, ?raise_error: untyped, ?all_or_none: untyped, ?timestamps: untyped, ?batch_size: untyped, ?on_duplicate_key_update: untyped, ?on_duplicate_key_ignore: untyped, ?ignore: untyped) -> ActiveRecord::Import::Result
+    def self._import_columns: () -> Array[String]
+    def self._import_implied_columns: () -> Array[String]
+    def self._import_scope_columns: () -> Array[String]
+    def self._import_scope_values: () -> Array[untyped]
+    def self._import_coded_columns: () -> Array[String]
+    def self._import_coded_sql: (String column, untyped value) -> String
+    def self._import_uuid_key?: () -> bool
+    def self._check_import_columns: (Array[String] names) -> void
+    def self._check_import_row: (untyped row, Array[String] names, bool extra_keys) -> void
+    def self._import_record: (untyped row, Array[String] names) -> untyped
+    def self._import_given: (untyped row, Array[String] names) -> Array[untyped]
+    def self._import_mismatch: (Array[String] names, Array[String] extra, Array[String] missing, bool extra_keys) -> String
+    def self._import_record_values: (untyped record, Array[String] names, Array[String] stamps, String now) -> Array[String]
+    def self._import_row_values: (untyped row, Array[String] keys, Array[String] names, Array[String] stamps, String now) -> Array[String]
+    def self._import_filled_sql: (String column, String sql, Array[String] stamps, String now) -> String
+    def self._import_given_sql: (String column, untyped value) -> String
+    def self._import_class_sql: (String column) -> String
+    def self._import_implied_sql: (Array[String] implied, Array[String] stamps, String now) -> String
+    def self._import_key_sql: () -> String
+    def self._import_stamp_sql: (String column, String now) -> String
+    def self._import_batch: (String head, Array[String] batch, String conflict, Array[untyped] ids) -> Integer
+    def self._import_conflict_sql: (untyped update, untyped ignore, Array[String] names, Array[String] stamps) -> String
+    def self._import_conflict_sets: (untyped columns, Array[String] names, Array[String] stamps) -> Array[String]
+    def self._import_conflict_target: (untyped given) -> String
+    def self._mark_imported: (Array[untyped] records, Array[untyped] ids, Array[String] stamps, String now) -> void
+    def _import_validating?: () -> bool
+    def _import_skips_uniqueness?: () -> bool
+    def _valid_for_import?: (untyped validate_uniqueness) -> bool
+    def _import_restamps?: (String column) -> bool
+    def _import_value_sql: (String column) -> String
+    def _load_import_keys: () -> void
+  end
+end

@@ -89,11 +89,19 @@ fn a_typed_parameter_is_not_asked_for_nil_in_rust() {
 }
 
 /// A model that answers `nil?` itself stands in for "no record", and
-/// Rails' `blank?` never asks it: such a record is present.
+/// Rails' `blank?` never asks it: such a record is present. A record the
+/// app did not find is absent all the same, which is what the script alone
+/// cannot show: a predicate in it is not lowered, so the `Shelf` asks them
+/// from a body that is.
 #[test]
 fn a_model_that_answers_nil_itself_is_present() {
     const SCRIPT: &str = r##"raise "a null record" unless Article.missing.present? && !Article.missing.blank? && Article.missing.presence
 raise "a record" unless Article.create!(title: "First", body: "A body long enough.").present?
+shelf = Shelf.new
+raise "a lowered null record" unless shelf.null_present? && !shelf.null_blank? && shelf.null_presence
+raise "nothing found" if shelf.nothing_present? || !shelf.nothing_blank?
+Article.create!(title: "Missing", body: "A body long enough.")
+raise "a null record read through a nilable type" unless shelf.stored_null_present?
 puts "a null record is present"
 "##;
     let run = emit_and_run::real_blog()
@@ -102,17 +110,39 @@ puts "a null record is present"
             "class Article < ApplicationRecord\n",
             "class Article < ApplicationRecord\n  def self.missing = new(title: \"Missing\")\n  def nil? = title == \"Missing\"\n",
         )
+        .write(
+            "app/models/shelf.rb",
+            r##"class Shelf
+  def null_one = Article.missing
+  def null_present? = null_one.present?
+  def null_blank? = null_one.blank?
+  def null_presence = null_one.presence
+
+  def nothing = Article.all.find { |article| article.title == "Nowhere" }
+  def nothing_present? = nothing.present?
+  def nothing_blank? = nothing.blank?
+
+  # The receiver is read in place, so it has the find's effects and is
+  # nilable: the nil arm is written for it whatever those effects are.
+  def stored_null_present? = Article.find_by(title: "Missing").present?
+end
+"##,
+        )
         .run_ruby(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("a null record is present"), "{}", run.stdout);
 }
 
 /// The `nil?` of a concern is the including model's too, and it sits in a
-/// class of its own: a record found in a block is still present.
+/// class of its own: a record found in a block is still present, a record
+/// read through a nilable type (`find_by`) with it, and one the block did
+/// not find is still absent.
 #[test]
 fn a_concerns_nil_leaves_a_record_present() {
     const SCRIPT: &str = r##"Article.create!(title: "Missing", body: "A body long enough.")
 raise "a null record" unless Shelf.new.present_answer && !Shelf.new.blank_answer
+raise "a null record read as nilable" unless Shelf.new.by_title_present?
+raise "nothing found" if Shelf.new.nowhere_present? || !Shelf.new.nowhere_blank?
 puts "a concern's null record is present"
 "##;
     let run = emit_and_run::real_blog()
@@ -127,9 +157,353 @@ puts "a concern's null record is present"
         )
         .write(
             "app/models/shelf.rb",
-            "class Shelf\n  def missing = Article.all.find { |a| a.title == \"Missing\" }\n  def present_answer = missing.present?\n  def blank_answer = missing.blank?\nend\n",
+            "class Shelf\n  def missing = Article.all.find { |a| a.title == \"Missing\" }\n  def present_answer = missing.present?\n  def blank_answer = missing.blank?\n\n  def by_title = Article.find_by(title: \"Missing\")\n  def by_title_present? = by_title.present?\n\n  def nowhere = Article.all.find { |a| a.title == \"Nowhere\" }\n  def nowhere_present? = nowhere.present?\n  def nowhere_blank? = nowhere.blank?\nend\n",
         )
         .run_ruby(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("a concern's null record is present"), "{}", run.stdout);
+}
+
+/// The `nil?` an abstract parent of the app declares answers for its
+/// models too, since Ruby resolves the call through the ancestors. Rails
+/// reads such a record as present all the same — a record answers
+/// `present?` with `true` and `blank?` with `false` by ActiveRecord's own
+/// definition, and asks `nil?` for neither — and a record that is not
+/// there is absent: so the nil arm stays, and the three answers are
+/// Rails' three.
+#[test]
+fn a_parents_nil_leaves_a_record_present() {
+    const SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
+shelf = Shelf.new(article.id)
+raise "a record" unless shelf.present_answer && !shelf.blank_answer
+raise "a null record" unless shelf.gone_present? && !shelf.gone_blank?
+raise "nothing found" if shelf.missing_present? || !shelf.missing_blank?
+puts "a parent's null record is present"
+"##;
+    let run = emit_and_run::real_blog()
+        .edit("app/models/application_record.rb", "  primary_abstract_class\n", PARENT_NIL)
+        .write("app/models/shelf.rb", PARENT_SHELF)
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("a parent's null record is present"), "{}", run.stdout);
+}
+
+const PARENT_NIL: &str =
+    "  primary_abstract_class\n\n  def nil? = @gone == true\n\n  def gone! = @gone = true\n";
+
+const PARENT_SHELF: &str = r##"class Shelf
+  def initialize(id) = @id = id
+
+  def one = Article.find(@id)
+  def present_answer = one.present?
+  def blank_answer = one.blank?
+
+  def gone_present?
+    article = Article.find(@id)
+    article.gone!
+    article.present?
+  end
+
+  def gone_blank?
+    article = Article.find(@id)
+    article.gone!
+    article.blank?
+  end
+
+  def missing = Article.where(id: @id).find { |article| article.title == "Missing" }
+  def missing_present? = missing.present?
+  def missing_blank? = missing.blank?
+end
+"##;
+
+/// The app is asked nothing. A model that answers `nil?` can declare an
+/// `equal?` or an `is_a?` as readily, so the predicate on its records is
+/// grounded through the shared runtime one, which the untyped receivers
+/// already use. That one asks the value's class, and then the value for an
+/// `empty?` — which is why a model with an `empty?` of the app's own above
+/// it is left out of the set, as the case below shows, so that for the
+/// models this reaches no method of the app is called at all.
+#[test]
+fn a_null_objects_record_is_grounded_through_the_runtime_predicate() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .edit("app/models/application_record.rb", "  primary_abstract_class\n", PARENT_NIL)
+        .write("app/models/shelf.rb", PARENT_SHELF)
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:?}");
+    let shelf = std::fs::read_to_string(emitted.join("app/models/shelf.rb")).unwrap();
+    assert!(shelf.contains("ActiveSupport.present?("), "the predicate should be the runtime's:\n{shelf}");
+    assert!(shelf.contains("ActiveSupport.blank?("), "{shelf}");
+    assert!(!shelf.contains(".nil?"), "the app's own nil? must not be asked:\n{shelf}");
+    assert!(!shelf.contains(".equal?("), "{shelf}");
+}
+
+/// An EFFECTFUL receiver is where this file answers nothing at all: it
+/// cannot be spelled twice, so the predicate on it is left as the call it
+/// was, and on this family that call reaches the real method — a `blank?`
+/// the model inherits included, which the app's definitions do not name
+/// (they hold the class that declares it, here `ApplicationRecord`, not
+/// the model). Grounding such a receiver through the runtime predicate
+/// would answer `false` where Rails answers the parent's `true`, so the
+/// arm for a model that answers `nil?` leaves it where it was.
+#[test]
+fn an_effectful_receiver_keeps_the_dispatch_it_came_with() {
+    const SCRIPT: &str = r##"Article.destroy_all
+raise "an inherited blank?" unless Shelf.new.made_blank? == true
+raise "the receiver ran twice" unless Article.count == 1
+puts "an effectful receiver asks the app"
+"##;
+    let run = effectful_blog().run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("an effectful receiver asks the app"), "{}", run.stdout);
+}
+
+fn effectful_blog() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit(
+            "app/models/application_record.rb",
+            "  primary_abstract_class\n",
+            "  primary_abstract_class\n\n  def blank? = true\n",
+        )
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  def nil? = false\n",
+        )
+        .write(
+            "app/models/shelf.rb",
+            "class Shelf\n  def made_blank? = Article.create!(title: \"Made\", body: \"A body long enough.\").blank?\nend\n",
+        )
+}
+
+/// And what it keeps is the call: nothing is written for it, which is what
+/// lets the app answer. The answer above is the same either way for this
+/// app, since ActiveRecord's own `blank?` agrees with the shared
+/// predicate — the emitted text is where the two part.
+#[test]
+fn an_effectful_receiver_is_left_as_the_call_it_was() {
+    let (emitted, _errors) = effectful_blog().emit(roundhouse::project::BuildTarget::Ruby);
+    let shelf = std::fs::read_to_string(emitted.join("app/models/shelf.rb")).unwrap();
+    assert!(shelf.contains(".blank?"), "the call should still be the app's:\n{shelf}");
+    assert!(!shelf.contains("ActiveSupport."), "{shelf}");
+}
+
+/// A null object usually declares the PREDICATE beside its `nil?`
+/// (`def blank? = nil?`), and that one Rails does answer with: a record's
+/// `blank?` is `false` and its `present?` is `true` by ActiveRecord's own
+/// definition, and a `blank?` the app declares below it overrides that one
+/// — while `present?`, which the app did not declare, stays ActiveRecord's
+/// `true`. So the two answers come apart, and the grounding has to ask
+/// about the predicate it is lowering: `blank?` here is the app's, so the
+/// call is left for Ruby to dispatch, and `present?` is grounded, because
+/// nothing of the app's answers it.
+#[test]
+fn a_parent_that_answers_the_predicate_too_keeps_its_answer() {
+    const SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
+shelf = Shelf.new(article.id)
+raise "a record that is there" if shelf.live_blank? || !shelf.live_present?
+raise "the app's own blank?" unless shelf.gone_blank?
+raise "ActiveRecord's own present?" unless shelf.gone_present?
+puts "a parent's own blank? answers"
+"##;
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/application_record.rb",
+            "  primary_abstract_class\n",
+            "  primary_abstract_class\n\n  def nil? = @gone == true\n\n  def blank? = nil?\n\n  def gone! = @gone = true\n",
+        )
+        .write(
+            "app/models/shelf.rb",
+            r##"class Shelf
+  def initialize(id) = @id = id
+
+  def one = Article.find(@id)
+  def live_blank? = one.blank?
+  def live_present? = one.present?
+
+  def gone_blank?
+    article = Article.find(@id)
+    article.gone!
+    article.blank?
+  end
+
+  def gone_present?
+    article = Article.find(@id)
+    article.gone!
+    article.present?
+  end
+end
+"##,
+        )
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("a parent's own blank? answers"), "{}", run.stdout);
+}
+
+/// An `empty?` the app declares above the model is the app answering too,
+/// because the shared predicate's last arm asks the value for one. Rails
+/// does not: a record's `blank?` is ActiveRecord's `false` whatever
+/// `empty?` says, so a record that calls itself empty, and does not call
+/// itself nil, is present and not blank — which is what the record's nil
+/// test answers and what the shared predicate would not.
+#[test]
+fn an_empty_of_the_apps_own_above_the_model_is_not_answered_over() {
+    const SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
+shelf = Shelf.new(article.id)
+raise "an empty? of the app's own" if shelf.nothing_blank? || !shelf.nothing_present?
+puts "an inherited empty? is the app's answer"
+"##;
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/application_record.rb",
+            "  primary_abstract_class\n",
+            "  primary_abstract_class\n\n  def nil? = @gone == true\n\n  def empty? = @nothing == true\n\n  def nothing! = @nothing = true\n",
+        )
+        .write(
+            "app/models/shelf.rb",
+            r##"class Shelf
+  def initialize(id) = @id = id
+
+  def nothing_blank?
+    article = Article.find(@id)
+    article.nothing!
+    article.blank?
+  end
+
+  def nothing_present?
+    article = Article.find(@id)
+    article.nothing!
+    article.present?
+  end
+end
+"##,
+        )
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("an inherited empty? is the app's answer"), "{}", run.stdout);
+}
+
+/// The same parent, with the two methods answering APART: `nil?` reads one
+/// flag and `blank?` another. A record that calls itself nil is not blank
+/// here, so reading the `nil?` would answer the opposite of the app, and
+/// grounding through the shared predicate would answer ActiveRecord's
+/// `false` where the app says `true`. Only the call itself answers both,
+/// so that is what is left standing. `present?` still is not the app's, so
+/// it is ActiveRecord's, which the shared predicate also answers.
+#[test]
+fn a_parent_whose_predicates_answer_apart_is_dispatched_to() {
+    const SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
+shelf = Shelf.new(article.id)
+raise "a record that is there" if shelf.live_blank? || !shelf.live_present?
+raise "a nil? of the app's own is not its blank?" if shelf.gone_blank?
+raise "ActiveRecord's own present?" unless shelf.gone_present?
+raise "the app's own blank?" unless shelf.hidden_blank?
+puts "a parent's blank? answers apart from its nil?"
+"##;
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/application_record.rb",
+            "  primary_abstract_class\n",
+            "  primary_abstract_class\n\n  def nil? = @gone == true\n\n  def blank? = @hidden == true\n\n  def gone! = @gone = true\n\n  def hide! = @hidden = true\n",
+        )
+        .write(
+            "app/models/shelf.rb",
+            r##"class Shelf
+  def initialize(id) = @id = id
+
+  def one = Article.find(@id)
+  def live_blank? = one.blank?
+  def live_present? = one.present?
+
+  def gone_blank?
+    article = Article.find(@id)
+    article.gone!
+    article.blank?
+  end
+
+  def gone_present?
+    article = Article.find(@id)
+    article.gone!
+    article.present?
+  end
+
+  def hidden_blank?
+    article = Article.find(@id)
+    article.hide!
+    article.blank?
+  end
+end
+"##,
+        )
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("a parent's blank? answers apart from its nil?"), "{}", run.stdout);
+}
+
+const ASSIGNING_SHELF: &str = r##"class Shelf
+  def initialize(id) = @id = id
+
+  def pick
+    article = Article.find(@id)
+    (@selected = article).present?
+  end
+
+  def selected = @selected
+end
+"##;
+
+const ASSIGNING_SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
+shelf = Shelf.new(article.id)
+raise "the predicate" unless shelf.pick == true
+raise "the write" unless shelf.selected&.id == article.id
+puts "the assignment survives the predicate"
+"##;
+
+fn assigning_blog(parent: &str) -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit("app/models/application_record.rb", "  primary_abstract_class\n", parent)
+        .write("app/models/shelf.rb", ASSIGNING_SHELF)
+}
+
+/// An assignment in the receiver position is a WRITE, and the folds drop
+/// the receiver they answer over: `(@selected = article).present?` became a
+/// bare `true` and `@selected` was never written, with nothing reported.
+/// The handle an assignment receiver gets stands in for re-reading it, so
+/// it is no answer here; the assignment stays the receiver and the shared
+/// predicate takes it as an argument, which reads it once and keeps the
+/// write.
+#[test]
+fn an_assignment_receiver_of_a_null_objects_record_keeps_its_write() {
+    let run = assigning_blog(PARENT_NIL).run_ruby(ASSIGNING_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("the assignment survives the predicate"), "{}", run.stdout);
+}
+
+/// And with no `nil?` of the app's own anywhere — the plain app, where
+/// every line of the arm above is inert — the same thing happened, because
+/// the fold is this file's own and older than any of it.
+#[test]
+fn an_assignment_receiver_keeps_its_write_in_a_plain_app() {
+    let run = assigning_blog("  primary_abstract_class\n").run_ruby(ASSIGNING_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("the assignment survives the predicate"), "{}", run.stdout);
+}
+
+/// An EFFECTFUL receiver of such a record, where the app answers the
+/// predicate nowhere above the model, is still left as the call it was:
+/// it cannot be re-read, and the arm that grounds a null object's record
+/// asks for a receiver that can be. Rails and the shared predicate agree
+/// here — the emitted text is where the two part, and this is main's
+/// answer, kept.
+#[test]
+fn an_effectful_receiver_of_a_nil_only_model_is_left_as_the_call_it_was() {
+    let (emitted, _errors) = emit_and_run::real_blog()
+        .edit("app/models/application_record.rb", "  primary_abstract_class\n", PARENT_NIL)
+        .write(
+            "app/models/shelf.rb",
+            "class Shelf\n  def made_blank? = Article.create!(title: \"Made\", body: \"A body long enough.\").blank?\nend\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    let shelf = std::fs::read_to_string(emitted.join("app/models/shelf.rb")).unwrap();
+    assert!(shelf.contains(".blank?"), "the call should still be the app's:\n{shelf}");
+    assert!(!shelf.contains("ActiveSupport."), "{shelf}");
 }

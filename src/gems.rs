@@ -42,6 +42,7 @@ pub(crate) fn preloaded_constant(name: &str) -> bool {
 }
 
 mod rack_mini_profiler;
+mod paper_trail;
 mod rails_pulse;
 mod sitemap_generator;
 
@@ -55,6 +56,7 @@ pub(crate) struct GemPackage {
 }
 
 pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
+    paper_trail::PACKAGE,
     rack_mini_profiler::PACKAGE,
     rails_pulse::PACKAGE,
     sitemap_generator::PACKAGE,
@@ -65,7 +67,8 @@ pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
 /// variants never emits this call.
 pub(crate) const VARIATION_MARKER: &str = "ActiveStorage::Variation.new(";
 
-/// The gems every ruby-family tree guarded-requires, written once.
+/// The gems a ruby-family tree guarded-requires, written once. All but
+/// the runtime's own two wait for the app to have them (`DEMAND_REQUIRES`).
 ///
 /// Under Rails, Bundler auto-requires these; the transpiled tree loads
 /// them so app classes that reach gem constants at LOAD time (lobsters'
@@ -114,19 +117,49 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "rest-client",
     "elastic_apm",
     "onelogin/ruby-saml",
-    "rails_pulse",
+    "marcel",
 ];
 
-/// Requires in `GEM_REQUIRES` a tree loads only when `app/` names the
-/// constant: (require, constant). Loading rest-client pulls in
-/// http-cookie, whose circular require warns under `-w` in every app
-/// that has the gem installed, used or not.
-pub(crate) const DEMAND_REQUIRES: &[(&str, &str)] = &[
-    ("faye/websocket", "Faye"), ("eventmachine", "EventMachine"),
-    ("rest-client", "RestClient"), ("elastic_apm", "ElasticAPM"),
-    // Not every tree: the gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
-    ("sitemap_generator", "SitemapGenerator"),
-    ("rails_pulse", "RailsPulse"),
+/// Requires in `GEM_REQUIRES` a tree loads only when the app has the gem,
+/// as Bundler does: (require, constant, gem). The app has it when its
+/// Gemfile declares it or its own code names the constant.
+///
+/// Not every one that is installed: with all of them on the machine, the
+/// blog spent more of its boot loading gems it has no use for than on
+/// everything else. `nokogiri` and `rails-html-sanitizer` are not here,
+/// since the runtime names them itself.
+pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
+    ("bcrypt", "BCrypt", "bcrypt"),
+    ("htmlentities", "HTMLEntities", "htmlentities"),
+    ("rotp", "ROTP", "rotp"),
+    ("markly", "Markly", "markly"),
+    ("commonmarker", "Commonmarker", "commonmarker"),
+    ("parslet", "Parslet", "parslet"),
+    ("typeid", "TypeID", "typeid"),
+    ("rqrcode", "RQRCode", "rqrcode"),
+    ("rqrcode_core", "RQRCodeCore", "rqrcode_core"),
+    ("SVG/Graph/TimeSeries", "SVG", "svg-graph"),
+    ("sentry-ruby", "Sentry", "sentry-ruby"),
+    ("net/http/persistent", "Net::HTTP::Persistent", "net-http-persistent"),
+    ("web-push", "WebPush", "web-push"),
+    ("zip", "Zip", "rubyzip"),
+    ("marcel", "Marcel", "marcel"),
+    ("faraday", "Faraday", "faraday"),
+    // Not their own constants: `request :retry` names none.
+    ("faraday/multipart", "Faraday", "faraday-multipart"),
+    ("faraday/retry", "Faraday", "faraday-retry"),
+    ("retryable", "Retryable", "retryable"),
+    ("jwt", "JWT", "jwt"),
+    ("webauthn", "WebAuthn", "webauthn"),
+    ("mini_profiler", "Rack::MiniProfiler", "rack-mini-profiler"),
+    ("onelogin/ruby-saml", "OneLogin", "ruby-saml"),
+    ("faye/websocket", "Faye", "faye-websocket"),
+    ("eventmachine", "EventMachine", "eventmachine"),
+    // http-cookie, which it loads, has a circular require that warns under `-w`.
+    ("rest-client", "RestClient", "rest-client"),
+    ("elastic_apm", "ElasticAPM", "elastic-apm"),
+    // The gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
+    ("sitemap_generator", "SitemapGenerator", "sitemap_generator"),
 ];
 
 /// Whether the compiler's own tables have a Ruby-family tree declare or
@@ -226,6 +259,8 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
                 "ActionView::ViewHelpers.sanitize(",
                 "ActionView::ViewHelpers.strip_tags(",
                 "ActionView::ViewHelpers.auto_link(",
+                "Rails::HTML::Sanitizer::VERSION",
+                "Loofah::VERSION",
             ]),
             "rails-html-sanitizer",
         ),
@@ -278,15 +313,16 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // moderator: the real gem on this lane, its package
         // (`GEM_PACKAGES`) on spinel.
         (Marker::Constant("Rack::MiniProfiler"), "rack-mini-profiler"),
-        // Rails Pulse remote-mode telemetry: the real gem on ruby/jruby,
-        // its package (`GEM_PACKAGES`) on spinel.
-        (Marker::Constant("RailsPulse"), "rails_pulse"),
         // The compiled `config/sitemap.rb` (`ingest::sitemap_config`) reopens its Interpreter: the real gem on this
         // lane, its package (`GEM_PACKAGES`) on spinel.
         (Marker::Constant("SitemapGenerator"), "sitemap_generator"),
         // RestClient, the same way.
         (Marker::Constant("RestClient"), "rest-client"),
         (Marker::Constant("ElasticAPM"), "elastic-apm"),
+        // ActiveStorage's MIME detector (`Marcel::MimeType.for`): real gem on
+        // the Ruby family; stub façade on Spinel so direct `gem "marcel"` apps
+        // auto-source the pure-Ruby gem (like `rotp`).
+        (Marker::Constant("Marcel"), "marcel"),
         // SAML 2.0 SP (`OneLogin::RubySaml::*`): real `ruby-saml` gem on the
         // Ruby family, pure-Ruby port over OpenSSL + Zlib on Spinel.
         (Marker::Constant("OneLogin"), "ruby-saml"),
@@ -789,6 +825,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("jbuilder", GemFate::Framework), // `json` is a Jbuilder (analyze/registry/view)
     ("jsbundling-rails", GemFate::Framework),
     ("propshaft", GemFate::Framework),
+    ("rack", GemFate::Framework),
     ("rails", GemFate::Framework),
     ("railties", GemFate::Framework),
     ("rails-i18n", GemFate::Framework),
@@ -840,6 +877,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("yaml", GemFate::Stdlib),
     ("zlib", GemFate::Stdlib),
     // ── Modeled (each row names where) ───────────────────────────
+    ("activerecord-import", GemFate::Modeled), // lower/activerecord_import + runtime/gems/activerecord_import: import/import!/bulk_import/bulk_import! over records, hashes and rows (not recursive, synchronize, returning, validate_with_context, track_validation_failures, batch_progress); ruby family and spinel
     ("acts_as_tenant", GemFate::Modeled), // ingest/acts_as_tenant: acts_as_tenant -> belongs_to + dynamic default_scope + create stamp; validates_uniqueness_to_tenant; ActsAsTenant as CurrentAttributes (current_tenant, with_tenant, without_tenant); set_current_tenant_through_filter (not has_global_records/through/polymorphic/require_tenant/subdomain/immutability)
     ("acts_as_votable", GemFate::Modeled), // ingest/acts_as_votable: ActsAsVotable::Vote on `votes`; acts_as_votable/acts_as_voter macros -> votes_for/votes + vote_by/liked_by/unvote_by/update_cached_votes (not vote_up_for/get_voted/association extensions)
     // Not Modeled: the catalog types Addressable::URI, but no tree has a body for it, so it runs as the gem itself.
@@ -864,11 +902,16 @@ const FATES: &[(&str, GemFate)] = &[
     ("jwt", GemFate::Modeled),         // catalog/gems: JWT; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
     ("kaminari", GemFate::Modeled),    // Relation#page / per / paginate
     ("mail", GemFate::Modeled),        // catalog/gems: Mail::Address; ActionMailer
+    ("marcel", GemFate::Modeled),      // catalog/gems: Marcel::MimeType (ActiveStorage MIME detector)
     ("mocha", GemFate::Modeled),       // lower/mocha bridge
     ("multi_json", GemFate::Modeled), // ingest/multi_json + lower/oj: on the oj adapter, dump on ruby, jruby and spinel; load, other adapters and every other target refused
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
+    ("aws-sdk-s3", GemFate::Modeled), // lower/aws_s3 + runtime/gems/aws_sdk_s3: Client, Resource, Bucket, Object and Presigner for put/get/head/delete/copy/list and URLs, with their common options; every other operation and option reported
+    ("kt-paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine with ImageMagick styles; not S3 storage, processors or command options of the app's own, or expiring S3 URLs, each reported
+    ("paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine with ImageMagick styles; not S3 storage, processors or command options of the app's own, or expiring S3 URLs, each reported
     ("pagy", GemFate::Modeled),        // registry/controllers + analyze/body/pagy + runtime action_controller/pagy.rb: pagy(scope[, limit: n]) offset paginator, Pagy#series_nav/info_tag/readers (English); before 43, pagy9.rb: pagy/pagy_array(limit:, page:, items:), readers, series, vars[k], pagy_url_for, the overflow/array extras; other paginators/options/helpers refused
+    ("paper_trail", GemFate::Modeled), // runtime/gems/paper_trail: pure-Ruby config/request/has_paper_trail/VersionConcern package on Ruby, JRuby and Spinel
     ("pdf-reader", GemFate::Modeled),  // catalog/gems: PDF::Reader
     ("phlex", GemFate::Modeled), // ingest/phlex: never compiled from source; a component is refused until it is lowered
     ("phlex-rails", GemFate::Modeled), // as phlex
@@ -1129,6 +1172,12 @@ pub const BOOT_CONFIGURED: &[(&str, &str)] = &[
     ("rails_pulse", "RailsPulse"),
 ];
 
+/// A class of a gem whose whole surface is the runtime under `runtime/gems/`: a method it lacks is an error, not a call
+/// the gem might answer.
+pub fn is_runtime_class(name: &str) -> bool {
+    name == "Paperclip::Attachment" || name.strip_prefix("Aws::S3::").is_some_and(|class| crate::lower::aws_s3::CLASSES.contains(&class))
+}
+
 pub fn fate_of(name: &str) -> GemFate {
     if PRELOADED.iter().any(|(feature, _, _)| *feature == name) {
         return GemFate::Stdlib;
@@ -1226,6 +1275,7 @@ pub fn namespace_of(gem: &str) -> String {
         ("http", "HTTP"),
         ("i18n", "I18n"),
         ("jwt", "JWT"),
+        ("marcel", "Marcel"),
         ("mcp", "MCP"),
         ("mini_magick", "MiniMagick"),
         ("net-http-persistent", "Net"),
@@ -2591,7 +2641,11 @@ pub(crate) fn spinel_runtime_constants() -> &'static crate::det::HashSet<String>
 pub(crate) fn spinel_carried_constants() -> &'static crate::det::HashSet<String> {
     static NAMES: std::sync::OnceLock<crate::det::HashSet<String>> = std::sync::OnceLock::new();
     // Not every runtime/ruby port: `timeout` and the like stay unqualified on Spinel (tests/stdlib_gem_fates.rs).
-    const QUALIFIED_SHARED_PORTS: &[&str] = &["runtime/ruby/typeid.rb"];
+    const QUALIFIED_SHARED_PORTS: &[&str] = &[
+        "runtime/ruby/typeid.rb",
+        "runtime/ruby/rack_utils.rb",
+        "runtime/ruby/rack_body_proxy.rb",
+    ];
     NAMES.get_or_init(|| {
         let mut out = spinel_runtime_constants().clone();
         out.extend(declared_constants_of(QUALIFIED_SHARED_PORTS.iter().filter_map(|path| {
@@ -2664,6 +2718,25 @@ fn declared_constants_of(files: impl IntoIterator<Item = (String, String)>) -> c
             self.enter(&node.constant_path());
             ruby_prism::visit_class_node(self, node);
             self.nesting.pop();
+        }
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {}
+        fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+            let name = String::from_utf8_lossy(node.name().as_slice()).to_string();
+            if self.nesting.is_empty() {
+                self.out.insert(name);
+            } else {
+                self.out.insert(format!("{}::{name}", self.nesting.join("::")));
+            }
+        }
+        fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+            let path = String::from_utf8_lossy(node.target().location().as_slice()).to_string();
+            if let Some(rooted) = path.strip_prefix("::") {
+                self.out.insert(rooted.to_string());
+            } else if self.nesting.is_empty() {
+                self.out.insert(path);
+            } else {
+                self.out.insert(format!("{}::{path}", self.nesting.join("::")));
+            }
         }
     }
     let mut declared = Declared { nesting: Vec::new(), out: crate::det::HashSet::default() };

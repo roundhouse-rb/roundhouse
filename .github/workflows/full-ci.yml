@@ -25,13 +25,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      spinel: ${{ steps.inputs.outputs.spinel }}
       publish: ${{ steps.inputs.outputs.publish }}
     steps:
       - name: Resolve the immutable inputs and publication boundary
         id: inputs
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           REQUEST_PUBLISH: ${{ inputs.publish || false }}
         run: |
@@ -41,15 +39,10 @@ jobs:
             test "$GITHUB_REF" = refs/heads/main
             publish=true
           fi
-          spinel=$(gh api repos/matz/spinel/commits/master --jq .sha) || spinel=master
-          if ! [[ "$spinel" =~ ^[0-9a-f]{40}$ ]]; then spinel=master; fi
-          echo "spinel=$spinel" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
       - name: Report fresh validation inputs
-        env:
-          SPINEL: ${{ steps.inputs.outputs.spinel }}
         run: |
-          printf 'Source snapshot: `%s`\n\nRequested Spinel: `%s`\n\nEvery cycle executes validation freshly, including floating Rails/package/system inputs. Actual Spinel revisions are recorded in the toolchain and archive evidence.\n' "$GITHUB_SHA" "$SPINEL" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Source snapshot: `%s`\n\nEvery cycle executes validation freshly, including floating Rails/package/system inputs. Spinel is the pinned revision of this snapshot (.github/spinel-revision); the toolchain and archive evidence record it.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   validation:
     needs: preflight
@@ -60,7 +53,6 @@ jobs:
     with:
       full: true
       publish: ${{ needs.preflight.outputs.publish == 'true' }}
-      spinel_revision: ${{ needs.preflight.outputs.spinel }}
 
   # No Pages/OIDC permissions are available to the reusable validator or any
   # PR. Extra-target failures must not hide useful broken-emit repro archives.

@@ -90,7 +90,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
 /// with either inside. The union arm is not hypothetical: campfire's
 /// `Current.user.memberships.visible…` starts from a nilable
 /// `Current.user`, and the dispatch over the union hands back a union.
-fn relation_shaped(ty: &Ty) -> bool {
+pub(crate) fn relation_shaped(ty: &Ty) -> bool {
     match ty {
         Ty::Relation { .. } => true,
         Ty::Array { elem } => matches!(&**elem, Ty::Class { .. }),

@@ -59,10 +59,15 @@ if defined?(ActionController::Base)
       end
     end
 
-    class Base
+    module ResponseBodyStringMethods
       def response_body
-        ResponseBodyString.new(body.to_s)
+        ResponseBodyString.new(super.to_s)
+      end
+
+      def __rh_response_body
+        ResponseBodyString.new(super.to_s)
       end
     end
+    Base.prepend(ResponseBodyStringMethods)
   end
 end

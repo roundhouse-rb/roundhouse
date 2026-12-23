@@ -38,6 +38,17 @@ module ActionController
     end
   end
   HeaderStore.prepend(HeaderStoreLookup) if defined?(HeaderStore)
+
+  # Rails' `ActionDispatch::Response#successful?` on `ActionController::Base`
+  # (which serves as its own `response` object in the Roundhouse runtime).
+  if defined?(Base) && !Base.method_defined?(:successful?)
+    class Base
+      def successful?
+        st = @_status.to_i
+        st >= 200 && st < 300
+      end
+    end
+  end
 end
 
 module ActionDispatch

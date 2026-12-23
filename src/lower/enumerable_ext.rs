@@ -35,13 +35,17 @@ use crate::ty::Ty;
 /// Returns whether any site was rewritten so the caller can skip a
 /// follow-up type.
 pub(crate) fn rewrite_body(expr: &mut Expr) -> bool {
+    rewrite_body_opts(expr, false)
+}
+
+pub(crate) fn rewrite_body_opts(expr: &mut Expr, skip_string_access: bool) -> bool {
     let mut changed = false;
     expr.node.for_each_child_mut(&mut |c| {
-        if rewrite_body(c) {
+        if rewrite_body_opts(c, skip_string_access) {
             changed = true;
         }
     });
-    rewrite_node(expr) || changed
+    rewrite_node_opts(expr, skip_string_access) || changed
 }
 
 pub(crate) fn rewrite_squish_body(expr: &mut Expr) -> bool {
@@ -61,16 +65,26 @@ fn rewrite(expr: &mut Expr) {
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
+    rewrite_node_opts(expr, false)
+}
+
+pub(crate) fn rewrite_node_opts(expr: &mut Expr, skip_string_access: bool) -> bool {
     if super::core_ext_calls::rewrite_node(expr) {
         return true;
     }
     let span = expr.span;
     // AS `String#first` / `String#last`, before the counted-terminal arm
     // below, which answers every other `first(n)` / `last(n)` receiver.
-    let string_access = matches!(&*expr.node,
-        ExprNode::Send { method, block: None, .. } if matches!(method.as_str(), "first" | "last"));
-    if string_access && ground_string_access(expr) {
-        return true;
+    // On CRuby/JRuby (`skip_string_access`), the overlay reopens `String#first`
+    // and `String#last` directly, so leaving `.first` / `.last` as Ruby dispatch
+    // avoids mis-rewriting dynamic/JSON Array values whose inferred type fell
+    // back to String.
+    if !skip_string_access {
+        let string_access = matches!(&*expr.node,
+            ExprNode::Send { method, block: None, .. } if matches!(method.as_str(), "first" | "last"));
+        if string_access && ground_string_access(expr) {
+            return true;
+        }
     }
     let ExprNode::Send { recv, method, args, block, parenthesized } = &mut *expr.node else {
         return false;

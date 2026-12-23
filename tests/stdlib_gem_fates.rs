@@ -151,3 +151,60 @@ fn psych_keeps_the_unknown_gem_native_boundary() {
 fn stringio_keeps_the_unknown_gem_native_boundary() {
     assert_previous_native_boundary("stringio", "3.1.2", "io = StringIO.new(\"abc\", \"a\"); io.write(\"X\"); io.string");
 }
+
+#[test]
+fn rack_is_framework_and_stays_out_of_auto_source_gems() {
+    assert_eq!(fate_of("rack"), GemFate::Framework);
+    for transitive in [false, true] {
+        let app = app("rack", "Rack", false, transitive);
+        let lock = app.gem_lock.as_ref().unwrap();
+        assert!(!lock.is_source("rack"), "rack auto-sourced, transitive={transitive}");
+        assert!(
+            !app.sources.iter().any(|s| s.path.contains("rack-1.0/lib/")),
+            "rack source read, transitive={transitive}"
+        );
+        if transitive {
+            assert!(lock.is_source("messenger"));
+        }
+    }
+}
+
+#[test]
+fn unported_rack_constants_stay_refused_on_spinel_while_ported_rack_utils_stays_clean() {
+    use roundhouse::project::BuildTarget;
+    use std::path::Path;
+
+    let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (3.1.0)\n\nDEPENDENCIES\n  rack\n";
+    let unported = "require \"rack\"\nclass Probe\n  def self.value\n    Rack::Builder.new\n  end\nend\n";
+    let files = HashMap::from([
+        (PathBuf::from("Gemfile.lock"), lock.as_bytes().to_vec()),
+        (PathBuf::from("app/services/probe.rb"), unported.as_bytes().to_vec()),
+    ]);
+    let mut app = ingest_app_from_tree(files).expect("ingest rack builder");
+    roundhouse::session::analyze_and_lower(&mut app);
+    let (_, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
+        roundhouse::project::target_files(&app, Path::new("."), BuildTarget::Spinel)
+    });
+    assert!(
+        diagnostics.iter().any(|d| d.severity == roundhouse::diagnostic::Severity::Error
+            && d.message.contains("Rack::Builder")
+            && d.message.contains("rack")),
+        "expected Spinel unsupported-constant diagnostic for Rack::Builder; got: {diagnostics:#?}"
+    );
+
+    let ported = "require \"rack\"\nclass Probe\n  def self.value\n    [Rack::Utils.escape(\"a b\"), Rack::Utils::HTTP_STATUS_CODES[200], Rack::RACK_SESSION_OPTIONS]\n  end\nend\n";
+    let files = HashMap::from([
+        (PathBuf::from("Gemfile.lock"), lock.as_bytes().to_vec()),
+        (PathBuf::from("app/services/probe.rb"), ported.as_bytes().to_vec()),
+    ]);
+    let mut app = ingest_app_from_tree(files).expect("ingest rack utils");
+    roundhouse::session::analyze_and_lower(&mut app);
+    let (_, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
+        roundhouse::project::target_files(&app, Path::new("."), BuildTarget::Spinel)
+    });
+    assert!(
+        !diagnostics.iter().any(|d| d.severity == roundhouse::diagnostic::Severity::Error
+            && d.message.contains("Rack::")),
+        "did not expect ported Rack::Utils / Rack value constant diagnostics on Spinel; got: {diagnostics:#?}"
+    );
+}

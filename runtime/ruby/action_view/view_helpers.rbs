@@ -257,6 +257,7 @@ module ActionView
     # rationale.
     def self.csrf_token_hidden_input: () -> String
     def self.csrf_token_hidden_input_for: (String action, String method) -> String
+    def self.csrf_token_hidden_input_with: (untyped token) -> String
     def self.button_to_params: (radio_dynamic_arg params) -> String
     def self.button_to_param_input: (String name, untyped value) -> String
     def self.form_authenticity_token_for: (String action, String method) -> String

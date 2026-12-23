@@ -4119,6 +4119,7 @@ end
     app.source_index_required = !app.sources.is_empty();
     drop(sources);
     carry_included_block_includes_into_controllers(&mut app);
+    carry_included_block_layouts_into_controllers(&mut app);
     refuse_unread_concern_filters(&app)?;
     drop_modelled_included_hooks(&mut app);
     let splice_resolver = const_resolver.for_sources(&app.sources);
@@ -6414,6 +6415,113 @@ fn carry_included_block_includes_into_controllers(app: &mut App) {
                 pieces.push(piece);
             }
             *args = pieces.into_iter().rev().flatten().collect();
+        }
+    }
+}
+
+/// Copy `layout(...)` declarations from a concern's `included do ... end`
+/// block onto controllers that include the concern (directly or transitively
+/// through `carry_included_block_includes_into_controllers`) when the
+/// controller itself inherits its layout.
+fn carry_included_block_layouts_into_controllers(app: &mut App) {
+    use crate::dialect::{ControllerBodyItem, LayoutCall, LayoutDecl, LayoutValue, ModelBodyItem};
+    use crate::expr::{Expr, ExprNode, Literal};
+    use crate::ident::{ClassId, Symbol};
+
+    fn parse_scope_list(expr: &Expr) -> Option<Vec<Symbol>> {
+        match &*expr.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(vec![value.clone()]),
+            ExprNode::Lit { value: Literal::Str { value } } => Some(vec![Symbol::from(value.as_str())]),
+            ExprNode::Array { elements, .. } => {
+                let mut out = Vec::with_capacity(elements.len());
+                for el in elements {
+                    match &*el.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => out.push(value.clone()),
+                        ExprNode::Lit { value: Literal::Str { value } } => out.push(Symbol::from(value.as_str())),
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_layout_expr(expr: &Expr) -> Option<LayoutCall> {
+        let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+            return None;
+        };
+        if method.as_str() != "layout" || args.is_empty() {
+            return None;
+        }
+        let value = match &*args[0].node {
+            ExprNode::Lit { value: Literal::Sym { value } } => LayoutValue::Method { name: value.clone() },
+            ExprNode::Lit { value: Literal::Str { value } } => LayoutValue::Name { name: Symbol::from(value.as_str()) },
+            ExprNode::Lit { value: Literal::Bool { value: false } } => LayoutValue::None,
+            ExprNode::Lit { value: Literal::Nil } => LayoutValue::Default,
+            _ => LayoutValue::Computed,
+        };
+        let mut only: Vec<Symbol> = Vec::new();
+        let mut except: Vec<Symbol> = Vec::new();
+        let mut only_present = false;
+        for arg in &args[1..] {
+            let ExprNode::Hash { entries, .. } = &*arg.node else { continue };
+            for (k, v) in entries {
+                let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { continue };
+                match key.as_str() {
+                    "only" => {
+                        only = parse_scope_list(v)?;
+                        only_present = true;
+                    }
+                    "except" => {
+                        except = parse_scope_list(v)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(LayoutCall { value, only, except, only_present, span: expr.span })
+    }
+
+    let concern_layouts: HashMap<ClassId, LayoutCall> = app
+        .concern_model_items
+        .iter()
+        .filter_map(|(module, items)| {
+            let layout = items.iter().filter_map(|item| match item {
+                ModelBodyItem::Unknown { expr, .. } => parse_layout_expr(expr),
+                _ => None,
+            }).last()?;
+            Some((module.clone(), layout))
+        })
+        .collect();
+    if concern_layouts.is_empty() {
+        return;
+    }
+
+    for controller in &mut app.controllers {
+        if !controller.layout.is_inherit() {
+            continue;
+        }
+        let mut found: Option<LayoutCall> = None;
+        for item in &controller.body {
+            let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            if method.as_str() != "include" {
+                continue;
+            }
+            // Ruby runs `include A, B` right-to-left (`B.included`, then `A.included`),
+            // while a later `include` statement runs after an earlier one.
+            for arg in args.iter().rev() {
+                if let ExprNode::Const { path } = &*arg.node {
+                    let id = crate::analyze::mixin_path_id(path);
+                    if let Some(layout) = concern_layouts.get(&id) {
+                        found = Some(layout.clone());
+                    }
+                }
+            }
+        }
+        if let Some(layout) = found {
+            controller.layout = LayoutDecl::Declared(layout);
         }
     }
 }

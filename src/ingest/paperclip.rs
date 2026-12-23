@@ -216,18 +216,25 @@ fn given<'a>(options: &'a Expr, name: &str) -> Option<&'a Expr> {
 /// `options` with each constant the model's own body assigns replaced by its value, for the checks alone: the method that
 /// holds the options reads the constant itself.
 fn with_constants_written_out(mut options: Expr, model: &Model) -> Expr {
+    // One assigned twice has no one value to check.
+    fn assigned<'a>(model: &'a Model, path: &[Symbol]) -> Vec<&'a Expr> {
+        let mut values = Vec::new();
+        for item in &model.body {
+            if let ModelBodyItem::Unknown { expr, .. } = item
+                && let ExprNode::Assign { target: LValue::Const { path: to }, value } = &*expr.node
+                && to.as_slice() == path
+            {
+                values.push(value);
+            }
+        }
+        values
+    }
     fn replace(expr: &mut Expr, model: &Model, depth: usize) {
         if depth < 8
             && let ExprNode::Const { path } = &*expr.node
-            && let Some(value) = model.body.iter().find_map(|item| match item {
-                ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
-                    ExprNode::Assign { target: LValue::Const { path: assigned }, value } if assigned == path => Some(value.clone()),
-                    _ => None,
-                },
-                _ => None,
-            })
+            && let [value] = assigned(model, path)[..]
         {
-            *expr = value;
+            *expr = value.clone();
             return replace(expr, model, depth + 1);
         }
         if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node

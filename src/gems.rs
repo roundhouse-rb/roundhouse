@@ -67,7 +67,8 @@ pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
 /// variants never emits this call.
 pub(crate) const VARIATION_MARKER: &str = "ActiveStorage::Variation.new(";
 
-/// The gems every ruby-family tree guarded-requires, written once.
+/// The gems a ruby-family tree guarded-requires, written once. All but
+/// the runtime's own two wait for the app to have them (`DEMAND_REQUIRES`).
 ///
 /// Under Rails, Bundler auto-requires these; the transpiled tree loads
 /// them so app classes that reach gem constants at LOAD time (lobsters'
@@ -118,15 +119,45 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "onelogin/ruby-saml",
 ];
 
-/// Requires in `GEM_REQUIRES` a tree loads only when `app/` names the
-/// constant: (require, constant). Loading rest-client pulls in
-/// http-cookie, whose circular require warns under `-w` in every app
-/// that has the gem installed, used or not.
-pub(crate) const DEMAND_REQUIRES: &[(&str, &str)] = &[
-    ("faye/websocket", "Faye"), ("eventmachine", "EventMachine"),
-    ("rest-client", "RestClient"), ("elastic_apm", "ElasticAPM"),
-    // Not every tree: the gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
-    ("sitemap_generator", "SitemapGenerator"),
+/// Requires in `GEM_REQUIRES` a tree loads only when the app has the gem,
+/// as Bundler does: (require, constant, gem). The app has it when its
+/// Gemfile declares it or its own code names the constant.
+///
+/// Not every one that is installed: with all of them on the machine, the
+/// blog spent more of its boot loading gems it has no use for than on
+/// everything else. `nokogiri` and `rails-html-sanitizer` are not here,
+/// since the runtime names them itself.
+pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
+    ("bcrypt", "BCrypt", "bcrypt"),
+    ("htmlentities", "HTMLEntities", "htmlentities"),
+    ("rotp", "ROTP", "rotp"),
+    ("markly", "Markly", "markly"),
+    ("commonmarker", "Commonmarker", "commonmarker"),
+    ("parslet", "Parslet", "parslet"),
+    ("typeid", "TypeID", "typeid"),
+    ("rqrcode", "RQRCode", "rqrcode"),
+    ("rqrcode_core", "RQRCodeCore", "rqrcode_core"),
+    ("SVG/Graph/TimeSeries", "SVG", "svg-graph"),
+    ("sentry-ruby", "Sentry", "sentry-ruby"),
+    ("net/http/persistent", "Net::HTTP::Persistent", "net-http-persistent"),
+    ("web-push", "WebPush", "web-push"),
+    ("zip", "Zip", "rubyzip"),
+    ("faraday", "Faraday", "faraday"),
+    // Not their own constants: `request :retry` names none.
+    ("faraday/multipart", "Faraday", "faraday-multipart"),
+    ("faraday/retry", "Faraday", "faraday-retry"),
+    ("retryable", "Retryable", "retryable"),
+    ("jwt", "JWT", "jwt"),
+    ("webauthn", "WebAuthn", "webauthn"),
+    ("mini_profiler", "Rack::MiniProfiler", "rack-mini-profiler"),
+    ("onelogin/ruby-saml", "OneLogin", "ruby-saml"),
+    ("faye/websocket", "Faye", "faye-websocket"),
+    ("eventmachine", "EventMachine", "eventmachine"),
+    // http-cookie, which it loads, has a circular require that warns under `-w`.
+    ("rest-client", "RestClient", "rest-client"),
+    ("elastic_apm", "ElasticAPM", "elastic-apm"),
+    // The gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
+    ("sitemap_generator", "SitemapGenerator", "sitemap_generator"),
 ];
 
 /// Whether the compiler's own tables have a Ruby-family tree declare or
@@ -788,6 +819,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("jbuilder", GemFate::Framework), // `json` is a Jbuilder (analyze/registry/view)
     ("jsbundling-rails", GemFate::Framework),
     ("propshaft", GemFate::Framework),
+    ("rack", GemFate::Framework),
     ("rails", GemFate::Framework),
     ("railties", GemFate::Framework),
     ("rails-i18n", GemFate::Framework),
@@ -2594,7 +2626,11 @@ pub(crate) fn spinel_runtime_constants() -> &'static crate::det::HashSet<String>
 pub(crate) fn spinel_carried_constants() -> &'static crate::det::HashSet<String> {
     static NAMES: std::sync::OnceLock<crate::det::HashSet<String>> = std::sync::OnceLock::new();
     // Not every runtime/ruby port: `timeout` and the like stay unqualified on Spinel (tests/stdlib_gem_fates.rs).
-    const QUALIFIED_SHARED_PORTS: &[&str] = &["runtime/ruby/typeid.rb"];
+    const QUALIFIED_SHARED_PORTS: &[&str] = &[
+        "runtime/ruby/typeid.rb",
+        "runtime/ruby/rack_utils.rb",
+        "runtime/ruby/rack_body_proxy.rb",
+    ];
     NAMES.get_or_init(|| {
         let mut out = spinel_runtime_constants().clone();
         out.extend(declared_constants_of(QUALIFIED_SHARED_PORTS.iter().filter_map(|path| {
@@ -2667,6 +2703,25 @@ fn declared_constants_of(files: impl IntoIterator<Item = (String, String)>) -> c
             self.enter(&node.constant_path());
             ruby_prism::visit_class_node(self, node);
             self.nesting.pop();
+        }
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {}
+        fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+            let name = String::from_utf8_lossy(node.name().as_slice()).to_string();
+            if self.nesting.is_empty() {
+                self.out.insert(name);
+            } else {
+                self.out.insert(format!("{}::{name}", self.nesting.join("::")));
+            }
+        }
+        fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+            let path = String::from_utf8_lossy(node.target().location().as_slice()).to_string();
+            if let Some(rooted) = path.strip_prefix("::") {
+                self.out.insert(rooted.to_string());
+            } else if self.nesting.is_empty() {
+                self.out.insert(path);
+            } else {
+                self.out.insert(format!("{}::{path}", self.nesting.join("::")));
+            }
         }
     }
     let mut declared = Declared { nesting: Vec::new(), out: crate::det::HashSet::default() };

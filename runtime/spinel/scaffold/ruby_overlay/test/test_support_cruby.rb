@@ -387,6 +387,8 @@ module RequestDispatch
     def dispatch_controller_action(controller, action)
       @html_document = nil
       @__select_root = nil
+      prev_executor_depth = Thread.current[:__rh_executor_depth] || 0
+      Thread.current[:__rh_executor_depth] = prev_executor_depth + 1
       begin
         if ActiveSupport::Notifications.process_listening?
           processing = ActiveSupport::Notifications.start_processing(controller.class.name, action.to_s)
@@ -403,7 +405,8 @@ module RequestDispatch
           super
         end
       ensure
-        ActiveSupport.reset_current_attributes!
+        Thread.current[:__rh_executor_depth] = prev_executor_depth
+        ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
       end
     end
   end

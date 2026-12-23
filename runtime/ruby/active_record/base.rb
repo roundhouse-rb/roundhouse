@@ -252,6 +252,14 @@ module ActiveRecord
   # any reflective access to ivars.
   class Base
     # Escape existing markers before adding markers to LIKE wildcards.
+    # Default when not running inside `suppressing_turbo_broadcasts`. The CRuby
+    # overlay overrides this to read the per-thread suppression flag so
+    # `broadcasts_refreshes` callbacks honor `Model.suppressing_turbo_broadcasts`
+    # even when `Turbo::StreamsChannel` is stubbed in tests.
+    def self.suppressing_turbo_broadcasts?
+      false
+    end
+
     def self.sanitize_sql_like(value, escape_character = "\\")
       source = value
       if escape_character != "%" && escape_character != "_" && !escape_character.empty?

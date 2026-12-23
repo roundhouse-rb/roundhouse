@@ -112,6 +112,7 @@ module ActiveRecord
 
   class Base
     def self.sanitize_sql_like: (String value, ?String escape_character) -> String
+    def self.suppressing_turbo_broadcasts?: () -> bool
     def self.like_escapes_doubled: (String value, String escape_character) -> String
     def self.like_wildcards_marked: (String source, String escape_character) -> String
     def self.like_replacement: (String source, Integer index, String escape_character) -> String

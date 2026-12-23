@@ -1132,6 +1132,19 @@ module ActionController
       nil
     end
 
+    # Default fallback for `allow_browser`: strict targets answer an empty
+    # 406; the CRuby overlay reopens this to render
+    # `public/406-unsupported-browser.html` and instrument
+    # `render_template.action_view` like Rails' ActionPack.
+    def render_unsupported_browser
+      # Not `head(:not_acceptable)`: the Rust emit writes any call of that name for its controller shim, not for this class's method.
+      @status = 406
+      @body = +""
+      @content_type = media_type
+      @performed = true
+      nil
+    end
+
     # `response.headers["Expires"] = …` — Rails actions reach header
     # state through the response object; this controller IS its own
     # response, so `response` returns self and `headers` the extra-header

@@ -238,6 +238,7 @@ module ActionController
     # keyword form. The Ruby/Spinel options-hash extension has its own
     # signature in runtime/spinel/action_controller_head.rbs.
     def head: (Symbol status, ?content_type: String?, ?location: String?) -> void
+    def render_unsupported_browser: () -> void
     def response: () -> Base
     def redirect?: () -> bool
     # Strict stubs; Ruby/Spinel reopen in conditional_get.rb fills these in.

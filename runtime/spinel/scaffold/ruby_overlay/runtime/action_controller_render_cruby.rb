@@ -42,6 +42,26 @@ module ActionController
         super(resolved_body, status: status, content_type: content_type, location: location)
       end
     end
+
+    # CRuby `ActionController::Base#render_unsupported_browser`: render
+    # `public/406-unsupported-browser.html` with status 406 and emit
+    # `render_template.action_view` like Rails' ActionPack default
+    # `allow_browser` block (for both HTML and JSON requests).
+    def render_unsupported_browser
+      raise AbstractController::DoubleRenderError if @_performed
+      started = ActiveSupport::Notifications.render_start
+      path = if defined?(Rails) && Rails.respond_to?(:root) && Rails.root
+        Rails.root.join("public/406-unsupported-browser.html").to_s
+      else
+        "public/406-unsupported-browser.html"
+      end
+      @_status = 406
+      @_body = File.file?(path) ? File.read(path) : ""
+      @_content_type = "text/html; charset=utf-8"
+      @_performed = true
+      ActiveSupport::Notifications.render_finish("render_template.action_view".freeze, path, started)
+      nil
+    end
   end
 
   Base.prepend(RenderBodyKwargCruby) if defined?(Base)
@@ -315,8 +335,8 @@ module GlobalID
       def locate(gid_param, only: nil, **options)
         uri_str = if gid_param.respond_to?(:uri)
           gid_param.uri.to_s
-        elsif gid_param.is_a?(String) && gid_param.start_with?("gid://")
-          gid_param
+        elsif gid_param.respond_to?(:to_s) && gid_param.to_s.start_with?("gid://")
+          gid_param.to_s
         end
         if uri_str
           parts = uri_str.delete_prefix("gid://").split("/", 3)

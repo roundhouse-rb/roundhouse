@@ -637,7 +637,8 @@ jobs:
         timeout-minutes: 20
         uses: ./.github/actions/ci-apt-install-cached
         with:
-          packages: libvips42
+          # imagemagick: kt-paperclip's own specs (tests/upstream/kt-paperclip) make their styles with it.
+          packages: libvips42 imagemagick
       - name: Install gems used by emitted Ruby and Campfire harness tests
         run: |
           gem install --no-document rails-html-sanitizer sqlite3 bcrypt rack ruby-vips markly faraday faraday-multipart faraday-retry retryable jwt rest-client elastic-apm webauthn
@@ -645,6 +646,8 @@ jobs:
           gem install --no-document net-smtp
           # mocha: an emitted RSpec suite's rspec-mocks chains run through it (tests/emit_and_run/rspec_specs.rs).
           gem install --no-document mocha
+          # rspec: gems' own specs (tests/upstream).
+          gem install --no-document rspec -v 3.13.2
           # The Rails the fixture locks (see generate-fixture), whole: the native Rails controls need
           # actionpack, actionview, actioncable and railties too, and skip without them.
           gem install --no-document rails -v 8.1.4
@@ -1173,7 +1176,7 @@ jobs:
           # Not the restored marks: they name what earlier runs used, and this shard would report all of it as its own.
           rm -rf "$RUNNER_TEMP/spinel-objects/.used" "$RUNNER_TEMP/spinel-objects/.new"
           # Not the revision alone: the runner image's C compiler and libraries are in the binary, and so is the -O the script's shim adds (CI_SPINEL_OPT), which no flag of the harness names.
-          echo "RH_SPINEL_OBJECTS_KEY=$(cat spinel-dist/revision.txt) ${ImageOS:-} ${ImageVersion:-} -O${CI_SPINEL_OPT-0}" >> "$GITHUB_ENV"
+          echo "RH_SPINEL_OBJECTS_KEY=$(cat spinel-dist/revision.txt) ${ImageOS:-} ${ImageVersion:-} -O${CI_SPINEL_OPT-0} --cc=${CI_SPINEL_CC-clang}" >> "$GITHUB_ENV"
       # Full runs select all native suites; targeted runs select their owners.
       # Continue after a failing suite without losing its failure status.
       - name: Run selected native framework checks
@@ -2219,13 +2222,14 @@ jobs:
           chmod +x spinel-dist/spinel spinel-dist/spin spinel-dist/spinel_rbs_extract spinel-dist/spinel-cext-build
           echo "$PWD/spinel-dist" >> $GITHUB_PATH
       # Not -O2, as in spinel-framework: these tests judge behavior. `spin build` runs spinel-dist/spinel, which takes -O0 from SPINEL_SLOTS_FLAGS.
+      # Not the runner's cc, which is gcc: on real-blog's 30 MB of C it takes 48 s and 1.7 GB where clang takes 18 s and 0.7 GB, and on the 230 MB of the aasm test it runs out of 14 GB where clang holds 7.9.
       - name: Compile with spinel at -O0
         run: |
           # One gate every compile passes, as `spin build` and the -O0 shim both run spinel-dist/spinel: slots of about 3.5 GB each, at most one per core.
           mv spinel-dist/spinel spinel-dist/spinel-real
           cp scripts/spinel-slots spinel-dist/spinel
           slots=$(awk -v cores="$(nproc)" '/^MemTotal:/ { n = int($2 / 1024 / 1024 / 3.5); if (n < 1) n = 1; if (n > cores) n = cores; print n }' /proc/meminfo)
-          { echo "SPINEL_SLOTS_REAL=$PWD/spinel-dist/spinel-real"; echo "SPINEL_SLOTS=$slots"; echo "SPINEL_SLOTS_DIR=$RUNNER_TEMP/spinel-slots"; echo "SPINEL_SLOTS_FLAGS=-O0"; } >> "$GITHUB_ENV"
+          { echo "SPINEL_SLOTS_REAL=$PWD/spinel-dist/spinel-real"; echo "SPINEL_SLOTS=$slots"; echo "SPINEL_SLOTS_DIR=$RUNNER_TEMP/spinel-slots"; echo "SPINEL_SLOTS_FLAGS=-O0 --cc=clang"; } >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/spinel-shim"
           printf '#!/bin/sh\nexec "%s" -O0 "$@"\n' "$PWD/spinel-dist/spinel" > "$RUNNER_TEMP/spinel-shim/spinel"
           chmod +x "$RUNNER_TEMP/spinel-shim/spinel"

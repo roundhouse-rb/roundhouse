@@ -429,3 +429,34 @@ if defined?(ActiveStorage::PurgeJob)
     prepend ActiveJob::ErrorHandling unless ancestors.take_while { |a| a != self }.include?(ActiveJob::ErrorHandling)
   end
 end
+
+# CRuby `Rails::Executor`: loaded after `runtime/rails_executor.rb` so we
+# track explicit `executor.wrap` nesting depth rather than `Db.in_lease?`
+# (which is always true inside transactional unit tests), and reset
+# `CurrentAttributes` when exiting the outermost wrap, matching Rails.
+if defined?(Rails::Executor)
+  module Rails
+    class Executor
+      def active?
+        (Thread.current[:__rh_executor_depth] || 0) > 0
+      end
+
+      def wrap
+        depth = Thread.current[:__rh_executor_depth] || 0
+        Thread.current[:__rh_executor_depth] = depth + 1
+        begin
+          if Db.in_lease?
+            yield
+          else
+            Db.with_connection { yield }
+          end
+        ensure
+          Thread.current[:__rh_executor_depth] = depth
+          if depth == 0 && defined?(ActiveSupport) && ActiveSupport.respond_to?(:reset_current_attributes!)
+            ActiveSupport.reset_current_attributes!
+          end
+        end
+      end
+    end
+  end
+end

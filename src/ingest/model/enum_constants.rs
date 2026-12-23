@@ -553,6 +553,52 @@ impl EnumConstants {
         table.regexes.contains_key(member).then(|| (owner.to_string(), member.to_string(), table))
     }
 
+    /// Same lookup as [`Self::owner_constant`] for immutable value constants
+    /// (integers, non-string scalars, ranges, and explicitly `.freeze`d literal
+    /// lists): passing or returning an immutable value cannot mutate it, so
+    /// only actual rebindings (`foreign_rebinding_taint`), reflection, or
+    /// multiple writes disqualify it.
+    pub(in crate::ingest) fn owner_immutable_constant(
+        &self,
+        key: &str,
+        owners: &[String],
+    ) -> Option<(String, String, &super::ClassConsts)> {
+        let name = self.resolve_name(key, owners)?;
+        if !self.namespace_chain_valid(&name) {
+            return None;
+        }
+        let (owner, member) = name.rsplit_once("::")?;
+        let root = owner.split("::").next().unwrap_or(owner);
+        if crate::ruby_core::CORE_CONSTANTS.contains(&root) {
+            return None;
+        }
+        if self.foreign_rebinding_taint.contains(member)
+            || self.reflected.contains("Object")
+            || owner.split("::").any(|segment| self.reflected.contains(segment))
+            || self.write_counts.get(&name) != Some(&1)
+        {
+            return None;
+        }
+        let table = self.owner_consts.get(owner)?.as_ref()?;
+        let immutable = table.integers.contains_key(member)
+            || (table.frozen_lists.contains(member)
+                && table.lists.get(member).is_some_and(|elems| {
+                    elems.iter().all(|lit| !matches!(lit, crate::expr::Literal::Str { .. }))
+                }))
+            || table.frozen_hash_keys.contains(member)
+            || table.ranges.contains_key(member)
+            || table.scalars.get(member).is_some_and(|v| {
+                matches!(
+                    v,
+                    crate::expr::Literal::Int { .. }
+                        | crate::expr::Literal::Float { .. }
+                        | crate::expr::Literal::Bool { .. }
+                        | crate::expr::Literal::Sym { .. }
+                )
+            });
+        immutable.then(|| (owner.to_string(), member.to_string(), table))
+    }
+
     pub(in crate::ingest) fn snapshot_constant_is_stable(&self, key: &str, owners: &[String]) -> bool {
         let Some(name) = self.resolve_name(key, owners) else { return false };
         let Some((owner, member)) = name.rsplit_once("::") else { return false };

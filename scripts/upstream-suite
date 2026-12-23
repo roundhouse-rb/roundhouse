@@ -42,6 +42,9 @@ class Suite
   end
 
   def files = config.fetch("files")
+  def runner = config.fetch("runner", "minitest")
+  # Files the tests read (fixtures, a shared context), vendored with them.
+  def extra_files = config.fetch("extra_files", [])
   def vendor = File.join(dir, "vendor")
   def ledger_path = File.join(dir, "ledger.json")
   def ledger = File.exist?(ledger_path) ? JSON.parse(File.read(ledger_path)) : {}
@@ -69,9 +72,11 @@ end
 def run_files(suite, tree, stage, files, options)
   out = File.join(File.dirname(stage), "out")
   FileUtils.mkdir_p(out)
-  job = { tree: tree, stage: stage, out: out, files: files, jobs: options[:jobs], timeout: FILE_TIMEOUT,
+  job = { tree: tree, stage: stage, out: out, files: files, runner: suite.runner, timeout: FILE_TIMEOUT,
+          jobs: suite.config.fetch("jobs", options[:jobs]),
           replaces: suite.config.fetch("replaces"), all_failures: !!options[:verbose] }
-  env = { "RAILS_ENV" => "test", "SECRET_KEY_BASE" => "upstream-suite" }
+  env = { "RAILS_ENV" => "test", "SECRET_KEY_BASE" => "upstream-suite",
+          "UPSTREAM_SUITE_RUNTIME" => File.join(ROOT, "runtime") }
   log, status = Open3.capture2e(env, RbConfig.ruby, WORKER, stdin_data: JSON.generate(job), chdir: stage)
   abort "upstream-suite: the emitted tree did not boot\n#{log}" unless status.success?
   files.each_index.map do |i|
@@ -111,7 +116,9 @@ def run_suite(suite, filters, options)
   ledger = suite.ledger
   failed = false
   Dir.mktmpdir("upstream-suite") do |tmp|
-    tree = options[:tree] ? File.expand_path(options[:tree]) : emit(suite, options, File.join(tmp, "tree"))
+    tree = if options[:tree] then File.expand_path(options[:tree])
+           elsif suite.config["app"] then emit(suite, options, File.join(tmp, "tree"))
+           end
     stage = File.join(tmp, "stage")
     FileUtils.mkdir_p(stage)
     suite.stage(source, stage)
@@ -160,7 +167,7 @@ abort "upstream-suite: --survey and --vendor need a suite" if name.nil? && (opti
 
 suites = (name ? [name] : names).map { |n| Suite.new(n) }
 if options[:vendor]
-  suites.first.files.each do |file|
+  (suites.first.files + suites.first.extra_files).each do |file|
     to = File.join(suites.first.vendor, file)
     FileUtils.mkdir_p(File.dirname(to))
     FileUtils.cp(File.join(options[:vendor], file), to)

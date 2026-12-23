@@ -1326,46 +1326,80 @@ module ActiveRecord
         else
           ActiveRecord::Base._txn_note_joinable(new_depth, parent_joinable)
         end
-        finished = false
+        result = nil
+        rolled_back = false
+        body_errored = false
         begin
           begin
-            result = yield
-            # Where this savepoint runs its writes' commit callbacks (an
-            # unjoinable parent: a transactional test's), it is where
-            # their deferred touches land too, before the RELEASE.
-            ActiveRecord::Base._flush_deferred_touches_from(mark) if run_callbacks
-            Db.exec("RELEASE SAVEPOINT #{savepoint}") unless savepoint.nil?
-            finished = true
-            result
-          rescue ActiveRecord::Rollback
-            # Swallowed by the joined block that saw it, as in Rails: the
-            # outer transaction carries on and commits.
-            Db._txn_depth = depth
-            unless savepoint.nil?
-              RawConnection._rollback_savepoint(savepoint)
-              ActiveRecord::Base._drop_after_commits_from(after_mark)
-              ActiveRecord::Base._rollback_enlisted(mark)
+            begin
+              result = yield
+              nil
+            rescue Exception => e
+              body_errored = true
+              raise e
             end
-            result = nil
-          rescue Exception => e
-            Db._txn_depth = depth
-            unless savepoint.nil?
-              RawConnection._rollback_savepoint(savepoint)
-              ActiveRecord::Base._drop_after_commits_from(after_mark)
-              ActiveRecord::Base._rollback_enlisted(mark)
+          ensure
+            if run_callbacks && !body_errored && !Db.thread_aborting?
+              ActiveRecord::Base._flush_deferred_touches_from(mark)
             end
-            raise e
           end
-        ensure
+        rescue ActiveRecord::Rollback
+          # Swallowed by the joined block that saw it, as in Rails: the
+          # outer transaction carries on and commits.
+          rolled_back = true
           Db._txn_depth = depth
-          # After the frame is popped, so a callback's own save sees
-          # the parent. Spinel skips this ensure when the rescue
-          # re-raises; `finished` is false on that path anyway.
-          if finished && run_callbacks
-            ActiveRecord::Base._commit_enlisted_from(mark)
-            ActiveRecord::Base._run_after_commits_from(after_mark)
+          unless savepoint.nil?
+            RawConnection._rollback_savepoint(savepoint)
+            ActiveRecord::Base._drop_after_commits_from(after_mark)
+            ActiveRecord::Base._rollback_enlisted(mark)
+          end
+          result = nil
+          nil
+        rescue Exception => e
+          rolled_back = true
+          Db._txn_depth = depth
+          unless savepoint.nil?
+            RawConnection._rollback_savepoint(savepoint)
+            ActiveRecord::Base._drop_after_commits_from(after_mark)
+            ActiveRecord::Base._rollback_enlisted(mark)
+          end
+          raise e
+        ensure
+          if rolled_back
+            Db._txn_depth = depth
+          elsif Db.thread_aborting?
+            Db._txn_depth = depth
+            unless savepoint.nil?
+              RawConnection._rollback_savepoint(savepoint)
+              ActiveRecord::Base._drop_after_commits_from(after_mark)
+              ActiveRecord::Base._rollback_enlisted(mark)
+            end
+          else
+            # Normal exit or non-local return/break/throw (including a
+            # non-local throw from an after_touch callback during flush):
+            # release the savepoint before popping depth and running commit
+            # callbacks, matching Rails' `ensure` commit path.
+            begin
+              Db.exec("RELEASE SAVEPOINT #{savepoint}") unless savepoint.nil?
+            rescue Exception => e
+              Db._txn_depth = depth
+              unless savepoint.nil?
+                RawConnection._rollback_savepoint(savepoint)
+                ActiveRecord::Base._drop_after_commits_from(after_mark)
+                ActiveRecord::Base._rollback_enlisted(mark)
+              end
+              raise e
+            end
+            Db._txn_depth = depth
+            # After the frame is popped, so a callback's own save sees
+            # the parent.
+            if run_callbacks
+              ActiveRecord::Base._commit_enlisted_from(mark)
+              ActiveRecord::Base._run_after_commits_from(after_mark)
+            end
           end
         end
+        result
       elsif Db.transaction_open?
         # A transaction opened BELOW ActiveRecord (a raw `BEGIN`, or
         # `raw_connection.transaction`) owns the connection: a BEGIN of
@@ -1383,40 +1417,51 @@ module ActiveRecord
         ActiveRecord::TransactionHooks.began
         Db._txn_depth = 1
         ActiveRecord::Base._txn_note_joinable(1, joinable)
+        result = nil
         rolled_back = false
+        body_errored = false
         begin
           begin
-            result = yield
-            # Rails' `before_committed!`: the touches deferred by
-            # `touch_later` are written now, while the transaction is
-            # still open, so a failed one rolls the whole write back.
-            ActiveRecord::Base._flush_deferred_touches
-            result
-          rescue ActiveRecord::Rollback
-            # Rails' quiet way out: roll back, raise nothing, answer nil.
-            rolled_back = true
-            Db._txn_depth = 0
-            Db.exec("ROLLBACK")
-            ActiveRecord::Base._drop_after_commits_from(0)
-            ActiveRecord::TransactionHooks.rolled_back
-            ActiveRecord::Base._rollback_enlisted(0)
-            result = nil
-          rescue Exception => e
-            rolled_back = true
-            Db._txn_depth = 0
             begin
-              Db.exec("ROLLBACK")
-            rescue StandardError
-              # SQLite may already have ended the transaction itself (a
-              # constraint violation it resolves by aborting the whole
-              # transaction, not just the statement, does this) — the
-              # ROLLBACK's own failure must not hide the real error below.
+              result = yield
+              nil
+            rescue Exception => e
+              body_errored = true
+              raise e
             end
-            ActiveRecord::Base._drop_after_commits_from(0)
-            ActiveRecord::TransactionHooks.rolled_back
-            ActiveRecord::Base._rollback_enlisted(0)
-            raise e
+          ensure
+            # Rails' `before_committed!`: flush touches deferred by
+            # `touch_later` while the transaction is still open (including on
+            # non-local `return`), so a failed flush rolls the whole write back
+            # and a non-local `throw` from `after_touch` still reaches the outer
+            # `ensure` to commit and restore `Db._txn_depth`.
+            ActiveRecord::Base._flush_deferred_touches if !body_errored && !Db.thread_aborting?
           end
+        rescue ActiveRecord::Rollback
+          # Rails' quiet way out: roll back, raise nothing, answer nil.
+          rolled_back = true
+          Db._txn_depth = 0
+          Db.exec("ROLLBACK")
+          ActiveRecord::Base._drop_after_commits_from(0)
+          ActiveRecord::TransactionHooks.rolled_back
+          ActiveRecord::Base._rollback_enlisted(0)
+          result = nil
+          nil
+        rescue Exception => e
+          rolled_back = true
+          Db._txn_depth = 0
+          begin
+            Db.exec("ROLLBACK")
+          rescue StandardError
+            # SQLite may already have ended the transaction itself (a
+            # constraint violation it resolves by aborting the whole
+            # transaction, not just the statement, does this) — the
+            # ROLLBACK's own failure must not hide the real error below.
+          end
+          ActiveRecord::Base._drop_after_commits_from(0)
+          ActiveRecord::TransactionHooks.rolled_back
+          ActiveRecord::Base._rollback_enlisted(0)
+          raise e
         ensure
           if rolled_back
             nil
@@ -1434,10 +1479,11 @@ module ActiveRecord
             ActiveRecord::TransactionHooks.rolled_back
             ActiveRecord::Base._rollback_enlisted(0)
           else
-            Db._txn_depth = 0
             begin
+              Db._txn_depth = 0
               Db.exec("COMMIT")
             rescue Exception => e
+              Db._txn_depth = 0
               # A failed COMMIT (SQLITE_BUSY, a deferred constraint) leaves
               # the transaction open: end it, and tell the hooks it rolled
               # back so nothing held for it is queued by a later COMMIT.
@@ -1471,6 +1517,7 @@ module ActiveRecord
             ActiveRecord::TransactionHooks.committed
           end
         end
+        result
       end
     end
 

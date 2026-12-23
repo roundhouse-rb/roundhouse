@@ -414,7 +414,7 @@ fn host_libvips_dev_jobs_share_cached_apt_deb_install() {
         (
             "unit",
             "System libvips for the emitted ruby-vips processor",
-            "libvips42",
+            "libvips42 imagemagick",
         ),
         ("campfire-compare", "System libvips", "libvips42 sqlite3"),
         (

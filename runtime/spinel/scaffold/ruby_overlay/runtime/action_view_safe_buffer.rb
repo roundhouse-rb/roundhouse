@@ -213,6 +213,21 @@ module ActionText
     private :_rh_plain_text_children
   end
 
+  class Fragment
+    # Delegate through `Content#to_plain_text` so Nokogiri-based plain-text
+    # conversion (from `ActionTextContentPlainText`) is used consistently
+    # whether callers ask `content.to_plain_text` or `fragment.to_plain_text`.
+    def to_plain_text
+      flush_pending_removals
+      cached = @plain_text
+      return cached if !cached.nil? && @plain_text_for == @html
+      text = Content.new(@html, canonicalize: false).to_plain_text
+      @plain_text_for = @html.dup
+      @plain_text = text
+      text
+    end
+  end
+
   class Content
     prepend ActionTextContentPlainText
 

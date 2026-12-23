@@ -242,7 +242,7 @@ pub(crate) fn expand(app: &mut App) {
                 )
             };
             let src = format!(
-                "class Generated\n  def {n}=(record)\n    old = self.{n}\n    unless old.equal?(record)\n      if persisted?\n        {owner}.transaction do\n        unless old.nil?\n{remove_old}        end\n        unless record.nil?\n{set_inverse}          record.{fk} = id\n{set_type_rec}          unless record.save\n            record.{fk} = nil\n{set_type_nil}{restore_old}            raise ActiveRecord::RecordNotSaved, \"Failed to save the new associated {n}.\"\n          end\n        end\n        end\n      else\n        unless record.nil?\n{set_inverse}{set_type_rec}        end\n{hold}      end\n    end\n    @{n}_cache = record\n    @{n}_loaded = true\n    record\n  end\n{save_held}end\n",
+                "class Generated\n  def {n}=(record)\n    old = self.{n}\n    unless old.equal?(record)\n      if persisted?\n        {owner}.transaction do\n        unless old.nil?\n{remove_old}        end\n        unless record.nil?\n{set_inverse}          record.{fk} = id\n{set_type_rec}          unless record.save\n            record.{fk} = nil\n{set_type_nil}{restore_old}            @{n}_cache = old\n            @{n}_loaded = true\n            raise ActiveRecord::RecordNotSaved, \"Failed to save the new associated {n}.\"\n          end\n        end\n        end\n      else\n        unless record.nil?\n{set_inverse}{set_type_rec}        end\n{hold}      end\n    end\n    @{n}_cache = record\n    @{n}_loaded = true\n    record\n  end\n{save_held}end\n",
                 set_type_rec = set_type("          record", &format!("\"{owner}\"")),
                 set_type_nil = set_type("            record", "nil"),
             );

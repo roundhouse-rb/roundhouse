@@ -138,12 +138,13 @@ module ActiveSupport
     # is walked and nothing is built, and with one to SQL the publish
     # walks it anyway. A subscriber that itself queries does not
     # re-enter, or the callback would notify itself.
-    def self.sql(statement)
+    def self.sql(statement, spent = 0.0)
       return nil unless listening?("sql.active_record")
       return nil if Thread.current[:active_support_publishing_sql] == true
       Thread.current[:active_support_publishing_sql] = true
       begin
-        instrument("sql.active_record", { sql: statement, name: "SQL" }) { 0 }
+        finish = monotonic_now
+        publish("sql.active_record", finish - spent, finish, { sql: statement, name: "SQL" })
       ensure
         Thread.current[:active_support_publishing_sql] = false
       end

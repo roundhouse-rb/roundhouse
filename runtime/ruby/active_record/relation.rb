@@ -3283,17 +3283,25 @@ module ActiveRecord
       # Grouped extrema answer a Hash (possibly empty); ungrouped null is nil.
       return {} if @null && @groups.length > 0
       return nil if @null
-      column = expr.to_s.to_sym
-      raise ArgumentError, "unknown aggregate column: #{expr}" unless @model.schema_columns.include?(column)
-      return grouped_extreme(column.to_s, function) if @groups.length > 0
-      projection = "#{function}(#{aggregate_column(column.to_s)}) AS value"
+      raw = expr.to_s
+      if raw.include?(".")
+        col_ident = sql_ident(raw)
+        return grouped_extreme(col_ident, function) if @groups.length > 0
+        projection = "#{function}(#{quote_qualified_ident(col_ident)}) AS value"
+      else
+        column = raw.to_sym
+        raise ArgumentError, "unknown aggregate column: #{expr}" unless @model.schema_columns.include?(column)
+        return grouped_extreme(column.to_s, function) if @groups.length > 0
+        projection = "#{function}(#{aggregate_column(column.to_s)}) AS value"
+      end
       projection = "#{@select_sql}, #{projection}" if @havings.length > 0 && !@select_sql.nil?
       scoped = reselect(projection)
       scoped.clear_ordering
       rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
       return nil if rows.length == 0
       value = rows[0]["value"]
-      cast_schema_value(value, column)
+      cast_col = extreme_cast_column(raw)
+      cast_col.nil? ? value : cast_schema_value(value, cast_col)
     end
     private :extreme
 
@@ -3308,11 +3316,13 @@ module ActiveRecord
         names << name
         selects << "#{group} AS #{name}"
       end
-      selects << "#{function}(#{aggregate_column(column)}) AS value"
+      col_sql = column.include?(".") ? quote_qualified_ident(column) : aggregate_column(column)
+      selects << "#{function}(#{col_sql}) AS value"
       selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
       scoped = reselect(selects.join(", "))
       scoped.clear_ordering
       rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
+      cast_col = extreme_cast_column(column)
       grouped = {}
       rows.each do |row|
         key_values = []
@@ -3323,11 +3333,25 @@ module ActiveRecord
           key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
         end
         key = names.length == 1 ? key_values[0] : key_values
-        grouped[key] = cast_schema_value(row["value"], column.to_sym)
+        grouped[key] = cast_col.nil? ? row["value"] : cast_schema_value(row["value"], cast_col)
       end
       grouped
     end
     private :grouped_extreme
+
+    def extreme_cast_column(column)
+      if column.include?(".")
+        parts = column.split(".", 2)
+        table_name = @model.table_name.to_s
+        return nil unless parts[0] == @table || parts[0] == table_name
+        sym = parts[1].to_sym
+        @model.schema_columns.include?(sym) ? sym : nil
+      else
+        sym = column.to_sym
+        @model.schema_columns.include?(sym) ? sym : nil
+      end
+    end
+    private :extreme_cast_column
 
     # Recover a model-column group key only from a bare or explicitly
     # model-qualified identifier. Arbitrary SQL and joined-table columns

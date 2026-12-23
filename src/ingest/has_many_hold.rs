@@ -133,43 +133,66 @@ fn used_names(app: &App) -> BTreeSet<String> {
     out
 }
 
-/// The Symbol keys of a Hash a model's `new` / `create` / `create!` is handed (`Article.new(comments: [...])`): Rails'
-/// mass assignment hands a has_many key to the association's writer.
+/// The Symbol keys of a Hash a model's `new` / `create` / `create!` is handed (`Article.new(comments: [...])`
+/// or receiverless `new(comments: [...])` inside a class method of `Article`): Rails' mass assignment hands a
+/// has_many key to the association's writer.
 fn attribute_keys(app: &App) -> BTreeSet<String> {
-    fn walk(e: &Expr, out: &mut BTreeSet<(String, String)>) {
-        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+    fn walk(e: &Expr, enclosing_class: Option<&str>, out: &mut BTreeSet<(String, String)>) {
+        if let ExprNode::Send { recv, method, args, .. } = &*e.node
             && matches!(method.as_str(), "new" | "create" | "create!")
-            && let ExprNode::Const { path } = &*recv.node
         {
-            let class = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
-            for arg in args {
-                if let ExprNode::Hash { entries, .. } = &*arg.node {
-                    for (key, _) in entries {
-                        if let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*key.node {
-                            out.insert((class.clone(), value.as_str().to_string()));
+            let target_class = match recv.as_ref().map(|r| &*r.node) {
+                Some(ExprNode::Const { path }) => Some(
+                    path.iter()
+                        .map(|p| p.as_str())
+                        .filter(|p| !p.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("::"),
+                ),
+                None | Some(ExprNode::SelfRef) => enclosing_class.map(str::to_string),
+                _ => None,
+            };
+            if let Some(class) = target_class {
+                for arg in args {
+                    if let ExprNode::Hash { entries, .. } = &*arg.node {
+                        for (key, _) in entries {
+                            if let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*key.node {
+                                out.insert((class.clone(), value.as_str().to_string()));
+                            }
                         }
                     }
                 }
             }
         }
-        e.node.for_each_child(&mut |c| walk(c, out));
+        e.node.for_each_child(&mut |c| walk(c, enclosing_class, out));
     }
     let mut out = BTreeSet::new();
     for model in &app.models {
-        model.methods().for_each(|m| walk(&m.body, &mut out));
+        let model_name = model.name.0.as_str();
+        model.methods().for_each(|m| {
+            let enc = (m.receiver == crate::dialect::MethodReceiver::Class).then_some(model_name);
+            walk(&m.body, enc, &mut out);
+        });
     }
     for controller in &app.controllers {
-        controller.actions().for_each(|a| walk(&a.body, &mut out));
-        controller.class_methods().for_each(|m| walk(&m.body, &mut out));
+        controller.actions().for_each(|a| walk(&a.body, None, &mut out));
+        controller.class_methods().for_each(|m| walk(&m.body, None, &mut out));
     }
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| walk(&m.body, &mut out));
+        lc.methods.iter().for_each(|m| walk(&m.body, None, &mut out));
     }
     for view in &app.views {
-        walk(&view.body, &mut out);
+        walk(&view.body, None, &mut out);
     }
     if let Some(seeds) = &app.seeds {
-        walk(seeds, &mut out);
+        walk(seeds, None, &mut out);
+    }
+    for tm in &app.test_modules {
+        if let Some(setup) = &tm.setup {
+            walk(setup, None, &mut out);
+        }
+        tm.tests.iter().for_each(|t| walk(&t.body, None, &mut out));
+        tm.helpers.iter().for_each(|h| walk(&h.body, None, &mut out));
     }
     // Not every key of every `new`: only a model's own has_many, so an app that hands none builds no writer for it.
     out.into_iter()

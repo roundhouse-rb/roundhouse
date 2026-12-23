@@ -1765,7 +1765,8 @@ fn rails_public_path_joins() {
 ",
         )
         .run_ruby(
-            r#"raise "logo_path: #{Article.logo_path}" unless Article.logo_path == "public/images/logo.png"
+            r#"expected = File.join(Dir.pwd, "public/images/logo.png")
+raise "logo_path: #{Article.logo_path}" unless Article.logo_path == expected
 puts "public_path passed"
 "#,
         );

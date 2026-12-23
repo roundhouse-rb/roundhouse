@@ -316,6 +316,7 @@ impl EnumConstants {
                         in_class_instance_method(&self.parents)
                             && !call_result_may_be_mutated(&call, &self.parents),
                     )
+                    && !super::super::eval_block_is_def_only(&call)
                 {
                     // Outside any body the receiver is `main`, whose
                     // `const_get` reaches every owner, as `Object`'s does;

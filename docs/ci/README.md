@@ -288,6 +288,28 @@ process. A command the wrapper does not know the outputs of (a flag outside
 its list, no `-o`) compiles as before. A roll's second run on the pinned revision compiles
 without the store, which holds the candidate's binaries.
 
+### The C compiler in the Spinel lanes
+
+`spinel-toolchain` and `spinel-framework` compile the C that Spinel
+generates with clang (`--cc=clang`), not with the runner's `cc`, which is
+gcc. Two reasons, both measured (#3048):
+
+- **Time.** At the `-O0` these lanes use, clang compiles real-blog's 30 MB
+  of C in 18 s and 0.7 GB where gcc takes 48 s and 1.7 GB. Over a whole
+  toolchain run that compiles everything, that is 15% less CPU.
+- **Memory.** The aasm test generates 230 MB of C. gcc needs more than the
+  13 GB one compile may take (and no gcc setting changed that); clang holds
+  7.9 GB, so the test can pass here at all.
+
+What this gives up: these lanes no longer run binaries gcc built. Spinel's
+own default on Linux is still `cc`, so a fault that shows only in gcc's
+output is for Spinel's CI to find, not this one. `CI_SPINEL_CC` puts
+`spinel-framework`'s compiles back on another compiler (empty for the
+runner's own); in `spinel-toolchain` it is the `--cc` in
+`SPINEL_SLOTS_FLAGS`. A `spin build` inside `spinel-framework` does not go
+through that lane's shim and stays on the runner's `cc`, as it stays on
+`-O2`.
+
 ## Request full, Spinel, focus, or fresh validation
 
 - **Extra-language fix rounds:** apply one or more focus labels (`ci:swift`,

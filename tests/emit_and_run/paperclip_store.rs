@@ -28,6 +28,7 @@ fn a_constants_options_are_not_passed_over() {
     assert!(refused("  has_attached_file :file, ELSEWHERE\n").contains("options not written out in it"));
     assert!(refused("  THUMB = { geometry: \"4x4\", processors: [:mine] }.freeze\n  has_attached_file :file, styles: { thumb: THUMB }\n").contains("a style's `processors:`"));
     assert!(refused("  has_attached_file :file, styles: { thumb: Sizes::THUMB }\n").contains("styles held in `Sizes::THUMB`"));
+    assert!(refused("  OPTS = {}\n  OPTS = { storage: :s3 }\n  has_attached_file :file, OPTS\n").contains("options not written out in it"));
     assert_eq!(refused("  SIZES = { thumb: \"4x4\" }\n  has_attached_file :file, styles: SIZES\n"), "");
 }
 

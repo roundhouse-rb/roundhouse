@@ -1419,6 +1419,13 @@ module ActiveStorage
       staged
     end
 
+    # Stage a pending blob assigned via `record.<attr> = ...` before save so
+    # `attached?`, `blob`, `metadata`, etc. reflect the staged blob immediately.
+    def stage_blob(blob)
+      @staged = blob
+      nil
+    end
+
     # Whether `attach_blob` wrote an attachment directly for a persisted
     # record since the last check; cancels a pending `record.<attr> = nil`.
     def take_replaced
@@ -1646,6 +1653,7 @@ module ActiveStorage
       load_row
       current = @blob
       if !(current.nil?) && current.id == blob.id
+        @staged = nil
         @replaced = true
         return nil
       end
@@ -1657,6 +1665,7 @@ module ActiveStorage
         "blob_id" => blob.id,
         "created_at" => ActiveSupport.db_now,
       })
+      @staged = nil
       @row_loaded = false
       @replaced = true
       nil

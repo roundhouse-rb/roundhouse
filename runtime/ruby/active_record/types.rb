@@ -16,7 +16,7 @@ module ActiveRecord
       end
 
       def serialize(value)
-        return value unless @json_coder
+        return value unless @json_coder || @type == :json
         return nil if value.nil?
         ActiveSupport::JSON.encode_without_escape(value)
       end

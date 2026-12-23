@@ -852,7 +852,12 @@ fn untyped_subexpressions_baseline() {
     // +2 on `create_or_find_by` / `create_or_find_by!` yielding to an optional block
     // (`yield created` in `active_record/connection.rb`); connection.rbs types the block for the RBS-paired gate.
     // +21 on `merge!` carrying joins, groups, havings, CTEs, distinct, limit and offset (active_record/relation.rb): its `other` is unseeded here; relation.rbs types it.
-    const CEILING: usize = 1722;
+    // +12 from `#2882` (`Relation#from` wildcard projection in `active_record/relation.rb`) combined with `#3040` (`merge!`) on `main` (measured 1734).
+    // +3 on savepoint/outer transaction non-local exit handling in `active_record/connection.rb`:
+    // +1 on savepoint release error re-raise (`rescue Exception => e ... raise e` in `ensure`) and
+    // +2 on body-error guards so deferred touch flushes run inside a protected inner `ensure`
+    // before outer savepoint release / `COMMIT` cleanup.
+    const CEILING: usize = 1737;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

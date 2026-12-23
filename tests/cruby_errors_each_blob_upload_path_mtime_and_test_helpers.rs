@@ -127,6 +127,13 @@ rescue ActiveRecord::RecordInvalid => e
   raise "expected lowered full_messages.map strings" unless e.record.trimmed_full_messages.all? { |s| s.is_a?(String) } && !e.record.trimmed_full_messages.empty?
   raise "expected any? with block" unless e.record.errors.any? { |err| err.attribute == :title }
   raise "expected count with block" unless e.record.errors.count { |err| err.attribute == :title } >= 1
+  title_err = e.record.errors.find { |err| err.attribute == :title }
+  raise "expected match?(:title)" unless title_err.match?(:title)
+  raise "expected match?(:title, type)" unless title_err.match?(:title, title_err.type)
+  raise "expected !match?(:body)" if title_err.match?(:body)
+  raise "expected !match?(:title, :nonexistent_type)" if title_err.match?(:title, :nonexistent_type)
+  raise "expected match?(Regexp)" unless title_err.match?(/title/i)
+  raise "expected !match?(Regexp, high_pos)" if title_err.match?(/title/i, 999)
 end
 raise "expected RecordInvalid to be rescued" if seen.empty?
 
@@ -140,6 +147,40 @@ io = StringIO.new(payload)
 io.read # leave at EOF to verify rewind
 blob.upload_without_unfurling(io)
 raise "expected uploaded bytes, got #{blob.download.inspect}" unless blob.download == payload
+
+# 2b. Regression: blank key collision fallback + IO object passed to Blob.service.upload
+orig_service_method = ActiveStorage::Blob.method(:service)
+seen_uploads = []
+fake_store = {}
+fake_service = Object.new
+fake_service.define_singleton_method(:exist?) { |k| fake_store.key?(k) }
+fake_service.define_singleton_method(:upload) do |k, upload_io, **|
+  raise "expected IO responding to #read, got #{upload_io.class}" unless upload_io.respond_to?(:read)
+  seen_uploads << [k, upload_io.class]
+  fake_store[k] = upload_io.read
+end
+fake_service.define_singleton_method(:download) { |k| fake_store.fetch(k) }
+ActiveStorage::Blob.define_singleton_method(:service) { fake_service }
+begin
+  fixed_key = ActiveStorage::Blob.generate_key("dup.txt", 4)
+  fake_store[fixed_key] = "existing"
+  orig_gen = ActiveStorage::Blob.method(:generate_key)
+  ActiveStorage::Blob.define_singleton_method(:generate_key) { |_fn, _sz| fixed_key }
+  begin
+    b_blank = ActiveStorage::Blob.new(
+      2, "", "dup.txt", "text/plain", 4, ActiveStorage::BlobMetadata.new(0, 0), Digest::MD5.base64digest("new!")
+    )
+    b_blank.upload_without_unfurling("new!")
+    raise "expected non-colliding key, got #{b_blank.key.inspect}" if b_blank.key == fixed_key || b_blank.key.empty?
+    raise "expected existing key preserved" unless fake_store[fixed_key] == "existing"
+    raise "expected new bytes stored" unless fake_store[b_blank.key] == "new!"
+    raise "expected IO passed to service.upload" unless seen_uploads.length == 1
+  ensure
+    ActiveStorage::Blob.define_singleton_method(:generate_key, orig_gen)
+  end
+ensure
+  ActiveStorage::Blob.define_singleton_method(:service, orig_service_method)
+end
 
 # 3. Rails::AppPath Pathname methods
 p = Rails.root.join("tmp", "app_path_test_file.txt")

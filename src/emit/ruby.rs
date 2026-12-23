@@ -1812,7 +1812,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
         // as the Ruby family's jbuilder `_url` does (see the pass).
         let test_modules =
             crate::lower::test_module_to_library::ruby_family_absolute_test_urls(&app.test_modules);
-        let mut test_lowered = crate::lower::test_module_to_library::lower_test_modules_with_inner_opts(
+        let mut test_lowered = crate::lower::test_module_to_library::lower_test_modules_with_inner_full(
             &test_modules,
             &app.fixtures,
             &app.models,
@@ -1820,6 +1820,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             &crate::lower::routes::ruby_family_helper_id_segments(app),
             &crate::lower::routes::direct_helper_names(app),
             true,
+            app.native_object_extend,
         );
         // The url-rewritten copy of every test module is lowering input
         // only. It is as large as the lowered classes, so free it before

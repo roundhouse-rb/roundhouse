@@ -109,6 +109,9 @@ pub struct ParamsSpec {
     pub lookup_methods: std::collections::BTreeSet<Symbol>,
     /// Writes and unsupported filters prevent use of the value map.
     pub lookup_blocked: bool,
+    /// Unsupported nested filters or block-form/invalid-arity `delete` prevent
+    /// synthesizing typed-field `delete`.
+    pub delete_blocked: bool,
     /// Set by [`ParamsSpecs::carry_nested`]: the target carries nested
     /// params (ruby family), so the value map replaces the scalar helpers.
     pub(crate) ruby_values: bool,
@@ -865,6 +868,7 @@ fn rewrite_params_writes_with(
 fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     let mut calls = Vec::new();
     let mut blocked = Vec::new();
+    let mut delete_blocked = Vec::new();
     let mut written: Vec<(ClassId, Symbol, Ty)> = Vec::new();
     let mut merged: Vec<(ClassId, Symbol, Ty)> = Vec::new();
     let mut direct: Vec<(ClassId, Symbol)> = Vec::new();
@@ -1024,7 +1028,14 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     && block.is_none()
                     && matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params")
                 {
-                    if let Some(class) = sources.class(&args[0], specs) {
+                    let class = sources.class(&args[0], specs).or_else(|| {
+                        match_reverse_merge(&args[0], specs.strict_dynamic_expect)
+                            .or_else(|| match_permit_call_full(&args[0], specs.strict_dynamic_expect))
+                            .and_then(|(resource, fields, _)| {
+                                specs.find(&resource, &fields, &nested_signature(&args[0])).map(|spec| spec.class_id.clone())
+                            })
+                    });
+                    if let Some(class) = class {
                         calls.push((class, Symbol::from("delete")));
                     }
                     return;
@@ -1072,6 +1083,7 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 {
                     if method.as_str() == "delete" {
                         calls.push((class.clone(), method.clone()));
+                        delete_blocked.push(class.clone());
                     } else if method.as_str() == "[]="
                         && let Some(key_expr) = args.first()
                         && let Some(key) = literal_key(key_expr)
@@ -1092,6 +1104,11 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     for class in blocked {
         if let Some(spec) = specs.specs.iter_mut().find(|spec| spec.class_id == class) {
             spec.lookup_blocked = true;
+        }
+    }
+    for class in delete_blocked {
+        if let Some(spec) = specs.specs.iter_mut().find(|spec| spec.class_id == class) {
+            spec.delete_blocked = true;
         }
     }
     for (class, key, ty) in merged {
@@ -1359,6 +1376,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 wants_merge: false,
                 lookup_methods: Default::default(),
                 lookup_blocked: false,
+                delete_blocked: false,
                 ruby_values: false,
                 preserve_nil_index: false,
                 declaring: Vec::new(),
@@ -1424,6 +1442,7 @@ fn record(
                 wants_merge: false,
                 lookup_methods: Default::default(),
                 lookup_blocked: false,
+                delete_blocked: false,
                 ruby_values: false,
                 preserve_nil_index: false,
                 declaring: vec![controller.clone()],
@@ -1478,6 +1497,7 @@ fn collect_from_expr(
         record(resource, fields, controller, expr.span, Wants::default(), candidates, index, specs);
         if !unsupported.is_empty() {
             specs[index[&key]].lookup_blocked = true;
+            specs[index[&key]].delete_blocked = true;
         }
         // Stop here. The merge form (`permit(...).merge(k: v)`) matched
         // this node with the WIDER field set; recursing would reach the
@@ -2586,9 +2606,15 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         } else {
             methods.push(synth_index_read(spec));
         }
+        let needs_map_lookup = ["key?", "include?", "has_key?"]
+            .iter()
+            .any(|m| spec.lookup_methods.contains(&Symbol::from(*m)));
+        let typed_delete = !spec.delete_blocked
+            && spec.lookup_methods.contains(&Symbol::from("delete"));
         if spec.value_demand()
             && !spec.scalar_lookup()
-            && (!spec.preserve_nil_index || spec.lookup_methods.contains(&Symbol::from("delete")))
+            && !(typed_delete && !needs_map_lookup)
+            && !(spec.preserve_nil_index && (!spec.lookup_methods.contains(&Symbol::from("delete")) || typed_delete))
         {
             use crate::diagnostic::{Diagnostic, DiagnosticKind};
             let kind = DiagnosticKind::LowerResidue {
@@ -2605,6 +2631,13 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
                     spec.class_id.0,
                 ),
             });
+        }
+        if typed_delete && !spec.scalar_lookup() {
+            methods.push(synth_params_delete(spec));
+            if !spec.has_permitted_values() {
+                methods.push(synth_params_key_p(spec, "key?"));
+                methods.push(synth_params_key_p(spec, "include?"));
+            }
         }
         methods.push(synth_to_h(spec));
         // Not on the strict targets: `slice(*keys)` tests a Symbol and a String against one list, which Swift does not compile.
@@ -3786,6 +3819,203 @@ fn synth_index_read(spec: &ParamsSpec) -> MethodDef {
             vec![(key, param_ty)],
             Ty::Untyped,
         )),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    }
+}
+
+/// `def delete(key)` on typed-field `<Resource>Params` (e.g. file-bearing
+/// params that cannot switch to the value-map representation): returns the
+/// field's current value when provided, clears its presence flag and resets
+/// the backing ivar to its initial default, or returns `nil` if absent.
+fn synth_params_delete(spec: &ParamsSpec) -> MethodDef {
+    let owner = &spec.class_id;
+    let key = Symbol::from("key");
+    let k_var = Symbol::from("k");
+    let val_var = Symbol::from("val");
+    let k_read = || expr(ExprNode::Var { id: VarId(1), name: k_var.clone() }, Some(Ty::Str));
+    let mut stmts: Vec<Expr> = vec![expr(
+        ExprNode::Assign {
+            target: LValue::Var { id: VarId(1), name: k_var.clone() },
+            value: expr(
+                ExprNode::Send {
+                    recv: Some(expr(ExprNode::Var { id: VarId(0), name: key.clone() }, Some(Ty::Untyped))),
+                    method: Symbol::from("to_s"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+                Some(Ty::Str),
+            ),
+        },
+        Some(Ty::Str),
+    )];
+    if spec.has_permitted_values() {
+        stmts.push(expr(
+            ExprNode::Send {
+                recv: Some(expr(ExprNode::Ivar { name: Symbol::from("__rh_permitted_values") }, Some(params_hash_ty()))),
+                method: Symbol::from("delete"),
+                args: vec![k_read()],
+                block: None,
+                parenthesized: true,
+            },
+            Some(Ty::Untyped),
+        ));
+    }
+    let arms: Vec<Arm> = spec
+        .fields
+        .iter()
+        .map(|field| {
+            let provided = provided_field(field);
+            let f_ty = field_ty(spec, field);
+            let reset_rhs = if spec.nested_fields.get(field).is_some_and(|n| n.mode == "scalars") {
+                expr(
+                    ExprNode::Array { elements: Vec::new(), style: crate::expr::ArrayStyle::default() },
+                    Some(f_ty.clone()),
+                )
+            } else if spec.file_fields.contains(field)
+                || spec.nested_fields.contains_key(field)
+                || merged_only_ty(spec, field).is_some()
+            {
+                expr(ExprNode::Lit { value: Literal::Nil }, Some(Ty::Nil))
+            } else {
+                expr(ExprNode::Lit { value: Literal::Str { value: String::new() } }, Some(Ty::Str))
+            };
+            let then_branch = expr(
+                ExprNode::Seq {
+                    exprs: vec![
+                        expr(
+                            ExprNode::Assign {
+                                target: LValue::Var { id: VarId(2), name: val_var.clone() },
+                                value: expr(ExprNode::Ivar { name: field.clone() }, Some(f_ty.clone())),
+                            },
+                            Some(f_ty.clone()),
+                        ),
+                        expr(
+                            ExprNode::Assign {
+                                target: LValue::Ivar { name: provided.clone() },
+                                value: expr(ExprNode::Lit { value: Literal::Bool { value: false } }, Some(Ty::Bool)),
+                            },
+                            Some(Ty::Bool),
+                        ),
+                        expr(
+                            ExprNode::Assign {
+                                target: LValue::Ivar { name: field.clone() },
+                                value: reset_rhs,
+                            },
+                            Some(Ty::Nil),
+                        ),
+                        expr(ExprNode::Var { id: VarId(2), name: val_var.clone() }, Some(f_ty)),
+                    ],
+                },
+                Some(Ty::Untyped),
+            );
+            let arm_body = expr(
+                ExprNode::If {
+                    cond: expr(ExprNode::Ivar { name: provided }, Some(Ty::Bool)),
+                    then_branch,
+                    else_branch: expr(ExprNode::Lit { value: Literal::Nil }, Some(Ty::Nil)),
+                },
+                Some(Ty::Untyped),
+            );
+            Arm {
+                pattern: Pattern::Lit { value: Literal::Str { value: field.as_str().into() } },
+                guard: None,
+                body: arm_body,
+            }
+        })
+        .collect();
+    let case_expr = if arms.is_empty() {
+        expr(ExprNode::Lit { value: Literal::Nil }, Some(Ty::Untyped))
+    } else {
+        expr(ExprNode::Case { scrutinee: k_read(), arms }, Some(Ty::Untyped))
+    };
+    stmts.push(case_expr);
+    let body = expr(ExprNode::Seq { exprs: stmts }, Some(Ty::Untyped));
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("delete"),
+        receiver: MethodReceiver::Instance,
+        params: vec![Param::positional(key.clone())],
+        body,
+        signature: Some(crate::lower::typing::fn_sig(vec![(key, Ty::Untyped)], Ty::Untyped)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: true,
+        block_param: None,
+    }
+}
+
+/// `def key?(key)` / `def include?(key)` on typed-field `<Resource>Params`
+/// when `delete` is synthesized without the scalar value map (so passing the
+/// mutated params to `record.update!(attrs)` checks `@<field>_provided`).
+fn synth_params_key_p(spec: &ParamsSpec, method_name: &str) -> MethodDef {
+    let owner = &spec.class_id;
+    let key = Symbol::from("key");
+    let k_var = Symbol::from("k");
+    let k_read = || expr(ExprNode::Var { id: VarId(1), name: k_var.clone() }, Some(Ty::Str));
+    let mut arms: Vec<Arm> = spec
+        .fields
+        .iter()
+        .map(|field| Arm {
+            pattern: Pattern::Lit { value: Literal::Str { value: field.as_str().into() } },
+            guard: None,
+            body: expr(ExprNode::Ivar { name: provided_field(field) }, Some(Ty::Bool)),
+        })
+        .collect();
+    let case_expr = if arms.is_empty() {
+        expr(ExprNode::Lit { value: Literal::Bool { value: false } }, Some(Ty::Bool))
+    } else {
+        arms.push(Arm {
+            pattern: Pattern::Wildcard,
+            guard: None,
+            body: expr(ExprNode::Lit { value: Literal::Bool { value: false } }, Some(Ty::Bool)),
+        });
+        expr(ExprNode::Case { scrutinee: k_read(), arms }, Some(Ty::Bool))
+    };
+    let body = expr(
+        ExprNode::Seq {
+            exprs: vec![
+                expr(
+                    ExprNode::Assign {
+                        target: LValue::Var { id: VarId(1), name: k_var },
+                        value: expr(
+                            ExprNode::Send {
+                                recv: Some(expr(ExprNode::Var { id: VarId(0), name: key.clone() }, Some(Ty::Untyped))),
+                                method: Symbol::from("to_s"),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            },
+                            Some(Ty::Str),
+                        ),
+                    },
+                    Some(Ty::Str),
+                ),
+                case_expr,
+            ],
+        },
+        Some(Ty::Bool),
+    );
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from(method_name),
+        receiver: MethodReceiver::Instance,
+        params: vec![Param::positional(key.clone())],
+        body,
+        signature: Some(crate::lower::typing::fn_sig(vec![(key, Ty::Untyped)], Ty::Bool)),
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),
         kind: AccessorKind::Method,

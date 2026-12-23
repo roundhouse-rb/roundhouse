@@ -170,8 +170,11 @@ module Paperclip
       _queued.each do |style, data|
         to = path(style).to_s
         FileUtils.mkdir_p(File.dirname(to))
-        File.binwrite(to, data)
-        File.chmod(0o666 & ~File.umask, to)
+        # Not in place: a server may read the path while it is written.
+        part = "#{to}.#{Process.pid}.part"
+        File.binwrite(part, data)
+        File.chmod(0o666 & ~File.umask, part)
+        File.rename(part, to)
       end
       @queued = {}
       @dirty = false
@@ -181,7 +184,7 @@ module Paperclip
     # Empty folders above the file go too, up to the first that holds something.
     def flush_deletes
       _deletes.uniq.each do |file|
-        File.delete(file) if File.exist?(file)
+        _remove(file)
         _prune(File.dirname(file))
       end
       @deletes = []
@@ -223,6 +226,14 @@ module Paperclip
         end
       end
       ["file_name", "content_type", "file_size", "fingerprint", "updated_at"].each { |column| _write(column, nil) }
+      nil
+    end
+
+    # Another process may have deleted it first.
+    def _remove(file)
+      File.delete(file) if File.exist?(file)
+      nil
+    rescue Errno::ENOENT
       nil
     end
 

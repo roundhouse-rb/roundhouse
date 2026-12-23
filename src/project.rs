@@ -3816,7 +3816,7 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
     let Some(lock) = app.gem_lock.as_ref() else { return };
     let census = crate::gems::GemCensus::of(lock);
     let carried = crate::gems::native_extension_gem_namespaces(app);
-    let unknown: crate::det::HashSet<&str> = census
+    let mut unknown: crate::det::HashSet<&str> = census
         .unknown()
         .map(|gem| gem.name.as_str())
         .chain(
@@ -3828,6 +3828,20 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
         .filter(|gem| !carried.contains(&crate::gems::namespace_of(gem)))
         .filter(|gem| !app.extension_gems.iter().any(|e| e == *gem))
         .collect();
+    // `rack` is Framework so `auto_source_gems` does not compile it from source,
+    // but Spinel only ships the Rack constants in `spinel_carried_constants()`
+    // (`Rack::Utils`, `Rack::BodyProxy`, `Rack::Request`, `Rack::Response`). Keep
+    // unported `Rack::*` constants (such as `Rack::Builder`) refused on Spinel
+    // unless `rack` itself is compiled from source.
+    if lock.dependencies.iter().any(|d| d == "rack")
+        && !lock.is_source("rack")
+        && !lock.is_in_repo("rack")
+        && !lock.is_from_git("rack")
+        && !app.extension_gems.iter().any(|g| g == "rack")
+        && !carried.contains("Rack")
+    {
+        unknown.insert("rack");
+    }
     if unknown.is_empty() {
         return;
     }
@@ -6483,6 +6497,22 @@ fn ruby_family_runtime_files(
             .map_err(|e| format!("read runtime/spinel/module_delegate.rb: {e}"))?,
     ));
 
+    // The extras façades (Markdowner and the rest of
+    // `facades::EXTRAS_FACADES`): CRuby has the real gems and stdlib and
+    // the vendored source runs as written, so put the verbatim
+    // source-shape emit back over the scaffold base's raising façade.
+    // Not after the gem list below: a façade does not name the gem its original uses.
+    emit::ruby::restore_extras_facades(&mut files, app);
+
+    // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
+    // tests (`require Rails.root.join("db/migrate/...")`) can load and
+    // execute them against `ActiveRecord::Migration` at runtime.
+    // Not after the gem list below either: a migration may be all that names a gem.
+    let migrate_dir = fixture.join("db/migrate");
+    if migrate_dir.is_dir() {
+        walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
+    }
+
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
     // gems, so it ships loudly-raising stubs. On the ruby family the
     // real gems (markly / nokogiri / mail) ARE available — main.rb
@@ -6519,16 +6549,13 @@ fn ruby_family_runtime_files(
     // conditional on the app naming the constant, not on the require
     // graph's shape (which is what kept the blog's JRuby tree booting
     // with no jars).
-    // A demand-gated require (`gems::DEMAND_REQUIRES`) whose constant no
-    // app body names stays out of the list.
+    // A demand-gated require (`gems::DEMAND_REQUIRES`) for a gem the app
+    // neither declares nor names stays out of the list.
     fn expr_names_const(e: &crate::expr::Expr, konst: &str) -> bool {
         if let crate::expr::ExprNode::Const { path } = &*e.node {
-            let root = match path.as_slice() {
-                [first, second, ..] if first.as_str().is_empty() => Some(second.as_str()),
-                [first, ..] => Some(first.as_str()),
-                [] => None,
-            };
-            if root == Some(konst) {
+            let written = path.iter().map(|segment| segment.as_str()).collect::<Vec<_>>().join("::");
+            let rest = written.trim_start_matches("::").strip_prefix(konst);
+            if rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("::")) {
                 return true;
             }
         }
@@ -6542,16 +6569,20 @@ fn ruby_family_runtime_files(
     }
     let undemanded: Vec<&str> = DEMAND_REQUIRES
         .iter()
-        .filter(|(_, konst)| {
+        .filter(|(_, konst, gem)| {
+            // Not every spec the lock resolves: Bundler requires the Gemfile's own gems, and rubyzip is there for selenium.
+            let declared = app.gem_lock.as_ref().is_some_and(|lock| lock.dependencies.iter().any(|name| name == gem));
+            // Not the runtime or the scaffold's own files (`cable.rb`): they name several of these for the apps that use them.
             let in_files = files.iter().any(|(p, c)| {
-                (p.starts_with("app/") || p == "config/initializers.rb")
+                ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir))
+                    && p != "test/test_support_cruby.rb"
                     && p.ends_with(".rb")
-                    && names_constant(c, konst)
+                    && mentions_constant(c, konst)
             });
             let in_boot = app.boot_program.iter().any(|stmt| expr_names_const(stmt, konst));
-            !in_files && !in_boot
+            !declared && !in_files && !in_boot
         })
-        .map(|(require, _)| *require)
+        .map(|(require, _, _)| *require)
         .collect();
     let gem_facades = match flavor {
         RubyFlavor::CRuby => format!(
@@ -6569,7 +6600,7 @@ fn ruby_family_runtime_files(
              require_relative \"module_delegate\"\n\
              require_relative \"open_telemetry_facade\"\n\
              {}{}",
-            gem_require_block(&undemanded, &lock_gated_requires(app)),
+            gem_require_block(&[], &undemanded, &lock_gated_requires(app)),
             WEB_PUSH_STUB_REOPEN
         ),
         RubyFlavor::JRuby => {
@@ -6594,7 +6625,7 @@ fn ruby_family_runtime_files(
                  require_relative \"open_telemetry_facade\"\n\
                  {}{}",
                 markly_require,
-                gem_require_block(&[&["markly"][..], &undemanded].concat(), &lock_gated_requires(app)),
+                gem_require_block(&["markly"], &undemanded, &lock_gated_requires(app)),
                 WEB_PUSH_STUB_REOPEN
             )
         }
@@ -6608,12 +6639,6 @@ fn ruby_family_runtime_files(
         push_jruby_markly_shim(&mut files)?;
     }
 
-    // Same reasoning for the extras façades (Markdowner and the rest of
-    // `facades::EXTRAS_FACADES`): CRuby has the real gems and stdlib and
-    // the vendored source runs as written, so put the verbatim
-    // source-shape emit back over the scaffold base's raising façade.
-    emit::ruby::restore_extras_facades(&mut files, app);
-
     crate::runtime_files::walk_into("runtime/spinel/scaffold/ruby_overlay",
         "",
         &mut files,
@@ -6625,13 +6650,6 @@ fn ruby_family_runtime_files(
     // and Railties, which the standalone Ruby/JRuby tree does not load). Ship
     // Roundhouse's pure-Ruby `runtime/gems/rails_pulse` package instead.
     apply_ruby_gem_package(&mut files, app, "rails_pulse")?;
-    // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
-    // tests (`require Rails.root.join("db/migrate/...")`) can load and
-    // execute them against `ActiveRecord::Migration` at runtime.
-    let migrate_dir = fixture.join("db/migrate");
-    if migrate_dir.is_dir() {
-        walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
-    }
     // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
     // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
     // keeps the façade and broadcasts stay in each process there.
@@ -9843,7 +9861,12 @@ fn apply_boot_program(files: &mut Vec<(String, String)>, app: &App, target: Requ
             files.retain(|(p, _)| p != "config/initializers.rb");
             for (path, content) in files.iter_mut() {
                 if path == "boot.rb" {
-                    *content = content.replace("\nrequire_relative \"config/initializers\"\n", "");
+                    *content = content
+                        .replace(
+                            "\nRails::Application.with_initializer_key_generator_digest { require_relative \"config/initializers\" }\n",
+                            "",
+                        )
+                        .replace("\nrequire_relative \"config/initializers\"\n", "");
                 }
             }
         }
@@ -9860,9 +9883,14 @@ fn apply_boot_program(files: &mut Vec<(String, String)>, app: &App, target: Requ
     }
     files.retain(|(p, _)| p != "config/initializers.rb");
     files.push(("config/initializers.rb".to_string(), src));
+    let boot_line = if ruby_family {
+        "\nRails::Application.with_initializer_key_generator_digest { require_relative \"config/initializers\" }\n"
+    } else {
+        "\nrequire_relative \"config/initializers\"\n"
+    };
     for (path, content) in files.iter_mut() {
         if path == "boot.rb" && !content.contains("require_relative \"config/initializers\"") {
-            content.push_str("\nrequire_relative \"config/initializers\"\n");
+            content.push_str(boot_line);
         }
     }
 }
@@ -14379,10 +14407,12 @@ fn spinel_sql_functions_file(app: &App) -> Option<String> {
 /// `lock_gated` appends a project's extension requires
 /// ([`lock_gated_requires`]) after the compiler's own list, in extension
 /// order, skipping one the list already has.
-fn gem_require_block(exclude: &[&str], lock_gated: &[&crate::extensions::LockGatedRequire]) -> String {
-    let mut requires: Vec<&str> = GEM_REQUIRES.iter().copied().filter(|g| !exclude.contains(g)).collect();
+fn gem_require_block(replaced: &[&str], undemanded: &[&str], lock_gated: &[&crate::extensions::LockGatedRequire]) -> String {
+    let mut requires: Vec<&str> =
+        GEM_REQUIRES.iter().copied().filter(|g| !replaced.contains(g) && !undemanded.contains(g)).collect();
     for row in lock_gated {
-        if !exclude.contains(&row.gem.as_str()) && !requires.contains(&row.require.as_str()) {
+        // Not held to `undemanded`: an extension that names the gem is its demand.
+        if !replaced.contains(&row.gem.as_str()) && !requires.contains(&row.require.as_str()) {
             requires.push(&row.require);
         }
     }
@@ -15713,6 +15743,16 @@ fn defined_guard_covers(src: &str, konst: &str) -> Option<Vec<(usize, usize)>> {
     let mut covers = Covers { konst, depth: 0, ranges: Vec::new() };
     covers.visit(&parsed.node());
     Some(covers.ranges)
+}
+
+/// Is `konst` a whole word on a line of `src` that is not a comment? Not `names_constant`: that misses some uses so as
+/// not to count a definition, and a gem left out for one is a NameError, where one loaded for nothing costs its load.
+fn mentions_constant(src: &str, konst: &str) -> bool {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    src.contains(konst)
+        && src.lines().filter(|line| !line.trim_start().starts_with('#')).any(|line| {
+            line.match_indices(konst).any(|(at, _)| !word(line[..at].chars().next_back()) && !word(line[at + konst.len()..].chars().next()))
+        })
 }
 
 fn names_constant(src: &str, konst: &str) -> bool {

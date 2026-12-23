@@ -1105,7 +1105,13 @@ fn framework_loop_stops_a_slow_suite_and_compiles_at_its_opt_level() {
     executable(&stubs.join("slow"), "#!/bin/sh\nsleep 60\n".to_string());
     executable(&stubs.join("quick"), "#!/bin/sh\necho quick-output\nspinel app.rb -o app\n".to_string());
 
-    for (opt, expected) in [(Some("0"), "-O0 app.rb -o app\n"), (Some("2"), "-O2 app.rb -o app\n"), (None, "app.rb -o app\n")] {
+    for (opt, cc, expected) in [
+        (Some("0"), None, "-O0 --cc=clang app.rb -o app\n"),
+        (Some("2"), None, "-O2 --cc=clang app.rb -o app\n"),
+        (Some("0"), Some(""), "-O0 app.rb -o app\n"),
+        (Some("0"), Some("gcc-15"), "-O0 --cc=gcc-15 app.rb -o app\n"),
+        (None, None, "app.rb -o app\n"),
+    ] {
         let log = root.join("run.log");
         fs::write(&log, "").unwrap();
         let timings = root.join("timings.jsonl");
@@ -1120,7 +1126,11 @@ fn framework_loop_stops_a_slow_suite_and_compiles_at_its_opt_level() {
             .env("CI_SPINEL_TIMINGS_OUT", &timings)
             .env("CI_SPINEL_FRAMEWORK_BUDGET", "3")
             .env("CI_SPINEL_OPT", opt.unwrap_or(""))
+            .env_remove("CI_SPINEL_CC")
             .env("PATH", format!("{}:{}", root.display(), std::env::var("PATH").unwrap()));
+        if let Some(cc) = cc {
+            command.env("CI_SPINEL_CC", cc);
+        }
         let start = std::time::Instant::now();
         let result = command.output().unwrap();
         assert!(start.elapsed().as_secs() < 30, "the budget did not stop the suite: {result:?}");

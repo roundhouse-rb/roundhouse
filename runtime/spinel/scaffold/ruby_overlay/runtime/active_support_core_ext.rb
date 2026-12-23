@@ -341,6 +341,34 @@ class String
   alias_method :starts_with?, :start_with? unless method_defined?(:starts_with?)
   alias_method :ends_with?, :end_with? unless method_defined?(:ends_with?)
 
+  unless method_defined?(:first)
+    def first(limit = 1)
+      if limit == 0
+        ""
+      elsif limit >= length
+        dup
+      elsif limit > 0
+        self[0, limit]
+      else
+        raise ArgumentError, "negative limit"
+      end
+    end
+  end
+
+  unless method_defined?(:last)
+    def last(limit = 1)
+      if limit == 0
+        ""
+      elsif limit >= length
+        dup
+      elsif limit > 0
+        self[-limit, limit]
+      else
+        raise ArgumentError, "negative limit"
+      end
+    end
+  end
+
   # AS specializes String#blank? to treat whitespace-only as blank.
   def blank?
     empty? || match?(/\A[[:space:]]*\z/)
@@ -434,6 +462,17 @@ class String
     end
   end
 
+  # AS `String#first(limit = 1)` / `String#last(limit = 1)` (core_ext/string/access.rb)
+  # so Ruby-family targets can leave `.first` / `.last` as native dispatch without
+  # mis-rewriting dynamic/JSON Array values whose inferred type fell back to String.
+  def first(limit = 1)
+    ActiveSupport.string_first(self, limit)
+  end
+
+  def last(limit = 1)
+    ActiveSupport.string_last(self, limit)
+  end
+
   # AS `upcase_first` / `downcase_first` for receivers inference could not
   # prove a String; typed String calls lower directly to `ActiveSupport.upcase_first`.
   def upcase_first
@@ -469,6 +508,7 @@ class String
     base = ascii_only? ? self : gsub(TRANSLITERATE_RE, TRANSLITERATE_MAP)
     base = base.downcase unless preserve_case
     pattern = preserve_case ? /[^a-zA-Z0-9\-_]+/ : /[^a-z0-9\-_]+/
+    return base.gsub(pattern, "") if separator.nil? || separator.empty?
     if separator == "-"
       return base
         .gsub(pattern, "-")
@@ -481,6 +521,18 @@ class String
       .gsub(/#{sep_re}{2,}/, separator)
       .gsub(/\A#{sep_re}|#{sep_re}\z/, "")
   end
+end
+
+module ActiveSupport
+  # Delegate compiler-lowered `ActiveSupport.parameterize(str)` to CRuby's
+  # transliterating `String#parameterize` so accented Latin characters
+  # ("Cópia" -> "copia") match Rails' `ActiveSupport::Inflector.parameterize`.
+  def self.parameterize(str, separator: "-", preserve_case: false)
+    str.to_s.parameterize(separator: separator, preserve_case: preserve_case)
+  end
+end
+
+class String
 
   # ActiveSupport's `String#first`, `last`, `from`, `to` (core_ext/string/access.rb).
   unless method_defined?(:first)
@@ -1108,6 +1160,20 @@ unless ERB::Util.respond_to?(:json_escape)
     def self.json_escape(s)
       ActiveSupport.json_escape(s.to_s)
     end
+  end
+end
+
+# On CRuby, `caller_locations` carries absolute paths rooted at `Dir.pwd`;
+# returning `Dir.pwd` from `Rails.root` (instead of shared `"."`) matches
+# Rails' `Pathname` so `location.path.start_with?(Rails.root.join("app").to_s)`
+# matches app callsites accurately while keeping `Rails.root.join(...)` valid.
+module Rails
+  def self.root
+    AppPath.new(Dir.pwd)
+  end
+
+  def self.public_path
+    AppPath.new(File.join(Dir.pwd, "public"))
   end
 end
 
@@ -2036,18 +2102,22 @@ if defined?(ActiveSupport::Notifications)
         end
       end
 
-      def self.sql(statement)
+      def self.sql(statement, spent = 0.0)
         return nil unless @process_listening || @sql_listening || listening?("sql.active_record")
         return nil if Thread.current[:active_support_publishing_sql] == true
+        elapsed = spent.to_f
+        elapsed = 0.0 if elapsed < 0.0
         stack = Thread.current[:active_support_process_stack]
         frame = stack && !stack.empty? ? stack.last : nil
-        frame[:queries] += 1 if frame
+        if frame
+          frame[:queries] += 1
+          frame[:db_ms] += elapsed * 1000.0
+        end
         if @sql_listening || listening?("sql.active_record")
           Thread.current[:active_support_publishing_sql] = true
           begin
-            start = monotonic_now
             finish = monotonic_now
-            frame[:db_ms] += (finish - start) * 1000.0 if frame
+            start = finish - elapsed
             payload = LazySqlPayload.new(statement)
             payload[:sql] = statement
             payload[:name] = "SQL"
@@ -2262,8 +2332,43 @@ if defined?(ActionText::Content)
         end
         out
       end
+
+      # Preserve document order AND duplicate blob citations in `attachable_ids`
+      # on CRuby (the shared runtime dedupes IDs for strict-target `.uniq`),
+      # matching Rails' `ActionText::Content#attachables`.
+      def attachable_ids(model_name)
+        out = []
+        attachments.each do |att|
+          sgid = att.attributes.fetch("sgid", "")
+          if sgid != "" && ActionText::SignedGlobalId.model_of(sgid) == model_name
+            id = ActionText::SignedGlobalId.id_of(sgid)
+            out << id if id != 0
+          end
+        end
+        out
+      end
     end
   end
+end
+
+# CRuby `Rails::Application` Proc parameter filters (e.g.
+# `config.filter_parameters += [->(_key, value) { ... }]`): appended to
+# `config_filter_parameters` via a prepended module so generated subclasses'
+# `def config_filter_parameters` still supply literal filters first.
+if defined?(Rails::Application)
+  module RoundhouseCrubyFilterParameterProcs
+    def add_cruby_filter_parameter_proc(filter_proc)
+      (@__rh_cruby_filter_parameter_procs ||= []) << filter_proc
+      self
+    end
+
+    def config_filter_parameters
+      base = super
+      extras = @__rh_cruby_filter_parameter_procs
+      extras && !extras.empty? ? (base + extras) : base
+    end
+  end
+  Rails::Application.prepend(RoundhouseCrubyFilterParameterProcs)
 end
 
 module ActiveSupport

@@ -379,58 +379,22 @@ module ActiveRecord
     # Quote-aware named-bind substitution for both Symbol and String keys,
     # skipping single- and double-quoted SQL literals (with doubled-quote
     # escapes) and `::` casts so `:name` inside SQL strings is never rewritten.
+    NAMED_BIND_SCAN = /'(?:''|[^'])*'|"(?:""|[^"])*"|::+|:([a-zA-Z_][a-zA-Z0-9_]*)/.freeze
+
     def substitute_named_binds(sql, binds)
-      out = +""
-      i = 0
-      n = sql.length
-      while i < n
-        ch = sql[i]
-        if ch == "'" || ch == "\""
-          quote = ch
-          out << ch
-          i += 1
-          while i < n
-            c = sql[i]
-            out << c
-            i += 1
-            if c == quote
-              if i < n && sql[i] == quote
-                out << sql[i]
-                i += 1
-              else
-                break
-              end
-            end
-          end
-        elsif ch == ":"
-          if i + 1 < n && sql[i + 1] == ":"
-            out << "::"
-            i += 2
-          elsif (i == 0 || sql[i - 1] != ":") && i + 1 < n && named_bind_start?(sql[i + 1])
-            j = i + 1
-            j += 1 while j < n && named_bind_char?(sql[j])
-            name = sql[i + 1, j - i - 1]
-            key_sym = name.to_sym
-            if binds.key?(key_sym)
-              out << ActiveRecord::Base._escape_sql_bind(binds[key_sym])
-              i = j
-            elsif binds.key?(name)
-              out << ActiveRecord::Base._escape_sql_bind(binds[name])
-              i = j
-            else
-              out << ch
-              i += 1
-            end
-          else
-            out << ch
-            i += 1
-          end
+      return sql unless sql.include?(":")
+      sql.gsub(NAMED_BIND_SCAN) do |match|
+        name = Regexp.last_match(1)
+        if name.nil?
+          match
+        elsif binds.key?(key_sym = name.to_sym)
+          ActiveRecord::Base._escape_sql_bind(binds[key_sym])
+        elsif binds.key?(name)
+          ActiveRecord::Base._escape_sql_bind(binds[name])
         else
-          out << ch
-          i += 1
+          match
         end
       end
-      out
     end
 
     alias_method :rh_shared_find_by, :find_by
@@ -975,6 +939,9 @@ module ActiveRecord
 
     # Collection-proxy builders/creators with optional args, block, and `<<`.
     def build(conditions = {}, &block)
+      if conditions.is_a?(Array)
+        return conditions.map { |c| build(c, &block) }
+      end
       attrs = scope_attributes.merge(conditions || {})
       if @__assoc_owner && @__assoc_name
         hold_method = :"__hold_#{@__assoc_name}"
@@ -983,16 +950,25 @@ module ActiveRecord
           raise NotImplementedError,
             "build through a detached association on unsaved #{@__assoc_owner.class}##{@__assoc_name} requires association holding"
         end
-        if !owner_unsaved && @__assoc_fk && !attrs.key?(@__assoc_fk) && @__assoc_owner.respond_to?(:_primary_key_value)
+        if !owner_unsaved && @__assoc_fk && @__assoc_owner.respond_to?(:_primary_key_value)
+          attrs.delete(@__assoc_fk.to_s)
           attrs[@__assoc_fk] = @__assoc_owner._primary_key_value
         end
-        if @__assoc_type_col && !attrs.key?(@__assoc_type_col)
+        if @__assoc_type_col
+          attrs.delete(@__assoc_type_col.to_s)
           attrs[@__assoc_type_col] = @__assoc_type_val
         end
         rec = @model.new(attrs)
+        if @inverse_owner && @inverse_name && @inverse_owner.respond_to?(:_set_inverse_from_queries)
+          @inverse_owner._set_inverse_from_queries(@inverse_name, [rec])
+        elsif @__assoc_owner.respond_to?(:_set_inverse_from_queries)
+          @__assoc_owner._set_inverse_from_queries(@__assoc_name, [rec])
+        end
         yield rec if block
         if @__assoc_owner.respond_to?(hold_method)
           @__assoc_owner.public_send(hold_method, rec)
+        elsif @__assoc_owner.respond_to?(:_seat_inverse_has_many)
+          @__assoc_owner._seat_inverse_has_many(@__assoc_name, rec)
         end
         if @records && !@records.any? { |r| r.equal?(rec) }
           @records = @records + [rec]
@@ -1005,24 +981,60 @@ module ActiveRecord
     end
     alias_method :new, :build
 
-    def create(conditions = {}, &block)
+    def _create_through_assoc(conditions, bang, &block)
+      if conditions.is_a?(Array)
+        return conditions.map { |c| _create_through_assoc(c, bang, &block) }
+      end
+      if @__assoc_owner && @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
+        raise ActiveRecord::RecordNotSaved, "You cannot call create unless the parent is saved"
+      end
       rec = build(conditions, &block)
+      saved = false
+      rec.instance_variable_set(:@__rh_creating_through_assoc, [@__assoc_owner, @__assoc_name]) if @__assoc_owner && @__assoc_name
       begin
-        rec.save
+        saved = bang ? (rec.save!; true) : !!rec.save
       ensure
-        unload_records
+        rec.remove_instance_variable(:@__rh_creating_through_assoc) if rec.instance_variable_defined?(:@__rh_creating_through_assoc)
+        if saved && @__assoc_owner && @__assoc_name
+          loaded_iv = :"@#{@__assoc_name}_loaded"
+          cache_iv = :"@#{@__assoc_name}_cache"
+          if @__assoc_owner.instance_variable_defined?(loaded_iv) && @__assoc_owner.instance_variable_get(loaded_iv)
+            cache = @__assoc_owner.instance_variable_defined?(cache_iv) ? @__assoc_owner.instance_variable_get(cache_iv) : nil
+            if cache.is_a?(ActiveRecord::Associations::CollectionProxy)
+              Array.instance_method(:push).bind_call(cache, rec) unless cache.any? { |r| r.equal?(rec) }
+            elsif cache.is_a?(Array)
+              unless cache.any? { |r| r.equal?(rec) }
+                if cache.frozen?
+                  @__assoc_owner.instance_variable_set(cache_iv, cache + [rec])
+                else
+                  cache << rec
+                end
+              end
+            end
+          end
+        elsif !saved && bang
+          if @__assoc_owner && @__assoc_name
+            held_iv = :"@__held_#{@__assoc_name}"
+            if @__assoc_owner.instance_variable_defined?(held_iv)
+              held = @__assoc_owner.instance_variable_get(held_iv)
+              held.reject! { |r| r.equal?(rec) } if held.is_a?(Array) && !held.frozen?
+            end
+          end
+          @records = @records.reject { |r| r.equal?(rec) } if @records.is_a?(Array)
+        elsif !(@__assoc_owner && @__assoc_name)
+          unload_records
+        end
       end
       rec
     end
+    private :_create_through_assoc
+
+    def create(conditions = {}, &block)
+      _create_through_assoc(conditions, false, &block)
+    end
 
     def create!(conditions = {}, &block)
-      rec = build(conditions, &block)
-      begin
-        rec.save!
-      ensure
-        unload_records
-      end
-      rec
+      _create_through_assoc(conditions, true, &block)
     end
 
     def <<(*records)
@@ -1433,21 +1445,69 @@ module ActiveRecord
             unloaded_persisted = group.reject { |r| r.public_send(loaded_m) || r._primary_key_value.nil? }
             sample_rel = unloaded_persisted.empty? ? nil : assoc_relation.call(unloaded_persisted[0].public_send(name))
             if sample_rel.is_a?(ActiveRecord::Relation)
-              group.each do |r|
-                if r.public_send(loaded_m)
-                  if refl.macro == :has_many && r.respond_to?(target_m)
-                    out.concat(r.public_send(target_m))
-                  elsif refl.macro == :has_one
-                    held = r.public_send(name)
-                    out << held unless held.nil?
+              fk = refl.foreign_key.to_sym
+              fk_str = fk.to_s
+              where_cols = sample_rel.instance_variable_get(:@where_cols)
+              sel_includes_fk = lambda do |rel_sel|
+                rel_sel.nil? || rel_sel.include?("*") || rel_sel.match?(/\b#{Regexp.escape(fk_str)}\b/)
+              end
+              can_batch = refl.macro == :has_many &&
+                refl.options[:through].nil? &&
+                refl.options[:as].nil? &&
+                refl.options[:primary_key].nil? &&
+                !sample_rel.instance_variable_get(:@opaque_wheres) &&
+                sample_rel.instance_variable_get(:@limit).nil? &&
+                sample_rel.instance_variable_get(:@offset).nil? &&
+                sample_rel.instance_variable_get(:@groups).empty? &&
+                sample_rel.instance_variable_get(:@havings).empty? &&
+                scope.instance_variable_get(:@limit).nil? &&
+                scope.instance_variable_get(:@offset).nil? &&
+                scope.instance_variable_get(:@groups).empty? &&
+                scope.instance_variable_get(:@havings).empty? &&
+                sel_includes_fk.call(sample_rel.instance_variable_get(:@select_sql)) &&
+                sel_includes_fk.call(scope.instance_variable_get(:@select_sql)) &&
+                where_cols.is_a?(Array) &&
+                where_cols.count { |cols| cols.length == 1 && cols[0] == fk_str } == 1 &&
+                where_cols.none? { |cols| cols.length > 1 && cols.include?(fk_str) }
+
+              if can_batch
+                ids = unloaded_persisted.map(&:_primary_key_value).uniq
+                batched_rel = sample_rel.unscope(where: fk)
+                batched_rel.instance_variable_set(:@inverse_owner, nil)
+                batched_rel.instance_variable_set(:@inverse_name, nil)
+                fetched = ids.any? ? batched_rel.where(fk => ids).merge(scope).to_a : []
+                grouped = {}
+                fetched.each do |rec|
+                  k = rec.respond_to?(fk) ? rec.public_send(fk) : rec[fk]
+                  (grouped[k] ||= []) << rec
+                end
+                out.concat(fetched)
+                group.each do |r|
+                  if r.public_send(loaded_m)
+                    out.concat(r.public_send(target_m)) if r.respond_to?(target_m)
+                  elsif r._primary_key_value.nil?
+                    r.public_send(setter_m, [])
+                  else
+                    r.public_send(setter_m, grouped[r._primary_key_value] || [])
                   end
-                elsif r._primary_key_value.nil?
-                  r.public_send(setter_m, refl.macro == :has_many ? [] : nil)
-                else
-                  rel = r.equal?(unloaded_persisted[0]) ? sample_rel : assoc_relation.call(r.public_send(name))
-                  rows = rel.is_a?(ActiveRecord::Relation) ? rel.merge(scope).to_a : []
-                  r.public_send(setter_m, refl.macro == :has_many ? rows : rows.first)
-                  out.concat(rows)
+                end
+              else
+                group.each do |r|
+                  if r.public_send(loaded_m)
+                    if refl.macro == :has_many && r.respond_to?(target_m)
+                      out.concat(r.public_send(target_m))
+                    elsif refl.macro == :has_one
+                      held = r.public_send(name)
+                      out << held unless held.nil?
+                    end
+                  elsif r._primary_key_value.nil?
+                    r.public_send(setter_m, refl.macro == :has_many ? [] : nil)
+                  else
+                    rel = r.equal?(unloaded_persisted[0]) ? sample_rel : assoc_relation.call(r.public_send(name))
+                    rows = rel.is_a?(ActiveRecord::Relation) ? rel.merge(scope).to_a : []
+                    r.public_send(setter_m, refl.macro == :has_many ? rows : rows.first)
+                    out.concat(rows)
+                  end
                 end
               end
             else
@@ -1614,24 +1674,26 @@ module ActiveRecord
       alias_method :new, :build
 
       def create(conditions = {}, &block)
-        begin
-          rec = _relation.create(conditions, &block)
-        ensure
-          _reset_owner_cache!
-        end
-        if rec.respond_to?(:persisted?) && rec.persisted? && !any? { |r| r.equal?(rec) }
+        rec = _relation.create(conditions, &block)
+        if rec.is_a?(Array)
+          rec.each do |r|
+            Array.instance_method(:push).bind_call(self, r) if r.respond_to?(:persisted?) && r.persisted? && !any? { |x| x.equal?(r) }
+          end
+        elsif rec.respond_to?(:persisted?) && rec.persisted? && !any? { |r| r.equal?(rec) }
           Array.instance_method(:push).bind_call(self, rec)
         end
         rec
       end
 
       def create!(conditions = {}, &block)
-        begin
-          rec = _relation.create!(conditions, &block)
-        ensure
-          _reset_owner_cache!
+        rec = _relation.create!(conditions, &block)
+        if rec.is_a?(Array)
+          rec.each do |r|
+            Array.instance_method(:push).bind_call(self, r) unless any? { |x| x.equal?(r) }
+          end
+        else
+          Array.instance_method(:push).bind_call(self, rec) unless any? { |r| r.equal?(rec) }
         end
-        Array.instance_method(:push).bind_call(self, rec) unless any? { |r| r.equal?(rec) }
         rec
       end
 
@@ -1852,6 +1914,13 @@ module ActiveRecord
       end
     end
 
+    alias_method :__rh_shared_transaction_open?, :transaction_open? if method_defined?(:transaction_open?)
+
+    def transaction_open?
+      return Db.transaction_open? if @__rh_in_ddl_alter
+      respond_to?(:__rh_shared_transaction_open?, true) ? __rh_shared_transaction_open? : Db.transaction_open?
+    end
+
     def alter_table(_table_name, *_args, **_options)
       yield if block_given?
       nil
@@ -1879,7 +1948,13 @@ module ActiveRecord
         sql << " REFERENCES #{quote_table_name(to_table)} (#{quote_column_name(pk)})"
         sql << " ON DELETE #{on_delete}" if on_delete
         sql << " ON UPDATE #{on_update}" if on_update
-        alter_table(table) {}
+        prev_ddl = @__rh_in_ddl_alter
+        @__rh_in_ddl_alter = true
+        begin
+          alter_table(table) {}
+        ensure
+          @__rh_in_ddl_alter = prev_ddl
+        end
       end
       # Not with foreign keys on: SQLite refuses a REFERENCES column with a default on a table that holds rows.
       fk_off = foreign_key && !default.equal?(NO_DEFAULT) && !default.nil? && select_value("PRAGMA foreign_keys").to_i == 1
@@ -1902,6 +1977,7 @@ module ActiveRecord
       end
       nil
     end
+    alias_method :add_belongs_to, :add_reference
 
     private
 
@@ -1985,6 +2061,14 @@ module ActiveRecord
       if @__assoc_root && @__assoc_owner && @__assoc_name &&
          @limit.nil? && @offset.nil? &&
          !(@__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?)
+        held_iv = :"@__held_#{@__assoc_name}"
+        if @__assoc_owner.instance_variable_defined?(held_iv)
+          held = @__assoc_owner.instance_variable_get(held_iv)
+          if held.is_a?(Array) && !held.empty? && @__assoc_owner.respond_to?(:_merge_target)
+            rows = @__assoc_owner._merge_target(rows, held)
+            @records = rows
+          end
+        end
         preload_m = :"_preload_#{@__assoc_name}"
         if @__assoc_owner.respond_to?(preload_m)
           saved = if @__assoc_owner.instance_variable_defined?(:@__rh_assoc_relations)
@@ -2007,6 +2091,61 @@ module ActiveRecord
         end
       end
       rows
+    end
+
+    def _cached_counter_count
+      return nil unless @__assoc_root && @records.nil? && @__assoc_owner && @__assoc_name &&
+                        @__assoc_fk && @joins.empty? && @wheres.length <= 1 &&
+                        @group.nil? && !@distinct && @limit.nil? && @offset.nil?
+      return nil if @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
+      return nil unless @model.respond_to?(:_association_counter_caches) &&
+                        @model.respond_to?(:_association_foreign_keys) &&
+                        @model.respond_to?(:_association_class_names)
+      fks = @model._association_foreign_keys
+      ccs = @model._association_counter_caches
+      classes = @model._association_class_names
+      fk_str = @__assoc_fk.to_s
+      owner_cls = @__assoc_owner.class
+      col = nil
+      i = 0
+      while i < fks.length
+        cc = ccs[i]
+        if fks[i] == fk_str && cc && !cc.empty?
+          cls_name = classes[i]
+          if cls_name.nil? || cls_name.empty? || owner_cls.name == cls_name ||
+             (owner_cls.respond_to?(:base_class) && owner_cls.base_class.name == cls_name)
+            col = cc.to_sym
+            break
+          end
+        end
+        i += 1
+      end
+      return nil unless col && @__assoc_owner.respond_to?(col)
+      base = @__assoc_owner.public_send(col).to_i
+      unsaved_m = :"__held_#{@__assoc_name}_unsaved"
+      unsaved = @__assoc_owner.respond_to?(unsaved_m) ? @__assoc_owner.public_send(unsaved_m).size : 0
+      base + unsaved
+    end
+    private :_cached_counter_count
+
+    def size
+      c = _cached_counter_count
+      return c unless c.nil?
+      super
+    end
+
+    def empty?
+      c = _cached_counter_count
+      return c == 0 unless c.nil?
+      super
+    end
+
+    def any?(*args, &block)
+      if args.empty? && block.nil?
+        c = _cached_counter_count
+        return c > 0 unless c.nil?
+      end
+      super
     end
 
     def unload_records
@@ -2061,9 +2200,63 @@ module ActiveRecord
   Relation.prepend(RelationFirstNLoaded)
 
   module AutoCachedAssocInvalidation
+    def _seat_inverse_has_many(assoc_name, child)
+      return nil if child.nil?
+      loaded_iv = :"@#{assoc_name}_loaded"
+      return nil if instance_variable_defined?(loaded_iv) && instance_variable_get(loaded_iv)
+      held_iv = :"@__held_#{assoc_name}"
+      held = instance_variable_defined?(held_iv) ? instance_variable_get(held_iv) : nil
+      if held.nil?
+        held = []
+        instance_variable_set(held_iv, held)
+      end
+      unless held.any? { |c| c.equal?(child) || (!c.new_record? && !child.new_record? && c.id == child.id) }
+        held << child
+      end
+      nil
+    end
+
+    def _adjust_loaded_parent_counter_caches(delta)
+      klass = self.class
+      return unless klass.respond_to?(:_association_counter_caches) &&
+                    klass.respond_to?(:_association_names) &&
+                    klass.respond_to?(:_association_foreign_keys)
+      ccs = klass._association_counter_caches
+      names = klass._association_names
+      fks = klass._association_foreign_keys
+      i = 0
+      while i < ccs.length
+        cc = ccs[i]
+        if cc && !cc.empty?
+          cache_iv = :"@#{names[i]}_cache"
+          if instance_variable_defined?(cache_iv)
+            owner = instance_variable_get(cache_iv)
+            fk_iv = :"@#{fks[i]}"
+            fk_val = instance_variable_defined?(fk_iv) ? instance_variable_get(fk_iv) : nil
+            if owner.is_a?(ActiveRecord::Base) && fk_val && owner.respond_to?(:_primary_key_value) && owner._primary_key_value == fk_val
+              cc_iv = :"@#{cc}"
+              if owner.instance_variable_defined?(cc_iv)
+                cur = owner.instance_variable_get(cc_iv).to_i
+                updated = [cur + delta, 0].max
+                owner.instance_variable_set(cc_iv, updated)
+                if owner.instance_variable_defined?(:@__last_saved_attributes) &&
+                   !owner.instance_variable_get(:@__last_saved_attributes).nil?
+                  owner.clear_attribute_change(cc.to_s)
+                end
+              end
+            end
+          end
+        end
+        i += 1
+      end
+    end
+    private :_adjust_loaded_parent_counter_caches
+
     def __track_saved_changes(was_new)
       res = super
       if was_new
+        _adjust_loaded_parent_counter_caches(1)
+        creating = instance_variable_defined?(:@__rh_creating_through_assoc) ? instance_variable_get(:@__rh_creating_through_assoc) : nil
         instance_variables.each do |iv|
           next unless iv.to_s.end_with?("_cache")
           owner = instance_variable_get(iv)
@@ -2073,6 +2266,12 @@ module ActiveRecord
           next unless auto.is_a?(Hash) && !auto.empty?
           auto.each do |assoc_name, target_klass|
             if is_a?(target_klass)
+              next if creating && creating[0].equal?(owner) && creating[1] == assoc_name
+              cache_iv = :"@#{assoc_name}_cache"
+              if owner.instance_variable_defined?(cache_iv)
+                loaded = owner.instance_variable_get(cache_iv)
+                next if loaded.is_a?(Array) && loaded.any? { |r| r.equal?(self) }
+              end
               owner.instance_variable_set(:"@#{assoc_name}_loaded", false)
             end
           end
@@ -2080,6 +2279,33 @@ module ActiveRecord
       end
       res
     end
+
+    def destroy
+      was_persisted = persisted?
+      res = super
+      _adjust_loaded_parent_counter_caches(-1) if was_persisted && destroyed?
+      res
+    end
   end
   Base.prepend(AutoCachedAssocInvalidation)
+
+  class Relation
+    def create_with(value)
+      rel = spawn
+      if value.nil?
+        rel.instance_variable_set(:@scope_attributes, {})
+      elsif value.is_a?(Hash)
+        merged = rel.scope_attributes.dup
+        value.each { |k, v| merged[k.to_sym] = v }
+        rel.instance_variable_set(:@scope_attributes, merged)
+      end
+      rel
+    end
+  end
+
+  class Base
+    def self.create_with(value)
+      all.create_with(value)
+    end
+  end
 end

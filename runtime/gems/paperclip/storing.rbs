@@ -41,6 +41,7 @@ module Paperclip
     def save: () -> bool
     def flush_deletes: () -> void
     def queue_deletes: () -> void
+    def _remove: (String file) -> void
     def _prune: (String folder) -> void
     def failures: () -> Array[String]
     def _queued: () -> Hash[String, String]

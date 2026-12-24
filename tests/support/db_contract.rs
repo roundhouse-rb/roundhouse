@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 pub mod pg_test_url;
 
 /// Checks in contract_cases.rb; every lane runs all of them.
-pub const CONTRACT_CHECKS: usize = 136;
+pub const CONTRACT_CHECKS: usize = 140;
 /// Checks in postgres_cases.rb; every PostgreSQL lane runs all of them.
 pub const POSTGRES_CHECKS: usize = 45;
 
@@ -129,7 +129,7 @@ pub const LANES: &[Lane] = &[
         ],
         include_env: Some(("SPINEL_PG_DIR", "a spinel-pg checkout")),
         lane_file: Some("tests/db_contract/db_pg_lane.rb"),
-        lane_checks: 120,
+        lane_checks: 124,
     },
     Lane {
         name: "db_pg_cruby",
@@ -146,7 +146,7 @@ pub const LANES: &[Lane] = &[
         rbs: &[],
         include_env: None,
         lane_file: Some("tests/db_contract/db_pg_lane.rb"),
-        lane_checks: 120,
+        lane_checks: 124,
     },
 ];
 

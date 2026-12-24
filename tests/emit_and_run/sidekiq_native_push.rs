@@ -196,8 +196,9 @@ fn script_after(scenarios: &[(&str, &str)], setup: &str) -> String {
          [{}].each do |name|\n\
          \x20 SidekiqPush.start_recording\n\
          \x20 t = Time.now.to_f\n\
-         \x20 Article.send(\"native_\" + name)\n\
+         \x20 answer = Article.send(\"native_\" + name)\n\
          \x20 puts \"push \" + name + \" \" + t.to_s\n\
+         \x20 puts \"answer \" + (answer.is_a?(Array) ? \"list \" + answer.join(\" \") : answer.inspect)\n\
          \x20 SidekiqPush.recorded.each {{ |line| puts \"cmd \" + line }}\n\
          end\n\
          SidekiqPush.stop_recording\n\
@@ -269,16 +270,20 @@ fn check_against_oracle(run: &emit_and_run::Run, scenarios: &[(&str, &str)]) {
 
     // name → (call time, recorded commands)
     let mut got: Vec<(String, f64, Vec<String>)> = Vec::new();
+    let mut answers: Vec<String> = Vec::new();
     for line in run.stdout.lines() {
         if let Some(rest) = line.strip_prefix("push ") {
             let (name, t) = rest.split_once(' ').unwrap();
             got.push((name.to_string(), t.parse().unwrap(), Vec::new()));
+        } else if let Some(answer) = line.strip_prefix("answer ") {
+            answers.push(answer.to_string());
         } else if let Some(cmd) = line.strip_prefix("cmd ") {
             got.last_mut().expect("a cmd before any push").2.push(cmd.to_string());
         }
     }
     assert_eq!(got.len(), scenarios.len(), "{}", run.stdout);
-    for (name, called_at, cmds) in &got {
+    assert_eq!(answers.len(), scenarios.len(), "{}", run.stdout);
+    for ((name, called_at, cmds), answer) in got.iter().zip(&answers) {
         let want = oracle["scenarios"]
             .as_array()
             .unwrap()
@@ -292,6 +297,12 @@ fn check_against_oracle(run: &emit_and_run::Run, scenarios: &[(&str, &str)]) {
             .flat_map(|t| t["commands"].as_array().unwrap())
             .collect();
         assert_eq!(cmds.len(), wcmds.len(), "{name}: command count\n{cmds:#?}");
+        // A block's own value, not the push's, is what `find_in_batches` leaves (`relation_find_in_batches`).
+        if name != "relation_find_in_batches" {
+            let pushed: Vec<&str> = cmds.iter().flat_map(|c| c.split("\"jid\":\"").skip(1).map(|rest| &rest[..24])).collect();
+            let expected = if want["returned"] == "<jid>" { format!("{:?}", pushed[0]) } else { format!("list {}", pushed.join(" ")) };
+            assert_eq!(answer, &expected, "{name}: Sidekiq answers {}", want["returned"]);
+        }
         for (c, wc) in cmds.iter().zip(wcmds) {
             let argv = wc["argv"].as_array().unwrap();
             let verb = argv[0].as_str().unwrap();

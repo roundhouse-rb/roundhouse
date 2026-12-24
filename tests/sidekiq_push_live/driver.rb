@@ -88,13 +88,19 @@ ActiveJob.transaction_rolled_back
 # Native Sidekiq jobs: one pushed at once, one scheduled (a class-side
 # perform_in), and a bulk push of three in batches of two through
 # SidekiqRedis.push_many.
-SidekiqPush.enqueue_native("NativeWorker", "5", "native", ",\"dead\":false", 0.0, 0, "[1,{\"a\":\"b\"}]")
-SidekiqPush.enqueue_native("NativeWorker", "5", "native", "", 300.0, 1, "[2]")
+def check_jid(jid)
+  raise "not a job id: " + jid.inspect unless jid.to_s.length == 24
+end
+
+check_jid(SidekiqPush.enqueue_native("NativeWorker", "5", "native", ",\"dead\":false", 0.0, 0, "[1,{\"a\":\"b\"}]"))
+check_jid(SidekiqPush.enqueue_native("NativeWorker", "5", "native", "", 300.0, 1, "[2]"))
 SidekiqPush.bulk_begin(2)
 [3, 4, 5].each do |i|
   SidekiqPush.enqueue_native("NativeWorker", "true", "native", "", 0.0, 2, "[" + i.to_s + "]")
 end
-SidekiqPush.bulk_end
+bulk = SidekiqPush.bulk_end
 SidekiqPush.bulk_abort
+raise "bulk ids: " + bulk.inspect unless bulk.length == 3 && bulk.uniq.length == 3
+bulk.each { |jid| check_jid(jid) }
 
 puts "pushed to " + SidekiqPush.redacted_url(SidekiqPush.url)

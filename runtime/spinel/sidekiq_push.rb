@@ -128,7 +128,7 @@ module SidekiqPush
     if shape == 2 && open.length > 0
       batch = open[open.length - 1]
       batch.jobs.push(HeldNative.new(job_class, retry_json, queue, extra, args_json))
-      flush_batch(batch.jobs) if batch.jobs.length >= batch.limit
+      flush_batch(batch) if batch.jobs.length >= batch.limit
       return nil
     end
     now = Time.now.to_f
@@ -139,17 +139,18 @@ module SidekiqPush
     else
       ",\"args\":" + args_json + ",\"class\":" + ActiveJob::Arguments.str(job_class)
     end
+    jid = SecureRandom.hex(12)
     head = "{\"retry\":" + retry_json +
       ",\"queue\":" + ActiveJob::Arguments.str(queue) +
       extra + body +
-      ",\"jid\":" + ActiveJob::Arguments.str(SecureRandom.hex(12)) +
+      ",\"jid\":" + ActiveJob::Arguments.str(jid) +
       ",\"created_at\":" + now_ms.to_s
     if scheduled
       schedule(ts, head + "}")
     else
       push(queue, head + ",\"enqueued_at\":" + now_ms.to_s + "}")
     end
-    nil
+    jid
   end
 
   # A native job's argument whose JSON kind is known only now: a call
@@ -219,6 +220,13 @@ module SidekiqPush
       @limit = limit
       @jobs = [HeldNative.new("", "", "", "", "")]
       @jobs.clear
+      @jids = [""]
+      @jids.clear
+    end
+
+    # The ids of the jobs pushed so far.
+    def jids
+      @jids
     end
 
     def limit
@@ -237,10 +245,10 @@ module SidekiqPush
 
   def self.bulk_end
     open = bulks
-    if open.length > 0
-      flush_batch(open[open.length - 1].jobs)
-    end
-    nil
+    return [""].first(0) if open.length == 0
+    batch = open[open.length - 1]
+    flush_batch(batch)
+    batch.jids
   end
 
   def self.bulk_abort
@@ -263,7 +271,8 @@ module SidekiqPush
   end
 
   # Push a batch's held jobs, emptying it.
-  def self.flush_batch(held)
+  def self.flush_batch(batch)
+    held = batch.jobs
     if held.length == 0
       return nil
     end
@@ -273,12 +282,14 @@ module SidekiqPush
     enqueued = now_ms.to_s
     queue = jobs[0].queue + ""
     envelopes = jobs.map do |j|
+      jid = SecureRandom.hex(12)
+      batch.jids.push(jid)
       "{\"retry\":" + j.retry_json +
         ",\"queue\":" + ActiveJob::Arguments.str(j.queue) +
         j.extra +
         ",\"class\":" + ActiveJob::Arguments.str(j.job_class) +
         ",\"args\":" + j.args_json +
-        ",\"jid\":" + ActiveJob::Arguments.str(SecureRandom.hex(12)) +
+        ",\"jid\":" + ActiveJob::Arguments.str(jid) +
         ",\"created_at\":" + created +
         ",\"enqueued_at\":" + enqueued + "}"
     end

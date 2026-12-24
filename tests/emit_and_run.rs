@@ -728,6 +728,10 @@ mod routing_redirect_host;
 mod time_find_zone;
 #[path = "emit_and_run/time_zone_missing_zonefile.rs"]
 mod time_zone_missing_zonefile;
+#[path = "emit_and_run/rails_nilable_receivers.rs"]
+mod rails_nilable_receivers;
+#[path = "support/rails_nilable_receivers_app.rs"]
+mod rails_nilable_receivers_app;
 #[path = "emit_and_run/time_to_date.rs"]
 mod time_to_date;
 #[path = "emit_and_run/concurrent_map.rs"]
@@ -23328,6 +23332,10 @@ mod form_for_record;
 mod inclusion_live_list_contract;
 #[path = "emit_and_run/inclusion_live_list.rs"]
 mod inclusion_live_list;
+#[path = "support/template_locals_values.rs"]
+mod template_locals_values_contract;
+#[path = "emit_and_run/template_locals_values.rs"]
+mod template_locals_values;
 #[path = "support/library_concern_included_include.rs"]
 mod library_concern_included_include_contract;
 #[path = "emit_and_run/library_concern_included_include.rs"]

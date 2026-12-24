@@ -1,6 +1,6 @@
 // Not `to_fs` left on the number: it is an ActiveSupport reopen of Numeric that no ruby-family runtime ships.
 use crate::app::App;
-use crate::expr::{Expr, ExprNode, Literal};
+use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 use crate::ty::Ty;
 
@@ -27,9 +27,8 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     else {
         return;
     };
-    if !matches!(r.ty, Some(Ty::Int) | Some(Ty::Float)) {
-        return;
-    }
+    let Some(number) = r.ty.as_ref().and_then(number_of) else { return };
+    let r = &if r.ty.as_ref() == Some(number) { r.clone() } else { or_no_method_error(r, number, method) };
     if let Some(helper) = number_helper_format(method, args) {
         let mut call_args = vec![r.clone()];
         call_args.extend(args[1..].iter().cloned());
@@ -75,6 +74,34 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         parenthesized: true,
     };
     expr.ty = Some(Ty::Str);
+}
+
+/// The number a type stands for, nil aside.
+pub(crate) fn number_of(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::Int | Ty::Float => Some(ty),
+        Ty::Union { variants } => match variants.iter().filter(|v| !matches!(v, Ty::Nil)).collect::<Vec<_>>()[..] {
+            [one @ (Ty::Int | Ty::Float)] => Some(one),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// Not the number as it is: the helpers answer "" or nil for nil, where Rails' `nil.to_fs` raises.
+fn or_no_method_error(r: &Expr, number: &Ty, method: &Symbol) -> Expr {
+    let message = format!("undefined method '{method}' for nil");
+    let text = Expr { ty: Some(Ty::Str), ..Expr::new(r.span, ExprNode::Lit { value: Literal::Str { value: message } }) };
+    let error = ExprNode::Send {
+        recv: Some(Expr::new(r.span, ExprNode::Const { path: vec![Symbol::from("NoMethodError")] })),
+        method: Symbol::from("new"),
+        args: vec![text],
+        block: None,
+        parenthesized: true,
+    };
+    let raise = Expr::new(r.span, ExprNode::Raise { value: Expr::new(r.span, error) });
+    let either = ExprNode::BoolOp { op: BoolOpKind::Or, surface: BoolOpSurface::Symbol, left: r.clone(), right: raise };
+    Expr { ty: Some(number.clone()), ..Expr::new(r.span, either) }
 }
 
 pub(crate) fn is_number_to_fs(method: &Symbol, args: &[Expr]) -> bool {

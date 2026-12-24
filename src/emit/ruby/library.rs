@@ -7466,6 +7466,10 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 rewrite_view_ivar_writes(&mut m.body, &view_ivars);
             }
         }
+        for (_, value) in &mut lc.constants {
+            rewrite_url_helpers_absolute(value);
+            collapse_url_helpers_in_expr(value);
+        }
         // A helper that hands `self` on (`NavItem.new(self, path)`) gives
         // the object the view, and the object reads `request` and
         // `controller` through it, as Rails' view context answers them.
@@ -8992,6 +8996,16 @@ fn is_base_dot_helpers(node: &ExprNode) -> bool {
         }
     }
     false
+}
+
+/// Collapse `Rails.application.routes.url_helpers` chains inside a constant
+/// initializer expression (e.g. `Class.new { include Rails.application.routes.url_helpers }.new`)
+/// to `RouteHelpers`.
+fn collapse_url_helpers_in_expr(expr: &mut Expr) {
+    expr.node.for_each_child_mut(&mut collapse_url_helpers_in_expr);
+    if is_rails_url_helpers(&expr.node) {
+        *expr.node = ExprNode::Const { path: vec![Symbol::from("RouteHelpers")] };
+    }
 }
 
 /// `Rails.application.routes.url_helpers` — the Rails idiom for reaching
@@ -14755,6 +14769,12 @@ fn emit_library_class_decl_inner(
             }
         }
     }
+    if app.native_object_extend && helper_module_needs_route_extend(lc, app) {
+        let rel = relpath(&out_dir, "app/route_helpers");
+        if !requires.contains(&rel) {
+            requires.push(rel);
+        }
+    }
     // `include`d modules must be LOADED before the `include` executes at
     // class-definition time — unlike body const-refs (request-time), so we
     // require them even when they're same-dir siblings (plain Ruby has no
@@ -16165,6 +16185,7 @@ fn emit_library_class_decl_inner(
 
     if app.native_object_extend {
         emit_cruby_struct_methods(&mut s, lc, &body_pad);
+        emit_cruby_helper_module_hooks(&mut s, lc, app, &body_pad);
     }
 
     // Finite class-side initialization is lowered IR, not replay of a
@@ -16214,6 +16235,59 @@ fn emit_library_class_decl_inner(
     }
 
     EmittedFile { path: out_path, content: s }
+}
+
+fn helper_module_is_promoted(lc: &LibraryClass, app: &App) -> bool {
+    lc.is_module
+        && app.helper_modules.contains(&lc.name)
+        && !app.controllers.iter().any(|c| c.name == lc.name)
+}
+
+fn expr_has_bare_dynamic_send(expr: &Expr) -> bool {
+    if let ExprNode::Send { recv, method, .. } = &*expr.node
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+        && matches!(method.as_str(), "send" | "public_send" | "__send__")
+    {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| found |= expr_has_bare_dynamic_send(c));
+    found
+}
+
+fn helper_module_needs_route_extend(lc: &LibraryClass, app: &App) -> bool {
+    helper_module_is_promoted(lc, app)
+        && !route_helpers_of(app).names.is_empty()
+        && lc.methods.iter().any(|m| expr_has_bare_dynamic_send(&m.body))
+}
+
+/// CRuby-only forwarding hooks on promoted `app/helpers` modules:
+/// - `def self.included(base)` forwards public module methods as instance
+///   methods when a class mixes the helper in (e.g. `Class.new { include SomeHelper }.new`).
+/// - `extend RouteHelpers` when a helper dispatches route names dynamically
+///   via bare `public_send(route)` / `send(route)`.
+fn emit_cruby_helper_module_hooks(s: &mut String, lc: &LibraryClass, app: &App, pad: &str) {
+    if !helper_module_is_promoted(lc, app) {
+        return;
+    }
+    if helper_module_needs_route_extend(lc, app) {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}extend RouteHelpers").unwrap();
+    }
+    let defines_included = lc
+        .methods
+        .iter()
+        .any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "included");
+    if !defines_included {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def self.included(base)").unwrap();
+        writeln!(s, "{pad}  mod = self").unwrap();
+        writeln!(s, "{pad}  singleton_methods(false).each do |name|").unwrap();
+        writeln!(s, "{pad}    next if name == :included || base.method_defined?(name)").unwrap();
+        writeln!(s, "{pad}    base.define_method(name) {{ |*args, **kwargs, &block| mod.public_send(name, *args, **kwargs, &block) }}").unwrap();
+        writeln!(s, "{pad}  end").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
 }
 
 /// CRuby-only Ruby `Struct` instance/class methods (`[]`, `[]=`, `members`,

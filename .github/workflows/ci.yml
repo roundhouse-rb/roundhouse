@@ -3354,6 +3354,9 @@ jobs:
       # fixture and on its CRuby emit. Unscheduled until 10-26, it went red
       # twice in October (CSRF default, `<%==`) and nothing saw it.
       - name: Run the CRuby gates from the unit-build archive
+        env:
+          # Not the version each lockfile names: Bundler installs that one over the shared bin/bundle while another test runs it.
+          BUNDLE_VERSION: system
         run: |
           python3 scripts/ci-unit-tests.py select \
             --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \

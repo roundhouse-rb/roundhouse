@@ -1124,13 +1124,303 @@ pub(crate) fn schema_expression_supported(sql: &str, table: Option<&Table>, dial
     // Skip quoted data and comments; recognize quoted function names too.
     let tokens = regex::Regex::new(r#"'(?:''|[^'])*'|--[^\n]*|/\*[\s\S]*?\*/|"((?:""|[^"])*)"((?:\s|/\*[\s\S]*?\*/|--[^\n]*\n)*\()?|([a-zA-Z_][a-zA-Z0-9_]*)(?:\s|/\*[\s\S]*?\*/|--[^\n]*\n)*\("#).unwrap();
     !tokens.captures_iter(sql).filter_map(|c| c.get(3).or_else(|| c.get(2).and(c.get(1)))).any(|name| {
-        ["printf", "hex", "randomblob", "json_valid", "substr"].iter().any(|f| name.as_str().eq_ignore_ascii_case(f))
+        ["printf", "hex", "randomblob", "json_valid", "substr", "strftime", "instr"].iter().any(|f| name.as_str().eq_ignore_ascii_case(f))
     })
+}
+
+fn stored_as_rails(ct: &ColumnType) -> bool {
+    matches!(
+        ct,
+        ColumnType::String { .. }
+            | ColumnType::Text
+            | ColumnType::Integer
+            | ColumnType::BigInt
+            | ColumnType::Reference { .. }
+            | ColumnType::Float
+            | ColumnType::Boolean
+            | ColumnType::Binary
+    )
+}
+
+/// Split top-level comma-separated arguments inside a SQL function call,
+/// starting right after the opening `(`. Returns `None` if no matching `)` is found.
+fn sql_call_args(after_open_paren: &str) -> Option<Vec<&str>> {
+    let bytes = after_open_paren.as_bytes();
+    let mut args = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    let tail = after_open_paren[start..i].trim();
+                    if !args.is_empty() || !tail.is_empty() {
+                        args.push(tail);
+                    }
+                    return Some(args);
+                }
+                depth -= 1;
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                args.push(after_open_paren[start..i].trim());
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn strip_outer_sql_parens(expr: &str) -> &str {
+    let mut s = expr.trim();
+    while let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        let mut depth = 0usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        let bytes = inner.as_bytes();
+        let mut wraps = true;
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\'' if !in_double => {
+                    if in_single && bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = !in_single;
+                }
+                b'"' if !in_single => {
+                    if in_double && bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                        continue;
+                    }
+                    in_double = !in_double;
+                }
+                b'(' if !in_single && !in_double => depth += 1,
+                b')' if !in_single && !in_double => {
+                    if depth == 0 {
+                        wraps = false;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if !wraps || depth != 0 {
+            break;
+        }
+        s = inner.trim();
+    }
+    s
+}
+
+fn unwrap_sql_string_literal(expr: &str) -> Option<String> {
+    let s = strip_outer_sql_parens(expr);
+    let body = s.strip_prefix('\'')?.strip_suffix('\'')?;
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                // Embedded closing quote means multiple literals/expressions, not a single string.
+                return None;
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+fn is_plain_table_column(expr: &str, table: &Table) -> bool {
+    let s = strip_outer_sql_parens(expr);
+    if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        let mut name = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    name.push('"');
+                } else {
+                    return false;
+                }
+            } else {
+                name.push(c);
+            }
+        }
+        return table.columns.iter().any(|c| c.name.as_str() == name);
+    }
+    !s.is_empty()
+        && s.bytes().enumerate().all(|(i, b)| {
+            if i == 0 {
+                b.is_ascii_alphabetic() || b == b'_'
+            } else {
+                b.is_ascii_alphanumeric() || b == b'_'
+            }
+        })
+        && table.columns.iter().any(|c| c.name.as_str().eq_ignore_ascii_case(s))
+}
+
+/// SQLite rejects non-deterministic `strftime` calls inside CHECK/index constraints at write time
+/// (`strftime('%Y')` with no time value, `strftime('%Y', 'now')`, computed clock expressions such
+/// as `'n' || 'ow'` / `trim('now')`, or timezone-dependent `'localtime'` / `'utc'` modifiers).
+/// Require a plain column or fixed non-`'now'` string literal for the time argument and fixed
+/// non-timezone string literals for any modifiers.
+fn strftime_call_is_deterministic(after_open_paren: &str, table: &Table) -> bool {
+    let Some(args) = sql_call_args(after_open_paren) else { return false };
+    if args.len() < 2 {
+        return false;
+    }
+    let time_ok = if let Some(lit) = unwrap_sql_string_literal(args[1]) {
+        !lit.eq_ignore_ascii_case("now")
+    } else {
+        is_plain_table_column(args[1], table)
+    };
+    if !time_ok {
+        return false;
+    }
+    for modifier in &args[2..] {
+        let Some(lit) = unwrap_sql_string_literal(modifier) else {
+            return false;
+        };
+        if lit.eq_ignore_ascii_case("localtime") || lit.eq_ignore_ascii_case("utc") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Trimming functions (`trim`/`ltrim`/`rtrim`) stringify their operand: on columns whose SQLite
+/// storage class differs from Rails' NUMERIC affinity (e.g. `decimal` stored as REAL `'0.0'` vs
+/// Rails `'0'`), `trim(amount) <> '0'` diverges. Require every column referenced inside a trim
+/// call to use storage compatible with Rails.
+fn trim_call_storage_compatible(after_open_paren: &str, table: Option<&Table>) -> bool {
+    let Some(args) = sql_call_args(after_open_paren) else { return false };
+    let Some(table) = table else { return true };
+    let col_ok = |name: &str, quoted: bool| {
+        let Some(col) = table.columns.iter().find(|c| {
+            if quoted {
+                c.name.as_str() == name
+            } else {
+                c.name.as_str().eq_ignore_ascii_case(name)
+            }
+        }) else {
+            return true;
+        };
+        stored_as_rails(&col.col_type) && col.generated_text_compatible != Some(false)
+    };
+    for arg in args {
+        let chars: Vec<char> = arg.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '\'' => {
+                    i += 1;
+                    while i < chars.len() {
+                        if chars[i] == '\'' {
+                            if chars.get(i + 1) == Some(&'\'') {
+                                i += 2;
+                                continue;
+                            }
+                            break;
+                        }
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                '"' => {
+                    i += 1;
+                    let mut name = String::new();
+                    while i < chars.len() {
+                        if chars[i] == '"' {
+                            if chars.get(i + 1) == Some(&'"') {
+                                name.push('"');
+                                i += 2;
+                                continue;
+                            }
+                            break;
+                        }
+                        name.push(chars[i]);
+                        i += 1;
+                    }
+                    i += 1;
+                    if !col_ok(&name, true) {
+                        return false;
+                    }
+                }
+                c if c.is_ascii_alphabetic() || c == '_' => {
+                    let start = i;
+                    while chars.get(i).is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+                        i += 1;
+                    }
+                    let mut next = i;
+                    while chars.get(next).is_some_and(|ch| ch.is_ascii_whitespace()) {
+                        next += 1;
+                    }
+                    if chars.get(next) != Some(&'(') {
+                        let word: String = chars[start..i].iter().collect();
+                        if !col_ok(&word, false) {
+                            return false;
+                        }
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    true
 }
 
 fn sqlite_expression(predicate: &str, table: Option<&Table>) -> bool {
     const WORDS: &[&str] = &["AND", "OR", "NOT", "IS", "NULL", "TRUE", "FALSE", "IN", "BETWEEN"];
-    const FUNCTIONS: &[&str] = &["lower", "upper", "length", "coalesce", "nullif", "abs", "printf", "hex", "json_valid", "substr"];
+    const FUNCTIONS: &[&str] = &["lower", "upper", "length", "trim", "ltrim", "rtrim", "coalesce", "nullif", "abs", "printf", "hex", "json_valid", "substr", "strftime"];
     let is_column = |name: &str, quoted: bool| {
         table.is_some_and(|table| table.columns.iter().any(|c| {
             if quoted {
@@ -1193,8 +1483,25 @@ fn sqlite_expression(predicate: &str, table: Option<&Table>) -> bool {
             let ok = if chars.get(next) == Some(&'(') && !operator {
                 // Rails recognizes a lazy default only when a call has no space before `(`.
                 has_function |= next == i;
-                FUNCTIONS.iter().any(|f| word.eq_ignore_ascii_case(f))
-                    || table.is_none() && word.eq_ignore_ascii_case("randomblob")
+                let known = FUNCTIONS.iter().any(|f| word.eq_ignore_ascii_case(f))
+                    || table.is_none() && word.eq_ignore_ascii_case("randomblob");
+                if !known {
+                    false
+                } else if word.eq_ignore_ascii_case("strftime") {
+                    match table {
+                        Some(tbl) => {
+                            let after: String = chars[next + 1..].iter().collect();
+                            strftime_call_is_deterministic(&after, tbl)
+                        }
+                        // Column defaults (`table.is_none()`) permit clock-reading `strftime` in SQLite.
+                        None => true,
+                    }
+                } else if ["trim", "ltrim", "rtrim"].iter().any(|f| word.eq_ignore_ascii_case(f)) {
+                    let after: String = chars[next + 1..].iter().collect();
+                    trim_call_storage_compatible(&after, table)
+                } else {
+                    true
+                }
             } else if WORDS.iter().any(|w| word.eq_ignore_ascii_case(w))
                 || table.is_none() && ["CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
                 true
@@ -1228,7 +1535,7 @@ fn sqlite_expression(predicate: &str, table: Option<&Table>) -> bool {
 /// application database is SQLite (`source`; false for any other). Such
 /// text reaches SQLite DDL as written, so SQLite reads there what it read
 /// in the application. Beyond [`sqlite_expression`] this admits `GLOB`,
-/// `LIKE`, `CASE`, `json_type` and `char`. PostgreSQL reads `LIKE` with
+/// `LIKE`, `CASE`, `json_type`, `char` and `instr`. PostgreSQL reads `LIKE` with
 /// case, so no schema that may be another database's gets this reader.
 ///
 /// A word is an operator or a name by where it stands, as in SQLite's
@@ -1247,12 +1554,11 @@ fn sqlite_expression(predicate: &str, table: Option<&Table>) -> bool {
 /// column is refused here; what [`sqlite_expression`] already read of
 /// them (`length(price)`) is unchanged.
 pub(crate) fn sqlite_check_expression(sql: &str, table: &Table, source: crate::schema::generated::GeneratedExpressionDialect) -> bool {
-    const FUNCTIONS: &[&str] = &["LOWER", "UPPER", "LENGTH", "COALESCE", "NULLIF", "ABS", "PRINTF", "HEX", "JSON_VALID", "JSON_TYPE", "CHAR", "SUBSTR"];
+    const FUNCTIONS: &[&str] = &["LOWER", "UPPER", "LENGTH", "TRIM", "LTRIM", "RTRIM", "COALESCE", "NULLIF", "ABS", "PRINTF", "HEX", "JSON_VALID", "JSON_TYPE", "CHAR", "SUBSTR", "INSTR", "STRFTIME"];
     if source != crate::schema::generated::GeneratedExpressionDialect::Sqlite {
         return false;
     }
     let tokens = regex::Regex::new(r#"\A(?:'(?:''|[^'])*'|[0-9]+(?:\.[0-9]+)?|"((?:""|[^"])*)"|([a-zA-Z_][a-zA-Z0-9_]*)|<>|!=|<=|>=|==|\|\||[-+=<>*/%(),])"#).unwrap();
-    let stored_as_rails = |ct: &ColumnType| matches!(ct, ColumnType::String { .. } | ColumnType::Text | ColumnType::Integer | ColumnType::BigInt | ColumnType::Reference { .. } | ColumnType::Float | ColumnType::Boolean | ColumnType::Binary);
     let column = |name: &str, quoted: bool| table.columns.iter().any(|c| stored_as_rails(&c.col_type) && c.generated_text_compatible != Some(false) && if quoted { c.name.as_str() == name } else { c.name.as_str().eq_ignore_ascii_case(name) });
     let named = |name: &str| table.columns.iter().any(|c| c.name.as_str().eq_ignore_ascii_case(name));
     // SQLite's whitespace; any other character outside a literal is refused.
@@ -1281,7 +1587,12 @@ pub(crate) fn sqlite_check_expression(sql: &str, table: &Table, source: crate::s
                 ("NULL", false) => true,
                 // A column of the name is read as any column is, just below.
                 (literal @ ("TRUE" | "FALSE"), false) if !named(literal) => true,
-                (name, false) if rest.starts_with('(') && FUNCTIONS.contains(&name) => false,
+                (name, false) if rest.starts_with('(') && FUNCTIONS.contains(&name) => {
+                    if name == "STRFTIME" && !strftime_call_is_deterministic(&rest[1..], table) {
+                        return false;
+                    }
+                    false
+                }
                 (name, false) if !rest.starts_with('(') && column(name, false) => true,
                 _ => return false,
             }
@@ -1634,9 +1945,31 @@ end
     fn sqlite_check_expression_reads_only_a_sqlite_source() {
         use crate::schema::generated::GeneratedExpressionDialect::{Portable, Postgres, Sqlite};
         let items = table("items", vec![column("code", ColumnType::Text, true, false), column("like", ColumnType::Text, true, false)], vec![]);
-        for sql in ["code = 'a'", "code GLOB 'a*'", "CASE WHEN code = 'a' THEN true END", "like IS NULL", "char(65) = code", "json_type(\"like\") = 'array'"] {
+        for sql in ["code = 'a'", "code GLOB 'a*'", "CASE WHEN code = 'a' THEN true END", "like IS NULL", "char(65) = code", "json_type(\"like\") = 'array'", "length(trim(code)) > 0", "instr(code, char(10)) = 0", "strftime('%Y', code) = '2026'"] {
             assert!(sqlite_check_expression(sql, &items, Sqlite), "{sql}");
             assert!(!sqlite_check_expression(sql, &items, Portable) && !sqlite_check_expression(sql, &items, Postgres), "{sql}");
+        }
+        for clock in [
+            "strftime('%Y') > '2000'",
+            "strftime('%Y', 'now') > '2000'",
+            "strftime('%Y', 'NOW') > '2000'",
+            "strftime('%Y', ('now')) > '2000'",
+            "strftime('%Y', 'n' || 'ow') > '2000'",
+            "strftime('%Y', trim('now')) > '2000'",
+            "strftime('%Y', code, 'localtime') > '2000'",
+            "strftime('%Y', code, 'UTC') > '2000'",
+            "strftime('%Y', code, trim('localtime')) > '2000'",
+        ] {
+            assert!(!sqlite_check_expression(clock, &items, Sqlite), "sqlite_check_expression should reject {clock}");
+            assert!(!sqlite_expression(clock, Some(&items)), "sqlite_expression should reject {clock}");
+        }
+        // Column defaults (`table = None`) still allow clock-reading `strftime`.
+        assert!(sqlite_expression("strftime('%Y', 'now')", None));
+        assert!(!schema_expression_supported("instr(code, 'a') > 0", Some(&items), Postgres));
+        let prices = table("prices", vec![column("amount", ColumnType::Decimal { precision: Some(10), scale: Some(2) }, true, false)], vec![]);
+        for trim_decimal in ["trim(amount) <> '0'", "ltrim(amount) <> '0'", "rtrim(amount) <> '0'"] {
+            assert!(!sqlite_expression(trim_decimal, Some(&prices)), "sqlite_expression should reject {trim_decimal}");
+            assert!(!sqlite_check_expression(trim_decimal, &prices, Sqlite), "sqlite_check_expression should reject {trim_decimal}");
         }
         assert!(!sqlite_check_expression("code LIKE", &items, Sqlite) && !sqlite_check_expression("like 'a%'", &items, Sqlite));
         for sql in ["code LIKE 'a%'", "like LIKE like", "code NOT LIKE like || '%'", "CASE WHEN code LIKE 'a%' THEN true ELSE false END"] {

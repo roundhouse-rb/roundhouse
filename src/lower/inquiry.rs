@@ -199,7 +199,7 @@ impl Reach {
 
 /// The methods the app defines by reopening `String`, its included
 /// modules' among them.
-fn app_string_methods(app: &App) -> crate::det::HashSet<Symbol> {
+pub(crate) fn app_string_methods(app: &App) -> crate::det::HashSet<Symbol> {
     let mut out = crate::det::HashSet::default();
     let mut seen = crate::det::HashSet::default();
     let mut stack = vec![crate::ident::ClassId(Symbol::from("String"))];

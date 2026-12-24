@@ -2106,6 +2106,9 @@ impl<'a> BodyTyper<'a> {
                 if method.as_str() == "in_time_zone" {
                     return unknown();
                 }
+                if method.as_str() == "to_date" && args.is_empty() && block_ret.is_none() {
+                    return Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() };
+                }
                 return param_value_method(method, block_ret).unwrap_or_else(|| str_method(method));
             }
         }
@@ -3717,6 +3720,10 @@ impl<'a> BodyTyper<'a> {
                     unknown()
                 }
             }
+            // nil for a blank one (`lower::time_calendar`).
+            Some(Ty::Str) if method.as_str() == "to_date" && args.is_empty() && block_ret.is_none() => self
+                .lookup_string_instance(method)
+                .unwrap_or_else(|| Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() }),
             Some(Ty::Str) => match str_method(method) {
                 Ty::Var { .. } => self
                     .lookup_string_instance(method)
@@ -3758,7 +3765,7 @@ impl<'a> BodyTyper<'a> {
             Some(Ty::Int) if method.as_str() == "times" && block_ret.is_none() && args.is_empty() => {
                 Ty::Array { elem: std::sync::Arc::new(Ty::Int) }
             }
-            Some(Ty::Int) => int_method(method),
+            Some(Ty::Int) => int_arithmetic(method, args).unwrap_or_else(|| int_method(method)),
             Some(Ty::Float) => float_method(method, args),
             Some(Ty::Bool) => bool_method(method),
             // Union dispatch: try each concrete (non-Nil, non-Var) variant
@@ -4192,7 +4199,8 @@ fn date_constructor(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
     let accepts = |actual: Option<&Ty>, expected: &Ty| match actual {
         None | Some(Ty::Var { .. } | Ty::Untyped) => true,
         // Not only an exact String: a request parameter's other arms (nil, an Array, nested params) raise in Rails too, as `Time.parse` accepts.
-        Some(Ty::Union { variants }) if *expected == Ty::Str => variants.contains(&Ty::Str),
+        Some(Ty::Union { variants }) if *expected == Ty::Str => variants.iter().any(|v| *v == Ty::Str || is_param_value(v)),
+        Some(actual) if *expected == Ty::Str && is_param_value(actual) => true,
         Some(actual) => actual == expected || matches!(expected, Ty::Union { variants } if variants.contains(actual)),
     };
     Some(if args.len() <= expected.len()
@@ -5343,6 +5351,33 @@ pub(super) fn sym_method(method: &Symbol) -> Ty {
     }
 }
 
+/// An Integer's arithmetic with a number of another kind takes that kind, as Ruby coerces it.
+fn int_arithmetic(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
+    let [other] = args else { return None };
+    if !matches!(method.as_str(), "+" | "-" | "*" | "/" | "%" | "**") {
+        return None;
+    }
+    let decimal = |t: &Ty| matches!(t, Ty::Class { id, .. } if matches!(id.0.as_str(), "BigDecimal" | "Rational"));
+    let rational = |t: &Ty| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "Rational");
+    match other.ty.as_ref()? {
+        // A Float or a Rational, by the exponent's value.
+        other if method.as_str() == "**" && (rational(other) || matches!(other, Ty::Union { variants } if variants.iter().any(rational))) => Some(Ty::Untyped),
+        Ty::Float => Some(Ty::Float),
+        other if decimal(other) => Some(other.clone()),
+        // nil raises, so only the numbers are left.
+        Ty::Union { variants } => {
+            let numbers: Vec<Ty> = variants.iter().filter(|v| !matches!(v, Ty::Nil)).cloned().collect();
+            let known = numbers.iter().all(|v| matches!(v, Ty::Int | Ty::Float) || decimal(v));
+            match numbers.as_slice() {
+                [one] if known => Some(one.clone()),
+                [_, _, ..] if known => Some(Ty::Union { variants: numbers.into() }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn int_method(method: &Symbol) -> Ty {
     match method.as_str() {
         "to_s" => Ty::Str,
@@ -5889,6 +5924,10 @@ pub(super) fn params_as_hash() -> Ty {
 
 /// The request-params value a nested read answers: a scalar, a hash or an array, whichever the request carried.
 pub(crate) const PARAM_VALUE: &str = "Roundhouse::ParamValue";
+
+fn is_param_value(ty: &Ty) -> bool {
+    matches!(ty, Ty::Class { id, .. } if id.0.as_str() == PARAM_VALUE)
+}
 
 pub(crate) fn param_value_ty() -> Ty {
     Ty::Class { id: crate::ident::ClassId(Symbol::from(PARAM_VALUE)), args: vec![].into() }

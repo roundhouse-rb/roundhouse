@@ -22,6 +22,8 @@ module ActionController
       if pos_body.equal?(RENDER_BODY_UNSET) && body.equal?(RENDER_BODY_UNSET)
         return super(status: status, content_type: content_type, location: location, **extra)
       end
+      # As `TurboStreamRenderCruby#render`, for an app without it.
+      raise ArgumentError, "locals: inside a forwarded Hash does not reach the template; write it at the render" unless extra[:locals].nil? || extra[:locals].empty?
 
       resolved_body = if !pos_body.equal?(RENDER_BODY_UNSET)
         pos_body

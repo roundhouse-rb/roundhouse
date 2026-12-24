@@ -427,7 +427,8 @@ pub(super) fn rewrite_render_to_views(
     } else {
         expr
     };
-    map_expr(expr, &|e| match &*e.node {
+    let hoisted: std::cell::RefCell<crate::det::HashSet<Symbol>> = Default::default();
+    let lower = |e: &Expr| match &*e.node {
         ExprNode::Send { recv: None, method, args, block, .. }
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
                 && !args.is_empty() =>
@@ -1825,6 +1826,7 @@ pub(super) fn rewrite_render_to_views(
                                 let v = &template_locals[*idx].2;
                                 if !matches!(&*v.node, ExprNode::Lit { .. }) {
                                     let var_name = alloc_temp("_rh_local");
+                                    hoisted.borrow_mut().insert(var_name.clone());
                                     local_eval_binds.push(Expr::new(
                                         v.span,
                                         ExprNode::Assign {
@@ -2098,7 +2100,16 @@ pub(super) fn rewrite_render_to_views(
             )))
         }
         _ => None,
-    })
+    };
+    let mut out = map_expr(expr, &lower);
+    // Each round lowers the renders the last one bound, whose own locals it may bind in turn.
+    loop {
+        let bound = std::mem::take(&mut *hoisted.borrow_mut());
+        if bound.is_empty() {
+            return out;
+        }
+        out = lower_hoisted_renders(&out, &bound, &lower);
+    }
 }
 
 std::thread_local! {
@@ -2120,6 +2131,18 @@ fn record_subclass_hook_target(stem: &str, template: &str, format: Option<String
             .entry(stem.to_string())
             .or_insert_with(|| (template.to_string(), format));
     });
+}
+
+/// `locals: { heading: render_to_string(:heading) }`: `map_expr` does not enter what it replaces, and the outer render's
+/// locals are bound to temporaries by then, so the renders in those are still as written.
+fn lower_hoisted_renders(expr: &Expr, bound: &crate::det::HashSet<Symbol>, lower: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+    map_expr(expr, &|e| match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, id }, value } if bound.contains(name) => {
+            let value = map_expr(value, &|inner| lower(inner));
+            Some(Expr { node: Box::new(ExprNode::Assign { target: LValue::Var { id: *id, name: name.clone() }, value }), ..e.clone() })
+        }
+        _ => None,
+    })
 }
 
 fn materialize_kwarg_splat(inner: Expr, span: Span) -> Expr {

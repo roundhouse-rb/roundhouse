@@ -27,6 +27,15 @@ pub(crate) fn rewrite_find_zone(expr: &mut Expr) -> bool {
     false
 }
 
+/// `"…".to_date`, not where the app defines a `String#to_date` of its own.
+pub(crate) fn rewrite_string_to_date(expr: &mut Expr) {
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return };
+    if method.as_str() == "to_date" && args.is_empty() && may_be_string(r) {
+        *expr.node = active_support_call("value_to_date", vec![r.clone()]);
+        expr.ty = Some(Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() });
+    }
+}
+
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     // Crystal prints these names literally. The rewrite used to live in
     // `emit/crystal/expr.rs`. `time_current` calls the same function on
@@ -809,6 +818,22 @@ fn is_time_zone_send(e: &Expr) -> bool {
 }
 
 // Not every `Time`-typed receiver: the `Time` constant and `Time.zone` flatten onto the same type as a Time value.
+/// A String or a request parameter, or one of those beside the shapes `ActiveSupport.value_to_date` answers or refuses.
+fn may_be_string(e: &Expr) -> bool {
+    let param = |t: &Ty| matches!(t, Ty::Class { id, .. } if matches!(id.0.as_str(), "ActionController::Parameters" | crate::analyze::PARAM_VALUE));
+    let known = |t: &Ty| {
+        param(t)
+            || matches!(t, Ty::Str | Ty::Nil | Ty::Date | Ty::Time | Ty::Int | Ty::Float | Ty::Bool | Ty::Array { .. } | Ty::Hash { .. })
+            || matches!(t, Ty::Class { id, .. } if id.0.as_str() == "ActionDispatch::Http::UploadedFile")
+    };
+    match &e.ty {
+        Some(Ty::Str) => true,
+        Some(Ty::Union { variants }) => variants.iter().any(|v| *v == Ty::Str || param(v)) && variants.iter().all(known),
+        Some(ty) => param(ty),
+        None => false,
+    }
+}
+
 fn is_time_value(e: &Expr) -> bool {
     if is_time_const(e) || is_time_zone_send(e) {
         return false;

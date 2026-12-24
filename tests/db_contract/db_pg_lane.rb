@@ -292,6 +292,22 @@ def own_20(s, schema)
   nil
 end
 
+def own_20_writing_cte(s, schema)
+  # ── A WITH that writes is tagged SELECT: it empties the query cache and is not kept ──
+  Db.exec("CREATE TABLE " + s + "cte_writes (id integer PRIMARY KEY)")
+  Db.exec("INSERT INTO " + s + "cte_writes VALUES (1), (2)")
+  read = "SELECT count(*) FROM " + s + "cte_writes"
+  write = "WITH gone AS (DELETE FROM " + s + "cte_writes WHERE id = (SELECT min(id) FROM " + s + "cte_writes) RETURNING id) SELECT id FROM gone"
+  Db.query_cache_begin
+  check_int("rows before the writing WITH", 2, contract_first_id(read))
+  check_int("the first writing WITH", 1, contract_first_id(write))
+  check_int("the cached read after it", 1, contract_first_id(read))
+  check_int("the same writing WITH runs again", 2, contract_first_id(write))
+  Db.query_cache_end
+  Db.exec("DROP TABLE " + s + "cte_writes")
+  nil
+end
+
 def own_21(s, schema)
   # ── Leases: handles never leak, statements stay cached ──
   leased = Db.current_conn
@@ -485,6 +501,7 @@ def lane_cases(url, schema)
   own_18(s, own)
   own_19(s, own)
   own_20(s, own)
+  own_20_writing_cte(s, own)
   own_21(s, own)
   own_22(s, own)
   own_23(s, own)

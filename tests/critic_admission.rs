@@ -136,9 +136,10 @@ fn registry_signatures_do_not_supply_missing_runtime() {
     for (body, name) in [
         ("ActiveRecord::Base.connected_to(role: :reading) { 7 }", "connected_to"),
         ("Benchmark.realtime { 1 }", "Benchmark"),
-        ("\"2020-01-02\".to_date", "to_date"),
         ("{}.to_sentence", "to_sentence"),
     ] { refuses(body, name); }
+    // Its runtime is `ActiveSupport.value_to_date` (tests/emit_and_run/rails_nilable_receivers.rs).
+    admits("\"2020-01-02\".to_date");
 }
 
 #[test]

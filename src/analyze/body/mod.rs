@@ -4070,8 +4070,7 @@ impl<'a> BodyTyper<'a> {
                 if let Some(t) = expect_hash_arg_ty(recv.as_ref(), recv_ty.as_ref(), method.as_str(), args, upload_array_fields) {
                     return t;
                 }
-                // Not `Integer?`: `nil.to_fs` raises in Rails, so only a number that cannot be nil types.
-                if matches!(recv_ty, Some(Ty::Int) | Some(Ty::Float))
+                if recv_ty.as_ref().and_then(crate::lower::number_to_fs::number_of).is_some()
                     && block.is_none()
                     && crate::lower::number_to_fs::is_number_to_fs(method, args)
                 {

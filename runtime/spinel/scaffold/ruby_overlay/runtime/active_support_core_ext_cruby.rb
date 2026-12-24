@@ -115,6 +115,12 @@ module ActiveSupport
     end
 
     define(String) do
+      def to_date
+        # Not at the top: an app that reads no date would load it for nothing.
+        require "date"
+        ::Date.parse(self, false) unless blank?
+      end
+
       def acts_like_string? = true
       def at(position) = self[position]
       def indent(amount, indent_string = nil, indent_empty_lines = false) = ActiveSupport.indent(self, amount, indent_string, indent_empty_lines)

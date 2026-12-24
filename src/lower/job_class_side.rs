@@ -707,12 +707,14 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
             w.name = Symbol::from(entry);
             w.receiver = crate::dialect::MethodReceiver::Class;
             w.body = body;
-            // Not `perform`'s signature whole: the enqueueing wrapper answers nil, whatever `perform` returns.
+            // Not `perform`'s signature whole: the enqueueing wrapper answers nil, whatever `perform` returns, or the job id
+            // the push made (`sidekiq_native::apply_ruby`).
+            let answer = if is_worker && sidekiq { super::sidekiq_native::jid_ty() } else { Ty::Nil };
             if matches!(entry, "perform_later" | "perform_async")
                 && let Some(Ty::Fn(fn_ty)) = &perform.signature
             {
                 let FnTy { params, block, effects, .. } = &**fn_ty;
-                w.signature = Some(Ty::Fn(Box::new(FnTy { params: params.clone(), block: block.clone(), ret: std::sync::Arc::new(Ty::Nil), effects: effects.clone() })));
+                w.signature = Some(Ty::Fn(Box::new(FnTy { params: params.clone(), block: block.clone(), ret: std::sync::Arc::new(answer), effects: effects.clone() })));
             }
             wrappers.push(w);
         }

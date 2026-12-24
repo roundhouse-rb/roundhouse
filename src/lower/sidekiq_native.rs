@@ -679,7 +679,7 @@ fn fold_in(
                             parenthesized: true,
                         },
                     );
-                    call.ty = Some(Ty::Nil);
+                    call.ty = Some(jid_ty());
                     folds.workers.insert(worker);
                     replacement = Some(call);
                 }
@@ -709,6 +709,16 @@ fn fold_in(
     }
 }
 
+/// What a push answers: the job id, nil for a job a bulk push holds and on a target without the push.
+pub(crate) fn jid_ty() -> Ty {
+    Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }
+}
+
+/// What a bulk push answers: its jobs' ids.
+fn jids_ty() -> Ty {
+    Ty::Array { elem: std::sync::Arc::new(Ty::Str) }
+}
+
 /// `perform_async_with(0.0, <queue>, <retry>, 2, argc, row…)` on
 /// `worker`: one job of a bulk push.
 fn async_with_call(span: Span, worker: &Expr, queue: Expr, retry: &str, row: Vec<Expr>) -> Expr {
@@ -723,7 +733,7 @@ fn async_with_call(span: Span, worker: &Expr, queue: Expr, retry: &str, row: Vec
             block: None,
             parenthesized: true,
         },
-        Ty::Nil,
+        jid_ty(),
     )
 }
 
@@ -962,7 +972,7 @@ fn fold_bulk(
     let end = typed(
         span,
         ExprNode::Send { recv: Some(base.clone()), method: Symbol::from("push_bulk_end"), args: vec![], block: None, parenthesized: false },
-        Ty::Nil,
+        jids_ty(),
     );
     let abort = typed(
         span,
@@ -976,17 +986,17 @@ fn fold_bulk(
     let guarded = typed(
         span,
         ExprNode::BeginRescue {
-            body: typed(span, ExprNode::Seq { exprs: vec![body, end] }, Ty::Nil),
+            body: typed(span, ExprNode::Seq { exprs: vec![body, end] }, jids_ty()),
             rescues: Vec::new(),
             else_branch: None,
             ensure: Some(Box::new(abort)),
             implicit: false,
         },
-        Ty::Nil,
+        jids_ty(),
     );
     folds.workers.insert(name.clone());
     folds.bulk.insert(name);
-    Some(typed(span, ExprNode::Seq { exprs: vec![begin, guarded] }, Ty::Nil))
+    Some(typed(span, ExprNode::Seq { exprs: vec![begin, guarded] }, jids_ty()))
 }
 
 /// Give every read of the block parameter `name` the type `ty`, where
@@ -1055,7 +1065,15 @@ pub fn bulk_wrappers(async_: &MethodDef) -> Vec<MethodDef> {
         })));
         m
     };
-    vec![begin, no_args("push_bulk_end"), no_args("push_bulk_abort")]
+    let mut end = no_args("push_bulk_end");
+    end.body = typed(span, ExprNode::Array { elements: Vec::new(), style: crate::expr::ArrayStyle::Brackets }, jids_ty());
+    end.signature = Some(Ty::Fn(Box::new(crate::ty::FnTy {
+        params: Vec::new().into(),
+        block: None,
+        ret: std::sync::Arc::new(jids_ty()),
+        effects: crate::effect::EffectSet::pure(),
+    })));
+    vec![begin, end, no_args("push_bulk_abort")]
 }
 
 /// The folds' errors: a `set(...)` before a worker's enqueue that isn't
@@ -1500,7 +1518,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
                         block: None,
                         parenthesized: true,
                     },
-                    Ty::Nil,
+                    if method == "bulk_end" { jids_ty() } else { Ty::Nil },
                 );
                 continue;
             }
@@ -1585,6 +1603,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
 /// `drain_registered` arm `job_class_side` writes.
 fn rewrite_enqueue(body: &mut Expr, plan: &NativePlan, args: Vec<Expr>) -> bool {
     let ExprNode::Seq { exprs } = &mut *body.node else { return false };
+    let mut rewritten = false;
     for e in exprs.iter_mut() {
         let ExprNode::If { then_branch, .. } = &mut *e.node else { continue };
         let ExprNode::If { cond, then_branch: enqueue, .. } = &mut *then_branch.node else { continue };
@@ -1602,11 +1621,27 @@ fn rewrite_enqueue(body: &mut Expr, plan: &NativePlan, args: Vec<Expr>) -> bool 
                 parenthesized: true,
             },
         );
-        call.ty = Some(Ty::Nil);
-        *enqueue = call;
-        return true;
+        call.ty = Some(jid_ty());
+        *enqueue = typed(span, ExprNode::Return { value: call }, Ty::Bottom);
+        rewritten = true;
+        break;
     }
-    false
+    // A job run in process has an id too, as under `Sidekiq::Testing.inline!`.
+    if rewritten && let Some(last) = exprs.last_mut() {
+        let span = last.span;
+        *last = typed(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("SecureRandom")] })),
+                method: Symbol::from("hex"),
+                args: vec![int_lit(span, 12)],
+                block: None,
+                parenthesized: true,
+            },
+            Ty::Str,
+        );
+    }
+    rewritten
 }
 
 fn is_active_job_call(e: &Expr, name: &str) -> bool {

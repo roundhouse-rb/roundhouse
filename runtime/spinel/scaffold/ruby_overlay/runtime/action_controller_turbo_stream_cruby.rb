@@ -123,6 +123,8 @@ module ActionController
           return super(status: status, content_type: content_type, location: location, **extra)
         end
       end
+      # Not dropped like the other options: the view has run by now, with nil for every local the forwarded Hash held.
+      raise ArgumentError, "locals: inside a forwarded Hash does not reach the template; write it at the render" unless locals.nil? || locals.empty?
       super(body, status: status, content_type: content_type, location: location)
     end
   end

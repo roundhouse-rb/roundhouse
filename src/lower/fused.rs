@@ -30,6 +30,7 @@ use crate::det::HashSet;
 pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_target::BuildTarget) {
     let skip_exclude = super::exclude_predicate::app_defines_exclude(app);
     let skip_in = super::in_predicate::app_defines_in(app);
+    let skip_to_date = super::inquiry::app_string_methods(app).contains(&crate::ident::Symbol::from("to_date"));
     let skip_including = super::including::app_defines_including(app);
     let skip_string_access = app.native_object_extend;
     let token_generators = super::secure_token::Generators::of(app);
@@ -42,7 +43,7 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
         let tokens = (owner, &token_generators);
         let in_controller = !own_redirect_back && owner.is_some_and(|o| controllers.contains(o));
         walk_postorder(body, &mut |e| {
-            rewrite_hook_node(e, skip_exclude, skip_in, skip_including, skip_string_access, &tokens, &site);
+            rewrite_hook_node(e, skip_exclude, skip_in, skip_to_date, skip_including, skip_string_access, &tokens, &site);
             if in_controller {
                 super::redirect_back::rewrite_node(e);
             }
@@ -52,7 +53,7 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
         let site = (None, &fold);
         let tokens = (None, &token_generators);
         walk_postorder(&mut view.body, &mut |e| {
-            rewrite_view_node(e, skip_exclude, skip_in, skip_including, skip_string_access, &tokens, &site);
+            rewrite_view_node(e, skip_exclude, skip_in, skip_to_date, skip_including, skip_string_access, &tokens, &site);
         });
     }
     super::for_each_test_body(app, &mut |body| {
@@ -537,6 +538,7 @@ fn rewrite_hook_node(
     e: &mut Expr,
     skip_exclude: bool,
     skip_in: bool,
+    skip_to_date: bool,
     skip_including: bool,
     skip_string_access: bool,
     tokens: &super::secure_token::Site<'_>,
@@ -582,6 +584,9 @@ fn rewrite_hook_node(
     // Last: produces `ActiveSupport.*` / Range nodes no earlier fused
     // rewrite keys on. `where_range_split` still runs sequentially
     // afterwards and walks those Ranges.
+    if !skip_to_date {
+        super::time_calendar::rewrite_string_to_date(e);
+    }
     super::time_calendar::rewrite_node(e);
 }
 
@@ -589,6 +594,7 @@ fn rewrite_view_node(
     e: &mut Expr,
     skip_exclude: bool,
     skip_in: bool,
+    skip_to_date: bool,
     skip_including: bool,
     skip_string_access: bool,
     tokens: &super::secure_token::Site<'_>,
@@ -625,6 +631,9 @@ fn rewrite_view_node(
     super::arel_attribute::rewrite_node(e);
     super::errors_full_messages::rewrite_node(e, full_messages);
     super::each_with_index::rewrite_node(e);
+    if !skip_to_date {
+        super::time_calendar::rewrite_string_to_date(e);
+    }
     super::time_calendar::rewrite_node(e);
 }
 

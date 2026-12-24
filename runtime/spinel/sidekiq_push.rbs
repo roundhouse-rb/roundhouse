@@ -24,19 +24,20 @@ module SidekiqPush
   end
 
   def self.later_at: (Float held, Float at) -> Float
-  def self.enqueue_native: (String job_class, String retry_json, String queue, String extra, Float at, Integer shape, String args_json) -> nil
+  def self.enqueue_native: (String job_class, String retry_json, String queue, String extra, Float at, Integer shape, String args_json) -> String?
   def self.native_value: (String | Integer | Float | bool | nil value) -> String
   class BulkBatch
     def initialize: (Integer limit) -> void
     def limit: () -> Integer
     def jobs: () -> Array[SidekiqPush::HeldNative]
+    def jids: () -> Array[String]
   end
 
   def self.bulk_begin: (Integer limit) -> nil
-  def self.bulk_end: () -> nil
+  def self.bulk_end: () -> Array[String]
   def self.bulk_abort: () -> nil
   def self.bulks: () -> Array[SidekiqPush::BulkBatch]
-  def self.flush_batch: (Array[SidekiqPush::HeldNative] held) -> nil
+  def self.flush_batch: (SidekiqPush::BulkBatch batch) -> nil
   def self.push_many: (String queue, Array[String] jsons) -> nil
   def self.enqueue_after_commit: (String job_class, String queue, Float at, String aj_json) -> nil
   def self.held: () -> Array[SidekiqPush::HeldPush]

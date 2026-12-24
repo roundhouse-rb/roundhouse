@@ -21,6 +21,20 @@ module ActiveSupport
     nil
   end
 
+  # String#to_date, on a value that may be a Date or a Time too. A request parameter comes as whatever the request held.
+  def self.value_to_date(value)
+    case value
+    when String
+      ActiveSupport.blank?(value) ? nil : Date.parse(value.to_s, false)
+    when Date
+      Date.new(value.year, value.month, value.day)
+    when Time
+      date_current(value)
+    else
+      raise NoMethodError, "undefined method 'to_date' for #{value.nil? ? "nil" : "an instance of #{value.class}"}"
+    end
+  end
+
   # ActiveSupport::TimeZone#strptime (`Time.zone.strptime`): the format's fields read in the app's zone.
   def self.zone_strptime(str, format)
     parts = Date._strptime(str, format)

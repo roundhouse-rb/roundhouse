@@ -1,6 +1,7 @@
 # Date-only temporal intrinsics. Emitted with the Date package only.
 module ActiveSupport
   def self.parse_db_date: (String? value) -> Date?
+  def self.value_to_date: (untyped value) -> Date?
   def self.zone_strptime: (String str, String format) -> Time?
   def self.format_db_date: (Date | String | nil value) -> String?
   def self.date_current: (Time now) -> Date

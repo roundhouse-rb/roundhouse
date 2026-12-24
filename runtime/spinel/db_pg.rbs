@@ -81,6 +81,7 @@ class PgConn
   def qc_end: () -> nil
   def qc_clear: () -> nil
   def qc_lookup: (String sql) -> Integer
+  def writing_cte?: (String sql) -> bool
   def qc_store: (PgStmt st) -> nil
   def client: () -> PgClientCore
   def changes: () -> Integer

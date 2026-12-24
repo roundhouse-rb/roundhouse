@@ -1180,7 +1180,10 @@ fn answer_files(graph: &Graph, sources: &[SourceFile], order: &load_order::LoadO
         .collect()
 }
 
-fn has_shorthand_call_syntax(text: &str) -> bool {
+fn has_unindexed_call_const_syntax(text: &str) -> bool {
+    if text.contains("url_helpers") {
+        return true;
+    }
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1355,11 +1358,25 @@ fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool, bool)> 
 
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             let shorthand = node.message_loc().is_none() && node.call_operator_loc().is_some();
-            if shorthand {
+            // Rubydex v0.4.2 treats `include`/`extend`/`prepend` as mixin sites
+            // and skips constant references inside non-constant call arguments
+            // such as `include Rails.application.routes.url_helpers`. Limit
+            // recovery to `url_helpers` mixin arguments so dynamic
+            // `extend(Object.class_eval(...))` keeps its diagnostic on unmodeled
+            // core classes.
+            let mixin_call = node.receiver().is_none()
+                && matches!(node.name().as_slice(), b"include" | b"extend" | b"prepend")
+                && node.arguments().is_some_and(|args| {
+                    args.arguments().iter().any(|arg| {
+                        arg.as_call_node()
+                            .is_some_and(|c| c.name().as_slice() == b"url_helpers")
+                    })
+                });
+            if shorthand || mixin_call {
                 self.inside += 1;
             }
             ruby_prism::visit_call_node(self, node);
-            if shorthand {
+            if shorthand || mixin_call {
                 self.inside -= 1;
             }
         }
@@ -1770,10 +1787,12 @@ fn answer_file(
         }
     }
     // Workaround for Rubydex v0.4.2 skipping arguments/receivers/blocks of
-    // shorthand `.()` calls (`fn.(JSON.generate(...))` / `fn. (...)`): recover
-    // any constant references omitted by Rubydex so both app declarations and
-    // modeled stdlib classes resolve the same way as inside `fn.call(...)`.
-    if has_shorthand_call_syntax(&source.text) {
+    // shorthand `.()` calls (`fn.(JSON.generate(...))` / `fn. (...)`) and
+    // non-constant arguments of `include`/`extend`/`prepend`
+    // (`include Rails.application.routes.url_helpers`): recover any constant
+    // references omitted by Rubydex so both app declarations and modeled
+    // stdlib classes resolve normally.
+    if has_unindexed_call_const_syntax(&source.text) {
         for (key, parts, rooted, in_singleton) in shorthand_call_const_refs(&source.text) {
             if answers.references.contains_key(&key) {
                 continue;

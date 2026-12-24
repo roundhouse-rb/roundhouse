@@ -987,6 +987,9 @@ impl Analyzer {
                 ("update_column", Ty::Bool),
                 ("update_columns", Ty::Bool),
                 ("update_attribute", Ty::Bool),
+                // The record itself, as `Base` in connection.rb answers a self call.
+                ("increment!", Ty::Untyped),
+                ("decrement!", Ty::Untyped),
                 // Untyped, not a column type: the column is named only at run time.
                 ("read_attribute", Ty::Untyped),
                 ("write_attribute", Ty::Untyped),

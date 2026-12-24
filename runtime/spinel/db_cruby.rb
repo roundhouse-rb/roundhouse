@@ -1500,20 +1500,26 @@ module Db
   end
 
   # A prepared write (a ROLLBACK too) first completes this fiber's partial
-  # replays and marks the ones reading on from an open statement stale, as
-  # `Db.write` does.
+  # replays and marks the ones reading on from an open statement stale, and
+  # empties the query cache, as `Db.write` does.
   def self.note_prepared_write(sql)
     is_write = write_sql?(sql)
     if is_write
       Fiber[:rh_exec_rowid] = nil
       Fiber[:rh_exec_changes] = nil
     end
+    return nil if !is_write
     partials = own_partials(false)
-    return nil if partials.nil? || partials.empty? || !is_write
-    # A ROLLBACK runs even when a completion fails, as through `Db.write`.
-    raw = sql.to_s
-    raw = raw.b unless raw.valid_encoding?
-    complete_before_write(raw.sub(QC_LEADING_TRIVIA, ""))
+    if !partials.nil? && !partials.empty?
+      # A ROLLBACK runs even when a completion fails, as through `Db.write`.
+      raw = sql.to_s
+      raw = raw.b unless raw.valid_encoding?
+      complete_before_write(raw.sub(QC_LEADING_TRIVIA, ""))
+    end
+    Fiber[:rh_qc_gen] = qc_generation + 1
+    qcache = Fiber[:rh_qcache]
+    qcache.clear unless qcache.nil?
+    nil
   end
 
 

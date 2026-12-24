@@ -494,6 +494,38 @@ def contract_15_query_cache_in_flight(s)
   nil
 end
 
+def contract_first_id(sql)
+  h = Db.prepare(sql)
+  id = Db.step?(h) ? Db.column_int(h, 0) : 0
+  Db.finalize(h)
+  id
+end
+
+def contract_16_prepared_write_empties_query_cache(s)
+  # A write run through `prepare` and `step?` empties the cache too (#2488):
+  # a cached read and one still being captured both read the database after it.
+  Db.exec("CREATE TABLE " + s + "prepared_writes (id INTEGER PRIMARY KEY)")
+  Db.exec("INSERT INTO " + s + "prepared_writes VALUES (1), (2), (3)")
+  cached = "SELECT id FROM " + s + "prepared_writes WHERE id = 2"
+  crossed = "SELECT id FROM " + s + "prepared_writes WHERE id > 1 ORDER BY id"
+  Db.query_cache_begin
+  check_int("a row before the prepared write", 2, contract_first_id(cached))
+  open = Db.prepare(crossed)
+  while Db.step?(open)
+  end
+  w = Db.prepare("DELETE FROM " + s + "prepared_writes WHERE id = 2 RETURNING id")
+  check("the prepared write returns its row", Db.step?(w))
+  while Db.step?(w)
+  end
+  Db.finalize(w)
+  Db.finalize(open)
+  check_int("the cached read after it", 0, contract_first_id(cached))
+  check_int("the read captured across it", 3, contract_first_id(crossed))
+  Db.query_cache_end
+  Db.exec("DROP TABLE " + s + "prepared_writes")
+  nil
+end
+
 def run_contract_cases(s)
   contract_01_tables(s)
   contract_02_inline_writes(s)
@@ -510,5 +542,6 @@ def run_contract_cases(s)
   contract_13_ar_nested(s)
   contract_14_capture(s)
   contract_15_query_cache_in_flight(s)
+  contract_16_prepared_write_empties_query_cache(s)
   nil
 end

@@ -812,3 +812,126 @@ fn indexes_and_defaults_keep_the_portable_grammar() {
         }
     }
 }
+
+#[test]
+fn trim_instr_and_strftime_check_constraints() {
+    // Portable string trimming functions render on both SQLite and PostgreSQL.
+    let trimmed = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table :notes, force: :cascade do |t|
+    t.text :body, null: false
+    t.check_constraint "length(trim(body)) > 0", name: "notes_body_present"
+    t.check_constraint "length(ltrim(body)) > 0 AND length(rtrim(body)) > 0", name: "notes_body_edges"
+  end
+end
+"#;
+    for database in [Some(SQLITE), None, Some(POSTGRES)] {
+        let schema = app_schema(trimmed, database).unwrap();
+        let sqlite = sqlite_ddl(&schema);
+        assert!(sqlite.contains("CHECK (length(trim(body)) > 0)"), "{sqlite}");
+        assert!(sqlite.contains("CHECK (length(ltrim(body)) > 0 AND length(rtrim(body)) > 0)"), "{sqlite}");
+        let pg = render_schema_statements_for(&schema, Dialect::Postgres).unwrap().join(";\n");
+        assert!(pg.contains("CHECK (length(trim(body)) > 0)"), "{pg}");
+    }
+
+    // `instr` stays gated behind SQLite's own CHECK grammar (`config/database.yml` = sqlite3)
+    // and is rejected for PostgreSQL rendering.
+    let url_check = "((url LIKE 'http://%' AND substr(url, 8, 1) NOT IN ('', '/')) OR (url LIKE 'https://%' AND substr(url, 9, 1) NOT IN ('', '/'))) AND instr(url, char(10)) = 0";
+    let links = format!(
+        r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table :links, force: :cascade do |t|
+    t.string :url, null: false
+    t.check_constraint {url_check:?}, name: "links_url_web"
+  end
+end
+"#
+    );
+    let sqlite_links = app_schema(&links, Some(SQLITE)).unwrap();
+    let links_ddl = sqlite_ddl(&sqlite_links);
+    assert!(links_ddl.contains(&format!("CHECK ({url_check})")), "{links_ddl}");
+    assert!(app_schema(&links, None).is_err());
+    assert!(!sqlite_ddl(&app_schema(&links, Some(POSTGRES)).unwrap()).contains("CHECK"));
+    assert!(render_schema_statements_for(&sqlite_links, Dialect::Postgres).is_err());
+
+    // Dedicated `instr`-only CHECK (without `substr`) must also be rejected for PostgreSQL DDL.
+    let instr_only = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table :links, force: :cascade do |t|
+    t.string :url, null: false
+    t.check_constraint "instr(url, char(10)) = 0", name: "links_no_lf"
+  end
+end
+"#;
+    let sqlite_instr_only = app_schema(instr_only, Some(SQLITE)).unwrap();
+    let pg_instr_err = render_schema_statements_for(&sqlite_instr_only, Dialect::Postgres).unwrap_err();
+    assert!(pg_instr_err.to_string().contains("instr(url, char(10)) = 0"), "{pg_instr_err}");
+
+    // Column default with `strftime('%Y', 'now')` stays permitted on SQLite.
+    let strftime_default = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table :years, force: :cascade do |t|
+    t.text :year, default: -> { "strftime('%Y', 'now')" }
+  end
+end
+"#;
+    assert!(app_schema(strftime_default, Some(SQLITE)).is_ok());
+
+    // `strftime` is accepted for SQLite CHECKs on date columns and rejected for PostgreSQL DDL.
+    let monthly = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table :periods, force: :cascade do |t|
+    t.date :month, null: false
+    t.check_constraint "strftime('%d', month) = '01'", name: "periods_first_day"
+  end
+end
+"#;
+    let sqlite_periods = app_schema(monthly, Some(SQLITE)).unwrap();
+    let periods_ddl = sqlite_ddl(&sqlite_periods);
+    assert!(periods_ddl.contains("CHECK (strftime('%d', month) = '01')"), "{periods_ddl}");
+    assert!(render_schema_statements_for(&sqlite_periods, Dialect::Postgres).is_err());
+
+    // Non-deterministic clock-reading `strftime` calls (literal or computed) and trimming over
+    // non-Rails-stored decimal columns stay refused at ingest.
+    for bad in [
+        "t.string :code\n    t.check_constraint \"strftime('%Y') > '2000'\", name: \"c\"",
+        "t.string :code\n    t.check_constraint \"strftime('%Y', 'now') > '2000'\", name: \"c\"",
+        "t.string :code\n    t.check_constraint \"strftime('%Y', 'n' || 'ow') > '2000'\", name: \"c\"",
+        "t.string :code\n    t.check_constraint \"strftime('%Y', trim('now')) > '2000'\", name: \"c\"",
+        "t.string :code\n    t.check_constraint \"strftime('%Y', code, 'localtime') > '2000'\", name: \"c\"",
+        "t.string :code\n    t.check_constraint \"strftime('%Y', code, trim('localtime')) > '2000'\", name: \"c\"",
+        "t.decimal :amount\n    t.check_constraint \"trim(amount) <> '0'\", name: \"c\"",
+        "t.decimal :amount\n    t.check_constraint \"ltrim(amount) <> '0'\", name: \"c\"",
+        "t.decimal :amount\n    t.check_constraint \"rtrim(amount) <> '0'\", name: \"c\"",
+    ] {
+        let schema_src = format!(
+            "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :items, force: :cascade do |t|\n    {bad}\n  end\nend\n"
+        );
+        assert!(app_schema(&schema_src, Some(SQLITE)).is_err(), "expected refusal for:\n{bad}");
+    }
+
+    // Verify SQLite actually enforces all three CHECKs as emitted.
+    let notes_ddl = sqlite_ddl(&app_schema(trimmed, Some(SQLITE)).unwrap());
+    let script = format!(
+        r#"
+require "sqlite3"
+db = SQLite3::Database.new(":memory:")
+db.execute_batch({notes_ddl:?})
+db.execute_batch({links_ddl:?})
+db.execute_batch({periods_ddl:?})
+db.execute("INSERT INTO notes (body) VALUES ('ok')")
+db.execute("INSERT INTO links (url) VALUES ('https://example.test/a')")
+db.execute("INSERT INTO periods (month) VALUES ('2026-04-01')")
+rejected = [
+  "INSERT INTO notes (body) VALUES ('   ')",
+  "INSERT INTO links (url) VALUES ('https://example.test/a' || char(10))",
+  "INSERT INTO links (url) VALUES ('ftp://example.test')",
+  "INSERT INTO periods (month) VALUES ('2026-04-02')",
+].all? do |sql|
+  begin
+    db.execute(sql)
+    false
+  rescue SQLite3::ConstraintException
+    true
+  end
+end
+puts rejected ? "ok" : "bad"
+"#
+    );
+    assert_ruby(&script, "ok\n");
+}

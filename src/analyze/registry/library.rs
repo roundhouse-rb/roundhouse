@@ -507,11 +507,13 @@ pub(in crate::analyze) fn register(
             if cls.parent.is_none() {
                 cls.parent = lc.parent.clone();
             }
-            // Not the job id String Sidekiq answers: `lower::job_class_side` runs the job inline and its wrapper answers nil.
+            // Not the job id Sidekiq answers under another adapter: `lower::job_class_side` runs the job inline and its
+            // wrapper answers nil.
+            let answer = if app.queue_adapter.as_deref() == Some("sidekiq") { crate::lower::sidekiq_native::jid_ty() } else { Ty::Nil };
             for m in ["perform_async", "perform_in", "perform_at"] {
                 cls.class_methods
                     .entry(Symbol::from(m))
-                    .or_insert(Ty::Nil);
+                    .or_insert(answer.clone());
             }
         }
         // `lower::job_class_side` takes the `include` out of the emitted class, so it is not an unresolved one.

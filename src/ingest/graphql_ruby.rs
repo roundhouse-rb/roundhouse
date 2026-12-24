@@ -1507,24 +1507,6 @@ fn root_types(
 /// A constant written inside `scope`, resolved against `known` the way
 /// Ruby's lexical lookup would find it (innermost namespace first).
 fn resolve_const(path: &[Symbol], scope: &ClassId, known: &HashSet<ClassId>) -> Option<ClassId> {
-    // `::Types::Foo` keeps its root as an empty first segment, and skips the
-    // lexical walk: only the top level answers it.
-    if path.first().is_some_and(|s| s.as_str().is_empty()) {
-        let id = ClassId(Symbol::from(
-            path[1..]
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join("::"),
-        ));
-        return known.contains(&id).then_some(id);
-    }
-    let written: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
-    let segments: Vec<&str> = scope.0.as_str().split("::").collect();
-    (0..=segments.len()).rev().find_map(|n| {
-        let mut candidate: Vec<&str> = segments[..n].to_vec();
-        candidate.extend(&written);
-        let id = ClassId(Symbol::from(candidate.join("::")));
-        known.contains(&id).then_some(id)
-    })
+    super::lexical_const::resolve(path, scope.0.as_str(), |name| known.contains(&ClassId(Symbol::from(name))))
+        .map(|name| ClassId(Symbol::from(name.as_str())))
 }

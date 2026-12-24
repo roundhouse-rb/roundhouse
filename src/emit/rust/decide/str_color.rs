@@ -1070,6 +1070,7 @@ mod tests {
 
     fn class(name: &str, methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(Symbol::from(name)),
             is_module: false,
             parent: None,

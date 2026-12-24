@@ -152,6 +152,7 @@ fn module_singleton_shape() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -285,6 +286,7 @@ fn module_singleton_does_not_fire_on_plain_class() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -418,6 +420,7 @@ fn raise_panic_peephole() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -515,6 +518,7 @@ fn time_now_utc_iso8601_peephole() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -606,6 +610,7 @@ fn include_array_recv_routes_to_slices_contains() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -691,6 +696,7 @@ fn negative_index_rewrites_to_len_minus_n() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -865,6 +871,7 @@ fn class_reflection_rewrites() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -962,6 +969,7 @@ fn bare_new_in_class_method_resolves_to_constructor() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -1117,6 +1125,7 @@ fn implicit_self_method_call_resolution() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -1219,6 +1228,7 @@ fn each_array_block_shape() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -1311,6 +1321,7 @@ fn each_hash_block_shape() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -1400,6 +1411,7 @@ fn map_array_block_shape() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -1510,6 +1522,7 @@ fn empty_body_with_nonvoid_return_synthesizes_zero_value() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -1629,6 +1642,7 @@ fn typed_empty_literals_back_propagate() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -1923,6 +1937,7 @@ fn nil_check_to_comma_ok_rewrites_pair() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 
@@ -2021,6 +2036,7 @@ fn nil_check_to_comma_ok_skips_non_hash_receiver() {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        is_sorbet_generic: false,
         class_ivar_initializers: Vec::new(),
     };
 

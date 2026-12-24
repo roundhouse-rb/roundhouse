@@ -1381,6 +1381,7 @@ mod tests {
     }
     fn render_via_elixir(methods: Vec<MethodDef>) -> String {
         let class = LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(sym("Ctl")),
             is_module: false,
             parent: None,
@@ -1617,6 +1618,7 @@ mod tests {
         // initialize isn't threaded by the pipeline; emit_constructor calls
         // thread_constructor_body itself. Render it through a class.
         let class = LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(sym("Flash")),
             is_module: false,
             parent: None,

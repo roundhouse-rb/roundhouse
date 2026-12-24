@@ -56,6 +56,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
 ) -> IngestResult<Taken> {
     let mut taken = Taken::default();
     let mut module = LibraryClass {
+        is_sorbet_generic: false,
         name: ClassId(Symbol::from(MODULE)),
         is_module: true,
         parent: None,

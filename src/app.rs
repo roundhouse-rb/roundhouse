@@ -1886,6 +1886,7 @@ mod includers_of_modules_tests {
 
     fn opening(name: &str, is_module: bool, includes: &[&str]) -> LibraryClass {
         LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(Symbol::from(name)),
             is_module,
             parent: None,

@@ -301,6 +301,7 @@ fn consume_installs(app: &mut App) {
 
 fn placeholder() -> LibraryClass {
     LibraryClass {
+        is_sorbet_generic: false,
         name: crate::ident::ClassId(crate::ident::Symbol::from("")),
         is_module: true,
         parent: None,

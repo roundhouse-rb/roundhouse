@@ -426,6 +426,7 @@ pub(super) fn install<V: Vfs + ?Sized>(
         return Ok(());
     }
     app.library_classes.push(crate::dialect::LibraryClass {
+        is_sorbet_generic: false,
         name,
         is_module: false,
         parent: None,

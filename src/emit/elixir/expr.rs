@@ -2954,6 +2954,7 @@ mod tests {
 
         fn lib(name: &str) -> LibraryClass {
             LibraryClass {
+                is_sorbet_generic: false,
                 name: ClassId(Symbol::from(name)),
                 is_module: false,
                 parent: None,
@@ -3084,6 +3085,7 @@ mod tests {
             parenthesized: true,
         }));
         let class = LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(sym("ActionController::Base")),
             is_module: false,
             parent: None,
@@ -3326,6 +3328,7 @@ mod tests {
             mutates_self: false,
         };
         let vh = LibraryClass {
+            is_sorbet_generic: false,
             name: ClassId(Symbol::from("ActionView::ViewHelpers")),
             is_module: true,
             parent: None,

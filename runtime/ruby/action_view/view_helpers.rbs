@@ -47,6 +47,7 @@ module ActionView
   def self.tag_attr: (String key, untyped value) -> String
   def self.escaped_or_nil: (untyped value) -> String?
   def self.nested_tag_attr: (String key, untyped value) -> String
+    def self.slot_attr: (String key, String? value) -> String
     # Percent-encoding for a query-string value; ASCII-only (see the .rb).
     def self.url_encode: (String s) -> String
     def self.erb_url_encode: (String s) -> String

@@ -452,7 +452,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         // accumulator name carries the slot so nested captures of
         // different slots can't shadow each other.
         ExprNode::Send { recv: None, method, args, block: Some(block), .. }
-            if method.as_str() == "content_for" && args.len() == 1 =>
+            if matches!(method.as_str(), "content_for" | "provide") && args.len() == 1 && !ctx.app_helper_names.contains(method.as_str()) =>
         {
             let Some(slot) = extract_sym_or_str(&args[0]) else {
                 return vec![todo_io_append("dynamic content_for slot", stmt.span)];
@@ -460,7 +460,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             let ExprNode::Lambda { body, .. } = &*block.node else {
                 return vec![todo_io_append("content_for block shape", stmt.span)];
             };
-            let cap = format!("cf_{slot}");
+            let cap = slot_accumulator(slot);
             let cap_ctx = ViewCtx { accumulator: cap.clone(), ..ctx.inlined() };
             let mut out = vec![assign_accumulator_string_new(&cap)];
             if body_writes_erb_buf(body) {
@@ -475,9 +475,9 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         for s in lead {
                             out.extend(walk_stmt(s, &cap_ctx));
                         }
-                        out.extend(emit_io_append(last, &cap_ctx));
+                        out.extend(block_text(last, &cap_ctx));
                     }
-                    _ => out.extend(emit_io_append(body, &cap_ctx)),
+                    _ => out.extend(block_text(body, &cap_ctx)),
                 }
             }
             // The capture is an ACCUMULATOR, and on a strict target
@@ -503,13 +503,10 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             if let Some(out) = emit_turbo_drive_directive(method.as_str(), args, stmt.span) {
                 return out;
             }
-            if let Some(ViewHelperKind::ContentForSetter { slot, body }) =
-                classify_view_helper(method.as_str(), args)
+            if !ctx.app_helper_names.contains(method.as_str())
+                && let Some(ViewHelperKind::ContentForSetter { slot, body }) = classify_view_helper(method.as_str(), args)
             {
-                return vec![view_helpers_call(
-                    "content_for_set",
-                    vec![lit_sym(Symbol::from(slot)), body.clone()],
-                )];
+                return content_for_deposit(slot, body, ctx);
             }
             // Statement-position render (`<% render partial:
             // 'stories/subnav' %>` — no `=`): Rails evaluates the
@@ -956,6 +953,36 @@ fn emit_capture_return_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
 /// from a `_buf = _buf + ARG` step. Splits into text-chunk vs.
 /// output-interpolation handling — the latter goes through the
 /// helper / partial / auto-escape classifiers.
+/// A String slot (`"og-title"`) need not be a name.
+fn slot_accumulator(slot: &str) -> String {
+    let name: String = slot.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    format!("cf_{name}")
+}
+
+/// What a block answers. Its text is Ruby's, not the template's, which `emit_io_append` would write as it is.
+fn block_text(value: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
+    match &*value.node {
+        ExprNode::Lit { value: Literal::Str { value: text } } => vec![accumulator_append_call(lit_str(super::html_escape_fold(text)), ctx)],
+        _ => emit_io_append(value, ctx),
+    }
+}
+
+/// The value goes into the slot as `<%= value %>` would be written, since `yield :slot` and `content_for(:slot)` write the
+/// slot as it is: a title of a user's was markup in every layout's `<title>`.
+fn content_for_deposit(slot: &str, value: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
+    let set = |value: Expr| view_helpers_call("content_for_set", vec![lit_sym(Symbol::from(slot)), value]);
+    if let ExprNode::Lit { value: Literal::Str { value: text } } = &*value.node {
+        return vec![set(lit_str(super::html_escape_fold(text)))];
+    }
+    // Its own, not the slot's block's, which this may stand in.
+    let cap = format!("{}_at_{}", slot_accumulator(slot), value.span.start);
+    let cap_ctx = ViewCtx { accumulator: cap.clone(), ..ctx.inlined() };
+    let mut out = vec![assign_accumulator_string_new(&cap)];
+    out.extend(emit_io_append(value, &cap_ctx));
+    out.push(set(accumulator_result_ref(&cap)));
+    out
+}
+
 fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // Text chunk → io << "literal".
     if let ExprNode::Lit { value: Literal::Str { .. } } = &*arg.node {
@@ -977,6 +1004,14 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             args.iter_mut().skip(condition).for_each(|a| super::predicates::ground_blank_calls(a, ctx.app_has_own_blank));
         }
         inner = &grounded;
+    }
+
+    // `<%= content_for :page_title, x %>` deposits and shows nothing, as the setter answers nil.
+    if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*inner.node
+        && !ctx.app_helper_names.contains(method.as_str())
+        && let Some(ViewHelperKind::ContentForSetter { slot, body }) = classify_view_helper(method.as_str(), args)
+    {
+        return content_for_deposit(slot, body, ctx);
     }
 
     // `<%= yield %>` and `<%= yield :slot %>` — appears in layouts
@@ -2263,6 +2298,74 @@ fn receiver_classes(r: &Expr) -> Option<(Vec<String>, bool)> {
     (of(r.ty.as_ref()?, &mut out) && !out.is_empty()).then_some((out, false))
 }
 
+/// A slot's text, which was escaped when it went in: `content_for(:title)`, its `presence`, or it `|| @site.name`, where
+/// what stands in for it is not escaped yet. `marked` answers a stand-in that is.
+fn slot_value(e: &Expr, marked: &dyn Fn(&Expr) -> Option<Expr>) -> Option<Expr> {
+    match &*e.node {
+        ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface, left, right } => {
+            let left = slot_value(left, marked)?;
+            let right = slot_value(right, marked).or_else(|| marked(right)).unwrap_or_else(|| {
+                if matches!(right.ty, Some(crate::ty::Ty::Str)) || matches!(&*right.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. }) {
+                    view_helpers_call("html_escape", vec![coerce_to_s(right.clone())])
+                } else {
+                    // Not `html_escape(right.to_s)`: a nil as "" would end the chain before `|| "Site"`.
+                    view_helpers_call("escaped_or_nil", vec![right.clone()])
+                }
+            });
+            Some(Expr::new(e.span, ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: *surface, left, right }))
+        }
+        // A `link_to`'s options are not lowered yet.
+        ExprNode::Send { recv: None, method, args, block: None, .. } if method.as_str() == "content_for" && args.len() == 1 => Some(e.clone()),
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. } => {
+            let on = |owner: &[&str]| matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).eq(owner.iter().copied()));
+            match (method.as_str(), args.as_slice()) {
+                ("content_for_get" | "get_slot", [_]) if on(&["ActionView", "ViewHelpers"]) => Some(e.clone()),
+                // Around what was escaped just now, not around the text as it was written.
+                ("presence", []) => {
+                    let mut out = e.clone();
+                    if let ExprNode::Send { recv, .. } = &mut *out.node {
+                        *recv = Some(slot_value(r, marked)?);
+                    }
+                    Some(out)
+                }
+                ("presence", [text]) if on(&["ActiveSupport"]) => {
+                    let mut out = e.clone();
+                    if let ExprNode::Send { args, .. } = &mut *out.node {
+                        args[0] = slot_value(text, marked)?;
+                    }
+                    Some(out)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The escapes left around a slot's text once a view is lowered, in an attribute mostly (`content: content_for(:og)`):
+/// a second one showed `&amp;lt;`.
+pub(super) fn escape_slots_once(e: &mut Expr) {
+    e.node.for_each_child_mut(&mut escape_slots_once);
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *e.node else { return };
+    if !matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).eq(["ActionView", "ViewHelpers"])) {
+        return;
+    }
+    match (method.as_str(), args.as_mut_slice()) {
+        ("html_escape", [text]) => {
+            if let Some(slot) = slot_value(unwrap_to_s(text), &|_| None) {
+                *e = coerce_to_s(slot);
+            }
+        }
+        ("tag_attr" | "nested_tag_attr", [_, value]) => {
+            if let Some(slot) = slot_value(value, &|_| None) {
+                *value = slot;
+                *method = Symbol::from("slot_attr");
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The value of a lowered expression that Rails holds as an html-safe
 /// buffer, ready to write unescaped, or `None` when it has to be escaped
 /// as a whole. A buffer is an escape the view helpers applied
@@ -2281,6 +2384,9 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         let left = safe_buffer_value(left, ctx)?;
         let right = view_helpers_call("html_escape", vec![right.clone()]);
         return Some(Expr::new(e.span, ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: *surface, left, right }));
+    }
+    if let Some(slot) = slot_value(e, &|other| safe_buffer_value(other, ctx)) {
+        return Some(slot);
     }
     let ExprNode::Send { recv: Some(r), method, args, block: None, parenthesized } = &*e.node else {
         return None;

@@ -2141,6 +2141,11 @@ module ActionView
       value.is_a?(String) ? value.to_s : ""
     end
 
+    # What a helper's `content_for` block answers, before `capture` takes it: text, where it is a String.
+    def self.block_text(value)
+      value.is_a?(String) ? html_escape(value) : value
+    end
+
     # Rails appends to the view's output buffer; emitted views write
     # through `io <<` and have none, so there is nothing to append to.
     # Kept as the loud failure the CRuby overlay made it — a call site

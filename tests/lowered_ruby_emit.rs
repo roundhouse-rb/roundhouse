@@ -2129,16 +2129,17 @@ fn lowered_layout_view_content_for_default_via_bool_op() {
     // left side is a bare `content_for(:title)` Send. The auto-
     // escape path's `rewrite_helpers_in_expr` recurses through the
     // BoolOp and rewrites the inner helper to its ViewHelpers
-    // form before the html_escape wrap is added. The `.to_s`
-    // coercion wraps the whole BoolOp in parens — without them the
-    // `.to_s` would bind only to the `"Real Blog"` right operand.
+    // form. No html_escape around the whole: the slot's text was
+    // escaped when it went in. The `.to_s` coercion wraps the whole
+    // BoolOp in parens — without them the `.to_s` would bind only to
+    // the `"Real Blog"` right operand.
     let files = lowered_real_blog_views();
     let src = find(&files, "app/views/layouts/application.rb");
     assert!(
         src.contains(
-            "ActionView::ViewHelpers.html_escape((ActionView::ViewHelpers.content_for_get(:title) || \"Real Blog\").to_s)"
+            "<< (ActionView::ViewHelpers.content_for_get(:title) || \"Real Blog\").to_s"
         ),
-        "expected nested helper rewrite under parenthesized BoolOp + .to_s + outer html_escape; got:\n{src}",
+        "expected nested helper rewrite under parenthesized BoolOp + .to_s; got:\n{src}",
     );
     // Make sure the raw `content_for(:title)` Send did not survive.
     assert!(

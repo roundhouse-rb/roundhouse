@@ -1044,7 +1044,7 @@ pub fn classify_view_helper<'a>(
             let slot = extract_sym_or_str(&args[0])?;
             Some(ViewHelperKind::ContentForGetter { slot })
         }
-        ("content_for", 2) => {
+        ("content_for" | "provide", 2) => {
             let slot = extract_sym_or_str(&args[0])?;
             Some(ViewHelperKind::ContentForSetter {
                 slot,

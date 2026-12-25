@@ -208,6 +208,11 @@ module ActionView
       value.nil? ? "" : " #{key}=\"#{attr_escape(attr_value_text(key, value))}\""
     end
 
+    # A slot's text as an attribute: escaped when it went in, but a block's own markup holds plain quotes.
+    def self.slot_attr(key, value)
+      value.nil? ? "" : " #{key}=\"#{value.to_s.gsub("\"", "&quot;")}\""
+    end
+
     # The text side of `<%= text || tag %>`, escaped where there is one.
     def self.escaped_or_nil(value)
       value.nil? || value.is_a?(FalseClass) ? nil : html_escape(value.to_s)

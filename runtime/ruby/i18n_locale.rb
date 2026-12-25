@@ -411,13 +411,10 @@ module I18n
     return [] if found.length < 2
     cursor = [1]
     out = []
-    while cursor[0] < found.length
-      if found[cursor[0]] == "{"
-        cursor[0] = cursor[0] + 1
-        out << decode_opaque_map(found, cursor, options)
-      else
-        cursor[0] = found.length
-      end
+    # Not ended by moving the cursor past the list: where Spinel holds the length boxed, the cursor is no Array[Integer].
+    while cursor[0] < found.length && found[cursor[0]] == "{"
+      cursor[0] = cursor[0] + 1
+      out << decode_opaque_map(found, cursor, options)
     end
     out
   end

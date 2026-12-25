@@ -16,8 +16,15 @@ const MODEL: &str = r##"
       [1.5, text.length].to_json,
       { t: text }.to_json(escape: false),
       JSON.generate([text]),
+      to_json_given([text]),
+      to_json_given([{ t: text }]),
+      to_json_given([nil]),
     ]
   end
+
+  # `values` is of several types, and what `first` answers of none known.
+  def self.to_json_given(values) = to_json_first(values).to_json
+  def self.to_json_first(values) = values.first
 "##;
 
 pub const SCRIPT: &str = r##"want = [
@@ -29,6 +36,9 @@ pub const SCRIPT: &str = r##"want = [
   "[1.5,12]",
   "{\"t\":\"</script>&\\\"é\"}",
   "[\"</script>&\\\"é\"]",
+  "\"\\u003c/script\\u003e\\u0026\\\"é\"",
+  "{\"t\":\"\\u003c/script\\u003e\\u0026\\\"é\"}",
+  "null",
 ]
 got = Article.to_json_got
 want.each_with_index { |value, i| raise "#{i}: want #{value}, got #{got[i]}" unless got[i] == value }

@@ -24,7 +24,9 @@
 //! `as_json`-then-encode, which the `as_json_*` passes own and which
 //! answers a different string (the model's declared shape, not its
 //! ivars) — and so is an untyped one, where the receiver could be
-//! anything and the rewrite would be a guess.
+//! anything and the rewrite would be a guess: its own `to_json` is
+//! called, and the answer escaped, which Spinel's does not do. So is one
+//! of several types, no class of the app's among them.
 //!
 //! DIVERGENCE: ActiveSupport's `to_json` walks `as_json` first, so a
 //! Time value renders in Rails' ISO-8601 form where `JSON.generate`
@@ -99,6 +101,11 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
             args.push(receiver);
             *parenthesized = true;
             expr.ty = Some(Ty::Str);
+        } else if !escape_false && !span.is_synthetic() && !has_custom_class && recv.as_ref().is_some_and(|r| !matches!(r.ty, Some(Ty::Int | Ty::Float | Ty::Bool | Ty::Nil))) {
+            let mut call = std::mem::replace(expr, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+            // The walk comes here twice: without its place in the source, the call is not escaped again.
+            call.span = crate::span::Span::synthetic();
+            *expr = module_call(span, "JsonBuilder", "escape_html_entities", call);
         }
         return;
     }

@@ -45,6 +45,28 @@ pub(super) fn push_validate_method(
     let defaulted_attrs: crate::det::HashSet<Symbol> =
         super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
     let encrypted_attrs: crate::det::HashSet<Symbol> = crate::lower::encrypts::encrypted_columns(model);
+    let serialized_attrs: crate::det::HashSet<Symbol> = crate::lower::serialize::serialize_decls(model)
+        .into_iter()
+        .map(|d| d.column)
+        .chain(
+            table
+                .iter()
+                .flat_map(|t| t.columns.iter())
+                .filter(|c| matches!(c.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb))
+                .map(|c| c.name.clone()),
+        )
+        .collect();
+    let temporal_attrs: crate::det::HashSet<Symbol> = table
+        .iter()
+        .flat_map(|t| t.columns.iter())
+        .filter(|c| {
+            matches!(
+                c.col_type,
+                crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time
+            )
+        })
+        .map(|c| c.name.clone())
+        .collect();
 
     let has_persisted = model.parent.is_some()
         || includes_active_model_model(model)
@@ -95,7 +117,16 @@ pub(super) fn push_validate_method(
                 // Nor for an attribute no column holds (Devise's `password`): Rails validates what its reader answers.
                 let virtual_attr = attr_ty.is_none() && !is_assoc && attachment.is_none() && !is_collection && !own_ivar_accessor(model, &v.attribute);
                 // Nor where the model writes its own reader over the column's or the accessor's: Rails validates what that answers.
-                let through_reader = store_attrs.contains(&v.attribute) || defaulted_attrs.contains(&v.attribute) || encrypted_attrs.contains(&v.attribute) || virtual_attr || own_reader;
+                // On runtime-relation targets, JSON/serialized columns store raw JSON text (`"[]"`) in `@<col>`,
+                // so presence/absence/length validations must read the decoded value through the reader.
+                let decoded_serialized = runtime_relation == super::RuntimeRelation::Present
+                    && serialized_attrs.contains(&v.attribute);
+                let through_reader = store_attrs.contains(&v.attribute)
+                    || defaulted_attrs.contains(&v.attribute)
+                    || encrypted_attrs.contains(&v.attribute)
+                    || decoded_serialized
+                    || virtual_attr
+                    || own_reader;
                 for rule in &v.rules {
                     // The enum's own `validate: true` check lists the stored values, which is what the slot holds. A reader the
                     // model writes answers the label, as Rails' enum reader does, and Rails validates through it.
@@ -150,6 +181,30 @@ pub(super) fn push_validate_method(
                             ),
                             None => check,
                         }]
+                    } else if is_assoc && matches!(rule, ValidationRule::Absence) {
+                        let reader = Expr::new(
+                            Span::synthetic(),
+                            ExprNode::Send {
+                                recv: None,
+                                method: v.attribute.clone(),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            },
+                        );
+                        vec![if_with_nil_else(
+                            Expr::new(
+                                Span::synthetic(),
+                                ExprNode::Send {
+                                    recv: Some(send(reader, "nil?", vec![])),
+                                    method: Symbol::from("!"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                },
+                            ),
+                            errors_push(v.attribute.as_str(), msgs.error(v.attribute.as_str(), "present", &Default::default())),
+                        )]
                     } else if is_collection && matches!(rule, ValidationRule::Presence) {
                         let reader = Expr::new(
                             Span::synthetic(),
@@ -164,6 +219,30 @@ pub(super) fn push_validate_method(
                         vec![if_with_nil_else(
                             send(reader, "empty?", vec![]),
                             errors_push(v.attribute.as_str(), msgs.error(v.attribute.as_str(), "blank", &Default::default())),
+                        )]
+                    } else if is_collection && matches!(rule, ValidationRule::Absence) {
+                        let reader = Expr::new(
+                            Span::synthetic(),
+                            ExprNode::Send {
+                                recv: None,
+                                method: v.attribute.clone(),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            },
+                        );
+                        vec![if_with_nil_else(
+                            Expr::new(
+                                Span::synthetic(),
+                                ExprNode::Send {
+                                    recv: Some(send(reader, "empty?", vec![])),
+                                    method: Symbol::from("!"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                },
+                            ),
+                            errors_push(v.attribute.as_str(), msgs.error(v.attribute.as_str(), "present", &Default::default())),
                         )]
                     } else if let (Some(kind), ValidationRule::Presence) = (attachment, rule) {
                         vec![if_with_nil_else(
@@ -242,10 +321,32 @@ pub(super) fn push_validate_method(
                         }
                     }
                     if let ValidationRule::Uniqueness { scope, .. } = rule {
+                        if runtime_relation == super::RuntimeRelation::Present {
+                            // Temporal columns (Date/DateTime/Time) store text in `@<col>_raw`,
+                            // not `@<col>`, so uniqueness checks must read through the column reader.
+                            let val_col = query_column(model, v.attribute.as_str());
+                            if temporal_attrs.contains(&v.attribute) {
+                                for check in &mut produced {
+                                    read_through_reader(check, &v.attribute);
+                                }
+                            }
+                            if val_col != v.attribute && temporal_attrs.contains(&val_col) {
+                                for check in &mut produced {
+                                    read_through_reader(check, &val_col);
+                                }
+                            }
+                        }
                         for scope_attr in scope {
-                            if encrypted_attrs.contains(scope_attr) {
+                            let scope_col = query_column(model, scope_attr.as_str());
+                            if encrypted_attrs.contains(scope_attr)
+                                || (runtime_relation == super::RuntimeRelation::Present
+                                    && (temporal_attrs.contains(scope_attr) || temporal_attrs.contains(&scope_col)))
+                            {
                                 for check in &mut produced {
                                     read_through_reader(check, scope_attr);
+                                    if scope_col != *scope_attr {
+                                        read_through_reader(check, &scope_col);
+                                    }
                                 }
                             }
                         }
@@ -925,7 +1026,14 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             Expr::new(span, ExprNode::Send { recv, method: Symbol::from(method), args, block: None, parenthesized: true })
         };
         let lit_str = |s: &str| Expr::new(span, ExprNode::Lit { value: Literal::Str { value: s.to_string() } });
-        let message = send(Some(lit_str("Validation failed: ")), "+", vec![send(Some(send(None, "errors", vec![])), "join", vec![lit_str(", ")])]);
+        let invalid_prefix = model
+            .i18n
+            .catalog()
+            .lookup("activemodel.errors.messages.model_invalid")
+            .or_else(|| model.i18n.catalog().lookup("errors.messages.model_invalid"))
+            .and_then(|t| t.strip_suffix("%{errors}"))
+            .unwrap_or("Validation failed: ");
+        let message = send(Some(lit_str(invalid_prefix)), "+", vec![send(Some(send(None, "errors", vec![])), "join", vec![lit_str(", ")])]);
         let error = send(
             Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from(""), Symbol::from("ActiveModel"), Symbol::from("ValidationError")] })),
             "new",

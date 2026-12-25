@@ -1051,12 +1051,12 @@ pub fn classify_view_helper<'a>(
                 body: &args[1],
             })
         }
-        ("link_to", 2) => Some(ViewHelperKind::LinkTo {
+        ("link_to", 2) if !args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) => Some(ViewHelperKind::LinkTo {
             text: &args[0],
             url: &args[1],
             opts: None,
         }),
-        ("link_to", 3) => Some(ViewHelperKind::LinkTo {
+        ("link_to", 3) if !args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) => Some(ViewHelperKind::LinkTo {
             text: &args[0],
             url: &args[1],
             opts: Some(&args[2]),

@@ -2207,9 +2207,29 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             let mut excluded: Vec<String> = Vec::new();
             let mut video_args: Option<String> = None;
             let mut previewer_replacement: Option<String> = None;
+            let mut draw_routes_override: Option<bool> = None;
+            let scan_draw_routes = |bytes: &[u8], out: &mut Option<bool>| {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    for line in text.lines() {
+                        let code = line.split('#').next().unwrap_or("").trim();
+                        if let Some(idx) = code.find("config.active_storage.draw_routes") {
+                            let rest = code[idx + "config.active_storage.draw_routes".len()..].trim();
+                            if let Some(val) = rest.strip_prefix('=') {
+                                match val.trim() {
+                                    "false" => *out = Some(false),
+                                    "true" => *out = Some(true),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            scan_draw_routes(&source, &mut draw_routes_override);
             if vfs.is_dir(&init_dir) {
                 for entry in read_rb_files(vfs, &init_dir)? {
                     if let Ok(bytes) = vfs.read(&entry) {
+                        scan_draw_routes(&bytes, &mut draw_routes_override);
                         excluded.extend(extract_variable_content_type_exclusions(&bytes));
                         match extract_video_preview_arguments(&bytes) {
                             VideoPreviewArgsExtract::Value(a) => video_args = Some(a),
@@ -2263,6 +2283,13 @@ end
   [{replacement}]
 end
 "
+                )) {
+                    methods.append(&mut synth);
+                }
+            }
+            if let Some(draw_routes) = draw_routes_override {
+                if let Ok(mut synth) = crate::runtime_src::parse_methods(&format!(
+                    "def active_storage_draw_routes\n  {draw_routes}\nend\n"
                 )) {
                     methods.append(&mut synth);
                 }
@@ -18912,8 +18939,9 @@ pub(crate) enum FilterParametersLine {
 /// parses it whole (comments and trailing commas inside the list are
 /// Ruby's to skip). `%i[...]` and `%w[...]` lists count as literals.
 pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLine> {
-    let source = String::from_utf8_lossy(source);
-    let lines: Vec<&str> = source.lines().collect();
+    let source_str = String::from_utf8_lossy(source);
+    let bindings = collect_filter_parameter_bindings(source, &source_str);
+    let lines: Vec<&str> = source_str.lines().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -18950,7 +18978,7 @@ pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLi
                     .as_program_node()
                     .is_some_and(|p| p.statements().body().iter().next().is_some());
                 (has_operand && parsed.errors().next().is_none())
-                    .then(|| filter_parameter_list(&parsed, &text))
+                    .then(|| filter_parameter_list(&parsed, &text, &bindings))
             };
             if found.is_some() {
                 filters = found;
@@ -18985,37 +19013,197 @@ fn filter_parameters_mutation(rest: &str) -> bool {
         || matches!(name.as_str(), "push" | "append" | "concat" | "unshift" | "prepend" | "insert" | "replace" | "clear" | "delete" | "delete_at" | "delete_if" | "keep_if" | "pop" | "shift" | "fill")
 }
 
+/// Key for a `...config.x.<seg1>.<seg2>` or `...configuration.x.<seg1>` read/write
+/// chain (e.g. `Rails.application.config.x.secret_parameters` -> `"config.x.secret_parameters"`).
+fn config_x_binding_key(node: &ruby_prism::Node<'_>, write_attr: Option<&str>) -> Option<String> {
+    fn collect_segs(node: &ruby_prism::Node<'_>, segs: &mut Vec<String>) -> bool {
+        let Some(call) = node.as_call_node() else { return false };
+        let name = super::util::constant_id_str(&call.name());
+        if name == "x" {
+            return call.receiver().and_then(|r| r.as_call_node()).is_some_and(|rc| {
+                matches!(
+                    super::util::constant_id_str(&rc.name()),
+                    "config" | "configuration"
+                )
+            });
+        }
+        segs.push(name.to_string());
+        call.receiver().is_some_and(|r| collect_segs(&r, segs))
+    }
+    let mut segs: Vec<String> = Vec::new();
+    if let Some(attr) = write_attr {
+        segs.push(attr.to_string());
+    }
+    if !collect_segs(node, &mut segs) || segs.is_empty() {
+        return None;
+    }
+    segs.reverse();
+    Some(format!("config.x.{}", segs.join(".")))
+}
+
+/// Collect same-file bindings of literal filter-parameter arrays (`local = [...]`,
+/// `CONST = [...]`, `config.x.foo = [...]`, optionally `.freeze` or `+`-joined)
+/// so `config.filter_parameters += config.x.secret_parameters + extra_filters`
+/// resolves statically.
+fn collect_filter_parameter_bindings(
+    source: &[u8],
+    source_str: &str,
+) -> HashMap<String, (Vec<String>, bool)> {
+    let mut bindings: HashMap<String, (Vec<String>, bool)> = HashMap::default();
+    let parsed = ruby_prism::parse(source);
+    let Some(program) = parsed.node().as_program_node() else {
+        return bindings;
+    };
+    fn walk_stmts(
+        stmts: &ruby_prism::StatementsNode<'_>,
+        source_str: &str,
+        bindings: &mut HashMap<String, (Vec<String>, bool)>,
+    ) {
+        for stmt in stmts.body().iter() {
+            if let Some(lv) = stmt.as_local_variable_write_node() {
+                if let Some(val) = filter_parameter_expr(&lv.value(), source_str, bindings) {
+                    let name = super::util::constant_id_str(&lv.name());
+                    bindings.insert(format!("local:{name}"), val);
+                }
+            } else if let Some(cw) = stmt.as_constant_write_node() {
+                if let Some(val) = filter_parameter_expr(&cw.value(), source_str, bindings) {
+                    let name = super::util::constant_id_str(&cw.name());
+                    bindings.insert(format!("const:{name}"), val);
+                }
+            } else if let Some(call) = stmt.as_call_node() {
+                let mname = super::util::constant_id_str(&call.name());
+                if let Some(attr) = mname.strip_suffix('=')
+                    && !attr.is_empty()
+                    && let Some(recv) = call.receiver()
+                    && let Some(key) = config_x_binding_key(&recv, Some(attr))
+                    && let Some(rhs) = call.arguments().and_then(|a| a.arguments().iter().next())
+                    && let Some(val) = filter_parameter_expr(&rhs, source_str, bindings)
+                {
+                    bindings.insert(key, val);
+                } else if let Some(block) = call.block().and_then(|b| b.as_block_node())
+                    && let Some(body) = block.body().and_then(|b| b.as_statements_node())
+                {
+                    walk_stmts(&body, source_str, bindings);
+                }
+            } else if let Some(cls) = stmt.as_class_node()
+                && let Some(body) = cls.body().and_then(|b| b.as_statements_node())
+            {
+                walk_stmts(&body, source_str, bindings);
+            } else if let Some(m) = stmt.as_module_node()
+                && let Some(body) = m.body().and_then(|b| b.as_statements_node())
+            {
+                walk_stmts(&body, source_str, bindings);
+            }
+        }
+    }
+    walk_stmts(&program.statements(), source_str, &mut bindings);
+    bindings
+}
+
+/// Evaluate a filter-parameter expression: literal `[...]` / `%i[...]` / `%w[...]`,
+/// `.freeze`, `+` concatenation, or a same-file local / constant / `config.x.*`
+/// binding collected by [`collect_filter_parameter_bindings`].
+fn filter_parameter_expr(
+    node: &ruby_prism::Node<'_>,
+    text: &str,
+    bindings: &HashMap<String, (Vec<String>, bool)>,
+) -> Option<(Vec<String>, bool)> {
+    if let Some(array) = node.as_array_node() {
+        let mut literals = Vec::new();
+        let mut has_non_literal = false;
+        for element in array.elements().iter() {
+            if let Some(splat) = element.as_splat_node() {
+                if let Some(inner) = splat.expression()
+                    && let Some((sub_lits, sub_non_lit)) = filter_parameter_expr(&inner, text, bindings)
+                {
+                    literals.extend(sub_lits);
+                    has_non_literal |= sub_non_lit;
+                } else {
+                    has_non_literal = true;
+                }
+                continue;
+            }
+            if element.as_regular_expression_node().is_some() {
+                let loc = element.location();
+                literals.push(text[loc.start_offset()..loc.end_offset()].to_string());
+                continue;
+            }
+            if let Some(name) = super::util::symbol_or_string_value(&element) {
+                let plain = !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+                if plain {
+                    literals.push(format!("{name:?}"));
+                    continue;
+                }
+            }
+            has_non_literal = true;
+        }
+        return Some((literals, has_non_literal));
+    }
+    if let Some(lv) = node.as_local_variable_read_node() {
+        let name = super::util::constant_id_str(&lv.name());
+        return bindings.get(&format!("local:{name}")).cloned();
+    }
+    if let Some(cr) = node.as_constant_read_node() {
+        let name = super::util::constant_id_str(&cr.name());
+        return bindings.get(&format!("const:{name}")).cloned();
+    }
+    if let Some(parens) = node.as_parentheses_node() {
+        let body = parens.body()?.as_statements_node()?;
+        let stmts: Vec<_> = body.body().iter().collect();
+        let [only] = stmts.as_slice() else { return None };
+        return filter_parameter_expr(only, text, bindings);
+    }
+    if let Some(call) = node.as_call_node() {
+        let mname = super::util::constant_id_str(&call.name());
+        if mname == "freeze" && call.arguments().is_none() {
+            let recv = call.receiver()?;
+            return filter_parameter_expr(&recv, text, bindings);
+        }
+        if mname == "+"
+            && let Some(recv) = call.receiver()
+            && let Some(args) = call.arguments()
+        {
+            let args_vec: Vec<_> = args.arguments().iter().collect();
+            if args_vec.len() == 1 {
+                let (mut lhs, lhs_non_lit) = filter_parameter_expr(&recv, text, bindings)?;
+                let (rhs, rhs_non_lit) = filter_parameter_expr(&args_vec[0], text, bindings)?;
+                lhs.extend(rhs);
+                return Some((lhs, lhs_non_lit || rhs_non_lit));
+            }
+        }
+        if call.arguments().is_none()
+            && let Some(key) = config_x_binding_key(node, None)
+        {
+            return bindings.get(&key).cloned();
+        }
+        // In a standalone operand snippet parsed without prior declarations,
+        // Prism parses a bare local variable name (`texts_hidden_only_in_the_log`)
+        // as a receiverless 0-arg CallNode.
+        if call.receiver().is_none() && call.arguments().is_none() && call.block().is_none() {
+            if let Some(val) = bindings.get(&format!("local:{mname}")) {
+                return Some(val.clone());
+            }
+        }
+    }
+    None
+}
+
 /// The literal filters of an operand that is one `[...]`, `%i[...]` or `%w[...]`
-/// array, paired with whether any element in the array was non-literal (e.g. a
-/// Proc/lambda). A Symbol or String is kept only when it is a plain name
-/// (letters, digits, `_`, `.`), since it is written back as a String literal.
+/// array (or `+`-concatenated / `.freeze`'d combinations referencing same-file
+/// local, constant, or `config.x.*` array bindings), paired with whether any
+/// element was non-literal (e.g. a Proc/lambda). A Symbol or String is kept
+/// only when it is a plain name (letters, digits, `_`, `.`), since it is
+/// written back as a String literal.
 fn filter_parameter_list(
     parsed: &ruby_prism::ParseResult<'_>,
     text: &str,
+    bindings: &HashMap<String, (Vec<String>, bool)>,
 ) -> Option<(Vec<String>, bool)> {
     let program = parsed.node();
     let statements: Vec<_> = program.as_program_node()?.statements().body().iter().collect();
     let [operand] = statements.as_slice() else { return None };
-    let array = operand.as_array_node()?;
-    let mut literals = Vec::new();
-    let mut has_non_literal = false;
-    for element in array.elements().iter() {
-        if element.as_regular_expression_node().is_some() {
-            let loc = element.location();
-            literals.push(text[loc.start_offset()..loc.end_offset()].to_string());
-            continue;
-        }
-        if let Some(name) = super::util::symbol_or_string_value(&element) {
-            let plain = !name.is_empty()
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
-            if plain {
-                literals.push(format!("{name:?}"));
-                continue;
-            }
-        }
-        has_non_literal = true;
-    }
-    Some((literals, has_non_literal))
+    filter_parameter_expr(operand, text, bindings)
 }
 
 /// `(Vips.block_untrusted(true) seen, operations named by Vips.block(

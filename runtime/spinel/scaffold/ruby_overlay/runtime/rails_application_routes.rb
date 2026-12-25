@@ -31,6 +31,10 @@ module Rails
   class Application
     MAIN_LOAD_MUTEX = Mutex.new
 
+    def self.shared_credentials
+      @shared_credentials ||= yield
+    end
+
     def routes
       RouteSet
     end
@@ -218,10 +222,36 @@ module Rails
 
         def discover_app_named_routes
           found = {}
+          blocked_names = {}
+          table = begin
+            RouteSet.send(:drawn_table)
+          rescue StandardError
+            []
+          end
           if defined?(::RouteTable) && ::RouteTable.const_defined?(:NAMED_ROUTES, false)
+            asked = begin
+              ActionDispatch::Request.for({ "HTTP_HOST" => "example.org", "REQUEST_METHOD" => "GET", "PATH_INFO" => "/" }, {})
+            rescue StandardError
+              nil
+            end
             ::RouteTable::NAMED_ROUTES.each do |name_str, meta|
               sym = name_str.to_sym
               verb, spec, ctrl, act = meta
+              spec_bare = spec.to_s.sub(/\(\.:format\)\z/, "")
+              matching = table.select do |r|
+                r.action.to_s == act.to_s &&
+                  (r.pattern.to_s == spec_bare || r.pattern.to_s == spec.to_s) &&
+                  (verb.to_s.empty? || r.verb.to_s == verb.to_s || r.verb.to_s == "ANY")
+              end
+              if !matching.empty? && matching.all? { |r| r.respond_to?(:guard) && r.guard.is_a?(Integer) && r.guard >= 0 }
+                any_open = matching.any? do |r|
+                  !defined?(::RouteTable) || !::RouteTable.respond_to?(:guard_allows) || ::RouteTable.guard_allows(r.guard, asked)
+                end
+                unless any_open
+                  blocked_names[sym] = true
+                  next
+                end
+              end
               defaults = ctrl.to_s.empty? ? {} : { controller: ctrl.to_s, action: act.to_s }
               found[sym] = RouteDescriptor.new(verb.to_s, RoutePathSpec.new(spec.to_s), defaults, name_str.to_s, false)
             end
@@ -235,7 +265,7 @@ module Rails
               stem = s[0...-5]
               next if stem.empty? || stem.start_with?("_")
               sym = stem.to_sym
-              next if found.key?(sym)
+              next if found.key?(sym) || blocked_names[sym]
               next if as_table.empty? && ACTIVE_STORAGE_NAMED_ROUTES.include?(sym)
               found[sym] = RouteDescriptor.new("", RoutePathSpec.new(""), {}, sym.to_s, ACTIVE_STORAGE_NAMED_ROUTES.include?(sym))
             end
@@ -605,6 +635,13 @@ module Rails
     def action_mailer
       ActionMailerOptions.shared
     end
+
+    def exceptions_app
+      return @exceptions_app unless @exceptions_app.nil?
+      Rails.application.respond_to?(:exceptions_app) ? Rails.application.exceptions_app : nil
+    end
+
+    attr_writer :exceptions_app
   end
 
   module ActionMailerStubOverride
@@ -615,8 +652,15 @@ module Rails
     end
   end
 
+  module CredentialsOverlay
+    def credentials
+      Rails::Application.shared_credentials { super }
+    end
+  end
+
   Application.prepend(ConfigXOverlay)
   Application.prepend(ActionMailerStubOverride)
+  Application.prepend(CredentialsOverlay)
 end
 
 module ActionView

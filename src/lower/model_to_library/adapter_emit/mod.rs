@@ -1124,6 +1124,14 @@ fn synth_adapter_reload(model: &Model, table: &Table, param: bool) -> MethodDef 
                 super::schema::array_load_method(col),
                 vec![read_call],
             );
+        } else if matches!(col.col_type, crate::schema::ColumnType::Decimal { .. }) {
+            // Keep decimal columns cast through `ActiveSupport.cast_decimal`
+            // on reload (matching hydration so CRuby returns BigDecimal).
+            read_call = arel_db_call(
+                &ClassId(Symbol::from("ActiveSupport")),
+                "cast_decimal",
+                vec![read_call],
+            );
         }
         if_body.push(Expr::new(
             Span::synthetic(),

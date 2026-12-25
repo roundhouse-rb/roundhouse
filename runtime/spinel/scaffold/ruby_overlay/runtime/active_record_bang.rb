@@ -2181,6 +2181,8 @@ if defined?(Arel::Nodes) && Arel::Nodes.respond_to?(:quote_scalar)
         return Db.escape_string(ActiveSupport.format_db_time(value))
       elsif defined?(Date) && value.is_a?(Date)
         return Db.escape_string(value.iso8601)
+      elsif defined?(BigDecimal) && value.is_a?(BigDecimal)
+        return value.to_s("F")
       end
       super
     end
@@ -2341,12 +2343,14 @@ if defined?(ActiveSupport::Notifications)
           end
           orig_sql = payload[:sql]
           norm_sql = orig_sql ? _rh_normalize_notification_sql(orig_sql) : nil
-          if new_name || (norm_sql && !norm_sql.equal?(orig_sql))
+          need_conn = !payload.key?(:connection) && defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:connection)
+          if new_name || need_conn || (norm_sql && !norm_sql.equal?(orig_sql))
             if !payload.is_a?(ActiveSupport::Notifications::LazySqlPayload) && !payload.key?(:binds)
               was_frozen = payload.frozen?
               lazy = ActiveSupport::Notifications::LazySqlPayload.from_hash(was_frozen ? payload.dup : payload, orig_sql)
               lazy[:name] = new_name if new_name
               lazy[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
+              lazy[:connection] = ActiveRecord::Base.connection if need_conn
               lazy.__rh_mark_sql_normalized!
               lazy.freeze if was_frozen
               payload = lazy
@@ -2355,6 +2359,7 @@ if defined?(ActiveSupport::Notifications)
               payload = payload.dup
               payload[:name] = new_name if new_name
               payload[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
+              payload[:connection] = ActiveRecord::Base.connection if need_conn
               payload.__rh_mark_sql_normalized! if payload.is_a?(ActiveSupport::Notifications::LazySqlPayload)
               payload.freeze if was_frozen
             end
@@ -2365,6 +2370,46 @@ if defined?(ActiveSupport::Notifications)
     end
   end
   ActiveSupport::Notifications.singleton_class.prepend(ActiveSupportNotificationsSqlName)
+end
+
+if defined?(ActiveRecord::TransactionHooks) && defined?(ActiveSupport::Notifications)
+  module ActiveRecordTransactionNotificationsCruby
+    def began
+      super
+      Fiber[:__rh_txn_started_at] = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
+    def committed
+      started = Fiber[:__rh_txn_started_at]
+      Fiber[:__rh_txn_started_at] = nil
+      super
+      if started
+        finished = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        ActiveSupport::Notifications.publish(
+          "transaction.active_record",
+          started,
+          finished,
+          { connection: ActiveRecord::Base.connection, outcome: :commit }
+        )
+      end
+    end
+
+    def rolled_back
+      started = Fiber[:__rh_txn_started_at]
+      Fiber[:__rh_txn_started_at] = nil
+      super
+      if started
+        finished = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        ActiveSupport::Notifications.publish(
+          "transaction.active_record",
+          started,
+          finished,
+          { connection: ActiveRecord::Base.connection, outcome: :rollback }
+        )
+      end
+    end
+  end
+  ActiveRecord::TransactionHooks.singleton_class.prepend(ActiveRecordTransactionNotificationsCruby)
 end
 
 # Preserve the receiver's explicit `TimeZone` (set by `in_time_zone` /
@@ -3353,6 +3398,13 @@ module ActiveRecord
     def busy_handler_timeout
       @busy_handler_timeout
     end
+
+    def execute(sql, *binds)
+      Db.empty_query_cache if defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
+      dbh = defined?(::Db) && ::Db.respond_to?(:current_dbh) ? ::Db.current_dbh : nil
+      raise "No active raw database connection" if dbh.nil?
+      binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
+    end
   end
 
   module Type
@@ -3402,12 +3454,28 @@ module ActiveRecord
     end
     alias raw_type type
 
+    def _set_options(raw_options)
+      if raw_options.is_a?(Hash) && !raw_options.empty?
+        opts = {}
+        raw_options.each do |k, v|
+          ks = k.to_s
+          next if ks == "__value" || ks == "message"
+          opts[ks.to_sym] = v
+        end
+        @options = opts
+      else
+        @options = {}
+      end
+      self
+    end
+
     def options
-      {}
+      @options || {}
     end
 
     def details
-      { error: type }
+      opts = @options
+      opts && !opts.empty? ? { error: type }.merge(opts) : { error: type }
     end
 
     def [](key)
@@ -3416,8 +3484,53 @@ module ActiveRecord
       when :attribute, "attribute" then @attribute.to_sym
       when :message, "message" then @message
       when :full_message, "full_message" then @full_message
-      else nil
+      else
+        opts = @options
+        opts ? opts[key.to_sym] : nil
       end
+    end
+
+    def fetch(key, *default, &block)
+      case key
+      when :error, "error", :type, "type" then type
+      when :attribute, "attribute" then @attribute.to_sym
+      when :message, "message" then @message
+      when :full_message, "full_message" then @full_message
+      else
+        opts = @options
+        return opts[key.to_sym] if opts && opts.key?(key.to_sym)
+        return yield(key) if block
+        return default[0] if default.length == 1
+        raise ArgumentError, "wrong number of arguments (given #{default.length + 1}, expected 1..2)" if default.length > 1
+        raise KeyError, "key not found: #{key.inspect}"
+      end
+    end
+
+    def ==(other)
+      return details == other if other.is_a?(Hash)
+      super
+    end
+
+    def to_h
+      details
+    end
+
+    def keys
+      details.keys
+    end
+
+    def values
+      details.values
+    end
+
+    def key?(key)
+      details.key?(key)
+    end
+    alias has_key? key?
+    alias include? key?
+
+    def each(&block)
+      details.each(&block)
     end
   end
 
@@ -3495,6 +3608,48 @@ module ActiveRecord
 
     def self.logger=(value)
       @logger = value
+      Db.ar_query_logger = value if defined?(Db) && Db.respond_to?(:ar_query_logger=)
+    end
+
+    def self.filter_attributes
+      if instance_variable_defined?(:@filter_attributes)
+        @filter_attributes
+      elsif superclass.respond_to?(:filter_attributes) && superclass != Object
+        superclass.filter_attributes
+      else
+        []
+      end
+    end
+
+    def self.filter_attributes=(attrs)
+      @filter_attributes = Array(attrs)
+      if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)
+        tbl = begin
+          table_name
+        rescue StandardError
+          nil
+        end
+        Db.register_filtered_table_columns(tbl, @filter_attributes) if tbl && !tbl.empty?
+      end
+      @filter_attributes
+    end
+
+    def inspect
+      filters = self.class.filter_attributes
+      return super if filters.nil? || filters.empty?
+      attrs = attributes
+      if defined?(ActiveSupport::ParameterFilter)
+        pf = ActiveSupport::ParameterFilter.new(filters)
+        filtered = pf.filter(attrs)
+      else
+        filtered = attrs.transform_values.with_index { |v, _| v }
+        filters.each do |f|
+          fs = f.to_s
+          filtered.each_key { |k| filtered[k] = "[FILTERED]" if k.to_s.include?(fs) }
+        end
+      end
+      pairs = filtered.map { |k, v| "#{k}: #{v == '[FILTERED]' ? '[FILTERED]' : v.inspect}" }.join(", ")
+      "#<#{self.class.name} #{pairs}>"
     end
 
     def logger
@@ -3795,7 +3950,51 @@ module ActiveRecord
         when true then "1"
         when false then "0"
         when Integer, Float then value.to_s
+        when BigDecimal then value.to_s("F")
         else "'#{value.to_s.gsub("'", "''")}'"
+        end
+      end
+
+      def transaction(requires_new: false, **_opts)
+        @__txn_depth ||= 0
+        nested = @__txn_depth > 0
+        if nested && requires_new
+          sp = "rh_sp_#{@__txn_depth}"
+          execute("SAVEPOINT #{sp}")
+          @__txn_depth += 1
+          begin
+            result = yield
+            execute("RELEASE SAVEPOINT #{sp}")
+            result
+          rescue ActiveRecord::Rollback
+            execute("ROLLBACK TO SAVEPOINT #{sp}")
+            execute("RELEASE SAVEPOINT #{sp}")
+            nil
+          rescue Exception
+            execute("ROLLBACK TO SAVEPOINT #{sp}") rescue nil
+            execute("RELEASE SAVEPOINT #{sp}") rescue nil
+            raise
+          ensure
+            @__txn_depth -= 1
+          end
+        elsif nested
+          yield
+        else
+          execute("BEGIN")
+          @__txn_depth += 1
+          begin
+            result = yield
+            execute("COMMIT")
+            result
+          rescue ActiveRecord::Rollback
+            execute("ROLLBACK")
+            nil
+          rescue Exception
+            execute("ROLLBACK") rescue nil
+            raise
+          ensure
+            @__txn_depth -= 1
+          end
         end
       end
 
@@ -3808,5 +4007,94 @@ module ActiveRecord
         @raw_connection.close
       end
     end
+
+    class DbPool
+      def checkout
+        SQLite3Adapter.new(database: Db.database_path, timeout: 5000)
+      end
+
+      def checkin(conn)
+        conn.disconnect! if conn.is_a?(SQLite3Adapter)
+        nil
+      end
+
+      def disconnect!
+        nil
+      end
+
+      def with_connection
+        if defined?(Db) && !Db.in_lease?
+          Db.with_connection { yield ActiveRecord::Base.connection }
+        else
+          yield ActiveRecord::Base.connection
+        end
+      end
+    end
   end
+
+  # Honor `travel_to` / `ActiveSupport.db_now` in bulk `upsert_all`/`insert_all`
+  # timestamp stamping (matching Rails' `InsertAll`, which passes Ruby's
+  # `Time.current` formatted as a SQL literal instead of SQLite's `'NOW'`).
+  class Base
+    def self._database_now_sql
+      ActiveRecord.adapter.escape_value(ActiveSupport.db_now)
+    end
+  end
+end
+
+# Rails' `ActionDispatch::ExceptionWrapper.status_code_for_exception`: maps
+# standard Rails exception class names (walking superclasses) to HTTP status
+# codes, defaulting to 500.
+module ActionDispatch
+  class ExceptionWrapper
+    RESCUE_STATUS_CODES = {
+      "ActionController::RoutingError" => 404,
+      "AbstractController::ActionNotFound" => 404,
+      "ActionController::MethodNotAllowed" => 405,
+      "ActionController::UnknownHttpMethod" => 405,
+      "ActionController::NotImplemented" => 501,
+      "ActionController::UnknownFormat" => 406,
+      "ActionDispatch::Http::MimeNegotiation::InvalidType" => 406,
+      "ActionController::MissingExactTemplate" => 406,
+      "ActionController::InvalidAuthenticityToken" => 422,
+      "ActionController::InvalidCrossOriginRequest" => 422,
+      "ActionDispatch::Http::Parameters::ParseError" => 400,
+      "ActionController::BadRequest" => 400,
+      "ActionController::ParameterMissing" => 400,
+      "Rack::QueryParser::ParameterTypeError" => 400,
+      "Rack::QueryParser::InvalidParameterError" => 400,
+      "ActiveRecord::RecordNotFound" => 404,
+      "ActiveRecord::StaleObjectError" => 409,
+      "ActiveRecord::RecordInvalid" => 422,
+      "ActiveRecord::RecordNotSaved" => 422,
+      "ActiveRecord::StrictLoadingViolationError" => 422,
+    }.freeze
+
+    def self.status_code_for_exception(class_name)
+      name = class_name.to_s
+      return RESCUE_STATUS_CODES[name] if RESCUE_STATUS_CODES.key?(name)
+      klass = begin
+        Object.const_get(name)
+      rescue NameError
+        nil
+      end
+      while klass.is_a?(Class)
+        code = RESCUE_STATUS_CODES[klass.name]
+        return code if code
+        klass = klass.superclass
+      end
+      500
+    end
+  end unless const_defined?(:ExceptionWrapper, false)
+end
+
+if defined?(ActiveSupport) && ActiveSupport.respond_to?(:error_detail)
+  module ActiveSupportErrorDetailOptionsCruby
+    def error_detail(name, kind, message, options, site, names, overrides, before, between, after)
+      detail = super
+      detail._set_options(options) if detail.respond_to?(:_set_options)
+      detail
+    end
+  end
+  ActiveSupport.singleton_class.prepend(ActiveSupportErrorDetailOptionsCruby)
 end

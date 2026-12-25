@@ -431,6 +431,22 @@ impl Line {
             line.framework |= matches!(name, "ActionController::Base" | "ActionController::API" | "ActiveRecord::Base")
                 || app.controllers.iter().any(|c| c.name.0.as_str() == name)
                 || app.models.iter().any(|m| m.name.0.as_str() == name);
+            if name == "ActiveJob::Base" {
+                for job_macro in [
+                    "discard_on",
+                    "retry_on",
+                    "limits_concurrency",
+                    "before_enqueue",
+                    "after_enqueue",
+                    "around_enqueue",
+                    "before_perform",
+                    "after_perform",
+                    "around_perform",
+                    "queue_as",
+                ] {
+                    line.inherited.insert(Symbol::from(job_macro));
+                }
+            }
             for opening in app.library_classes.iter().filter(|c| !c.is_module && c.name.0.as_str() == name) {
                 line.inherited.extend(class_side(app, opening));
                 next = next.or_else(|| opening.parent.clone());

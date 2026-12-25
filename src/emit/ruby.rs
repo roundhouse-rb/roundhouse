@@ -1752,7 +1752,11 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // + `Object.const_get` scan, which violates the spinel subset).
     // Same `fixture_lcs` is reused below for the per-fixture file emit
     // and for `fixture_extras` synthesized siblings.
-    let mut fixture_lcs = crate::lower::lower_fixtures_to_library_classes_keeping_keys(app);
+    let mut fixture_lcs = if cruby {
+        crate::lower::lower_fixtures_to_library_classes_identified(app)
+    } else {
+        crate::lower::lower_fixtures_to_library_classes_keeping_keys(app)
+    };
     // Same vestige as the view pipeline above, for the same reason:
     // fixture classes are synthesized here, after the shared post-
     // analyze hooks have already run over the App, so an ERB tag's

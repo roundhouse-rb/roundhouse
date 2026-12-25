@@ -238,9 +238,10 @@ fn lambda_parameters_cannot_borrow_outer_class_identity() {
 
 #[test]
 fn dropped_block_capture_cannot_borrow_outer_identity() {
-    refuses("k = Probe; [1].each { |&k| k.define_method(:x) { 1 } }", "block parameter capture");
-    // A lambda keeps its named block parameter: `k` there is the block, not the outer class, so `define_method` on it
-    // is refused for its receiver rather than run on `Probe`.
+    // Blocks and lambdas keep their named block parameter (`&k`): `k` there is
+    // the block, not the outer class `Probe`, so `define_method` on it is
+    // refused for its receiver rather than run on `Probe`.
+    refuses("k = Probe; [1].each { |&k| k.define_method(:x) { 1 } }", "Module protocol");
     refuses("k = Probe; f = ->(&k) { k.define_method(:x) { 1 } }; f.call", "Module protocol");
 }
 

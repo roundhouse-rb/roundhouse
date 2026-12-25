@@ -86,7 +86,13 @@ module ActionController
         verify_authenticity_token_or_reset_session
       else
         mark_for_same_origin_verification!
-        render("<h1>422 Unprocessable Content</h1>", status: :unprocessable_content) unless verified_request?
+        unless verified_request?
+          if instance_of?(ActionController::Base)
+            render("<h1>422 Unprocessable Content</h1>", status: :unprocessable_content)
+          else
+            raise ActionController::InvalidAuthenticityToken
+          end
+        end
       end
       nil
     end

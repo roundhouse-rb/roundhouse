@@ -64,7 +64,117 @@ module ActiveStorage
     end
   end
 
+  # Marcel-compatible extension table + magic-byte content-type sniffing for
+  # the Ruby family (ActiveStorage::Blob#identify_content_type).
+  EXTRA_EXTENSION_MIME_TYPES = {
+    "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "md" => "text/markdown",
+    "markdown" => "text/markdown",
+    "txt" => "text/plain",
+    "csv" => "text/csv",
+    "pdf" => "application/pdf",
+    "png" => "image/png",
+    "jpg" => "image/jpeg",
+    "jpeg" => "image/jpeg",
+    "gif" => "image/gif",
+    "webp" => "image/webp",
+    "svg" => "image/svg+xml",
+    "zip" => "application/zip",
+    "gz" => "application/gzip",
+    "json" => "application/json",
+    "xml" => "application/xml",
+    "html" => "text/html",
+    "htm" => "text/html",
+    "exe" => "application/x-msdownload",
+    "dll" => "application/x-msdownload",
+    "sh" => "application/x-sh",
+  }.freeze
+
+  OOXML_MIME_TYPES = {
+    "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  }.freeze
+
+  def self.content_type_for_filename(filename)
+    ext = Filename.new(filename.to_s).extension_without_delimiter.downcase
+    return EXTRA_EXTENSION_MIME_TYPES[ext] if EXTRA_EXTENSION_MIME_TYPES.key?(ext)
+    looked = Mime::Type.lookup_by_extension(ext)
+    looked.nil? ? "application/octet-stream" : looked.to_s
+  end
+
+  def self.sniff_magic_content_type(data, filename = "")
+    return nil unless data.is_a?(String) && data.bytesize >= 2
+    b0 = data.getbyte(0)
+    b1 = data.getbyte(1)
+    n = data.bytesize
+    if n >= 5 && data.byteslice(0, 5) == "%PDF-"
+      return "application/pdf"
+    end
+    if n >= 8 && b0 == 0x89 && b1 == 0x50 && data.getbyte(2) == 0x4E && data.getbyte(3) == 0x47 &&
+       data.getbyte(4) == 0x0D && data.getbyte(5) == 0x0A && data.getbyte(6) == 0x1A && data.getbyte(7) == 0x0A
+      return "image/png"
+    end
+    if n >= 3 && b0 == 0xFF && b1 == 0xD8 && data.getbyte(2) == 0xFF
+      return "image/jpeg"
+    end
+    if n >= 6 && (data.byteslice(0, 6) == "GIF87a" || data.byteslice(0, 6) == "GIF89a")
+      return "image/gif"
+    end
+    if n >= 12 && data.byteslice(0, 4) == "RIFF" && data.byteslice(8, 4) == "WEBP"
+      return "image/webp"
+    end
+    if b0 == 0x4D && b1 == 0x5A # "MZ" PE/DOS executable
+      return "application/x-msdownload"
+    end
+    if n >= 4 && b0 == 0x7F && b1 == 0x45 && data.getbyte(2) == 0x4C && data.getbyte(3) == 0x46 # ELF
+      return "application/x-executable"
+    end
+    if n >= 4 && ((b0 == 0xCF && b1 == 0xFA && data.getbyte(2) == 0xED && data.getbyte(3) == 0xFE) ||
+                  (b0 == 0xCE && b1 == 0xFA && data.getbyte(2) == 0xED && data.getbyte(3) == 0xFE) ||
+                  (b0 == 0xCA && b1 == 0xFE && data.getbyte(2) == 0xBA && data.getbyte(3) == 0xBE))
+      return "application/x-mach-binary"
+    end
+    if n >= 4 && b0 == 0x50 && b1 == 0x4B && data.getbyte(2) == 0x03 && data.getbyte(3) == 0x04
+      ext = Filename.new(filename.to_s).extension_without_delimiter.downcase
+      return OOXML_MIME_TYPES[ext] if OOXML_MIME_TYPES.key?(ext)
+      return "application/zip"
+    end
+    if n >= 2 && b0 == 0x1F && b1 == 0x8B
+      return "application/gzip"
+    end
+    if n >= 2 && b0 == 0x23 && b1 == 0x21 # "#!" script shebang
+      return "application/x-sh"
+    end
+    nil
+  end
+
+  def self.identify_content_type(data, filename, declared = nil)
+    sniffed = sniff_magic_content_type(data, filename)
+    return sniffed unless sniffed.nil?
+    ext_type = content_type_for_filename(filename)
+    return ext_type unless ext_type == "application/octet-stream"
+    if !declared.nil? && !declared.to_s.empty? && declared.to_s != "application/octet-stream"
+      return declared.to_s
+    end
+    ext_type
+  end
+
   class Blob
+    def service
+      self.class.service
+    end
+
+    def self.exists?(id = nil)
+      if id.nil?
+        count > 0
+      else
+        !find(id).nil?
+      end
+    end
+
     def self.compute_checksum(data)
       Digest::MD5.base64digest(data)
     end
@@ -85,7 +195,10 @@ module ActiveStorage
     # a urlencoded form posts for a file field — attaches nothing.
     def self.from_attachable(value)
       if value.is_a?(ActionDispatch::Http::UploadedFile)
-        Blob.create_and_upload!(value.read, value.original_filename, value.content_type)
+        data = value.read.to_s
+        filename = value.original_filename.to_s
+        ct = ActiveStorage.identify_content_type(data, filename, value.content_type)
+        Blob.create_and_upload!(data, filename, ct)
       elsif value.is_a?(ActiveStorage::Blob)
         value
       elsif value.is_a?(String)
@@ -107,7 +220,7 @@ module ActiveStorage
     def self.from_io_hash(value)
       value.each_key do |key|
         name = key.to_s
-        return nil unless name == "io" || name == "filename" || name == "content_type"
+        return nil unless name == "io" || name == "filename" || name == "content_type" || name == "identify"
       end
       io = value[:io]
       io = value["io"] if io.nil?
@@ -117,8 +230,13 @@ module ActiveStorage
       filename = raw_name.to_s
       raw_type = value[:content_type]
       raw_type = value["content_type"] if raw_type.nil?
-      content_type = raw_type.nil? ? ActiveStorage.content_type_for_filename(filename) : raw_type.to_s
+      identify = value.key?(:identify) ? value[:identify] : (value.key?("identify") ? value["identify"] : true)
       data = io.is_a?(String) ? io : io.read.to_s
+      content_type = if identify == false
+        raw_type.nil? ? ActiveStorage.content_type_for_filename(filename) : raw_type.to_s
+      else
+        ActiveStorage.identify_content_type(data, filename, raw_type)
+      end
       Blob.create_and_upload!(data, filename, content_type)
     end
   end
@@ -279,6 +397,7 @@ module ActiveStorage
     }.freeze
 
     def self.table
+      return [] unless Rails.application.active_storage_draw_routes
       [
         ActionDispatch::Router::Route.new(
           "GET", "/rails/active_storage/blobs/redirect/:signed_id/*filename",

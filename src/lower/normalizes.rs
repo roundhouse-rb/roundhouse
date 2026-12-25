@@ -52,10 +52,11 @@ pub(crate) fn normalizer_name(attr: &Symbol) -> Symbol {
 /// `IndexMap`: a repeated `normalizes :attr` keeps its first position
 /// but the later declaration's body wins, same as a Ruby `Hash`).
 pub(crate) fn normalizations(model: &Model) -> IndexMap<Symbol, (Symbol, Expr, bool)> {
+    let const_lists = model_const_symbol_lists(model);
     let mut out = IndexMap::new();
     for item in &model.body {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        let Some((attrs, param, body, apply_to_nil)) = reproducible(expr) else { continue };
+        let Some((attrs, param, body, apply_to_nil)) = reproducible(expr, &model.name, &const_lists) else { continue };
         for attr in attrs {
             out.insert(attr, (param.clone(), body.clone(), apply_to_nil));
         }
@@ -63,18 +64,81 @@ pub(crate) fn normalizations(model: &Model) -> IndexMap<Symbol, (Symbol, Expr, b
     out
 }
 
+/// Resolve a constant path that refers to a constant defined directly on
+/// `model_name` (either unqualified `COLUMNS` or qualified `MappingLoop::COLUMNS`
+/// after `qualify_constants`).
+fn model_const_name<'a>(path: &'a [Symbol], model_name: &ClassId) -> Option<&'a Symbol> {
+    if path.len() == 1 {
+        return Some(&path[0]);
+    }
+    let owner_segs: Vec<&str> = model_name.0.as_str().split("::").collect();
+    if path.len() == owner_segs.len() + 1
+        && path[..owner_segs.len()]
+            .iter()
+            .zip(owner_segs.iter())
+            .all(|(p, o)| p.as_str() == *o)
+    {
+        return path.last();
+    }
+    None
+}
+
+/// Collect model-body constants initialized to literal arrays of strings/symbols
+/// (including `.freeze` and splats of earlier such constants), so
+/// `normalizes(*COLUMNS, with: ->(v) { ... })` resolves its attribute list.
+fn model_const_symbol_lists(model: &Model) -> HashMap<Symbol, Vec<Symbol>> {
+    fn extract_list(expr: &Expr, model_name: &ClassId, known: &HashMap<Symbol, Vec<Symbol>>) -> Option<Vec<Symbol>> {
+        match &*expr.node {
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "freeze" && args.is_empty() =>
+            {
+                extract_list(r, model_name, known)
+            }
+            ExprNode::Const { path } => {
+                let name = model_const_name(path, model_name)?;
+                known.get(name).cloned()
+            }
+            ExprNode::Array { elements, .. } => {
+                let mut out = Vec::new();
+                for el in elements {
+                    match &*el.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => out.push(value.clone()),
+                        ExprNode::Lit { value: Literal::Str { value } } => out.push(Symbol::from(value.as_str())),
+                        ExprNode::Splat { value } => out.extend(extract_list(value, model_name, known)?),
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+    let mut lists = HashMap::default();
+    for item in &model.body {
+        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        if let ExprNode::Assign { target: crate::expr::LValue::Const { path }, value } = &*expr.node
+            && let Some(cname) = model_const_name(path, &model.name)
+            && let Some(syms) = extract_list(value, &model.name, &lists)
+        {
+            lists.insert(cname.clone(), syms);
+        }
+    }
+    lists
+}
+
 /// Is `expr` a `normalizes` call this lowering applies in full: one it
 /// reproduces, every attribute of which is a column (the normalizer is
 /// generated for columns only)? The model path claims exactly these;
 /// any other `normalizes` stays a reported gap.
-pub(crate) fn lowers_call(expr: &Expr, is_column: impl Fn(&Symbol) -> bool) -> bool {
-    reproducible(expr).is_some_and(|(attrs, ..)| !attrs.is_empty() && attrs.iter().all(is_column))
+pub(crate) fn lowers_call(model: &Model, expr: &Expr, is_column: impl Fn(&Symbol) -> bool) -> bool {
+    let const_lists = model_const_symbol_lists(model);
+    reproducible(expr, &model.name, &const_lists).is_some_and(|(attrs, ..)| !attrs.is_empty() && attrs.iter().all(is_column))
 }
 
 /// A `normalizes :a, :b, with: ->(x) { … }, apply_to_nil: <bool>` call
 /// with a one-parameter lambda literal and no other option: its
 /// attributes, the lambda's parameter and body, and `apply_to_nil`.
-fn reproducible(expr: &Expr) -> Option<(Vec<Symbol>, Symbol, Expr, bool)> {
+fn reproducible(expr: &Expr, model_name: &ClassId, const_lists: &HashMap<Symbol, Vec<Symbol>>) -> Option<(Vec<Symbol>, Symbol, Expr, bool)> {
     let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return None };
     if method.as_str() != "normalizes" {
         return None;
@@ -85,6 +149,23 @@ fn reproducible(expr: &Expr) -> Option<(Vec<Symbol>, Symbol, Expr, bool)> {
     for arg in args {
         match &*arg.node {
             ExprNode::Lit { value: Literal::Sym { value } } => attrs.push(value.clone()),
+            ExprNode::Lit { value: Literal::Str { value } } => attrs.push(Symbol::from(value.as_str())),
+            ExprNode::Splat { value } => match &*value.node {
+                ExprNode::Const { path } => {
+                    let cname = model_const_name(path, model_name)?;
+                    attrs.extend(const_lists.get(cname)?.iter().cloned());
+                }
+                ExprNode::Array { elements, .. } => {
+                    for el in elements {
+                        match &*el.node {
+                            ExprNode::Lit { value: Literal::Sym { value } } => attrs.push(value.clone()),
+                            ExprNode::Lit { value: Literal::Str { value } } => attrs.push(Symbol::from(value.as_str())),
+                            _ => return None,
+                        }
+                    }
+                }
+                _ => return None,
+            },
             ExprNode::Hash { entries, .. } => {
                 for (k, v) in entries {
                     let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return None };
@@ -330,8 +411,12 @@ pub fn apply_normalizes_finder_lowering(app: &mut App, target: crate::build_targ
                 .or_insert_with(|| Some(target.clone()));
         }
     }
-    super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, &normalized, &enums, &lists, owner));
-    super::for_each_test_body(app, &mut |body| rewrite(body, &normalized, &enums, &lists, None));
+    let runtime_dispatch = matches!(
+        target,
+        crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby
+    );
+    super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, &normalized, &enums, &lists, owner, runtime_dispatch));
+    super::for_each_test_body(app, &mut |body| rewrite(body, &normalized, &enums, &lists, None, runtime_dispatch));
 }
 
 const FINDERS: &[&str] =
@@ -343,8 +428,9 @@ fn rewrite(
     enums: &HashMap<ClassId, Vec<Symbol>>,
     lists: &HashMap<Symbol, Option<ClassId>>,
     owner: Option<&ClassId>,
+    runtime_dispatch: bool,
 ) {
-    e.node.for_each_child_mut(&mut |c| rewrite(c, normalized, enums, lists, owner));
+    e.node.for_each_child_mut(&mut |c| rewrite(c, normalized, enums, lists, owner, runtime_dispatch));
     if let Some(call) = normalize_value_for(e, normalized, owner) {
         *e = call;
         return;
@@ -383,7 +469,7 @@ fn rewrite(
                 continue;
             }
             let method = if enums.get(&class).is_some_and(|e| e.contains(key)) { condition_name(key) } else { normalizer_name(key) };
-            *v = normalize_condition(&class, &method, v.clone());
+            *v = normalize_condition(&class, &method, v.clone(), runtime_dispatch);
         }
     }
 }
@@ -427,7 +513,7 @@ fn normalize_value_for(e: &Expr, normalized: &HashMap<ClassId, Vec<Symbol>>, own
 /// under `apply_to_nil: true` (`where(note: [nil])` is `"note" IS
 /// NULL`). Before, the whole Array went to the normalizer, which
 /// normalized its `to_s`.
-fn normalize_condition(model: &ClassId, method: &Symbol, value: Expr) -> Expr {
+fn normalize_condition(model: &ClassId, method: &Symbol, value: Expr, runtime_dispatch: bool) -> Expr {
     if let ExprNode::Range { begin, end, exclusive } = &*value.node {
         let norm_bound = |b: &Expr| {
             if matches!(&*b.node, ExprNode::Lit { value: Literal::Nil }) || is_normalizer_call(b) {
@@ -465,6 +551,43 @@ fn normalize_condition(model: &ClassId, method: &Symbol, value: Expr) -> Expr {
         return array;
     }
     let Some(Ty::Array { elem }) = value.ty.clone() else {
+        let known_scalar = matches!(
+            value.ty.as_ref(),
+            Some(Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Sym | Ty::Date | Ty::Time)
+        );
+        if runtime_dispatch && !known_scalar {
+            let span = value.span;
+            let name = Symbol::from("element");
+            let read = Expr::new(span, ExprNode::Var { id: VarId(0), name: name.clone() });
+            let block = Expr::new(
+                span,
+                ExprNode::Lambda {
+                    extra_params: Vec::new(),
+                    params: vec![name],
+                    rest_param: None,
+                    block_param: None,
+                    block_locals: Vec::new(),
+                    body: call_named(model, method.clone(), read),
+                    block_style: crate::expr::BlockStyle::Brace,
+                },
+            );
+            let ty = value.ty.clone();
+            let mut dispatched = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        span,
+                        ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("Base")] },
+                    )),
+                    method: Symbol::from("_rh_normalize_condition"),
+                    args: vec![value],
+                    block: Some(block),
+                    parenthesized: true,
+                },
+            );
+            dispatched.ty = ty;
+            return dispatched;
+        }
         return call_named(model, method.clone(), value);
     };
     // `titles.map { |element| Model._normalize_title(element) }`, with
@@ -580,7 +703,11 @@ fn rename_param(e: &mut Expr, param: &Symbol, target: &Symbol) {
 }
 
 fn is_normalizer_call(e: &Expr) -> bool {
-    matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str().starts_with("_normalize_"))
+    matches!(
+        &*e.node,
+        ExprNode::Send { method, .. }
+            if method.as_str().starts_with("_normalize_") || method.as_str() == "_rh_normalize_condition"
+    )
 }
 
 /// Whether `expr` contains a `next` inside a nested lambda's parameter

@@ -1117,7 +1117,7 @@ fn is_identity_cast_of_param(e: &Expr, param: &Symbol, read_kind: ReadKind) -> b
     }
     match (read_kind, method.as_str()) {
         (ReadKind::Int | ReadKind::IntOpt, "cast_integer" | "cast_bigint") => true,
-        (ReadKind::Float | ReadKind::FloatOpt, "cast_float" | "cast_decimal") => true,
+        (ReadKind::Float | ReadKind::FloatOpt, "cast_float") => true,
         (ReadKind::Bool | ReadKind::BoolOpt, "cast_boolean") => true,
         (ReadKind::Text | ReadKind::TextOpt, "cast_string") => true,
         _ => false,

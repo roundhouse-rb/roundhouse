@@ -25,25 +25,105 @@ use crate::expr::{Expr, ExprNode, Literal};
 
 pub fn apply_nested_def_test_stub(app: &mut App) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
+    let lower_native = app.native_object_extend;
     for tm in &mut app.test_modules {
         if let Some(setup) = &mut tm.setup {
+            if lower_native {
+                lower_native_nested_defs(setup);
+            }
             if let Some(d) = first_stamp(setup) {
                 diags.push(d);
             }
         }
         for t in &mut tm.tests {
+            if lower_native {
+                lower_native_nested_defs(&mut t.body);
+            }
             if let Some(d) = first_stamp(&t.body) {
                 t.body = stub_expr(t.body.span, &d);
                 diags.push(d);
             }
         }
         for m in &mut tm.helpers {
+            if lower_native {
+                lower_native_nested_defs(&mut m.body);
+            }
             if let Some(d) = first_stamp(&m.body) {
                 diags.push(d);
             }
         }
     }
     diags
+}
+
+/// On Ruby-family targets (`native_object_extend`), lower `def m(...)` nested
+/// inside `Data.define(...) { ... }`, `Struct.new(...) { ... }`, `Class.new { ... }`,
+/// or `Module.new { ... }` blocks to `define_method(:m) { |...| ... }` so dynamic
+/// test doubles execute natively instead of stubbing the test.
+fn lower_native_nested_defs(expr: &mut Expr) {
+    if let ExprNode::Send { recv: Some(r), method, block: Some(blk), .. } = &mut *expr.node {
+        let is_class_like_builder = matches!(
+            (&*r.node, method.as_str()),
+            (ExprNode::Const { path }, "define") if path.last().is_some_and(|s| s.as_str() == "Data")
+        ) || matches!(
+            (&*r.node, method.as_str()),
+            (ExprNode::Const { path }, "new")
+                if path.last().is_some_and(|s| matches!(s.as_str(), "Struct" | "Class" | "Module"))
+        );
+        if is_class_like_builder {
+            if let ExprNode::Lambda { body, .. } = &mut *blk.node {
+                rewrite_nested_defs_to_define_method(body);
+            }
+        }
+    }
+    expr.node.for_each_child_mut(&mut lower_native_nested_defs);
+}
+
+fn rewrite_nested_defs_to_define_method(expr: &mut Expr) {
+    if let Some(method) = expr.nested_def().cloned()
+        && matches!(
+            expr.diagnostic(),
+            Some(DiagnosticKind::Unsupported { construct, .. }) if construct.as_str() == NESTED_DEF
+        )
+    {
+        let span = expr.span;
+        let mut req_params = Vec::new();
+        let mut rest_param = None;
+        let mut extra_params = Vec::new();
+        for p in method.params {
+            if !p.keyword && !p.rest && p.default.is_none() && rest_param.is_none() && extra_params.is_empty() {
+                req_params.push(p.name);
+            } else if !p.keyword && p.rest && rest_param.is_none() && extra_params.is_empty() {
+                rest_param = Some(p.name);
+            } else {
+                extra_params.push(p);
+            }
+        }
+        let block = Expr::new(
+            span,
+            ExprNode::Lambda {
+                params: req_params,
+                rest_param,
+                extra_params,
+                block_param: method.block_param.map(|p| p.name),
+                block_locals: vec![],
+                body: method.body,
+                block_style: crate::expr::BlockStyle::Do,
+            },
+        );
+        *expr = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: crate::ident::Symbol::from("define_method"),
+                args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: method.name } })],
+                block: Some(block),
+                parenthesized: true,
+            },
+        );
+        return;
+    }
+    expr.node.for_each_child_mut(&mut rewrite_nested_defs_to_define_method);
 }
 
 /// The first stamped site in `expr`, as the warning it reports.

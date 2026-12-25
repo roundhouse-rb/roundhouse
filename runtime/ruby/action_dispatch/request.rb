@@ -279,6 +279,7 @@ module ActionDispatch
     # Rails' `request.format`: the negotiated Mime::Type, which answers
     # `== :json` as well as `== "application/json"`.
     def format
+      return Mime::Type.new("*/*", :all) if @format == "*/*" || @format == "all"
       type = Mime::Type.lookup_by_extension(@format)
       return type unless type.nil?
       Mime::Type.new("text/html", :html)

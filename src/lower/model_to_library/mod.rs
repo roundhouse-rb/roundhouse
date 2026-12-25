@@ -1036,7 +1036,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                     crate::lower::arel::SqliteVisitor { param_binds },
                 );
             }
-            if let Some((assoc_name, target, foreign_key, owner_key, as_interface, _has_scope, unscope_fk)) = has_many_proxy {
+            if let Some((assoc_name, target, foreign_key, owner_key, as_interface, has_scope, unscope_fk)) = has_many_proxy {
                 wrap_has_many_returns(
                     &mut method.body,
                     &model.name,
@@ -1046,6 +1046,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                     &owner_key,
                     as_interface.as_ref(),
                     unscope_fk,
+                    !has_scope,
                 );
             }
             // After the Arel pass, which inlines a finder over `@<col>`
@@ -1096,6 +1097,7 @@ fn wrap_has_many_returns(
     owner_key: &Symbol,
     as_interface: Option<&Symbol>,
     unscope_fk: bool,
+    lazy_unloaded: bool,
 ) {
     let make_proxy = |rows: Expr| -> Expr {
         let mut args = vec![
@@ -1137,6 +1139,69 @@ fn wrap_has_many_returns(
         )
     };
 
+    let make_lazy_proxy = |loader_body: Expr| -> Expr {
+        let mut args = vec![
+            class_const(target),
+            lit_sym(foreign_key.clone()),
+            Expr::new(Span::synthetic(), ExprNode::Ivar { name: owner_key.clone() }),
+            Expr::new(Span::synthetic(), ExprNode::SelfRef),
+            lit_sym(assoc_name.clone()),
+            lit_sym(Symbol::from(format!("@{assoc_name}_cache"))),
+        ];
+        if as_interface.is_some() || unscope_fk {
+            args.push(match as_interface {
+                Some(intf) => lit_sym(Symbol::from(format!("{intf}_type"))),
+                None => nil_lit(),
+            });
+            args.push(match as_interface {
+                Some(_) => lit_str(owner.0.as_str().to_string()),
+                None => nil_lit(),
+            });
+            if unscope_fk {
+                args.push(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }));
+            }
+        }
+        let block = Expr::new(
+            Span::synthetic(),
+            ExprNode::Lambda {
+                params: vec![],
+                rest_param: None,
+                extra_params: vec![],
+                block_param: None,
+                block_locals: vec![],
+                body: loader_body,
+                block_style: crate::expr::BlockStyle::Do,
+            },
+        );
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Const {
+                        path: vec![Symbol::from("ActiveRecord"), Symbol::from("Relation")],
+                    },
+                )),
+                method: Symbol::from("_association_lazy"),
+                args,
+                block: Some(block),
+                parenthesized: true,
+            },
+        )
+    };
+
+    fn is_early_return_guard(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Return { .. } => true,
+            ExprNode::If { then_branch, else_branch, .. } => {
+                matches!(&*else_branch.node, ExprNode::Lit { value: Literal::Nil })
+                    && (matches!(&*then_branch.node, ExprNode::Return { .. })
+                        || matches!(&*then_branch.node, ExprNode::Seq { exprs } if exprs.last().is_some_and(|x| matches!(&*x.node, ExprNode::Return { .. }))))
+            }
+            _ => false,
+        }
+    }
+
     fn wrap_early_returns(expr: &mut Expr, wrap: &impl Fn(Expr) -> Expr) {
         match &mut *expr.node {
             ExprNode::Return { value } => {
@@ -1158,17 +1223,43 @@ fn wrap_has_many_returns(
 
     match &mut *body.node {
         ExprNode::Seq { exprs } if !exprs.is_empty() => {
-            let last_idx = exprs.len() - 1;
-            for e in &mut exprs[..last_idx] {
-                wrap_early_returns(e, &make_proxy);
-            }
-            let last = &mut exprs[last_idx];
-            if matches!(&*last.node, ExprNode::Return { .. }) {
-                wrap_early_returns(last, &make_proxy);
+            let guard_count = exprs.iter().take_while(|e| is_early_return_guard(e)).count();
+            if lazy_unloaded && guard_count < exprs.len() {
+                for e in &mut exprs[..guard_count] {
+                    wrap_early_returns(e, &make_proxy);
+                }
+                let mut tail: Vec<Expr> = exprs.drain(guard_count..).collect();
+                let last_idx = tail.len() - 1;
+                for e in &mut tail[..last_idx] {
+                    wrap_early_returns(e, &make_proxy);
+                }
+                let last = &mut tail[last_idx];
+                if matches!(&*last.node, ExprNode::Return { .. }) {
+                    wrap_early_returns(last, &make_proxy);
+                } else {
+                    wrap_early_returns(last, &make_proxy);
+                    let inner = std::mem::replace(last, nil_lit());
+                    *last = make_proxy(inner);
+                }
+                let loader_body = if tail.len() == 1 {
+                    tail.pop().unwrap()
+                } else {
+                    Expr::new(Span::synthetic(), ExprNode::Seq { exprs: tail })
+                };
+                exprs.push(make_lazy_proxy(loader_body));
             } else {
-                wrap_early_returns(last, &make_proxy);
-                let inner = std::mem::replace(last, nil_lit());
-                *last = make_proxy(inner);
+                let last_idx = exprs.len() - 1;
+                for e in &mut exprs[..last_idx] {
+                    wrap_early_returns(e, &make_proxy);
+                }
+                let last = &mut exprs[last_idx];
+                if matches!(&*last.node, ExprNode::Return { .. }) {
+                    wrap_early_returns(last, &make_proxy);
+                } else {
+                    wrap_early_returns(last, &make_proxy);
+                    let inner = std::mem::replace(last, nil_lit());
+                    *last = make_proxy(inner);
+                }
             }
         }
         ExprNode::Return { .. } => wrap_early_returns(body, &make_proxy),
@@ -2322,7 +2413,7 @@ fn build_methods_with_finder_inputs(
         });
         let model_cruby_unset =
             cruby_unset_defaults && !keeps_defaults.contains(&model.name) && has_before_callbacks;
-        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name), model_cruby_unset);
+        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name), model_cruby_unset, cruby_unset_defaults);
         // Per-model Level-3 adapter primitives (`_adapter_find_by_id`, etc.)
         // — typed methods that go directly from SQL composition to typed
         // model instances over the `Sqlite` primitive surface. See

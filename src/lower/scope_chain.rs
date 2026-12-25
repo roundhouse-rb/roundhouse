@@ -1657,6 +1657,12 @@ pub struct AssocRegistry {
     /// receiver whose name camelizes to a model must not guess the model's
     /// association when a value object defines the same method.
     non_model_assoc_methods: HashSet<Symbol>,
+    /// Instance method (or `Data.define` / `Struct` member) names defined on
+    /// concrete non-model library classes (`app.library_classes`), regardless of
+    /// whether any model declares a `has_many` of the same name. Prevents
+    /// `build_target` from treating a PORO call like `@week.meeting_cards.find(id)`
+    /// as an undeclared `has_many` when no model declares `meeting_cards`.
+    non_model_instance_methods: HashSet<Symbol>,
     /// Concrete non-model classes known from `app.library_classes` (`Data.define`,
     /// `Struct`, POROs): receivers typed as one of these classes (or a union
     /// mixing a model with a non-model class) must not fall through to model
@@ -2150,7 +2156,13 @@ impl AssocRegistry {
     /// [`scope_is_build_neutral`]), unless it names the target's `id`
     /// (`by_id`).
     pub fn build_target(&self, owner: &Expr, assoc: &Symbol, call: &Symbol, by_id: bool) -> AssocBuildTarget {
+        if self.owner_has_non_model_type(owner, assoc) {
+            return AssocBuildTarget::Declined;
+        }
         if !self.assoc_builds.keys().any(|(_, name)| name == assoc) {
+            if self.non_model_instance_methods.contains(assoc) {
+                return AssocBuildTarget::Declined;
+            }
             return AssocBuildTarget::Undeclared;
         }
         let read = |class: &ClassId| self.assoc_builds[&(class.clone(), assoc.clone())].expansion_for(call, by_id);
@@ -2318,6 +2330,7 @@ impl AssocRegistry {
             has_many_deleting,
             has_many_by_name: _,
             non_model_assoc_methods: _,
+            non_model_instance_methods: _,
             non_model_classes: _,
             unseedable_names: _,
             tables: _,
@@ -2816,6 +2829,9 @@ impl AssocRegistry {
         helper_modules: Option<&crate::det::HashSet<&crate::ident::ClassId>>,
     ) {
         let mut mark = |name: &Symbol, from_non_model_class: bool| {
+            if from_non_model_class {
+                self.non_model_instance_methods.insert(name.clone());
+            }
             if self.has_many_by_name.contains_key(name) {
                 self.has_many_by_name.insert(name.clone(), None);
                 if from_non_model_class {

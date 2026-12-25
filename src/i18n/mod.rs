@@ -749,6 +749,7 @@ impl Catalog {
             .flat_map(|k| {
                 [
                     format!("{scope}.attributes.{k}."),
+                    format!("{scope}.attributes.{k}/"),
                     format!("{scope}.errors.models.{k}."),
                     format!("{scope}.errors.models.{k}/"),
                     format!("{scope}.models.{k}"),
@@ -780,7 +781,30 @@ impl Catalog {
     /// `<scope>.attributes.<i18n_key>.<attr>` over `keys` (the model,
     /// then its model ancestors), then `attributes.<attr>`, then
     /// `attr.humanize`.
+    /// For dotted attributes (`"kind.mapping_questions"`), follows Rails'
+    /// `ActiveModel::Translation#human_attribute_name` lookup order:
+    /// `<scope>.attributes.<i18n_key>/<namespace>.<leaf>` (and nested
+    /// `<scope>.attributes.<i18n_key>.<attr>`), then `attributes.<namespace>.<leaf>`
+    /// / `attributes.<attr>`, then `attr.tr(".", "_").humanize`.
     pub fn human_attribute_name(&self, scope: &str, keys: &[String], attr: &str) -> String {
+        if let Some((ns_raw, leaf)) = attr.rsplit_once('.') {
+            let ns = ns_raw.replace('.', "/");
+            for k in keys {
+                if let Some(found) = self.lookup(&format!("{scope}.attributes.{k}/{ns}.{leaf}")) {
+                    return found.to_string();
+                }
+                if let Some(found) = self.lookup(&format!("{scope}.attributes.{k}.{attr}")) {
+                    return found.to_string();
+                }
+            }
+            if let Some(found) = self.lookup(&format!("attributes.{ns}.{leaf}")) {
+                return found.to_string();
+            }
+            if let Some(found) = self.lookup(&format!("attributes.{attr}")) {
+                return found.to_string();
+            }
+            return humanize(&attr.replace('.', "_"));
+        }
         keys.iter()
             .map(|k| format!("{scope}.attributes.{k}.{attr}"))
             .chain(std::iter::once(format!("attributes.{attr}")))
@@ -1406,7 +1430,7 @@ impl ModelI18n {
         if self.scope.is_empty() { "activerecord" } else { &self.scope }
     }
 
-    fn catalog(&self) -> &Catalog {
+    pub(crate) fn catalog(&self) -> &Catalog {
         self.catalog.or_rails_default()
     }
 
@@ -1529,15 +1553,31 @@ impl ModelI18n {
 
     pub fn translated_attribute_names(&self) -> Vec<(String, String)> {
         let scope = self.scope();
-        let prefixes: Vec<String> =
-            self.keys.iter().map(|k| format!("{scope}.attributes.{k}.")).chain(std::iter::once("attributes.".to_string())).collect();
+        let dot_prefixes: Vec<String> = self
+            .keys
+            .iter()
+            .map(|k| format!("{scope}.attributes.{k}."))
+            .chain(std::iter::once("attributes.".to_string()))
+            .collect();
+        let slash_prefixes: Vec<String> = self
+            .keys
+            .iter()
+            .map(|k| format!("{scope}.attributes.{k}/"))
+            .collect();
         let mut attrs: Vec<String> = self
             .catalog()
             .entries
             .keys()
-            .filter_map(|key| prefixes.iter().find_map(|p| key.strip_prefix(p.as_str())))
-            .filter(|attr| !attr.contains('.'))
-            .map(str::to_string)
+            .filter_map(|key| {
+                if let Some(rest) = slash_prefixes.iter().find_map(|p| key.strip_prefix(p.as_str())) {
+                    // `<scope>.attributes.<model>/<ns>.<leaf>` -> `<ns_with_dots>.<leaf>`
+                    return Some(rest.replace('/', "."));
+                }
+                dot_prefixes
+                    .iter()
+                    .find_map(|p| key.strip_prefix(p.as_str()))
+                    .map(|rest| rest.replace('/', "."))
+            })
             .collect();
         attrs.sort();
         attrs.dedup();

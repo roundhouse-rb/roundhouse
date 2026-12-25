@@ -127,6 +127,45 @@ end
     assert_eq!(run.stdout, "[:TLS1_2, nil, false, false, false, \"s\"]\n");
 }
 
+/// A Sorbet `sig` before a `def` in a branch annotates the `def`; it does
+/// not keep the branch from being taken as a load-time definition, as a
+/// statement the branch runs would. Without it read so, the whole file was
+/// left out of the app.
+#[test]
+fn a_sig_in_the_branch_ruby_selects_at_load_annotates_its_def() {
+    let run = emit_and_run::empty_app()
+        .write("config/environments/development.rb", LAZY)
+        .write(
+            "lib/banner.rb",
+            r##"class Banner
+  extend T::Sig
+
+  sig { returns(String) }
+  def text
+    "#{prefix}banner"
+  end
+
+  if Rails.env.development?
+    sig { returns(String) }
+    def prefix
+      "dev "
+    end
+  else
+    sig do
+      returns(String)
+    end
+    def prefix
+      ""
+    end
+  end
+end
+"##,
+        )
+        .run_ruby_development("p Banner.new.text\n");
+    run.assert_passes();
+    assert_eq!(run.stdout, "\"dev banner\"\n");
+}
+
 fn app(root: &Path, files: &[(&str, &str)]) {
     for (path, text) in [
         ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
@@ -187,6 +226,37 @@ fn a_branch_that_changes_visibility_stays_refused_by_name() {
         "{text}"
     );
     assert!(!text.contains("lib/plain.rb"), "{text}");
+}
+
+/// A `sig` that is more than an annotation keeps its branch refused: an
+/// `abstract` one, whose empty `def` would be defined as an implementation,
+/// and one with an argument the branch evaluates.
+#[test]
+fn a_sig_that_is_more_than_an_annotation_keeps_the_branch_refused() {
+    let root = scratch::dir("roundhouse-conditional-definitions");
+    app(
+        &root,
+        &[
+            (
+                "lib/stub.rb",
+                "module Stub\n  extend T::Sig\n  extend T::Helpers\n  interface!\n\n  if Rails.env.test?\n    sig { abstract.returns(String) }\n    def greeting; end\n  end\nend\n",
+            ),
+            (
+                "lib/registered.rb",
+                "class Registered\n  extend T::Sig\n\n  if Rails.env.test?\n    sig(register!) { void }\n    def helper; end\n  end\nend\n",
+            ),
+            (
+                "lib/final.rb",
+                "class Final\n  extend T::Sig\n\n  if Rails.env.test?\n    sig(:final) { void }\n    def helper; end\n  end\nend\n",
+            ),
+        ],
+    );
+    let text = check(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    let refusal = "error[ingest_unsupported]: a load-time conditional definition whose branch holds a statement other than a `def` is not modeled";
+    assert!(text.contains(&format!("lib/stub.rb:7:5: {refusal}")), "{text}");
+    assert!(text.contains(&format!("lib/registered.rb:5:5: {refusal}")), "{text}");
+    assert!(!text.contains("lib/final.rb"), "{text}");
 }
 
 #[test]

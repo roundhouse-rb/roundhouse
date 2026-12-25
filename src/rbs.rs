@@ -919,6 +919,29 @@ pub(crate) fn file_spellings(owner: &ClassId, method: &Symbol, mut spellings: Sp
     });
 }
 
+/// Runs `run` with spellings filed: for an enclosing [`collect_spellings`]
+/// if there is one, otherwise for a collector of its own that drops them.
+pub(crate) fn filing_spellings<T>(run: impl FnOnce() -> T) -> T {
+    if FILED.with(|f| f.borrow().is_some()) { run() } else { collect_spellings(run).0 }
+}
+
+/// Whether a class is written two ways in `spellings` (its entry is empty).
+pub(crate) fn ambiguous(spellings: &Spellings) -> bool {
+    spellings.values().any(|(written, _)| written.is_empty())
+}
+
+/// Whether `spellings` write each class as `owner#method`'s filed ones
+/// do, from the same lexical nesting (see [`filing_spellings`]). Not when
+/// either writes a class two ways.
+pub(crate) fn spelled_as_filed(owner: &ClassId, method: &Symbol, spellings: &Spellings) -> bool {
+    FILED.with(|f| {
+        f.borrow().as_ref().is_none_or(|filed| {
+            let earlier = filed.get(owner).and_then(|methods| methods.get(method)).cloned().unwrap_or_default();
+            !ambiguous(&earlier) && !ambiguous(spellings) && earlier == *spellings
+        })
+    })
+}
+
 /// `run`'s value and the spellings of the signatures it read.
 pub fn collect_spellings<T>(run: impl FnOnce() -> T) -> (T, MethodSpellings) {
     let outer = FILED.with(|f| f.replace(Some(MethodSpellings::default())));

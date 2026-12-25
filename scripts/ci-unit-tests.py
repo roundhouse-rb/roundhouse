@@ -265,7 +265,7 @@ def build(args: argparse.Namespace) -> int:
     archive.parent.mkdir(parents=True, exist_ok=True)
     # Not the library at opt-level 0: the slowest tests (a devise gem ingested from source) ran several times longer.
     selectors = [
-        "--locked", "--lib", "--bins", "--test", "all_tests",
+        "--locked", "--bins", "--test", "all_tests",
     ]
     command = nextest("archive", *selectors, "--profile", "ci", "--archive-file", str(archive))
     if args.timings:
@@ -281,6 +281,15 @@ def build(args: argparse.Namespace) -> int:
         "tests": encode_cases(cases),
     })
     print(f"unit archive: {len(cases)} identities, {sum(not ignored for ignored in cases.values())} active")
+    return 0
+
+
+def library() -> int:
+    """Build and run the library's own tests, which the archive leaves out."""
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target_directory()),
+               RUSTC_WORKSPACE_WRAPPER=str(ROOT / "scripts" / "ci-rustc-test-opt0"))
+    check_command(nextest("run", "--locked", "--lib", "--profile", "ci", "--no-fail-fast", "--ignore-default-filter",
+                          "--run-ignored", "default", "--retries", "0", "--no-tests", "fail"), env=env)
     return 0
 
 
@@ -450,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     chooser.add_argument("--select", action="append", required=True, metavar="SUITE[:SUBSTRING|::PATH::NAME]")
     chooser.add_argument("--test-threads", type=int, help="run the selected cases this many at a time")
     chooser.add_argument("--report", type=Path, required=True)
+    modes.add_parser("library", help="build and run the library's own tests")
     args = parser.parse_args(argv)
     report = {"status": "not-run", "coverage_verified": False}
     if args.mode == "run":
@@ -459,6 +469,8 @@ def main(argv: list[str] | None = None) -> int:
             status = build(args)
         elif args.mode == "run":
             status = run(args, report)
+        elif args.mode == "library":
+            status = library()
         else:
             status = select(args, report)
     except ChildFailure as error:

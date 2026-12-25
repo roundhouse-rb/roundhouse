@@ -56,6 +56,7 @@ FLOOR_SMOKE_TARGETS = ["rust", "typescript", "ruby", "jruby"]
 BASE = [
     "generate-fixture",
     "unit-build",
+    "unit-lib",
     "unit",
     "build-roundhouse",
     "store-check",

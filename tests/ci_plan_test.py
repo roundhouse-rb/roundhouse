@@ -340,6 +340,7 @@ class Routing(unittest.TestCase):
             [
                 "generate-fixture",
                 "unit-build",
+                "unit-lib",
                 "unit",
                 "build-roundhouse",
                 "store-check",
@@ -581,6 +582,7 @@ class Routing(unittest.TestCase):
             "plan": {"result": "success"},
             "generate-fixture": {"result": "success"},
             "unit-build": {"result": "success"},
+            "unit-lib": {"result": "success"},
             "unit": {"result": "success"},
             "build-roundhouse": {"result": "success"},
             "store-check": {"result": "success"},

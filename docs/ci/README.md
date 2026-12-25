@@ -40,8 +40,8 @@ standing CI job; survey tip only when deliberately bumping that pin.
 Writebook conformance (`WRITEBOOK_SHA`, the second pinned app) runs on the
 same floor with its own test and green-file floors, so the claim does not
 rest on one app's codebase.
-`unit-build` compiles one archive of all library, binary, and integration
-tests. Eight unit shards partition the active cases; ignored integrations
+`unit-build` compiles one archive of all binary and integration tests, and
+`unit-lib` builds and runs the library's own. Eight unit shards partition the active cases; ignored integrations
 still need selected toolchain lanes. Framework and toolchain suites also
 run inside comparison jobs. compare-ruby and compare-ruby-next run
 their CRuby gates (`framework_tests_ruby`, `uuid_key_ruby`, tiny_api's

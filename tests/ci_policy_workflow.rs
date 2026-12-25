@@ -14,6 +14,9 @@ fn speculative_fanout_retains_selection_and_real_prerequisites() {
     let jobs = &ci["jobs"];
     assert!(jobs.get("writebook-inventory").is_none());
     assert_eq!(jobs["unit-build"]["needs"].as_str(), Some("generate-fixture"));
+    // The library's tests are in no archive, so nothing else runs them: never skipped, and required below.
+    assert_eq!(jobs["unit-lib"]["needs"].as_str(), Some("generate-fixture"));
+    assert!(jobs["unit-lib"].get("if").is_none());
     assert_eq!(
         jobs["unit"]["needs"],
         serde_yaml_ng::from_str::<serde_yaml_ng::Value>("[generate-fixture, unit-build]").unwrap()
@@ -77,6 +80,7 @@ fn speculative_fanout_retains_selection_and_real_prerequisites() {
         let needs = jobs[name]["needs"].as_sequence().unwrap();
         for required in [
             "unit-build",
+            "unit-lib",
             "unit",
             "build-roundhouse",
             "campfire-conformance",

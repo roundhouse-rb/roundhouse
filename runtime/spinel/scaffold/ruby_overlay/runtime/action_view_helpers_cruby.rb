@@ -496,6 +496,12 @@ module ActionView
     # an explicit override so rendered `<textarea>` elements never carry
     # duplicate `id=` or `name=` attributes.
     def self.text_area_tag(name, content = nil, opts = {})
+      size = opts[:size] || opts["size"]
+      if size.is_a?(String)
+        cols, rows = size.split("x")
+        opts = opts.reject { |option, _| option.to_s == "size" }
+        opts = opts.merge(cols: cols, rows: rows) unless rows.nil?
+      end
       name_s = name.to_s
       head = {}
       unless opts.is_a?(Hash) && (opts.key?(:name) || opts.key?("name"))

@@ -291,6 +291,10 @@ fn ordinary_class_body_calls_run_natively() {
         .run_spinel_with_rbs(class_body_calls_contract::ASSERTIONS)
         .assert_passes();
 }
+#[path = "support/link_and_form_methods_app.rs"]
+mod link_and_form_methods_app;
+#[path = "spinel_toolchain/link_and_form_methods.rs"]
+mod link_and_form_methods;
 #[path = "support/select_pairs_required_app.rs"]
 mod select_pairs_required_app;
 #[path = "support/rails_cache_entries_app.rs"]

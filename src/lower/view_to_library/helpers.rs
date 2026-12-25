@@ -1209,7 +1209,19 @@ fn button_to_wrapper_parts(
         }
         None => return None,
     };
-    Some(button_to_wrapper_markup(url_expr, hash_entries(opts), bind_params_before_block))
+    let mut entries = hash_entries(opts);
+    // Rails' `method_for_options`: a saved record is updated.
+    let given = |k: &Expr| matches!(&*k.node, ExprNode::KeywordSplat { .. }) || matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "method");
+    if super::form_with::is_known_model_record(url, ctx)
+        && opts.is_none_or(|o| matches!(&*o.node, ExprNode::Hash { .. }))
+        && !entries.iter().any(|(k, _)| given(k))
+    {
+        let persisted = Expr::new(url.span, ExprNode::Send { recv: Some(url.clone()), method: Symbol::from("persisted?"), args: vec![], block: None, parenthesized: false });
+        let verb = |name: &str| lit_sym(Symbol::from(name));
+        let method = Expr::new(url.span, ExprNode::If { cond: persisted, then_branch: verb("patch"), else_branch: verb("post") });
+        entries.push((verb("method"), method));
+    }
+    Some(button_to_wrapper_markup(url_expr, entries, bind_params_before_block))
 }
 
 /// The markup itself, with the URL already resolved — everything in

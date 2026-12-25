@@ -250,6 +250,7 @@ pub mod plain_text_attr;
 pub mod capture_inline;
 pub mod partial_qualify;
 pub mod time_current;
+pub mod link_method_option;
 pub mod time_tag_text;
 pub mod transaction_ground;
 pub mod update_kwargs;
@@ -383,6 +384,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("bool_fold", &[]),
     // Before `time_calendar`, which renames the `iso8601` this reads the time from.
     ("time_tag_text", &["bool_fold"]),
+    // Before the views and the helper bodies write a link's attributes out.
+    ("link_method_option", &["bool_fold"]),
     ("association_new", &["bool_fold"]),
     // Before every `errors` rewrite, which match an `errors` send as the receiver.
     ("errors_safe_nav", &["bool_fold"]),
@@ -945,6 +948,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("bool_fold");
     time_tag_text::apply_time_tag_text_lowering(app);
     ran!("time_tag_text");
+    link_method_option::apply_link_method_option_lowering(app);
+    ran!("link_method_option");
     association_new::apply_association_new_lowering(app);
     ran!("association_new");
     errors_safe_nav::apply_errors_safe_nav_lowering(app);

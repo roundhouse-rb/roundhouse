@@ -46,8 +46,7 @@ pub(super) struct FormWithComponents {
 /// shape as `emit_form_with_inline` minus the record/builder
 /// machinery: open `<form>` tag (action spliced through html_escape,
 /// literal opts as compile-time attributes), the CSRF hidden input
-/// (Rails embeds it for this always-POST form; no `_method` override —
-/// form_tag never PATCHes here), the walked block body against the
+/// (none for a GET form) and the `_method` override, the walked block body against the
 /// outer accumulator, `</form>`. Byte-matches the CRuby overlay's
 /// runtime form_tag, which the bench replay exercises. The action goes
 /// through `route_helperize`, so bare path helpers and model-named
@@ -77,19 +76,36 @@ pub(super) fn emit_form_tag_inline(args: &[Expr], block: &Expr, ctx: &ViewCtx) -
         model: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
         model_name: String::new(),
         action: route_helperize(action_arg.clone(), &route_helpers, ctx),
-        // Unused by the open-tag emission (it hard-codes POST), but
-        // the components struct carries it for shape parity.
-        method: lit_sym(Symbol::from("post")),
+        method: tag_option(&opts_entries, "method")
+            .filter(|m| !matches!(&*m.node, ExprNode::Lit { value: Literal::Nil }) && str_or_sym_literal(m).as_deref() != Some(""))
+            .unwrap_or_else(|| lit_sym(Symbol::from("post"))),
         opts_entries,
         id_prefix: String::new(),
     };
     let mut out: Vec<Expr> = Vec::new();
     let mut comps = bind_action(&mut out, comps, "tag_form_action_rh");
+    // Bound once: the tag, the override and the token read one evaluation of `method:`.
+    if str_or_sym_literal(&comps.method).is_none() {
+        let method_var = Symbol::from("tag_form_method_rh");
+        out.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign { target: LValue::Var { id: VarId(0), name: method_var.clone() }, value: comps.method.clone() },
+        ));
+        comps.method = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: method_var });
+    }
     let mut empty_lead: Vec<(Expr, Expr)> = Vec::new();
     bind_form_options_if_needed(&mut out, &mut comps.opts_entries, &mut empty_lead, false, ctx);
     let multipart = explicit_multipart(&comps.opts_entries);
     emit_open_form_tag(&mut out, &comps, ctx, multipart);
-    out.push(accumulator_append_call(csrf_token_input_for(&comps.action, &comps.method), ctx));
+    if !is_get(&comps.method) {
+        out.push(accumulator_append_call(view_helpers_call("method_override_input", vec![comps.method.clone()]), ctx));
+        let token = csrf_token_input_for(&comps.action, &comps.method);
+        let token = match answers_get(&comps.method) {
+            Some(get) => Expr::new(Span::synthetic(), ExprNode::If { cond: get, then_branch: lit_str(String::new()), else_branch: token }),
+            None => token,
+        };
+        out.push(accumulator_append_call(token, ctx));
+    }
     out.extend(walk_body(body, &ctx.inlined()));
     out.push(accumulator_append_call(lit_str("</form>".to_string()), ctx));
     out
@@ -666,6 +682,14 @@ pub(super) fn is_get(method: &Expr) -> bool {
     str_or_sym_literal(method).is_some_and(|m| m.eq_ignore_ascii_case("get"))
 }
 
+/// Whether a `form_tag`'s computed `method:`, bound to a local, is GET.
+fn answers_get(method: &Expr) -> Option<Expr> {
+    matches!(&*method.node, ExprNode::Var { .. }).then(|| {
+        let text = send(Some(send(Some(method.clone()), "to_s", Vec::new(), None, false)), "downcase", Vec::new(), None, false);
+        send(Some(text), "==", vec![lit_str("get".to_string())], None, false)
+    })
+}
+
 fn tag_option_in_html(entries: &[(Expr, Expr)], name: &str) -> Option<Expr> {
     let key_is = |k: &Expr, want: &str| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == want);
     entries.iter().rev().find(|(k, _)| key_is(k, "html")).and_then(|(_, v)| match &*v.node {
@@ -676,7 +700,7 @@ fn tag_option_in_html(entries: &[(Expr, Expr)], name: &str) -> Option<Expr> {
 
 /// A `<form>` option as Rails takes it: `html:`'s entry over the top-level one (`options.slice(...).merge!(html)`).
 fn tag_option(entries: &[(Expr, Expr)], name: &str) -> Option<Expr> {
-    let key_is = |k: &Expr, want: &str| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == want);
+    let key_is = |k: &Expr, want: &str| str_or_sym_literal(k).is_some_and(|key| key == want);
     tag_option_in_html(entries, name)
         .or_else(|| entries.iter().rev().find(|(k, _)| key_is(k, name)).map(|(_, v)| v.clone()))
 }
@@ -966,9 +990,14 @@ fn emit_open_form_tag_led(
     if !placed_charset {
         parts.push(InterpPart::Text { value: charset.to_string() });
     }
-    parts.push(InterpPart::Text {
-        value: format!(" method=\"{}\"", if is_get(&comps.method) { "get" } else { "post" }),
-    });
+    if let Some(get) = answers_get(&comps.method) {
+        let verb = ExprNode::If { cond: get, then_branch: lit_str(" method=\"get\"".to_string()), else_branch: lit_str(" method=\"post\"".to_string()) };
+        parts.push(InterpPart::Expr { expr: Expr::new(Span::synthetic(), verb) });
+    } else {
+        parts.push(InterpPart::Text {
+            value: format!(" method=\"{}\"", if is_get(&comps.method) { "get" } else { "post" }),
+        });
+    }
     parts.push(InterpPart::Text {
         value: ">".to_string(),
     });
@@ -1913,7 +1942,7 @@ pub(super) fn form_model_class(model: &Expr, parameter: &str, ctx: &ViewCtx) -> 
 /// knows (an ivar, local or bare reader), so `persisted?` is defined on
 /// it. A constructed `X.new` is never persisted and form objects aren't
 /// known models, so both keep the POST default.
-fn is_known_model_record(model: &Expr, ctx: &ViewCtx) -> bool {
+pub(super) fn is_known_model_record(model: &Expr, ctx: &ViewCtx) -> bool {
     let name = match &*model.node {
         ExprNode::Var { name, .. } | ExprNode::Ivar { name } => name.as_str(),
         ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {

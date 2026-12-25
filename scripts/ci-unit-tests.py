@@ -12,6 +12,8 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -320,8 +322,37 @@ def run(args: argparse.Namespace, report: dict) -> int:
     command = nextest("run", *metadata, "--profile", "ci", "--partition",
                       f"hash:{args.shard_index + 1}/{args.shard_count}", "--no-fail-fast",
                       "--ignore-default-filter", "--run-ignored", "default", "--retries", "0", "--no-tests", "fail")
-    check_command(command)
+    with ruby_server() as env:
+        check_command(command, env=env)
     return 0
+
+
+@contextlib.contextmanager
+def ruby_server():
+    """The environment for the tests, naming a Ruby that has the emitted app's libraries loaded where ROUNDHOUSE_SERVE_RUBY asks for one."""
+    env = dict(os.environ)
+    if env.get("ROUNDHOUSE_SERVE_RUBY") != "1":
+        yield env
+        return
+    # Not under the workspace: a Unix socket's path has room for about a hundred characters.
+    with tempfile.TemporaryDirectory(prefix="rh-ruby-") as directory:
+        path = Path(directory) / "socket"
+        server = subprocess.Popen(["ruby", str(ROOT / "tests/support/emit_and_run/ruby_server.rb"), str(path)])
+        try:
+            deadline = time.monotonic() + LIST_SECONDS
+            while not path.exists():
+                if server.poll() is not None or time.monotonic() > deadline:
+                    raise ContractError("the Ruby server did not start")
+                time.sleep(0.05)
+            env["ROUNDHOUSE_RUBY_SERVER"] = str(path)
+            yield env
+        finally:
+            # Not the server alone: a script that hung would outlive it. Its children first, so that it still says what it served.
+            for pid in descendants(server.pid)[1:]:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            server.terminate()
+            server.wait(timeout=30)
 
 
 SELECTOR = re.compile(r"([a-z0-9_]+)(?::([A-Za-z0-9_]+))?")

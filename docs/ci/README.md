@@ -120,6 +120,13 @@ and ignored states before execution. The four hash partitions must be disjoint
 and cover every active case. An empty combined suite or incomplete inventory
 fails the job. Build artifacts are shared; test results are never reused.
 
+On a pull request each job keeps one Ruby with the emitted app's libraries
+loaded, and `run_ruby` scripts run in children of it
+(`tests/support/emit_and_run/ruby_server.rb`). An app that does not itself
+require those libraries, or does not boot, is left to a Ruby of its own. `main`
+starts a Ruby for every script, which also finds a library used before it is
+required.
+
 Producer and consumer workspace paths stay identical because existing tests
 embed source and executable paths. Test binaries retain embedded backtrace line
 data. Documentation tests use the same CI package override, so they reuse

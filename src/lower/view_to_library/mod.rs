@@ -1609,6 +1609,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         ));
     }
     body_stmts.extend(walked_stmts);
+    body_stmts.iter_mut().for_each(self::walker::escape_slots_once);
     body_stmts.push(accumulator_result_ref(&ctx.accumulator));
     if let Some((binding, name)) = form_binding.and_then(|b| b.name_local.as_ref().map(|n| (b, n))) {
         let var = |name: &str| Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(name) });

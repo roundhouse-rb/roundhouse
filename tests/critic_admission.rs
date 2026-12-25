@@ -174,8 +174,11 @@ fn identity_is_invalidated_by_reassignment_and_branch_writes() {
 }
 
 #[test]
-fn cross_date_time_comparison_requires_activesupport_runtime() {
-    refuses("Date.new(2020, 1, 1) < Time.utc(2020, 1, 2)", "incompatible_binop");
+fn a_date_is_compared_with_a_time_and_nothing_else() {
+    admits("Date.new(2020, 1, 1) < Time.utc(2020, 1, 2)");
+    refuses("Date.new(2020, 1, 1) < \"2020-01-02\"", "incompatible_binop");
+    // The conversion is written for a call without a block.
+    refuses("Date.new(2020, 1, 1).<(Time.utc(2020, 1, 2)) { }", "incompatible_binop");
 }
 
 #[test]

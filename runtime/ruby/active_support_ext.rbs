@@ -168,6 +168,7 @@ module ActiveSupport
   def self.integer_from_string: (String value, Integer width) -> Integer?
   def self.cast_float: (::Object? value) -> Float?
   def self.cast_decimal: (::Object? value) -> Float?
+  def self.cast_decimal_to_scale: (::Object? value, Integer scale) -> Float?
   def self.numeric_blank?: (::Object? value) -> bool
   def self.numericality_number: (::Object? raw, ::Object? value) -> (Integer | Float)?
   def self.numericality_bound: (::Object? value) -> (Integer | Float)

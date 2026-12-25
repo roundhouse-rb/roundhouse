@@ -561,6 +561,8 @@ module ActiveRecord
     def range_bound_sql: (untyped bound) -> String?
     def array_with_ranges_predicate: (String qcol, Array[untyped] vals) -> String
     def integer_query_limit: (String col) -> Integer
+    def decimal_query_value: (untyped val, Integer scale) -> untyped
+    def decimal_query_range: (untyped range, Integer scale) -> untyped
     def integer_value_predicate: (String qcol, String | Integer | Float | bool val, Integer limit) -> String
     def integer_query_null?: (String | Integer | Float | bool val) -> bool
     def integer_query_cast: (String | Integer | Float | bool val, Integer limit) -> ::ActiveRecord::IntegerKeyCast

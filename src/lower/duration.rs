@@ -644,20 +644,14 @@ fn ground_ago_and_since(expr: &mut Expr) {
     if args.len() != 1 || !matches!(method.as_str(), "ago" | "since" | "in") {
         return;
     }
-    let only = |ty: &Ty, wanted: fn(&Ty) -> bool| match ty {
-        Ty::Union { variants } => variants.iter().any(wanted) && variants.iter().all(|v| wanted(v) || matches!(v, Ty::Nil)),
-        ty => wanted(ty),
-    };
-    match recv.ty.as_ref() {
-        Some(ty) if only(ty, |t| matches!(t, Ty::Time)) => {}
-        Some(ty) if only(ty, |t| matches!(t, Ty::Date)) => {
-            let span = recv.span;
-            let date = take(recv);
-            // Not `beginning_of_day`: the pass that grounds a Date's own methods has run by now.
-            *recv = Expr::new(span, super::time_calendar::active_support_call("date_at_midnight", vec![date]));
-            recv.ty = Some(Ty::Time);
-        }
-        _ => return,
+    if super::time_calendar::is_date_value(recv) {
+        let span = recv.span;
+        let date = take(recv);
+        // Not `beginning_of_day`: the pass that grounds a Date's own methods has run by now.
+        *recv = Expr::new(span, super::time_calendar::active_support_call("date_at_midnight", vec![date]));
+        recv.ty = Some(Ty::Time);
+    } else if !super::time_calendar::is_time_value(recv) {
+        return;
     }
     *method = Symbol::from(if method.as_str() == "ago" { "-" } else { "+" });
     *parenthesized = false;

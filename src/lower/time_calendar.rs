@@ -36,7 +36,35 @@ pub(crate) fn rewrite_string_to_date(expr: &mut Expr) {
     }
 }
 
+pub(crate) fn is_time_beside_date(left: &Expr, right: &Expr) -> bool {
+    is_time_value(left) && is_date_value(right) || is_date_value(left) && is_time_value(right)
+}
+
+/// `time < date`: Rails compares the two as DateTimes, where a Date is midnight in UTC, whatever the zone. Ruby raises, and
+/// answers false for `==`.
+fn compare_with_date(expr: &mut Expr) {
+    let ExprNode::Send { recv: Some(left), method, args, block: None, .. } = &mut *expr.node else { return };
+    if !matches!(method.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=" | "<=>") {
+        return;
+    }
+    let [right] = &mut args[..] else { return };
+    if !is_time_beside_date(left, right) {
+        return;
+    }
+    for operand in [left, right] {
+        let convert = if is_date_value(operand) { "date_in_utc" } else { "time_beside_date" };
+        let ty = match &operand.ty {
+            Some(Ty::Union { .. }) => Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() },
+            _ => Ty::Time,
+        };
+        let given = std::mem::replace(operand, Expr::new(operand.span, ExprNode::Seq { exprs: Vec::new() }));
+        *operand.node = active_support_call(convert, vec![given]);
+        operand.ty = Some(ty);
+    }
+}
+
 pub(crate) fn rewrite_node(expr: &mut Expr) {
+    compare_with_date(expr);
     // Crystal prints these names literally. The rewrite used to live in
     // `emit/crystal/expr.rs`. `time_current` calls the same function on
     // the node it just built (`Time.current`, `to_fs(:iso8601)`).
@@ -868,7 +896,7 @@ fn may_be_string(e: &Expr) -> bool {
     }
 }
 
-fn is_time_value(e: &Expr) -> bool {
+pub(crate) fn is_time_value(e: &Expr) -> bool {
     if is_time_const(e) || is_time_zone_send(e) {
         return false;
     }
@@ -885,7 +913,7 @@ fn is_time_value(e: &Expr) -> bool {
     }
 }
 
-fn is_date_value(e: &Expr) -> bool {
+pub(crate) fn is_date_value(e: &Expr) -> bool {
     if is_date_const(e) {
         return false;
     }

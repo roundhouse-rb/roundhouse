@@ -8778,6 +8778,15 @@ fn element_helpers(
             tails(&m.body, &mut out);
             returns(&m.body, &mut out);
             let element = |e: &Expr| match &*strip_to_s(e).node {
+                // What a slot answers was escaped on its way in.
+                ExprNode::Send { recv: None, method, args, block: None, .. }
+                    if method.as_str() == "content_for"
+                        && (args.len() == 1 || args.len() == 2 && crate::lower::view::is_falsy_lit(&args[1]))
+                        && !defines(module, "content_for")
+                        && !index.contains_key(method) =>
+                {
+                    true
+                }
                 ExprNode::Send { recv: None, method, block, .. } => {
                     if block_breaks(block) || (block.is_some() && (defines(module, method.as_str()) || index.contains_key(method))) {
                         false
@@ -8794,7 +8803,7 @@ fn element_helpers(
                     ExprNode::Const { path } => {
                         let joined = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
                         if joined == "ActionView::ViewHelpers" {
-                            !block_breaks(block) && is_strict_view_element(method.as_str())
+                            method.as_str() == "content_for_get" || !block_breaks(block) && is_strict_view_element(method.as_str())
                         } else {
                             block.is_none() && found.contains(&(joined, method.as_str().to_string()))
                         }
@@ -8941,7 +8950,7 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     let joined =
         path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
     if joined.ends_with("ViewHelpers") {
-        return is_view_helper_element(method.as_str());
+        return is_view_helper_element(method.as_str()) || joined == "ActionView::ViewHelpers" && method.as_str() == "content_for_get";
     }
     // Not every app helper: one whose every return is plain text is a String Rails escapes.
     if !index.values().any(|cid| cid.0.as_str() == joined) {
@@ -9331,6 +9340,41 @@ fn view_helpers_path() -> Vec<Symbol> {
     vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")]
 }
 
+/// The text a `content_for` block answers, on each path it can take: escaped at run time where it is a String, unless a
+/// helper that answers markup made it.
+fn escape_block_text(e: &mut Expr, index: &HashMap<Symbol, ClassId>) {
+    match &mut *e.node {
+        ExprNode::Seq { exprs } => return exprs.last_mut().into_iter().for_each(|last| escape_block_text(last, index)),
+        ExprNode::If { then_branch, else_branch, .. } => {
+            escape_block_text(then_branch, index);
+            return escape_block_text(else_branch, index);
+        }
+        ExprNode::Case { arms, .. } => return arms.iter_mut().for_each(|arm| escape_block_text(&mut arm.body, index)),
+        // It has written the page itself.
+        ExprNode::Send { recv: None, method, .. } if matches!(method.as_str(), "concat" | "safe_concat") => return,
+        _ => {}
+    }
+    if is_html_safe_call(strip_to_s(e), index) || is_html_safe_text(e, index) {
+        return;
+    }
+    let span = e.span;
+    let text = std::mem::replace(e, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+    let helpers = Expr::new(span, ExprNode::Const { path: view_helpers_path() });
+    *e = Expr::new(span, ExprNode::Send { recv: Some(helpers), method: Symbol::from("block_text"), args: vec![text], block: None, parenthesized: true });
+}
+
+/// `value`, escaped unless a helper that answers markup made it.
+fn slot_text(value: &Expr, index: &HashMap<Symbol, ClassId>) -> Expr {
+    if is_html_safe_call(strip_to_s(value), index) || is_html_safe_text(value, index) {
+        return value.clone();
+    }
+    let send = |recv: Expr, name: &str, args: Vec<Expr>| {
+        Expr::new(value.span, ExprNode::Send { recv: Some(recv), method: Symbol::from(name), parenthesized: !args.is_empty(), args, block: None })
+    };
+    let text = send(value.clone(), "to_s", vec![]);
+    send(Expr::new(value.span, ExprNode::Const { path: view_helpers_path() }), "html_escape", vec![text])
+}
+
 /// `content_for(:slot)`, `content_for(:slot, value)` or `content_for(:slot)
 /// { … }` written bare in a helper module, as the view-slot call it is in
 /// Rails (`rewrite_helper_calls`). None for any other shape.
@@ -9342,7 +9386,7 @@ fn helper_content_for(
     let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
         return None;
     };
-    if method.as_str() != "content_for" || index.contains_key(method) || own_methods.contains(method) {
+    if !matches!(method.as_str(), "content_for" | "provide") || index.contains_key(method) || own_methods.contains(method) {
         return None;
     }
     // A Symbol slot. Rails keys the slot by the name as given, so a String
@@ -9365,6 +9409,10 @@ fn helper_content_for(
             },
         )
     };
+    // Rails' `provide` answers nil, and never the slot.
+    if method.as_str() == "provide" && block.is_none() && (args.len() == 1 || args.len() == 2 && crate::lower::view::is_falsy_lit(&args[1])) {
+        return Some(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }));
+    }
     let value = match (args.len(), block) {
         (1, None) => return Some(call("content_for_get", vec![slot.clone()], None)),
         // No content reads the slot, as Rails' `content_for` does when
@@ -9372,8 +9420,15 @@ fn helper_content_for(
         (2, None) if crate::lower::view::is_falsy_lit(&args[1]) => {
             return Some(call("content_for_get", vec![slot.clone()], None));
         }
-        (2, None) => args[1].clone(),
-        (1, Some(block)) => call("capture", vec![], Some(block.clone())),
+        // Not as it is: the slot is written into the page unescaped.
+        (2, None) => slot_text(&args[1], index),
+        (1, Some(block)) => {
+            let mut block = block.clone();
+            if let ExprNode::Lambda { body, .. } = &mut *block.node {
+                escape_block_text(body, index);
+            }
+            call("capture", vec![], Some(block))
+        }
         _ => return None,
     };
     Some(call("content_for_set", vec![slot.clone(), value], None))
@@ -19800,6 +19855,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     .collect()
             })
             .unwrap_or_default();
+        let mut scales: HashMap<Symbol, i64> = table.map(|t| crate::lower::model_to_library::schema::decimal_scales(t).into_iter().collect()).unwrap_or_default();
         // A model's `attribute :name, :type` writers cast as ActiveModel's
         // types do, as `ingest::active_model_attributes` casts a plain
         // class's: an `ActiveModel::Model` form's and an ActiveRecord
@@ -19830,6 +19886,8 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     "datetime" => "cast_datetime",
                     _ => continue,
                 };
+                // Not the column's scale: the type the model names replaces the column's, and it has none.
+                scales.remove(&name);
                 casts.insert(name, cast);
             }
         }
@@ -19916,6 +19974,9 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 continue;
             }
             cast_param_reads(value, &param, cast);
+            if let Some(scale) = scales.get(&col) {
+                cast_to_scale(value, *scale);
+            }
             widen_cast_writer_signature(m);
             cast_cols.insert(col.clone());
             if checked.contains(&col) {
@@ -19933,6 +19994,18 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 widen_cast_writer_signature(m);
             }
         }
+    }
+}
+
+fn cast_to_scale(e: &mut Expr, scale: i64) {
+    e.node.for_each_child_mut(&mut |c| cast_to_scale(c, scale));
+    if let ExprNode::Send { recv: Some(r), method, args, .. } = &mut *e.node
+        && method.as_str() == "cast_decimal"
+        && args.len() == 1
+        && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport")
+    {
+        *method = Symbol::from("cast_decimal_to_scale");
+        args.push(sp_expr(ExprNode::Lit { value: Literal::Int { value: scale } }));
     }
 }
 

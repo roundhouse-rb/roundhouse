@@ -5156,6 +5156,8 @@ module ActiveRecord
       # casts it for the database.
       own = own_column_name(col)
       return coded_predicate(own, qcol, val) if coded_column?(own) && !val.is_a?(Relation)
+      scale = @model.schema_decimal_scales[own.to_sym]
+      val = decimal_query_value(val, scale) unless scale.nil?
       if val.is_a?(Relation)
         # A relation value is Rails' subquery form —
         # `where(story_id: Tagging.where(...).select(:story_id))` →
@@ -5289,6 +5291,19 @@ module ActiveRecord
       return 0 if name.include?(".")
       limit = @model.schema_integer_query_limits[name.to_sym]
       limit.nil? ? 0 : limit
+    end
+
+    # A decimal column's condition value, rounded as the column's writer rounds it: compared as given, "1.239" missed the
+    # row it had been stored in as 1.24.
+    def decimal_query_value(val, scale)
+      return val.map { |x| decimal_query_value(x, scale) } if val.is_a?(Array)
+      return decimal_query_range(val, scale) if val.is_a?(Range)
+      return val unless val.is_a?(String) || val.is_a?(Numeric)
+      ActiveSupport.cast_decimal_to_scale(val, scale)
+    end
+
+    def decimal_query_range(range, scale)
+      Range.new(decimal_query_value(range.begin, scale), decimal_query_value(range.end, scale), range.exclude_end?)
     end
 
     # One value's condition: Rails' Equality node, whose visitor writes

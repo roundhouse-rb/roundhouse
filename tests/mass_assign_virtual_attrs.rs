@@ -111,9 +111,8 @@ end
 
 /// A writer that isn't public is not a mass-assignment key: Rails'
 /// `assign_attributes` calls `public_send`, so `new(role: ...)` with a
-/// private `role=` raises `ActiveModel::UnknownAttributeError`. Here an
-/// unknown key is ignored, so the private writer is simply not called,
-/// by `new` or by `update`. Each way of making it private is covered.
+/// private `role=` raises `ActiveModel::UnknownAttributeError`, and
+/// so does `update`. Each way of making it private is covered.
 const PRIVATE_MODEL: &str = r##"class Member < ApplicationRecord
   def role_value
     @role
@@ -152,11 +151,17 @@ fn private_app() -> emit_and_run::Overlay {
 fn a_private_writer_is_not_a_mass_assignment_key() {
     private_app()
         .run_ruby(
-            r##"m = Member.new(email: "x", role: "admin", tier: "gold", rank: 1)
-got = [m.email, m.role_value, m.tier_value, m.rank_value].inspect
-raise "new: " + got unless got == %q(["x", nil, nil, nil])
-m.save!
-m.update(role: "admin", tier: "gold", rank: 1)
+            r##"def refused(key)
+  yield
+  raise "#{key} was taken"
+rescue ActiveModel::UnknownAttributeError => e
+  raise e.message unless e.message == "unknown attribute '#{key}' for Member."
+end
+m = Member.create!(email: "x")
+{ role: "admin", tier: "gold", rank: 1 }.each do |key, value|
+  refused(key) { Member.new(email: "x", key => value) }
+  refused(key) { m.update(key => value) }
+end
 got = [m.role_value, m.tier_value, m.rank_value].inspect
 raise "update: " + got unless got == %q([nil, nil, nil])
 puts "PASS"

@@ -114,6 +114,8 @@ class ProbesControllerTest < ActionDispatch::IntegrationTest
     assert ActionView::Template::Error < StandardError
 
     bool_type = ActiveModel::Type::Boolean.new
+    assert_equal false, bool_type.cast(0)
+    assert_equal true, bool_type.cast(0.0)
     assert_equal false, bool_type.cast("0")
     assert_equal false, bool_type.cast("false")
     assert_equal true, bool_type.cast("1")

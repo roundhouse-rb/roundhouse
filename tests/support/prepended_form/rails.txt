@@ -1,0 +1,24 @@
+scheme: a/10//1
+scheme with a limit: a/7/2025-03-31/3
+scheme with nothing: utc/10//0
+scheme not valid: false
+scheme with another key: unknown attribute 'nope' for Form::Scheme.
+bare: b/8/n
+bare with nothing: /3/
+bare from its class: m/3/n
+the date of "2025-03-31": 2025-03-31
+the date of " 2025-03-31 ": 2025-03-31
+the date of "2025-3-1": 2025-03-01
+the date of "2025/03/31": 2025-03-31
+the date of "31 March 2025": 2025-03-31
+the date of "2025-02-30": 
+the date of "2025-13-01": 
+the date of "": 
+the date of "x": 
+the date of nil: 
+the date of "2025-03-31T23:30:00": 2025-03-31
+the date of "2025-03-31 junk": 
+the date of "0000-00-00": 
+the date of "31/12/2025": 2025-12-31
+the date of a Date: 2025-01-02
+the date of a Time: 2025-01-02

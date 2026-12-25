@@ -42,6 +42,10 @@ module ActiveRecord
       EMPTY_SCHEMA_HASH
     end
 
+    def self.schema_decimal_scales
+      EMPTY_SCHEMA_HASH
+    end
+
     def self._rh_assoc_proxy_slots(name)
       epoch = ActiveRecord::Base._rh_assoc_slots_epoch
       if @_rh_assoc_slots_epoch != epoch
@@ -745,20 +749,13 @@ module ActiveRecord
     end
 
     # Current-locale I18n attribute name lookup for CRuby/JRuby (honoring
-    # dynamic `I18n.locale` changes, ancestor model keys, and Rails' dotted
-    # nested attribute keys `activerecord.attributes.<model>/<ns>.<leaf>`
-    # while letting subclasses override `self.human_attribute_name` directly).
+    # dynamic `I18n.locale` changes and ancestor model keys while letting
+    # subclasses override `self.human_attribute_name` directly).
     def self.human_attribute_name(attr, options = {})
       attr_str = attr.to_s
       if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale)
         loc = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(::I18n.locale) : ::I18n.locale.to_s
         scope = respond_to?(:i18n_scope) ? i18n_scope.to_s : "activerecord"
-        dotted = attr_str.include?(".")
-        if dotted
-          parts = attr_str.split(".")
-          leaf = parts.pop
-          ns = parts.join("/")
-        end
         klass = self
         while klass && klass != ActiveRecord::Base && klass != Object && klass != BasicObject
           mk = if klass.respond_to?(:model_name) && klass.model_name.respond_to?(:i18n_key)
@@ -767,19 +764,11 @@ module ActiveRecord
             klass.name.to_s.gsub("::", "/").gsub(/([A-Z\d]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
           end
           if mk
-            if dotted
-              found = ::I18n.runtime_lookup(loc, "#{scope}.attributes.#{mk}/#{ns}.#{leaf}", nil)
-              return found.to_s unless found.nil?
-            end
             found = ::I18n.runtime_lookup(loc, "#{scope}.attributes.#{mk}.#{attr_str}", nil)
             return found.to_s unless found.nil?
           end
           break unless klass.respond_to?(:superclass)
           klass = klass.superclass
-        end
-        if dotted
-          found = ::I18n.runtime_lookup(loc, "attributes.#{ns}.#{leaf}", nil)
-          return found.to_s unless found.nil?
         end
         found = ::I18n.runtime_lookup(loc, "attributes.#{attr_str}", nil)
         return found.to_s unless found.nil?
@@ -788,23 +777,6 @@ module ActiveRecord
         return options[:default].to_s
       end
       ActiveSupport.humanize(attr_str.tr(".", "_"))
-    end
-
-    # Runtime normalizer dispatch for finder conditions whose value is not
-    # statically typed as a scalar or Array (e.g. JSON array columns or dynamic
-    # variables passed to `where(email: emails)`). Preserves nil, maps Array
-    # elements individually, normalizes Range bounds, and normalizes scalars.
-    def self._rh_normalize_condition(value)
-      return nil if value.nil?
-      if value.is_a?(Array)
-        value.map { |el| el.nil? ? nil : yield(el) }
-      elsif value.is_a?(Range)
-        b = value.begin.nil? ? nil : yield(value.begin)
-        e = value.end.nil? ? nil : yield(value.end)
-        Range.new(b, e, value.exclude_end?)
-      else
-        yield(value)
-      end
     end
 
     def _restrict_dependent_destroy_error(assoc_name, kind, human_record)
@@ -1767,6 +1739,8 @@ module ActiveRecord
     # instead of Ruby's `Hash#to_s` / `Array#to_s`.
     def self._written_sql(column, value)
       value = encode_written(column, value) if value.is_a?(Array)
+      scale = schema_decimal_scales[column.to_sym]
+      return ActiveRecord.adapter.escape_value(ActiveSupport.cast_decimal_to_scale(value, scale)) unless scale.nil? || value.nil?
       return _written_text_sql(column.to_sym, value) if value.is_a?(String)
       value = JSON.generate(value) if value.is_a?(Hash) || value.is_a?(Array)
       ActiveRecord.adapter.escape_value(value)
@@ -1856,19 +1830,7 @@ module ActiveRecord
         "Validation failed"
       elsif record.respond_to?(:errors)
         errs = record.errors.respond_to?(:full_messages) ? record.errors.full_messages : record.errors
-        joined = Array(errs).join(", ")
-        tmpl = nil
-        if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale)
-          loc = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(::I18n.locale) : ::I18n.locale.to_s
-          scope = (record.class.respond_to?(:i18n_scope) ? record.class.i18n_scope.to_s : "activerecord")
-          tmpl = ::I18n.runtime_lookup(loc, "#{scope}.errors.messages.record_invalid", nil) ||
-                 ::I18n.runtime_lookup(loc, "errors.messages.record_invalid", nil)
-        end
-        if tmpl
-          tmpl.gsub("%{errors}", joined)
-        else
-          "Validation failed: #{joined}"
-        end
+        "Validation failed: #{Array(errs).join(", ")}"
       else
         "Validation failed"
       end
@@ -2096,7 +2058,8 @@ module ActiveModel
     end unless const_defined?(:Value)
 
     class Boolean < Value
-      FALSE_VALUES = [false, 0, "0", :"0", "f", :f, "F", :F, "false", :false, "FALSE", :FALSE, "off", :off, "OFF", :OFF].freeze
+      require "set"
+      FALSE_VALUES = Set[false, 0, "0", :"0", "f", :f, "F", :F, "false", :false, "FALSE", :FALSE, "off", :off, "OFF", :OFF].freeze
 
       def cast(value)
         return nil if value.nil? || value == ""
@@ -3032,6 +2995,13 @@ module ActiveRecord
   end
 
   class Base
+    # Not `_assign_mass_attribute`, which knows the names the model itself declares: a parent class, a module or a gem may give a writer too.
+    def _assign_unlisted_attribute(name, value)
+      setter = "#{name}="
+      respond_to?(setter) ? public_send(setter, value) : _unknown_mass_attribute(name.to_s)
+      nil
+    end
+
     EMPTY_MODELS = [].freeze
     @cruby_subclasses = []
     @__rh_models_by_table = nil

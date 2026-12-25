@@ -334,7 +334,8 @@ module ActiveSupport
     if value.is_a?(::String)
       return nil if value.empty?
       if /\A(\d{4})-(\d\d)-(\d\d)\z/.match(value)
-        return ::Date.new($1.to_i, $2.to_i, $3.to_i) rescue nil
+        # In parentheses: a `rescue` after `return` takes the return with it, and the method goes on.
+        return (::Date.new($1.to_i, $2.to_i, $3.to_i) rescue nil)
       end
       parts = begin
         ::Date._parse(value, false)
@@ -344,7 +345,7 @@ module ActiveSupport
       return nil if parts.nil?
       year, mon, mday = parts.values_at(:year, :mon, :mday)
       return nil if year.nil? || mon.nil? || mday.nil? || (year == 0 && mon == 0 && mday == 0)
-      return ::Date.new(year, mon, mday) rescue nil
+      return (::Date.new(year, mon, mday) rescue nil)
     end
     return value.to_date if value.respond_to?(:to_date)
     value

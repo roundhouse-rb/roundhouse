@@ -206,7 +206,7 @@ pub(crate) fn methods(app: &App) -> impl Iterator<Item = (&ClassId, &MethodDef)>
         .flat_map(|c| c.methods.iter().map(move |m| (&c.name, m)))
         .chain(app.models.iter().flat_map(|c| {
             c.methods()
-                .chain(c.associations().flat_map(|a| match a {
+                .chain(c.declared_associations().flat_map(|a| match a {
                     Association::HasMany { extension, .. } => extension.as_slice().iter(),
                     _ => [].iter(),
                 }))
@@ -497,7 +497,7 @@ fn destination<'a>(
 
 fn association_method(app: &App, owner: &ClassId, method: &MethodDef) -> bool {
     app.models.iter().filter(|m| &m.name == owner).any(|m| {
-        m.associations().any(|a| match a {
+        m.declared_associations().any(|a| match a {
             Association::HasMany { extension, .. } => {
                 extension.iter().any(|e| std::ptr::eq(e, method))
             }

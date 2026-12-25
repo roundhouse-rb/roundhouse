@@ -116,6 +116,14 @@ mod grouped_calculation_types;
 mod grouped_collection_select_app;
 #[path = "emit_and_run/grouped_collection_select.rs"]
 mod grouped_collection_select;
+#[path = "support/view_defs_app.rs"]
+mod view_defs_app;
+#[path = "emit_and_run/view_defs.rs"]
+mod view_defs;
+#[path = "support/prepended_form_app.rs"]
+mod prepended_form_app;
+#[path = "emit_and_run/prepended_form.rs"]
+mod prepended_form;
 #[path = "support/form_choice_fields_app.rs"]
 mod form_choice_fields_app;
 #[path = "emit_and_run/form_choice_fields.rs"]
@@ -231,6 +239,10 @@ mod rails_cache_entries;
 mod time_zone_readers_app;
 #[path = "emit_and_run/time_zone_readers.rs"]
 mod time_zone_readers;
+#[path = "support/slot_text_app.rs"]
+mod slot_text_app;
+#[path = "emit_and_run/slot_text.rs"]
+mod slot_text;
 #[path = "support/time_current_zone_app.rs"]
 mod time_current_zone_app;
 #[path = "emit_and_run/time_current_zone.rs"]
@@ -826,6 +838,10 @@ mod action_mailer_smtp_app;
 mod after_commit_on_list;
 #[path = "support/after_commit_on_list_app.rs"]
 mod after_commit_on_list_app;
+#[path = "emit_and_run/decimal_scale.rs"]
+mod decimal_scale;
+#[path = "support/decimal_scale_app.rs"]
+mod decimal_scale_app;
 #[path = "emit_and_run/attributes_writer.rs"]
 mod attributes_writer;
 #[path = "support/attributes_writer_app.rs"]
@@ -22216,6 +22232,12 @@ mod rebuild_with_old_violations;
 
 #[path = "emit_and_run/first_or_create_held_list.rs"]
 mod first_or_create_held_list;
+
+#[path = "emit_and_run/unlisted_attributes.rs"]
+mod unlisted_attributes;
+
+#[path = "emit_and_run/through_declared_twice.rs"]
+mod through_declared_twice;
 #[path = "emit_and_run/model_delegate_to_reader.rs"]
 mod model_delegate_to_reader;
 #[path = "emit_and_run/private_calls.rs"]
@@ -23735,6 +23757,10 @@ mod compiled_rooted_constants;
 mod serializable_resource_as_json;
 #[path = "emit_and_run/belongs_to_target.rs"]
 mod belongs_to_target;
+#[path = "support/shop_labels_app.rs"]
+mod shop_labels_app;
+#[path = "emit_and_run/shop_labels.rs"]
+mod shop_labels;
 #[path = "emit_and_run/has_one_writer.rs"]
 mod has_one_writer;
 #[path = "emit_and_run/seed_helpers.rs"]

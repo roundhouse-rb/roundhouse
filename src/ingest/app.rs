@@ -1404,7 +1404,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                             &model_bases,
                         ))?
                     {
-                        if let Some(model) = maybe_model {
+                        if let Some(mut model) = maybe_model {
+                            super::model::unroot_framework_mixins(&mut model);
                             // Classes nested in the model's body are
                             // classes of their own — the model walk
                             // skips them, and the same library ingest
@@ -1618,7 +1619,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     &source, &path_str, &app.schema, &table_prefixes, &base_prefixes, &enum_constants,
                     &model_bases,
                 ) {
-                    Ok(Some(model)) => {
+                    Ok(Some(mut model)) => {
+                        super::model::unroot_framework_mixins(&mut model);
                         let outer = model.name.clone();
                         app.models.push(model);
                         if !gem_libs.iter().any(|lib| entry.starts_with(lib)) {
@@ -4278,6 +4280,7 @@ end
     super::vite::lower_vite_tags(&mut app);
     super::form_record_lists::specialize_view_locals(&mut app);
     super::form_record_lists::specialize(&mut app);
+    super::view_defs::lower(&mut app);
     super::form_partial_record::add(&mut app);
     super::yield_partials::specialize(&mut app);
     super::computed_partials::dispatch(&mut app);
@@ -4479,6 +4482,7 @@ end
     super::simple_format_sanitize::expand(&mut app);
     super::render_layout_choice::expand(&mut app);
     super::controller_delegates::expand(&mut app);
+    super::prepended_module::splice(&mut app);
     super::active_model_super::rewrite(&mut app);
     super::queue_adapter_reader::synthesize(&mut app);
     super::container_specialize::specialize(&mut app);

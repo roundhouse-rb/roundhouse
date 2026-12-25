@@ -1,6 +1,8 @@
-//! Native Date-only values are distinct from timestamps. Mixed Date/Time
-//! ordering is refused until the emitted runtime implements ActiveSupport's
-//! cross-type coercion. Nil remains incompatible with timestamp ordering.
+//! Native Date-only values are distinct from timestamps. A Time beside a Date is
+//! ordered with ActiveSupport's coercion (`lower::time_calendar::compare_with_date`,
+//! tests/support/date_ago); a value that may be either is refused, as the coercion
+//! is written where the two are told apart. Nil remains incompatible with timestamp
+//! ordering.
 
 use roundhouse::analyze::{diagnose, Analyzer, DiagnosticKind};
 
@@ -29,7 +31,7 @@ fn binops(model: &str) -> Vec<String> {
 }
 
 #[test]
-fn date_only_values_do_not_silently_take_timestamp_ordering() {
+fn a_date_or_time_value_does_not_silently_take_timestamp_ordering() {
     let found = binops(
         r#"class Thing < ApplicationRecord
   CUTOFF = Date.new(2020, 1, 1)
@@ -46,14 +48,14 @@ fn date_only_values_do_not_silently_take_timestamp_ordering() {
 end
 "#,
     );
-    assert_eq!(found.len(), 2, "Date and a Date/Time union must both refuse: {found:?}");
-    assert!(found.iter().all(|d| d.contains("Date")), "{found:?}");
+    assert_eq!(found.len(), 1, "only the Date/Time union must refuse: {found:?}");
+    assert!(found[0].contains("Union") && found[0].contains("Date"), "{found:?}");
 }
 
 #[test]
 fn a_nil_arm_is_still_not_temporal() {
     let found = binops(
-        "class Thing < ApplicationRecord\n  def bad\n    seen_at > Time.now\n  end\nend\n",
+        "class Thing < ApplicationRecord\n  def bad\n    seen_at > Time.now\n  end\n  def bad_beside_a_date\n    seen_at > Date.new(2020, 1, 1)\n  end\nend\n",
     );
-    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found.len(), 2, "{found:?}");
 }

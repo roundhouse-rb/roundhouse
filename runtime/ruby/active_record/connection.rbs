@@ -139,6 +139,7 @@ module ActiveRecord
     def attributes=: (Hash[String | Symbol, untyped] attributes) -> nil
     def _assign_attributes_hash: (Hash[String | Symbol, untyped] attributes) -> nil
     def _assign_mass_attribute: (String name, untyped value) -> nil
+    def _assign_unlisted_attribute: (Symbol name, untyped value) -> nil
     def _unknown_mass_attribute: (String name) -> nil
     def read_attribute: (Symbol | String name) -> untyped
     def write_attribute: (Symbol name, untyped value) -> untyped
@@ -149,6 +150,7 @@ module ActiveRecord
     def attribute_in_database: (Symbol | String name) -> untyped
     def self.schema_column_types: () -> Hash[Symbol, Symbol]
     def self.schema_integer_query_limits: () -> Hash[Symbol, Integer]
+    def self.schema_decimal_scales: () -> Hash[Symbol, Integer]
     def self._condition_model: (String _name) -> Base?
     def self.schema_uuid_query_columns: () -> Array[Symbol]
     def self.schema_json_coder_columns: () -> Array[Symbol]

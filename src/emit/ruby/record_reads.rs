@@ -31,7 +31,8 @@ const NAME_LISTS: [&str; 11] = [
 ];
 
 /// Class-level schema lookup Hashes whose bodies are pure symbol/literal Hash literals.
-const SCHEMA_HASH_METHODS: [&str; 2] = [
+const SCHEMA_HASH_METHODS: [&str; 3] = [
+    "schema_decimal_scales",
     "schema_column_types",
     "schema_integer_query_limits",
 ];
@@ -1109,7 +1110,8 @@ fn is_identity_cast_of_param(e: &Expr, param: &Symbol, read_kind: ReadKind) -> b
         &*recv.node,
         ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport"
     );
-    if !is_as || args.len() != 1 {
+    let to_scale = method.as_str() == "cast_decimal_to_scale";
+    if !is_as || args.len() != if to_scale { 2 } else { 1 } {
         return false;
     }
     if !matches!(&*args[0].node, ExprNode::Var { name, .. } if name == param) {

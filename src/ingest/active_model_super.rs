@@ -9,10 +9,7 @@ pub(super) fn rewrite(app: &mut App) {
         if model.parent.is_some() {
             continue;
         }
-        let includes_model = model.body.iter().any(|item| {
-            matches!(item, ModelBodyItem::Unknown { expr, .. } if include_of(expr, &["ActiveModel::Model", "ActiveModel::API"]))
-        });
-        if !includes_model {
+        if !includes_active_model(model) {
             continue;
         }
         let mut writers: Vec<String> = Vec::new();
@@ -76,6 +73,12 @@ pub(super) fn rewrite(app: &mut App) {
             replace_super(&mut method.body, &zsuper_target, &tmp, &writers, &class_name);
         }
     }
+}
+
+pub(super) fn includes_active_model(model: &crate::dialect::Model) -> bool {
+    model.body.iter().any(|item| {
+        matches!(item, ModelBodyItem::Unknown { expr, .. } if include_of(expr, &["ActiveModel::Model", "ActiveModel::API"]))
+    })
 }
 
 enum ZSuperTarget {

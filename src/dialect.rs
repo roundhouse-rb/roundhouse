@@ -211,6 +211,11 @@ impl Model {
     }
 
     pub fn associations(&self) -> impl Iterator<Item = &Association> {
+        self.spanned_associations().map(|(_, assoc)| assoc)
+    }
+
+    // Not `associations()` for `touch:` and `default:`, whose callbacks outlive a replaced declaration in Rails, nor for a check of its block.
+    pub fn declared_associations(&self) -> impl Iterator<Item = &Association> {
         self.body.iter().filter_map(|item| match item {
             ModelBodyItem::Association { assoc, .. } => Some(assoc),
             _ => None,
@@ -249,10 +254,15 @@ impl Model {
     /// span — for lowerers that stamp synthesized methods with the
     /// `has_many`/`belongs_to` line they came from.
     pub fn spanned_associations(&self) -> impl Iterator<Item = (Span, &Association)> {
-        self.body.iter().filter_map(|item| match item {
-            ModelBodyItem::Association { assoc, .. } => Some((item.span(), assoc)),
+        self.body.iter().enumerate().filter_map(|(at, item)| match item {
+            // Not every declaration of a name: Rails keeps the last one, and a reader, writer or preload of an earlier one asks other rows.
+            ModelBodyItem::Association { assoc, .. } if !self.redeclared_after(at, assoc.name()) => Some((item.span(), assoc)),
             _ => None,
         })
+    }
+
+    fn redeclared_after(&self, at: usize, name: &Symbol) -> bool {
+        self.body[at + 1..].iter().any(|item| matches!(item, ModelBodyItem::Association { assoc, .. } if assoc.name() == name))
     }
 
     pub fn validations(&self) -> impl Iterator<Item = &Validation> {

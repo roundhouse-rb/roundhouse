@@ -116,7 +116,15 @@ puts "schema splatted accessor params passed"
 
 const SCHEMA_UPDATE: &str = r#"
 entry = Entry.create!(title: "Initial")
-raise "update failed" unless entry.update(title: "Updated", note: "updated note", literal_note: "literal", writer_note: "writer", readonly_note: "ignored")
+raise "update failed" unless entry.update(title: "Updated", note: "updated note", literal_note: "literal", writer_note: "writer")
+{ readonly_note: 1, secret_note: 2, literal_secret_note: 3 }.each do |name, value|
+  begin
+    entry.update({ name => value })
+    raise "assigned " + name.to_s
+  rescue ActiveModel::UnknownAttributeError
+    nil
+  end
+end
 raise entry.note.inspect unless entry.note == "updated note"
 raise entry.literal_note.inspect unless entry.literal_note == "literal"
 raise entry.writer_note.inspect unless entry.writer_note == "writer"

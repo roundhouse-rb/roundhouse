@@ -2800,6 +2800,13 @@ impl<'a> BodyTyper<'a> {
                         | "date_prev_occurring"
                         | "date_change"
                         | "date_advance" => return Ty::Date,
+                        // Nil for nil, as their argument is.
+                        "date_in_utc" | "time_beside_date" => {
+                            return match call_args.first().and_then(|a| a.ty.as_ref()) {
+                                Some(Ty::Union { variants }) if variants.contains(&Ty::Nil) => Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() },
+                                _ => Ty::Time,
+                            };
+                        }
                         "date_at_midnight"
                         | "date_beginning_of_day"
                         | "date_end_of_day" => return Ty::Time,

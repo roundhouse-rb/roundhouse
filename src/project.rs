@@ -1937,7 +1937,10 @@ fn app_uses_date(app: &App) -> bool {
     }
     let mut has_date = app.schema.tables.values().any(|table|
         table.columns.iter().any(|c| c.col_type == crate::schema::ColumnType::Date))
-        || app.models.iter().any(crate::lower::typed_store::declares_date);
+        || app.models.iter().any(crate::lower::typed_store::declares_date)
+        || app.models.iter().any(|m| {
+            crate::lower::model_to_library::markers::attribute_api_decls(&m.body).iter().any(|(_, ty)| ty.as_ref().is_some_and(|ty| ty.as_str() == "date"))
+        });
     crate::lower::for_each_hook_body_ref(app, &mut |e| has_date |= expr_has_date(e));
     for view in &app.views {
         has_date |= expr_has_date(&view.body);
@@ -3010,12 +3013,11 @@ fn report_json_store(app: &App, target: BuildTarget) {
 }
 
 /// `attribute :x, :integer` (and `:string`, `:float`, `:decimal`, `:date`, `:datetime`) casts in the Ruby family's writers
-/// (`emit::ruby::library`); a strict target's synthesized writer casts only `:boolean`, and Spinel does not cast `:date`.
+/// (`emit::ruby::library`); a strict target's synthesized writer casts only `:boolean`.
 fn report_attribute_casts(app: &App, target: BuildTarget) {
-    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog) {
         return;
     }
-    let spinel = matches!(target, BuildTarget::Spinel);
     for model in &app.models {
         for item in &model.body {
             let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
@@ -3025,11 +3027,7 @@ fn report_attribute_casts(app: &App, target: BuildTarget) {
             }
             let Some(decl) = crate::lower::model_to_library::markers::attribute_api_decl(args) else { continue };
             let Some(ty) = decl.ty else { continue };
-            if spinel && ty.as_str() != "date" {
-                continue;
-            }
-            let over_column = !spinel
-                && app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name));
+            let over_column = app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name));
             if over_column || ty.as_str() == "boolean" || !crate::lower::model_to_library::unclaimed::ATTRIBUTE_CASTS.contains(&ty.as_str()) {
                 continue;
             }
@@ -11785,6 +11783,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "cast_db_time"),
     ("ActiveSupport", "cast_float"),
     ("ActiveSupport", "cast_decimal"),
+    ("ActiveSupport", "cast_decimal_to_scale"),
     ("ActiveSupport", "numericality_number"),
     ("ActiveSupport", "numericality_bound"),
     ("ActiveSupport", "cast_boolean"),

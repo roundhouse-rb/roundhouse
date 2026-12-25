@@ -840,6 +840,12 @@ module ActiveRecord
       _unknown_mass_attribute(name)
     end
 
+    # A name `new` or `update` was given and does not read itself.
+    def _assign_unlisted_attribute(name, value)
+      _assign_mass_attribute(name.to_s, value)
+      nil
+    end
+
     def _unknown_mass_attribute(name)
       raise ActiveModel::UnknownAttributeError.new(self, name, "unknown attribute '#{name}' for #{self.class.name}.")
     end
@@ -918,6 +924,10 @@ module ActiveRecord
     # query value against, as Rails' integer type does
     # (Relation#integer_query_limit). Schema-generated models list theirs.
     def self.schema_integer_query_limits
+      {}
+    end
+
+    def self.schema_decimal_scales
       {}
     end
 
@@ -2596,6 +2606,8 @@ module ActiveRecord
     # adapter's quoting.
     def self._written_sql(column, value)
       value = encode_written(column, value) if value.is_a?(Array)
+      scale = schema_decimal_scales[column.to_sym]
+      return ActiveRecord.adapter.escape_value(ActiveSupport.cast_decimal_to_scale(value, scale)) unless scale.nil? || value.nil?
       return _written_text_sql(column.to_sym, value) if value.is_a?(String)
       ActiveRecord.adapter.escape_value(value)
     end

@@ -29,3 +29,16 @@ class Date
     strftime("%Y-%m-%d")
   end
 end
+
+module ActiveSupport
+  # ActiveModel::Type::Date#cast, for an `attribute :x, :date` writer. A value that is no date raises: Rails keeps it as it
+  # was given, which this attribute's type has no room for. Not in active_support_date_parsing.rb: the Ruby tree loads that
+  # one too, over a `cast_date` of its own that keeps such a value.
+  def self.cast_date(value)
+    return nil if value.nil?
+    return value if value.instance_of?(Date)
+    return Date.new(value.year, value.month, value.day) if value.is_a?(Date) || value.is_a?(Time)
+    raise TypeError, "can't cast #{value.class} to a date" unless value.is_a?(String)
+    parse_db_date(value)
+  end
+end

@@ -32,11 +32,12 @@
 //! the shared lowerer's (`model_to_library::associations`), and a model
 //! that defines the writer itself keeps its own.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::app::App;
-use crate::dialect::{Association, Dependent, ModelBodyItem};
+use crate::dialect::{Association, Dependent, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::ident::ClassId;
 
 /// The names app code (seeds included) assigns through a writer
 /// (`x.profile = v`).
@@ -121,11 +122,27 @@ fn attribute_names(app: &App) -> BTreeSet<String> {
     out
 }
 
+/// The model `target` is, or the one it inherits from: a class below a model with a table (`ShopLabel < CustomLabel`) is
+/// held as a library class.
+fn model_behind<'m>(models: &'m [Model], bases: &BTreeMap<ClassId, ClassId>, target: &ClassId) -> Option<&'m Model> {
+    let mut class = target;
+    // As many steps as there are classes: a class that names itself its parent has no end.
+    for _ in 0..=bases.len() {
+        if let Some(model) = models.iter().find(|m| &m.name == class) {
+            return Some(model);
+        }
+        class = bases.get(class)?;
+    }
+    None
+}
+
 pub(crate) fn expand(app: &mut App) {
     let mut assigned = assigned_names(app);
     assigned.extend(attribute_names(app));
     let snapshot = app.models.clone();
     let sources = app.sources.clone();
+    let bases: BTreeMap<ClassId, ClassId> =
+        app.library_classes.iter().filter_map(|c| Some((c.name.clone(), c.parent.clone()?))).collect();
     for model in &mut app.models {
         let mut inserts: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
         for (index, item) in model.body.iter().enumerate() {
@@ -174,7 +191,7 @@ pub(crate) fn expand(app: &mut App) {
                 continue;
             }
             // Only an app model: a gem's has no `save` here to call.
-            let Some(target_model) = snapshot.iter().find(|m| &m.name == target) else { continue };
+            let Some(target_model) = model_behind(&snapshot, &bases, target) else { continue };
             let n = name.as_str();
             if model.methods().any(|m| m.name.as_str() == format!("{n}=")) {
                 continue;

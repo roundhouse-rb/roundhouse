@@ -1,0 +1,50 @@
+<%
+  @count = 0
+  @later = []
+  total = 5
+
+  def count_up
+    @count += 1
+  end
+
+  def more?
+    @count >= 3
+  end
+
+  def put_off!(id, label, mark: "-")
+    line = "#{id}#{mark}#{label}"
+    @later << { id: id, line: line }
+  end
+
+  def badge(text, *classes)
+    return "" if text.nil?
+    kind = classes.empty? ? "plain" : classes.join(" ")
+    content_tag(:b, text, class: kind)
+  end
+
+  def joined(names) = safe_join(names.map { |name| tag.i(name) }, ", ")
+  def echoed(name) = name
+  def number(text)
+    Integer(text)
+  rescue ArgumentError => line
+    line.message.size.positive?
+  end
+  def shouted(name) = "<#{name.upcase}>"
+
+  def pair(name, size = 2)
+    badge(name * size, "x", "y")
+  end
+%>
+<% line = "kept" %>
+<% told = "<#{echoed("b")}>" %>
+<ul>
+<% @names.each_with_index do |name, i| %>
+<% count_up %>
+<% if more? %>
+<% put_off!(i, name, mark: "/") %>
+<% else %>
+<li><%= badge(name) %> <%= pair(name) %> <%= pair(name, 1) %></li>
+<% end %>
+<% end %>
+</ul>
+<p><%= @later.map { |row| row[:line] }.join(",") %> <%= @count %> <%= total %> <%= line %> [<%= badge(nil) %>] <%= joined(@names.first(2)) %> <%= shouted("a") %> <%= told %> <%= number("x") ? 1 : 2 %> <%= echoed(nil) ? 1 : 2 %> <%= line %></p>

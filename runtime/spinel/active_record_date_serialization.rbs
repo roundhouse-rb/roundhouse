@@ -6,3 +6,7 @@ end
 class Date
   def as_json: (?untyped _options) -> String
 end
+
+module ActiveSupport
+  def self.cast_date: (untyped value) -> Date?
+end

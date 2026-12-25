@@ -157,7 +157,7 @@ fn only(ty: Option<&Ty>, wanted: fn(&Ty) -> bool) -> bool {
 fn cast_to_date(value: &mut Expr) {
     if let ExprNode::Range { begin, end, .. } = &mut *value.node {
         begin.iter_mut().chain(end).for_each(cast_to_date);
-    } else if matches!(value.ty, Some(Ty::Time)) {
+    } else if !matches!(value.ty, Some(Ty::Union { .. })) && super::time_calendar::is_time_value(value) {
         let time = std::mem::replace(value, Expr::new(value.span, ExprNode::Seq { exprs: Vec::new() }));
         *value = Expr::new(time.span, ExprNode::Send { recv: Some(time), method: Symbol::from("to_date"), args: Vec::new(), block: None, parenthesized: false });
         value.ty = Some(Ty::Date);
@@ -168,9 +168,7 @@ fn cast_to_date(value: &mut Expr) {
 /// Ruby's do not, and raise.
 fn has_mixed_bounds(e: &Expr) -> bool {
     let ExprNode::Range { begin: Some(begin), end: Some(end), .. } = &*e.node else { return false };
-    let time = |e: &Expr| only(e.ty.as_ref(), |t| matches!(t, Ty::Time));
-    let date = |e: &Expr| only(e.ty.as_ref(), |t| matches!(t, Ty::Date));
-    time(begin) && date(end) || date(begin) && time(end)
+    super::time_calendar::is_time_beside_date(begin, end)
 }
 
 /// `where(at: time..date)` as `where(at: time..).where(at: ..date)`, the two conditions the one Range stands for.
@@ -186,17 +184,27 @@ fn split_mixed_bounds(expr: &mut Expr, dates: &DateColumns) {
         }
         _ => None,
     };
-    let Some(model) = relation else { return };
+    // One of no known class is still split: left whole, it raises.
+    let chained = matches!(&*expr.node, ExprNode::Send { recv: Some(_), method, block: None, .. } if method.as_str() == "where");
+    if relation.is_none() && !chained {
+        return;
+    }
     let ExprNode::Send { recv, args, .. } = &mut *expr.node else { return };
     let [arg] = &mut args[..] else { return };
     let ExprNode::Hash { entries, kwargs } = &mut *arg.node else { return };
     for (key, value) in entries {
         if let ExprNode::Lit { value: crate::expr::Literal::Sym { value: column } } = &*key.node
-            && dates.get(&model).is_some_and(|columns| columns.contains(column))
+            && relation.as_ref().and_then(|model| dates.get(model)).is_some_and(|columns| columns.contains(column))
         {
             cast_to_date(value);
         }
         if !has_mixed_bounds(value) {
+            continue;
+        }
+        // Left to be reported: a date column asks for the Time as its Date, and whether this one is a date column is not known.
+        if relation.is_none()
+            && !matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value: column } } if !dates.values().any(|columns| columns.contains(column)))
+        {
             continue;
         }
         let ExprNode::Range { begin, exclusive, .. } = &mut *value.node else { continue };
@@ -207,7 +215,7 @@ fn split_mixed_bounds(expr: &mut Expr, dates: &DateColumns) {
             value.span,
             ExprNode::Send { recv: recv.take(), method: Symbol::from("where"), args: vec![hash], block: None, parenthesized: true },
         );
-        chain.ty = Some(Ty::Relation { of: model.clone() });
+        chain.ty = relation.clone().map(|of| Ty::Relation { of });
         *recv = Some(chain);
     }
 }

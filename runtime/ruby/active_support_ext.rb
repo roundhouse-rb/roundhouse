@@ -1733,6 +1733,14 @@ module ActiveSupport
     end
   end
 
+  def self.cast_decimal_to_scale(value, scale)
+    number = ActiveSupport.cast_decimal(value)
+    return nil if number.nil?
+    return number if number.nan? || number.infinite?
+    # Not rounded for scale 0: Rails casts that column as an integer, which drops the fraction.
+    scale > 0 ? number.round(scale) : number.truncate.to_f
+  end
+
   # The number ActiveModel 8.1.4's NumericalityValidator checks, or nil
   # when it is "not a number". `raw` is the value the user assigned
   # (`<attr>_before_type_cast`), nil when the attribute did not come from

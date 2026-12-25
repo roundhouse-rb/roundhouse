@@ -26,12 +26,15 @@ pub(super) fn detect_diagnostic(expr: &mut Expr) {
     if matches!(&expr.diagnostic(), Some(crate::diagnostic::DiagnosticKind::IncompatibleBinop { .. })) {
         expr.set_diagnostic(None);
     }
-    if let ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node {
+    if let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*expr.node {
         if args.len() != 1 {
             return;
         }
         let rhs = &args[0];
-        let incompatible = rhs.decisions & crate::expr::COERCED_OPERAND == 0 && binop_incompatible(method.as_str(), r, rhs);
+        let incompatible = rhs.decisions & crate::expr::COERCED_OPERAND == 0
+            && binop_incompatible(method.as_str(), r, rhs)
+            // A Time beside a Date compares, as in Rails (`lower::time_calendar::compare_with_date`).
+            && !(block.is_none() && is_time_ordered_with_date(method.as_str(), r, rhs));
         let lhs_ty = r.ty.clone().unwrap_or(Ty::Nil);
         let rhs_ty = rhs.ty.clone().unwrap_or(Ty::Nil);
         if incompatible {
@@ -43,6 +46,13 @@ pub(super) fn detect_diagnostic(expr: &mut Expr) {
             }));
         }
     }
+}
+
+/// Not where one may be nil: that is reported beside a Time too.
+fn is_time_ordered_with_date(op: &str, r: &Expr, rhs: &Expr) -> bool {
+    matches!(op, "<" | "<=" | ">" | ">=")
+        && ![r, rhs].iter().any(|e| matches!(e.ty, Some(Ty::Union { .. })))
+        && crate::lower::time_calendar::is_time_beside_date(r, rhs)
 }
 
 fn binop_incompatible(op: &str, r: &Expr, rhs: &Expr) -> bool {
@@ -89,5 +99,12 @@ pub(crate) fn some_operands_take_it(op: &str, lhs: &Ty, rhs: &Ty) -> bool {
         ty: Some(ty),
         ..Expr::new(crate::span::Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: crate::ident::Symbol::from("operand") })
     };
-    arms(lhs).into_iter().any(|l| arms(rhs).into_iter().any(|r| !binop_incompatible(op, &operand(l.clone()), &operand(r))))
+    // A Time and a Date with nothing else beside them are reported only where they are not compared as in Rails.
+    let mixed = [lhs, rhs].iter().any(|t| matches!(t, Ty::Union { .. }));
+    arms(lhs).into_iter().any(|l| {
+        arms(rhs).into_iter().any(|r| {
+            let (l, r) = (operand(l.clone()), operand(r));
+            !binop_incompatible(op, &l, &r) || mixed && is_time_ordered_with_date(op, &l, &r)
+        })
+    })
 }

@@ -402,13 +402,17 @@ fn push_schema_integer_query_limits(methods: &mut Vec<MethodDef>, model: &Model,
         })
         .map(|(c, limit)| (lit_sym(c.name.clone()), lit_int(limit)))
         .collect();
+    push_schema_integer_hash(methods, model, "schema_integer_query_limits", entries);
+}
+
+fn push_schema_integer_hash(methods: &mut Vec<MethodDef>, model: &Model, name: &str, entries: Vec<(Expr, Expr)>) {
     let ty = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Int) };
     methods.push(MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,
         has_anonymous_block: false,
         name_span: Span::synthetic(),
-        name: Symbol::from("schema_integer_query_limits"),
+        name: Symbol::from(name),
         receiver: MethodReceiver::Class,
         params: Vec::new(),
         body: with_ty(Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: false }), ty.clone()),
@@ -420,6 +424,42 @@ fn push_schema_integer_query_limits(methods: &mut Vec<MethodDef>, model: &Model,
         mutates_self: false,
         block_param: None,
     });
+}
+
+/// The digits after the point of each decimal column that has a precision, 0 when it names no scale.
+pub(crate) fn decimal_scales(table: &Table) -> Vec<(Symbol, i64)> {
+    let scale = |c: &Column| match c.col_type {
+        // Not a bare `t.decimal`: Rails rounds only to a scale the schema gives.
+        crate::schema::ColumnType::Decimal { precision: Some(_), scale } if !c.array => Some((c.name.clone(), i64::from(scale.unwrap_or(0)))),
+        _ => None,
+    };
+    table.columns.iter().filter_map(scale).collect()
+}
+
+/// `value` as Rails casts it for a decimal column of `scale` digits.
+fn cast_to_decimal_scale(value: Expr, scale: i64) -> Expr {
+    let cast = Expr::new(Span::synthetic(), ExprNode::Send {
+        recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+        method: Symbol::from("cast_decimal_to_scale"),
+        args: vec![value, lit_int(scale)],
+        block: None,
+        parenthesized: true,
+    });
+    with_ty(cast, Ty::Union { variants: vec![Ty::Float, Ty::Nil].into() })
+}
+
+fn push_schema_decimal_scales(methods: &mut Vec<MethodDef>, model: &Model, table: &Table) {
+    let Some(decorated) = query_decorated_columns(model) else { return };
+    let entries: Vec<_> = decimal_scales(table)
+        .into_iter()
+        .filter(|(name, _)| !model.enums.contains_key(name) && !decorated.contains(name))
+        .map(|(name, scale)| (lit_sym(name), lit_int(scale)))
+        .collect();
+    // Not an empty Hash: the base class answers that, and a model without such a column needs no method.
+    if entries.is_empty() {
+        return;
+    }
+    push_schema_integer_hash(methods, model, "schema_decimal_scales", entries);
 }
 
 /// `def self._condition_model(name)`: the model a condition under another
@@ -1110,6 +1150,7 @@ pub(super) fn push_schema_methods(
             });
         }
         push_schema_integer_query_limits(methods, model, table);
+        push_schema_decimal_scales(methods, model, table);
         push_schema_uuid_query_columns(methods, model, table);
         push_condition_model(methods, model, models);
     }
@@ -4660,6 +4701,9 @@ fn synth_initialize(
 
     stmts.extend(assoc_writes);
     let defers = model_declares_after_initialize(model);
+    if runtime_relation == super::RuntimeRelation::Present {
+        stmts.push(assign_unlisted_attributes(&stmts, &attrs));
+    }
     if defers {
         let hook = Expr::new(
             Span::synthetic(),
@@ -6196,6 +6240,7 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
     let name = Symbol::from("name");
     let value = Symbol::from("value");
     let ruby_family = runtime_relation == super::RuntimeRelation::Present;
+    let scales = if ruby_family { decimal_scales(table) } else { Vec::new() };
     let send = |recv, method, args| Expr::new(Span::synthetic(), ExprNode::Send {
         recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true,
     });
@@ -6222,13 +6267,11 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
             } else {
                 col_ty.clone()
             };
-            let cast_arg = Expr::new(
-                Span::synthetic(),
-                ExprNode::Cast {
-                    value: var_ref(value.clone()),
-                    target_ty,
-                },
-            );
+            let scale = scales.iter().find(|(name, _)| *name == c.name).map(|(_, scale)| *scale);
+            let cast_arg = match scale {
+                Some(scale) => cast_to_decimal_scale(var_ref(value.clone()), scale),
+                None => Expr::new(Span::synthetic(), ExprNode::Cast { value: var_ref(value.clone()), target_ty }),
+            };
             let mut pre_stmts: Vec<Expr> = Vec::new();
             let casted_value = crate::lower::has_json::column_assign(
                 model,
@@ -7461,6 +7504,75 @@ fn synth_mass_attribute_writer(model: &Model, table: &Table) -> MethodDef {
     }
 }
 
+/// `attrs.each_key`, handing each name that `stmts` does not read from `attrs` to `_assign_unlisted_attribute`.
+// Not left alone: a name nothing here reads (`tag_ids`, a writer of a parent class, a typo) lost its value without a word.
+fn assign_unlisted_attributes(stmts: &[Expr], attrs: &Symbol) -> Expr {
+    fn names_read(e: &Expr, attrs: &Symbol, names: &mut std::collections::BTreeSet<Symbol>) {
+        match &*e.node {
+            ExprNode::Send { recv: Some(recv), method, args, .. }
+                if matches!(method.as_str(), "[]" | "key?") && matches!(&*recv.node, ExprNode::Var { name, .. } if name == attrs) =>
+            {
+                if let [Expr { node, .. }] = args.as_slice()
+                    && let ExprNode::Lit { value: Literal::Sym { value } } = &**node
+                {
+                    names.insert(value.clone());
+                }
+            }
+            ExprNode::Case { arms, .. } => {
+                names.extend(arms.iter().filter_map(|arm| match &arm.pattern {
+                    crate::expr::Pattern::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                    _ => None,
+                }));
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |child| names_read(child, attrs, names));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for stmt in stmts {
+        names_read(stmt, attrs, &mut names);
+    }
+    let syn = |node| Expr::new(Span::synthetic(), node);
+    let key = Symbol::from("__rh_name");
+    let key_ref = || syn(ExprNode::Var { id: crate::ident::VarId(0), name: key.clone() });
+    let value = syn(ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("[]"), args: vec![key_ref()], block: None, parenthesized: false });
+    let assign = syn(ExprNode::Send {
+        recv: None,
+        method: Symbol::from("_assign_unlisted_attribute"),
+        args: vec![key_ref(), value],
+        block: None,
+        parenthesized: true,
+    });
+    let mut arms: Vec<crate::expr::Arm> = names
+        .into_iter()
+        .map(|name| crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: name } }, guard: None, body: nil_lit() })
+        .collect();
+    // Not a `case` with only an `else`, which Ruby does not parse: a model may have no column.
+    let body = if arms.is_empty() {
+        assign
+    } else {
+        arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Wildcard, guard: None, body: assign });
+        syn(ExprNode::Case { scrutinee: key_ref(), arms })
+    };
+    let block = syn(ExprNode::Lambda {
+        params: vec![key.clone()],
+        rest_param: None,
+        extra_params: Vec::new(),
+        block_param: None,
+        block_locals: Vec::new(),
+        body,
+        block_style: Default::default(),
+    });
+    let each = syn(ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("each_key"), args: Vec::new(), block: Some(block), parenthesized: false });
+    // Not a permitted `<Resource>Params`: it lists its names itself, and one without a writer is reported when it is lowered.
+    let hash = syn(ExprNode::Const { path: vec![Symbol::from("Hash")] });
+    let cond = with_ty(
+        syn(ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("is_a?"), args: vec![hash], block: None, parenthesized: true }),
+        Ty::Bool,
+    );
+    syn(ExprNode::If { cond, then_branch: each, else_branch: nil_lit() })
+}
+
 fn synth_update_hash(
     owner: &ClassId,
     model: &Model,
@@ -7787,6 +7899,9 @@ fn synth_update_hash(
         ));
     }
 
+    if runtime_relation == super::RuntimeRelation::Present {
+        stmts.push(assign_unlisted_attributes(&stmts, &attrs));
+    }
     stmts.push(Expr::new(
         Span::synthetic(),
         ExprNode::Send {

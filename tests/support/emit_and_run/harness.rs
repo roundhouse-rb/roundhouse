@@ -230,13 +230,20 @@ impl Overlay {
         // `ruby -e` reads its script in the locale's encoding, so under
         // `LANG=C` any non-ASCII literal is a syntax error. The magic
         // comment must be the first line to count.
-        let script = format!(
-            "# encoding: utf-8\nrequire File.expand_path(\"main\", Dir.pwd)\nMain.configure_default_adapter!\n{}",
-            to_completion(script)
-        );
+        let setup = "# encoding: utf-8\nrequire File.expand_path(\"main\", Dir.pwd)\nMain.configure_default_adapter!\n";
+        let script = to_completion(script);
+        // Not with an environment of the test's own: `RUBYLIB` and its like are read as Ruby starts.
+        // Nor a script that drains its jobs itself: the app's own drain thread races it for them, and wins more often in a served one.
+        if env.is_empty()
+            && !script.contains("register_drain")
+            && let Some(socket) = std::env::var_os("ROUNDHOUSE_RUBY_SERVER")
+            && let Some(output) = served_ruby(Path::new(&socket), &emitted, setup, &script)
+        {
+            return Run::new("ruby -e <script>".into(), emitted, errors, output).expecting_completion();
+        }
         let output = ruby()
             .arg("-e")
-            .arg(&script)
+            .arg(format!("{setup}{script}"))
             .current_dir(&emitted)
             .env("BLOG_DB", ":memory:")
             // Not development: a script stands for a test run, which Rails runs in the test environment (its mails
@@ -978,6 +985,44 @@ pub fn ruby() -> Command {
         }
     });
     Command::new("ruby")
+}
+
+/// What `script` printed and answered in a child of the Ruby at `socket` (`ruby_server.rb`), which starts with the app's
+/// libraries loaded. None where it did not begin the script and asks for a Ruby of its own.
+pub fn served_ruby(socket: &Path, emitted: &Path, setup: &str, script: &str) -> Option<std::process::Output> {
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::process::ExitStatusExt;
+        // Not in the emitted tree, whose files a script may list.
+        let scratch = scratch_dir();
+        let logs = scratch.join("logs");
+        std::fs::create_dir_all(&logs).expect("mkdir");
+        let (out, err) = (logs.join("out"), logs.join("err"));
+        let mut env: std::collections::BTreeMap<String, String> = std::env::vars().filter(|(name, _)| name != "SHELF_SLUG").collect();
+        env.insert("BLOG_DB".into(), ":memory:".into());
+        env.insert("RAILS_ENV".into(), "test".into());
+        let request = serde_json::json!({ "cwd": emitted, "env": env, "setup": setup, "script": script, "out": out, "err": err });
+        let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect to the Ruby server");
+        writeln!(stream, "{request}").expect("send the script");
+        let mut answer = String::new();
+        BufReader::new(stream).read_line(&mut answer).expect("read the answer");
+        let answer = answer.trim();
+        assert!(!answer.is_empty(), "the Ruby server went away");
+        let output = (answer != "fresh").then(|| std::process::Output {
+            status: std::process::ExitStatus::from_raw(answer.parse().expect("a wait status")),
+            stdout: std::fs::read(&out).expect("stdout"),
+            stderr: std::fs::read(&err).expect("stderr"),
+        });
+        // Not `remove_scratch`, which removes the parent of what it is given.
+        let _ = std::fs::remove_dir_all(&scratch);
+        output
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket, emitted, setup, script);
+        None
+    }
 }
 
 /// A fresh directory per run: tests in one binary run in parallel.

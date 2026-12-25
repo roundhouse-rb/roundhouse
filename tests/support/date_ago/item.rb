@@ -28,4 +28,24 @@ class Item < ApplicationRecord
     create!(name: "after", at: Time.zone.local(2025, 3, 31, 12))
     item
   end
+
+  def self.compared(time, date)
+    [time < date, time <= date, time == date, time != date, time >= date, time > date, time <=> date,
+     date < time, date <= time, date == time, date >= time, date > time, date <=> time]
+  end
+
+  def self.compared_around
+    [Time.zone.local(2025, 3, 31, 8, 59), Time.zone.local(2025, 3, 31, 9), Time.zone.local(2025, 3, 31, 10)].map { |time| compared(time, day) }
+  end
+
+  # A DateTime, and a day of the calendar before 1582.
+  def self.compared_apart
+    [compared(DateTime.iso8601("2025-03-31T00:00:00+00:00"), day), compared(DateTime.iso8601("2025-03-31T09:30:00+09:00"), day)] +
+      [5, 10, 11, 12].map { |of_march| compared(Time.utc(1500, 3, of_march), Date.new(1500, 3, 1)) }
+  end
+
+  def due? = !day.nil? && day < at
+  def same? = day == at
+  def self.through(rows) = rows.where(at: day.ago(1.month)..day).pluck(:name)
+  def self.through_all = through(Item.order(:id))
 end

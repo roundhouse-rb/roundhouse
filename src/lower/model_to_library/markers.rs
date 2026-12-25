@@ -1587,10 +1587,12 @@ fn fold_into_or_push_at(
 /// stores as 0 and the validation then rejects, exactly as Rails
 /// rejects a default that evaluated to nil.
 fn push_belongs_to_defaults(methods: &mut Vec<MethodDef>, model: &Model) {
-    for assoc in model.associations() {
-        let crate::dialect::Association::BelongsTo {
-            name, foreign_key, default: Some(default), ..
-        } = assoc
+    for assoc in model.declared_associations() {
+        let crate::dialect::Association::BelongsTo { name, default: Some(default), .. } = assoc else {
+            continue;
+        };
+        // Not this declaration's own key: the writer it assigns through is the last declaration's.
+        let Some(crate::dialect::Association::BelongsTo { foreign_key, .. }) = model.associations().find(|a| a.name() == name)
         else {
             continue;
         };
@@ -1979,7 +1981,7 @@ fn str_method(model: &Model, name: &str, body: Expr) -> MethodDef {
 /// nothing pending and answers from `saved_changes`; a strict target's
 /// `save` writes the whole row every time and answers true.
 fn push_belongs_to_touches(methods: &mut Vec<MethodDef>, model: &Model) {
-    for assoc in model.associations() {
+    for assoc in model.declared_associations() {
         let crate::dialect::Association::BelongsTo { name, touch: Some(touch), .. } = assoc else {
             continue;
         };
@@ -2441,6 +2443,11 @@ pub(super) const BLOCK_CALLBACK_HOOKS: &[&str] = &[
     "after_touch",
 ];
 
+fn names_dependent(assoc: &crate::dialect::Association) -> bool {
+    use crate::dialect::{Association, Dependent};
+    matches!(assoc, Association::HasMany { dependent, .. } | Association::HasOne { dependent, .. } if !matches!(dependent, Dependent::None))
+}
+
 /// Lower lifecycle callbacks — both the symbol-form declarations
 /// ingest recognized (`ModelBodyItem::Callback`, e.g. `before_save
 /// :check_session_token`) and the block-form ones that surface as
@@ -2462,14 +2469,21 @@ pub(super) fn push_callback_methods(
     push_belongs_to_defaults(methods, model);
     push_belongs_to_touches(methods, model);
     push_belongs_to_counter_caches(methods, model, runtime_relation);
-    for item in &model.body {
+    for (at, item) in model.body.iter().enumerate() {
         match item {
-            ModelBodyItem::Association { assoc, span, .. } => {
+            ModelBodyItem::Association { assoc, .. } => {
+                // Not at the last declaration, nor by this one's option: Rails adds the callback at the first `dependent:`, and it asks the last.
+                if !names_dependent(assoc) || model.body[..at].iter().any(|earlier| {
+                    matches!(earlier, ModelBodyItem::Association { assoc: other, .. } if other.name() == assoc.name() && names_dependent(other))
+                }) {
+                    continue;
+                }
+                let Some((span, last)) = model.spanned_associations().find(|(_, a)| a.name() == assoc.name()) else { continue };
                 if let Some(stmt) = super::associations::dependent_destroy_stmt(
                     methods,
                     model,
-                    assoc,
-                    *span,
+                    last,
+                    span,
                     through_joins,
                     runtime_relation,
                 ) {

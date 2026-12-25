@@ -1,7 +1,7 @@
 // Not left on the receiver: `permit`, `permit!`, `to_unsafe_h` and `require` are ActionController::Parameters methods, and a request's params reach the emitted program as plain String-keyed hashes.
 use crate::app::App;
-use crate::expr::{Expr, ExprNode, Literal};
-use crate::ident::Symbol;
+use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
 
 pub fn apply_params_permit_lowering(app: &mut App) {
@@ -28,112 +28,192 @@ pub fn apply_params_permit_lowering(app: &mut App) {
 /// takes a merge into a permitted params object, which it knows by its `merge` (campfire's `FirstRun`).
 pub fn apply_keyed_calls_on_parameters(app: &mut App) {
     // Not every method typed as handed Parameters: a `permit` result holds Symbols, which a plain `merge` finds.
-    let handed = handed_request_params(app);
-    if handed.is_empty() {
+    let handed = HandedParams::of(app);
+    if handed.methods.is_empty() && handed.ivars.is_empty() {
         return;
     }
+    let families = families(app);
     for model in &mut app.models {
-        for item in &mut model.body {
-            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
-                && handed.contains(&method.name)
-            {
-                keyed_calls_on_parameters(&mut method.body);
+        let kept = handed.kept_by(&families[&model.name]);
+        for method in model.methods_mut() {
+            if handed.methods.contains(&method.name) || reads_any_ivar(&method.body, &kept) {
+                keyed_calls_on_parameters(&mut method.body, &kept);
             }
         }
     }
     for class in &mut app.library_classes {
-        for method in class.methods.iter_mut().filter(|m| handed.contains(&m.name)) {
-            keyed_calls_on_parameters(&mut method.body);
+        let kept = handed.kept_by(&families[&class.name]);
+        for method in &mut class.methods {
+            if handed.methods.contains(&method.name) || reads_any_ivar(&method.body, &kept) {
+                keyed_calls_on_parameters(&mut method.body, &kept);
+            }
         }
     }
 }
 
-/// The names of the methods a call hands the request's own params to, String-keyed and not yet permitted, from a
-/// controller or from another such method. By name only, so another class's method of that name is one too: the calls it
-/// is rewritten to answer a Symbol-keyed Hash as the plain ones do.
-fn handed_request_params(app: &App) -> crate::det::HashSet<Symbol> {
-    fn is_raw(e: &Expr, locals: &crate::det::HashSet<Symbol>, helpers: &crate::det::HashSet<Symbol>) -> bool {
+/// Each class of the app with the topmost of the app's classes it inherits from: an ivar a superclass assigns is the
+/// one its subclasses read.
+fn families(app: &App) -> crate::det::HashMap<ClassId, ClassId> {
+    let parents: crate::det::HashMap<&ClassId, Option<&ClassId>> = (app.models.iter().map(|m| (&m.name, m.parent.as_ref())))
+        .chain(app.library_classes.iter().map(|c| (&c.name, c.parent.as_ref())))
+        .chain(app.controllers.iter().map(|c| (&c.name, c.parent.as_ref())))
+        .collect();
+    let topmost = |name: &ClassId| {
+        let mut top = name.clone();
+        // Bounded, as a class reopened under two superclasses could name itself.
+        for _ in 0..parents.len() {
+            match parents.get(&top) {
+                Some(Some(parent)) if parents.contains_key(parent) => top = (*parent).clone(),
+                _ => break,
+            }
+        }
+        top
+    };
+    parents.keys().map(|name| ((*name).clone(), topmost(name))).collect()
+}
+
+fn reads_any_ivar(e: &Expr, names: &crate::det::HashSet<Symbol>) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let mut found = matches!(&*e.node, ExprNode::Ivar { name } if names.contains(name));
+    e.node.for_each_child(&mut |c| found = found || reads_any_ivar(c, names));
+    found
+}
+
+/// Where a request's own params go, String-keyed and not yet permitted, from a controller on.
+#[derive(Default)]
+struct HandedParams {
+    /// The names of the methods a call hands them to. By name only, so another class's method of that name is one too:
+    /// the calls it is rewritten to answer a Symbol-keyed Hash as the plain ones do.
+    methods: crate::det::HashSet<Symbol>,
+    /// The ivars that keep them (`@options = options`), each with its class's family ([`families`]).
+    ivars: crate::det::HashSet<(ClassId, Symbol)>,
+}
+
+impl HandedParams {
+    fn of(app: &App) -> Self {
+        let mut found = Self::default();
+        let families = families(app);
+        let none = crate::det::HashSet::default();
+        let mut helpers = crate::det::HashSet::default();
+        for controller in &app.controllers {
+            for action in controller.actions() {
+                let tail = match &*action.body.node {
+                    ExprNode::Seq { exprs } => exprs.last(),
+                    _ => Some(&action.body),
+                };
+                let body = HandedBody { family: &families[&controller.name], helpers: &none, locals: Default::default(), found: &mut found };
+                if tail.is_some_and(|t| !is_request_params(t) && body.is_raw(t)) {
+                    helpers.insert(action.name.clone());
+                }
+            }
+        }
+        let methods: Vec<(&ClassId, &crate::dialect::MethodDef)> = (app.models.iter().flat_map(|m| m.methods().map(|d| (&m.name, d))))
+            .chain(app.library_classes.iter().flat_map(|c| c.methods.iter().map(|d| (&c.name, d))))
+            .collect();
+        // A method handed the params hands them on (`search(options)` to `filtered(options)`), and one that keeps them
+        // in an ivar hands them to the methods that read it.
+        loop {
+            let before = (found.methods.len(), found.ivars.len());
+            for controller in &app.controllers {
+                for action in controller.actions() {
+                    HandedBody { family: &families[&controller.name], helpers: &helpers, locals: Default::default(), found: &mut found }
+                        .visit(&action.body);
+                }
+            }
+            for (class, method) in &methods {
+                let locals = if found.methods.contains(&method.name) {
+                    method.params.iter().map(|p| p.name.clone()).collect()
+                } else if reads_any_ivar(&method.body, &found.kept_by(&families[*class])) {
+                    Default::default()
+                } else {
+                    continue;
+                };
+                HandedBody { family: &families[*class], helpers: &none, locals, found: &mut found }.visit(&method.body);
+            }
+            if (found.methods.len(), found.ivars.len()) == before {
+                return found;
+            }
+        }
+    }
+
+    /// The ivars that keep them in a class of `family`.
+    fn kept_by(&self, family: &ClassId) -> crate::det::HashSet<Symbol> {
+        self.ivars.iter().filter(|(f, _)| f == family).map(|(_, name)| name.clone()).collect()
+    }
+}
+
+/// One body [`HandedParams::of`] follows the params through.
+struct HandedBody<'a> {
+    family: &'a ClassId,
+    /// The controllers' helpers that answer them.
+    helpers: &'a crate::det::HashSet<Symbol>,
+    locals: crate::det::HashSet<Symbol>,
+    found: &'a mut HandedParams,
+}
+
+impl HandedBody<'_> {
+    fn is_raw(&self, e: &Expr) -> bool {
         match &*e.node {
             _ if is_request_params(e) => true,
-            ExprNode::Var { name, .. } => locals.contains(name),
+            ExprNode::Var { name, .. } => self.locals.contains(name),
+            ExprNode::Ivar { name } => self.found.ivars.contains(&(self.family.clone(), name.clone())),
             ExprNode::Send { recv: Some(r), method, args, .. } => {
                 let of_params = matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params");
                 match method.as_str() {
-                    "require_key" | "require_present" => of_params && args.first().is_some_and(|a| is_raw(a, locals, helpers)),
-                    "indifferent" => args.first().is_some_and(|a| is_raw(a, locals, helpers)),
+                    "require_key" | "require_present" => of_params && args.first().is_some_and(|a| self.is_raw(a)),
+                    "indifferent" => args.first().is_some_and(|a| self.is_raw(a)),
                     "[]" | "fetch" | "dig" | "require" | "permit!" | "to_unsafe_h" | "to_unsafe_hash" | "to_h" | "except" | "slice"
-                    | "merge" | "dup" => is_raw(r, locals, helpers),
+                    | "merge" | "dup" => self.is_raw(r),
                     _ => false,
                 }
             }
-            ExprNode::Send { recv: None, method, args, .. } => args.is_empty() && helpers.contains(method),
+            ExprNode::Send { recv: None, method, args, .. } => args.is_empty() && self.helpers.contains(method),
             _ => false,
         }
     }
-    fn hands_raw(e: &Expr, locals: &crate::det::HashSet<Symbol>, helpers: &crate::det::HashSet<Symbol>) -> bool {
-        if is_raw(e, locals, helpers) {
+
+    fn hands_raw(&self, e: &Expr) -> bool {
+        if self.is_raw(e) {
             return true;
         }
         matches!(&*e.node, ExprNode::Hash { .. } | ExprNode::Array { .. } | ExprNode::Splat { .. }) && {
             let mut found = false;
-            e.node.for_each_child(&mut |c| found |= hands_raw(c, locals, helpers));
+            e.node.for_each_child(&mut |c| found |= self.hands_raw(c));
             found
         }
     }
-    fn visit(
-        e: &Expr,
-        locals: &mut crate::det::HashSet<Symbol>,
-        helpers: &crate::det::HashSet<Symbol>,
-        out: &mut crate::det::HashSet<Symbol>,
-    ) {
-        e.node.for_each_child(&mut |c| visit(c, locals, helpers, out));
+
+    fn visit(&mut self, e: &Expr) {
+        e.node.for_each_child(&mut |c| self.visit(c));
         match &*e.node {
-            ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } if is_raw(value, locals, helpers) => {
-                locals.insert(name.clone());
-            }
-            ExprNode::Send { method, args, .. } if args.iter().any(|a| hands_raw(a, locals, helpers)) => {
-                out.insert(if method.as_str() == "new" { Symbol::from("initialize") } else { method.clone() });
+            ExprNode::Assign { target, value } | ExprNode::OpAssign { target, value, .. } if self.is_raw(value) => match target {
+                LValue::Var { name, .. } => {
+                    self.locals.insert(name.clone());
+                }
+                LValue::Ivar { name } => {
+                    self.found.ivars.insert((self.family.clone(), name.clone()));
+                }
+                _ => {}
+            },
+            ExprNode::Send { method, args, .. } if args.iter().any(|a| self.hands_raw(a)) => {
+                self.found.methods.insert(if method.as_str() == "new" { Symbol::from("initialize") } else { method.clone() });
             }
             _ => {}
-        }
-    }
-    let none = crate::det::HashSet::default();
-    let mut helpers = crate::det::HashSet::default();
-    for action in app.controllers.iter().flat_map(|c| c.actions()) {
-        let tail = match &*action.body.node {
-            ExprNode::Seq { exprs } => exprs.last(),
-            _ => Some(&action.body),
-        };
-        if tail.is_some_and(|t| !is_request_params(t) && is_raw(t, &none, &none)) {
-            helpers.insert(action.name.clone());
-        }
-    }
-    let mut out = crate::det::HashSet::default();
-    for action in app.controllers.iter().flat_map(|c| c.actions()) {
-        visit(&action.body, &mut crate::det::HashSet::default(), &helpers, &mut out);
-    }
-    let methods: Vec<&crate::dialect::MethodDef> =
-        app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| lc.methods.iter())).collect();
-    // A method handed the params hands them on (`search(options)` to `filtered(options)`).
-    loop {
-        let before = out.len();
-        for method in methods.iter().filter(|m| out.contains(&m.name)).copied().collect::<Vec<_>>() {
-            let mut locals = method.params.iter().map(|p| p.name.clone()).collect();
-            visit(&method.body, &mut locals, &none, &mut out);
-        }
-        if out.len() == before {
-            return out;
         }
     }
 }
 
 /// `merge`, `except`, `slice`, `values_at` and `dig` naming Symbol keys on Parameters a method is handed, as the calls
 /// that find the key the Hash holds. A plain `except(:admin)` left a request's "admin" in, and `merge(admin: false)`
-/// left it beside the new one (#1658).
-fn keyed_calls_on_parameters(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut keyed_calls_on_parameters);
+/// left it beside the new one (#1658). `kept` are the ivars that keep a request's params in the body's class.
+fn keyed_calls_on_parameters(expr: &mut Expr, kept: &crate::det::HashSet<Symbol>) {
+    expr.node.for_each_child_mut(&mut |c| keyed_calls_on_parameters(c, kept));
+    let may_hold = |e: &Expr| is_parameters(e.ty.as_ref()) || may_be_parameters(e.ty.as_ref());
     let is_handed = |e: &Expr| match &*e.node {
-        ExprNode::Var { .. } => is_parameters(e.ty.as_ref()) || may_be_parameters(e.ty.as_ref()),
+        ExprNode::Var { .. } => may_hold(e),
+        ExprNode::Ivar { name } => kept.contains(name) && may_hold(e),
         ExprNode::Send { recv: Some(r), method, .. } => {
             matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params")
                 && matches!(method.as_str(), "indifferent_merge" | "indifferent_defaults" | "indifferent_except" | "indifferent_slice")
@@ -471,6 +551,21 @@ fn may_be_parameters(ty: Option<&Ty>) -> bool {
         }
     }
     holds_parameters(ty) && ty.is_some_and(all_hash_or_params)
+}
+
+/// A Hash whose keys may be Strings and whose values are not a request's.
+fn holds_own_string_keys(ty: Option<&Ty>) -> bool {
+    match ty {
+        Some(Ty::Hash { key, value }) => {
+            let string = match &**key {
+                Ty::Union { variants } => variants.contains(&Ty::Str),
+                key => *key == Ty::Str,
+            };
+            string && !is_param_value(Some(value))
+        }
+        Some(Ty::Union { variants }) => variants.iter().any(|v| holds_own_string_keys(Some(v))),
+        _ => false,
+    }
 }
 
 /// A String-keyed request-params Hash (`ActionController::Base#params`,
@@ -1498,6 +1593,28 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
             let ty = expr.ty.clone();
             let via = if method.as_str() == "delete" { "indifferent_delete" } else { "indifferent_read" };
             *expr = send(span, Some(params), via, vec![r.clone(), key.clone()]);
+            expr.ty = ty;
+            return true;
+        }
+        // `key?` answered false and `fetch` raised for the params, whose key is the String. Not where a scalar may be
+        // the receiver: the helpers take a Hash. Nor beside a String-keyed Hash of the program's own, whose key a
+        // Symbol misses, nor for a splatted default, which may hold none.
+        if may_be_parameters(r.ty.as_ref()) && !holds_own_string_keys(r.ty.as_ref()) && args.first().is_some_and(|key| sym_name(key).is_some()) {
+            let via = match (method.as_str(), args.len()) {
+                ("key?" | "has_key?", 1) => "indifferent_key?",
+                ("fetch", 1) => "indifferent_fetch",
+                ("fetch", 2)
+                    if !matches!(&*args[1].node, ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. } | ExprNode::ForwardArgs) =>
+                {
+                    "indifferent_fetch_or"
+                }
+                _ => return false,
+            };
+            let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
+            let ty = expr.ty.clone();
+            let mut with_hash = vec![r.clone()];
+            with_hash.append(args);
+            *expr = send(span, Some(params), via, with_hash);
             expr.ty = ty;
             return true;
         }

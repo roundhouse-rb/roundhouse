@@ -425,10 +425,7 @@ fn ingest_registered_model(
                             enum_validated.push(expanded.column.clone());
                         }
                         if let Some(mapping) = expanded.mapping {
-                            class_consts.note_enum_labels(
-                                expanded.column.as_str(),
-                                mapping.iter().map(|(label, _)| label.clone()).collect(),
-                            );
+                            class_consts.note_enum(expanded.column.as_str(), &mapping);
                             enums.insert(expanded.column, mapping);
                         }
                         let mut blank = leading_blank;
@@ -928,6 +925,27 @@ fn report_hook_statement(hook: Option<&str>, file: &str, node: &Node<'_>, model:
         super::load_hooks::ON_LOAD_STATEMENT,
         super::load_hooks::statement_message(hook, model, super::load_hooks::error_detail(err)),
     ));
+}
+
+/// `include ::ActiveModel::Model` as `include ActiveModel::Model`: what reads a body asks for the module by that name, and
+/// the root says nothing more of a framework's.
+pub(super) fn unroot_framework_mixins(model: &mut Model) {
+    for item in &mut model.body {
+        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        let ExprNode::Send { recv: None, method, args, .. } = &mut *expr.node else { continue };
+        if !matches!(method.as_str(), "include" | "extend") {
+            continue;
+        }
+        for arg in args {
+            if let ExprNode::Const { path } = &mut *arg.node
+                && let [root, framework, ..] = path.as_slice()
+                && root.as_str().is_empty()
+                && matches!(framework.as_str(), "ActiveModel" | "ActiveRecord" | "ActiveSupport" | "GlobalID")
+            {
+                path.remove(0);
+            }
+        }
+    }
 }
 
 /// Not where the statement is read: a concern's splice and the class-body macros still look for the call itself.
@@ -3919,6 +3937,8 @@ pub(super) struct ClassConsts {
     /// lowered check turns them into stored values where it reads those
     /// (`model_to_library::validations`).
     enum_labels: crate::det::HashMap<String, Vec<String>>,
+    /// The same enums' labels with what each is stored as.
+    enum_mappings: crate::det::HashMap<String, Vec<(String, Literal)>>,
     /// Where the body reads one of its own enums through its own name
     /// (`Product.statuses` in `class Product`), by the call's offsets.
     own_enum_reads: crate::det::HashSet<(usize, usize)>,
@@ -4584,8 +4604,22 @@ impl ClassConsts {
     /// the order `Hash#keys` gives (a repeated key keeps its first
     /// place).
     /// Record an enum the class body declares, for `<plural>.keys` below.
-    pub(super) fn note_enum_labels(&mut self, column: &str, labels: Vec<String>) {
-        self.enum_labels.insert(crate::naming::pluralize_snake(column), labels);
+    pub(super) fn note_enum(&mut self, column: &str, mapping: &[(String, Literal)]) {
+        let reader = crate::naming::pluralize_snake(column);
+        self.enum_labels.insert(reader.clone(), mapping.iter().map(|(label, _)| label.clone()).collect());
+        self.enum_mappings.insert(reader, mapping.to_vec());
+    }
+
+    /// `statuses`, the mapping of an enum this body declared above.
+    fn own_enum_mapping(&self, node: &Node<'_>) -> Option<Vec<(String, EnumStored)>> {
+        let call = node.as_call_node()?;
+        let at = (node.location().start_offset(), node.location().end_offset());
+        let own = call.receiver().is_none_or(|r| r.as_self_node().is_some()) && !self.redefined_reads.contains(&at);
+        if !own || call.arguments().is_some() || call.block().is_some() {
+            return None;
+        }
+        let mapping = self.enum_mappings.get(constant_id_str(&call.name()))?;
+        Some(mapping.iter().map(|(label, value)| (label.clone(), EnumStored::Lit(value.clone()))).collect())
     }
 
     pub(super) fn hash_keys_of(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
@@ -5727,6 +5761,9 @@ fn enum_label_values(
     if let Some(kwhash) = node.as_keyword_hash_node() {
         return enum_label_pairs(kwhash.elements().iter(), file, consts);
     }
+    if let Some(mapping) = consts.own_enum_mapping(node) {
+        return Ok(Some(mapping));
+    }
     let Some(call) = node.as_call_node() else { return Ok(None) };
     let Some(recv) = call.receiver() else { return Ok(None) };
     // The labels a derived mapping starts from: a literal array, a
@@ -5757,6 +5794,15 @@ fn enum_label_values(
         // The same mapping written as `STATUSES.map { |s| [s, s.to_s] }.to_h`.
         "to_h" if call.arguments().is_none() && call.block().is_none() => {
             let Some(map) = recv.as_call_node() else { return Ok(None) };
+            // `{ … }.sort.to_h`: pairs compare by their labels, of which no two are alike.
+            if constant_id_str(&map.name()) == "sort" && map.arguments().is_none() && map.block().is_none() {
+                let Some(source) = map.receiver().filter(|s| s.as_hash_node().is_some()) else { return Ok(None) };
+                let sorted = enum_label_values(&source, file, consts, resolve_constant)?.map(dedup_mapping_labels);
+                return Ok(sorted.map(|mut pairs| {
+                    pairs.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
+                    pairs
+                }));
+            }
             if constant_id_str(&map.name()) != "map" || !is_identity_pair_block(&map) {
                 return Ok(None);
             }

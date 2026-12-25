@@ -730,6 +730,8 @@ jobs:
           # This job installs every prerequisite its tests probe for, so a skip here is a
           # failure: a gem or tool the job stopped providing, not a checkout without it.
           ROUNDHOUSE_REQUIRE_PREREQUISITES: "1"
+          # Not on main: a library already loaded hides a use of it that comes before the app's own `require`.
+          ROUNDHOUSE_SERVE_RUBY: ${{ github.event_name == 'pull_request' && '1' || '' }}
         run: |
           mkdir -p "$(dirname "$ROUNDHOUSE_SKIP_LOG")"
           # The directories this Ruby answers. Unset, each transpile starts a Ruby to ask for them, once per test process.

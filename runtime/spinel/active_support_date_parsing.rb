@@ -80,6 +80,18 @@ module ActiveSupport
     local_time(d.year, d.month, d.day, 0, 0, 0, 0)
   end
 
+  # What a time beside a Date is compared with; nil stays nil, for `==`.
+  def self.date_in_utc(date)
+    return nil if date.nil?
+    # Not Time.utc(year, month, day): a Date before October 1582 counts in the Julian calendar.
+    Time.at((date.jd - 2_440_588) * 86_400).utc
+  end
+
+  # The time beside it: Ruby's own Time and DateTime do not compare.
+  def self.time_beside_date(time)
+    time.is_a?(DateTime) ? time.to_time : time
+  end
+
   def self.date_beginning_of_day(date)
     date_at_midnight(date)
   end

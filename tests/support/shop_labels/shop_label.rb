@@ -1,0 +1,2 @@
+class ShopLabel < CustomLabel
+end

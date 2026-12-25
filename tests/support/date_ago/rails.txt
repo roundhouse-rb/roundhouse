@@ -16,3 +16,13 @@
 ["in"]
 2025-02-28 15:30:00.000 +0900
 [["in"], ["after"], "in", ["in"], [["in"], "in"]]
+[true, true, false, true, false, false, -1, false, false, false, true, true, 1]
+[false, true, true, false, true, false, 0, false, true, true, true, false, 0]
+[false, false, false, true, true, true, 1, true, true, false, false, false, -1]
+[false, true, true, false, true, false, 0, false, true, true, true, false, 0]
+[false, false, false, true, true, true, 1, true, true, false, false, false, -1]
+[true, true, false, true, false, false, -1, false, false, false, true, true, 1]
+[true, true, false, true, false, false, -1, false, false, false, true, true, 1]
+[false, true, true, false, true, false, 0, false, true, true, true, false, 0]
+[false, false, false, true, true, true, 1, true, true, false, false, false, -1]
+[true, false, false, false, ["in"]]

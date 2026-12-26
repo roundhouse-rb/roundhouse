@@ -33,6 +33,7 @@ module ActionDispatch
     def has_key?: (String | Symbol key) -> bool
     def include?: (String | Symbol key) -> bool
     def delete: (String | Symbol key) -> String?
+    def clear: () -> Flash
     def length: () -> Integer
     def size: () -> Integer
     def empty?: () -> bool

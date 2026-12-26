@@ -502,6 +502,18 @@ module ActiveRecord
       limit.nil? ? rh_shared_last : last_n(limit)
     end
 
+    alias_method :rh_shared_take, :take
+
+    def take(limit = nil)
+      return rh_shared_take if limit.nil?
+      n = sql_limit(limit)
+      raise ArgumentError, "attempt to take negative size" if n < 0
+      loaded = @records
+      return loaded.take(n) unless loaded.nil?
+      return [] if n == 0
+      limit(n).to_a
+    end
+
     # Rails' `Calculations#pluck`: decode table-qualified column specs such as
     # `"columns.work"` or `"\"columns\".\"work\""` through the owning table's
     # model (`Column.decode_plucked(:work, raw)`) so SQLite boolean/temporal/JSON
@@ -1065,6 +1077,28 @@ module ActiveRecord
     alias_method :rh_shared_group_sum, :group_sum
     alias_method :rh_shared_group_sum_integer, :group_sum_integer
     alias_method :rh_shared_group_count_of, :group_count_of
+    alias_method :rh_shared_extreme, :extreme
+
+    def extreme(expr, function)
+      if (defined?(Arel::Nodes::SqlLiteral) && expr.is_a?(Arel::Nodes::SqlLiteral)) ||
+         (expr.is_a?(String) && expr.match?(/\A[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\)\z/))
+        return {} if @null && @groups.length > 0
+        return nil if @null
+        raw = expr.to_s
+        return grouped_extreme(raw, function, raw_expr: true) if @groups.length > 0
+        projection = "#{function}(#{raw}) AS value"
+        projection = "#{@select_sql}, #{projection}" if @havings.length > 0 && !@select_sql.nil?
+        scoped = reselect(projection)
+        scoped.clear_ordering
+        rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
+        return nil if rows.length == 0
+        rows[0]["value"]
+      else
+        rh_shared_extreme(expr, function)
+      end
+    end
+    private :extreme
+
     alias_method :rh_shared_grouped_extreme, :grouped_extreme
 
     def group_count
@@ -1147,22 +1181,42 @@ module ActiveRecord
       fast.nil? ? rh_shared_group_count_of(column) : fast
     end
 
-    def grouped_extreme(column, function)
-      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+    def grouped_extreme(column, function, raw_expr: false)
+      unless raw_expr || (defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta))
         return rh_shared_grouped_extreme(column, function)
       end
       selects = []
       @groups.each_with_index do |group, index|
         selects << "#{group} AS __rh_group_#{index}"
       end
-      col_sql = column.include?(".") ? quote_qualified_ident(column) : aggregate_column(column)
+      col_sql = if raw_expr
+        column.to_s
+      elsif column.include?(".")
+        quote_qualified_ident(column)
+      else
+        aggregate_column(column)
+      end
       selects << "#{function}(#{col_sql}) AS value"
       selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
       scoped = reselect(selects.join(", "))
       scoped.clear_ordering
-      cast_col = extreme_cast_column(column)
-      fast = _cruby_decode_group_rows(scoped.bound_sql, "value", :extreme, cast_col)
-      fast.nil? ? rh_shared_grouped_extreme(column, function) : fast
+      cast_col = raw_expr ? nil : extreme_cast_column(column)
+      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        fast = _cruby_decode_group_rows(scoped.bound_sql, "value", :extreme, cast_col)
+        return fast unless fast.nil?
+      end
+      return rh_shared_grouped_extreme(column, function) unless raw_expr
+      rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
+      grouped = {}
+      rows.each do |row|
+        key = if @groups.length == 1
+          row["__rh_group_0"]
+        else
+          (0...@groups.length).map { |i| row["__rh_group_#{i}"] }
+        end
+        grouped[key] = row["value"]
+      end
+      grouped
     end
     private :grouped_extreme
 
@@ -1200,6 +1254,31 @@ module ActiveRecord
       rel = rel.where("#{pk} >= ?", start) unless start.nil?
       rel = rel.where("#{pk} <= ?", finish) unless finish.nil?
       rel.send(:rh_shared_find_each, order: order, &block)
+    end
+
+    # Rails' `Relation#in_order_of(column, values, filter: true)` — returns a
+    # Relation (not an Array via Enumerable#in_order_of) so chaining
+    # `.delete_all`, `.where`, `.count`, `.pluck` works as in Rails 8.1.
+    def in_order_of(column, values, filter: true)
+      vals = values.to_a
+      return none if filter && vals.empty?
+      rel = filter ? where(column => vals) : spawn
+      return rel if vals.empty?
+      adapter = ActiveRecord.adapter
+      col_s = column.to_s
+      q_col = if col_s.include?(".")
+        col_s.split(".").map { |p| adapter.quote_column_name(p) }.join(".")
+      else
+        "#{adapter.quote_column_name(@table)}.#{adapter.quote_column_name(col_s)}"
+      end
+      cases = vals.each_with_index.map do |v, idx|
+        if v.nil?
+          "WHEN #{q_col} IS NULL THEN #{idx}"
+        else
+          "WHEN #{q_col} = #{adapter.escape_value(v)} THEN #{idx}"
+        end
+      end.join(" ")
+      rel.order(Arel.sql("CASE #{cases} ELSE #{vals.length} END"))
     end
 
     # Dynamic association joins (`joins(:card)`, `joins(card: :column)`,
@@ -1277,6 +1356,27 @@ module ActiveRecord
 
     def resolve_belongs_to_conditions(condition)
       return condition unless condition.is_a?(Hash) && !condition.empty?
+      # Unwrap `UnloadedCollectionProxy` / `CollectionProxy` values in hash
+      # conditions (`where(meeting_id: @person.meetings)`) into their backing
+      # `ActiveRecord::Relation` (or loaded Array) so `Relation#column_predicate`
+      # emits an `IN (SELECT ...)` subquery instead of mis-casting the proxy.
+      has_proxy = condition.any? do |_k, v|
+        v.is_a?(ActiveRecord::Associations::UnloadedCollectionProxy) ||
+          v.is_a?(ActiveRecord::Associations::CollectionProxy)
+      end
+      if has_proxy
+        unwrapped = {}
+        condition.each do |k, v|
+          unwrapped[k] = if v.is_a?(ActiveRecord::Associations::UnloadedCollectionProxy)
+            v._relation
+          elsif v.is_a?(ActiveRecord::Associations::CollectionProxy)
+            v.loaded? ? v.to_a : v._relation
+          else
+            v
+          end
+        end
+        condition = unwrapped
+      end
       cols = @model.respond_to?(:schema_columns) ? @model.schema_columns : nil
       if cols
         all_schema_syms = true
@@ -1472,6 +1572,26 @@ module ActiveRecord
     # it (`_association_relation`): a page that walks preloaded rows builds none.
     # `cache_ivar` is where the owner keeps preloaded rows, `:@cards_cache` for `:cards`: the emitted
     # reader names it, so that no read spells it out.
+    # Lazy unloaded `has_many` proxy for CRuby: defers the folded `SELECT *`
+    # loader block until iteration/array access, while SQL/Relation calls
+    # (`where`, scopes, `group`, `count`, `sum`, `pick`, `pluck`, `exists?`,
+    # `build`, `create`, `<<`) go straight to an owner-bound `Relation` without
+    # ever hydrating every child row.
+    def self._association_lazy(model, fk_col, owner_id, owner, assoc_name, cache_ivar, type_col = nil, type_val = nil, unscope_fk = false, owner_key_ivar = nil, &loader)
+      if !owner.respond_to?(:persisted?) || !owner.persisted?
+        return loader.call
+      end
+      held_ivar = :"@__held_#{assoc_name}"
+      held = owner.instance_variable_defined?(held_ivar) ? owner.instance_variable_get(held_ivar) : nil
+      if held && held.any?(&:new_record?)
+        return loader.call
+      end
+      owner_id = nil if owner_id == 0 && owner.respond_to?(:new_record?) && owner.new_record?
+      base = new(model) if model._read_through_relation?
+      source = [model, base, fk_col, owner_id, type_col, type_val, unscope_fk, nil]
+      ActiveRecord::Associations::UnloadedCollectionProxy.new(model, source, owner, assoc_name, cache_ivar, loader, owner_key_ivar)
+    end
+
     def self._association_proxy(model, fk_col, owner_id, owner, assoc_name, rows, cache_ivar, type_col = nil, type_val = nil, unscope_fk = false)
       if rows.is_a?(ActiveRecord::Associations::CollectionProxy) &&
           rows._assoc_owner.equal?(owner) && rows._assoc_name == assoc_name
@@ -2484,6 +2604,386 @@ module ActiveRecord
     # Relation query chains, scopes, and association mutators (`build`,
     # `create`, `create!`, `<<`, `delete_all`, `destroy_all`) delegate to
     # the owner-bound `ActiveRecord::Relation`.
+    class UnloadedCollectionProxy
+      include Enumerable
+      attr_reader :_assoc_owner, :_assoc_name
+
+      def initialize(model, relation_source, owner, assoc_name, cache_ivar, loader, owner_key_ivar = nil)
+        @_model = model
+        @_relation_source = relation_source
+        @_assoc_owner = owner
+        @_assoc_name = assoc_name
+        @_cache_ivar = cache_ivar
+        @_loader = loader
+        @_owner_key_ivar = owner_key_ivar
+        @_cached_relation = nil
+        @_cached_relation_owner_id = nil
+        @_loaded_proxy = nil
+        @_inverse_owner = nil
+        @_inverse_name = nil
+      end
+
+      def _inversed_from(owner, name)
+        @_inverse_owner = owner
+        @_inverse_name = name
+        @_relation_source._inversed_from(owner, name) unless @_relation_source.is_a?(Array)
+        @_cached_relation._inversed_from(owner, name) if @_cached_relation && @_cached_relation.respond_to?(:_inversed_from)
+        self
+      end
+
+      def _relation
+        return @_loaded_proxy._relation if @_loaded_proxy
+        source = @_relation_source
+        return source unless source.is_a?(Array)
+        # For unscoped lazy proxies, read the owner's current key so SQL
+        # aggregates (`count`, `size`, `empty?`, `any?`) agree with `_loader`
+        # even if the owner's key changes in place between calls.
+        if @_owner_key_ivar && source[1].nil? && !@_assoc_owner.nil?
+          live_id = @_assoc_owner.instance_variable_get(@_owner_key_ivar)
+          live_id = nil if live_id == 0 && @_assoc_owner.respond_to?(:new_record?) && @_assoc_owner.new_record?
+          return @_cached_relation if @_cached_relation && @_cached_relation_owner_id == live_id
+          live_source = [source[0], source[1], source[2], live_id, source[4], source[5], source[6], source[7]]
+          relation = ActiveRecord::Relation._association_relation(@_assoc_owner, @_assoc_name, live_source)
+          inv_owner = @_inverse_owner || @_assoc_owner
+          inv_name = @_inverse_name || @_assoc_name
+          relation._inversed_from(inv_owner, inv_name) if inv_owner && inv_name && relation.respond_to?(:_inversed_from)
+          @_cached_relation_owner_id = live_id
+          return (@_cached_relation = relation)
+        end
+        relation = ActiveRecord::Relation._association_relation(@_assoc_owner, @_assoc_name, source)
+        inv_owner = @_inverse_owner || @_assoc_owner
+        inv_name = @_inverse_name || @_assoc_name
+        relation._inversed_from(inv_owner, inv_name) if inv_owner && inv_name && relation.respond_to?(:_inversed_from)
+        @_relation_source = relation
+      end
+
+      def _load
+        return @_loaded_proxy if @_loaded_proxy
+        if @_model._read_through_relation?
+          rows = _relation.to_a
+          proxy = ActiveRecord::Relation._association_proxy(
+            @_model,
+            @_relation_source.is_a?(Array) ? @_relation_source[2] : nil,
+            @_relation_source.is_a?(Array) ? @_relation_source[3] : nil,
+            @_assoc_owner,
+            @_assoc_name,
+            rows,
+            @_cache_ivar
+          )
+          proxy.instance_variable_set(:@_relation_source, _relation)
+          @_loaded_proxy = proxy
+        else
+          loaded = @_loader.call
+          if @_inverse_owner && @_inverse_name && @_inverse_owner.respond_to?(:_set_inverse_from_queries)
+            @_inverse_owner._set_inverse_from_queries(@_inverse_name, loaded)
+          end
+          @_loaded_proxy = loaded
+        end
+      end
+
+      def loaded?
+        !@_loaded_proxy.nil?
+      end
+
+      def target
+        @_loaded_proxy ? @_loaded_proxy.to_a : []
+      end
+
+      def load
+        _load
+        self
+      end
+
+      def reset
+        if @_loaded_proxy
+          @_loaded_proxy.reset
+          return self
+        end
+        @_relation_source.reset if !@_relation_source.is_a?(Array) && @_relation_source.respond_to?(:reset)
+        if @_assoc_owner
+          loaded_ivar = :"@#{@_assoc_name}_loaded"
+          @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)
+          held_ivar = :"@__held_#{@_assoc_name}"
+          @_assoc_owner.instance_variable_set(held_ivar, nil) if @_assoc_owner.instance_variable_defined?(held_ivar)
+        end
+        self
+      end
+
+      def reload
+        reset
+        @_loaded_proxy = nil
+        _load
+      end
+
+      def _hold(record)
+        @_loaded_proxy._hold(record) if @_loaded_proxy
+      end
+
+      def to_a
+        _load.to_a
+      end
+
+      def to_ary
+        _load.to_ary
+      end
+
+      def each(&block)
+        return enum_for(:each) unless block
+        _load.each(&block)
+      end
+
+      def _held_unsaved_count
+        return 0 unless @_assoc_owner
+        unsaved_m = :"__held_#{@_assoc_name}_unsaved"
+        return @_assoc_owner.public_send(unsaved_m).size if @_assoc_owner.respond_to?(unsaved_m)
+        0
+      end
+      private :_held_unsaved_count
+
+      def empty?
+        return @_loaded_proxy.empty? if @_loaded_proxy
+        return false if _held_unsaved_count > 0
+        _relation.empty?
+      end
+
+      def blank?
+        empty?
+      end
+
+      def present?
+        !empty?
+      end
+
+      def any?(*args, &block)
+        return @_loaded_proxy.any?(*args, &block) if @_loaded_proxy
+        return _load.any?(*args, &block) if block || !args.empty?
+        return true if _held_unsaved_count > 0
+        _relation.any?
+      end
+
+      def none?(*args, &block)
+        return @_loaded_proxy.none?(*args, &block) if @_loaded_proxy
+        return _load.none?(*args, &block) if block || !args.empty?
+        return false if _held_unsaved_count > 0
+        _relation.none?
+      end
+
+      def size
+        return @_loaded_proxy.size if @_loaded_proxy
+        return _load.size if _held_unsaved_count > 0
+        _relation.size
+      end
+
+      def length
+        _load.length
+      end
+
+      def count(*args, &block)
+        return _load.count(*args, &block) if block
+        if args.empty?
+          _relation.count
+        elsif args.length == 1 && (args[0].is_a?(Symbol) || args[0].is_a?(String))
+          _relation.count_of(args[0])
+        else
+          _load.count(*args)
+        end
+      end
+
+      def exists?(*args)
+        _relation.exists?(*args)
+      end
+
+      def sum(*args, &block)
+        return _load.sum(*args, &block) if block
+        return _load.sum if args.empty?
+        if args.length == 1 && (args[0].is_a?(Symbol) || args[0].is_a?(String) || (defined?(Arel::Nodes::Node) && args[0].is_a?(Arel::Nodes::Node)))
+          return _relation.sum(*args)
+        end
+        _load.sum(*args)
+      end
+
+      def pick(*cols)
+        return @_loaded_proxy.pick(*cols) if @_loaded_proxy
+        return _load.pick(*cols) if _held_unsaved_count > 0
+        _relation.pick(*cols)
+      end
+
+      def pluck(*cols)
+        return @_loaded_proxy.pluck(*cols) if @_loaded_proxy
+        return _load.pluck(*cols) if _held_unsaved_count > 0
+        _relation.pluck(*cols)
+      end
+
+      def ids
+        return @_loaded_proxy.ids if @_loaded_proxy
+        return _load.ids if _held_unsaved_count > 0
+        _relation.ids
+      end
+
+      def select(*specs, &block)
+        return _load.select(&block) if specs.empty? && block_given?
+        _relation.select(*specs)
+      end
+
+      def find(*args, &block)
+        return _load.find(*args, &block) if block
+        if args.length == 1
+          _relation.find(args[0])
+        elsif args.length > 1
+          _relation.find(args)
+        else
+          _relation.find
+        end
+      end
+
+      def first(*args)
+        return @_loaded_proxy.first(*args) if @_loaded_proxy
+        return _load.first(*args) if _held_unsaved_count > 0
+        return [] if args.length == 1 && args[0].is_a?(Integer) && args[0] <= 0
+        _relation.first(*args)
+      end
+
+      def last(*args)
+        return @_loaded_proxy.last(*args) if @_loaded_proxy
+        return _load.last(*args) if _held_unsaved_count > 0
+        return [] if args.length == 1 && args[0].is_a?(Integer) && args[0] <= 0
+        _relation.last(*args)
+      end
+
+      def take(*args)
+        return @_loaded_proxy.take(*args) if @_loaded_proxy
+        return _load.take(*args) if _held_unsaved_count > 0
+        _relation.take(*args)
+      end
+
+      def [](*args)
+        _load[*args]
+      end
+
+      def ==(other)
+        _load == other
+      end
+
+      def eql?(other)
+        _load.eql?(other)
+      end
+
+      def include?(elem)
+        _load.include?(elem)
+      end
+
+      def inspect
+        _load.inspect
+      end
+
+      def to_s
+        _load.to_s
+      end
+
+      def as_json(*args)
+        _load.as_json(*args)
+      end
+
+      def to_json(*args)
+        _load.to_json(*args)
+      end
+
+      def <<(*records)
+        _load.<<(*records)
+        self
+      end
+
+      def push(*records)
+        _load.<<(*records)
+        self
+      end
+
+      def delete_all(*args)
+        return @_loaded_proxy.delete_all if @_loaded_proxy && args.empty?
+        res = _relation.delete_all(*args)
+        @_loaded_proxy = nil
+        res
+      end
+
+      def destroy_all
+        return @_loaded_proxy.destroy_all if @_loaded_proxy
+        res = _relation.destroy_all
+        @_loaded_proxy = nil
+        res
+      end
+
+      def build(*args, **kwargs, &block)
+        kwargs.empty? ? _load.build(*args, &block) : _load.build(*args, **kwargs, &block)
+      end
+
+      def new(*args, **kwargs, &block)
+        build(*args, **kwargs, &block)
+      end
+
+      def create(*args, **kwargs, &block)
+        kwargs.empty? ? _load.create(*args, &block) : _load.create(*args, **kwargs, &block)
+      end
+
+      def create!(*args, **kwargs, &block)
+        kwargs.empty? ? _load.create!(*args, &block) : _load.create!(*args, **kwargs, &block)
+      end
+
+      def first_or_create(*args, **kwargs, &block)
+        kwargs.empty? ? _load.first_or_create(*args, &block) : _load.first_or_create(*args, **kwargs, &block)
+      end
+
+      def first_or_create!(*args, **kwargs, &block)
+        kwargs.empty? ? _load.first_or_create!(*args, &block) : _load.first_or_create!(*args, **kwargs, &block)
+      end
+
+      def find_or_create_by(*args, **kwargs, &block)
+        kwargs.empty? ? _load.find_or_create_by(*args, &block) : _load.find_or_create_by(*args, **kwargs, &block)
+      end
+
+      def find_or_create_by!(*args, **kwargs, &block)
+        kwargs.empty? ? _load.find_or_create_by!(*args, &block) : _load.find_or_create_by!(*args, **kwargs, &block)
+      end
+
+      def create_or_find_by(*args, **kwargs, &block)
+        kwargs.empty? ? _load.create_or_find_by(*args, &block) : _load.create_or_find_by(*args, **kwargs, &block)
+      end
+
+      def create_or_find_by!(*args, **kwargs, &block)
+        kwargs.empty? ? _load.create_or_find_by!(*args, &block) : _load.create_or_find_by!(*args, **kwargs, &block)
+      end
+
+      def scope
+        _relation.unloaded_spawn
+      end
+
+      def transaction(**options, &block)
+        _relation.transaction(**options, &block)
+      end
+
+      def method_missing(name, *args, **kwargs, &block)
+        if ActiveRecord::Relation.method_defined?(name) || @_model.respond_to?(name)
+          rel = _relation
+          return kwargs.empty? ? rel.public_send(name, *args, &block) : rel.public_send(name, *args, **kwargs, &block)
+        end
+        loaded = _load
+        if loaded.respond_to?(name)
+          return kwargs.empty? ? loaded.public_send(name, *args, &block) : loaded.public_send(name, *args, **kwargs, &block)
+        end
+        rel = _relation
+        if rel.respond_to?(name)
+          return kwargs.empty? ? rel.public_send(name, *args, &block) : rel.public_send(name, *args, **kwargs, &block)
+        end
+        super
+      end
+
+      def respond_to_missing?(name, include_private = false)
+        ActiveRecord::Relation.method_defined?(name) ||
+          @_model.respond_to?(name) ||
+          Array.method_defined?(name) ||
+          super
+      end
+    end
+
     class CollectionProxy < Array
       attr_reader :_assoc_owner, :_assoc_name
 
@@ -2742,7 +3242,11 @@ module ActiveRecord
       end
 
       def scope
-        _relation
+        _relation.unloaded_spawn
+      end
+
+      def transaction(**options, &block)
+        _relation.transaction(**options, &block)
       end
 
       def reload
@@ -3072,6 +3576,19 @@ module ActiveRecord
     end
     alias_method :add_belongs_to, :add_reference
 
+    def remove_reference(table, ref_name, type: nil, foreign_key: false, index: true, polymorphic: false, **_options)
+      col_name = "#{ref_name}_id"
+      if index
+        idx_cols = polymorphic ? ["#{ref_name}_type", col_name] : [col_name]
+        idx_name = polymorphic ? "index_#{table}_on_#{ref_name}" : "index_#{table}_on_#{col_name}"
+        remove_index(table, idx_cols, name: idx_name, if_exists: true)
+      end
+      remove_column(table, col_name, if_exists: true)
+      remove_column(table, "#{ref_name}_type", if_exists: true) if polymorphic
+      nil
+    end
+    alias_method :remove_belongs_to, :remove_reference
+
     private
 
     def insert_column_before_table_constraints(ddl, open_idx, close_idx, col_sql)
@@ -3291,6 +3808,20 @@ module ActiveRecord
       res = super
       if @__assoc_owner && @__assoc_name
         @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
+        held_iv = :"@__held_#{@__assoc_name}"
+        if @__assoc_owner.instance_variable_defined?(held_iv)
+          if @__assoc_root
+            @__assoc_owner.instance_variable_set(held_iv, nil)
+          else
+            held = @__assoc_owner.instance_variable_get(held_iv)
+            if held.is_a?(Array) && res.is_a?(Array) && !res.empty?
+              destroyed_ids = {}
+              res.each { |r| destroyed_ids[r.object_id] = true }
+              remaining = held.reject { |r| destroyed_ids[r.object_id] }
+              @__assoc_owner.instance_variable_set(held_iv, remaining.empty? ? nil : remaining)
+            end
+          end
+        end
       end
       res
     end
@@ -3300,6 +3831,128 @@ module ActiveRecord
       @__assoc_root = false
     end
   end
+  # Rails 8.1 `includes(:belongs_to_assoc)` + `joins(:belongs_to_assoc)` (or
+  # `order`/`where` referencing the joined table): project the joined
+  # `belongs_to` columns inline in the single SELECT query and hydrate
+  # `_preload_<assoc>` directly from the row instead of issuing a second
+  # `WHERE id IN (...)` preload query.
+  module RelationEagerLoadBelongsTo
+    def _rh_resolve_belongs_to_join_alias(refl, target)
+      tgt_tbl = target.table_name.to_s
+      src_tbl = @model.table_name.to_s
+      fk = (refl.respond_to?(:foreign_key) && refl.foreign_key ? refl.foreign_key : "#{refl.name}_id").to_s
+      pk = (refl.respond_to?(:association_primary_key) && refl.association_primary_key ? refl.association_primary_key : target.primary_key).to_s
+      return nil if tgt_tbl.empty? || src_tbl.empty? || fk.empty? || pk.empty?
+
+      matched_aliases = []
+      join_re = /(?:INNER|LEFT(?:\s+OUTER)?)\s+JOIN\s+"?#{Regexp.escape(tgt_tbl)}"?(?:\s+(?:AS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?)?\s+ON\s+(.+?)(?=\s+(?:INNER|LEFT|RIGHT|FULL|CROSS)?\s*JOIN\b|\z)/im
+      @joins.each do |clause|
+        clause.to_s.scan(join_re) do |alias_cap, on_expr|
+          al = alias_cap && !alias_cap.empty? ? alias_cap : tgt_tbl
+          # Ignore SQL keywords accidentally captured as alias (e.g. ON)
+          al = tgt_tbl if al.casecmp?("ON")
+          lhs_a = /"?#{Regexp.escape(al)}"?\s*\.\s*"?#{Regexp.escape(pk)}"?\s*=\s*"?#{Regexp.escape(src_tbl)}"?\s*\.\s*"?#{Regexp.escape(fk)}"?/i
+          rhs_a = /"?#{Regexp.escape(src_tbl)}"?\s*\.\s*"?#{Regexp.escape(fk)}"?\s*=\s*"?#{Regexp.escape(al)}"?\s*\.\s*"?#{Regexp.escape(pk)}"?/i
+          if on_expr.match?(lhs_a) || on_expr.match?(rhs_a)
+            matched_aliases << al unless matched_aliases.include?(al)
+          end
+        end
+      end
+      matched_aliases.length == 1 ? matched_aliases[0] : nil
+    end
+
+    def load_records
+      return super if @null || @skip_preloading || @includes.empty? || !@from.nil? || !@group.nil? || @distinct
+      return super unless @model.respond_to?(:reflect_on_association)
+      return super if @joins.empty?
+      eager_specs = []
+      remaining_includes = []
+      @includes.each do |spec|
+        if spec.is_a?(Symbol) || spec.is_a?(String)
+          sym = spec.to_sym
+          refl = @model.reflect_on_association(sym)
+          target = refl && refl.macro == :belongs_to && !refl.polymorphic? ? refl.klass : nil
+          preload_m = :"_preload_#{sym}"
+          if target && target.respond_to?(:table_name) && target.respond_to?(:schema_columns) &&
+             !target.schema_columns.empty? && @model.method_defined?(preload_m) &&
+             (join_alias = _rh_resolve_belongs_to_join_alias(refl, target))
+            eager_specs << [sym, target, preload_m, join_alias]
+            next
+          end
+        end
+        remaining_includes << spec
+      end
+      return super if eager_specs.empty?
+
+      base_select = @select_sql.nil? ? @model._columns_sql : @select_sql
+      extra_cols = []
+      spec_maps = eager_specs.map do |sym, target, preload_m, join_alias|
+        q_tbl = ActiveRecord.adapter.quote_column_name(join_alias)
+        prefix = "__rh_el_#{sym}__"
+        col_names = target.schema_columns.map(&:to_s)
+        col_names.each do |c|
+          qc = ActiveRecord.adapter.quote_column_name(c)
+          extra_cols << "#{q_tbl}.#{qc} AS \"#{prefix}#{c}\""
+        end
+        [sym, target, preload_m, prefix, col_names, target.primary_key.to_s]
+      end
+
+      full_select = "#{base_select}, #{extra_cols.join(", ")}"
+      prev_select = @select_sql
+      @select_sql = nil
+      sql = begin
+        select_sql_with(full_select)
+      ensure
+        @select_sql = prev_select
+      end
+      records = []
+      hydrated_targets = Array.new(spec_maps.length) { {} }
+      ActiveRecord.adapter.each_row(sql) do |row|
+        base_row = {}
+        assoc_rows = Array.new(spec_maps.length) { {} }
+        row.each do |k, v|
+          ks = k.to_s
+          matched_idx = nil
+          if ks.start_with?("__rh_el_")
+            spec_maps.each_with_index do |entry, idx|
+              pfx = entry[3]
+              if ks.start_with?(pfx)
+                assoc_rows[idx][ks[pfx.length..]] = v
+                matched_idx = idx
+                break
+              end
+            end
+          end
+          base_row[k] = v if matched_idx.nil?
+        end
+        rec = @model.instantiate(base_row)
+        spec_maps.each_with_index do |entry, idx|
+          _sym, target, preload_m, _pfx, _cols, pk = entry
+          arow = assoc_rows[idx]
+          pk_val = arow[pk]
+          if pk_val.nil?
+            rec.public_send(preload_m, nil)
+          else
+            cache = hydrated_targets[idx]
+            associated = cache[pk_val] ||= target.instantiate(arow)
+            rec.public_send(preload_m, associated)
+          end
+        end
+        records << rec
+      end
+
+      if !remaining_includes.empty? && !records.empty?
+        @model.preload_associations(records, remaining_includes, self)
+      end
+      records.each { |record| record.readonly! } if @readonly
+      owner = @inverse_owner
+      name = @inverse_name
+      owner._set_inverse_from_queries(name, records) unless owner.nil? || name.nil?
+      records
+    end
+  end
+  Relation.prepend(RelationEagerLoadBelongsTo)
+
   Relation.prepend(RelationAssociationRootCaching)
 
   module AutoCachedAssocInvalidation
@@ -3354,38 +4007,44 @@ module ActiveRecord
     end
     private :_adjust_loaded_parent_counter_caches
 
-    def __track_saved_changes(was_new)
-      res = super
-      if was_new
-        _adjust_loaded_parent_counter_caches(1)
-        creating = instance_variable_defined?(:@__rh_creating_through_assoc) ? instance_variable_get(:@__rh_creating_through_assoc) : nil
-        instance_variables.each do |iv|
-          next unless iv.to_s.end_with?("_cache")
-          owner = instance_variable_get(iv)
-          next unless owner.is_a?(ActiveRecord::Base)
-          next unless owner.instance_variable_defined?(:@__rh_auto_cached_assocs)
-          auto = owner.instance_variable_get(:@__rh_auto_cached_assocs)
-          next unless auto.is_a?(Hash) && !auto.empty?
-          auto.each do |assoc_name, target_klass|
-            if is_a?(target_klass)
-              next if creating && creating[0].equal?(owner) && creating[1] == assoc_name
-              cache_iv = :"@#{assoc_name}_cache"
-              if owner.instance_variable_defined?(cache_iv)
-                loaded = owner.instance_variable_get(cache_iv)
-                next if loaded.is_a?(Array) && loaded.any? { |r| r.equal?(self) }
-              end
-              owner.instance_variable_set(:"@#{assoc_name}_loaded", false)
+    def _invalidate_auto_cached_parents(was_new)
+      creating = was_new && instance_variable_defined?(:@__rh_creating_through_assoc) ? instance_variable_get(:@__rh_creating_through_assoc) : nil
+      instance_variables.each do |iv|
+        next unless iv.to_s.end_with?("_cache")
+        owner = instance_variable_get(iv)
+        next unless owner.is_a?(ActiveRecord::Base)
+        next unless owner.instance_variable_defined?(:@__rh_auto_cached_assocs)
+        auto = owner.instance_variable_get(:@__rh_auto_cached_assocs)
+        next unless auto.is_a?(Hash) && !auto.empty?
+        auto.each do |assoc_name, target_klass|
+          if is_a?(target_klass)
+            next if creating && creating[0].equal?(owner) && creating[1] == assoc_name
+            cache_iv = :"@#{assoc_name}_cache"
+            if owner.instance_variable_defined?(cache_iv)
+              loaded = owner.instance_variable_get(cache_iv)
+              next if !destroyed? && loaded.is_a?(Array) && loaded.any? { |r| r.equal?(self) }
             end
+            owner.instance_variable_set(:"@#{assoc_name}_loaded", false)
           end
         end
       end
+    end
+    private :_invalidate_auto_cached_parents
+
+    def __track_saved_changes(was_new)
+      res = super
+      _adjust_loaded_parent_counter_caches(1) if was_new
+      _invalidate_auto_cached_parents(was_new)
       res
     end
 
     def destroy
       was_persisted = persisted?
       res = super
-      _adjust_loaded_parent_counter_caches(-1) if was_persisted && destroyed?
+      if was_persisted && destroyed?
+        _adjust_loaded_parent_counter_caches(-1)
+        _invalidate_auto_cached_parents(false)
+      end
       res
     end
   end
@@ -3394,6 +4053,10 @@ module ActiveRecord
   class Relation
     def scope
       self
+    end
+
+    def transaction(**options, &block)
+      @model.transaction(**options, &block)
     end
 
     SPLIT_JOIN_TOKEN_RE = /--[^\n]*|\/\*.*?\*\/|\/\*.*\z|'(?:''|[^'])*(?:'|\z)|"(?:""|[^"])*(?:"|\z)|\(|\)| (?:INNER|LEFT OUTER|LEFT|RIGHT OUTER|CROSS) JOIN /m

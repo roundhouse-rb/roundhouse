@@ -28,8 +28,16 @@ module ActionController
 end
 
 module Rails
+  def self.application
+    @application ||= Application.new
+  end
+
   class Application
     MAIN_LOAD_MUTEX = Mutex.new
+
+    def self.shared_credentials
+      @shared_credentials ||= yield
+    end
 
     def routes
       RouteSet
@@ -111,6 +119,19 @@ module Rails
           end
         end
       end
+      if respond_to?(:shard_resolver) && (resolver = shard_resolver) &&
+         defined?(ActionDispatch::Request) && defined?(ActiveRecord::Base) &&
+         ActiveRecord::Base.respond_to?(:connected_to)
+        shard_req = ActionDispatch::Request.new(env.to_h, {})
+        shard = resolver.call(shard_req)
+        if shard
+          return ActiveRecord::Base.connected_to(shard: shard) { _rh_call_inner(env) }
+        end
+      end
+      _rh_call_inner(env)
+    end
+
+    def _rh_call_inner(env)
       verb = env["REQUEST_METHOD"].to_s
       if (verb == "GET" || verb == "HEAD") && defined?(ActionController::PublicFiles)
         file = ActionController::PublicFiles.lookup(env["PATH_INFO"].to_s)
@@ -218,10 +239,49 @@ module Rails
 
         def discover_app_named_routes
           found = {}
+          blocked_names = {}
+          table = begin
+            RouteSet.send(:drawn_table)
+          rescue StandardError
+            []
+          end
           if defined?(::RouteTable) && ::RouteTable.const_defined?(:NAMED_ROUTES, false)
+            env_guard_chains = ::RouteTable.const_defined?(:ENV_GUARD_CHAINS, false) ? ::RouteTable::ENV_GUARD_CHAINS : {}
             ::RouteTable::NAMED_ROUTES.each do |name_str, meta|
               sym = name_str.to_sym
               verb, spec, ctrl, act = meta
+              spec_bare = spec.to_s.sub(/\(\.:format\)\z/, "")
+              matching = table.select do |r|
+                r.action.to_s == act.to_s &&
+                  (r.pattern.to_s == spec_bare || r.pattern.to_s == spec.to_s) &&
+                  (verb.to_s.empty? || r.verb.to_s == verb.to_s || r.verb.to_s == "ANY")
+              end
+              has_env_guards = if env_guard_chains.is_a?(Hash)
+                !env_guard_chains.empty? && matching.all? { |r| r.respond_to?(:guard) && env_guard_chains.key?(r.guard) }
+              else
+                !env_guard_chains.empty? && matching.all? { |r| r.respond_to?(:guard) && env_guard_chains.include?(r.guard) }
+              end
+              if !matching.empty? && has_env_guards
+                any_open = matching.any? do |r|
+                  if env_guard_chains.is_a?(Hash)
+                    idxs = env_guard_chains[r.guard]
+                    if defined?(::RoundhouseRouteGuards) && idxs.is_a?(Array)
+                      idxs.all? do |gi|
+                        meth = :"guard_#{gi}"
+                        !::RoundhouseRouteGuards.respond_to?(meth) || ::RoundhouseRouteGuards.public_send(meth, nil)
+                      end
+                    else
+                      !defined?(::RouteTable) || !::RouteTable.respond_to?(:guard_allows) || ::RouteTable.guard_allows(r.guard, nil)
+                    end
+                  else
+                    !defined?(::RouteTable) || !::RouteTable.respond_to?(:guard_allows) || ::RouteTable.guard_allows(r.guard, nil)
+                  end
+                end
+                unless any_open
+                  blocked_names[sym] = true
+                  next
+                end
+              end
               defaults = ctrl.to_s.empty? ? {} : { controller: ctrl.to_s, action: act.to_s }
               found[sym] = RouteDescriptor.new(verb.to_s, RoutePathSpec.new(spec.to_s), defaults, name_str.to_s, false)
             end
@@ -235,7 +295,7 @@ module Rails
               stem = s[0...-5]
               next if stem.empty? || stem.start_with?("_")
               sym = stem.to_sym
-              next if found.key?(sym)
+              next if found.key?(sym) || blocked_names[sym]
               next if as_table.empty? && ACTIVE_STORAGE_NAMED_ROUTES.include?(sym)
               found[sym] = RouteDescriptor.new("", RoutePathSpec.new(""), {}, sym.to_s, ACTIVE_STORAGE_NAMED_ROUTES.include?(sym))
             end
@@ -370,7 +430,7 @@ module Rails
     # as in Rails.
     module UrlHelpers
       module Dispatch
-        URL_KEYS = %i[host protocol port only_path script_name].freeze
+        URL_KEYS = %i[host protocol port only_path].freeze
 
         def method_missing(name, *args, **kwargs, &block)
           text = name.to_s
@@ -383,7 +443,7 @@ module Rails
           host = kwargs[:host]
           raise ArgumentError, "Missing host to link to! Please provide the :host parameter, set default_url_options[:host], or set :only_path to true" if host.nil?
           port = kwargs[:port] ? ":#{kwargs[:port]}" : ""
-          "#{kwargs[:protocol] || "http"}://#{host}#{port}#{kwargs[:script_name]}#{path}"
+          "#{kwargs[:protocol] || "http"}://#{host}#{port}#{path}"
         end
 
         def respond_to_missing?(name, include_private = false)
@@ -605,6 +665,19 @@ module Rails
     def action_mailer
       ActionMailerOptions.shared
     end
+
+    def exceptions_app
+      app = Rails.application
+      if app.instance_variable_defined?(:@_rh_exceptions_app)
+        val = app.instance_variable_get(:@_rh_exceptions_app)
+        return val unless val.nil?
+      end
+      app.respond_to?(:exceptions_app) ? app.exceptions_app : nil
+    end
+
+    def exceptions_app=(val)
+      Rails.application.instance_variable_set(:@_rh_exceptions_app, val)
+    end
   end
 
   module ActionMailerStubOverride
@@ -615,8 +688,15 @@ module Rails
     end
   end
 
+  module CredentialsOverlay
+    def credentials
+      Rails::Application.shared_credentials { super }
+    end
+  end
+
   Application.prepend(ConfigXOverlay)
   Application.prepend(ActionMailerStubOverride)
+  Application.prepend(CredentialsOverlay)
 end
 
 module ActionView

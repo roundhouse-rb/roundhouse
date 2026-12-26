@@ -48,22 +48,28 @@ module ActionView
       pairs.join("&")
     end
 
-    # Rails route-helper query+fragment suffix (`?a=1#anchor`): lifts `:anchor` /
-    # `"anchor"` out of query parameters, omits top-level `nil` entries, and
-    # appends `#<fragment>` after `?query`.
+    # Rails route-helper format+query+fragment suffix (`.format?a=1#anchor`):
+    # lifts `:format` / `"format"` into `.format` and `:anchor` / `"anchor"`
+    # into `#<fragment>`, omits top-level `nil` entries, and appends `?query`.
     def self.route_query_suffix(params)
       return "" unless params.is_a?(Hash) && !params.empty?
+      fmt = ""
       anchor = ""
       rest = {}
       params.each do |k, v|
-        if k == :anchor || k == "anchor"
+        if k == :format || k == "format"
+          fmt = v.nil? ? "" : v.to_s
+        elsif k == :anchor || k == "anchor"
           anchor = v.nil? ? "" : v.to_s
+        elsif k == :script_name || k == "script_name" || k == :original_script_name || k == "original_script_name"
+          # Reserved routing option; never serialized as a query parameter.
         elsif !v.nil?
           rest[k] = v
         end
       end
       query = to_query_pairs(rest, "")
-      out = query.empty? ? "" : "?#{query}"
+      out = fmt.empty? ? "" : ".#{escape_segment(fmt)}"
+      out = "#{out}?#{query}" unless query.empty?
       anchor.empty? ? out : "#{out}##{escape_segment(anchor)}"
     end
 

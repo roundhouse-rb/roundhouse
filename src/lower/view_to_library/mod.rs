@@ -1265,7 +1265,83 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     while locals.iter().any(|l| l == &accumulator) || reserved_io.contains(&accumulator) {
         accumulator = format!("_{accumulator}");
     }
-    let (ivar_models, nilable_ivar_models) = view_ivar_models(app, &view.name, &ivar_locals);
+    let (mut ivar_models, mut nilable_ivar_models) = view_ivar_models(app, &view.name, &ivar_locals);
+    let mut record_classes: crate::det::HashMap<String, String> = app
+        .view_ivar_types
+        .get(&view.name)
+        .into_iter()
+        .chain(app.partial_local_types.get(&view.name))
+        .flat_map(|types| types.iter())
+        .filter_map(|(name, ty)| match ty.peel_nilable() {
+            crate::ty::Ty::Class { id, .. } => {
+                Some((name.as_str().to_owned(), id.0.as_str().to_owned()))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut str_ivars = view_str_ivars(app, &view.name);
+    // Propagate top-level local aliases (`<% record = @request %>`) into
+    // `ivar_models` / `record_classes` when assigned once from a known
+    // model-typed ivar/local, so `form_with model: record` resolves the
+    // record's real `param_key` instead of falling back to the view directory.
+    // Also record single-assignment string/symbol locals (e.g.
+    // `<% waiting = "backlog-wait-#{n}" %>`) in `str_ivars` so helpers like
+    // `turbo_stream.replace(waiting, ...)` pass the string target directly
+    // instead of wrapping it in `dom_id`.
+    {
+        let mut counts: crate::det::HashMap<String, usize> = crate::det::HashMap::default();
+        fn count_assigns(e: &Expr, counts: &mut crate::det::HashMap<String, usize>) {
+            if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
+                *counts.entry(name.as_str().to_string()).or_default() += 1;
+            }
+            e.node.for_each_child(&mut |c| count_assigns(c, counts));
+        }
+        count_assigns(&rewritten, &mut counts);
+        let top_stmts: &[Expr] = match &*rewritten.node {
+            ExprNode::Seq { exprs } => exprs.as_slice(),
+            _ => std::slice::from_ref(&rewritten),
+        };
+        for stmt in top_stmts {
+            if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*stmt.node
+                && counts.get(name.as_str()) == Some(&1)
+            {
+                let is_str_value = matches!(
+                    &*value.node,
+                    ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } }
+                        | ExprNode::StringInterp { .. }
+                ) || matches!(
+                    value.ty.as_ref().map(|t| t.peel_nilable()),
+                    Some(crate::ty::Ty::Str | crate::ty::Ty::Sym)
+                );
+                if is_str_value {
+                    str_ivars.insert(name.as_str().to_string());
+                }
+                if !ivar_models.contains_key(name.as_str()) {
+                    let rhs_name = match &*value.node {
+                        ExprNode::Var { name: rhs, .. } | ExprNode::Ivar { name: rhs } => Some(rhs.as_str()),
+                        ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+                            Some(method.as_str())
+                        }
+                        _ => None,
+                    };
+                    if let Some(rhs) = rhs_name {
+                        if str_ivars.contains(rhs) {
+                            str_ivars.insert(name.as_str().to_string());
+                        }
+                        if let Some(model) = ivar_models.get(rhs).cloned() {
+                            ivar_models.insert(name.as_str().to_string(), model);
+                            if nilable_ivar_models.contains(rhs) {
+                                nilable_ivar_models.insert(name.as_str().to_string());
+                            }
+                        }
+                        if let Some(cls) = record_classes.get(rhs).cloned() {
+                            record_classes.insert(name.as_str().to_string(), cls);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut ctx = ViewCtx {
         in_kept_block: false,
         locals,
@@ -1333,13 +1409,8 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         view_name: crate::lower::view::fragment_template_path(view.name.as_str(), view.format.as_str()),
         ivar_models: std::rc::Rc::new(ivar_models),
         nilable_ivar_models: std::rc::Rc::new(nilable_ivar_models),
-        record_classes: std::rc::Rc::new(app.view_ivar_types.get(&view.name).into_iter()
-            .chain(app.partial_local_types.get(&view.name)).flat_map(|types| types.iter())
-            .filter_map(|(name, ty)| match ty.peel_nilable() {
-                crate::ty::Ty::Class { id, .. } => Some((name.as_str().to_owned(), id.0.as_str().to_owned())),
-                _ => None,
-            }).collect()),
-        str_ivars: std::rc::Rc::new(view_str_ivars(app, &view.name)),
+        record_classes: std::rc::Rc::new(record_classes),
+        str_ivars: std::rc::Rc::new(str_ivars),
         ivar_locals: std::rc::Rc::new(ivar_locals),
         own_flash,
         held_ivars,
@@ -1402,6 +1473,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                 &rewritten,
                 &binding.form_local,
                 &binding.id_prefix,
+                None,
                 &model_name,
                 ctx.dynamic_form_fields,
             );
@@ -1427,6 +1499,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                         default,
                         &binding.form_local,
                         &binding.id_prefix,
+                        None,
                         &model_name,
                         ctx.dynamic_form_fields,
                     );
@@ -1451,6 +1524,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             record_var: record_var.clone(),
             form_method_var: form_method_var.clone(),
             id_prefix: binding.id_prefix.clone(),
+            id_prefix_expr: None,
             recordless: binding.recordless,
             overridden: overridden.clone(),
             builder: builder.clone(),
@@ -6551,7 +6625,48 @@ fn view_ivar_models(
         return (models, nilable);
     };
     for (name, ty) in ivars.iter() {
-        let crate::ty::Ty::Class { id, .. } = ty.peel_nilable() else { continue };
+        let model_id: Option<&crate::ident::ClassId> = match ty.peel_nilable() {
+            crate::ty::Ty::Class { id, .. } => Some(id),
+            // When a controller assigns `@request = TimeOffRequest.new(...)`
+            // on one path and `@request = invalid.record` (typed
+            // `ActiveRecord::Base` / `ApplicationRecord` / `Untyped`) in a
+            // `rescue ActiveRecord::RecordInvalid` arm, resolve the single
+            // concrete app model class so `form_with model: @request` keeps
+            // its real `param_key`.
+            crate::ty::Ty::Union { variants } => {
+                let mut concrete: Option<&crate::ident::ClassId> = None;
+                let mut valid = true;
+                for v in variants.iter() {
+                    match v {
+                        crate::ty::Ty::Nil | crate::ty::Ty::Untyped => {}
+                        crate::ty::Ty::Class { id, .. }
+                            if matches!(
+                                id.0.as_str(),
+                                "ActiveRecord::Base" | "ApplicationRecord" | "Object"
+                            ) => {}
+                        crate::ty::Ty::Class { id, .. }
+                            if app.models.iter().any(|m| m.name == *id) =>
+                        {
+                            if let Some(prev) = concrete {
+                                if prev != id {
+                                    valid = false;
+                                    break;
+                                }
+                            } else {
+                                concrete = Some(id);
+                            }
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid { concrete } else { None }
+            }
+            _ => None,
+        };
+        let Some(id) = model_id else { continue };
         let model = app.model_param_key(id.0.as_str());
         for key in [name.as_str().to_string(), ivar_local(locals, name.as_str())] {
             if !matches!(ty, crate::ty::Ty::Class { .. }) {
@@ -7743,6 +7858,9 @@ pub(super) struct FormBuilderBinding {
     /// on one page don't collide. Field NAMES are untouched. Empty for
     /// the common un-namespaced form.
     pub(super) id_prefix: String,
+    /// Dynamic `form_with namespace: expr` when the prefix is a runtime
+    /// expression rather than a String/Symbol literal.
+    pub(super) id_prefix_expr: Option<Expr>,
     /// A `scope:` form with no record (`form_for :filter, url: ...`): its
     /// fields are named under the scope but read no attributes.
     pub(super) recordless: bool,

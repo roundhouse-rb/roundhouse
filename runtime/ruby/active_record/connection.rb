@@ -1857,7 +1857,8 @@ module ActiveRecord
       predicate = _conflict_predicate(target_names.sort.join(", "))
       conflict_where = predicate == "" ? "" : " WHERE #{predicate}"
 
-      sql = "INSERT INTO #{table_name} (#{_quoted_columns(cols + stamps.map { |c| c.to_s })}) VALUES #{tuples.join(", ")}" \
+      q_table = "\"#{table_name.gsub("\"", "\"\"")}\""
+      sql = "INSERT INTO #{q_table} (#{_quoted_columns(cols + stamps.map { |c| c.to_s })}) VALUES #{tuples.join(", ")}" \
             " ON CONFLICT (#{_quoted_columns(target_names)})#{conflict_where} #{action}"
       ActiveRecord.adapter.execute_ddl(sql)
       Result.new([], ActiveRecord.adapter.changes)
@@ -1928,7 +1929,8 @@ module ActiveRecord
         returned = returning.to_s
       end
 
-      sql = "INSERT INTO #{table_name} (#{_quoted_columns(cols + stamps.map { |c| c.to_s })}) VALUES #{tuples.join(", ")}#{conflict}"
+      q_table = "\"#{table_name.gsub("\"", "\"\"")}\""
+      sql = "INSERT INTO #{q_table} (#{_quoted_columns(cols + stamps.map { |c| c.to_s })}) VALUES #{tuples.join(", ")}#{conflict}"
       named = returning.is_a?(Array) ? returning.map { |c| c.to_s } : (returning.nil? ? [primary_key.to_s] : nil)
       return Result.new(_returned_rows("#{sql} RETURNING #{returned}"), -1, named) unless returned == ""
       ActiveRecord.adapter.execute_ddl(sql)

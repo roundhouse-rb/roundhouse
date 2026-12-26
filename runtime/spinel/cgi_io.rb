@@ -57,7 +57,8 @@ module CgiIo
     # Use the same bracket grammar as the native HTTP server. A bare
     # key has a nil value and conflicting container types are malformed.
     decoded = query.empty? ? {} : ParamBuilder.from_query_string(query)
-    bad_request = decoded.nil?
+    query_bad_request = decoded.nil?
+    body_bad_request = false
     params = decoded || {}
     body_params = {}
 
@@ -81,7 +82,7 @@ module CgiIo
       media_type = ctype.partition(";").first.strip.downcase
       if body_len > 0 && media_type == "application/x-www-form-urlencoded"
         form_params = ParamBuilder.from_query_string(raw_body)
-        bad_request = true if form_params.nil?
+        body_bad_request = true if form_params.nil?
         body_params = form_params || {}
         override = body_params["_method"]
       elsif body_len > 0 && media_type == "multipart/form-data"
@@ -105,7 +106,7 @@ module CgiIo
           root = parsed.is_a?(Hash) ? parsed : { "_json" => parsed }
           root.each { |k, v| body_params[k.to_s] = json_munge(v) }
         rescue JSON::ParserError
-          bad_request = true
+          body_bad_request = true
         end
       end
       # Rails merges request_parameters.merge(query_parameters), even
@@ -128,7 +129,8 @@ module CgiIo
     # same URL typed into the address bar.
     accept = env.fetch("HTTP_ACCEPT", "").to_s
 
-    { method: method, path: path, params: params, body_params: body_params, cookies: cookies, accept: accept, bad_request: bad_request, raw_body: raw_body }
+    bad_request = query_bad_request || body_bad_request
+    { method: method, path: path, params: params, body_params: body_params, cookies: cookies, accept: accept, bad_request: bad_request, query_bad_request: query_bad_request, body_bad_request: body_bad_request, raw_body: raw_body }
   end
 
   # Rails' deep_munge on one parsed JSON value: nils inside Arrays are

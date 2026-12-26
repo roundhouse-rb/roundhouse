@@ -153,6 +153,14 @@ module ActionDispatch
       nil
     end
 
+    def clear
+      @notice = nil
+      @alert = nil
+      @notice_was = nil
+      @alert_was = nil
+      self
+    end
+
     # Count of populated fields. Both `length` and `size` inline the
     # same logic so Crystal's auto-rewrite of `length` → `size` (a
     # Hash idiom shim) doesn't recurse the methods through each other

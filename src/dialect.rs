@@ -2430,6 +2430,12 @@ pub const FORMAT_NONE: &str = "";
 /// `format: false`.
 pub const FORMAT_DISABLED: &str = "(.:format:disabled)";
 
+/// Internal constraint key carrying the raw Ruby source of an inline Rack
+/// lambda route endpoint (`to: ->(env) { ... }`). Strict targets still treat
+/// the route as refused (`UNMODELED_ENDPOINT_CONTROLLER`); CRuby/JRuby can
+/// dispatch the Rack lambda directly.
+pub const RACK_ENDPOINT_SOURCE: &str = "(rack_endpoint_source)";
+
 // Schema-v1 scope defaults were strings before their source spans were kept.
 fn deserialize_scope_defaults<'de, D: serde::Deserializer<'de>>(
     deserializer: D,

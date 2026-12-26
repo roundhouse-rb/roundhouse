@@ -1,4 +1,9 @@
 # frozen_string_literal: true
+begin
+  require "rack"
+rescue LoadError
+  nil
+end
 # Test support the CRuby tree can give and the spinel tree cannot:
 # loaded last by test/test_helper.rb on the ruby target only
 # (`project.rs::apply_cruby_test_support`).
@@ -521,9 +526,16 @@ module Minitest
   class Assertion < RuntimeError; end unless const_defined?(:Assertion)
 end
 
+class TestBase
+  def before_setup
+    nil
+  end unless method_defined?(:before_setup)
+end
+
 module RoundhouseAfterTeardown
   def setup
     ActiveSupport.reset_current_attributes!
+    before_setup if respond_to?(:before_setup)
     super
   end
 
@@ -535,6 +547,7 @@ module RoundhouseAfterTeardown
     @__select_root = nil
     ActiveJob::PERFORMED_CRUBY.clear if defined?(ActiveJob::PERFORMED_CRUBY)
     ActiveSupport.reset_current_attributes!
+    Db.reset_routed_pools! if defined?(Db) && Db.respond_to?(:reset_routed_pools!)
     after_teardown
   end
 
@@ -574,9 +587,16 @@ module ActiveJob
       rescue NameError
         name
       end
-      args = __rh_extract_held_args(klass, work)
+      meta = defined?(ActiveJob::HELD_SERIALIZED) ? ActiveJob::HELD_SERIALIZED[work.object_id] : nil
+      args = if meta && meta.key?("_rh_raw_args")
+        raw_a = meta["_rh_raw_args"] || []
+        raw_kw = meta["_rh_raw_kwargs"] || {}
+        raw_kw.empty? ? raw_a.dup : (raw_a + [raw_kw])
+      else
+        __rh_extract_held_args(klass, work)
+      end
       scheduled = at && at > 0.0 ? at : nil
-      {
+      entry = {
         job: klass,
         "job_class" => name,
         args: args,
@@ -584,6 +604,14 @@ module ActiveJob
         at: scheduled,
         "at" => scheduled
       }
+      if meta.is_a?(Hash)
+        meta.each do |k, v|
+          next if k == "_rh_raw_args" || k == "_rh_raw_kwargs"
+          next if k == "job_class" || k == "arguments" || k == "at"
+          entry[k] = v
+        end
+      end
+      entry
     end
 
     def __rh_extract_held_args(klass, work)
@@ -629,6 +657,7 @@ module ActiveJob
             at = HELD_AT[i]
             work = HELD[i]
             entry = __rh_cruby_job_entry(name, at, work)
+            ActiveJob::HELD_SERIALIZED.delete(work.object_id) if defined?(ActiveJob::HELD_SERIALIZED)
             HELD.delete_at(i)
             HELD_NAMES.delete_at(i)
             HELD_AT.delete_at(i)
@@ -837,10 +866,13 @@ class TestBase
       return nil
     end
     saved = ActiveJob::ENQUEUE_ONLY.length
+    prev_performing_block = Fiber[:rh_performing_enqueued_jobs_block]
     ActiveJob::ENQUEUE_ONLY.clear
+    Fiber[:rh_performing_enqueued_jobs_block] = true
     begin
       block.call
     ensure
+      Fiber[:rh_performing_enqueued_jobs_block] = prev_performing_block
       ActiveJob::ENQUEUE_ONLY.clear
       saved.times { ActiveJob.enqueue_without_running }
     end
@@ -958,8 +990,58 @@ end
 module ActionView
   class TestCase
     include RequestDispatch if defined?(RequestDispatch)
+    prepend RoundhouseSelectorAssertions if defined?(RoundhouseSelectorAssertions)
     include ActionView::Helpers::NumberHelper if defined?(ActionView::Helpers::NumberHelper)
     attr_reader :rendered
+
+    def setup
+      super
+      ctrl = ActionController::Base.new
+      if defined?(ActionDispatch::Request)
+        ctrl.request = ActionDispatch::Request.for(
+          { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/", "HTTP_HOST" => "test.host", "QUERY_STRING" => "" },
+          {}
+        )
+      end
+      ctrl.request_path = "/" if ctrl.respond_to?(:request_path=)
+      ActionController::Current.controller = ctrl
+      ActionController::Current.request = ctrl.request if ActionController::Current.respond_to?(:request=)
+      ActionView::ViewHelpers.reset_slots! if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:reset_slots!)
+    end
+
+    def request
+      ActionController::Current.controller.request
+    end
+
+    def view
+      self
+    end
+
+    def content_for(name, content = nil, options = nil, flush: false, &block)
+      if content.nil? && block.nil?
+        return ActionView::ViewHelpers.content_for_get(name.to_sym)
+      end
+      val = block ? block.call : content
+      escaped = val.nil? ? "" : ActionView::ViewHelpers.html_escape(val.to_s)
+      if flush && ActionView::ViewHelpers.respond_to?(:content_for_replace)
+        ActionView::ViewHelpers.content_for_replace(name.to_sym, escaped)
+      else
+        ActionView::ViewHelpers.content_for_set(name.to_sym, escaped)
+      end
+      nil
+    end
+
+    def content_for?(name)
+      ActionView::ViewHelpers.content_for?(name.to_sym)
+    end
+
+    def image_path(source, skip_pipeline: false)
+      ActionView::ViewHelpers.image_path(source, skip_pipeline: skip_pipeline)
+    end
+
+    def asset_path(source, skip_pipeline: false)
+      ActionView::ViewHelpers.asset_path(source, skip_pipeline: skip_pipeline)
+    end
 
     def flash
       ActionController::Current.controller.flash
@@ -1107,8 +1189,28 @@ module ActiveJob
     end
 
     def __rh_extract_held_args(klass, work)
+      cur = work
+      depth = 0
+      while cur.respond_to?(:binding) && depth < 8
+        if defined?(ActiveJob::HELD_SERIALIZED) && (meta = ActiveJob::HELD_SERIALIZED[cur.object_id]) && meta.key?("_rh_raw_args")
+          raw_a = meta["_rh_raw_args"] || []
+          raw_kw = meta["_rh_raw_kwargs"] || {}
+          return raw_kw.empty? ? raw_a.dup : (raw_a + [raw_kw])
+        end
+        b = cur.binding
+        break unless b.local_variable_defined?(:work)
+        inner = b.local_variable_get(:work)
+        break unless inner.respond_to?(:binding) && !inner.equal?(cur)
+        cur = inner
+        depth += 1
+      end
       b = __rh_unwrap_held_binding(work)
       return [] if b.nil?
+      if b.local_variable_defined?(:raw_args) && b.local_variable_get(:raw_args).is_a?(Array)
+        raw_a = b.local_variable_get(:raw_args)
+        raw_kw = b.local_variable_defined?(:raw_kwargs) && b.local_variable_get(:raw_kwargs).is_a?(Hash) ? b.local_variable_get(:raw_kwargs) : {}
+        return raw_kw.empty? ? raw_a.dup : (raw_a + [raw_kw])
+      end
       if klass.is_a?(Class) && klass.respond_to?(:perform_later)
         params = klass.method(:perform_later).parameters
         pos = []
@@ -1156,7 +1258,14 @@ module ActiveJob
       rescue NameError
         name
       end
-      args = __rh_extract_held_args(klass, work)
+      meta = defined?(ActiveJob::HELD_SERIALIZED) ? ActiveJob::HELD_SERIALIZED[work.object_id] : nil
+      args = if meta && meta.key?("_rh_raw_args")
+        raw_a = meta["_rh_raw_args"] || []
+        raw_kw = meta["_rh_raw_kwargs"] || {}
+        raw_kw.empty? ? raw_a.dup : (raw_a + [raw_kw])
+      else
+        __rh_extract_held_args(klass, work)
+      end
       scheduled = at && at > 0.0 ? at : nil
       serialized_args = if defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:serialize)
         begin
@@ -1167,7 +1276,7 @@ module ActiveJob
       else
         args
       end
-      {
+      entry = {
         job: klass,
         "job_class" => name,
         args: args,
@@ -1176,6 +1285,14 @@ module ActiveJob
         "at" => scheduled,
         "scheduled_at" => (scheduled ? Time.at(scheduled).utc.iso8601(9) : nil)
       }
+      if meta.is_a?(Hash)
+        meta.each do |k, v|
+          next if k == "_rh_raw_args" || k == "_rh_raw_kwargs"
+          next if k == "job_class" || k == "arguments" || k == "at" || k == "scheduled_at"
+          entry[k] = v
+        end
+      end
+      entry
     end
 
     unless method_defined?(:__rh_shared_perform_held)
@@ -1191,6 +1308,7 @@ module ActiveJob
             at = HELD_AT[i]
             work = HELD[i]
             entry = __rh_cruby_job_entry(name, at, work)
+            ActiveJob::HELD_SERIALIZED.delete(work.object_id) if defined?(ActiveJob::HELD_SERIALIZED)
             HELD.delete_at(i)
             HELD_NAMES.delete_at(i)
             HELD_AT.delete_at(i)
@@ -1298,37 +1416,373 @@ if defined?(RequestDispatch)
       ".webp" => "image/webp",
       ".ico"  => "image/x-icon",
       ".txt"  => "text/plain; charset=utf-8",
-      ".xml"  => "application/xml; charset=utf-8"
+      ".xml"  => "application/xml; charset=utf-8",
+      ".ttf"  => "font/ttf",
+      ".otf"  => "font/otf",
+      ".woff" => "font/woff",
+      ".woff2" => "font/woff2",
+      ".eot"  => "application/vnd.ms-fontobject"
     }.freeze
 
-    def dispatch_request(method, path, *rest, **kwargs)
-      if (method == "GET" || method == "HEAD") && defined?(ActionController::PublicFiles)
-        match_path = path.to_s.partition("?").first
-        file = ActionController::PublicFiles.lookup(match_path)
-        unless file.empty?
-          full_path = File.join(defined?(Rails) ? Rails.root.to_s : Dir.pwd, "public", file)
-          if File.file?(full_path)
-            ext = File.extname(full_path).downcase
-            ct = PUBLIC_MIME_TYPES.fetch(ext, "application/octet-stream")
-            body = method == "HEAD" ? "" : File.binread(full_path)
-            body = body.force_encoding(Encoding::UTF_8) if ct.include?("charset=utf-8") && body.dup.force_encoding(Encoding::UTF_8).valid_encoding?
-            resp_headers = { "content-type" => ct }
-            @__response = ActionResponse.new(
-              status: 200,
-              body: body,
-              location: nil,
-              flash: ActionDispatch::Flash.new,
-              cookies: ActionController::CookieJar.new({}),
-              content_type: ct,
-              headers: resp_headers,
-            )
-            @response = @__response
-            @html_document = nil
-            return @__response
+    def _rh_dispatch_rack_endpoint(matched, env, method, params, as, headers)
+      return false unless RouteTable.respond_to?(:rack_endpoint)
+      rk_env = env.dup
+      cookie_jar = respond_to?(:cookies) ? cookies : nil
+      if rk_env["HTTP_COOKIE"].to_s.empty? && cookie_jar && !cookie_jar.to_h.empty?
+        rk_env["HTTP_COOKIE"] = cookie_jar.to_h.map { |k, v| "#{k}=#{CgiIo.url_encode(v.to_s)}" }.join("; ")
+      end
+      if method == "GET" || method == "HEAD"
+        if params.is_a?(Hash) && !params.empty?
+          extra_q = ActionView::ViewHelpers.to_query(stringify_keys(params))
+          unless extra_q.empty?
+            cur_q = rk_env["QUERY_STRING"].to_s
+            rk_env["QUERY_STRING"] = cur_q.empty? ? extra_q : "#{cur_q}&#{extra_q}"
+          end
+        end
+        rk_env["rack.input"] ||= StringIO.new("")
+        rk_env["CONTENT_LENGTH"] ||= "0"
+      else
+        raw_body = if params.is_a?(String)
+          params
+        elsif params.is_a?(Hash) && !params.empty?
+          if as == :json || json_body?(headers)
+            rk_env["CONTENT_TYPE"] ||= "application/json"
+            JSON.generate(stringify_keys(params))
+          else
+            rk_env["CONTENT_TYPE"] ||= "application/x-www-form-urlencoded"
+            ActionView::ViewHelpers.to_query(stringify_keys(params))
+          end
+        else
+          ""
+        end
+        rk_env["rack.input"] = StringIO.new(raw_body)
+        rk_env["CONTENT_LENGTH"] = raw_body.bytesize.to_s
+      end
+      rk_status, rk_headers, rk_body = RouteTable.rack_endpoint(matched.action, rk_env)
+      rk_text = +""
+      rk_body.each { |chunk| rk_text << chunk.to_s } if rk_body.respond_to?(:each)
+      rk_body.close if rk_body.respond_to?(:close)
+      rk_hdrs = {}
+      set_cookies = []
+      (rk_headers || {}).each do |k, v|
+        down = k.to_s.downcase
+        if down == "set-cookie"
+          if v.is_a?(Array)
+            set_cookies.concat(v)
+          else
+            set_cookies.concat(v.to_s.split("\n"))
+          end
+          rk_hdrs["set-cookie"] = v.is_a?(Array) ? v.join("\n") : v.to_s
+        else
+          rk_hdrs[k.to_s] = v
+        end
+      end
+      resp_cookie_writes = {}
+      set_cookies.each do |line|
+        pair = line.to_s.split(";", 2).first.to_s
+        eq = pair.index("=")
+        next if eq.nil?
+        cname = pair[0, eq].strip
+        cval = pair[(eq + 1)..].to_s.strip
+        next if cname.empty?
+        if line.to_s.downcase.include?("max-age=0") || cval.empty?
+          cookie_jar.delete(cname) if cookie_jar
+          resp_cookie_writes.delete(cname)
+        else
+          decoded = CgiIo.url_decode(cval)
+          cookie_jar[cname] = decoded if cookie_jar
+          resp_cookie_writes[cname] = decoded
+        end
+      end
+      jar_snapshot = cookie_jar ? cookie_jar.to_h : resp_cookie_writes
+      @__response = ActionResponse.new(
+        status: rk_status.to_i,
+        body: rk_text,
+        location: rk_hdrs["Location"] || rk_hdrs["location"],
+        flash: ActionDispatch::Flash.new,
+        cookies: ActionController::CookieJar.new(jar_snapshot),
+        content_type: (rk_hdrs["Content-Type"] || rk_hdrs["content-type"] || "text/html").to_s,
+        headers: rk_hdrs,
+      )
+      @response = @__response
+      true
+    end
+
+    def _rh_show_all_exceptions?
+      return false unless defined?(Rails) && Rails.respond_to?(:application) && Rails.application.respond_to?(:env_config)
+      cfg = Rails.application.env_config
+      cfg.is_a?(Hash) && cfg["action_dispatch.show_exceptions"] == :all && !cfg["action_dispatch.show_detailed_exceptions"]
+    end
+
+    def _rh_exceptions_app
+      return nil unless defined?(Rails) && Rails.respond_to?(:application)
+      app = Rails.application
+      if app.respond_to?(:exceptions_app)
+        ea = app.exceptions_app
+        return ea if ea
+      end
+      if app.respond_to?(:config) && app.config.respond_to?(:exceptions_app)
+        return app.config.exceptions_app
+      end
+      nil
+    end
+
+    def _rh_dispatch_custom_rack_app(rack_app, method, path, params, headers, as, raw_env)
+      path = integration_request_path(path)
+      match_path, _, query = path.partition("#")[0].partition("?")
+      match_path = "/" if match_path.empty?
+      env = {
+        "REQUEST_METHOD" => method.to_s.upcase,
+        "SCRIPT_NAME" => "",
+        "PATH_INFO" => match_path,
+        "QUERY_STRING" => query.to_s,
+        "HTTP_HOST" => (respond_to?(:host) ? host : "www.example.com"),
+        "REMOTE_ADDR" => "127.0.0.1",
+        "HTTP_USER_AGENT" => "Roundhouse Test",
+        "rack.url_scheme" => (respond_to?(:https?) && https? ? "https" : "http"),
+      }
+      env["HTTPS"] = "on" if respond_to?(:https?) && https?
+      cookie_jar = cookies
+      if cookie_jar && !cookie_jar.to_h.empty?
+        env["HTTP_COOKIE"] = cookie_jar.to_h.map { |k, v| "#{k}=#{CgiIo.url_encode(v.to_s)}" }.join("; ")
+      end
+      if headers.is_a?(Hash)
+        headers.each do |k, v|
+          ek = env_key(k.to_s)
+          env[ek] = v.to_s
+        end
+      end
+      if raw_env.is_a?(Hash)
+        raw_env.each { |k, v| env[k.to_s] = v }
+      end
+      body_str = +""
+      if as == :json && !params.nil?
+        env["CONTENT_TYPE"] ||= "application/json"
+        body_str = params.is_a?(String) ? params : JSON.generate(params)
+      elsif params.is_a?(String)
+        body_str = params
+      elsif params.is_a?(Hash) && !params.empty?
+        if env["REQUEST_METHOD"] == "GET" || env["REQUEST_METHOD"] == "HEAD"
+          extra_q = ActiveSupport.to_query(params)
+          env["QUERY_STRING"] = env["QUERY_STRING"].empty? ? extra_q : "#{env["QUERY_STRING"]}&&#{extra_q}".gsub("&&", "&") unless extra_q.empty?
+        else
+          # Preserve UploadedFile / nested Ruby objects alongside form data via
+          # `roundhouse.test_params`, stringify-keyed like Rack multipart parse.
+          stringify = lambda do |val|
+            if val.is_a?(Hash)
+              val.each_with_object({}) { |(hk, hv), acc| acc[hk.to_s] = stringify.call(hv) }
+            elsif val.is_a?(Array)
+              val.map { |item| stringify.call(item) }
+            elsif defined?(ActionDispatch::Http::UploadedFile) && val.is_a?(ActionDispatch::Http::UploadedFile)
+              val
+            elsif defined?(Rack::Test::UploadedFile) && val.is_a?(Rack::Test::UploadedFile)
+              val
+            elsif val.nil? || val == true || val == false
+              val
+            else
+              val.to_s
+            end
+          end
+          env["roundhouse.test_params"] = stringify.call(params)
+        end
+      end
+      env["CONTENT_LENGTH"] = body_str.bytesize.to_s unless body_str.empty?
+      env["rack.input"] = StringIO.new(body_str)
+
+      st, resp_headers, chunks = rack_app.call(env)
+      body = +""
+      chunks.each { |c| body << c.to_s } if chunks.respond_to?(:each)
+      chunks.close if chunks.respond_to?(:close)
+      hdrs = {}
+      set_cookies = []
+      (resp_headers || {}).each do |k, v|
+        down = k.to_s.downcase
+        if down == "set-cookie"
+          if v.is_a?(Array)
+            set_cookies.concat(v)
+          else
+            set_cookies.concat(v.to_s.split("\n"))
+          end
+          hdrs["set-cookie"] = v.is_a?(Array) ? v.join("\n") : v.to_s
+        else
+          hdrs[k.to_s] = v
+        end
+      end
+      set_cookies.each do |line|
+        pair = line.to_s.split(";", 2).first.to_s
+        eq = pair.index("=")
+        next if eq.nil?
+        cname = pair[0, eq].strip
+        cval = pair[(eq + 1)..].to_s.strip
+        next if cname.empty?
+        if line.to_s.downcase.include?("max-age=0") || cval.empty?
+          cookie_jar.delete(cname)
+        else
+          cookie_jar[cname] = CgiIo.url_decode(cval)
+        end
+      end
+      ct = (hdrs["Content-Type"] || hdrs["content-type"] || "text/html; charset=utf-8").to_s
+      loc = hdrs["Location"] || hdrs["location"]
+      @__request = env["roundhouse.request"] if env["roundhouse.request"]
+      @__response = ActionResponse.new(
+        status: st.to_i,
+        body: body,
+        location: loc,
+        flash: ActionDispatch::Flash.new,
+        cookies: ActionController::CookieJar.new(cookie_jar.to_h),
+        content_type: ct,
+        headers: hdrs,
+      )
+      @response = @__response
+      @html_document = nil
+      @__response
+    end
+
+    def _rh_dispatch_exceptions_app(status, exc, method, headers, raw_env)
+      exc_app = _rh_exceptions_app
+      return nil unless exc_app && exc_app.respond_to?(:call)
+      exc_env = {
+        "REQUEST_METHOD" => method.to_s,
+        "PATH_INFO" => "/#{status}",
+        "QUERY_STRING" => "",
+        "HTTP_HOST" => (respond_to?(:host) ? host : "www.example.com"),
+        "REMOTE_ADDR" => "127.0.0.1",
+        "action_dispatch.exception" => exc,
+        "action_dispatch.original_path" => "",
+      }
+      if headers.is_a?(Hash)
+        headers.each { |k, v| exc_env[env_key(k.to_s)] = v.to_s }
+      end
+      if raw_env.is_a?(Hash)
+        raw_env.each { |k, v| exc_env[k.to_s] = v }
+      end
+      exc_env["PATH_INFO"] = "/#{status}"
+      exc_env["action_dispatch.exception"] = exc
+      st, resp_headers, chunks = exc_app.call(exc_env)
+      body = +""
+      chunks.each { |c| body << c.to_s } if chunks.respond_to?(:each)
+      hdrs = {}
+      resp_headers.each { |k, v| hdrs[k.to_s] = v } if resp_headers.is_a?(Hash)
+      ct = (hdrs["Content-Type"] || hdrs["content-type"] || "text/html; charset=utf-8").to_s
+      @__response = ActionResponse.new(
+        status: st.to_i,
+        body: body,
+        location: hdrs["Location"] || hdrs["location"],
+        flash: ActionDispatch::Flash.new,
+        cookies: ActionController::CookieJar.new({}),
+        content_type: ct,
+        headers: hdrs,
+      )
+      @response = @__response
+      @html_document = nil
+      @__response
+    end
+
+    def _rh_expand_bracket_params(params)
+      return params unless params.is_a?(Hash) && params.keys.any? { |k| k.is_a?(String) && k.include?("[") }
+      out = {}
+      merge_val = lambda do |target, keys, val|
+        k = keys.first
+        if keys.length == 1
+          if k == ""
+            arr = target.is_a?(Array) ? target : []
+            if val.is_a?(Array)
+              arr.concat(val)
+            else
+              arr << val
+            end
+            arr
+          elsif target[k].is_a?(Hash) && val.is_a?(Hash)
+            target[k].merge(val)
+          else
+            target[k] = val
+            target
+          end
+        else
+          nxt = keys[1]
+          if nxt == ""
+            target[k] = [] unless target[k].is_a?(Array)
+            if keys.length == 2
+              if val.is_a?(Array)
+                target[k].concat(val)
+              else
+                target[k] << val
+              end
+            else
+              h = {}
+              merge_val.call(h, keys[2..], val)
+              target[k] << h
+            end
+          else
+            target[k] = {} unless target[k].is_a?(Hash)
+            merge_val.call(target[k], keys[1..], val)
+          end
+          target
+        end
+      end
+      params.each do |raw_k, raw_v|
+        ks = raw_k.to_s
+        if ks.include?("[")
+          head, rest_s = ks.split("[", 2)
+          parts = [head]
+          rest_s.scan(/([^\]]*)\]\[?/) { |m| parts << m[0] }
+          merge_val.call(out, parts, raw_v)
+        else
+          val = raw_v.is_a?(Hash) ? raw_v.transform_keys(&:to_s) : raw_v
+          if out[ks].is_a?(Hash) && val.is_a?(Hash)
+            out[ks] = out[ks].merge(val)
+          else
+            out[ks] = val
           end
         end
       end
-      if %w[POST PATCH PUT DELETE].include?(method) && rest[0].is_a?(Hash) && !rest[0].empty? && rest[2] != :json
+      out
+    end
+
+    def dispatch_request(method, path, *rest, **kwargs)
+      if rest[0].is_a?(Hash) && rest[0].keys.any? { |k| k.is_a?(String) && k.include?("[") }
+        rest = rest.dup
+        rest[0] = _rh_expand_bracket_params(rest[0])
+      end
+      if method == "GET" || method == "HEAD"
+        root_dir = defined?(Rails) ? Rails.root.to_s : Dir.pwd
+        match_path = path.to_s.partition("?").first.sub(/\Ahttps?:\/\/[^\/]+/i, "")
+        full_path = nil
+        if match_path.start_with?("/assets/") || match_path == "/icon.png" || match_path == "/icon.svg"
+          static_root = File.expand_path("static", root_dir)
+          candidate = File.expand_path(match_path.sub(/\A\//, ""), static_root)
+          if candidate.start_with?("#{static_root}/") && File.file?(candidate)
+            full_path = candidate
+          end
+        end
+        if full_path.nil? && defined?(ActionController::PublicFiles)
+          file = ActionController::PublicFiles.lookup(match_path)
+          unless file.empty?
+            candidate = File.join(root_dir, "public", file)
+            full_path = candidate if File.file?(candidate)
+          end
+        end
+        if full_path
+          ext = File.extname(full_path).downcase
+          ct = PUBLIC_MIME_TYPES.fetch(ext, "application/octet-stream")
+          body = method == "HEAD" ? "" : File.binread(full_path)
+          body = body.force_encoding(Encoding::UTF_8) if ct.include?("charset=utf-8") && body.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+          resp_headers = { "content-type" => ct }
+          @__response = ActionResponse.new(
+            status: 200,
+            body: body,
+            location: nil,
+            flash: ActionDispatch::Flash.new,
+            cookies: ActionController::CookieJar.new({}),
+            content_type: ct,
+            headers: resp_headers,
+          )
+          @response = @__response
+          @html_document = nil
+          return @__response
+        end
+      end
+      if %w[POST PATCH PUT DELETE].include?(method) && rest[0].is_a?(Hash) && rest[2] != :json
         headers = rest[1].is_a?(Hash) ? rest[1] : {}
         raw_env = rest[3].is_a?(Hash) ? rest[3] : {}
         has_ct = headers.keys.any? { |k| k.to_s.downcase.tr("_", "-") == "content-type" } ||
@@ -1340,14 +1794,51 @@ if defined?(RequestDispatch)
           rest[3] = raw_env.merge("CONTENT_TYPE" => "application/x-www-form-urlencoded")
         end
       end
-      super
+      headers_arg = rest[1].is_a?(Hash) ? rest[1] : {}
+      raw_env_arg = rest[3].is_a?(Hash) ? rest[3] : {}
+      if respond_to?(:app, true) && defined?(ActionDispatch::IntegrationTest)
+        custom_app = send(:app)
+        if custom_app && !custom_app.equal?(Rails.application) && custom_app.respond_to?(:call)
+          return _rh_dispatch_custom_rack_app(custom_app, method, path, rest[0], headers_arg, rest[2], raw_env_arg)
+        end
+      end
+      begin
+        res = super
+      rescue StandardError => e
+        if _rh_show_all_exceptions? && _rh_exceptions_app
+          status = if e.message.to_s.start_with?("No route matches ")
+            404
+          elsif defined?(ActionDispatch::ExceptionWrapper)
+            ActionDispatch::ExceptionWrapper.status_code_for_exception(e.class.name)
+          else
+            500
+          end
+          return _rh_dispatch_exceptions_app(status, e, method, headers_arg, raw_env_arg)
+        end
+        raise
+      end
+      if _rh_show_all_exceptions? && _rh_exceptions_app && @__response
+        b = @__response.body.to_s
+        if (@__response.status == 404 && (b == "<h1>404 Not Found</h1>" || b == %({"status":404,"error":"Not Found"}))) ||
+           (@__response.status == 400 && b == "<h1>400 Bad Request</h1>") ||
+           (@__response.status == 409 && b == "<h1>409 Conflict</h1>") ||
+           (@__response.status == 422 && b == "<h1>422 Unprocessable Content</h1>")
+          return _rh_dispatch_exceptions_app(@__response.status, nil, method, headers_arg, raw_env_arg)
+        end
+      end
+      res
     end
 
     def run_controller(controller, *rest)
       session_before = if defined?(ActionDispatch::CookieStore) && @__session
         ActionDispatch::CookieStore.payload(@__session)
       end
+      flash_before = @__flash
       res = super
+      session_skipped = controller.request && controller.request.respond_to?(:session_options) && controller.request.session_options[:skip] == true
+      if session_skipped
+        @__flash = flash_before
+      end
       extra = @__response && @__response.instance_variable_get(:@extra_headers)
       if extra.is_a?(Hash) && !extra.keys.any? { |k| k.to_s.downcase == "set-cookie" }
         lines = []
@@ -1359,7 +1850,7 @@ if defined?(RequestDispatch)
             lines << "#{k}=#{v}; path=/"
           end
         end
-        if defined?(ActionDispatch::CookieStore) && controller.session
+        if !session_skipped && defined?(ActionDispatch::CookieStore) && controller.session
           session_key = Rails.application.session_cookie_key
           if !pending.key?(session_key)
             has_flash = controller.flash && !controller.flash.to_persisted.empty?
@@ -1407,6 +1898,7 @@ if defined?(ActionView::TestCase)
 
       def setup
         __rh_shared_view_setup
+        ActionView::ViewHelpers.reset_slots! if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:reset_slots!)
         test_case = self
         ctrl = ActionController::Current.controller
         if ctrl && !ctrl.respond_to?(:__rh_view_test_case_delegated)
@@ -1466,16 +1958,13 @@ class RoundhouseBadJsonParams
 end
 
 if defined?(Params)
-  class << Params
-    unless method_defined?(:__rh_shared_wrap_for_bad_json)
-      alias_method :__rh_shared_wrap_for_bad_json, :wrap
-
-      def wrap(params, request, key, use_include, include, exclude)
-        return params if params.is_a?(RoundhouseBadJsonParams)
-        __rh_shared_wrap_for_bad_json(params, request, key, use_include, include, exclude)
-      end
+  module RoundhouseBadJsonParamsWrap
+    def wrap(params, request, key, use_include, include, exclude)
+      return params if params.is_a?(RoundhouseBadJsonParams)
+      super
     end
   end
+  Params.singleton_class.prepend(RoundhouseBadJsonParamsWrap)
 end
 
 if defined?(RequestDispatch)
@@ -1521,10 +2010,53 @@ end
 # stub is active.
 module RoundhouseTestStubWhere
   STUBBED_WHERE = {}.compare_by_identity
+  STUBBED_RELATION_METHODS = {}.compare_by_identity
+  STUBBED_ASSOC_METHODS = {}
+  RELATION_STUB_NAMES = %i[where find_by find_by! find_or_initialize_by find_or_create_by find_or_create_by!].freeze
+  KW_HASH_STUB_NAMES = %i[where find_by find_by! create create! find_or_initialize_by find_or_create_by find_or_create_by!].freeze
 
   def stub(name, val_or_callable, *block_args, **block_kwargs, &block)
     sym = name.to_sym
-    if %i[where find_by find_by!].include?(sym) && is_a?(Class) && defined?(ActiveRecord::Base) && self < ActiveRecord::Base
+    if sym == :set && is_a?(Class) && defined?(ActiveJob::Base) && self < ActiveJob::Base && respond_to?(:perform_later_with)
+      job_klass = self
+      proxy_plw = lambda do |at, queue, *a, **kw|
+        opts = {}
+        opts[:wait_until] = Time.at(at) if at && at.to_f > 0.0
+        opts[:queue] = queue if queue && !queue.to_s.empty?
+        configured = job_klass.set(**opts)
+        kw.empty? ? configured.perform_later(*a) : configured.perform_later(*a, **kw)
+      end
+      return super(name, val_or_callable, *block_args, **block_kwargs) do |*b_args|
+        job_klass.stub(:perform_later_with, proxy_plw) { block.call(*b_args) }
+      end
+    end
+    assoc_owner = nil
+    assoc_name = nil
+    if defined?(ActiveRecord::Relation) && is_a?(ActiveRecord::Relation)
+      assoc_owner = instance_variable_get(:@__assoc_owner) if instance_variable_defined?(:@__assoc_owner)
+      assoc_name = instance_variable_get(:@__assoc_name) if instance_variable_defined?(:@__assoc_name)
+    elsif defined?(ActiveRecord::Associations::UnloadedCollectionProxy) && is_a?(ActiveRecord::Associations::UnloadedCollectionProxy)
+      assoc_owner = _assoc_owner
+      assoc_name = _assoc_name
+    end
+    if assoc_owner && assoc_name
+      key = [assoc_owner.object_id, assoc_name.to_sym]
+      map = (STUBBED_ASSOC_METHODS[key] ||= {})
+      had_prev = map.key?(sym)
+      prev_val = map[sym]
+      map[sym] = val_or_callable
+      begin
+        return super(name, val_or_callable, *block_args, **block_kwargs, &block)
+      ensure
+        if had_prev
+          map[sym] = prev_val
+        else
+          map.delete(sym)
+          STUBBED_ASSOC_METHODS.delete(key) if map.empty?
+        end
+      end
+    end
+    if KW_HASH_STUB_NAMES.include?(sym) && is_a?(Class) && defined?(ActiveRecord::Base) && self < ActiveRecord::Base
       if val_or_callable.respond_to?(:call) && val_or_callable.respond_to?(:parameters)
         params = val_or_callable.parameters
         has_kw = params.any? { |kind, _| kind == :keyrest || kind == :key || kind == :keyreq }
@@ -1543,27 +2075,36 @@ module RoundhouseTestStubWhere
         end
       end
     end
-    if sym == :where && is_a?(Class) && defined?(ActiveRecord::Base) && self < ActiveRecord::Base
+    if RELATION_STUB_NAMES.include?(sym) && is_a?(Class) && defined?(ActiveRecord::Base) && self < ActiveRecord::Base
       if val_or_callable.respond_to?(:call)
         target_model = self
         inner_callable = val_or_callable
         val_or_callable = lambda do |*a, **kw, &b|
-          active = (Thread.current[:__rh_in_where_stub] ||= {}.compare_by_identity)
-          prev_in = active[target_model]
-          active[target_model] = true
+          active = (Thread.current[:__rh_in_rel_stub] ||= {})
+          key = [target_model.object_id, sym]
+          prev_in = active[key]
+          active[key] = true
           begin
             kw.empty? ? inner_callable.call(*a, &b) : inner_callable.call(*a, **kw, &b)
           ensure
-            prev_in ? (active[target_model] = prev_in) : active.delete(target_model)
+            prev_in ? (active[key] = prev_in) : active.delete(key)
           end
         end
       end
-      prev = STUBBED_WHERE[self]
-      STUBBED_WHERE[self] = true
+      map = (STUBBED_RELATION_METHODS[self] ||= {})
+      prev = map[sym]
+      map[sym] = true
+      STUBBED_WHERE[self] = true if sym == :where
       begin
         super(name, val_or_callable, *block_args, **block_kwargs, &block)
       ensure
-        prev ? (STUBBED_WHERE[self] = prev) : STUBBED_WHERE.delete(self)
+        if prev
+          map[sym] = prev
+        else
+          map.delete(sym)
+          STUBBED_RELATION_METHODS.delete(self) if map.empty?
+          STUBBED_WHERE.delete(self) if sym == :where
+        end
       end
     else
       super(name, val_or_callable, *block_args, **block_kwargs, &block)
@@ -1572,22 +2113,150 @@ module RoundhouseTestStubWhere
 end
 Object.prepend(RoundhouseTestStubWhere) if Object.method_defined?(:stub)
 
+# Forward compiler-lowered `ActiveSupport.date_current(...)` back through
+# `Date.current` while a test actively stubs `Date.stub(:current, ...)`.
+if defined?(Date) && defined?(ActiveSupport) && ActiveSupport.respond_to?(:date_current)
+  module RoundhouseDateCurrentStubHook
+    def stub(name, *rest, **kw, &block)
+      if name.to_sym == :current
+        prev = Thread.current[:__rh_date_current_stubbed]
+        Thread.current[:__rh_date_current_stubbed] = true
+        begin
+          super
+        ensure
+          Thread.current[:__rh_date_current_stubbed] = prev
+        end
+      else
+        super
+      end
+    end
+  end
+  Date.singleton_class.prepend(RoundhouseDateCurrentStubHook) if Date.respond_to?(:stub)
+
+  module RoundhouseActiveSupportDateCurrentStub
+    def date_current(*args)
+      if Thread.current[:__rh_date_current_stubbed] && !Thread.current[:__rh_in_date_current_stub]
+        Thread.current[:__rh_in_date_current_stub] = true
+        begin
+          return Date.current
+        ensure
+          Thread.current[:__rh_in_date_current_stub] = false
+        end
+      end
+      super
+    end
+  end
+  ActiveSupport.singleton_class.prepend(RoundhouseActiveSupportDateCurrentStub)
+end
+
 if defined?(ActiveRecord::Relation)
   module RoundhouseRelationStubWhere
+    def _rh_unscoped_stub_active?(sym)
+      return false if RoundhouseTestStubWhere::STUBBED_RELATION_METHODS.empty?
+      map = RoundhouseTestStubWhere::STUBBED_RELATION_METHODS[@model]
+      return false unless map && map[sym]
+      active = Thread.current[:__rh_in_rel_stub]
+      return false if active && active[[@model.object_id, sym]]
+      @wheres.empty? && @joins.empty? && @orders.empty? &&
+        @limit.nil? && @offset.nil? && @select_sql.nil? && @groups.empty? &&
+        @havings.empty? && @from.nil? && !@distinct && !@null
+    end
+
+    def _rh_assoc_stub_for(sym)
+      return nil if RoundhouseTestStubWhere::STUBBED_ASSOC_METHODS.empty?
+      owner = instance_variable_defined?(:@__assoc_owner) ? instance_variable_get(:@__assoc_owner) : nil
+      aname = instance_variable_defined?(:@__assoc_name) ? instance_variable_get(:@__assoc_name) : nil
+      return nil unless owner && aname
+      key = [owner.object_id, aname.to_sym]
+      map = RoundhouseTestStubWhere::STUBBED_ASSOC_METHODS[key]
+      return nil unless map && map.key?(sym)
+      active = Thread.current[:__rh_in_assoc_stub]
+      return nil if active && active[[key, sym]]
+      [key, map[sym]]
+    end
+
+    def _rh_invoke_assoc_stub(hit, sym, args, kwargs, blk)
+      key, target = hit
+      active = (Thread.current[:__rh_in_assoc_stub] ||= {})
+      active[[key, sym]] = true
+      begin
+        if target.respond_to?(:call)
+          kwargs.empty? ? target.call(*args, &blk) : target.call(*args, **kwargs, &blk)
+        else
+          target
+        end
+      ensure
+        active.delete([key, sym])
+      end
+    end
+
     def where(condition = nil, *args, **kwargs)
-      active = Thread.current[:__rh_in_where_stub]
-      if !(active && active[@model]) &&
-         !RoundhouseTestStubWhere::STUBBED_WHERE.empty? &&
-         RoundhouseTestStubWhere::STUBBED_WHERE[@model] &&
-         @wheres.empty? && @joins.empty? && @orders.empty? &&
-         @limit.nil? && @offset.nil? && @select_sql.nil? && @groups.empty? &&
-         @havings.empty? && @from.nil? && !@distinct && !@null
+      if (hit = _rh_assoc_stub_for(:where))
+        call_args = condition.nil? && args.empty? ? [] : [condition, *args]
+        return _rh_invoke_assoc_stub(hit, :where, call_args, kwargs, nil)
+      end
+      if _rh_unscoped_stub_active?(:where)
         return kwargs.empty? ? @model.where(condition, *args) : (condition.nil? ? @model.where(**kwargs) : @model.where(condition, *args, **kwargs))
       end
       kwargs.empty? ? super(condition, *args) : (condition.nil? ? super(kwargs) : super(condition, *args, kwargs))
     end
+
+    %i[create create! build new delete_all destroy_all count exists? first last to_a].each do |meth|
+      define_method(meth) do |*args, **kwargs, &blk|
+        if (hit = _rh_assoc_stub_for(meth))
+          return _rh_invoke_assoc_stub(hit, meth, args, kwargs, blk)
+        end
+        kwargs.empty? ? super(*args, &blk) : super(*args, **kwargs, &blk)
+      end
+    end
+
+    %i[find_by find_by! find_or_initialize_by find_or_create_by find_or_create_by!].each do |meth|
+      define_method(meth) do |*args, **kwargs, &blk|
+        if (hit = _rh_assoc_stub_for(meth))
+          return _rh_invoke_assoc_stub(hit, meth, args, kwargs, blk)
+        end
+        if _rh_unscoped_stub_active?(meth)
+          call_args = args
+          if kwargs.empty? && args.length == 2 && args[0].is_a?(Hash) && args[1].is_a?(Hash)
+            call_args = [args[0]]
+          end
+          return kwargs.empty? ? @model.public_send(meth, *call_args, &blk) : @model.public_send(meth, *call_args, **kwargs, &blk)
+        end
+        kwargs.empty? ? super(*args, &blk) : super(*args, **kwargs, &blk)
+      end
+    end
   end
   ActiveRecord::Relation.prepend(RoundhouseRelationStubWhere)
+end
+
+if defined?(ActiveRecord::Associations::UnloadedCollectionProxy)
+  module RoundhouseUnloadedProxyStub
+    %i[create create! build new where find_by find_by! delete_all destroy_all count exists? first last to_a].each do |meth|
+      define_method(meth) do |*args, **kwargs, &blk|
+        unless RoundhouseTestStubWhere::STUBBED_ASSOC_METHODS.empty?
+          owner = _assoc_owner
+          aname = _assoc_name
+          if owner && aname
+            key = [owner.object_id, aname.to_sym]
+            map = RoundhouseTestStubWhere::STUBBED_ASSOC_METHODS[key]
+            active = Thread.current[:__rh_in_assoc_stub]
+            if map && map.key?(meth) && !(active && active[[key, meth]])
+              target = map[meth]
+              active = (Thread.current[:__rh_in_assoc_stub] ||= {})
+              active[[key, meth]] = true
+              begin
+                return target.respond_to?(:call) ? (kwargs.empty? ? target.call(*args, &blk) : target.call(*args, **kwargs, &blk)) : target
+              ensure
+                active.delete([key, meth])
+              end
+            end
+          end
+        end
+        kwargs.empty? ? super(*args, &blk) : super(*args, **kwargs, &blk)
+      end
+    end
+  end
+  ActiveRecord::Associations::UnloadedCollectionProxy.prepend(RoundhouseUnloadedProxyStub)
 end
 
 # Rails 8.1 `ActiveSupport::Testing::ErrorReporterAssertions`: capture and
@@ -1647,4 +2316,100 @@ module ActiveSupport
   end
 end
 
+if defined?(ActionDispatch::IntegrationTest)
+  class ActionDispatch::IntegrationTest
+    class << self
+      def app
+        return @app if defined?(@app) && !@app.nil?
+        if superclass.respond_to?(:app)
+          inherited = superclass.app
+          return inherited unless inherited.nil?
+        end
+        Rails.application
+      end
+
+      def app=(value)
+        @app = value
+      end
+    end
+
+    def app
+      self.class.app
+    end
+  end
+end
+
 TestBase.include(ActiveSupport::Testing::ErrorReporterAssertions) if defined?(TestBase)
+
+# Rails 8.1's `ActionDispatch::Response#headers` returns a Rack 3 `Rack::Headers`
+# (case-insensitive key lookup with lowercase stored keys), so tests reading
+# `response.headers["Allow"]`, `response.headers["WWW-Authenticate"]`, or
+# `response.headers["content-type"]` all resolve uniformly.
+if defined?(ActionResponse)
+  class ActionResponse
+    class CaseInsensitiveHeaders < Hash
+      def [](key)
+        super(key.to_s.downcase)
+      end
+
+      def []=(key, value)
+        super(key.to_s.downcase, value)
+      end
+
+      def key?(key)
+        super(key.to_s.downcase)
+      end
+      alias_method :include?, :key?
+      alias_method :has_key?, :key?
+
+      def fetch(key, *args, &block)
+        super(key.to_s.downcase, *args, &block)
+      end
+
+      def delete(key, &block)
+        super(key.to_s.downcase, &block)
+      end
+    end
+
+    def headers
+      out = defined?(Rack::Headers) ? Rack::Headers.new : CaseInsensitiveHeaders.new
+      out["content-type"] = @content_type
+      @extra_headers.each { |k, v| out[k.to_s.downcase] = v unless k.to_s.downcase == "content-type" }
+      out["location"] = @location unless @location.nil?
+      out
+    end
+  end
+end
+
+# Seed `schema_migrations` in the freshly-loaded test database with every
+# migration version present under `db/migrate/` up to the version declared
+# in `db/schema.rb` (`ActiveRecord::Schema[...].define(version: ...)`),
+# matching Rails' `db:schema:load` (`assume_migrated_upto_version`) so
+# `migration_context.run(:down, v)` and `schema_migration.versions` reflect
+# the loaded schema immediately while leaving newer pending migrations unrun.
+if defined?(ActiveRecord::SchemaMigration) && defined?(Rails) && Rails.respond_to?(:root)
+  begin
+    migrate_dir = File.join(Rails.root.to_s, "db", "migrate")
+    schema_file = File.join(Rails.root.to_s, "db", "schema.rb")
+    schema_version = if File.file?(schema_file)
+      src = File.read(schema_file)
+      if (sm_match = src.match(/ActiveRecord::Schema(?:\[[^\]]+\])?\.define\([^)]*version:\s*([\d_]+)/))
+        sm_match[1].delete("_").to_i
+      end
+    end
+    if schema_version && File.directory?(migrate_dir) && defined?(ActiveRecord::Base) && !ActiveRecord::Base.connection.table_exists?("schema_migrations")
+      versions = Dir.children(migrate_dir).sort.filter_map do |entry|
+        if (m = ActiveRecord::MigrationContext::FILENAME_PATTERN.match(entry)) && m[1].to_i <= schema_version
+          m[1]
+        end
+      end
+      unless versions.empty?
+        sm = ActiveRecord::SchemaMigration.new
+        sm.create_table
+        versions.each { |ver| sm.create_version(ver) }
+      end
+    end
+  rescue StandardError
+    nil
+  end
+end

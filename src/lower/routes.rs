@@ -127,6 +127,10 @@ pub struct FlatRoute {
     pub mount_root: bool,
     /// The request constraints of every enclosing `RouteSpec::Guarded`, outermost first; the route matches only when all hold.
     pub guards: Vec<crate::expr::Expr>,
+    /// Raw Ruby source of an inline Rack lambda endpoint (`to: ->(env) { ... }`),
+    /// populated when the route is a lambda endpoint so CRuby/JRuby can execute
+    /// it while strict targets keep treating the route as refused.
+    pub rack_endpoint_source: Option<String>,
     pub span: crate::span::Span,
     pub undrawable: Option<String>,
 }
@@ -508,12 +512,35 @@ pub fn flatten_routes(app: &App) -> Vec<FlatRoute> {
 /// `flatten_routes` for a router that asks request constraints (the Ruby family): a route refused only
 /// for constraints `route_guards` can write stays, with the `guard_<n>` indices of each, outermost first.
 pub fn flatten_routes_asking_guards(app: &App) -> Vec<(FlatRoute, Vec<usize>)> {
+    flatten_routes_asking_guards_with(app, false)
+}
+
+/// Like [`flatten_routes_asking_guards`], optionally retaining inline Rack
+/// lambda endpoints (on CRuby/JRuby) so they dispatch in declaration order
+/// through `RouteTable.rack_endpoint`.
+pub fn flatten_routes_asking_guards_with(
+    app: &App,
+    include_rack_endpoints: bool,
+) -> Vec<(FlatRoute, Vec<usize>)> {
+    let mut rack_sources: Vec<String> = Vec::new();
     flatten_route_entries(&app.routes.entries)
         .into_iter()
-        .filter_map(|r| {
+        .filter_map(|mut r| {
             let refused_for_guards = r.refused.as_ref().is_some_and(|(param, _)| param == GUARD_REFUSAL);
-            if r.refused.is_some() && !refused_for_guards {
+            let refused_for_rack_lambda = include_rack_endpoints
+                && r.refused.as_ref().is_some_and(|(param, _)| param == ENDPOINT_REFUSAL)
+                && r.rack_endpoint_source.is_some();
+            if r.refused.is_some() && !refused_for_guards && !refused_for_rack_lambda {
                 return None;
+            }
+            if refused_for_rack_lambda {
+                let src = r.rack_endpoint_source.clone().unwrap();
+                let idx = rack_sources.iter().position(|s| s == &src).unwrap_or_else(|| {
+                    rack_sources.push(src);
+                    rack_sources.len() - 1
+                });
+                r.controller = ClassId(Symbol::from("__rh_rack_endpoint"));
+                r.action = Symbol::from(format!("rack_{idx}"));
             }
             let indices: Option<Vec<usize>> =
                 r.guards.iter().map(|g| crate::lower::route_guards::guard_index(&app.routes.entries, g)).collect();
@@ -619,9 +646,56 @@ struct Nesting {
     param: String,
 }
 
+/// True when `expr` is a `Rails.env.*` guard predicate (e.g. `Rails.env.local?`,
+/// `!Rails.env.production?`, or boolean combinations of them) rather than a
+/// request-inspecting route constraint.
+pub fn is_rails_env_guard_expr(expr: &crate::expr::Expr) -> bool {
+    use crate::expr::ExprNode;
+    match &*expr.node {
+        ExprNode::Lambda { body, .. } => is_rails_env_guard_expr(body),
+        ExprNode::BoolOp { left, right, .. } => {
+            is_rails_env_guard_expr(left) && is_rails_env_guard_expr(right)
+        }
+        ExprNode::Send { recv: Some(r), method, args, .. }
+            if method.as_str() == "!" && args.is_empty() =>
+        {
+            is_rails_env_guard_expr(r)
+        }
+        ExprNode::Send { recv: Some(r), args, .. }
+            if args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { .. })) =>
+        {
+            matches!(
+                &*r.node,
+                ExprNode::Send { recv: Some(rails), method, args, .. }
+                    if method.as_str() == "env"
+                        && args.is_empty()
+                        && matches!(&*rails.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Rails"))
+            )
+        }
+        _ => false,
+    }
+}
+
+/// True when `expr` is a guard lambda synthesized by `ingest_route_stmts` for
+/// an `if/unless Rails.env.*` conditional route block (as opposed to an
+/// explicit `constraints ->(req) { ... }` request constraint). Conditional
+/// `if` blocks keep their routes in `flatten_routes` (matching
+/// `routes_conditional_gap`) while still attaching the runtime guard for
+/// Ruby-family routers.
+fn is_synthesized_env_if_guard(expr: &crate::expr::Expr) -> bool {
+    matches!(
+        &*expr.node,
+        crate::expr::ExprNode::Lambda { params, body, .. }
+            if params.len() == 1
+                && params[0].as_str() == "__rh_env_guard"
+                && is_rails_env_guard_expr(body)
+    )
+}
+
 impl Ctx {
     fn guard_refusal(&self) -> Option<(String, String)> {
-        (!self.guards.is_empty()).then(|| (GUARD_REFUSAL.to_string(), String::new()))
+        let has_request_constraint = self.guards.iter().any(|g| !is_synthesized_env_if_guard(g));
+        has_request_constraint.then(|| (GUARD_REFUSAL.to_string(), String::new()))
     }
 
     fn shallowed(&self, scope: ResourceScope) -> Option<Ctx> {
@@ -1017,11 +1091,13 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                 // An endpoint written in Ruby (lambda, proc, redirect
                 // block) has no controller action to dispatch: the route
                 // keeps its helper and is refused by name like an
-                // unenforceable requirement.
+                // unenforceable requirement — while preserving any earlier
+                // segment-pattern or format refusal so invalid constraints
+                // are never bypassed when Rack endpoints are enabled.
                 let refused = if controller.0.as_str()
                     == crate::ingest::routes::UNMODELED_ENDPOINT_CONTROLLER
                 {
-                    Some((ENDPOINT_REFUSAL.to_string(), action.as_str().to_string()))
+                    refused.or_else(|| Some((ENDPOINT_REFUSAL.to_string(), action.as_str().to_string())))
                 } else {
                     refused.or_else(|| ctx.guard_refusal())
                 };
@@ -1048,6 +1124,9 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     format_disabled: format_disabled_for(constraints_map, &param_defaults),
                     mount_root: false,
                     guards: ctx.guards.clone(),
+                    rack_endpoint_source: constraints_map
+                        .get(&Symbol::from(crate::dialect::RACK_ENDPOINT_SOURCE))
+                        .cloned(),
                     span: *span,
                     undrawable: undrawable.clone(),
                 });
@@ -1126,6 +1205,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     format_required: false,
                     format_disabled: format_disabled_for(constraints, &ctx.param_defaults),
                     guards: ctx.guards.clone(),
+                    rack_endpoint_source: None,
                     span: *span,
                     undrawable: undrawable.clone(),
                 });
@@ -1394,6 +1474,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                             format_disabled: format_disabled_for(resource_constraints, &ctx.param_defaults),
                             mount_root: false,
                             guards: ctx.guards.clone(),
+                            rack_endpoint_source: None,
                             span: crate::span::Span::synthetic(),
                             undrawable: None,
                         });

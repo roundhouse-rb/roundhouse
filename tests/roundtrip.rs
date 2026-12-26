@@ -217,6 +217,8 @@ fn tiny_blog_round_trips() {
         database_refusals: Vec::new(),
         current_attribute_refusals: Vec::new(),
         database_routes: None,
+        shard_resolver_source: None,
+        config_ru_url_map: None,
         ingest_drops: Vec::new(),
         test_drops: Vec::new(),
         library_class_files: Vec::new(),

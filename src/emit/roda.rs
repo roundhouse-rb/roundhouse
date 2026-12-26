@@ -2338,6 +2338,7 @@ mod tests {
             format_disabled: false,
             mount_root: false,
             guards: Vec::new(),
+            rack_endpoint_source: None,
         }
     }
 

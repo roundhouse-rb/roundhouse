@@ -895,6 +895,10 @@ module I18n
     [:en]
   end
 
+  def self.app_missing_raises?
+    false
+  end
+
   def self.config_named(name, locale_name)
     I18n::Config.new(locale_name)
   end

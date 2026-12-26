@@ -9299,9 +9299,92 @@ fn app_written_ivars(app: &App) -> Option<BTreeSet<Symbol>> {
 /// Each instance method whose body is a literal `true` or `false`, takes nothing, and has a name no other method of the
 /// app defines (so no subclass or other receiver answers it otherwise).
 fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
+    fn record_dynamic_defs(expr: &Expr, defs: &mut HashMap<Symbol, usize>) {
+        if let Some(nested) = expr.nested_def() {
+            *defs.entry(nested.name.clone()).or_default() += 1;
+            for p in &nested.params {
+                if let Some(d) = &p.default {
+                    record_dynamic_defs(d, defs);
+                }
+            }
+            record_dynamic_defs(&nested.body, defs);
+        }
+        if let ExprNode::Send { method, args, .. } = &*expr.node {
+            match method.as_str() {
+                "define_method" | "define_singleton_method" | "stub" => {
+                    if let Some(first) = args.first() {
+                        match &*first.node {
+                            ExprNode::Lit { value: Literal::Sym { value } } => {
+                                *defs.entry(value.clone()).or_default() += 1;
+                            }
+                            ExprNode::Lit { value: Literal::Str { value } } => {
+                                *defs.entry(Symbol::from(value.as_str())).or_default() += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "new" | "define" => {
+                    for arg in args {
+                        if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node {
+                            if value.as_str().ends_with('?') {
+                                *defs.entry(value.clone()).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        expr.node.for_each_child(&mut |child| record_dynamic_defs(child, defs));
+    }
+
     let mut defs: HashMap<Symbol, usize> = HashMap::default();
-    for m in app.library_classes.iter().flat_map(|c| c.methods.iter()).chain(app.models.iter().flat_map(|m| m.methods())) {
+    for m in app
+        .library_classes
+        .iter()
+        .flat_map(|c| c.methods.iter())
+        .chain(app.models.iter().flat_map(|m| m.methods()))
+        .chain(app.test_modules.iter().flat_map(|tm| {
+            tm.helpers
+                .iter()
+                .chain(tm.inner_classes.iter().flat_map(|c| c.methods.iter()))
+        }))
+    {
         *defs.entry(m.name.clone()).or_default() += 1;
+        for p in &m.params {
+            if let Some(d) = &p.default {
+                record_dynamic_defs(d, &mut defs);
+            }
+        }
+        record_dynamic_defs(&m.body, &mut defs);
+    }
+    for c in &app.library_classes {
+        for (_, val) in &c.constants {
+            record_dynamic_defs(val, &mut defs);
+        }
+        for call in &c.unknown_calls {
+            record_dynamic_defs(call, &mut defs);
+        }
+    }
+    for tm in &app.test_modules {
+        if let Some(setup) = &tm.setup {
+            record_dynamic_defs(setup, &mut defs);
+        }
+        for (_, val) in &tm.constants {
+            record_dynamic_defs(val, &mut defs);
+        }
+        for test in &tm.tests {
+            record_dynamic_defs(&test.body, &mut defs);
+        }
+        for c in &tm.inner_classes {
+            for (_, val) in &c.constants {
+                record_dynamic_defs(val, &mut defs);
+            }
+            for call in &c.unknown_calls {
+                record_dynamic_defs(call, &mut defs);
+            }
+        }
     }
     let mut out = HashMap::default();
     for c in &app.library_classes {

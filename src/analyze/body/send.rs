@@ -486,7 +486,21 @@ impl<'a> BodyTyper<'a> {
                 return None;
             }
             // Not a grouped one, which no runtime computes: `diagnose_grouped_calculations` reports it.
-            return recv.and_then(Self::group_args_in_count_chain).is_none().then(|| union_of(Ty::Float, Ty::Nil));
+            // Preserve the shared Spinel `Float | Nil` result while including `BigDecimal`
+            // for decimal columns where the CRuby overlay returns a `BigDecimal`.
+            let is_decimal = match &value_ty {
+                Ty::Class { id, .. } => id.0.as_str() == "BigDecimal",
+                Ty::Union { variants } => variants.iter().any(|v| matches!(v, Ty::Class { id, .. } if id.0.as_str() == "BigDecimal")),
+                _ => false,
+            };
+            return recv.and_then(Self::group_args_in_count_chain).is_none().then(|| {
+                let base = union_of(Ty::Float, Ty::Nil);
+                if is_decimal {
+                    union_of(Ty::Class { id: crate::ident::ClassId(Symbol::from("BigDecimal")), args: vec![].into() }, base)
+                } else {
+                    base
+                }
+            });
         }
         if let Some(group_args) = recv.and_then(Self::group_args_in_count_chain) {
             let key_ty = self.schema_grouped_key_ty(model, group_args).unwrap_or(Ty::Untyped);
@@ -3876,6 +3890,12 @@ impl<'a> BodyTyper<'a> {
                 {
                     return t;
                 }
+                if method.as_str() == "find" && block_ret.is_some() {
+                    return union_of(
+                        Ty::Class { id: of.clone(), args: vec![].into() },
+                        Ty::Nil,
+                    );
+                }
                 if let Some(entry) = crate::catalog::lookup(
                     method.as_str(),
                     crate::catalog::ReceiverContext::Relation,
@@ -4824,10 +4844,12 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         // builders (`RelationOfSelf`) preserve `Array<elem>`, and
         // terminals instantiate against the element exactly as the
         // arms did.
-        if let Some(entry) = crate::catalog::lookup(
-            method.as_str(),
-            crate::catalog::ReceiverContext::Relation,
-        ) {
+        if !(method.as_str() == "find" && block_ret.is_some())
+            && let Some(entry) = crate::catalog::lookup(
+                method.as_str(),
+                crate::catalog::ReceiverContext::Relation,
+            )
+        {
             if let Some(kind) = entry.return_kind {
                 return relation_return_on_array_repr(kind, elem);
             }
@@ -4856,9 +4878,24 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         "filter_map" => Ty::Array { elem: std::sync::Arc::new(non_nil_elem(&transformed_elem())) },
         "index_with" => Ty::Hash { key: std::sync::Arc::new(elem.clone()), value: std::sync::Arc::new(transformed_elem()) },
         // `flat_map` expects the block to return an Array, flattens by one.
+        // Never fall back to the receiver's input `elem` when `block_ret` is
+        // present (e.g. `Untyped` or `Union`): `keys.flat_map { |k| map[k] }`
+        // yields elements of `map[k]`, not `String` keys.
         "flat_map" | "collect_concat" => match block_ret {
             Some(Ty::Array { elem: inner }) => Ty::Array { elem: inner.clone() },
-            _ => Ty::Array { elem: std::sync::Arc::new(elem.clone()) },
+            Some(Ty::Union { variants }) => {
+                let mut flat: Vec<Ty> = Vec::new();
+                for v in variants.iter() {
+                    match v {
+                        Ty::Array { elem: inner } => flat.push((**inner).clone()),
+                        other => flat.push(other.clone()),
+                    }
+                }
+                let elem_ty = flat.into_iter().reduce(union_of).unwrap_or(Ty::Untyped);
+                Ty::Array { elem: std::sync::Arc::new(elem_ty) }
+            }
+            Some(other) => Ty::Array { elem: std::sync::Arc::new(other.clone()) },
+            None => Ty::Array { elem: std::sync::Arc::new(elem.clone()) },
         },
         // `partition { … }` → `[matching, rest]`: two same-element
         // Arrays, so an Array of Array-of-elem. Rails' own

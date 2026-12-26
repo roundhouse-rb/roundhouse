@@ -635,16 +635,31 @@ module Enumerable
 end
 
 class Array
-  # AS `to_sentence` with its three connector options, :en defaults:
-  # "a", "a and b", "a, b, and c".
+  # AS `to_sentence` with its three connector options and I18n `support.array.*`
+  # lookup (falling back to :en defaults: "a", "a and b", "a, b, and c").
   def to_sentence(options = {})
     options.assert_valid_keys(:words_connector, :two_words_connector, :last_word_connector, :locale)
-    raise ArgumentError, "to_sentence reads no locale here: pass its connectors instead of locale:" if options.key?(:locale)
+    locale = options[:locale]
+    i18n_conn = lambda do |key, fallback|
+      if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup)
+        loc = locale.nil? ? (::I18n.respond_to?(:locale) ? ::I18n.locale : nil) : locale
+        loc_str = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(loc) : loc.to_s
+        val = ::I18n.runtime_lookup(loc_str, "support.array.#{key}", nil)
+        val.nil? ? fallback : val
+      else
+        fallback
+      end
+    end
     case length
     when 0 then +""
     when 1 then "#{self[0]}"
-    when 2 then "#{self[0]}#{options.fetch(:two_words_connector, " and ")}#{self[1]}"
-    else "#{self[0..-2].join(options.fetch(:words_connector, ", "))}#{options.fetch(:last_word_connector, ", and ")}#{self[-1]}"
+    when 2
+      conn = options.key?(:two_words_connector) ? options[:two_words_connector] : i18n_conn.call("two_words_connector", " and ")
+      "#{self[0]}#{conn}#{self[1]}"
+    else
+      words_conn = options.key?(:words_connector) ? options[:words_connector] : i18n_conn.call("words_connector", ", ")
+      last_conn = options.key?(:last_word_connector) ? options[:last_word_connector] : i18n_conn.call("last_word_connector", ", and ")
+      "#{self[0..-2].join(words_conn)}#{last_conn}#{self[-1]}"
     end
   end
 
@@ -2426,6 +2441,10 @@ if defined?(ActiveSupport::Notifications)
         payload[:sql] = norm_sql
         payload[:name] = qname
         payload[:cached] = true if cached
+        payload[:connection] = Fiber[:rh_last_sql_connection] || (ActiveRecord::Base.connection if defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:connection))
+        if !cached && norm_sql.is_a?(String) && norm_sql.match?(/\A\s*(?:INSERT|UPDATE|DELETE)\b/i) && defined?(Db) && Db.respond_to?(:changes)
+          payload[:affected_rows] = Db.changes
+        end
         payload
       end
 
@@ -2875,5 +2894,98 @@ module ActiveSupport
 
   class ParameterFilter
     prepend IndifferentParameterFilter
+  end
+
+  module Inflector
+    class Inflections
+      attr_reader :uncountables, :irregulars_s2p, :irregulars_p2s, :acronyms, :singulars, :plurals
+
+      def initialize
+        @uncountables = []
+        @irregulars_s2p = {}
+        @irregulars_p2s = {}
+        @acronyms = {}
+        @singulars = []
+        @plurals = []
+      end
+
+      def uncountable(*words)
+        words.flatten.each do |w|
+          s = w.to_s.downcase
+          @uncountables << s unless s.empty? || @uncountables.include?(s)
+        end
+      end
+
+      def irregular(singular, plural)
+        s = singular.to_s.downcase
+        p = plural.to_s.downcase
+        @uncountables.delete(s)
+        @uncountables.delete(p)
+        @irregulars_s2p[s] = p
+        @irregulars_p2s[p] = s
+      end
+
+      def acronym(word)
+        @acronyms[word.to_s.downcase] = word.to_s
+      end
+
+      def singular(rule, replacement)
+        @singulars.unshift([rule, replacement])
+      end
+
+      def plural(rule, replacement)
+        @plurals.unshift([rule, replacement])
+      end
+
+      def uncountable?(word)
+        d = word.to_s.downcase
+        @uncountables.any? { |u| d == u || d.end_with?("_#{u}") || d.end_with?(" #{u}") }
+      end
+    end
+
+    @cruby_inflections = {}
+
+    def self.inflections(locale = :en)
+      inst = (@cruby_inflections[locale.to_sym] ||= Inflections.new)
+      yield inst if block_given?
+      inst
+    end
+
+    module AppInflectionRules
+      def singularize(word, locale = :en)
+        s = word.to_s
+        return s if s.empty?
+        rules = inflections(locale)
+        return s if rules.uncountable?(s)
+        down = s.downcase
+        if (irreg = rules.irregulars_p2s[down])
+          return s[0] == s[0].upcase ? irreg.capitalize : irreg
+        end
+        rules.singulars.each do |rule, rep|
+          if rule.is_a?(Regexp) ? s.match?(rule) : s.include?(rule.to_s)
+            return s.sub(rule, rep)
+          end
+        end
+        super(s)
+      end
+
+      def pluralize(word, locale = :en)
+        s = word.to_s
+        return s if s.empty?
+        rules = inflections(locale)
+        return s if rules.uncountable?(s)
+        down = s.downcase
+        if (irreg = rules.irregulars_s2p[down])
+          return s[0] == s[0].upcase ? irreg.capitalize : irreg
+        end
+        rules.plurals.each do |rule, rep|
+          if rule.is_a?(Regexp) ? s.match?(rule) : s.include?(rule.to_s)
+            return s.sub(rule, rep)
+          end
+        end
+        super(s)
+      end
+    end
+    singleton_class.prepend(AppInflectionRules) unless singleton_class.ancestors.include?(AppInflectionRules)
   end
 end

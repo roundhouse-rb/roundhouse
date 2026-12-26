@@ -205,4 +205,70 @@ unless RH_SANITIZER_VENDOR.nil?
       end
     end
   end
+
+  # In Rails, `Rails::HTML5::SafeListSanitizer#sanitize` (and HTML4) returns an
+  # `html_safe` string (`ActiveSupport::SafeBuffer` / `SafeString`). Ensure
+  # direct callers (`Rails::HTML5::SafeListSanitizer.new.sanitize(...)`) receive
+  # a `SafeString` on CRuby just as Rails does.
+  module RoundhouseSanitizerHtmlSafe
+    def sanitize(html, options = {})
+      result = super
+      result.is_a?(String) && !result.html_safe? ? SafeString.new(result) : result
+    end
+  end
+  ::Rails::HTML5::SafeListSanitizer.prepend(RoundhouseSanitizerHtmlSafe) if defined?(::Rails::HTML5::SafeListSanitizer)
+  ::Rails::HTML4::SafeListSanitizer.prepend(RoundhouseSanitizerHtmlSafe) if defined?(::Rails::HTML4::SafeListSanitizer)
+end
+
+module ActionView
+  class Base
+    DEFAULT_SANITIZED_ALLOWED_TAGS = Set.new(%w[
+      strong em b i p code pre tt samp kbd var sub sup dfn cite big small address
+      hr br div span h1 h2 h3 h4 h5 h6 ul ol li dl dt dd abbr acronym a img
+      blockquote del ins time
+    ]).freeze
+    DEFAULT_SANITIZED_ALLOWED_ATTRIBUTES = Set.new(%w[
+      href src width height alt cite datetime title class name xml:lang abbr
+    ]).freeze
+
+    class << self
+      def safe_list_sanitizer
+        @safe_list_sanitizer ||= if defined?(RH_SANITIZER_VENDOR) && RH_SANITIZER_VENDOR
+          RH_SANITIZER_VENDOR.safe_list_sanitizer.new
+        end
+      end
+
+      def full_sanitizer
+        @full_sanitizer ||= if defined?(RH_SANITIZER_VENDOR) && RH_SANITIZER_VENDOR
+          RH_SANITIZER_VENDOR.full_sanitizer.new
+        end
+      end
+
+      def sanitized_allowed_tags
+        return @sanitized_allowed_tags if defined?(@sanitized_allowed_tags) && !@sanitized_allowed_tags.nil?
+        if defined?(RH_SANITIZER_VENDOR) && RH_SANITIZER_VENDOR && RH_SANITIZER_VENDOR.safe_list_sanitizer.respond_to?(:allowed_tags)
+          @sanitized_allowed_tags = RH_SANITIZER_VENDOR.safe_list_sanitizer.allowed_tags.dup
+        else
+          @sanitized_allowed_tags = DEFAULT_SANITIZED_ALLOWED_TAGS.dup
+        end
+      end
+
+      def sanitized_allowed_tags=(tags)
+        @sanitized_allowed_tags = tags.nil? ? nil : Set.new(tags)
+      end
+
+      def sanitized_allowed_attributes
+        return @sanitized_allowed_attributes if defined?(@sanitized_allowed_attributes) && !@sanitized_allowed_attributes.nil?
+        if defined?(RH_SANITIZER_VENDOR) && RH_SANITIZER_VENDOR && RH_SANITIZER_VENDOR.safe_list_sanitizer.respond_to?(:allowed_attributes)
+          @sanitized_allowed_attributes = RH_SANITIZER_VENDOR.safe_list_sanitizer.allowed_attributes.dup
+        else
+          @sanitized_allowed_attributes = DEFAULT_SANITIZED_ALLOWED_ATTRIBUTES.dup
+        end
+      end
+
+      def sanitized_allowed_attributes=(attrs)
+        @sanitized_allowed_attributes = attrs.nil? ? nil : Set.new(attrs)
+      end
+    end
+  end
 end

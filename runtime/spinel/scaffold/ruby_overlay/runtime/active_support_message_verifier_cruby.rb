@@ -19,11 +19,13 @@ module ActiveSupport
       def self.load(text) = ActiveSupport::JSON.decode(text)
     end
 
-    def initialize(secret, serializer: DefaultSerializer)
+    def initialize(secret, digest: "SHA1", serializer: DefaultSerializer, url_safe: false)
       # Not Rails' other names for one (`:marshal`, `:message_pack`): JSON under their name would sign tokens they cannot read.
       serializer = DefaultSerializer if serializer == :json
       raise ArgumentError, "serializer #{serializer.inspect} is not supported" unless serializer.respond_to?(:dump) && serializer.respond_to?(:load)
       @secret = secret
+      @digest = digest.nil? ? "SHA1" : digest.to_s
+      @url_safe = !!url_safe
       @serializer = serializer
     end
 
@@ -33,7 +35,7 @@ module ActiveSupport
       # Not `iso8601_ms(expiry)`: its `utc` would turn the caller's own Time to UTC.
       expiry = ActionController::MessageVerifier.iso8601_ms(expiry.to_time.dup) unless expiry.nil?
       encoded = encode(serialize_with_metadata(value, purpose, expiry))
-      encoded + "--" + MessageDigest.hmac_sha1_hex(@secret, encoded)
+      encoded + "--" + generate_digest(encoded)
     end
 
     def verify(message, purpose: nil)
@@ -51,7 +53,22 @@ module ActiveSupport
     private
 
     def encode(text)
-      Base64.strict_encode64(text)
+      @url_safe ? Base64.urlsafe_encode64(text, padding: false) : Base64.strict_encode64(text)
+    end
+
+    def generate_digest(data)
+      if @digest.casecmp("SHA1") == 0
+        MessageDigest.hmac_sha1_hex(@secret, data)
+      else
+        require "openssl" unless defined?(::OpenSSL::HMAC)
+        ::OpenSSL::HMAC.hexdigest(@digest, @secret, data)
+      end
+    end
+
+    def digest_hex_length
+      return SHA1_HEX_LENGTH if @digest.casecmp("SHA1") == 0
+      require "openssl" unless defined?(::OpenSSL::Digest)
+      ::OpenSSL::Digest.new(@digest).digest_length * 2
     end
 
     def serialize_with_metadata(value, purpose, expiry)
@@ -68,11 +85,12 @@ module ActiveSupport
 
     def signed_text(message)
       raise InvalidSignature, "invalid message string" if message.nil? || !message.valid_encoding?
-      separator_at = message.length - SHA1_HEX_LENGTH - 2
+      hex_len = digest_hex_length
+      separator_at = message.length - hex_len - 2
       raise InvalidSignature, "mismatched digest" if separator_at < 1 || message[separator_at, 2] != "--"
       encoded = message[0, separator_at]
-      digest = message[separator_at + 2, SHA1_HEX_LENGTH]
-      raise InvalidSignature, "mismatched digest" unless MessageDigest.secure_compare(digest, MessageDigest.hmac_sha1_hex(@secret, encoded))
+      digest = message[separator_at + 2, hex_len]
+      raise InvalidSignature, "mismatched digest" unless MessageDigest.secure_compare(digest, generate_digest(encoded))
       encoded
     end
 

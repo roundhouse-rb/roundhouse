@@ -439,11 +439,19 @@ module ActionView
     def self.route_query_suffix(params)
       query = to_route_query(params)
       return "" if query.empty?
+      fmt = ""
       anchor = ""
       out = ""
       # Not an Array of the parts joined at the end: Rust pushes a String where it typed the list `&str`, and Elixir has no `pop`.
       query.split("&").each do |part|
-        if part.start_with?("anchor=")
+        if part.start_with?("format=")
+          fmt = part[7, part.length - 7].to_s
+        elsif part == "format"
+          fmt = ""
+        elsif part.start_with?("script_name=") || part == "script_name" ||
+              part.start_with?("original_script_name=") || part == "original_script_name"
+          # Reserved routing option (ActionDispatch::Routing::RouteSet::RESERVED_OPTIONS); never a query parameter.
+        elsif part.start_with?("anchor=")
           anchor = part[7, part.length - 7].to_s
         elsif part == "anchor"
           anchor = ""
@@ -453,6 +461,7 @@ module ActionView
           out = out + "&" + part
         end
       end
+      out = "." + fmt + out unless fmt.empty?
       anchor.empty? ? out : out + "#" + anchor
     end
 

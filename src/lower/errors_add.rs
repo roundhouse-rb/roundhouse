@@ -46,8 +46,9 @@ use crate::ident::Symbol;
 pub fn apply_errors_add_lowering(app: &mut App) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let data = LabelData::of(app);
+    let cruby_runtime = app.native_object_extend;
     super::for_each_owned_hook_body(app, &mut |owner, body| {
-        rewrite_errors_add(body, &data.at(owner), &mut diags)
+        rewrite_errors_add(body, &data.at(owner), &mut diags, cruby_runtime)
     });
     if data.used.get() {
         app.library_classes.push(error_tables_class(&data));
@@ -254,9 +255,9 @@ fn fold_str_concat(e: Expr) -> Expr {
     Expr::new(e.span, ExprNode::Lit { value: Literal::Str { value: format!("{lv}{rv}") } })
 }
 
-fn rewrite_errors_add(expr: &mut Expr, labels: &Labels, diags: &mut Vec<Diagnostic>) {
+fn rewrite_errors_add(expr: &mut Expr, labels: &Labels, diags: &mut Vec<Diagnostic>, cruby_runtime: bool) {
     expr.node
-        .for_each_child_mut(&mut |c| rewrite_errors_add(c, labels, diags));
+        .for_each_child_mut(&mut |c| rewrite_errors_add(c, labels, diags, cruby_runtime));
     if let ExprNode::Send { recv, method, args, block, .. } = &*expr.node {
         if method.as_str() == "full_message" && full_message_bakes(recv.as_ref(), args, block.as_ref()) {
             let span = expr.span;
@@ -418,6 +419,144 @@ fn rewrite_errors_add(expr: &mut Expr, labels: &Labels, diags: &mut Vec<Diagnost
         ),
         None => {
             let mut bare = msg.clone().unwrap_or_else(|| unreachable!("a missing message is `:invalid`"));
+            // Dynamic non-String expression (e.g. a local holding a Symbol
+            // error key like `errors.add(:base, refusal)` where `refusal` may
+            // be `:origin_blank` or a String): resolve at runtime via
+            // `ActiveSupport.error_detail`, checking `is_a?(Symbol)` so Symbol
+            // keys look up I18n translations just like Rails.
+            if cruby_runtime
+                && !matches!(&*bare.node, ExprNode::Lit { value: Literal::Str { .. } })
+                && !matches!(bare.ty, Some(crate::ty::Ty::Str))
+                && owner_reads_once(reader_owner.as_ref())
+                && let Some((before, between, after)) = format_pieces(i18n.errors_format())
+            {
+                let local_val = Symbol::from(format!("__error_msg_{}", span.start));
+                let read_val = || {
+                    let mut r = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: local_val.clone() });
+                    r.ty = Some(crate::ty::Ty::Untyped);
+                    r
+                };
+                let assign_val = Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: local_val.clone() },
+                        value: bare.clone(),
+                    },
+                );
+                let is_sym = || {
+                    let mut sym_const = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Symbol")] });
+                    sym_const.ty = Some(crate::ty::Ty::Untyped);
+                    let mut c = Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(read_val()),
+                            method: Symbol::from("is_a?"),
+                            args: vec![sym_const],
+                            block: None,
+                            parenthesized: true,
+                        },
+                    );
+                    c.ty = Some(crate::ty::Ty::Bool);
+                    c
+                };
+                let val_to_s = || {
+                    let mut s = Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(read_val()),
+                            method: Symbol::from("to_s"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: false,
+                        },
+                    );
+                    s.ty = Some(crate::ty::Ty::Str);
+                    s
+                };
+                let nil_expr = || {
+                    let mut n = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+                    n.ty = Some(crate::ty::Ty::Nil);
+                    n
+                };
+                let mut kind_expr = Expr::new(
+                    span,
+                    ExprNode::If { cond: is_sym(), then_branch: val_to_s(), else_branch: nil_expr() },
+                );
+                kind_expr.ty = Some(crate::ty::Ty::Union { variants: vec![crate::ty::Ty::Str, crate::ty::Ty::Nil].into() });
+                let mut msg_expr = Expr::new(
+                    span,
+                    ExprNode::If { cond: is_sym(), then_branch: nil_expr(), else_branch: val_to_s() },
+                );
+                msg_expr.ty = Some(crate::ty::Ty::Union { variants: vec![crate::ty::Ty::Str, crate::ty::Ty::Nil].into() });
+                let empty_hash = || {
+                    let mut h = Expr::new(span, ExprNode::Hash { entries: vec![], kwargs: false });
+                    h.ty = Some(crate::ty::Ty::Hash {
+                        key: std::sync::Arc::new(crate::ty::Ty::Str),
+                        value: std::sync::Arc::new(crate::ty::Ty::Str),
+                    });
+                    h
+                };
+                let mut support = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
+                support.ty = Some(crate::ty::Ty::Class { id: crate::ident::ClassId(Symbol::from("ActiveSupport")), args: vec![].into() });
+                let detail_ty = crate::ty::Ty::Class { id: crate::ident::ClassId(Symbol::from("ActiveRecord::ErrorDetail")), args: vec![].into() };
+                let mut detail_call = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(support),
+                        method: Symbol::from("error_detail"),
+                        args: vec![
+                            str_lit(span, field.as_str()),
+                            kind_expr,
+                            msg_expr,
+                            empty_hash(),
+                            empty_hash(),
+                            table_call(span, "names", reader_owner.clone()),
+                            table_call(span, "overrides", reader_owner.clone()),
+                            str_lit(span, &before),
+                            str_lit(span, &between),
+                            str_lit(span, &after),
+                        ],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                detail_call.ty = Some(detail_ty.clone());
+                let detail_local = Symbol::from(format!("__error_detail_{}", span.start));
+                let read_detail = || {
+                    let mut r = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: detail_local.clone() });
+                    r.ty = Some(detail_ty.clone());
+                    r
+                };
+                let assign_detail = Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: detail_local.clone() },
+                        value: detail_call,
+                    },
+                );
+                let mut full = Expr::new(
+                    span,
+                    ExprNode::Send { recv: Some(read_detail()), method: Symbol::from("full_message"), args: vec![], block: None, parenthesized: false },
+                );
+                full.ty = Some(crate::ty::Ty::Str);
+                let mut errors_recv = reader.clone();
+                errors_recv.ty = Some(crate::ty::Ty::Array { elem: std::sync::Arc::new(crate::ty::Ty::Str) });
+                let mut push_msg = Expr::new(
+                    span,
+                    ExprNode::Send { recv: Some(errors_recv), method: Symbol::from("<<"), args: vec![full], block: None, parenthesized: false },
+                );
+                push_msg.ty = Some(crate::ty::Ty::Array { elem: std::sync::Arc::new(crate::ty::Ty::Str) });
+                let mut push_det = Expr::new(
+                    span,
+                    ExprNode::Send { recv: Some(error_details(reader_owner.clone(), span)), method: Symbol::from("<<"), args: vec![read_detail()], block: None, parenthesized: false },
+                );
+                push_det.ty = Some(error_details_ty());
+                let mut seq_expr = Expr::new(span, ExprNode::Seq { exprs: vec![assign_val, assign_detail, push_msg, push_det] });
+                seq_expr.ty = Some(error_details_ty());
+                labels.data.used.set(true);
+                *expr = seq_expr;
+                return;
+            }
             // A computed String message (`I18n.t(…)`, an interpolation of
             // calls) is evaluated once into a local, which the record then
             // keeps twice. Any other one stays residue.

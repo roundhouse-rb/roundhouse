@@ -775,8 +775,11 @@ pub struct TurboStreamCall<'a> {
     pub action: &'a str,
     /// What the action targets. A record here means "its dom_id".
     pub target: &'a Expr,
-    /// The fragment's content. `None` for `remove`, which carries no
-    /// `<template>`.
+    /// True for `*_all` CSS-selector variants (`remove_all`, `replace_all`, …),
+    /// which emit `targets="..."` instead of `target="..."`.
+    pub targets_attr: bool,
+    /// The fragment's content. `None` for `remove` / `remove_all`, which
+    /// carry no `<template>`.
     pub content: Option<&'a Expr>,
 }
 
@@ -803,24 +806,30 @@ pub fn classify_turbo_stream_call<'a>(
     if !is_builder {
         return None;
     }
-    if !matches!(
-        method,
-        "append" | "prepend" | "replace" | "update" | "remove" | "before" | "after"
-    ) {
-        return None;
-    }
+    let (action, targets_attr) = match method {
+        "append" | "prepend" | "replace" | "update" | "remove" | "before" | "after" => (method, false),
+        "append_all" => ("append", true),
+        "prepend_all" => ("prepend", true),
+        "replace_all" => ("replace", true),
+        "update_all" => ("update", true),
+        "remove_all" => ("remove", true),
+        "before_all" => ("before", true),
+        "after_all" => ("after", true),
+        _ => return None,
+    };
     match args {
-        // `turbo_stream.remove @message` — target only, no template.
-        [target] if method == "remove" => Some(TurboStreamCall {
+        // `turbo_stream.remove @message` / `turbo_stream.remove_all ".flash"` — target(s) only, no template.
+        [target] if action == "remove" => Some(TurboStreamCall {
             action: "remove",
             target,
+            targets_attr,
             content: None,
         }),
         // `turbo_stream.append dom_id(...), @message`. A Hash second
         // argument is the option form (`partial:`/`collection:`), which
         // this doesn't handle.
         [target, content] if !matches!(&*content.node, ExprNode::Hash { .. }) => {
-            Some(TurboStreamCall { action: method, target, content: Some(content) })
+            Some(TurboStreamCall { action, target, targets_attr, content: Some(content) })
         }
         _ => None,
     }
@@ -1056,12 +1065,12 @@ pub fn classify_view_helper<'a>(
                 body: &args[1],
             })
         }
-        ("link_to", 2) => Some(ViewHelperKind::LinkTo {
+        ("link_to", 2) if !args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) => Some(ViewHelperKind::LinkTo {
             text: &args[0],
             url: &args[1],
             opts: None,
         }),
-        ("link_to", 3) => Some(ViewHelperKind::LinkTo {
+        ("link_to", 3) if !args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) => Some(ViewHelperKind::LinkTo {
             text: &args[0],
             url: &args[1],
             opts: Some(&args[2]),

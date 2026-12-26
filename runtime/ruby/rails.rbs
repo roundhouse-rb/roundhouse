@@ -139,6 +139,7 @@ module Rails
     def vips_block_untrusted: () -> bool
     def vips_blocked_operations: () -> Array[String]
     def default_per_page: () -> Integer
+    def active_storage_draw_routes: () -> bool
     def config: () -> FrameworkConfig
     def content_security_policy: () -> ActionDispatch::ContentSecurityPolicy?
     def content_security_policy_nonce_generator?: () -> bool

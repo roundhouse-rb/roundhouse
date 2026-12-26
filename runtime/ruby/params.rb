@@ -41,6 +41,10 @@ module Params
       value.each do |item|
         out.push(Params.filtered_values(item, fields, children, modes)) if item.is_a?(Hash)
       end
+    elsif value.is_a?(Hash)
+      value.each do |_k, item|
+        out.push(Params.filtered_values(item, fields, children, modes)) if item.is_a?(Hash)
+      end
     end
     raise(ActionController::ParameterMissing.new(key)) if out.empty?
     out

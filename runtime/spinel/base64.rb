@@ -50,23 +50,34 @@ module Base64
     out
   end
 
-  # RFC 4648 §4 decode — inverse of strict_encode64. Skips "=" padding
-  # and any non-alphabet byte. Accumulates 6 bits per input char into a
-  # bit buffer, emitting one byte per 8 accumulated bits. Added for the
-  # Action Cable glue's signed_stream_name decode (the encode side is
-  # turbo_stream_from). Returns the decoded String.
+  # RFC 4648 §4 strict decode — inverse of strict_encode64. Rejects
+  # non-multiple-of-4 length, non-alphabet bytes (including whitespace),
+  # and misplaced or excessive "=" padding with ArgumentError, matching
+  # Ruby's `Base64.strict_decode64`.
   def self.strict_decode64(s)
+    n = s.bytesize
+    return +"" if n == 0
+    raise ArgumentError, "invalid base64" if (n % 4) != 0
     out = +""
     acc = 0
     nbits = 0
     i = 0
-    n = s.bytesize
+    pad = 0
     while i < n
-      val = byte_value(s.getbyte(i))
-      i = i + 1
-      if val < 0
-        next   # padding "=" or stray byte
+      b = s.getbyte(i)
+      if b == 61
+        # "=" is only valid in the final 1 or 2 positions of the input.
+        if i < n - 2 || (i == n - 2 && s.getbyte(n - 1) != 61)
+          raise ArgumentError, "invalid base64"
+        end
+        pad = pad + 1
+        i = i + 1
+        next
       end
+      raise ArgumentError, "invalid base64" if pad > 0
+      val = byte_value(b)
+      raise ArgumentError, "invalid base64" if val < 0
+      i = i + 1
       # Masked: only the low `nbits + 6` bits (at most 13) are ever
       # read, and an unmasked accumulator grows without bound — a
       # Bignum in Ruby, and on a fixed-width Integer a silent wrap that
@@ -149,15 +160,40 @@ module Base64
   end
 
   # Ruby's lax `decode64` ignores padding and out-of-alphabet bytes
-  # (newlines included) — exactly what `strict_decode64` above already
-  # does, so it is the same body. lobsters' FetchEmailBlocklistJob
-  # decodes a GitHub contents-API payload, which wraps at 60 columns.
+  # (newlines included). lobsters' FetchEmailBlocklistJob decodes a
+  # GitHub contents-API payload, which wraps at 60 columns.
   def self.decode64(s)
-    strict_decode64(s)
+    out = +""
+    acc = 0
+    nbits = 0
+    qpos = 0
+    i = 0
+    n = s.bytesize
+    while i < n
+      b = s.getbyte(i)
+      i = i + 1
+      if b == 61
+        break if qpos >= 2
+        next
+      end
+      val = byte_value(b)
+      if val < 0
+        next
+      end
+      acc = ((acc << 6) | val) & 0xFFFF
+      nbits = nbits + 6
+      qpos = (qpos + 1) & 3
+      if nbits >= 8
+        nbits = nbits - 8
+        byte = (acc >> nbits) & 0xFF
+        out << byte.chr
+      end
+    end
+    out
   end
 
-  # The inverse: map the URL-safe pair back and hand off to the standard
-  # decoder, which already skips padding and any stray byte.
+  # The inverse: map the URL-safe pair back and hand off to the lax
+  # decoder, which handles both padded and unpadded URL-safe payloads.
   def self.urlsafe_decode64(s)
     std = +""
     i = 0
@@ -173,6 +209,6 @@ module Base64
       end
       i = i + 1
     end
-    strict_decode64(std)
+    decode64(std)
   end
 end

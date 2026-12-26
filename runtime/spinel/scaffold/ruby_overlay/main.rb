@@ -119,13 +119,33 @@ module Main
       env["rack.url_scheme"] = "https"
     end
 
+    # Rack::URLMap strips a mount prefix (`GET /circles` -> SCRIPT_NAME="/circles", PATH_INFO="").
+    env["PATH_INFO"] = "/" if env["PATH_INFO"].to_s.empty?
+
     # Not parsed again for an endpoint the request reaches: the body has been read, and the endpoint's params are its.
     request = env["roundhouse.parsed_request"] ||= CgiIo.parse_request(env, stdin)
+    if env["roundhouse.test_params"].is_a?(Hash)
+      tp = env["roundhouse.test_params"]
+      request[:params] = (request[:params] || {}).merge(tp)
+      request[:body_params] = (request[:body_params] || {}).merge(tp)
+    end
     # Never run route constraints on partial parameters. Until we match
     # an allowed action, Futamura must let host Rails handle the request.
+    # Inline Rack endpoints own their own body/content parsing, so do not
+    # return 400 from CgiIo's body parser before giving the endpoint its
+    # captured body (still rejecting partial query params on guarded routes).
+    rack_bypass_bad_request = false
     if request[:bad_request]
-      env["roundhouse.declined"] = true unless env["roundhouse.actions"].nil?
-      return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      if env["roundhouse.actions"].nil? && endpoint.nil? && RouteTable.respond_to?(:rack_endpoint)
+        probe = ActionDispatch::Router.match_from(request[:method], request[:path], route_table, 0)
+        if probe && probe.controller == :__rh_rack_endpoint && (probe.guard < 0 || !request[:query_bad_request])
+          rack_bypass_bad_request = true
+        end
+      end
+      unless rack_bypass_bad_request
+        env["roundhouse.declined"] = true unless env["roundhouse.actions"].nil?
+        return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      end
     end
 
     # Not beside the controller below: a request constraint reads the session before its route is chosen.
@@ -187,9 +207,37 @@ module Main
       ActionDispatch::Router::MatchResult.new(nil, endpoint[1], (env["roundhouse.path_params"] || {}).dup)
     end
     if matched.nil?
+      if rack_bypass_bad_request
+        return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      end
       # No route: the format is the `?format=` param, a trusted Accept,
       # or the path's extension (Main.not_found_response).
       return not_found_response(request[:params]["format"].to_s, request_path, request, env)
+    end
+    if matched.controller == :__rh_rack_endpoint && RouteTable.respond_to?(:rack_endpoint)
+      require "stringio" unless defined?(StringIO)
+      rk_env = env.merge("rack.input" => StringIO.new(request[:raw_body].to_s))
+      rk_status, rk_headers, rk_body = RouteTable.rack_endpoint(matched.action, rk_env)
+      rk_text = +""
+      rk_body.each { |chunk| rk_text << chunk.to_s } if rk_body.respond_to?(:each)
+      rk_body.close if rk_body.respond_to?(:close)
+      rk_extra = {}
+      rk_ct = "text/html; charset=utf-8"
+      rk_loc = nil
+      (rk_headers || {}).each do |hk, hv|
+        down = hk.to_s.downcase
+        if down == "content-type"
+          rk_ct = hv.to_s
+        elsif down == "location"
+          rk_loc = hv.to_s
+        else
+          rk_extra[hk.to_s] = hv.is_a?(Array) ? hv.map(&:to_s) : hv.to_s
+        end
+      end
+      return [rk_status.to_i, rk_text, rk_ct, rk_loc, {}, rk_extra, {}, {}, {}, {}]
+    end
+    if rack_bypass_bad_request
+      return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
     end
     # A `(.:format)` EXTENSION the router stripped off the path
     # (`/rooms/3/refresh.turbo_stream`). The `.json` sniff above runs
@@ -207,6 +255,7 @@ module Main
     request_format = :json if path_format == "json"
     request_format = :turbo_stream if path_format == "turbo_stream"
     request_format = :rss if path_format == "rss"
+    request_format = :atom if path_format == "atom"
     request_format = :xml if path_format == "xml"
     # `/service-worker.js`: campfire's raw service-worker template.
     request_format = :js if path_format == "js"
@@ -245,6 +294,7 @@ module Main
       request_format = :json if query_format == "json"
       request_format = :turbo_stream if query_format == "turbo_stream"
       request_format = :rss if query_format == "rss"
+      request_format = :atom if query_format == "atom"
       request_format = :xml if query_format == "xml"
       request_format = :js if query_format == "js"
     end
@@ -369,7 +419,11 @@ module Main
       processing = ActiveSupport::Notifications.process_listening? ? ActiveSupport::Notifications.start_processing(controller.class.name, matched.action.to_s) : 0.0
       action_exception = nil
       begin
-        controller.process_action(matched.action)
+        if controller.method(:process_action).owner == ActionController::Base
+          controller.public_send(matched.action)
+        else
+          controller.process_action(matched.action)
+        end
       rescue Exception => ex
         action_exception = ex
         raise
@@ -519,6 +573,7 @@ module Main
   # call), so those tests are unaffected by the refactor.
   def self.run(env, stdin, stdout)
     prev_executor_depth = Thread.current[:__rh_executor_depth] || 0
+    prev_current_request = defined?(ActionController::Current) ? ActionController::Current.request : nil
     Thread.current[:__rh_executor_depth] = prev_executor_depth + 1
     status, body, content_type, location, set_cookies, extra_headers = dispatch_core(env, stdin)
     CgiIo.write_response(stdout, status, body,
@@ -527,6 +582,7 @@ module Main
     nil
   ensure
     Thread.current[:__rh_executor_depth] = prev_executor_depth
+    ActionController::Current.request = prev_current_request if defined?(ActionController::Current)
     ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
   end
 
@@ -546,6 +602,7 @@ module Main
   # X-Request-Id and X-Runtime as in Rails.
   def self.run_rack(env)
     prev_executor_depth = Thread.current[:__rh_executor_depth] || 0
+    prev_current_request = defined?(ActionController::Current) ? ActionController::Current.request : nil
     Thread.current[:__rh_executor_depth] = prev_executor_depth + 1
     started = ActionDispatch::Runtime.clock_time
     env["action_dispatch.request_id"] = ActionDispatch::RequestId.make(env["HTTP_X_REQUEST_ID"].to_s)
@@ -561,6 +618,7 @@ module Main
     [status, headers, body]
   ensure
     Thread.current[:__rh_executor_depth] = prev_executor_depth
+    ActionController::Current.request = prev_current_request if defined?(ActionController::Current)
     ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
   end
 

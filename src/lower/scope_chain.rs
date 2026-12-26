@@ -1658,6 +1658,12 @@ pub struct AssocRegistry {
     /// receiver whose name camelizes to a model must not guess the model's
     /// association when a value object defines the same method.
     non_model_assoc_methods: HashSet<Symbol>,
+    /// Instance method (or `Data.define` / `Struct` member) names defined on
+    /// concrete non-model library classes (`app.library_classes`), regardless of
+    /// whether any model declares a `has_many` of the same name. Prevents
+    /// `build_target` from treating a PORO call like `@week.meeting_cards.find(id)`
+    /// as an undeclared `has_many` when no model declares `meeting_cards`.
+    non_model_instance_methods: HashSet<Symbol>,
     /// Concrete non-model classes known from `app.library_classes` (`Data.define`,
     /// `Struct`, POROs): receivers typed as one of these classes (or a union
     /// mixing a model with a non-model class) must not fall through to model
@@ -2158,7 +2164,13 @@ impl AssocRegistry {
     /// [`scope_is_build_neutral`]), unless it names the target's `id`
     /// (`by_id`).
     pub fn build_target(&self, owner: &Expr, assoc: &Symbol, call: &Symbol, by_id: bool) -> AssocBuildTarget {
+        if self.owner_has_non_model_type(owner, assoc) {
+            return AssocBuildTarget::Declined;
+        }
         if !self.assoc_builds.keys().any(|(_, name)| name == assoc) {
+            if self.non_model_instance_methods.contains(assoc) {
+                return AssocBuildTarget::Declined;
+            }
             return AssocBuildTarget::Undeclared;
         }
         let read = |class: &ClassId| self.assoc_builds[&(class.clone(), assoc.clone())].expansion_for(call, by_id);
@@ -2328,6 +2340,7 @@ impl AssocRegistry {
             has_many_deleting,
             has_many_by_name: _,
             non_model_assoc_methods: _,
+            non_model_instance_methods: _,
             non_model_classes: _,
             unseedable_names: _,
             tables: _,
@@ -2831,6 +2844,9 @@ impl AssocRegistry {
         helper_modules: Option<&crate::det::HashSet<&crate::ident::ClassId>>,
     ) {
         let mut mark = |name: &Symbol, from_non_model_class: bool| {
+            if from_non_model_class {
+                self.non_model_instance_methods.insert(name.clone());
+            }
             if self.has_many_by_name.contains_key(name) {
                 self.has_many_by_name.insert(name.clone(), None);
                 if from_non_model_class {
@@ -5859,10 +5875,103 @@ fn bound_clause(col: &str, op: &str, bound: &Expr, binds: &mut Vec<Expr>, runtim
 /// `join_fragment` turns into a raise naming the association. Half a
 /// join would silently answer the wrong rows — the same standard the
 /// single-hop form has always held.
-fn join_spec_sql(model: &ClassId, spec: &Expr, kind: &str, ctx: &Ctx) -> Option<String> {
+fn unique_join_alias(
+    assoc_name: &str,
+    from_table: &str,
+    seen_tables: &std::collections::HashSet<String>,
+) -> String {
+    let base = format!("{}_{}", crate::naming::pluralize(assoc_name), from_table);
+    if !seen_tables.contains(&base) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if !seen_tables.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn single_join_sql(
+    model: &ClassId,
+    assoc: &Symbol,
+    kind: &str,
+    parent_alias: Option<&str>,
+    seen_tables: &mut std::collections::HashSet<String>,
+    ctx: &Ctx,
+) -> Option<(String, Option<String>)> {
+    let tail = ctx.assocs.join_tail(model, assoc)?;
+    let target_table = ctx.assocs.assoc_table(model, assoc).map(|s| s.as_str().to_string());
+    let from_table = ctx.assocs.table_for(model);
+    let from_ref = parent_alias.unwrap_or(&from_table);
+
+    if let Some(ref tt) = target_table
+        && !tail.contains(" JOIN ")
+        && let Some((lhs_table, cond)) = tail.split_once(" ON ")
+        && lhs_table == tt
+        && let Some((lhs_col, rhs_col)) = cond.split_once(" = ")
+    {
+        let dup = seen_tables.contains(tt);
+        if dup || from_ref != from_table {
+            let active_alias = if dup {
+                unique_join_alias(assoc.as_str(), &from_table, seen_tables)
+            } else {
+                tt.clone()
+            };
+            seen_tables.insert(active_alias.clone());
+            let new_lhs_col = if dup {
+                lhs_col
+                    .strip_prefix(&format!("{tt}."))
+                    .map(|col| format!("{active_alias}.{col}"))
+                    .unwrap_or_else(|| lhs_col.to_string())
+            } else {
+                lhs_col.to_string()
+            };
+            let new_rhs_col = if from_ref != from_table {
+                rhs_col
+                    .strip_prefix(&format!("{from_table}."))
+                    .map(|col| format!("{from_ref}.{col}"))
+                    .unwrap_or_else(|| rhs_col.to_string())
+            } else {
+                rhs_col.to_string()
+            };
+            let table_clause = if dup { format!("{tt} {active_alias}") } else { tt.clone() };
+            let sql = format!("{kind} {table_clause} ON {new_lhs_col} = {new_rhs_col}");
+            return Some((sql, Some(active_alias)));
+        }
+    }
+    if from_ref != from_table && tail.contains(" JOIN ") {
+        if let Some((head_before_on, after_on)) = tail.split_once(" ON ")
+            && let Some((lhs_col, after_eq)) = after_on.split_once(" = ")
+            && let Some(rest_after_owner) = after_eq.strip_prefix(&format!("{from_table}."))
+        {
+            if let Some(tt) = target_table {
+                seen_tables.insert(tt);
+            }
+            let rewritten = format!("{head_before_on} ON {lhs_col} = {from_ref}.{rest_after_owner}");
+            return Some((format!("{kind} {rewritten}"), None));
+        }
+    }
+    if let Some(tt) = target_table {
+        seen_tables.insert(tt);
+    }
+    Some((format!("{kind} {tail}"), None))
+}
+
+fn join_spec_sql_with_seen(
+    model: &ClassId,
+    spec: &Expr,
+    kind: &str,
+    parent_alias: Option<&str>,
+    seen_tables: &mut std::collections::HashSet<String>,
+    ctx: &Ctx,
+) -> Option<String> {
     match &*spec.node {
         ExprNode::Lit { value: Literal::Sym { value } } => {
-            Some(format!("{kind} {}", ctx.assocs.join_tail(model, value)?))
+            let (sql, _) = single_join_sql(model, value, kind, parent_alias, seen_tables, ctx)?;
+            Some(sql)
         }
         ExprNode::Hash { entries, .. } if !entries.is_empty() => {
             let mut out = String::new();
@@ -5870,14 +5979,14 @@ fn join_spec_sql(model: &ClassId, spec: &Expr, kind: &str, ctx: &Ctx) -> Option<
                 let ExprNode::Lit { value: Literal::Sym { value: name } } = &*k.node else {
                     return None;
                 };
-                let head = ctx.assocs.join_tail(model, name)?;
+                let (head_sql, next_alias) = single_join_sql(model, name, kind, parent_alias, seen_tables, ctx)?;
                 let next = ctx.assocs.assoc_target(model, name)?.clone();
                 if !out.is_empty() {
                     out.push(' ');
                 }
-                out.push_str(&format!("{kind} {head}"));
+                out.push_str(&head_sql);
                 out.push(' ');
-                out.push_str(&join_spec_sql(&next, v, kind, ctx)?);
+                out.push_str(&join_spec_sql_with_seen(&next, v, kind, next_alias.as_deref(), seen_tables, ctx)?);
             }
             Some(out)
         }
@@ -5887,7 +5996,7 @@ fn join_spec_sql(model: &ClassId, spec: &Expr, kind: &str, ctx: &Ctx) -> Option<
                 if !out.is_empty() {
                     out.push(' ');
                 }
-                out.push_str(&join_spec_sql(model, el, kind, ctx)?);
+                out.push_str(&join_spec_sql_with_seen(model, el, kind, parent_alias, seen_tables, ctx)?);
             }
             Some(out)
         }
@@ -6117,8 +6226,10 @@ fn lower_relation_args(
     match canonical {
         "joins" | "left_outer_joins" | "left_joins" => {
             let kind = if canonical == "joins" { "INNER JOIN" } else { "LEFT OUTER JOIN" };
+            let mut seen_tables = std::collections::HashSet::new();
+            seen_tables.insert(ctx.assocs.table_for(model));
             for a in args {
-                if let Some(sql) = join_spec_sql(model, a, kind, ctx) {
+                if let Some(sql) = join_spec_sql_with_seen(model, a, kind, None, &mut seen_tables, ctx) {
                     *a.node = join_sql_node(a.span, sql);
                     a.ty = Some(crate::ty::Ty::Str);
                 }
@@ -7865,7 +7976,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                 if guard_unsaved {
                                     let ty = expr.ty.clone();
                                     let created = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
-                                    let owner_new = put(span, Some(owner_first), Symbol::from("new_record?"), vec![], None, false);
+                                    let owner_persisted = put(span, Some(owner_first), Symbol::from("persisted?"), vec![], None, false);
                                     let refusal = put(
                                         span,
                                         None,
@@ -7877,7 +7988,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                         None,
                                         true,
                                     );
-                                    let check = syn(span, ExprNode::If { cond: owner_new, then_branch: refusal, else_branch: syn(span, ExprNode::Lit { value: Literal::Nil }) });
+                                    let check = syn(span, ExprNode::If { cond: owner_persisted, then_branch: syn(span, ExprNode::Lit { value: Literal::Nil }), else_branch: refusal });
                                     *expr = syn(span, ExprNode::Seq { exprs: vec![check, created] });
                                     expr.ty = ty;
                                 }

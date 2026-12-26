@@ -2274,8 +2274,8 @@ pub(crate) fn params_source_class(
             }
         }
     }
-    if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node {
-        if args.is_empty() {
+    if let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node {
+        if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) && args.is_empty() {
             return helpers.get(method).cloned();
         }
     }
@@ -2712,6 +2712,9 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         if spec.ruby_values {
             methods.push(synth_to_hash(&spec.class_id));
             methods.push(synth_slice(spec));
+            if spec.preserve_nil_index && !spec.fields.iter().any(|f| f.as_str() == "fetch") {
+                methods.push(super::params_values::fetch_method(spec));
+            }
         }
         if spec.lookup_methods.contains(&Symbol::from("require")) {
             methods.push(super::params_values::require_method(spec));
@@ -2725,7 +2728,7 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         if spec.wants_as_json {
             methods.push(synth_as_json(&spec.class_id));
         }
-        if spec.wants_merge && !spec.fields.iter().any(|f| f.as_str() == "merge") {
+        if (spec.wants_merge || spec.preserve_nil_index) && !spec.fields.iter().any(|f| f.as_str() == "merge") {
             methods.push(super::params_values::merge_method(spec));
         }
         if spec.wants_to_attrs {

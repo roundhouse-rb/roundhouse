@@ -152,6 +152,16 @@ module ActionDispatch
       @notice.nil? && @alert.nil? && @others.empty?
     end
 
+    def clear
+      @notice = nil
+      @alert = nil
+      @notice_was = nil
+      @alert_was = nil
+      @others.clear
+      @discard.clear
+      self
+    end
+
     def keys
       result = []
       result.push("notice") if !@notice.nil?

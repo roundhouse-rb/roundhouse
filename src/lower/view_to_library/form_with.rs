@@ -39,6 +39,8 @@ pub(super) struct FormWithComponents {
     pub(super) opts_entries: Vec<(Expr, Expr)>,
     /// `namespace:` — Rails' generated-id prefix. Empty when absent.
     pub(super) id_prefix: String,
+    /// Dynamic `namespace:` expression when not a compile-time literal.
+    pub(super) id_prefix_expr: Option<Expr>,
 }
 
 /// Inline-expand `<%= form_tag(action, opts) do ...inner... %>` — the
@@ -86,6 +88,7 @@ pub(super) fn emit_form_tag_inline(args: &[Expr], block: &Expr, ctx: &ViewCtx) -
             .unwrap_or_else(|| lit_sym(Symbol::from("post"))),
         opts_entries,
         id_prefix: String::new(),
+        id_prefix_expr: None,
     };
     let mut out: Vec<Expr> = Vec::new();
     let mut comps = bind_action(&mut out, comps, "tag_form_action_rh");
@@ -206,6 +209,7 @@ pub(super) fn emit_form_with_blockless(args: &[Expr], ctx: &ViewCtx) -> Option<V
         method: method.clone(),
         opts_entries: entries,
         id_prefix: String::new(),
+        id_prefix_expr: None,
     };
     let mut out: Vec<Expr> = form_with_entry(ctx).into_iter().collect();
     let mut comps = bind_action(&mut out, comps, "form_action_rh");
@@ -343,6 +347,89 @@ fn emit_form_inline(
 
     let synth_record = format!("{}_record", form_param.as_str());
     let Some(comps) = classify_form_with_components(args, ctx, &synth_record) else {
+        // Dynamic options Hash / keyword splat (`form_with(**footer) do ... end`)
+        // on the Ruby family: render `<form ...>` + hidden inputs at runtime via
+        // `ViewHelpers.form_with_open_tag`, walk the block body, and close `</form>`.
+        // Skip argument-forwarding nodes (`**`, `...`, `ForwardKeywordsWithPairs`)
+        // which are call-argument syntax rather than assignable Ruby expressions.
+        let is_assignable_opts = |e: &Expr| -> bool {
+            let mut has_forward = false;
+            fn scan(n: &Expr, bad: &mut bool) {
+                if matches!(
+                    &*n.node,
+                    ExprNode::ForwardArgs
+                        | ExprNode::ForwardKeywords
+                        | ExprNode::ForwardKeywordsWithPairs { .. }
+                ) {
+                    *bad = true;
+                    return;
+                }
+                if let ExprNode::Hash { entries, .. } = &*n.node {
+                    for (k, v) in entries {
+                        if matches!(
+                            &*k.node,
+                            ExprNode::KeywordSplat { .. }
+                                | ExprNode::ForwardKeywords
+                                | ExprNode::ForwardKeywordsWithPairs { .. }
+                        ) || matches!(
+                            &*v.node,
+                            ExprNode::ForwardArgs
+                                | ExprNode::ForwardKeywords
+                                | ExprNode::ForwardKeywordsWithPairs { .. }
+                        ) {
+                            *bad = true;
+                            return;
+                        }
+                    }
+                }
+                n.node.for_each_child(&mut |c| scan(c, bad));
+            }
+            scan(e, &mut has_forward);
+            !has_forward
+        };
+        if ctx.form_with_entry && form_for.is_none() && args.len() == 1 && is_assignable_opts(&args[0]) {
+            let raw_opts = match &*args[0].node {
+                ExprNode::KeywordSplat { value } => value,
+                _ => &args[0],
+            };
+            let mut opts_expr = rewrite_helpers_in_expr(raw_opts, ctx);
+            opts_expr.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+            let opts_var = Symbol::from(format!("{}_opts_rh", form_param.as_str()));
+            let mut out: Vec<Expr> = form_with_entry(ctx).into_iter().collect();
+            out.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: LValue::Var { id: VarId(0), name: opts_var.clone() },
+                    value: opts_expr,
+                },
+            ));
+            let opts_ref = || Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: opts_var.clone() });
+            let dyn_has_file = block_has_file_field(body, form_param.as_str(), ctx);
+            let open_args = if dyn_has_file {
+                vec![opts_ref(), Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } })]
+            } else {
+                vec![opts_ref()]
+            };
+            out.push(accumulator_append_call(
+                view_helpers_call("form_with_open_tag", open_args),
+                ctx,
+            ));
+            let inner_ctx = if let Some(param) = params.first() {
+                out.push(Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Assign {
+                        target: LValue::Var { id: VarId(0), name: param.clone() },
+                        value: view_helpers_call("form_with_builder", vec![opts_ref()]),
+                    },
+                ));
+                ctx.with_locals([param.as_str().to_string()]).inlined()
+            } else {
+                ctx.inlined()
+            };
+            out.extend(walk_body(body, &inner_ctx));
+            out.push(accumulator_append_call(lit_str("</form>".to_string()), ctx));
+            return out;
+        }
         // Non-resource form_with (no `model:` kwarg) — fall back to a
         // safe-empty append so the file still parses. Real fixtures
         // always pass `model:`; if this shape becomes load-bearing,
@@ -511,6 +598,17 @@ fn emit_form_inline(
         out.push(build_builder_assign(builder));
         builder_bound = true;
     }
+    let id_prefix_expr = comps.id_prefix_expr.as_ref().map(|expr| {
+        let ns_var = Symbol::from(format!("{form_param_str}_ns_rh"));
+        out.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: ns_var.clone() },
+                value: expr.clone(),
+            },
+        ));
+        Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: ns_var })
+    });
     let mut inner_ctx = ctx.with_locals([form_param_str.to_string()]);
     inner_ctx.form_records.push(FormBuilderBinding {
         form_param: form_param_str.to_string(),
@@ -519,6 +617,7 @@ fn emit_form_inline(
         record_var: record_var.clone(),
         form_method_var,
         id_prefix: comps.id_prefix.clone(),
+        id_prefix_expr,
         recordless: !comps.model_name.is_empty() && matches!(&*comps.model.node, ExprNode::Lit { value: Literal::Nil }),
         builder: (!overridden.is_empty()).then(|| custom_builder(args)).flatten(),
         overridden,
@@ -534,10 +633,12 @@ fn emit_form_inline(
     let body = if keeps_field_id {
         body
     } else {
+        let id_prefix_expr = inner_ctx.form_records.last().and_then(|b| b.id_prefix_expr.as_ref());
         rewrite_form_field_id_reads(
             &body,
             form_param_str,
             &comps.id_prefix,
+            id_prefix_expr,
             &comps.model_name,
             ctx.dynamic_form_fields,
         )
@@ -1075,6 +1176,12 @@ pub(super) fn emit_tag_builder_inline(
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     }
 
+    // Dynamic tag dispatch (`tag.public_send(expr, ...)`, `tag.send(expr, ...)`):
+    // the first positional argument is the tag name expression, not an HTML element
+    // literally named `<public-send>`.
+    let is_dynamic_send = matches!(element, "public_send" | "send" | "__send__");
+    let mut dynamic_name_expr: Option<Expr> = None;
+
     // The builder's attributes come from trailing opts hashes and keyword splats (`**attrs`).
     let mut opts: Vec<(Expr, Expr)> = Vec::new();
     for arg in args {
@@ -1093,8 +1200,47 @@ pub(super) fn emit_tag_builder_inline(
                     arg.clone(),
                 ));
             }
+            _ if is_dynamic_send && dynamic_name_expr.is_none() => {
+                dynamic_name_expr = Some(arg.clone());
+            }
             _ => {}
         }
+    }
+
+    if let Some(name_expr) = dynamic_name_expr {
+        let local_name = Symbol::from(format!("__tag_el_{}", name_expr.span.start));
+        let rewritten_name = rewrite_helpers_in_expr(&name_expr, ctx);
+        let dasherized = send(
+            Some(send(Some(rewritten_name), "to_s", Vec::new(), None, false)),
+            "tr",
+            vec![lit_str("_".to_string()), lit_str("-".to_string())],
+            None,
+            true,
+        );
+        let validated = view_helpers_call("content_tag_name", vec![dasherized]);
+        let assign = Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Var { id: crate::ident::VarId(0), name: local_name.clone() },
+                value: validated,
+            },
+        );
+        let mut out: Vec<Expr> = vec![assign];
+        out.push(emit_open_dynamic_builder_tag(super::var_ref(local_name.clone()), &opts, ctx));
+        let inner_ctx = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
+        out.extend(walk_body(body, &inner_ctx));
+        let close_interp = Expr::new(
+            Span::synthetic(),
+            ExprNode::StringInterp {
+                parts: vec![
+                    InterpPart::Text { value: "</".to_string() },
+                    InterpPart::Expr { expr: super::var_ref(local_name) },
+                    InterpPart::Text { value: ">".to_string() },
+                ],
+            },
+        );
+        out.push(accumulator_append_call(close_interp, ctx));
+        return out;
     }
 
     let tag_name = element.replace('_', "-");
@@ -1118,6 +1264,8 @@ pub(super) fn emit_tag_builder_void_or_content(
     args: &[Expr],
     ctx: &ViewCtx,
 ) -> Vec<Expr> {
+    let is_dynamic_send = matches!(element, "public_send" | "send" | "__send__");
+    let mut dynamic_name_expr: Option<Expr> = None;
     let mut opts: Vec<(Expr, Expr)> = Vec::new();
     let mut content: Option<Expr> = None;
     for arg in args {
@@ -1136,9 +1284,79 @@ pub(super) fn emit_tag_builder_void_or_content(
                     arg.clone(),
                 ));
             }
+            _ if is_dynamic_send && dynamic_name_expr.is_none() => {
+                dynamic_name_expr = Some(arg.clone());
+            }
             _ if content.is_none() => content = Some(arg.clone()),
             _ => {}
         }
+    }
+
+    if let Some(name_expr) = dynamic_name_expr {
+        let local_name = Symbol::from(format!("__tag_el_{}", name_expr.span.start));
+        let rewritten_name = rewrite_helpers_in_expr(&name_expr, ctx);
+        let dasherized = send(
+            Some(send(Some(rewritten_name), "to_s", Vec::new(), None, false)),
+            "tr",
+            vec![lit_str("_".to_string()), lit_str("-".to_string())],
+            None,
+            true,
+        );
+        let validated = view_helpers_call("content_tag_name", vec![dasherized]);
+        let assign = Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Var { id: crate::ident::VarId(0), name: local_name.clone() },
+                value: validated,
+            },
+        );
+        let mut out: Vec<Expr> = vec![
+            assign,
+            emit_open_dynamic_builder_tag(super::var_ref(local_name.clone()), &opts, ctx),
+        ];
+        let mut body_stmts: Vec<Expr> = Vec::new();
+        if let Some(c) = content {
+            let rewritten = rewrite_helpers_in_expr(&c, ctx);
+            let safe = super::walker::safe_buffer_value(&rewritten, ctx);
+            let is_safe = safe.is_some();
+            let value = safe.unwrap_or(rewritten);
+            let text = send(Some(value), "to_s", Vec::new(), None, false);
+            let written = if is_safe { text } else { view_helpers_call("html_escape", vec![text]) };
+            body_stmts.push(accumulator_append_call(written, ctx));
+        }
+        let close_interp = Expr::new(
+            Span::synthetic(),
+            ExprNode::StringInterp {
+                parts: vec![
+                    InterpPart::Text { value: "</".to_string() },
+                    InterpPart::Expr { expr: super::var_ref(local_name.clone()) },
+                    InterpPart::Text { value: ">".to_string() },
+                ],
+            },
+        );
+        body_stmts.push(accumulator_append_call(close_interp, ctx));
+        let void_list = Expr::new(
+            Span::synthetic(),
+            ExprNode::Array {
+                elements: VOID_ELEMENTS.iter().map(|v| lit_str((*v).to_string())).collect(),
+                style: Default::default(),
+            },
+        );
+        let is_void = send(Some(void_list), "include?", vec![super::var_ref(local_name)], None, true);
+        let non_void_body = if body_stmts.len() == 1 {
+            body_stmts.pop().unwrap()
+        } else {
+            Expr::new(Span::synthetic(), ExprNode::Seq { exprs: body_stmts })
+        };
+        out.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond: is_void,
+                then_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+                else_branch: non_void_body,
+            },
+        ));
+        return out;
     }
 
     let tag_name = element.replace('_', "-");
@@ -1187,6 +1405,8 @@ pub(super) fn emit_tag_builder_void_or_content_expr(
     args: &[Expr],
     ctx: &ViewCtx,
 ) -> Expr {
+    let is_dynamic_send = matches!(element, "public_send" | "send" | "__send__");
+    let mut dynamic_name_expr: Option<Expr> = None;
     let mut opts: Vec<(Expr, Expr)> = Vec::new();
     let mut content: Option<Expr> = None;
     for arg in args {
@@ -1205,9 +1425,79 @@ pub(super) fn emit_tag_builder_void_or_content_expr(
                     arg.clone(),
                 ));
             }
+            _ if is_dynamic_send && dynamic_name_expr.is_none() => {
+                dynamic_name_expr = Some(arg.clone());
+            }
             _ if content.is_none() => content = Some(arg.clone()),
             _ => {}
         }
+    }
+    if let Some(name_expr) = dynamic_name_expr {
+        let local_name = Symbol::from(format!("__tag_el_{}", name_expr.span.start));
+        let rewritten_name = rewrite_helpers_in_expr(&name_expr, ctx);
+        let dasherized = send(
+            Some(send(Some(rewritten_name), "to_s", Vec::new(), None, false)),
+            "tr",
+            vec![lit_str("_".to_string()), lit_str("-".to_string())],
+            None,
+            true,
+        );
+        let validated = view_helpers_call("content_tag_name", vec![dasherized]);
+        let assign = Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Var { id: crate::ident::VarId(0), name: local_name.clone() },
+                value: validated,
+            },
+        );
+        let mut open_parts: Vec<InterpPart> = vec![
+            InterpPart::Text { value: "<".to_string() },
+            InterpPart::Expr { expr: super::var_ref(local_name.clone()) },
+        ];
+        let rewritten: Vec<(Expr, Expr)> = opts
+            .iter()
+            .map(|(k, v)| {
+                if matches!(&*k.node, ExprNode::KeywordSplat { .. }) {
+                    (k.clone(), rewrite_helpers_in_expr(v, ctx))
+                } else {
+                    (k.clone(), rewrite_helpers_in_expr(&simplify_opts_value(k, v), ctx))
+                }
+            })
+            .collect();
+        super::attr_parts::append_attr_parts(&mut open_parts, &rewritten);
+        open_parts.push(InterpPart::Text { value: ">".to_string() });
+        let mut full_parts = open_parts.clone();
+        if let Some(c) = content {
+            let rewritten_c = rewrite_helpers_in_expr(&c, ctx);
+            let written = match super::walker::safe_buffer_value(&rewritten_c, ctx) {
+                Some(safe) => send(Some(safe), "to_s", Vec::new(), None, false),
+                None => view_helpers_call("html_escape", vec![send(Some(rewritten_c), "to_s", Vec::new(), None, false)]),
+            };
+            full_parts.push(InterpPart::Expr { expr: written });
+        }
+        full_parts.push(InterpPart::Text { value: "</".to_string() });
+        full_parts.push(InterpPart::Expr { expr: super::var_ref(local_name.clone()) });
+        full_parts.push(InterpPart::Text { value: ">".to_string() });
+        let void_list = Expr::new(
+            Span::synthetic(),
+            ExprNode::Array {
+                elements: VOID_ELEMENTS.iter().map(|v| lit_str((*v).to_string())).collect(),
+                style: Default::default(),
+            },
+        );
+        let is_void = send(Some(void_list), "include?", vec![super::var_ref(local_name)], None, true);
+        let html = Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond: is_void,
+                then_branch: Expr::new(Span::synthetic(), ExprNode::StringInterp { parts: open_parts }),
+                else_branch: Expr::new(Span::synthetic(), ExprNode::StringInterp { parts: full_parts }),
+            },
+        );
+        return view_helpers_call(
+            "raw",
+            vec![Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![assign, html] })],
+        );
     }
     let element = &*element.replace('_', "-");
     let ahead = match &content {
@@ -1255,25 +1545,36 @@ pub(super) fn emit_tag_builder_void_or_content_expr(
     )
 }
 
+const VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "meta", "source", "track", "wbr",
+];
+
 /// Rails' `TagBuilder::VOID_ELEMENTS` — elements that never take
 /// content, so they render with no closing tag.
 fn is_void_element(name: &str) -> bool {
-    matches!(
-        name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "keygen"
-            | "link"
-            | "meta"
-            | "source"
-            | "track"
-            | "wbr"
+    VOID_ELEMENTS.contains(&name)
+}
+
+fn emit_open_dynamic_builder_tag(name_expr: Expr, opts: &[(Expr, Expr)], ctx: &ViewCtx) -> Expr {
+    let mut parts: Vec<InterpPart> = vec![
+        InterpPart::Text { value: "<".to_string() },
+        InterpPart::Expr { expr: name_expr },
+    ];
+    let rewritten: Vec<(Expr, Expr)> = opts
+        .iter()
+        .map(|(k, v)| {
+            if matches!(&*k.node, ExprNode::KeywordSplat { .. }) {
+                (k.clone(), rewrite_helpers_in_expr(v, ctx))
+            } else {
+                (k.clone(), rewrite_helpers_in_expr(&simplify_opts_value(k, v), ctx))
+            }
+        })
+        .collect();
+    super::attr_parts::append_attr_parts(&mut parts, &rewritten);
+    parts.push(InterpPart::Text { value: ">".to_string() });
+    accumulator_append_call(
+        Expr::new(Span::synthetic(), ExprNode::StringInterp { parts }),
+        ctx,
     )
 }
 
@@ -1324,13 +1625,18 @@ fn route_helperize(url: Expr, route_helpers: &impl Fn() -> Expr, ctx: &ViewCtx) 
         // local / helper resolution, while letting record locals (`url: comment`,
         // `url: new_message`) fall through to the record-path resolver below.
         let is_route_name = m.ends_with("_path") || m.ends_with("_url");
+        let known_drawn_route = ctx.route_helper_names.is_empty()
+            || ctx.route_helper_names.contains(m)
+            || m.strip_suffix("_url")
+                .is_some_and(|stem| ctx.route_helper_names.contains(&format!("{stem}_path")));
         if is_route_name
             && !ctx.model_singulars.contains(m)
             && !ctx.ivar_models.contains_key(m)
             && ((args.is_empty()
                 && (ctx.locals.iter().any(|l| l == m)
                     || ctx.assigned_locals.iter().any(|l| l == m)))
-                || ctx.app_helper_names.contains(m))
+                || ctx.app_helper_names.contains(m)
+                || !known_drawn_route)
         {
             return rewrite_helpers_in_expr(&url, ctx);
         }
@@ -1507,6 +1813,7 @@ fn classify_form_with_components(
     let mut url_expr: Option<Expr> = None;
     let mut method_expr: Option<Expr> = None;
     let mut namespace: Option<String> = None;
+    let mut namespace_expr: Option<Expr> = None;
     let mut scope: Option<String> = None;
     let mut opts_entries: Vec<(Expr, Expr)> = Vec::new();
 
@@ -1557,6 +1864,8 @@ fn classify_form_with_components(
                         "namespace" => {
                             if let Some(ns) = str_or_sym_literal(v) {
                                 namespace = Some(ns);
+                            } else if ctx.form_with_entry {
+                                namespace_expr = Some(rewrite_helpers_in_expr(v, ctx));
                             }
                             continue;
                         }
@@ -1597,6 +1906,7 @@ fn classify_form_with_components(
                 method: method_expr.clone().unwrap_or_else(default_post),
                 opts_entries,
                 id_prefix: namespace.clone().unwrap_or_default(),
+                id_prefix_expr: namespace_expr.clone(),
             });
         }
     };
@@ -1625,6 +1935,7 @@ fn classify_form_with_components(
             method,
             opts_entries,
             id_prefix: namespace.clone().unwrap_or_default(),
+            id_prefix_expr: namespace_expr.clone(),
         });
     }
 
@@ -1686,6 +1997,7 @@ fn classify_form_with_components(
             method,
             opts_entries,
             id_prefix: namespace.clone().unwrap_or_default(),
+            id_prefix_expr: namespace_expr.clone(),
         });
     }
 
@@ -1787,6 +2099,7 @@ fn classify_form_with_components(
             method,
             opts_entries,
             id_prefix: namespace.clone().unwrap_or_default(),
+            id_prefix_expr: namespace_expr.clone(),
         });
     }
 
@@ -1876,6 +2189,7 @@ fn classify_form_with_components(
         method,
         opts_entries,
         id_prefix: namespace.unwrap_or_default(),
+        id_prefix_expr: namespace_expr,
     })
 }
 
@@ -2003,6 +2317,10 @@ fn record_model_name(model: &Expr, ctx: &ViewCtx, fallback: &str) -> String {
         .get(name)
         .cloned()
         .or(typed)
+        .or_else(|| {
+            let bare = strip_yield_local_prefix(name);
+            ctx.model_param_keys.values().find(|k| k.as_str() == bare).cloned()
+        })
         .unwrap_or_else(|| fallback.to_string())
 }
 
@@ -2470,6 +2788,7 @@ pub(super) fn rewrite_form_field_id_reads(
     body: &Expr,
     form_param: &str,
     id_prefix: &str,
+    id_prefix_expr: Option<&Expr>,
     model_name: &str,
     dynamic_form_fields: bool,
 ) -> Expr {
@@ -2477,6 +2796,7 @@ pub(super) fn rewrite_form_field_id_reads(
         e: &Expr,
         form_param: &str,
         id_prefix: &str,
+        id_prefix_expr: Option<&Expr>,
         model_name: &str,
         dynamic_form_fields: bool,
     ) -> Expr {
@@ -2491,20 +2811,23 @@ pub(super) fn rewrite_form_field_id_reads(
             && !args.is_empty()
             && form_param_ref_name(r).is_some_and(|n| n == form_param)
         {
-            let (pos_args, kw_namespace): (&[Expr], Option<String>) = match args.last().map(|a| &*a.node) {
-                Some(ExprNode::Hash { entries, kwargs: true }) => {
-                    let only_ns = entries.iter().all(|(k, _)| {
-                        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "namespace")
-                    });
-                    if only_ns {
-                        let ns = entries.iter().find_map(|(_, v)| str_or_sym_literal(v));
-                        (&args[..args.len() - 1], ns)
-                    } else {
-                        (args, None)
+            let (pos_args, kw_ns_lit, kw_ns_expr, has_explicit_ns): (&[Expr], Option<String>, Option<&Expr>, bool) =
+                match args.last().map(|a| &*a.node) {
+                    Some(ExprNode::Hash { entries, kwargs: true }) => {
+                        let only_ns = entries.iter().all(|(k, _)| {
+                            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "namespace")
+                        });
+                        if only_ns {
+                            let val = entries.iter().rev().map(|(_, v)| v).next();
+                            let lit = val.and_then(str_or_sym_literal);
+                            let dyn_expr = if lit.is_none() { val } else { None };
+                            (&args[..args.len() - 1], lit, dyn_expr, val.is_some())
+                        } else {
+                            (args, None, None, false)
+                        }
                     }
-                }
-                _ => (args, None),
-            };
+                    _ => (args, None, None, false),
+                };
             if !pos_args.is_empty()
                 && !pos_args.iter().any(|a| {
                     matches!(
@@ -2515,9 +2838,12 @@ pub(super) fn rewrite_form_field_id_reads(
                     )
                 })
             {
-                let effective_prefix = kw_namespace.as_deref().unwrap_or(id_prefix);
+                let dyn_prefix_expr = if has_explicit_ns { kw_ns_expr } else { id_prefix_expr };
+                let effective_prefix = kw_ns_lit.as_deref().unwrap_or(id_prefix);
                 let all_literals: Option<Vec<String>> = pos_args.iter().map(str_or_sym_literal).collect();
-                if let Some(parts) = all_literals {
+                if dyn_prefix_expr.is_none()
+                    && let Some(parts) = all_literals
+                {
                     let mut id = super::field_id(effective_prefix, model_name, &parts[0]);
                     for suffix in &parts[1..] {
                         if !suffix.is_empty() {
@@ -2530,12 +2856,13 @@ pub(super) fn rewrite_form_field_id_reads(
                     return Expr::new(e.span, ExprNode::Lit { value: Literal::Str { value: id } });
                 }
                 if dynamic_form_fields {
-                    let mut call_args = vec![
-                        lit_str(effective_prefix.to_string()),
-                        lit_str(model_name.to_string()),
-                    ];
+                    let prefix_arg = match dyn_prefix_expr {
+                        Some(pe) => walk(pe, form_param, id_prefix, id_prefix_expr, model_name, dynamic_form_fields),
+                        None => lit_str(effective_prefix.to_string()),
+                    };
+                    let mut call_args = vec![prefix_arg, lit_str(model_name.to_string())];
                     for a in pos_args {
-                        call_args.push(walk(a, form_param, id_prefix, model_name, dynamic_form_fields));
+                        call_args.push(walk(a, form_param, id_prefix, id_prefix_expr, model_name, dynamic_form_fields));
                     }
                     return view_helpers_call("form_field_id", call_args);
                 }
@@ -2543,11 +2870,11 @@ pub(super) fn rewrite_form_field_id_reads(
         }
         let mut out = e.clone();
         out.node.for_each_child_mut(&mut |c| {
-            *c = walk(c, form_param, id_prefix, model_name, dynamic_form_fields);
+            *c = walk(c, form_param, id_prefix, id_prefix_expr, model_name, dynamic_form_fields);
         });
         out
     }
-    walk(body, form_param, id_prefix, model_name, dynamic_form_fields)
+    walk(body, form_param, id_prefix, id_prefix_expr, model_name, dynamic_form_fields)
 }
 
 /// Replace `<form_param>.index` reads with what Rails' builder holds as its `index`: a nested collection child's

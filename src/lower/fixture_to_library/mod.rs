@@ -34,7 +34,7 @@ use crate::App;
 /// LibraryClass. Returns an empty Vec when the app has no fixtures
 /// (apps without test fixtures skip the artifact).
 pub fn lower_fixtures_to_library_classes(app: &App) -> Vec<LibraryClass> {
-    lower_fixtures(app, false)
+    lower_fixtures(app, false, false)
 }
 
 /// [`lower_fixtures_to_library_classes`] for the Ruby family, whose
@@ -44,10 +44,19 @@ pub fn lower_fixtures_to_library_classes(app: &App) -> Vec<LibraryClass> {
 /// insert leaves the key to the database, so its rows keep being found
 /// by position, where the next rowid puts them.
 pub fn lower_fixtures_to_library_classes_keeping_keys(app: &App) -> Vec<LibraryClass> {
-    lower_fixtures(app, true)
+    lower_fixtures(app, true, false)
 }
 
-fn lower_fixtures(app: &App, keeps_keys: bool) -> Vec<LibraryClass> {
+/// [`lower_fixtures_to_library_classes_keeping_keys`] for CRuby/JRuby:
+/// rows without an explicit `id:` receive Rails' deterministic
+/// `ActiveRecord::FixtureSet.identify(label)` (`Zlib.crc32(label) % (2**30 - 1)`),
+/// so fixture rows match Rails' IDs instead of colliding with small
+/// sequential integers like `1`.
+pub fn lower_fixtures_to_library_classes_identified(app: &App) -> Vec<LibraryClass> {
+    lower_fixtures(app, true, true)
+}
+
+fn lower_fixtures(app: &App, keeps_keys: bool, identify_labels: bool) -> Vec<LibraryClass> {
     let lowered = crate::lower::lower_fixtures(app);
     // `by_label` is DEMAND-GATED — emitted only for a fixture some test
     // body reaches with a variable label. Unconditionally is wrong, and
@@ -68,7 +77,7 @@ fn lower_fixtures(app: &App, keeps_keys: bool) -> Vec<LibraryClass> {
             let temporal = temporal_columns(app, &f.class);
             let json_cols = json_columns(app, &f.class);
             let sequence = sequence_reset(app, &f.class);
-            build_fixture_class(f, &lowered, dynamic.contains(&f.name), &defaults, &temporal, &json_cols, sequence.as_deref(), keeps_keys)
+            build_fixture_class(f, &lowered, dynamic.contains(&f.name), &defaults, &temporal, &json_cols, sequence.as_deref(), keeps_keys, identify_labels)
         })
         .collect()
 }
@@ -195,6 +204,7 @@ fn build_fixture_class(
     json_cols: &HashSet<Symbol>,
     sequence: Option<&str>,
     keeps_keys: bool,
+    identify_labels: bool,
 ) -> LibraryClass {
     let owner_name = format!("{}Fixtures", camelize(f.name.as_str()));
     let owner_id = ClassId(Symbol::from(owner_name.clone()));
@@ -209,7 +219,7 @@ fn build_fixture_class(
         .iter()
         .enumerate()
         .map(|(idx, r)| {
-            let body = build_find_call(&f.class, record_id(idx, r, keeps_keys));
+            let body = build_find_call(&f.class, record_id(idx, r, keeps_keys, identify_labels));
             MethodDef {
                 visibility: crate::dialect::MethodVisibility::Public,
                 unsupported_formals: None,
@@ -260,7 +270,7 @@ fn build_fixture_class(
             from_keyword: false,
             from_kwrest: false,
         }],
-        body: build_by_label_body(&f.class, &f.records, keeps_keys),
+        body: build_by_label_body(&f.class, &f.records, keeps_keys, identify_labels),
         signature: Some(fn_sig(
             vec![(Symbol::from("label"), Ty::Untyped)],
             class_ty.clone(),
@@ -278,7 +288,7 @@ fn build_fixture_class(
     // the DB by `<Class>.new({...attrs...}).save`. Inserts happen in
     // 1-indexed file order so the autoincrement column matches the
     // ids the label methods look up. Body is a Seq of Sends.
-    let mut load_body = build_load_method_body(&f.class, &f.records, &f.preamble, &f.file_blobs, all, defaults, temporal, json_cols, keeps_keys);
+    let mut load_body = build_load_method_body(&f.class, &f.records, &f.preamble, &f.file_blobs, all, defaults, temporal, json_cols, keeps_keys, identify_labels);
     if let (Some(sql), ExprNode::Seq { exprs }) = (sequence, &mut *load_body.node) {
         exprs.push(db_exec(sql));
     }
@@ -381,7 +391,7 @@ fn db_exec(sql: &str) -> Expr {
 /// `.to_s` on the way in so a Symbol and a String both hit — Rails'
 /// accessor takes `users(:david)` and `users("david")` alike, and the
 /// variable that reaches here has already lost which one it was.
-fn build_by_label_body(cls: &ClassId, records: &[LoweredFixtureRecord], keeps_keys: bool) -> Expr {
+fn build_by_label_body(cls: &ClassId, records: &[LoweredFixtureRecord], keeps_keys: bool, identify_labels: bool) -> Expr {
     let label_var = with_ty(
         Expr::new(
             Span::synthetic(),
@@ -431,7 +441,7 @@ fn build_by_label_body(cls: &ClassId, records: &[LoweredFixtureRecord], keeps_ke
             Span::synthetic(),
             ExprNode::If {
                 cond,
-                then_branch: build_find_call(cls, record_id(idx, r, keeps_keys)),
+                then_branch: build_find_call(cls, record_id(idx, r, keeps_keys, identify_labels)),
                 else_branch: chain,
             },
         );
@@ -439,12 +449,28 @@ fn build_by_label_body(cls: &ClassId, records: &[LoweredFixtureRecord], keeps_ke
     chain
 }
 
+/// Rails' `ActiveRecord::FixtureSet.identify(label)` for integer primary keys:
+/// `Zlib.crc32(label.to_s) % (2**30 - 1)`. Pure Rust IEEE CRC32 so the
+/// `wasm32-wasip1` build does not depend on host-only `flate2`.
+fn fixture_identify(label: &str) -> i64 {
+    const MAX_ID: u32 = (1 << 30) - 1;
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in label.as_bytes() {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    ((!crc) % MAX_ID) as i64
+}
+
 /// The id a fixture row is stored and found under: on a target that
 /// `keeps_keys`, the integer its own `id:` gives, as Rails' `FixtureSet`
-/// keeps a row's explicit key; else its 1-based position in the file.
+/// keeps a row's explicit key; else when `identify_labels` is set, Rails'
+/// `FixtureSet.identify(label)`; else its 1-based position in the file.
 /// An `id:` the YAML does not give as an integer literal (an ERB tag)
-/// keeps the position.
-fn record_id(idx: usize, r: &LoweredFixtureRecord, keeps_keys: bool) -> i64 {
+/// falls back to the unlabeled key.
+fn record_id(idx: usize, r: &LoweredFixtureRecord, keeps_keys: bool, identify_labels: bool) -> i64 {
     if !keeps_keys {
         return (idx + 1) as i64;
     }
@@ -455,7 +481,13 @@ fn record_id(idx: usize, r: &LoweredFixtureRecord, keeps_keys: bool) -> i64 {
             LoweredFixtureValue::Literal { raw, .. } => raw.trim().parse::<i64>().ok(),
             _ => None,
         })
-        .unwrap_or((idx + 1) as i64)
+        .unwrap_or_else(|| {
+            if identify_labels {
+                fixture_identify(r.label.as_str())
+            } else {
+                (idx + 1) as i64
+            }
+        })
 }
 
 /// `<Class>.find(<id>)` — used by each label method to return the
@@ -507,6 +539,7 @@ fn build_load_method_body(
     temporal: &HashMap<Symbol, bool>,
     json_cols: &HashSet<Symbol>,
     keeps_keys: bool,
+    identify_labels: bool,
 ) -> Expr {
     let class_ty = Ty::Class { id: cls.clone(), args: vec![].into() };
     let instance_sym = Symbol::from("instance");
@@ -519,7 +552,7 @@ fn build_load_method_body(
     exprs.extend(preamble.iter().cloned());
 
     for (idx, r) in records.iter().enumerate() {
-        let id = record_id(idx, r, keeps_keys);
+        let id = record_id(idx, r, keeps_keys, identify_labels);
         if let Some(blob) = file_blobs.get(&r.label) {
             exprs.push(load_file_blob(id, blob));
             continue;
@@ -628,7 +661,7 @@ fn build_load_method_body(
                     }
                 }
                 LoweredFixtureValue::FkLookup { target_fixture, target_label } => {
-                    resolve_fk_id(target_fixture, target_label, all)
+                    resolve_fk_id(target_fixture, target_label, all, identify_labels)
                 }
                 LoweredFixtureValue::Ruby(expr) => expr.clone(),
             };
@@ -890,6 +923,7 @@ fn resolve_fk_id(
     target_fixture: &Symbol,
     target_label: &Symbol,
     all: &LoweredFixtureSet,
+    identify_labels: bool,
 ) -> Expr {
     if let Some(target) = all.fixtures.iter().find(|f| &f.name == target_fixture) {
         if let Some((idx, _)) = target
@@ -898,6 +932,9 @@ fn resolve_fk_id(
             .enumerate()
             .find(|(_, r)| &r.label == target_label)
         {
+            if identify_labels {
+                return lit_int(fixture_identify(target_label.as_str()));
+            }
             return lit_int((idx + 1) as i64);
         }
     }

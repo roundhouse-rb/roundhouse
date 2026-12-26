@@ -626,6 +626,7 @@ pub(super) fn push_schema_methods(
     runtime_relation: super::RuntimeRelation,
     source: crate::schema::generated::GeneratedExpressionDialect,
     keeps_defaults: bool,
+    cruby_target: bool,
 ) {
     let owner = &model.name;
 
@@ -1270,7 +1271,7 @@ pub(super) fn push_schema_methods(
     // lobsters emits.)
 
     // def initialize(attrs = {}); super(); per-column self.col = attrs[:col] [|| 0 for id]; end
-    methods.push(synth_initialize(owner, table, model, &inherited_belongs_to(model, models, table), through_joins, runtime_relation, skips_defaults));
+    methods.push(synth_initialize(owner, table, model, &inherited_belongs_to(model, models, table), through_joins, runtime_relation, skips_defaults, cruby_target));
 
     // def id; @identifier; end / def id=(value); @identifier = value; end
     // — when the key column is not called `id` and the table has no
@@ -3891,6 +3892,7 @@ fn synth_initialize(
     through_joins: &super::associations::ThroughJoins,
     runtime_relation: super::RuntimeRelation,
     skips_defaults: bool,
+    cruby_target: bool,
 ) -> MethodDef {
     let attrs = Symbol::from("attrs");
 
@@ -4361,9 +4363,17 @@ fn synth_initialize(
                     parenthesized: false,
                 },
             ));
-            if overrides_default(model, col, has_default) && json_assign_is_none {
-                let given = slot_cast(col, given);
-                stmts.push(given_value_assign(col, &attrs, given));
+            if overrides_default(model, col, has_default, cruby_target) && json_assign_is_none {
+                let given_expr = if cruby_target
+                    && !col.primary_key
+                    && col.in_database.is_none()
+                    && !matches!(col.col_type, crate::schema::ColumnType::Boolean)
+                {
+                    given
+                } else {
+                    slot_cast(col, given)
+                };
+                stmts.push(given_value_assign(col, &attrs, given_expr));
             }
         }
     }
@@ -6195,6 +6205,11 @@ fn enum_plucked_label(model: &Model, col: &Column) -> Option<Expr> {
         return None;
     }
     let value = || with_ty(var_ref(Symbol::from("value")), Ty::Untyped);
+    let cast_value = if col.in_database.is_some() {
+        slot_cast(col, value())
+    } else {
+        value()
+    };
     let (_, _, value_ty) = enum_arrays(model, col)?;
     let (labels, values, _) = enum_array_refs(model, col, &value_ty);
     let str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
@@ -6204,7 +6219,7 @@ fn enum_plucked_label(model: &Model, col: &Column) -> Option<Expr> {
             ExprNode::Send {
                 recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveRecord")] })),
                 method: Symbol::from(if value_ty == Ty::Int { "enum_label" } else { "enum_label_str" }),
-                args: vec![value(), labels, values],
+                args: vec![cast_value, labels, values],
                 block: None,
                 parenthesized: true,
             },
@@ -6746,10 +6761,11 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
 /// it moves those columns' emitted constructors in a second app.
 // Not the `||` alone: `new(flag: false)` under `default: true` and `new(n: nil)` under `default: 7` would read back the default.
 // `has_default` is the column's starting value, a `default_scope` literal included: `new(active: false)` under `where(active: true)` keeps `false`.
-fn overrides_default(model: &Model, col: &Column, has_default: bool) -> bool {
+fn overrides_default(model: &Model, col: &Column, has_default: bool, cruby_target: bool) -> bool {
     has_default
         && !ColumnSlot::classify(col, model).is_temporal()
-        && (matches!(col.col_type, crate::schema::ColumnType::Boolean)
+        && (cruby_target
+            || matches!(col.col_type, crate::schema::ColumnType::Boolean)
             || matches!(super::ty_of_column_slot(col), Ty::Union { .. }))
 }
 

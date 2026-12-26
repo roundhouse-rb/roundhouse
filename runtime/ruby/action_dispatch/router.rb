@@ -1044,9 +1044,59 @@ module ActionDispatch
       count
     end
 
-    # One item, dispatched by its `L`/`C` tag.
+    # One flat (non-group) item, dispatched by its `L`/`C` tag.
+    def self.segment_pattern_flat_item_match(tag, quant, neg, any, text, value, start)
+      return segment_pattern_literal_match(quant, text, value, start) if tag == "L"
+      segment_pattern_class_match(quant, neg, any, text, value, start)
+    end
+
+    # Prefix-match a flat sequence of `L`/`C` items at `start`, returning
+    # characters consumed or -1 on mismatch. Acyclic relative to
+    # `segment_pattern_group_match` (groups never nest).
+    def self.segment_pattern_flat_prefix(pattern, value, start)
+      pi = 0
+      vi = start
+      while pi < pattern.length
+        tag = pattern[pi, 1].to_s
+        quant = pattern[pi + 1, 1].to_s
+        neg = pattern[pi + 2, 1].to_s
+        any = pattern[pi + 3, 1].to_s
+        after_len = length_prefix_content_start(pattern, pi + 4)
+        return -1 if after_len < 0
+        len = length_prefix_value(pattern, pi + 4, after_len)
+        return -1 if len < 0
+        text = pattern[after_len, len].to_s
+        advance = after_len + len - pi
+        consumed = segment_pattern_flat_item_match(tag, quant, neg, any, text, value, vi)
+        return -1 if consumed < 0
+        vi = vi + consumed
+        pi += advance
+      end
+      vi - start
+    end
+
+    # Match a repeated multi-item group (`*` or `+`). Every iteration
+    # consumes at least one character (enforced by `segment_pattern.rs`),
+    # so `i += step` advances strictly on each pass.
+    def self.segment_pattern_group_match(quant, subpattern, value, start)
+      i = start
+      while i < value.length
+        step = segment_pattern_flat_prefix(subpattern, value, i)
+        if step <= 0
+          return -1 if quant == "+" && i == start
+          return i - start
+        end
+        i += step
+      end
+      count = i - start
+      return -1 if quant == "+" && count == 0
+      count
+    end
+
+    # One item, dispatched by its `L`/`C`/`G` tag.
     def self.segment_pattern_item_match(tag, quant, neg, any, text, value, start)
       return segment_pattern_literal_match(quant, text, value, start) if tag == "L"
+      return segment_pattern_group_match(quant, text, value, start) if tag == "G"
       segment_pattern_class_match(quant, neg, any, text, value, start)
     end
 

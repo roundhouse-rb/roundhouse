@@ -636,13 +636,14 @@ module ActionView
         spacer_template = opts[:spacer_template].to_s if opts.key?(:spacer_template) && !opts[:spacer_template].nil?
         partial_layout = opts[:layout].to_s if opts.key?(:layout) && opts[:layout] && !opts[:layout].to_s.empty?
         opts.each { |k, v| locals[k] = v unless %i[partial locals formats variants object collection as spacer_template layout].include?(k) }
-      elsif opts.key?(:layout)
-        path = opts[:layout].to_s
-        locals.merge!(opts[:locals]) if opts[:locals].is_a?(Hash)
-        opts.each { |k, v| locals[k] = v unless %i[layout locals formats variants].include?(k) }
       elsif opts.key?(:template)
         path = opts[:template].to_s
         locals.merge!(opts[:locals]) if opts[:locals].is_a?(Hash)
+        partial_layout = opts[:layout].to_s if opts.key?(:layout) && opts[:layout] && !opts[:layout].to_s.empty?
+      elsif opts.key?(:layout) && opts[:layout]
+        path = opts[:layout].to_s
+        locals.merge!(opts[:locals]) if opts[:locals].is_a?(Hash)
+        opts.each { |k, v| locals[k] = v unless %i[layout locals formats variants].include?(k) }
       elsif opts.key?(:plain)
         return opts[:plain].to_s
       elsif opts.key?(:html)
@@ -652,7 +653,7 @@ module ActionView
       end
 
       path = "#{caller_dir}/#{path}" if caller_dir && !caller_dir.empty? && !path.include?("/")
-      mod, meth = resolve_view_method(path)
+      mod, meth = resolve_view_method(path, formats: opts[:formats])
       local_name = (as_name && !as_name.empty?) ? as_name : path.to_s.split("/").last.to_s.sub(/\A_/, "")
       wrap_layout = if partial_layout
         layout_path = (caller_dir && !caller_dir.empty? && !partial_layout.include?("/")) ? "#{caller_dir}/#{partial_layout}" : partial_layout
@@ -684,7 +685,7 @@ module ActionView
       wrap_layout ? wrap_layout.call(rendered, locals) : rendered
     end
 
-    def self.resolve_view_method(path)
+    def self.resolve_view_method(path, formats: nil)
       raise NameError, "Views module is not defined" unless defined?(Views)
       segments = path.to_s.split("/").reject(&:empty?)
       leaf = segments.pop.to_s.sub(/\A_/, "")
@@ -696,12 +697,26 @@ module ActionView
         end
         mod = mod.const_get(const_name, false)
       end
-      meth_name = if mod.respond_to?(leaf)
-        leaf.to_sym
-      elsif mod.respond_to?("_#{leaf}")
-        :"_#{leaf}"
-      else
-        raise NoMethodError, "undefined view method #{leaf.inspect} on #{mod} for #{path.inspect}"
+      fmt_list = formats.nil? ? [] : Array(formats).map { |f| f.to_s }.reject(&:empty?)
+      meth_name = nil
+      fmt_list.each do |fmt|
+        next if fmt == "html"
+        if mod.respond_to?("#{leaf}_#{fmt}")
+          meth_name = :"#{leaf}_#{fmt}"
+          break
+        elsif mod.respond_to?("_#{leaf}_#{fmt}")
+          meth_name = :"_#{leaf}_#{fmt}"
+          break
+        end
+      end
+      if meth_name.nil?
+        meth_name = if mod.respond_to?(leaf)
+          leaf.to_sym
+        elsif mod.respond_to?("_#{leaf}")
+          :"_#{leaf}"
+        else
+          raise NoMethodError, "undefined view method #{leaf.inspect} on #{mod} for #{path.inspect}"
+        end
       end
       [mod, mod.method(meth_name)]
     end
@@ -950,10 +965,73 @@ module ActionView
       alias_method :_rh_shared_link_to, :link_to
     end
 
-    def self.link_to(text_or_href = nil, href_or_opts = nil, opts = EMPTY_HTML_OPTS, &block)
+    def self._resolve_polymorphic_route(parts)
+      return nil unless defined?(RouteHelpers) && parts.is_a?(Array) && !parts.empty?
+      names = []
+      args = []
+      last_idx = parts.length - 1
+      parts.each_with_index do |part, idx|
+        if part.is_a?(Symbol) || part.is_a?(String)
+          s = part.to_s.sub(/\A\/+/, "")
+          return nil if s.empty?
+          names << s
+        elsif part.is_a?(Class) && part.respond_to?(:model_name)
+          rk = part.model_name.route_key.to_s
+          return nil if rk.empty?
+          names << rk
+        elsif part.respond_to?(:model_name)
+          persisted = part.respond_to?(:persisted?) ? !!part.persisted? : true
+          if idx == last_idx && !persisted
+            rk = part.model_name.route_key.to_s
+            return nil if rk.empty?
+            names << rk
+          else
+            sk = part.model_name.singular_route_key.to_s
+            return nil if sk.empty?
+            names << sk
+            param = part.respond_to?(:to_param) ? part.to_param : (part.respond_to?(:id) ? part.id : nil)
+            return nil if param.nil? || param.to_s.empty?
+            args << param
+          end
+        else
+          return nil
+        end
+      end
+      helper = :"#{names.join('_')}_path"
+      return nil unless RouteHelpers.respond_to?(helper)
+      begin
+        res = RouteHelpers.public_send(helper, *args).to_s
+        res.empty? ? nil : res
+      rescue ArgumentError
+        nil
+      end
+    end
+
+    def self.url_for(target)
+      return "" if target.nil?
+      return target if target.is_a?(String)
+      return back_url if target == :back
+      if target.respond_to?(:model_name) && target.respond_to?(:to_param) && defined?(RouteHelpers)
+        key = target.model_name.singular_route_key
+        helper = :"#{key}_path"
+        return RouteHelpers.public_send(helper, target.to_param) if RouteHelpers.respond_to?(helper)
+      end
+      if target.is_a?(Array) && !target.empty? && defined?(RouteHelpers)
+        parts = target.compact
+        if parts.length == 1
+          return url_for(parts[0])
+        elsif (resolved = _resolve_polymorphic_route(parts))
+          return resolved
+        end
+      end
+      target.to_s
+    end
+
+    def self.link_to(text_or_href = nil, href_or_opts = nil, opts = EMPTY_HTML_OPTS, **kwargs, &block)
       if block_given?
         href = url_for(text_or_href).to_s
-        given = href_or_opts.is_a?(Hash) ? href_or_opts : EMPTY_HTML_OPTS
+        given = href_or_opts.is_a?(Hash) ? href_or_opts : {}
+        given = given.merge(kwargs) unless kwargs.empty?
         out = +"<a"
         out << render_attrs(given) unless given.empty?
         unless given.key?(:href) || given.key?("href")
@@ -962,17 +1040,78 @@ module ActionView
         out << ">" << html_escape(yield.to_s) << "</a>"
         return SafeString.new(out)
       end
+      if href_or_opts.nil? && !text_or_href.nil?
+        href_val = url_for(text_or_href).to_s
+        text_val = href_val
+      else
+        text_val = text_or_href
+        href_val = url_for(href_or_opts).to_s
+      end
       given = opts.is_a?(Hash) ? opts : opts.to_h
+      given = given.merge(kwargs) unless kwargs.empty?
       if given.empty?
-        return "<a href=\"#{html_escape(href_or_opts)}\">#{html_escape(text_or_href)}</a>"
+        return "<a href=\"#{html_escape(href_val)}\">#{html_escape(text_val)}</a>"
       end
       out = +"<a"
       out << render_attrs(given)
       unless given.key?(:href) || given.key?("href")
-        out << " href=\"" << html_escape(href_or_opts) << "\""
+        out << " href=\"" << html_escape(href_val) << "\""
       end
-      out << ">" << html_escape(text_or_href) << "</a>"
+      out << ">" << html_escape(text_val) << "</a>"
       out
+    end
+
+    def self.link_to_raw(text, href, opts = EMPTY_HTML_OPTS, **kwargs)
+      href_val = url_for(href).to_s
+      given = opts.is_a?(Hash) ? opts : opts.to_h
+      given = given.merge(kwargs) unless kwargs.empty?
+      out = +"<a"
+      out << render_attrs(given) unless given.empty?
+      unless given.key?(:href) || given.key?("href")
+        out << " href=\"" << html_escape(href_val) << "\""
+      end
+      out << ">" << text.to_s << "</a>"
+      out
+    end
+
+    def self.button_to_raw(text, href, opts = EMPTY_HTML_OPTS, **kwargs)
+      merged = opts.is_a?(Hash) ? opts.dup : opts.to_h.dup
+      merged.merge!(kwargs) unless kwargs.empty?
+      href_val = url_for(href).to_s
+      method = merged.delete(:method)
+      form_class = merged.delete(:form_class)
+      params_opt = merged.delete(:params)
+      form_opts = merged.delete(:form)
+      form_opts = form_opts.is_a?(Hash) ? form_opts.dup : {}
+      form_class_val = form_opts.delete(:class) || form_opts.delete("class") || form_class || "button_to"
+      method_text = method.nil? ? "post" : method.to_s
+      form_method = method_text == "get" ? "get" : "post"
+      form_extra = form_opts.empty? ? "" : render_attrs(form_opts)
+      button_attrs = render_attrs({ type: "submit" }.merge(merged))
+      auth_token_input = form_method == "get" ? "" : csrf_token_hidden_input_for(href_val, method_text)
+      params_inputs = params_opt.nil? ? "" : button_to_params(params_opt)
+      %(<form class="#{html_escape(form_class_val.to_s)}" method="#{form_method}" action="#{html_escape(href_val)}"#{form_extra}>#{method_override_input(method_text)}<button#{button_attrs}>#{text}</button>#{auth_token_input}#{params_inputs}</form>)
+    end
+
+    def self.button_to_params(params)
+      return "" unless params.is_a?(Hash)
+      entries = []
+      _collect_button_to_params(nil, params, entries)
+      entries.sort.map { |entry| entry.split("\u0000", 3).last.to_s }.join
+    end
+
+    def self._collect_button_to_params(prefix, value, entries)
+      if value.is_a?(Hash)
+        value.each do |k, v|
+          next_name = prefix.nil? ? k.to_s : "#{prefix}[#{k}]"
+          _collect_button_to_params(next_name, v, entries)
+        end
+      elsif value.is_a?(Array)
+        arr_name = "#{prefix}[]"
+        value.each { |el| _collect_button_to_params(arr_name, el, entries) }
+      else
+        entries << button_to_param_entry(prefix.to_s, entries.length, value)
+      end
     end
   end
 
@@ -1022,6 +1161,16 @@ module ActionView
     def respond_to_missing?(_name, _include_private = false)
       true
     end
+  end
+
+  if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:tag)
+    module ViewHelpersZeroArgTag
+      def tag(*args, **kwargs, &block)
+        return ActionView::TagBuilder.new if args.empty? && kwargs.empty? && block.nil?
+        kwargs.empty? ? super(*args, &block) : super(*args, **kwargs, &block)
+      end
+    end
+    ActionView::ViewHelpers.singleton_class.prepend(ViewHelpersZeroArgTag)
   end
 end
 
@@ -1162,7 +1311,13 @@ module ActionView
         i18n_path = File.expand_path("i18n_locale.rb", __dir__)
         require i18n_path if File.file?(i18n_path)
       end
-      raises = !!options[:raise]
+      raises = if options.key?(:raise)
+        !!options[:raise]
+      elsif defined?(::I18n) && ::I18n.respond_to?(:app_missing_raises?)
+        !!::I18n.app_missing_raises?
+      else
+        false
+      end
       if defined?(::I18n) && ::I18n.respond_to?(:translate_runtime)
         ::I18n.translate_runtime(key, options, "", true, raises)
       elsif defined?(::I18n) && ::I18n.respond_to?(:t)
@@ -1170,6 +1325,141 @@ module ActionView
       else
         key.to_s
       end
+    end
+
+    def self._form_model_leaf(model)
+      model.is_a?(Array) ? model.compact.last : model
+    end
+
+    def self._form_model_url(model, format = nil)
+      return "" if model.nil?
+      parts = model.is_a?(Array) ? model.compact : [model]
+      return "" if parts.empty?
+      fmt = format.to_s
+      if defined?(RouteHelpers)
+        resolved = _resolve_polymorphic_route(parts)
+        if resolved && !resolved.empty?
+          return fmt.empty? ? resolved : "#{resolved}.#{escape_segment(fmt)}"
+        end
+      end
+      segs = []
+      parts.each do |part|
+        if part.is_a?(Symbol) || part.is_a?(String)
+          s = part.to_s.sub(/\A\/+/, "")
+          segs << s unless s.empty?
+        elsif part.is_a?(Class) && part.respond_to?(:model_name)
+          segs << part.model_name.route_key.to_s
+        elsif part.respond_to?(:model_name)
+          rk = part.model_name.route_key.to_s
+          segs << rk unless rk.empty?
+          if part.respond_to?(:persisted?) && part.persisted?
+            param = part.respond_to?(:to_param) ? part.to_param : (part.respond_to?(:id) ? part.id : nil)
+            segs << escape_segment(param.to_s) unless param.nil? || param.to_s.empty?
+          end
+        end
+      end
+      return "" if segs.empty?
+      path = "/#{segs.join('/')}"
+      path = "#{path}.#{escape_segment(fmt)}" unless fmt.empty?
+      path
+    end
+
+    # Runtime `<form ...>` opener + method override + CSRF hidden input for
+    # dynamic `form_with(**opts) do ... end` calls whose options Hash is only
+    # known at runtime.
+    def self.form_with_open_tag(opts, default_multipart = false)
+      opts = opts.is_a?(Hash) ? opts : {}
+      model = opts.key?(:model) ? opts[:model] : opts["model"]
+      leaf = _form_model_leaf(model)
+      persisted = !leaf.nil? && !leaf.is_a?(Class) && !leaf.is_a?(Symbol) && !leaf.is_a?(String) &&
+                  leaf.respond_to?(:persisted?) && !!leaf.persisted?
+      has_url = opts.key?(:url) || opts.key?("url")
+      raw_url = opts.key?(:url) ? opts[:url] : opts["url"]
+      raw_format = opts.key?(:format) ? opts[:format] : opts["format"]
+      action = if has_url && !raw_url.nil?
+        if !raw_url.is_a?(String) && !raw_url.is_a?(Symbol) &&
+            (raw_url.is_a?(Array) || raw_url.respond_to?(:to_param) || raw_url.respond_to?(:model_name))
+          _form_model_url(raw_url, raw_format)
+        else
+          raw_url.to_s
+        end
+      elsif !model.nil?
+        _form_model_url(model, raw_format)
+      else
+        ""
+      end
+      raw_method = opts.key?(:method) ? opts[:method] : opts["method"]
+      verb = if raw_method.nil? || raw_method.to_s.empty?
+        persisted ? "patch" : "post"
+      else
+        raw_method.to_s.downcase
+      end
+      form_method = verb == "get" ? "get" : "post"
+      html_opts = {}
+      opts.each do |k, v|
+        ks = k.to_s
+        next if %w[model scope url format local remote method authenticity_token enforce_utf8 skip_enforcing_utf8 builder namespace html multipart].include?(ks)
+        html_opts[k.to_sym] = v
+      end
+      nested_html = opts[:html] || opts["html"]
+      nested_token_present = false
+      nested_token = nil
+      if nested_html.is_a?(Hash)
+        nested_html.each do |k, v|
+          if k.to_s == "authenticity_token"
+            nested_token_present = true
+            nested_token = v
+            next
+          end
+          html_opts[k.to_sym] = v
+        end
+      end
+      explicit_mp = if nested_html.is_a?(Hash) && (nested_html.key?(:multipart) || nested_html.key?("multipart"))
+        nested_html.key?(:multipart) ? nested_html[:multipart] : nested_html["multipart"]
+      elsif opts.key?(:multipart) || opts.key?("multipart")
+        opts.key?(:multipart) ? opts[:multipart] : opts["multipart"]
+      else
+        default_multipart
+      end
+      if explicit_mp
+        html_opts[:enctype] ||= "multipart/form-data"
+      end
+      html_opts[:action] = action
+      html_opts[:"accept-charset"] = "UTF-8"
+      html_opts[:method] = form_method
+      out = +"<form#{render_attrs(html_opts)}>"
+      if verb != "get"
+        out << method_override_input(verb).to_s
+        token_opt = if nested_token_present
+          nested_token
+        elsif opts.key?(:authenticity_token)
+          opts[:authenticity_token]
+        elsif opts.key?("authenticity_token")
+          opts["authenticity_token"]
+        else
+          true
+        end
+        if token_opt.nil? || token_opt == true
+          out << csrf_token_hidden_input_for(action, verb).to_s
+        elsif token_opt != false
+          out << csrf_token_hidden_input_with(token_opt).to_s
+        end
+      end
+      out
+    end
+
+    def self.form_with_builder(opts)
+      opts = opts.is_a?(Hash) ? opts : {}
+      model = _form_model_leaf(opts.key?(:model) ? opts[:model] : opts["model"])
+      scope = opts[:scope] || opts["scope"]
+      object_name = if !scope.nil? && !scope.to_s.empty?
+        scope.to_s
+      elsif model && model.respond_to?(:model_name)
+        model.model_name.param_key.to_s
+      else
+        ""
+      end
+      ActionView::Helpers::FormBuilder.new(object_name, model, ActionView::Base.new, opts.merge(allow_method_names_outside_object: true))
     end
 
     # Rails' own reader, where the shared body raises for a form it does not read.
@@ -1283,6 +1573,185 @@ module ActionController
     def self.helpers
       return ActionView::ViewHelpers if equal?(ActionController::Base)
       ActionController::Base.rh_app_helpers_proxy
+    end
+  end
+end
+
+module ActionView
+  module ViewHelpers
+    class AtomAuthorBuilder
+      def initialize(buf, indent)
+        @buf = buf
+        @indent = indent
+      end
+
+      def name(text)
+        @buf << "#{@indent}<name>#{ActionView::ViewHelpers.builder_text(text.to_s)}</name>\n"
+      end
+
+      def email(text)
+        @buf << "#{@indent}<email>#{ActionView::ViewHelpers.builder_text(text.to_s)}</email>\n"
+      end
+
+      def uri(text)
+        @buf << "#{@indent}<uri>#{ActionView::ViewHelpers.builder_text(text.to_s)}</uri>\n"
+      end
+
+      def method_missing(tag_name, text = nil, **attrs)
+        attr_str = AtomFeedBuilder.format_attrs(attrs)
+        if text.nil?
+          @buf << "#{@indent}<#{tag_name}#{attr_str}/>\n"
+        else
+          @buf << "#{@indent}<#{tag_name}#{attr_str}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</#{tag_name}>\n"
+        end
+      end
+
+      def respond_to_missing?(_name, _include_private = false)
+        true
+      end
+    end
+
+    class AtomEntryBuilder
+      def initialize(buf)
+        @buf = buf
+      end
+
+      def title(text, **attrs)
+        @buf << "    <title#{AtomFeedBuilder.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</title>\n"
+      end
+
+      def content(text, **attrs)
+        @buf << "    <content#{AtomFeedBuilder.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</content>\n"
+      end
+
+      def summary(text, **attrs)
+        @buf << "    <summary#{AtomFeedBuilder.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</summary>\n"
+      end
+
+      def author
+        @buf << "    <author>\n"
+        yield AtomAuthorBuilder.new(@buf, "      ") if block_given?
+        @buf << "    </author>\n"
+      end
+
+      def link(**attrs)
+        @buf << "    <link#{AtomFeedBuilder.format_attrs(attrs)}/>\n"
+      end
+
+      def category(**attrs)
+        @buf << "    <category#{AtomFeedBuilder.format_attrs(attrs)}/>\n"
+      end
+
+      def method_missing(tag_name, text = nil, **attrs, &block)
+        attr_str = AtomFeedBuilder.format_attrs(attrs)
+        if block
+          @buf << "    <#{tag_name}#{attr_str}>\n"
+          yield AtomAuthorBuilder.new(@buf, "      ")
+          @buf << "    </#{tag_name}>\n"
+        elsif text.nil?
+          @buf << "    <#{tag_name}#{attr_str}/>\n"
+        else
+          @buf << "    <#{tag_name}#{attr_str}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</#{tag_name}>\n"
+        end
+      end
+
+      def respond_to_missing?(_name, _include_private = false)
+        true
+      end
+    end
+
+    class AtomFeedBuilder
+      def self.format_attrs(attrs)
+        return "" if attrs.nil? || attrs.empty?
+        out = +""
+        attrs.each do |k, v|
+          next if v.nil?
+          out << " #{k}=\"#{ActionView::ViewHelpers.builder_attr(v.to_s)}\""
+        end
+        out
+      end
+
+      def self.format_time(value)
+        return value.xmlschema if value.respond_to?(:xmlschema)
+        return value.iso8601 if value.respond_to?(:iso8601)
+        value.to_s
+      end
+
+      def initialize(buf)
+        @buf = buf
+      end
+
+      def title(text, **attrs)
+        @buf << "  <title#{self.class.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</title>\n"
+      end
+
+      def subtitle(text, **attrs)
+        @buf << "  <subtitle#{self.class.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</subtitle>\n"
+      end
+
+      def updated(time)
+        return if time.nil?
+        @buf << "  <updated>#{ActionView::ViewHelpers.builder_text(self.class.format_time(time))}</updated>\n"
+      end
+
+      def author
+        @buf << "  <author>\n"
+        yield AtomAuthorBuilder.new(@buf, "    ") if block_given?
+        @buf << "  </author>\n"
+      end
+
+      def link(**attrs)
+        @buf << "  <link#{self.class.format_attrs(attrs)}/>\n"
+      end
+
+      def entry(record, id: nil, url: nil, published: nil, updated: nil, **attrs)
+        entry_id = id || (record.respond_to?(:id) ? "tag:roundhouse,2026:#{record.class}/#{record.id}" : "tag:roundhouse,2026:entry")
+        pub_time = published.nil? && record.respond_to?(:created_at) ? record.created_at : published
+        upd_time = updated.nil? && record.respond_to?(:updated_at) ? record.updated_at : updated
+        @buf << "  <entry#{self.class.format_attrs(attrs)}>\n"
+        @buf << "    <id>#{ActionView::ViewHelpers.builder_text(entry_id.to_s)}</id>\n"
+        @buf << "    <published>#{ActionView::ViewHelpers.builder_text(self.class.format_time(pub_time))}</published>\n" unless pub_time.nil?
+        @buf << "    <updated>#{ActionView::ViewHelpers.builder_text(self.class.format_time(upd_time))}</updated>\n" unless upd_time.nil?
+        @buf << "    <link rel=\"alternate\" type=\"text/html\" href=\"#{ActionView::ViewHelpers.builder_attr(url.to_s)}\"/>\n" unless url.nil?
+        yield AtomEntryBuilder.new(@buf) if block_given?
+        @buf << "  </entry>\n"
+      end
+
+      def method_missing(tag_name, text = nil, **attrs, &block)
+        attr_str = self.class.format_attrs(attrs)
+        if block
+          @buf << "  <#{tag_name}#{attr_str}>\n"
+          yield AtomAuthorBuilder.new(@buf, "    ")
+          @buf << "  </#{tag_name}>\n"
+        elsif text.nil?
+          @buf << "  <#{tag_name}#{attr_str}/>\n"
+        else
+          @buf << "  <#{tag_name}#{attr_str}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</#{tag_name}>\n"
+        end
+      end
+
+      def respond_to_missing?(_name, _include_private = false)
+        true
+      end
+    end
+
+    def self.atom_feed(options = {}, **kwargs)
+      opts = options.is_a?(Hash) ? options.merge(kwargs) : kwargs
+      language = opts.key?(:language) ? opts[:language] : "en-US"
+      buf = +"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      lang_attr = language ? " xml:lang=\"#{builder_attr(language.to_s)}\"" : ""
+      buf << "<feed#{lang_attr} xmlns=\"http://www.w3.org/2005/Atom\">\n"
+      feed_id = opts[:id] || "tag:roundhouse,2026:feed"
+      buf << "  <id>#{builder_text(feed_id.to_s)}</id>\n"
+      if opts[:root_url]
+        buf << "  <link rel=\"alternate\" type=\"text/html\" href=\"#{builder_attr(opts[:root_url].to_s)}\"/>\n"
+      end
+      if opts[:url]
+        buf << "  <link rel=\"self\" type=\"application/atom+xml\" href=\"#{builder_attr(opts[:url].to_s)}\"/>\n"
+      end
+      yield AtomFeedBuilder.new(buf) if block_given?
+      buf << "</feed>\n"
+      buf.html_safe
     end
   end
 end

@@ -108,6 +108,8 @@ module ActiveSupport
       when Symbol then value.to_s
       when Time then ActiveSupport::JSON.time_json(value)
       when nil, true, false, Integer, String then value
+      # Not a JSON number: Rails writes a decimal as a String, so that no reader rounds it.
+      when Numeric then value.to_s
       else raise ArgumentError, "ActiveSupport::JSON.encode: #{value.class} values are not supported yet"
       end
     end

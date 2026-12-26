@@ -4006,7 +4006,7 @@ impl<'a> BodyTyper<'a> {
                 // (Crystal NamedTuple-friendly, TS object-spread-
                 // friendly via the named-param shape).
                 self.normalize_trailing_kwargs(recv_ty.as_ref(), method, args);
-                if let Some(t) = self.assoc_extension_ty(recv.as_ref(), method) {
+                if let Some(t) = self.assoc_extension_ty(recv.as_ref(), method, ctx.self_ty.as_ref().filter(|_| ctx.instance_body)) {
                     return t;
                 }
                 if let Some(t) = self.assoc_loaded_ty(recv.as_ref(), method, ctx.self_ty.as_ref()) {
@@ -4566,7 +4566,7 @@ impl<'a> BodyTyper<'a> {
                         },
                         None => None,
                     }
-                    .is_some_and(|id| self.classes.get(&id).is_some_and(|c| c.table.is_some()))
+                    .is_some_and(|id| self.classes.get(&id).is_some_and(|c| c.table.is_some() || c.includes.iter().any(|m| m.0.as_str().starts_with("ActiveModel::"))))
                 {
                     return Ty::Str;
                 }

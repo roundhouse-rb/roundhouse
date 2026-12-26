@@ -94,6 +94,8 @@ pub(crate) struct RelationArgCalleeSlots {
     pub(crate) unambiguous_keyword: crate::det::HashSet<(Symbol, Symbol)>,
     /// Class/module -> ordered ancestor + included-module lookup chain (starting with itself).
     pub(crate) ancestors: crate::det::HashMap<ClassId, Vec<ClassId>>,
+    /// Controller -> the ivars its own templates chain a relation call on (`@parts.named("b")` in `index.json.jbuilder`).
+    view_ivars: crate::det::HashMap<ClassId, RefinedNames>,
 }
 
 impl RelationArgCalleeSlots {
@@ -549,6 +551,7 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
             unambiguous_positional: u_pos,
             unambiguous_keyword: u_kw,
             ancestors: ancestors.clone(),
+            view_ivars: Default::default(),
         };
         let mut grew = false;
         for ((owner, side, mname, pos_params, kw_params, body), (pos_aliases, kw_aliases)) in
@@ -599,6 +602,19 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
     let (unambiguous_positional, unambiguous_keyword) =
         build_unambiguous(&refined_pos, &refined_kw, &counted_only_pos, &counted_only_kw);
 
+    let mut view_ivars: crate::det::HashMap<ClassId, RefinedNames> = crate::det::HashMap::default();
+    for c in &app.controllers {
+        let name = c.name.0.as_str();
+        let dir = crate::naming::underscore(name.strip_suffix("Controller").unwrap_or(name));
+        let mut refined = RefinedNames::default();
+        for view in app.views.iter().filter(|v| v.name.as_str().rsplit_once('/').is_some_and(|(d, _)| d == dir)) {
+            collect_relation_refined_names(&view.body, &finder_classes, &scopes, &mut refined);
+        }
+        if !refined.always.is_empty() || !refined.by_scope.is_empty() {
+            view_ivars.insert(c.name.clone(), refined);
+        }
+    }
+
     RelationArgCalleeSlots {
         positional: refined_pos,
         keyword: refined_kw,
@@ -606,6 +622,7 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
         unambiguous_positional,
         unambiguous_keyword,
         ancestors,
+        view_ivars,
     }
 }
 
@@ -649,6 +666,12 @@ pub(crate) fn rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
     // runtime Relation path.
     let mut refined = RefinedNames::default();
     collect_relation_refined_names(expr, registry, scopes, &mut refined);
+    if let Some(in_views) = caller_ctx.and_then(|(owner, _)| relation_arg_slots.view_ivars.get(owner)) {
+        refined.always.extend(in_views.always.iter().cloned());
+        for (name, calls) in &in_views.by_scope {
+            refined.by_scope.entry(name.clone()).or_default().extend(calls.iter().cloned());
+        }
+    }
     if ruby_read_values.is_some() {
         collect_batch_walked_names(expr, &mut refined.always);
     }
@@ -728,7 +751,7 @@ fn builds_from_conditions(method: &str) -> bool {
 /// rows answer none of them as Rails does (`Array#count(obj)` counts equal elements, `Array#sum` adds the records), so
 /// the relation stays.
 fn is_column_calculation(method: &str, args: &[Expr]) -> bool {
-    matches!(method, "maximum" | "minimum" | "count" | "count_of" | "sum" | "group_sum" | "group_sum_integer" | "group_count_of") && args.len() == 1
+    matches!(method, "maximum" | "minimum" | "count" | "count_of" | "sum" | "sum_decimal" | "group_sum" | "group_sum_integer" | "group_count_of") && args.len() == 1
 }
 
 /// The query a batch walk reads, which is not left to hydrated rows: an Array answers none of these, nor walks by
@@ -1302,7 +1325,7 @@ fn typed_from_source<'a>(expr: &'a Expr, registry: &HashMap<ClassId, ClassInfo>)
 /// one whose chain is rooted at a model declaring that scope; an
 /// assignment whose root is not a known model keeps the name-only
 /// reading.
-#[derive(Default)]
+#[derive(Default, Debug, Clone)]
 struct RefinedNames {
     always: crate::det::HashSet<Symbol>,
     by_scope: HashMap<Symbol, Vec<Symbol>>,

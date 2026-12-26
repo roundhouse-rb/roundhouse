@@ -13,30 +13,6 @@ module ActiveModel
   end unless const_defined?(:ForbiddenAttributesError, false)
 end
 
-module ActiveSupport
-  # ActiveModel::Type::Decimal's cast, and its integer cast for scale 0; a nil scale is a bare `t.decimal`.
-  def self.cast_decimal_column(value, scale)
-    return cast_bigint(value) if scale == 0
-    number = case value
-    when ::BigDecimal, nil then value
-    # Not `BigDecimal(value, digits)`: 0 gives the digits the Float prints, as `Float#to_d` does.
-    when ::Float then value.finite? ? BigDecimal(value, 0) : BigDecimal(value.to_s)
-    when ::Integer then BigDecimal(value)
-    when true then BigDecimal(1)
-    when false then BigDecimal(0)
-    when ::String then value.match?(/\A[[:space:]]*\z/) ? nil : ::BigDecimal.interpret_loosely(value)
-    when ::Numeric then BigDecimal(value, 18)
-    else numeric_blank?(value) ? nil : ::BigDecimal.interpret_loosely(value.to_s)
-    end
-    number.nil? || scale.nil? || !number.finite? ? number : number.round(scale)
-  end
-
-  def self.numericality_at_scale(raw, value, scale)
-    number = numericality_number(raw, value)
-    number.is_a?(::Float) && number.finite? ? number.round(scale) : number
-  end
-end
-
 module ActiveRecord
   class Base
     EMPTY_SCHEMA_SYMBOLS = [].freeze
@@ -787,7 +763,8 @@ module ActiveRecord
     def self.human_attribute_name(attr, options = {})
       attr_str = attr.to_s
       if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale)
-        loc = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(::I18n.locale) : ::I18n.locale.to_s
+        given = options.is_a?(Hash) ? options[:locale] : nil
+        loc = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(given) : (given || ::I18n.locale).to_s
         scope = respond_to?(:i18n_scope) ? i18n_scope.to_s : "activerecord"
         klass = self
         while klass && klass != ActiveRecord::Base && klass != Object && klass != BasicObject
@@ -806,7 +783,7 @@ module ActiveRecord
         found = ::I18n.runtime_lookup(loc, "attributes.#{attr_str}", nil)
         return found.to_s unless found.nil?
       end
-      if options.is_a?(Hash) && options.key?(:default) && !options[:default].nil?
+      if options.is_a?(Hash) && options[:default]
         return options[:default].to_s
       end
       ActiveSupport.humanize(attr_str.tr(".", "_"))

@@ -452,6 +452,7 @@ module ActiveRecord
     def quoted_table: () -> String
     def sum: (String | Symbol expr) -> Float
     def sum_integer: (String | Symbol expr) -> Integer
+    def sum_decimal: (String | Symbol expr) -> untyped
     private def sum_sql: (String | Symbol expr) -> String
     def minimum: (String | Symbol expr) -> untyped
     def maximum: (String | Symbol expr) -> untyped
@@ -463,7 +464,7 @@ module ActiveRecord
     private def cast_schema_date: (untyped value) -> untyped
     def group_count: () -> Hash[untyped, Integer]
     private def grouped_key: (Hash[String, untyped] row) -> untyped
-    def group_sum: (String | Symbol expr) -> Hash[untyped, Float]
+    def group_sum: (String | Symbol expr) -> Hash[untyped, untyped]
     def group_sum_integer: (String | Symbol expr) -> Hash[untyped, Integer]
     def group_count_of: (String | Symbol column) -> Hash[untyped, Integer]
     private def grouped_aggregate_sql: (String function, String | Symbol expr) -> String

@@ -7391,6 +7391,7 @@ fn parse_association(
     let mut dependent: Option<Dependent> = None;
     let mut optional: Option<bool> = None;
     let mut join_table: Option<String> = None;
+    let mut association_foreign_key: Option<String> = None;
     let mut scope: Option<crate::expr::Expr> = None;
     let mut polymorphic: Option<bool> = None;
     let mut as_interface: Option<String> = None;
@@ -7517,6 +7518,7 @@ fn parse_association(
                     };
                 }
                 "join_table" => join_table = string_value(&value),
+                "association_foreign_key" => association_foreign_key = string_value(&value).or_else(|| symbol_value(&value)),
                 "polymorphic" => polymorphic = bool_value(&value),
                 "as" => as_interface = symbol_value(&value),
                 "autosave" => autosave = bool_value(&value),
@@ -7708,6 +7710,9 @@ fn parse_association(
             join_table: join_table
                 .map(|s| Symbol::from(s.as_str()))
                 .unwrap_or_else(|| Symbol::from(default_habtm_table(owner, name_str.as_str()))),
+            scope,
+            foreign_key: foreign_key.as_deref().map(Symbol::from),
+            association_foreign_key: association_foreign_key.as_deref().map(Symbol::from),
         }),
         _ => None,
     }

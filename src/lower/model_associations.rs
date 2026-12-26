@@ -174,6 +174,7 @@ fn lift_edge_shape(from: ClassId, assoc: &Association) -> AssociationEdge {
             name,
             target,
             join_table,
+            ..
         } => AssociationEdge {
             from,
             to: target.clone(),

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use ruby_prism::{Node, Visit};
@@ -47,10 +48,22 @@ struct Names {
     top_level: HashSet<String>,
     declared: HashSet<String>,
     ancestors: HashMap<String, Vec<(Vec<String>, Written)>>,
+    resolved: RefCell<HashMap<(String, usize), Option<String>>>,
+}
+
+/// Whether an ancestor was written inside `class` (`include X`), not in its header.
+fn is_mixin(scopes: &[String], class: &str) -> bool {
+    scopes.last().is_some_and(|scope| scope == class)
 }
 
 impl Names {
+    fn add_ancestor(&mut self, class: String, scopes: Vec<String>, written: Written) {
+        self.resolved.get_mut().clear();
+        self.ancestors.entry(class).or_default().push((scopes, written));
+    }
+
     fn declare(&mut self, name: &str) {
+        self.resolved.get_mut().clear();
         for (at, _) in name.match_indices("::") {
             self.declared.insert(name[..at].to_string());
         }
@@ -61,13 +74,15 @@ impl Names {
         self.aliases.contains_key(name) || self.declared.contains(name)
     }
 
-    fn lookup(&self, scopes: &[String], written: &Written, depth: usize) -> String {
+    fn lookup(&self, scopes: &[String], written: &Written) -> String {
+        self.lookup_before(scopes, written, usize::MAX)
+    }
+
+    fn lookup_before(&self, scopes: &[String], written: &Written, before: usize) -> String {
         let head = &written.segments[0];
         if !written.rooted {
             let lexical = scopes.iter().rev().map(|scope| format!("{scope}::{head}")).find(|name| self.known(name));
-            let inherited = || {
-                scopes.last().and_then(|scope| self.inherited(scope, head, depth, &mut HashSet::default()))
-            };
+            let inherited = || scopes.last().and_then(|scope| self.inherited(scope, head, before, &mut HashSet::default()));
             if let Some(found) = lexical.or_else(inherited) {
                 return join(Some(&found), &written.segments[1..]);
             }
@@ -75,15 +90,34 @@ impl Names {
         written.segments.join("::")
     }
 
-    fn inherited(&self, class: &str, head: &str, depth: usize, seen: &mut HashSet<String>) -> Option<String> {
-        if depth >= MAX_HOPS || !seen.insert(class.to_string()) {
+    fn inherited(&self, class: &str, head: &str, before: usize, seen: &mut HashSet<String>) -> Option<String> {
+        if !seen.insert(class.to_string()) {
             return None;
         }
-        self.ancestors.get(class)?.iter().find_map(|(scopes, written)| {
-            let ancestor = self.follow(&self.lookup(scopes, written, depth + 1), 0)?.0;
+        self.ancestors.get(class)?.iter().enumerate().find_map(|(at, (scopes, _))| {
+            if at >= before && is_mixin(scopes, class) {
+                return None;
+            }
+            let ancestor = self.ancestor(class, at)?;
             let name = format!("{ancestor}::{head}");
-            if self.known(&name) { Some(name) } else { self.inherited(&ancestor, head, depth, seen) }
+            if self.known(&name) { Some(name) } else { self.inherited(&ancestor, head, usize::MAX, seen) }
         })
+    }
+
+    /// The `at`th ancestor of `class`. Not looked up again for each name asked of the class: every mixin's own name is
+    /// asked of the others, which made a class of many mixins exponential (chatwoot).
+    fn ancestor(&self, class: &str, at: usize) -> Option<String> {
+        let key = (class.to_string(), at);
+        if let Some(known) = self.resolved.borrow().get(&key) {
+            return known.clone();
+        }
+        self.resolved.borrow_mut().insert(key.clone(), None);
+        let (scopes, written) = &self.ancestors[class][at];
+        // Not among the mixins after it: Ruby has not included them when it reads this one's name.
+        let before = if is_mixin(scopes, class) { at } else { usize::MAX };
+        let found = self.follow(&self.lookup_before(scopes, written, before), 0).map(|(name, _)| name);
+        self.resolved.borrow_mut().insert(key, found.clone());
+        found
     }
 
     fn follow(&self, name: &str, hops: usize) -> Option<(String, Option<String>)> {
@@ -177,7 +211,7 @@ impl<'pr> Visit<'pr> for Declarations<'_> {
         let Some(name) = written(&node.constant_path()) else { return };
         let full = declared_name(self.names, &self.scopes, &name);
         if let Some(parent) = node.superclass().as_ref().and_then(written) {
-            self.names.ancestors.entry(full.clone()).or_default().push((self.scopes.clone(), parent));
+            self.names.add_ancestor(full.clone(), self.scopes.clone(), parent);
         }
         self.body(full, node.body());
     }
@@ -196,7 +230,7 @@ impl<'pr> Visit<'pr> for Declarations<'_> {
             && let (Some(scope), Some(args)) = (self.scopes.last(), node.arguments())
         {
             for mixin in args.arguments().iter().filter_map(|arg| written(&arg)) {
-                self.names.ancestors.entry(scope.clone()).or_default().push((self.scopes.clone(), mixin));
+                self.names.add_ancestor(scope.clone(), self.scopes.clone(), mixin);
             }
         }
         ruby_prism::visit_call_node(self, node);
@@ -213,7 +247,7 @@ fn opened(names: &Names, scopes: &[String], name: &Written) -> String {
     if name.segments.len() == 1 && !name.rooted {
         join(scopes.last(), &name.segments)
     } else {
-        names.lookup(scopes, name, 0)
+        names.lookup(scopes, name)
     }
 }
 
@@ -246,7 +280,7 @@ impl Uses<'_> {
         if let Some(parent) = superclass {
             match written(&parent) {
                 Some(parent_name) => {
-                    let full = self.names.lookup(&self.scopes, &parent_name, 0);
+                    let full = self.names.lookup(&self.scopes, &parent_name);
                     self.edit(&parent, full, "superclass", owner.clone());
                 }
                 None => self.visit(&parent),
@@ -280,7 +314,7 @@ impl<'pr> Visit<'pr> for Uses<'_> {
         if let Some(args) = node.arguments() {
             for arg in args.arguments().iter() {
                 if let Some(name) = written(&arg) {
-                    let full = self.names.lookup(&self.scopes, &name, 0);
+                    let full = self.names.lookup(&self.scopes, &name);
                     self.edit(&arg, full, how, self.owners.last().cloned().unwrap_or_default());
                 }
             }
@@ -338,10 +372,11 @@ pub(super) fn resolve<'a, V: Vfs + ?Sized>(inner: &'a V, dir: &Path, roots: &[Pa
         Declarations { names: &mut names, scopes: Vec::new() }.visit(&ruby_prism::parse(bytes).node());
     }
     let targets: Vec<(String, String)> =
-        found.into_iter().map(|(name, scopes, target)| { let full = names.lookup(&scopes, &target, 0); (name, full) }).collect();
+        found.into_iter().map(|(name, scopes, target)| { let full = names.lookup(&scopes, &target); (name, full) }).collect();
     names.aliases.extend(targets);
     names.declared.clear();
     names.ancestors.clear();
+    names.resolved.get_mut().clear();
     for (_, bytes) in &sources {
         Declarations { names: &mut names, scopes: Vec::new() }.visit(&ruby_prism::parse(bytes).node());
     }

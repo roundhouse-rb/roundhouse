@@ -614,9 +614,44 @@ pub fn classify_path(path: &str) -> String {
 }
 
 pub fn habtm_join_table(owner_class: &str, target_plural_sym: &str) -> String {
+    let a = pluralize_snake(demodulize(owner_class));
+    let b = target_plural_sym.to_string();
+    let (first, second) = if a < b { (a, b) } else { (b, a) };
+    // The prefix both have is written once, up to its last `_`: `web_hook_event_types` and `web_hooks` are joined by
+    // `web_hook_event_types_hooks`.
+    let shared = first
+        .match_indices('_')
+        .map(|(at, _)| at + 1)
+        .filter(|end| *end < first.len() && *end < second.len() && second.starts_with(&first[..*end]))
+        .last()
+        .unwrap_or(0);
+    format!("{first}_{}", &second[shared..])
+}
+
+/// Sequel's default, which keeps a shared prefix in both names.
+pub fn sequel_join_table(owner_class: &str, target_plural_sym: &str) -> String {
     let a = pluralize_snake(owner_class);
     let b = target_plural_sym.to_string();
     if a < b { format!("{a}_{b}") } else { format!("{b}_{a}") }
+}
+
+#[cfg(test)]
+mod habtm_join_table_tests {
+    use super::{habtm_join_table, sequel_join_table};
+
+    #[test]
+    fn sequel_joins_the_whole_names() {
+        assert_eq!(sequel_join_table("WebHook", "web_hook_event_types"), "web_hook_event_types_web_hooks");
+    }
+
+    #[test]
+    fn a_shared_prefix_is_written_once_as_rails_does() {
+        assert_eq!(habtm_join_table("Post", "tags"), "posts_tags");
+        assert_eq!(habtm_join_table("Tag", "posts"), "posts_tags");
+        assert_eq!(habtm_join_table("WebHook", "web_hook_event_types"), "web_hook_event_types_hooks");
+        assert_eq!(habtm_join_table("WebHook", "groups"), "groups_web_hooks");
+        assert_eq!(habtm_join_table("Blog::Post", "tags"), "posts_tags");
+    }
 }
 
 /// One physical SQLite identifier in DDL or DML, preserving its spelling.

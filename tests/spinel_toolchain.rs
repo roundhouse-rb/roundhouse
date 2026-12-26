@@ -349,6 +349,18 @@ mod select_pairs_required_app;
 mod rails_cache_entries_app;
 #[path = "spinel_toolchain/rails_cache_entries.rs"]
 mod rails_cache_entries;
+#[path = "support/habtm_app.rs"]
+mod habtm_app;
+#[path = "spinel_toolchain/habtm.rs"]
+mod habtm;
+#[path = "support/collection_writes_app.rs"]
+mod collection_writes_app;
+#[path = "spinel_toolchain/collection_writes.rs"]
+mod collection_writes;
+#[path = "support/has_one_replace_app.rs"]
+mod has_one_replace_app;
+#[path = "spinel_toolchain/has_one_replace.rs"]
+mod has_one_replace;
 #[path = "support/autosave_order_app.rs"]
 mod autosave_order_app;
 #[path = "spinel_toolchain/autosave_order.rs"]
@@ -1703,3 +1715,27 @@ mod attribute_column_type;
 mod temporal_column_default_app;
 #[path = "spinel_toolchain/temporal_column_default.rs"]
 mod temporal_column_default;
+#[path = "support/haml_attributes_app.rs"]
+mod haml_attributes_app;
+#[path = "spinel_toolchain/haml_attributes.rs"]
+mod haml_attributes;
+#[path = "support/relation_past_array_app.rs"]
+mod relation_past_array_app;
+#[path = "spinel_toolchain/relation_past_array.rs"]
+mod relation_past_array;
+#[path = "support/attachments_partial_app.rs"]
+mod attachments_partial_app;
+#[path = "spinel_toolchain/attachments_partial.rs"]
+mod attachments_partial;
+#[path = "support/none_and_where_scope_app.rs"]
+mod none_and_where_scope_app;
+#[path = "spinel_toolchain/none_and_where_scope.rs"]
+mod none_and_where_scope;
+#[path = "support/human_attribute_name_locale_app.rs"]
+mod human_attribute_name_locale_app;
+#[path = "spinel_toolchain/human_attribute_name_locale.rs"]
+mod human_attribute_name_locale;
+#[path = "support/direct_route_order_app.rs"]
+mod direct_route_order_app;
+#[path = "spinel_toolchain/direct_route_order.rs"]
+mod direct_route_order;

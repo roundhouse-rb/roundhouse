@@ -12,7 +12,7 @@ pub fn app() -> emit_and_run::Overlay {
         )
         .write(
             "app/models/item.rb",
-            r#"class Item < ApplicationRecord
+            r##"class Item < ApplicationRecord
   def self.stored(id)
     Item.find(id).price
   end
@@ -32,12 +32,25 @@ pub fn app() -> emit_and_run::Overlay {
     Item.count - before
   end
 
+  def self.answers(name)
+    of = Item.where(name: name)
+    item = of.order(:id).first
+    out = [ of.sum(:price).to_s, of.sum(:whole).to_s, of.minimum(:price).to_s, of.maximum(:price).to_s ]
+    out << of.order(:id).pluck(:price).map { |price| price.to_s }.join(" ")
+    out << of.group(:name).sum(:price).map { |key, total| "#{key}=#{total}" }.join(" ")
+    out << Item.where(name: "nobody").sum(:price).to_s
+    out << ActiveSupport::JSON.encode(item.as_json(only: [ :price, :whole ]))
+    out << ActiveSupport::JSON.encode({ "p" => item.price })
+    out << [ item.price?, Item.new(price: 0).price?, Item.new.price? ].inspect
+    out
+  end
+
   def self.bulk_price(id, value)
     Item.where(id: id).update_all(price: value)
     stored(id)
   end
 end
-"#,
+"##,
         )
 }
 

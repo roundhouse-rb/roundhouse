@@ -414,6 +414,23 @@ fn push_schema_integer_query_limits(methods: &mut Vec<MethodDef>, model: &Model,
     push_schema_integer_hash(methods, model, "schema_integer_query_limits", entries);
 }
 
+/// `def self._decimal_value(column, value)`: what an aggregate over this model's decimal column answers.
+fn push_decimal_value(methods: &mut Vec<MethodDef>, model: &Model, table: &Table) {
+    // Not on every model: the base class answers a Float for one without a decimal.
+    if !reads_decimals() || !table.columns.iter().any(|c| matches!(c.col_type, crate::schema::ColumnType::Decimal { .. })) {
+        return;
+    }
+    let src = "def self._decimal_value(column, value)\n  ActiveSupport.cast_decimal_column(value, schema_decimal_scales[column])\nend\n";
+    let mut parsed = crate::runtime_src::parse_methods(src).expect("_decimal_value parses");
+    for m in &mut parsed {
+        m.receiver = MethodReceiver::Class;
+        m.name_span = Span::synthetic();
+        m.enclosing_class = Some(model.name.0.clone());
+        m.signature = Some(fn_sig(vec![(Symbol::from("column"), Ty::Sym), (Symbol::from("value"), Ty::Untyped)], Ty::Untyped));
+    }
+    methods.extend(parsed);
+}
+
 fn push_schema_integer_hash(methods: &mut Vec<MethodDef>, model: &Model, name: &str, entries: Vec<(Expr, Expr)>) {
     let ty = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Int) };
     methods.push(MethodDef {
@@ -558,6 +575,34 @@ fn push_schema_uuid_query_columns(methods: &mut Vec<MethodDef>, model: &Model, t
             && decorated.as_ref().is_some_and(|names| !names.contains(&c.name))
     };
     push_schema_symbol_list(methods, &model.name, "schema_uuid_query_columns", table, keep);
+}
+
+/// `Model.model_name`, with each form of the name written in.
+pub(super) fn model_name_method(model: &Model) -> MethodDef {
+    let owner = &model.name;
+    let args = crate::lower::active_model_name::runtime_name_args(owner.0.as_str(), model.i18n.model_human_name());
+    let mut class = Expr::new(crate::span::Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveModel"), Symbol::from("Name")] });
+    class.decisions |= crate::expr::GENERATED_CONST_REF;
+    let name_ty = Ty::Class { id: ClassId(Symbol::from("ActiveModel::Name")), args: vec![].into() };
+    let mut body = Expr::new(crate::span::Span::synthetic(), ExprNode::Send { recv: Some(class), method: Symbol::from("new"), args, block: None, parenthesized: true });
+    body.ty = Some(name_ty.clone());
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("model_name"),
+        receiver: MethodReceiver::Class,
+        params: Vec::new(),
+        body,
+        signature: Some(fn_sig(vec![], name_ty)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    }
 }
 
 pub(super) fn push_schema_methods(
@@ -807,29 +852,7 @@ pub(super) fn push_schema_methods(
     if runtime_relation == super::RuntimeRelation::Present
         && !model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name")
     {
-        let args = crate::lower::active_model_name::runtime_name_args(owner.0.as_str(), model.i18n.model_human_name());
-        let mut class = Expr::new(crate::span::Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveModel"), Symbol::from("Name")] });
-        class.decisions |= crate::expr::GENERATED_CONST_REF;
-        let name_ty = Ty::Class { id: ClassId(Symbol::from("ActiveModel::Name")), args: vec![].into() };
-        let mut body = Expr::new(crate::span::Span::synthetic(), ExprNode::Send { recv: Some(class), method: Symbol::from("new"), args, block: None, parenthesized: true });
-        body.ty = Some(name_ty.clone());
-        methods.push(MethodDef {
-            visibility: crate::dialect::MethodVisibility::Public,
-            unsupported_formals: None,
-            has_anonymous_block: false,
-            name_span: crate::span::Span::synthetic(),
-            name: Symbol::from("model_name"),
-            receiver: MethodReceiver::Class,
-            params: Vec::new(),
-            body,
-            signature: Some(fn_sig(vec![], name_ty)),
-            effects: EffectSet::default(),
-            enclosing_class: Some(owner.0.clone()),
-            kind: AccessorKind::Method,
-            is_async: false,
-            mutates_self: false,
-            block_param: None,
-        });
+        methods.push(model_name_method(model));
     }
 
     // Custom keys keep their existing declarations. Only a plain,
@@ -1159,6 +1182,7 @@ pub(super) fn push_schema_methods(
         }
         push_schema_integer_query_limits(methods, model, table);
         push_schema_decimal_scales(methods, model, table);
+        push_decimal_value(methods, model, table);
         push_schema_uuid_query_columns(methods, model, table);
         push_condition_model(methods, model, models);
     }
@@ -1277,7 +1301,7 @@ pub(super) fn push_schema_methods(
     // def []=(name, value); case name; when :col then @col = value; ...; end; end
     methods.push(synth_index_write(owner, table, model, runtime_relation));
     if runtime_relation == super::RuntimeRelation::Present {
-        methods.push(synth_mass_attribute_writer(model, table));
+        methods.push(synth_mass_attribute_writer(model, table, through_joins));
     }
 
     // def update(attrs) / update!(attrs) — Rails-shaped: an attribute
@@ -1633,6 +1657,10 @@ fn synth_column_predicate(owner: &ClassId, col: &Column, own: Option<Ty>) -> Met
         Ty::Bool => read(Ty::Bool),
         // Numeric: present AND non-zero (`!value.zero?`). `0` → false.
         Ty::Int | Ty::Float => and_bool(
+            not_nil(),
+            bool_send(scalar_read(col_ty.clone()), "!=", lit_int(0)),
+        ),
+        Ty::Class { id, .. } if id.0.as_str() == "BigDecimal" => and_bool(
             not_nil(),
             bool_send(scalar_read(col_ty.clone()), "!=", lit_int(0)),
         ),
@@ -3249,15 +3277,19 @@ thread_local! {
     static DECIMAL_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Run `f` with a decimal column read as a decimal where `on`: only CRuby's and JRuby's `Db` has `column_decimal_opt`.
-pub(crate) fn decimal_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+pub(crate) fn reads_decimals() -> bool {
+    DECIMAL_READS.with(std::cell::Cell::get)
+}
+
+/// Run `f` with a decimal column read as a decimal: only the Ruby family's `Db` has `column_decimal_opt`.
+pub(crate) fn decimal_reads<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             DECIMAL_READS.with(|reads| reads.set(self.0));
         }
     }
-    let _restore = Restore(DECIMAL_READS.with(|reads| reads.replace(on)));
+    let _restore = Restore(DECIMAL_READS.with(|reads| reads.replace(true)));
     f()
 }
 
@@ -3283,7 +3315,7 @@ pub(crate) fn column_read_method_for(col: &Column) -> &'static str {
         return "column_text_opt";
     }
     if let crate::schema::ColumnType::Decimal { precision, scale } = col.col_type
-        && DECIMAL_READS.with(std::cell::Cell::get)
+        && reads_decimals()
     {
         // Not a decimal without a scale to its name: Rails casts that column as an integer.
         return if precision.is_some() && scale.unwrap_or(0) == 0 { "column_int_opt" } else { "column_decimal_opt" };
@@ -7551,7 +7583,7 @@ fn mass_assigned_column(model: &Model, col: &Column, value: Expr) -> Option<(Str
     Some((setter, argument))
 }
 
-fn synth_mass_attribute_writer(model: &Model, table: &Table) -> MethodDef {
+fn synth_mass_attribute_writer(model: &Model, table: &Table, through_joins: &super::associations::ThroughJoins) -> MethodDef {
     let name = Symbol::from("name");
     let value = Symbol::from("value");
     let raw = || with_ty(var_ref(value.clone()), Ty::Untyped);
@@ -7583,6 +7615,11 @@ fn synth_mass_attribute_writer(model: &Model, table: &Table) -> MethodDef {
         if !private {
             writes.push((field, send(self_ref(), &setter, vec![raw()])));
         }
+    }
+    // `update(tag_ids: [...])`.
+    for field in super::associations::through_ids_writer_fields(model, through_joins, super::RuntimeRelation::Present) {
+        let setter = format!("{}=", field.as_str());
+        writes.push((field, send(self_ref(), &setter, vec![raw()])));
     }
     for name in autosaved_has_ones(model, super::RuntimeRelation::Present) {
         let setter = format!("{}=", name.as_str());

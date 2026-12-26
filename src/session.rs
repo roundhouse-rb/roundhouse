@@ -203,6 +203,9 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     if target.stores_array_columns() {
         crate::lower::array_columns::store_arrays(app);
     }
+    if ruby_family {
+        crate::ingest::habtm::expand(app);
+    }
     if target.lowers_nested_attributes() {
         crate::ingest::nested_attributes::expand(app);
         crate::ingest::nested_attributes::expand_autosave(app);
@@ -212,6 +215,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::ingest::validate_block::expand(app));
         crate::ingest::mailer_defaults::expand(app);
         crate::ingest::has_many_hold::expand(app);
+        crate::ingest::collection_writes::expand(app);
         crate::ingest::has_one_write::expand(app);
         found.extend(crate::ingest::has_one_write::refuse(app, true));
         found.extend(crate::ingest::each_validator::expand(app, target.as_str()));

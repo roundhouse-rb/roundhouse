@@ -34,6 +34,8 @@ struct ModelSumInfo {
     has_class_sum: bool,
     collections: Vec<Symbol>,
     integers: Vec<Symbol>,
+    /// Empty for a strict target, whose decimal column is a Float.
+    decimals: Vec<Symbol>,
 }
 
 /// What `rewrite_node` reads of the app: each model's table, the collection
@@ -82,6 +84,11 @@ impl SumContext {
                             .collect()
                     })
                     .unwrap_or_default();
+                let mut integers: Vec<Symbol> = integers;
+                let mut decimals = Vec::new();
+                for (name, scale) in app.schema.tables.get(&m.table.0).filter(|_| ruby_family).into_iter().flat_map(decimal_columns) {
+                    if scale == Some(0) { integers.push(name) } else { decimals.push(name) }
+                }
                 let has_class_sum = m.methods().any(|md| {
                     md.receiver == MethodReceiver::Class && md.name.as_str() == "sum"
                 });
@@ -91,6 +98,7 @@ impl SumContext {
                     has_class_sum,
                     collections,
                     integers,
+                    decimals,
                 }
             })
             .collect();
@@ -218,6 +226,15 @@ fn chain_has_group(mut expr: &Expr) -> bool {
     false
 }
 
+/// Each decimal column with its scale: 0 for a precision alone, `None` for a bare `t.decimal`.
+fn decimal_columns(table: &crate::schema::Table) -> Vec<(Symbol, Option<u8>)> {
+    let scale = |c: &crate::schema::Column| match c.col_type {
+        crate::schema::ColumnType::Decimal { precision, scale } => Some((c.name.clone(), precision.map(|_| scale.unwrap_or(0)))),
+        _ => None,
+    };
+    table.columns.iter().filter_map(scale).collect()
+}
+
 enum SumArg {
     Sym(Symbol),
     Str(String),
@@ -243,7 +260,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr, ctx: &SumContext, record: Option<&Cl
     let staged = matches!(arg, SumArg::Sym(_)) && recv.as_ref().is_some_and(|r| ctx.staged(r, record));
     if !staged {
         // A relation: SQL, Integer on an integer/bigint column of its model.
-        let integer = recv
+        let kind = recv
             .as_ref()
             .filter(|r| !chain_has_group(r))
             .and_then(|r| {
@@ -255,12 +272,16 @@ pub(crate) fn rewrite_node(expr: &mut Expr, ctx: &SumContext, record: Option<&Cl
                     SumArg::Sym(s) => Some(s.clone()),
                     SumArg::Str(raw) => normalize_sum_column(raw, Some(info.table.as_str())),
                 }?;
-                Some(info.integers.contains(&col))
-            })
-            .unwrap_or(false);
-        if integer {
-            *method = Symbol::from("sum_integer");
-            expr.ty = Some(crate::ty::Ty::Int);
+                let decimal = || crate::ty::Ty::Class { id: ClassId(Symbol::from("BigDecimal")), args: vec![].into() };
+                if info.integers.contains(&col) {
+                    Some(("sum_integer", crate::ty::Ty::Int))
+                } else {
+                    info.decimals.contains(&col).then(|| ("sum_decimal", decimal()))
+                }
+            });
+        if let Some((name, ty)) = kind {
+            *method = Symbol::from(name);
+            expr.ty = Some(ty);
         }
         return;
     }

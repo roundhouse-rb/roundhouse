@@ -888,6 +888,30 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     // leave here: the type checker and the IDE have seen them; no
     // lowering or emitter should.
     app.views.retain(|v| !v.analysis_only);
+    // Nor, on a target that compiles every file, a template no request reaches whose errors analysis made warnings (#1726).
+    if !matches!(
+        target,
+        crate::build_target::BuildTarget::Blog
+            | crate::build_target::BuildTarget::Futamura
+            | crate::build_target::BuildTarget::Ruby
+            | crate::build_target::BuildTarget::Jruby
+            | crate::build_target::BuildTarget::Spinel
+    ) {
+        let unreachable = &app.unreachable_views;
+        let mut left_out = crate::det::HashSet::default();
+        fn spans(e: &crate::expr::Expr, out: &mut crate::det::HashSet<crate::span::Span>) {
+            out.insert(e.span);
+            e.node.for_each_child(&mut |c| spans(c, out));
+        }
+        app.views.retain(|v| {
+            let keep = !unreachable.contains(&v.name) || !crate::analyze::has_errors(&v.body);
+            if !keep {
+                spans(&v.body, &mut left_out);
+            }
+            keep
+        });
+        app.time_tag_calls.retain(|(span, _)| !left_out.contains(span));
+    }
     // Likewise the methods `ingest::graphql_ruby` gave graphql-ruby
     // classes so inference could type their fields.
     for gql in &app.graphql_types {
@@ -1194,7 +1218,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("errors_add");
     diags.extend(errors_index::apply_errors_index_lowering_for(app, target));
     ran!("errors_index");
-    human_attribute_name::apply_human_attribute_name_lowering(app);
+    human_attribute_name::apply_human_attribute_name_lowering(app, target);
     ran!("human_attribute_name");
     i18n_translate::apply_i18n_translate_lowering(app);
     ran!("i18n_translate");

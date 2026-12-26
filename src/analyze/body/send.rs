@@ -1539,18 +1539,22 @@ impl<'a> BodyTyper<'a> {
         &self,
         recv: Option<&crate::expr::Expr>,
         method: &Symbol,
+        self_ty: Option<&Ty>,
     ) -> Option<Ty> {
-        let ExprNode::Send { recv: Some(owner), method: assoc, block: None, .. } =
-            &*recv?.node
-        else {
+        let ExprNode::Send { recv: owner, method: assoc, block: None, .. } = &*recv?.node else {
             return None;
+        };
+        // A bare `memberships.grant_to(users)` reads the model's own.
+        let owner_ty = match owner {
+            Some(owner) => owner.ty.as_ref(),
+            None => self_ty,
         };
         // Peel a nilable owner: `Room.first.memberships.grant_to(u)`
         // has a `Room | Nil` receiver, and the extension is the same
         // one either way — the nil case is a NoMethodError in Rails
         // too, reported (if at all) about `memberships`, not about the
         // extension.
-        let id = match owner.ty.as_ref()? {
+        let id = match owner_ty? {
             Ty::Class { id, .. } => id,
             Ty::Union { variants } => variants.iter().find_map(|v| match v {
                 Ty::Class { id, .. } => Some(id),
@@ -3449,6 +3453,14 @@ impl<'a> BodyTyper<'a> {
                 // method is a rendered String. (`tag.attributes(h)` is
                 // one too.)
                 if id.0.as_str() == "ActionView::Helpers::TagHelper::TagBuilder" {
+                    return Ty::Str;
+                }
+                if id.0.as_str() == "Turbo::Streams::TagBuilder"
+                    && matches!(
+                        method.as_str().strip_suffix("_all").unwrap_or(method.as_str()),
+                        "remove" | "replace" | "before" | "after" | "update" | "append" | "prepend" | "action" | "refresh"
+                    )
+                {
                     return Ty::Str;
                 }
 

@@ -2664,7 +2664,7 @@ module ActiveRecord
       pool = _rh_secondary_pool_for_class
       return pool if pool
       explicit = Fiber[:rh_active_db_pool]
-      return explicit if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && !explicit.closed?
+      return explicit if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
       nil
     end
 
@@ -2701,7 +2701,12 @@ module ActiveRecord
       if pool
         pool.with_active_db { yield }
       else
-        Db.with_primary_db { yield }
+        explicit = Fiber[:rh_active_db_pool]
+        if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
+          yield
+        else
+          Db.with_primary_db { yield }
+        end
       end
     end
 
@@ -2715,13 +2720,7 @@ module ActiveRecord
     ].each do |meth|
       next unless ActiveRecord::Base.singleton_class.method_defined?(meth)
       define_method(meth) do |*args, &block|
-        return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-        pool = _rh_secondary_pool_for_class
-        if pool
-          pool.with_active_db { super(*args, &block) }
-        else
-          Db.with_primary_db { super(*args, &block) }
-        end
+        _rh_with_model_db { super(*args, &block) }
       end
       ruby2_keywords(meth)
     end
@@ -2737,9 +2736,7 @@ module ActiveRecord
         mod = Module.new
         class_adapters.each do |m|
           mod.define_method(m) do |*args, &block|
-            return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-            pool = _rh_secondary_pool_for_class
-            pool ? pool.with_active_db { super(*args, &block) } : Db.with_primary_db { super(*args, &block) }
+            _rh_with_model_db { super(*args, &block) }
           end
           mod.send(:ruby2_keywords, m)
         end
@@ -2752,9 +2749,7 @@ module ActiveRecord
         imod = Module.new
         inst_adapters.each do |m|
           imod.define_method(m) do |*args, &block|
-            return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-            pool = self.class._rh_secondary_pool_for_class
-            pool ? pool.with_active_db { super(*args, &block) } : Db.with_primary_db { super(*args, &block) }
+            self.class._rh_with_model_db { super(*args, &block) }
           end
           imod.send(:ruby2_keywords, m)
         end
@@ -2841,7 +2836,12 @@ module ActiveRecord
         if pool
           pool.with_active_db { super(*args, &block) }
         else
-          Db.with_primary_db { super(*args, &block) }
+          explicit = Fiber[:rh_active_db_pool]
+          if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
+            super(*args, &block)
+          else
+            Db.with_primary_db { super(*args, &block) }
+          end
         end
       end
       ruby2_keywords(meth)
@@ -2864,7 +2864,12 @@ module ActiveRecord
         if pool
           pool.with_active_db { super(*args, &block) }
         else
-          Db.with_primary_db { super(*args, &block) }
+          explicit = Fiber[:rh_active_db_pool]
+          if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
+            super(*args, &block)
+          else
+            Db.with_primary_db { super(*args, &block) }
+          end
         end
       end
       ruby2_keywords(meth)

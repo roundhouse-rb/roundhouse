@@ -134,7 +134,7 @@ fn text_format_actions_for(controller: &Controller, views: &[crate::dialect::Vie
     // controller's module has to go through to match a view name.
     let dir = crate::naming::underscore(&module);
     let prefix = format!("{dir}/");
-    for fmt in ["turbo_stream", "js", "md"] {
+    for fmt in ["turbo_stream", "js", "md", "atom"] {
         for v in views {
             if v.format.as_str() != fmt || v.jbuilder {
                 continue;
@@ -4433,6 +4433,9 @@ fn action_to_method(
     if text_formats.contains(&"md") {
         variants.push("md");
     }
+    if text_formats.contains(&"atom") {
+        variants.push("atom");
+    }
     // An overriding `<x>_params` yields its parent's params class —
     // see `lower_overriding_params_helper`.
     let formats_template =
@@ -4696,6 +4699,9 @@ fn synthesize_default_render_method(
         }
         if text_formats.contains(&"md") {
             variants.push("md");
+        }
+        if text_formats.contains(&"atom") {
+            variants.push("atom");
         }
         let formats_template = formats_only_render_template(controller, &a.name, true);
         let (_, deferred_tail) = lower_action_body(

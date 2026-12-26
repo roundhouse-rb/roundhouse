@@ -1456,6 +1456,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                 &rewritten,
                 &binding.form_local,
                 &binding.id_prefix,
+                None,
                 &model_name,
                 ctx.dynamic_form_fields,
             );
@@ -1481,6 +1482,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                         default,
                         &binding.form_local,
                         &binding.id_prefix,
+                        None,
                         &model_name,
                         ctx.dynamic_form_fields,
                     );

@@ -5280,6 +5280,9 @@ fn rename_block_local(e: &mut Expr, from: &Symbol, to: &Symbol) {
         }
         _ => {}
     }
+    if let Some(recv) = e.nested_def_recv_mut() {
+        rename_block_local(recv, from, to);
+    }
     e.node.for_each_child_mut(&mut |c| rename_block_local(c, from, to));
 }
 
@@ -5352,6 +5355,9 @@ fn written_before_read(body: &Expr, name: &Symbol) -> bool {
             _ => false,
         };
         let mut found = here;
+        if let Some(recv) = e.nested_def_recv() {
+            found = found || mentions(recv, name);
+        }
         e.node.for_each_child(&mut |c| found = found || mentions(c, name));
         found
     }

@@ -502,6 +502,18 @@ module ActiveRecord
       limit.nil? ? rh_shared_last : last_n(limit)
     end
 
+    alias_method :rh_shared_take, :take
+
+    def take(limit = nil)
+      return rh_shared_take if limit.nil?
+      n = sql_limit(limit)
+      raise ArgumentError, "attempt to take negative size" if n < 0
+      loaded = @records
+      return loaded.take(n) unless loaded.nil?
+      return [] if n == 0
+      limit(n).to_a
+    end
+
     # Rails' `Calculations#pluck`: decode table-qualified column specs such as
     # `"columns.work"` or `"\"columns\".\"work\""` through the owning table's
     # model (`Column.decode_plucked(:work, raw)`) so SQLite boolean/temporal/JSON
@@ -1019,7 +1031,7 @@ module ActiveRecord
         return {} if @null && @groups.length > 0
         return nil if @null
         raw = expr.to_s
-        return grouped_extreme(raw, function) if @groups.length > 0
+        return grouped_extreme(raw, function, raw_expr: true) if @groups.length > 0
         projection = "#{function}(#{raw}) AS value"
         projection = "#{@select_sql}, #{projection}" if @havings.length > 0 && !@select_sql.nil?
         scoped = reselect(projection)
@@ -1114,22 +1126,42 @@ module ActiveRecord
       fast.nil? ? rh_shared_group_count_of(column) : fast
     end
 
-    def grouped_extreme(column, function)
-      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+    def grouped_extreme(column, function, raw_expr: false)
+      unless raw_expr || (defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta))
         return rh_shared_grouped_extreme(column, function)
       end
       selects = []
       @groups.each_with_index do |group, index|
         selects << "#{group} AS __rh_group_#{index}"
       end
-      col_sql = column.include?(".") ? quote_qualified_ident(column) : aggregate_column(column)
+      col_sql = if raw_expr
+        column.to_s
+      elsif column.include?(".")
+        quote_qualified_ident(column)
+      else
+        aggregate_column(column)
+      end
       selects << "#{function}(#{col_sql}) AS value"
       selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
       scoped = reselect(selects.join(", "))
       scoped.clear_ordering
-      cast_col = extreme_cast_column(column)
-      fast = _cruby_decode_group_rows(scoped.bound_sql, "value", :extreme, cast_col)
-      fast.nil? ? rh_shared_grouped_extreme(column, function) : fast
+      cast_col = raw_expr ? nil : extreme_cast_column(column)
+      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        fast = _cruby_decode_group_rows(scoped.bound_sql, "value", :extreme, cast_col)
+        return fast unless fast.nil?
+      end
+      return rh_shared_grouped_extreme(column, function) unless raw_expr
+      rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
+      grouped = {}
+      rows.each do |row|
+        key = if @groups.length == 1
+          row["__rh_group_0"]
+        else
+          (0...@groups.length).map { |i| row["__rh_group_#{i}"] }
+        end
+        grouped[key] = row["value"]
+      end
+      grouped
     end
     private :grouped_extreme
 

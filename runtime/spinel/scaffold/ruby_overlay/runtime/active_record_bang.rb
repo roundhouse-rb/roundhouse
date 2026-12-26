@@ -3735,7 +3735,9 @@ module ActiveRecord
 
     def self.logger=(value)
       @logger = value
-      Db.ar_query_logger = value if defined?(Db) && Db.respond_to?(:ar_query_logger=)
+      if self == ActiveRecord::Base && defined?(Db) && Db.respond_to?(:ar_query_logger=)
+        Db.ar_query_logger = value
+      end
     end
 
     def self.filter_attributes

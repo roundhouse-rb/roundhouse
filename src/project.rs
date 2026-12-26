@@ -11308,9 +11308,10 @@ fn apply_named_routes(files: &mut [(String, String)], app: &App) {
             format!("{name:?} => [{verb:?}, {spec:?}, {ctrl:?}, {act:?}]")
         })
         .collect();
-    // Record which `RouteTable.guard_allows` chain indices consist solely of
-    // `Rails.env.*` predicates so `Rails.application.routes.named_routes` only
-    // filters environment-guarded routes (never request-constraint routes).
+    // Record the `Rails.env.*` guard method indices within each `RouteTable`
+    // guard chain (including mixed env + request chains) so
+    // `Rails.application.routes.named_routes` evaluates only environment
+    // predicates and never calls request-inspecting constraints with `nil`.
     let guard_exprs = crate::lower::route_guards::guards(&app.routes.entries);
     let mut chains: Vec<Vec<usize>> = Vec::new();
     for (_route, guards) in crate::lower::routes::flatten_routes_asking_guards(app) {
@@ -11318,23 +11319,27 @@ fn apply_named_routes(files: &mut [(String, String)], app: &App) {
             chains.push(guards);
         }
     }
-    let env_chain_indices: Vec<String> = chains
+    let env_chain_entries: Vec<String> = chains
         .iter()
         .enumerate()
-        .filter(|(_, chain)| {
-            !chain.is_empty()
-                && chain.iter().all(|&idx| {
+        .filter_map(|(i, chain)| {
+            let env_idxs: Vec<String> = chain
+                .iter()
+                .copied()
+                .filter(|&idx| {
                     guard_exprs
                         .get(idx)
                         .is_some_and(|g| crate::lower::routes::is_rails_env_guard_expr(g))
                 })
+                .map(|idx| idx.to_string())
+                .collect();
+            (!env_idxs.is_empty()).then(|| format!("{i} => [{}]", env_idxs.join(", ")))
         })
-        .map(|(i, _)| i.to_string())
         .collect();
     let header = format!(
-        "module RouteTable\n  NAMED_ROUTES = {{ {} }}.freeze\n  ENV_GUARD_CHAINS = [{}].freeze\n\n",
+        "module RouteTable\n  NAMED_ROUTES = {{ {} }}.freeze\n  ENV_GUARD_CHAINS = {{ {} }}.freeze\n\n",
         entries.join(", "),
-        env_chain_indices.join(", ")
+        env_chain_entries.join(", ")
     );
     for (path, content) in files.iter_mut() {
         if path == "config/routes.rb" && !content.contains("NAMED_ROUTES") {

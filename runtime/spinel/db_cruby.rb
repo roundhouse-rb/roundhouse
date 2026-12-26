@@ -197,21 +197,69 @@ module Db
   # this stays out of the way on the production path.
   @query_log = nil
   @secondary_pools = []
+  @secondary_table_pools = {}
   @secondary_table_map = {}
+  @primary_table_names = {}
   @secondary_mutex = Mutex.new
   SECONDARY_TABLE_RE = /(?:FROM|INTO|UPDATE|TABLE|JOIN|ON)\s+(?:"([^"]+)"|`([^`]+)`|([a-zA-Z_][a-zA-Z0-9_]*))/i
+
+  def self.has_secondary_pools?
+    !@secondary_pools.empty?
+  end
+
+  def self.with_primary_db
+    return yield if @secondary_pools.empty?
+    prev = Fiber[:rh_active_db_pool]
+    Fiber[:rh_active_db_pool] = :primary
+    begin
+      yield
+    ensure
+      Fiber[:rh_active_db_pool] = prev
+    end
+  end
+
+  def self._recompute_secondary_table_route(key)
+    pools = @secondary_table_pools[key]
+    if pools.nil? || pools.empty?
+      @secondary_table_map.delete(key)
+    elsif pools.length > 1 || @primary_table_names[key]
+      @secondary_table_map[key] = :ambiguous
+    else
+      @secondary_table_map[key] = pools[0]
+    end
+  end
+
+  def self.register_primary_table(table)
+    key = table.to_s.downcase
+    return nil if key.empty?
+    @secondary_mutex.synchronize do
+      @primary_table_names[key] = true
+      _recompute_secondary_table_route(key) if @secondary_table_pools.key?(key)
+    end
+    nil
+  end
 
   def self.register_secondary_pool(pool, tables = [])
     @secondary_mutex.synchronize do
       @secondary_pools << pool unless @secondary_pools.include?(pool)
-      tables.each { |t| @secondary_table_map[t.to_s.downcase] = pool }
+      tables.each do |t|
+        key = t.to_s.downcase
+        next if key.empty?
+        list = (@secondary_table_pools[key] ||= [])
+        list << pool unless list.include?(pool)
+        _recompute_secondary_table_route(key)
+      end
     end
     nil
   end
 
   def self.register_secondary_table(table, pool)
+    key = table.to_s.downcase
+    return nil if key.empty?
     @secondary_mutex.synchronize do
-      @secondary_table_map[table.to_s.downcase] = pool
+      list = (@secondary_table_pools[key] ||= [])
+      list << pool unless list.include?(pool)
+      _recompute_secondary_table_route(key)
     end
     nil
   end
@@ -219,7 +267,11 @@ module Db
   def self.unregister_secondary_pool(pool)
     @secondary_mutex.synchronize do
       @secondary_pools.delete(pool)
-      @secondary_table_map.delete_if { |_k, v| v.equal?(pool) }
+      @secondary_table_pools.each do |key, list|
+        list.delete_if { |p| p.equal?(pool) }
+        _recompute_secondary_table_route(key)
+      end
+      @secondary_table_pools.delete_if { |_k, list| list.empty? }
     end
     nil
   end
@@ -233,7 +285,8 @@ module Db
       sql.scan(SECONDARY_TABLE_RE) do |dq, bt, bare|
         name = (dq || bt || bare).to_s.downcase
         pool = @secondary_table_map[name]
-        return pool if pool && (!pool.respond_to?(:closed?) || !pool.closed?)
+        next if pool.nil? || pool == :ambiguous
+        return pool if !pool.respond_to?(:closed?) || !pool.closed?
       end
     end
     nil
@@ -435,13 +488,26 @@ module Db
   # `ActiveRecord::Base.transaction`'s per-thread nesting depth
   # (connection.rb) — see the contract note in runtime/ruby/db.rbs.
   # `Fiber[:k]` for the same reason `current_dbh` above uses it.
+  def self._explicit_secondary_txn_pool
+    return nil if @secondary_pools.empty?
+    pool = Fiber[:rh_active_db_pool]
+    return nil if pool.nil? || pool == :primary
+    pool.respond_to?(:_txn_records) ? pool : nil
+  end
+
   def self._txn_depth
+    if (pool = _explicit_secondary_txn_pool)
+      return pool._txn_depth
+    end
     own_txn_state
     d = Fiber[:ar_txn_depth]
     d.nil? ? 0 : d
   end
 
   def self._txn_depth=(value)
+    if (pool = _explicit_secondary_txn_pool)
+      return pool._txn_depth = value
+    end
     own_txn_state
     Fiber[:ar_txn_depth] = value
   end
@@ -480,12 +546,18 @@ module Db
   # Bit `depth - 1` of this integer is whether that frame can be joined.
   # Same fiber slot as the depth. See runtime/ruby/db.rbs.
   def self._txn_joinable_bits
+    if (pool = _explicit_secondary_txn_pool)
+      return pool._txn_joinable_bits
+    end
     own_txn_state
     bits = Fiber[:ar_txn_joinable_bits]
     bits.nil? ? 0 : bits
   end
 
   def self._txn_joinable_bits=(value)
+    if (pool = _explicit_secondary_txn_pool)
+      return pool._txn_joinable_bits = value
+    end
     own_txn_state
     Fiber[:ar_txn_joinable_bits] = value
   end
@@ -493,6 +565,9 @@ module Db
   # The open transaction's enlisted writes (connection.rb), held in the
   # same per-thread storage as the depth.
   def self._txn_records
+    if (pool = _explicit_secondary_txn_pool)
+      return pool._txn_records
+    end
     own_txn_state
     records = Fiber[:ar_txn_records]
     if records.nil?
@@ -505,6 +580,9 @@ module Db
   # The work `current_transaction.after_commit` holds for the COMMIT
   # (ActiveRecord::Base._after_commit), beside the records above.
   def self._txn_callbacks
+    if (pool = _explicit_secondary_txn_pool)
+      return pool._txn_callbacks
+    end
     own_txn_state
     work = Fiber[:ar_txn_callbacks]
     if work.nil?
@@ -2754,20 +2832,28 @@ module Db
 
   def self._mask_filtered_sql(sql)
     return sql if @filtered_table_columns.empty?
-    if (m = /\AINSERT\s+INTO\s+"([^"]+)"\s*\(([^)]+)\)\s*VALUES\s*\((.*)\)\s*\z/im.match(sql))
-      tbl = m[1]
+    if (m = /\A(INSERT(?:\s+OR\s+\w+)?\s+INTO\s+"([^"]+)"\s*\(([^)]+)\)\s*VALUES\s*)(.*)\z/im.match(sql))
+      prefix = m[1]
+      tbl = m[2]
+      col_list = m[3]
+      rest = m[4]
       filters = @filtered_table_columns[tbl]
       return sql unless filters
-      cols = m[2].split(",").map { |c| c.strip.delete('"') }
+      cols = col_list.split(",").map { |c| c.strip.delete('"') }
       filtered_idxs = {}
       cols.each_with_index do |col, idx|
         filtered_idxs[idx] = true if filters.any? { |f| col.include?(f) }
       end
       return sql if filtered_idxs.empty?
-      vals = _split_sql_values(m[3])
-      return sql unless vals.length == cols.length
-      masked = vals.each_with_index.map { |v, i| filtered_idxs[i] ? "[FILTERED]" : v }
-      return "INSERT INTO \"#{tbl}\" (#{m[2]}) VALUES (#{masked.join(', ')})"
+      masked_tuples, tail = _mask_sql_value_tuples(rest, cols.length, filtered_idxs)
+      return sql if masked_tuples.nil?
+      if !tail.empty?
+        tail = tail.dup
+        filters.each do |f|
+          tail.gsub!(/"([^"]*#{Regexp.escape(f)}[^"]*)"\s*=\s*(?:'(?:''|[^'])*'|\S+)/i, '"\1" = [FILTERED]')
+        end
+      end
+      return "#{prefix}#{masked_tuples}#{tail}"
     elsif (m = /\AUPDATE\s+"([^"]+)"\s+SET\s+/im.match(sql))
       tbl = m[1]
       filters = @filtered_table_columns[tbl]
@@ -2781,10 +2867,66 @@ module Db
     sql
   end
 
+  def self._mask_sql_value_tuples(rest, expected_cols, filtered_idxs)
+    out = +""
+    i = 0
+    n = rest.length
+    tuple_count = 0
+    loop do
+      while i < n && rest[i] =~ /\s/
+        out << rest[i]
+        i += 1
+      end
+      break unless i < n && rest[i] == "("
+      start_inner = i + 1
+      i += 1
+      depth = 1
+      in_str = false
+      while i < n && depth > 0
+        ch = rest[i]
+        if in_str
+          if ch == "'"
+            if i + 1 < n && rest[i + 1] == "'"
+              i += 2
+              next
+            end
+            in_str = false
+          end
+        elsif ch == "'"
+          in_str = true
+        elsif ch == "("
+          depth += 1
+        elsif ch == ")"
+          depth -= 1
+        end
+        i += 1
+      end
+      return [nil, ""] unless depth == 0
+      inner = rest[start_inner...(i - 1)]
+      vals = _split_sql_values(inner)
+      return [nil, ""] unless vals.length == expected_cols
+      masked = vals.each_with_index.map { |v, idx| filtered_idxs[idx] ? "[FILTERED]" : v }
+      out << "(" << masked.join(", ") << ")"
+      tuple_count += 1
+      ws_start = i
+      i += 1 while i < n && rest[i] =~ /\s/
+      if i < n && rest[i] == ","
+        out << rest[ws_start..i]
+        i += 1
+      else
+        i = ws_start
+        break
+      end
+    end
+    return [nil, ""] if tuple_count == 0
+    [out, rest[i..] || ""]
+  end
+
   def self._split_sql_values(str)
     vals = []
     buf = +""
     in_str = false
+    depth = 0
     i = 0
     n = str.length
     while i < n
@@ -2802,7 +2944,13 @@ module Db
       elsif ch == "'"
         in_str = true
         buf << ch
-      elsif ch == ","
+      elsif ch == "("
+        depth += 1
+        buf << ch
+      elsif ch == ")"
+        depth -= 1 if depth > 0
+        buf << ch
+      elsif ch == "," && depth == 0
         vals << buf.strip
         buf = +""
       else

@@ -3180,6 +3180,7 @@ fn emit_fields_for(
             &body,
             &nested_param_str,
             &binding.id_prefix,
+            binding.id_prefix_expr.as_ref(),
             &model_name,
             ctx.dynamic_form_fields,
         )
@@ -3293,6 +3294,7 @@ fn emit_nested_collection_fields(
             &body,
             param,
             &binding.id_prefix,
+            binding.id_prefix_expr.as_ref(),
             &model_name,
             ctx.dynamic_form_fields,
         )

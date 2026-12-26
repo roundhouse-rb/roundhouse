@@ -1824,7 +1824,17 @@ fn build_methods(
         let mut rescues = collect_rescue_handlers(controller, all_controllers, format_breadth);
         let rescues_csrf = rescues.iter().any(|h| {
             h.classes.iter().any(|c| {
-                matches!(&*c.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "InvalidAuthenticityToken"))
+                matches!(
+                    &*c.node,
+                    ExprNode::Const { path }
+                        if path.last().is_some_and(|s| matches!(
+                            s.as_str(),
+                            "InvalidAuthenticityToken"
+                                | "ActionControllerError"
+                                | "StandardError"
+                                | "Exception"
+                        ))
+                )
             })
         });
         if rescues_csrf {

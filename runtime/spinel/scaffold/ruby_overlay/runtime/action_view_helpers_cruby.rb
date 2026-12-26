@@ -1284,15 +1284,62 @@ module ActionView
       end
     end
 
+    def self._form_model_leaf(model)
+      model.is_a?(Array) ? model.compact.last : model
+    end
+
+    def self._form_model_url(model, format = nil)
+      return "" if model.nil?
+      parts = model.is_a?(Array) ? model.compact : [model]
+      return "" if parts.empty?
+      segs = []
+      parts.each do |part|
+        if part.is_a?(Symbol) || part.is_a?(String)
+          s = part.to_s.sub(/\A\/+/, "")
+          segs << s unless s.empty?
+        elsif part.is_a?(Class) && part.respond_to?(:model_name)
+          segs << part.model_name.route_key.to_s
+        elsif part.respond_to?(:model_name)
+          rk = part.model_name.route_key.to_s
+          segs << rk unless rk.empty?
+          if part.respond_to?(:persisted?) && part.persisted?
+            param = part.respond_to?(:to_param) ? part.to_param : (part.respond_to?(:id) ? part.id : nil)
+            segs << escape_segment(param.to_s) unless param.nil? || param.to_s.empty?
+          end
+        end
+      end
+      return "" if segs.empty?
+      path = "/#{segs.join('/')}"
+      fmt = format.to_s
+      path = "#{path}.#{escape_segment(fmt)}" unless fmt.empty?
+      path
+    end
+
     # Runtime `<form ...>` opener + method override + CSRF hidden input for
     # dynamic `form_with(**opts) do ... end` calls whose options Hash is only
     # known at runtime.
     def self.form_with_open_tag(opts)
       opts = opts.is_a?(Hash) ? opts : {}
-      raw_url = opts[:url] || opts["url"] || ""
-      action = raw_url.to_s
+      model = opts.key?(:model) ? opts[:model] : opts["model"]
+      leaf = _form_model_leaf(model)
+      persisted = !leaf.nil? && !leaf.is_a?(Class) && !leaf.is_a?(Symbol) && !leaf.is_a?(String) &&
+                  leaf.respond_to?(:persisted?) && !!leaf.persisted?
+      has_url = opts.key?(:url) || opts.key?("url")
+      raw_url = opts.key?(:url) ? opts[:url] : opts["url"]
+      raw_format = opts.key?(:format) ? opts[:format] : opts["format"]
+      action = if has_url && !raw_url.nil?
+        raw_url.to_s
+      elsif !model.nil?
+        _form_model_url(model, raw_format)
+      else
+        ""
+      end
       raw_method = opts.key?(:method) ? opts[:method] : opts["method"]
-      verb = (raw_method.nil? || raw_method.to_s.empty?) ? "post" : raw_method.to_s.downcase
+      verb = if raw_method.nil? || raw_method.to_s.empty?
+        persisted ? "patch" : "post"
+      else
+        raw_method.to_s.downcase
+      end
       form_method = verb == "get" ? "get" : "post"
       html_opts = {}
       opts.each do |k, v|
@@ -1316,7 +1363,7 @@ module ActionView
 
     def self.form_with_builder(opts)
       opts = opts.is_a?(Hash) ? opts : {}
-      model = opts[:model] || opts["model"]
+      model = _form_model_leaf(opts.key?(:model) ? opts[:model] : opts["model"])
       scope = opts[:scope] || opts["scope"]
       object_name = if !scope.nil? && !scope.to_s.empty?
         scope.to_s

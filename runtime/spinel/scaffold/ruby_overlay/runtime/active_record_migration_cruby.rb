@@ -430,22 +430,26 @@ module ActiveRecord
       table_str = table.to_s
       old_col = old_name.to_s
       new_col = new_name.to_s
-      old_indexes = select_rows("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL")
-      execute_ddl_in_slot("ALTER TABLE #{Connection.quote_identifier(table_str)} RENAME COLUMN #{Connection.quote_identifier(old_col)} TO #{Connection.quote_identifier(new_col)}")
-      old_indexes.each do |idx_name, _idx_sql|
-        idx_name = idx_name.to_s
-        cols = select_rows("PRAGMA index_info(#{quote(idx_name)})").sort_by { |i| i[0].to_i }.filter_map { |i| i[2]&.to_s }
-        next unless cols.include?(new_col)
-        old_cols = cols.map { |c| c == new_col ? old_col : c }
-        expected_old = Connection.default_index_name(table_str, old_cols)
-        next unless idx_name == expected_old
-        new_idx_name = Connection.default_index_name(table_str, cols)
-        next if new_idx_name == idx_name
-        live_sql = select_value("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = #{quote(idx_name)}").to_s
-        next if live_sql.empty?
-        execute_ddl_in_slot("DROP INDEX IF EXISTS #{Connection.quote_identifier(idx_name)}")
-        rebuilt = live_sql.sub(/\bINDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)/i, "INDEX #{Connection.quote_identifier(new_idx_name)}")
-        execute_ddl_in_slot(rebuilt)
+      with_ddl_slot do
+        run_atomic_ddl do
+          old_indexes = select_rows("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL")
+          ActiveRecord.adapter.execute_ddl("ALTER TABLE #{Connection.quote_identifier(table_str)} RENAME COLUMN #{Connection.quote_identifier(old_col)} TO #{Connection.quote_identifier(new_col)}")
+          old_indexes.each do |idx_name, _idx_sql|
+            idx_name = idx_name.to_s
+            cols = select_rows("PRAGMA index_info(#{quote(idx_name)})").sort_by { |i| i[0].to_i }.filter_map { |i| i[2]&.to_s }
+            next unless cols.include?(new_col)
+            old_cols = cols.map { |c| c == new_col ? old_col : c }
+            expected_old = Connection.default_index_name(table_str, old_cols)
+            next unless idx_name == expected_old
+            new_idx_name = Connection.default_index_name(table_str, cols)
+            next if new_idx_name == idx_name
+            live_sql = select_value("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = #{quote(idx_name)}").to_s
+            next if live_sql.empty?
+            ActiveRecord.adapter.execute_ddl("DROP INDEX IF EXISTS #{Connection.quote_identifier(idx_name)}")
+            rebuilt = live_sql.sub(/\bINDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)/i, "INDEX #{Connection.quote_identifier(new_idx_name)}")
+            ActiveRecord.adapter.execute_ddl(rebuilt)
+          end
+        end
       end
       nil
     end
@@ -621,8 +625,12 @@ module ActiveRecord
       end
     end
 
+    def _sqlite_transaction_open?
+      is_a?(ActiveRecord::ConnectionAdapters::SecondaryConnection) ? @__rh_pool.transaction_open? : Db.transaction_open?
+    end
+
     def run_atomic_ddl
-      if Db.transaction_open?
+      if _sqlite_transaction_open?
         sp = "rh_ddl_#{SecureRandom.hex(4)}"
         ActiveRecord.adapter.execute_ddl("SAVEPOINT #{sp}")
         begin
@@ -781,8 +789,13 @@ module ActiveRecord
           idx_name = r[0].to_s
           idx_sql = r[1].to_s
           if !drop_set.empty?
-            icols = select_rows("PRAGMA index_info(#{quote(idx_name)})").filter_map { |info| info[2]&.to_s&.downcase(:ascii) }
+            info_rows = select_rows("PRAGMA index_info(#{quote(idx_name)})")
+            icols = info_rows.filter_map { |info| info[2]&.to_s&.downcase(:ascii) }
             next nil if icols.any? { |c| drop_set.include?(c) }
+            has_expr_col = info_rows.any? { |info| info[2].nil? }
+            if has_expr_col || idx_sql.match?(/\bWHERE\b/i)
+              next nil if index_sql_references_any_column?(idx_sql, drop_set)
+            end
           end
           idx_sql
         end
@@ -804,7 +817,7 @@ module ActiveRecord
         )
         raise ArgumentError, "Cannot rewrite CREATE TABLE SQL for #{table_str}" if tmp_ddl == new_ddl
 
-        in_txn = Db.transaction_open?
+        in_txn = _sqlite_transaction_open?
         fk_was = select_value("PRAGMA foreign_keys").to_i
         disabled_fk = false
         if fk_was == 1 && !in_txn
@@ -850,6 +863,27 @@ module ActiveRecord
         end
         nil
       end
+    end
+
+    def index_sql_references_any_column?(idx_sql, drop_set)
+      open_paren = idx_sql.index("(")
+      return false if open_paren.nil?
+      expr_part = idx_sql[open_paren..]
+      # Strip single-quoted SQL string literals so string constants never match column names.
+      scrubbed = expr_part.gsub(/'(?:''|[^'])*'/, "''")
+      scrubbed.scan(/"((?:[^"]|"")*)"|`((?:[^`]|``)*)`|\[([^\]]*)\]|([A-Za-z_][A-Za-z0-9_]*)(\s*\()?/) do |dq, bt, br, bare, paren|
+        ident = if dq
+          dq.gsub('""', '"')
+        elsif bt
+          bt.gsub('``', '`')
+        elsif br
+          br
+        elsif bare && paren.nil?
+          bare
+        end
+        return true if ident && drop_set.include?(ident.downcase(:ascii))
+      end
+      false
     end
 
     def execute_ddl_in_slot(sql)
@@ -1037,8 +1071,16 @@ module ActiveRecord
       self.class.disable_ddl_transaction
     end
 
+    attr_writer :connection
+
     def connection
-      @connection || ActiveRecord::Base.connection
+      if @connection
+        @connection
+      elsif (active = Fiber[:rh_active_db_pool]) && active.respond_to?(:connection)
+        active.connection
+      else
+        ActiveRecord::Base.connection
+      end
     end
 
     def reverting?
@@ -1047,7 +1089,9 @@ module ActiveRecord
 
     def revert(*migration_classes, &block)
       migration_classes.reverse_each do |klass|
-        klass.new.migrate(:down)
+        inst = klass.new
+        inst.connection = connection if @connection && inst.respond_to?(:connection=)
+        inst.migrate(:down)
       end
       if block_given?
         recorder = CommandRecorder.new(self, reverting: true)
@@ -1734,6 +1778,8 @@ module ActiveRecord
   class SchemaMigration
     TABLE_NAME = "schema_migrations"
 
+    attr_reader :pool
+
     def initialize(pool = nil)
       @pool = pool
     end
@@ -1885,20 +1931,30 @@ module ActiveRecord
 
     def run_one(proxy, direction)
       mig = proxy.migration
-      execute_step = -> {
-        mig.migrate(direction)
-        if direction == :up
-          @schema_migration.create_version(proxy.version)
+      pool = @schema_migration.respond_to?(:pool) ? @schema_migration.pool : nil
+      conn = (pool && pool.respond_to?(:connection)) ? pool.connection : ActiveRecord::Base.connection
+      mig.connection = conn if mig.respond_to?(:connection=)
+      run_body = -> {
+        execute_step = -> {
+          mig.migrate(direction)
+          if direction == :up
+            @schema_migration.create_version(proxy.version)
+          else
+            @schema_migration.delete_version(proxy.version)
+          end
+        }
+        if mig.disable_ddl_transaction || conn.transaction_open?
+          execute_step.call
+        elsif pool && pool.respond_to?(:transaction)
+          pool.transaction { execute_step.call }
         else
-          @schema_migration.delete_version(proxy.version)
+          ActiveRecord::Base.transaction { execute_step.call }
         end
       }
-      if mig.disable_ddl_transaction || ActiveRecord::Base.connection.transaction_open?
-        execute_step.call
+      if pool && pool.respond_to?(:with_active_db)
+        pool.with_active_db(&run_body)
       else
-        ActiveRecord::Base.transaction do
-          execute_step.call
-        end
+        run_body.call
       end
       proxy
     end
@@ -2297,10 +2353,32 @@ module ActiveRecord
         map = (Thread.current[:rh_sec_txn_depth] ||= {})
         map[object_id] || 0
       end
+      alias_method :_txn_depth, :txn_depth
 
       def txn_depth=(val)
         map = (Thread.current[:rh_sec_txn_depth] ||= {})
         map[object_id] = val
+      end
+      alias_method :_txn_depth=, :txn_depth=
+
+      def _txn_joinable_bits
+        map = (Thread.current[:rh_sec_txn_joinable_bits] ||= {})
+        map[object_id] || 0
+      end
+
+      def _txn_joinable_bits=(val)
+        map = (Thread.current[:rh_sec_txn_joinable_bits] ||= {})
+        map[object_id] = val
+      end
+
+      def _txn_records
+        map = (Thread.current[:rh_sec_txn_records] ||= {})
+        map[object_id] ||= []
+      end
+
+      def _txn_callbacks
+        map = (Thread.current[:rh_sec_txn_callbacks] ||= {})
+        map[object_id] ||= []
       end
 
       def transaction_open?
@@ -2411,66 +2489,139 @@ module ActiveRecord
       end
 
       def transaction(requires_new: nil, joinable: true)
-        depth = txn_depth
-        if depth == 0
-          with_write_permit do
-            self.txn_depth = 1
-            exec("BEGIN IMMEDIATE")
-            rolled_back = false
+        with_active_db do
+          depth = txn_depth
+          if depth == 0
+            commit_callbacks = false
             result = nil
             begin
-              result = yield
+              with_write_permit do
+                self.txn_depth = 1
+                ActiveRecord::Base._txn_note_joinable(1, joinable)
+                exec("BEGIN IMMEDIATE")
+                rolled_back = false
+                body_errored = false
+                begin
+                  begin
+                    begin
+                      result = yield
+                    rescue Exception
+                      body_errored = true
+                      raise
+                    end
+                  ensure
+                    if !body_errored && !Db.thread_aborting?
+                      ActiveRecord::Base._flush_deferred_touches_from(0)
+                    end
+                  end
+                rescue ActiveRecord::Rollback
+                  rolled_back = true
+                  exec("ROLLBACK")
+                  self.txn_depth = 0
+                  ActiveRecord::Base._drop_after_commits_from(0)
+                  ActiveRecord::Base._rollback_enlisted(0)
+                  return nil
+                rescue Exception
+                  rolled_back = true
+                  begin
+                    exec("ROLLBACK")
+                  rescue StandardError
+                    nil
+                  end
+                  self.txn_depth = 0
+                  ActiveRecord::Base._drop_after_commits_from(0)
+                  ActiveRecord::Base._rollback_enlisted(0)
+                  raise
+                ensure
+                  unless rolled_back
+                    begin
+                      exec("COMMIT")
+                      self.txn_depth = 0
+                      commit_callbacks = true
+                    rescue Exception
+                      begin
+                        exec("ROLLBACK")
+                      rescue StandardError
+                        nil
+                      end
+                      self.txn_depth = 0
+                      ActiveRecord::Base._drop_after_commits_from(0)
+                      ActiveRecord::Base._rollback_enlisted(0)
+                      raise
+                    end
+                  end
+                end
+              end
+            ensure
+              if commit_callbacks
+                ActiveRecord::Base._commit_enlisted
+                ActiveRecord::Base._run_after_commits_from(0)
+              end
+            end
+            result
+          else
+            parent_joinable = ActiveRecord::Base._txn_parent_joinable?(depth)
+            wants_new = requires_new ? true : false
+            open_savepoint = wants_new || !parent_joinable
+            sp = open_savepoint ? "rh_sec_sp_#{depth}_#{SecureRandom.hex(3)}" : nil
+            run_callbacks = open_savepoint && !parent_joinable
+            exec("SAVEPOINT #{sp}") if sp
+            mark = _txn_records.length
+            after_mark = _txn_callbacks.length
+            new_depth = depth + 1
+            self.txn_depth = new_depth
+            ActiveRecord::Base._txn_note_joinable(new_depth, open_savepoint ? joinable : parent_joinable)
+            rolled_back = false
+            body_errored = false
+            result = nil
+            begin
+              begin
+                begin
+                  result = yield
+                rescue Exception
+                  body_errored = true
+                  raise
+                end
+              ensure
+                if run_callbacks && !body_errored && !Db.thread_aborting?
+                  ActiveRecord::Base._flush_deferred_touches_from(mark)
+                end
+              end
             rescue ActiveRecord::Rollback
               rolled_back = true
-              exec("ROLLBACK")
+              self.txn_depth = depth
+              if sp
+                exec("ROLLBACK TO SAVEPOINT #{sp}")
+                exec("RELEASE SAVEPOINT #{sp}")
+                ActiveRecord::Base._drop_after_commits_from(after_mark)
+                ActiveRecord::Base._rollback_enlisted(mark)
+              end
               return nil
             rescue Exception
               rolled_back = true
-              begin
-                exec("ROLLBACK")
-              rescue StandardError
-                nil
+              self.txn_depth = depth
+              if sp
+                begin
+                  exec("ROLLBACK TO SAVEPOINT #{sp}")
+                  exec("RELEASE SAVEPOINT #{sp}")
+                rescue StandardError
+                  nil
+                end
+                ActiveRecord::Base._drop_after_commits_from(after_mark)
+                ActiveRecord::Base._rollback_enlisted(mark)
               end
               raise
             ensure
-              self.txn_depth = 0
-              exec("COMMIT") unless rolled_back
+              unless rolled_back
+                exec("RELEASE SAVEPOINT #{sp}") if sp
+                self.txn_depth = depth
+                if run_callbacks
+                  ActiveRecord::Base._commit_enlisted_from(mark)
+                  ActiveRecord::Base._run_after_commits_from(after_mark)
+                end
+              end
             end
             result
-          end
-        elsif requires_new
-          sp = "rh_sec_sp_#{depth}_#{SecureRandom.hex(3)}"
-          self.txn_depth = depth + 1
-          exec("SAVEPOINT #{sp}")
-          rolled_back = false
-          result = nil
-          begin
-            result = yield
-          rescue ActiveRecord::Rollback
-            rolled_back = true
-            exec("ROLLBACK TO SAVEPOINT #{sp}")
-            exec("RELEASE SAVEPOINT #{sp}")
-            return nil
-          rescue Exception
-            rolled_back = true
-            begin
-              exec("ROLLBACK TO SAVEPOINT #{sp}")
-              exec("RELEASE SAVEPOINT #{sp}")
-            rescue StandardError
-              nil
-            end
-            raise
-          ensure
-            self.txn_depth = depth
-            exec("RELEASE SAVEPOINT #{sp}") unless rolled_back
-          end
-          result
-        else
-          self.txn_depth = depth + 1
-          begin
-            yield
-          ensure
-            self.txn_depth = depth
           end
         end
       end
@@ -2530,7 +2681,77 @@ module ActiveRecord
       if pool
         return pool.transaction(requires_new: requires_new, joinable: joinable, &block)
       end
+      if defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+        return Db.with_primary_db { super }
+      end
       super
+    end
+
+    def _rh_with_model_db
+      return yield unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+      pool = _rh_secondary_pool_for_class
+      if pool
+        pool.with_active_db { yield }
+      else
+        Db.with_primary_db { yield }
+      end
+    end
+
+    %i[
+      find find_by find_by! create create! create_or_find_by create_or_find_by!
+      insert insert! insert_all insert_all! upsert upsert_all
+      delete delete_all destroy destroy_all update update_all
+      count exists? first first! last last! take take! pluck pick ids
+      minimum maximum sum average
+      column_names columns columns_hash table_exists?
+    ].each do |meth|
+      next unless ActiveRecord::Base.singleton_class.method_defined?(meth)
+      define_method(meth) do |*args, &block|
+        return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+        pool = _rh_secondary_pool_for_class
+        if pool
+          pool.with_active_db { super(*args, &block) }
+        else
+          Db.with_primary_db { super(*args, &block) }
+        end
+      end
+      ruby2_keywords(meth)
+    end
+
+    def self._wrap_adapter_methods_for(klass)
+      return if klass.nil? || !klass.is_a?(Class) || klass == ActiveRecord::Base
+      return if klass.instance_variable_get(:@_rh_adapter_db_wrapped)
+      klass.instance_variable_set(:@_rh_adapter_db_wrapped, true)
+      class_adapters = %i[_adapter_find_by_id _adapter_all _adapter_last _adapter_count _adapter_truncate].select do |m|
+        klass.singleton_class.method_defined?(m, false)
+      end
+      unless class_adapters.empty?
+        mod = Module.new
+        class_adapters.each do |m|
+          mod.define_method(m) do |*args, &block|
+            return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+            pool = _rh_secondary_pool_for_class
+            pool ? pool.with_active_db { super(*args, &block) } : Db.with_primary_db { super(*args, &block) }
+          end
+          mod.send(:ruby2_keywords, m)
+        end
+        klass.singleton_class.prepend(mod)
+      end
+      inst_adapters = %i[_adapter_insert _adapter_update _adapter_touch _adapter_delete _adapter_reload].select do |m|
+        klass.method_defined?(m, false)
+      end
+      unless inst_adapters.empty?
+        imod = Module.new
+        inst_adapters.each do |m|
+          imod.define_method(m) do |*args, &block|
+            return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+            pool = self.class._rh_secondary_pool_for_class
+            pool ? pool.with_active_db { super(*args, &block) } : Db.with_primary_db { super(*args, &block) }
+          end
+          imod.send(:ruby2_keywords, m)
+        end
+        klass.prepend(imod)
+      end
     end
 
     def establish_connection(config = nil)
@@ -2556,6 +2777,17 @@ module ActiveRecord
       end
 
       remove_connection(self)
+      if defined?(Db) && Db.respond_to?(:register_primary_table)
+        begin
+          Db.with_primary_db do
+            ActiveRecord::Base.connection.select_rows(
+              "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'"
+            ).each { |row| Db.register_primary_table(row[0].to_s) if row && row[0] }
+          end
+        rescue StandardError
+          nil
+        end
+      end
       timeout = config.is_a?(Hash) ? (config[:timeout] || config["timeout"] || 5000).to_i : 5000
       env = (defined?(Rails) && Rails.respond_to?(:env_name) && !Rails.env_name.to_s.empty?) ? Rails.env_name.to_s : "test"
       hc = config.is_a?(ActiveRecord::DatabaseConfigurations::HashConfig) ? config : ActiveRecord::DatabaseConfigurations::HashConfig.new(env, name.to_s, db_path, "sqlite3")
@@ -2572,6 +2804,9 @@ module ActiveRecord
       end
       Db.register_secondary_pool(pool, tables) if defined?(Db) && Db.respond_to?(:register_secondary_pool)
       @_rh_secondary_pool = pool
+      if ActiveRecord::Base.respond_to?(:descendants)
+        ActiveRecord::Base.descendants.each { |klass| SecondaryPoolClassMethods._wrap_adapter_methods_for(klass) }
+      end
       pool
     end
 
@@ -2586,7 +2821,89 @@ module ActiveRecord
     end
   end
 
+  module SecondaryPoolInstanceMethods
+    %i[
+      save save! update update! destroy destroy! delete reload touch
+      update_column update_columns increment! decrement! toggle! lock! with_lock
+    ].each do |meth|
+      next unless ActiveRecord::Base.method_defined?(meth)
+      define_method(meth) do |*args, &block|
+        return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+        pool = self.class._rh_secondary_pool_for_class
+        if pool
+          pool.with_active_db { super(*args, &block) }
+        else
+          Db.with_primary_db { super(*args, &block) }
+        end
+      end
+      ruby2_keywords(meth)
+    end
+  end
+
+  module SecondaryPoolRelationMethods
+    %i[
+      to_a load load_records each pluck pick ids count size empty? any? many? one? none? exists?
+      first first! last last! take take! find find_by find_by! sole find_sole_by
+      minimum maximum sum average calculate
+      delete_all update_all destroy_all create create! first_or_create first_or_create!
+      insert_all insert_all! upsert_all
+    ].each do |meth|
+      next unless defined?(ActiveRecord::Relation) && ActiveRecord::Relation.method_defined?(meth)
+      define_method(meth) do |*args, &block|
+        return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+        model = @model
+        pool = (model && model.respond_to?(:_rh_secondary_pool_for_class)) ? model._rh_secondary_pool_for_class : nil
+        if pool
+          pool.with_active_db { super(*args, &block) }
+        else
+          Db.with_primary_db { super(*args, &block) }
+        end
+      end
+      ruby2_keywords(meth)
+    end
+  end
+
+  module PrimaryConnectionPinMethods
+    def create_table(table, *args, &block)
+      if !is_a?(ActiveRecord::ConnectionAdapters::SecondaryConnection) && defined?(Db) && Db.respond_to?(:register_primary_table)
+        Db.register_primary_table(table.to_s)
+      end
+      if !is_a?(ActiveRecord::ConnectionAdapters::SecondaryConnection) && defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+        Db.with_primary_db { super(table, *args, &block) }
+      else
+        super(table, *args, &block)
+      end
+    end
+    ruby2_keywords(:create_table)
+
+    %i[
+      execute exec_query exec_update exec_delete exec_insert
+      select_rows select_all select_value select_values select_one
+      data_source_exists? table_exists? columns column_names columns_hash
+      indexes foreign_keys check_constraints
+      drop_table rename_table change_table
+      add_column remove_column rename_column change_column change_column_null change_column_default
+      add_index remove_index index_exists?
+      add_foreign_key remove_foreign_key
+      add_reference remove_reference add_belongs_to remove_belongs_to
+      add_check_constraint remove_check_constraint
+    ].each do |meth|
+      next unless defined?(ActiveRecord::Connection) && ActiveRecord::Connection.method_defined?(meth)
+      define_method(meth) do |*args, &block|
+        if !is_a?(ActiveRecord::ConnectionAdapters::SecondaryConnection) && defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+          Db.with_primary_db { super(*args, &block) }
+        else
+          super(*args, &block)
+        end
+      end
+      ruby2_keywords(meth)
+    end
+  end
+
   Base.singleton_class.prepend(SecondaryPoolClassMethods)
+  Base.prepend(SecondaryPoolInstanceMethods)
+  Relation.prepend(SecondaryPoolRelationMethods) if defined?(ActiveRecord::Relation)
+  Connection.prepend(PrimaryConnectionPinMethods) if defined?(ActiveRecord::Connection)
 end
 
 if defined?(SolidQueue)

@@ -749,6 +749,14 @@ module ActiveJob
         "test"
       end
     end unless const_defined?(:TestAdapter)
+
+    if const_defined?(:AsyncAdapter)
+      class AsyncAdapter
+        def queue_adapter_name
+          "async"
+        end
+      end
+    end
   end
 
   class Base
@@ -793,6 +801,9 @@ module ActiveJob
         adapter.to_s
       elsif defined?(ActiveJob) && ActiveJob.respond_to?(:adapter_name)
         ActiveJob.adapter_name(adapter).to_s
+          .gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2')
+          .gsub(/([a-z\d])([A-Z])/, '\1_\2')
+          .downcase
       else
         Rails.application.active_job_queue_adapter.to_s
       end

@@ -709,8 +709,8 @@ const RELATION_PROJECTIONS: &str = r#"
 widget = Widget.new(name: "gear")
 raise "save failed" unless widget.save
 relation = ActiveRecord::Relation.new(Widget).order(:id).limit(2)
-raise "row projection" unless relation.pluck(:name, :status) == [["gear", 0]]
-raise "first row" unless relation.pick(:status, :name) == [0, "gear"]
+raise "row projection" unless relation.pluck(:name, :status) == [["gear", "draft"]]
+raise "first row" unless relation.pick(:status, :name) == ["draft", "gear"]
 raise "single column" unless relation.pluck(:name) == ["gear"]
 raise "duplicate columns" unless relation.pluck(:name, :name) == [["gear", "gear"]]
 raise "projection leaked" unless relation.to_a.first.name == "gear"

@@ -998,7 +998,7 @@ fn model_alias_method_copy(call: &ruby_prism::CallNode<'_>, body: &[ModelBodyIte
     }
     let args: Vec<_> = call.arguments()?.arguments().iter().collect();
     let [to, from] = args.as_slice() else { return None };
-    let (to, from) = (symbol_value(to)?, symbol_value(from)?);
+    let (to, from) = (symbol_or_string_value(to)?, symbol_or_string_value(from)?);
     let source = body.iter().rev().find_map(|item| match item {
         ModelBodyItem::Method { method, .. }
             if method.name.as_str() == from && method.receiver == crate::dialect::MethodReceiver::Instance =>
@@ -4578,7 +4578,7 @@ impl ClassConsts {
                 }
                 let mut left = self.list(&call.receiver()?)?;
                 for rhs in &args {
-                    left.extend(self.list(rhs)?);
+                    join_list(&mut left, self.list(rhs)?)?;
                 }
                 return Some(left);
             }
@@ -4590,7 +4590,7 @@ impl ClassConsts {
         let mut out = Vec::new();
         for el in node.as_array_node()?.elements().iter() {
             if let Some(splat) = el.as_splat_node() {
-                out.extend(self.list(&splat.expression()?)?);
+                join_list(&mut out, self.list(&splat.expression()?)?)?;
             } else {
                 out.push(self.atom(&el)?);
             }
@@ -4794,7 +4794,11 @@ impl ClassConsts {
                 groups.push(group);
             }
         }
-        Some(groups.into_iter().flatten().collect())
+        let mut flat = Vec::new();
+        for group in groups {
+            join_list(&mut flat, group)?;
+        }
+        Some(flat)
     }
 
     fn hash_values_of(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
@@ -4864,7 +4868,7 @@ impl ClassConsts {
                 }
                 let mut left = self.load_list(&call.receiver()?)?;
                 for rhs in &args {
-                    left.extend(self.load_list(rhs)?);
+                    join_list(&mut left, self.load_list(rhs)?)?;
                 }
                 return Some(left);
             }
@@ -4876,7 +4880,7 @@ impl ClassConsts {
         let mut out = Vec::new();
         for el in node.as_array_node()?.elements().iter() {
             if let Some(splat) = el.as_splat_node() {
-                out.extend(self.load_list(&splat.expression()?)?);
+                join_list(&mut out, self.load_list(&splat.expression()?)?)?;
             } else {
                 out.push(self.atom(&el)?);
             }
@@ -5631,6 +5635,18 @@ impl ClassConsts {
         }
         Some(out)
     }
+}
+
+// Not unbounded: a chain of `A2 = [*A1, *A1]` doubles at every step (#3163).
+const MAX_JOINED_LIST_LEN: usize = 4096;
+
+fn join_list<T>(list: &mut Vec<T>, more: Vec<T>) -> Option<()> {
+    // Not refused by the sum alone: `[nil, *LIST]` and `LIST + ["x"]` grow by what the source writes, whatever `LIST` holds.
+    if list.len().min(more.len()) > 1 && list.len() + more.len() > MAX_JOINED_LIST_LEN {
+        return None;
+    }
+    list.extend(more);
+    Some(())
 }
 
 /// `list` through the block of `map`: `&:to_s`, `&:to_sym` and `&:itself`, or `{ |x| x.to_s }`.

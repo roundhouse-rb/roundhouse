@@ -108,6 +108,7 @@ pub mod dead_default;
 pub mod errors_add;
 pub mod errors_full_messages;
 pub mod errors_safe_nav;
+mod safe_nav_false;
 pub mod human_attribute_name;
 pub mod i18n_translate;
 pub mod assoc_attr_key;
@@ -834,8 +835,10 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // so every target (Spinel, Rust, TypeScript, …) emits a concrete regex
     // rather than an undefined `EMAIL_REGEXP` identifier.
     ("stdlib_regexp_consts", &[]),
+    // Not earlier: the passes above match `a&.b` as `a && a.b`.
+    ("safe_nav_false", &["stdlib_regexp_consts"]),
     // Last: the passes above read a condition as the app wrote it.
-    ("condition_assign", &["stdlib_regexp_consts"]),
+    ("condition_assign", &["safe_nav_false"]),
 ];
 
 /// True iff `POST_ANALYZE_PASS_ORDER` is a valid topological order —
@@ -1076,11 +1079,15 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     stub_const::apply_stub_const_lowering(app);
     ran!("stub_const");
     crate::timings::phase("post-analyze: fused context rewrites", || {
-        fused::apply_fused_context_rewrites(
+        // Not left to the emit's scope, which opens after this: a declined `to_fs` was reported to nobody (#2709).
+        let ((), declined) = crate::emit::diagnostics::scope(|| {
+            fused::apply_fused_context_rewrites(
             app,
             matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel),
             matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
-        );
+        )
+        });
+        diags.extend(declined);
     });
     ran!("time_current");
     ran!("webmock");
@@ -1301,6 +1308,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("respond_to");
     lower_stdlib_regexp_consts(app);
     ran!("stdlib_regexp_consts");
+    safe_nav_false::apply(app, target);
+    ran!("safe_nav_false");
     condition_assign::apply(app, target);
     ran!("condition_assign");
     #[cfg(debug_assertions)]
@@ -1935,17 +1944,28 @@ pub(crate) fn for_each_view_and_test_body_ref(app: &crate::App, f: &mut impl FnM
 /// Each association's scope (`has_many :widgets, -> { order(:name) }`), with its target: Rails evaluates the scope on
 /// the target's relation.
 fn for_each_association_scope(app: &mut crate::App, f: &mut impl FnMut(&crate::ident::ClassId, &mut crate::expr::Expr)) {
+    for_each_owned_association_scope(app, &mut |_, target, scope| f(target, scope));
+}
+
+/// Not the target alone: the lambda reads its constants in the model that declares it.
+fn for_each_owned_association_scope(
+    app: &mut crate::App,
+    f: &mut impl FnMut(&crate::ident::ClassId, &crate::ident::ClassId, &mut crate::expr::Expr),
+) {
     use crate::dialect::{Association, ModelBodyItem};
-    for item in app.models.iter_mut().flat_map(|model| &mut model.body) {
-        if let ModelBodyItem::Association {
-            assoc:
-                Association::BelongsTo { target, scope: Some(scope), .. }
-                | Association::HasMany { target, scope: Some(scope), .. }
-                | Association::HasOne { target, scope: Some(scope), .. },
-            ..
-        } = item
-        {
-            f(target, scope);
+    for model in &mut app.models {
+        let crate::dialect::Model { name, body, .. } = model;
+        for item in body {
+            if let ModelBodyItem::Association {
+                assoc:
+                    Association::BelongsTo { target, scope: Some(scope), .. }
+                    | Association::HasMany { target, scope: Some(scope), .. }
+                    | Association::HasOne { target, scope: Some(scope), .. },
+                ..
+            } = item
+            {
+                f(name, target, scope);
+            }
         }
     }
 }

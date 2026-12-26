@@ -232,7 +232,7 @@ pub(super) fn emit_form_builder_inline(
 /// wrapper by, and its assignment, when this form's record can have
 /// errors under Rails' default `field_error_proc`.
 fn collection_errors_flag(binding: &FormBuilderBinding, field: &Symbol, ctx: &ViewCtx) -> Option<(String, Expr)> {
-    if binding.recordless || !binding.metadata_class(ctx).is_some_and(|class| ctx.i18n.has_errors_for(class)) || ctx.i18n.field_error_proc().is_some() {
+    if binding.recordless || !binding.metadata_class(ctx).is_some_and(|class| ctx.i18n.has_errors_for(class)) || leaves_field_errors(ctx) {
         return None;
     }
     let flag = format!("rh_{}_{}_errors", binding.form_param, field.as_str());
@@ -343,11 +343,15 @@ fn emit_collection_check_boxes(
                     else_branch: lit_str(String::new()),
                 }),
             };
-            string_interp(vec![
-                when("<div class=\"field_with_errors\">"),
-                InterpPart::Expr { expr: check_box },
-                when("</div>"),
-            ])
+            if ctx.i18n.field_error_proc_compiled() {
+                through_own_proc(check_box, &Symbol::from(flag.as_str()))
+            } else {
+                string_interp(vec![
+                    when("<div class=\"field_with_errors\">"),
+                    InterpPart::Expr { expr: check_box },
+                    when("</div>"),
+                ])
+            }
         }
         None => check_box,
     };
@@ -485,6 +489,32 @@ fn emit_collection_select(
     out
 }
 
+/// Whether the app's own `field_error_proc` is one the analysis refuses.
+fn leaves_field_errors(ctx: &ViewCtx) -> bool {
+    ctx.i18n.field_error_proc().is_some() && !ctx.i18n.field_error_proc_compiled()
+}
+
+/// `tag`'s markup, given to the app's own `field_error_proc` where `flag` says its field has errors.
+fn through_own_proc(tag: Expr, flag: &Symbol) -> Expr {
+    use crate::ingest::field_error_proc::{METHOD, MODULE};
+    let var = |name: &Symbol| Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: name.clone() });
+    // Held once: the tag's values are read whether or not the proc runs.
+    let held = Symbol::from(format!("{}_tag", flag.as_str()));
+    let hold = Expr::new(
+        Span::synthetic(),
+        ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name: held.clone() }, value: tag },
+    );
+    let module = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from(MODULE)] });
+    let mut chosen = Expr::new(
+        Span::synthetic(),
+        ExprNode::If { cond: var(flag), then_branch: send(Some(module), METHOD, vec![var(&held)], None, true), else_branch: var(&held) },
+    );
+    chosen.ty = Some(crate::ty::Ty::Str);
+    let mut whole = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![hold, chosen] });
+    whole.ty = Some(crate::ty::Ty::Str);
+    whole
+}
+
 /// Rails' default `field_error_proc`: a control whose field has errors
 /// renders inside `<div class="field_with_errors">`, decided per render.
 fn wrap_field_errors(
@@ -494,7 +524,7 @@ fn wrap_field_errors(
     binding: &FormBuilderBinding,
     ctx: &ViewCtx,
 ) -> Vec<Expr> {
-    if !kind.wraps_field_errors() || binding.recordless || !binding.metadata_class(ctx).is_some_and(|class| ctx.i18n.has_errors_for(class)) || ctx.i18n.field_error_proc().is_some() {
+    if !kind.wraps_field_errors() || binding.recordless || !binding.metadata_class(ctx).is_some_and(|class| ctx.i18n.has_errors_for(class)) || leaves_field_errors(ctx) {
         return out;
     }
     let Some(field_sym) = field_symbol(field) else { return out };
@@ -520,6 +550,23 @@ fn wrap_field_errors(
             },
         )
     };
+    if ctx.i18n.field_error_proc_compiled() {
+        fn appended(statement: &mut Expr, flag: &Symbol) {
+            if statement.hint() == &Some(crate::expr::IrHint::StringBuilderAppend) {
+                if let ExprNode::Send { args, .. } = &mut *statement.node {
+                    args.iter_mut().for_each(|tag| *tag = through_own_proc(tag.clone(), flag));
+                }
+            } else if let ExprNode::If { then_branch, .. } = &mut *statement.node {
+                appended(then_branch, flag);
+            }
+        }
+        // The tag itself is written last. A select's hidden companion goes to the proc too, and the hidden input ahead of
+        // a check box or a file field does not.
+        let from = if kind == FormBuilderMethod::Select { 0 } else { out.len().saturating_sub(1) };
+        out[from..].iter_mut().for_each(|statement| appended(statement, &flag));
+        out.insert(0, has_errors);
+        return out;
+    }
     // Not one wrapper around the select's writes: Rails wraps each tag named for the field, so a multiple select's
     // hidden companion gets its own `field_with_errors`, and the locals and option setup ahead of them get none.
     if kind == FormBuilderMethod::Select {

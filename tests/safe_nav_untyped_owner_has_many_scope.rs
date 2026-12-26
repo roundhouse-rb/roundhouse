@@ -93,7 +93,7 @@ fn a_typed_owner_is_unchanged() {
 #[test]
 fn an_unknown_reader_keeps_its_guard() {
     let src = lookup_for(BuildTarget::Ruby, "  include Searchable::Model\n", "Widget.find_by(name: name)&.gizmos&.recent");
-    assert!(src.contains("&& __safe_nav"), "{src}");
+    assert!(src.contains(".gizmos") && src.matches("if nil == (").count() == 2, "{src}");
     assert!(!src.contains("Relation.new(Gadget)"), "{src}");
 }
 

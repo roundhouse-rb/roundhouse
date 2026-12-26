@@ -215,7 +215,7 @@ fn rewrite_node_inner(expr: &mut Expr, formats: &TimeFormats, zoned: bool) {
     // `to_fs(:rfc822)`, `"%a, %d %b %Y %H:%M:%S %z"` in the app's zone, and the runtime presents a record's time in
     // that zone already. lobsters (Central Time) stamps every RSS item's `pubDate` this way.
     let format = match &*expr.node {
-        ExprNode::Send { recv: Some(_), method, args, block: None, .. } if args.is_empty() => {
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if args.is_empty() && !is_no_time(recv) => {
             match method.as_str() {
                 "httpdate" => Some("%a, %d %b %Y %H:%M:%S GMT"),
                 "rfc822" | "rfc2822" => Some("%a, %d %b %Y %H:%M:%S %z"),
@@ -440,6 +440,18 @@ fn may_be_date(recv: &Expr) -> bool {
         || matches!(recv.ty.as_ref().map(Ty::peel_nilable), None | Some(Ty::Untyped | Ty::Var { .. }))
 }
 
+fn is_no_time(recv: &Expr) -> bool {
+    // Not its type alone: an association's scope has none here.
+    if let ExprNode::Send { recv: Some(class), method, .. } = &*recv.node
+        && method.as_str() == "new"
+        && let ExprNode::Const { path } = &*class.node
+    {
+        return !matches!(path.last().map(|name| name.as_str()), Some("Time" | "Date" | "DateTime"));
+    }
+    matches!(recv.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. })
+        if !matches!(id.0.as_str().trim_start_matches("::"), "Time" | "Date" | "DateTime" | "ActiveSupport::TimeWithZone" | "Object"))
+}
+
 fn rewrite_to_fs(expr: &mut Expr, formats: &TimeFormats) {
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else {
         return;
@@ -459,6 +471,10 @@ fn rewrite_to_fs(expr: &mut Expr, formats: &TimeFormats) {
     // Not a time's format: `Range#to_fs(:db)` writes a SQL BETWEEN, and has no runtime here.
     if matches!(recv.ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "Range") {
         return decline(expr, "a Range's formats are not lowered");
+    }
+    // Nor what no time is: such a class answers `to_fs` with a method of its own.
+    if is_no_time(recv) {
+        return;
     }
     let recv = recv.clone();
     let span = expr.span;

@@ -1,0 +1,15 @@
+module ActionDispatch
+  class RemoteIp
+    TRUSTED_PROXIES: Array[::IPAddr]
+    CGNAT: ::IPAddr
+    CGNAT_MAPPED: ::IPAddr
+
+    def self.resolve: (String remote_addr, String forwarded_for) -> String
+    def self.trusted?: (::IPAddr ip) -> bool
+    def self.trusted_proxy?: (String text) -> bool
+    def self.forwarded_host_peer?: (String text) -> bool
+    def self.parse: (String text) -> ::IPAddr?
+    def self.forwarded_addresses: (String header) -> Array[String]
+    def self.without_port: (String entry) -> String
+  end
+end

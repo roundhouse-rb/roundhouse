@@ -12,6 +12,7 @@ module Inflector
   def self.pluralize_formatted: (String count, String word) -> String
   def self.pluralize_formatted_with: (String count, String singular, (String | bool | nil) plural) -> String
   def self.pluralize_word: (String? word, untyped count) -> String
+  def self.pluralize_by_app: (String s, String d) -> String?
   def self.pluralize_tail: (String s, Integer drop) -> String
   def self.pluralize_uncountable?: (String d) -> bool
   def self.pluralize_ends_word?: (String d, String word) -> bool

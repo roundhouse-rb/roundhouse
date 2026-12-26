@@ -3187,6 +3187,13 @@ module ActiveRecord
   end
 
   class Base
+    # Not the value itself: Rails negates `live?`, which the app may define.
+    def toggle(attribute)
+      name = self.class._resolve_attribute_alias(attribute.to_s)
+      self[name.to_sym] = !public_send("#{name}?")
+      self
+    end
+
     # Not `_assign_mass_attribute`, which knows the names the model itself declares: a parent class, a module or a gem may give a writer too.
     def _assign_unlisted_attribute(name, value)
       setter = "#{name}="
@@ -4096,8 +4103,18 @@ module ActiveRecord
         !@raw_connection.nil? && !@raw_connection.closed?
       end
 
+      def _rh_invalidate_pooled_query_cache!(sql)
+        return unless @__rh_pooled && defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
+        s = sql.to_s
+        return if s.match?(/\A\s*(?:SELECT|EXPLAIN)\b/i)
+        return if s.match?(/\A\s*PRAGMA\s+[A-Za-z0-9_]+\s*(?:\([^)]*\))?\s*;?\s*\z/i)
+        ::Db.empty_query_cache
+      end
+
       def execute(sql)
-        @raw_connection.execute(sql.to_s)
+        res = @raw_connection.execute(sql.to_s)
+        _rh_invalidate_pooled_query_cache!(sql)
+        res
       rescue ::SQLite3::Exception => e
         raise ActiveRecord::StatementInvalid, e.message
       end
@@ -4123,6 +4140,7 @@ module ActiveRecord
         ensure
           stmt.close
         end
+        _rh_invalidate_pooled_query_cache!(sql)
         affected = cols.empty? ? (@raw_connection.total_changes > changes_before ? @raw_connection.changes : 0) : -1
         ActiveRecord::Result._from_positional(cols, raw_rows, affected)
       rescue ::SQLite3::Exception => e
@@ -4228,6 +4246,7 @@ module ActiveRecord
       end
 
       def clear_cache!
+        ::Db.empty_query_cache if @__rh_pooled && defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
         nil
       end
 

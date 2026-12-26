@@ -64,6 +64,8 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
             }
         });
     });
+    // Not a hook body: `has_many :recent, -> { where(created_at: ..Time.zone.now) }` runs on the target's relation (#1744).
+    super::for_each_association_scope(app, &mut |_, scope| walk_postorder(scope, &mut |e| rewrite_time_node(e, skip_to_date)));
     for view in &mut app.views {
         let site = (None, &fold);
         let tokens = (None, &token_generators);
@@ -131,6 +133,9 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_res
             }
             super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
         });
+    });
+    super::for_each_association_scope(app, &mut |_, scope| {
+        walk_postorder(scope, &mut |e| super::time_current::rewrite_node(e, &formats, zoned_time));
     });
     super::for_each_test_body(app, &mut |body| {
         walk_postorder(body, &mut |e| {
@@ -606,6 +611,10 @@ fn rewrite_hook_node(
     // Last: produces `ActiveSupport.*` / Range nodes no earlier fused
     // rewrite keys on. `where_range_split` still runs sequentially
     // afterwards and walks those Ranges.
+    rewrite_time_node(e, skip_to_date);
+}
+
+fn rewrite_time_node(e: &mut Expr, skip_to_date: bool) {
     if !skip_to_date {
         super::time_calendar::rewrite_string_to_date(e);
     }
@@ -654,10 +663,7 @@ fn rewrite_view_node(
     super::arel_attribute::rewrite_node(e);
     super::errors_full_messages::rewrite_node(e, full_messages);
     super::each_with_index::rewrite_node(e);
-    if !skip_to_date {
-        super::time_calendar::rewrite_string_to_date(e);
-    }
-    super::time_calendar::rewrite_node(e);
+    rewrite_time_node(e, skip_to_date);
 }
 
 fn rewrite_test_node(e: &mut Expr, skip_string_access: bool, sentence_defaults: &[String; 3], bang_save_after_validation: bool, full_messages: &super::errors_full_messages::Site<'_>) {

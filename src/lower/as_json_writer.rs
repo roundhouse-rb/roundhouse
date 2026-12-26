@@ -129,7 +129,7 @@ pub fn writer_body(
 /// from the value's analyzed type, so the writer never guesses.
 #[derive(Clone, Debug)]
 pub enum PairEncoding {
-    /// nil / bool / Integer / Float / String: `JsonBuilder.encode_value`.
+    /// nil / bool / Integer / Float / String, or an `Array[String?]`: `JsonBuilder.encode_value`.
     Scalar(Ty),
     /// `Array[String]`: `JsonBuilder.encode_string_array`.
     StringArray,

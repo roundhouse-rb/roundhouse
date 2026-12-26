@@ -359,6 +359,11 @@ fn structural(arg: &Expr, models: &[Model], env: &Env) -> Result<String, Unresol
         ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, left, right, .. } => {
             resolve(right, models, &safe_nav_env(left, models, env))
         }
+        // Not the `&&` alone: `safe_nav_false` writes `a.nil? ? nil : a.b` for a receiver of unknown type.
+        ExprNode::If { .. } => {
+            let (left, right) = nil_guarded(arg).ok_or(Unresolved::Unknown)?;
+            resolve(right, models, &safe_nav_env(left, models, env))
+        }
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. } => {
             if let ExprNode::Const { path } = &*recv.node {
                 let name = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
@@ -379,6 +384,13 @@ fn structural(arg: &Expr, models: &[Model], env: &Env) -> Result<String, Unresol
         }
         _ => Err(Unresolved::Unknown),
     }
+}
+
+fn nil_guarded(e: &Expr) -> Option<(&Expr, &Expr)> {
+    let ExprNode::If { cond, then_branch, else_branch } = &*e.node else { return None };
+    let ExprNode::Send { recv: Some(left), method, args, .. } = &*cond.node else { return None };
+    let guards = method.as_str() == "nil?" && args.is_empty();
+    (guards && matches!(&*then_branch.node, ExprNode::Lit { value: crate::expr::Literal::Nil })).then_some((left, else_branch))
 }
 
 /// `env` with the temporary a safe navigation binds on its left side
@@ -441,6 +453,10 @@ fn element_model(coll: &Expr, models: &[Model], env: &Env) -> Option<String> {
             if env.contains_key(name) { None } else { plural_model(name, models) }
         }
         ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, left, right, .. } => {
+            element_model(right, models, &safe_nav_env(left, models, env))
+        }
+        ExprNode::If { .. } => {
+            let (left, right) = nil_guarded(coll)?;
             element_model(right, models, &safe_nav_env(left, models, env))
         }
         ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {

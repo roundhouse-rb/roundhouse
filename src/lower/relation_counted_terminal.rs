@@ -24,12 +24,8 @@ fn rewrite(e: &mut Expr) {
     rewrite_count_gt_when(e, recv_is_relation);
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *e.node {
         if recv_is_relation(r) {
-            let Some(renamed) =
-                crate::catalog::relation_terminal_rename(method.as_str(), args.len(), false)
-            else {
-                return;
-            };
-            *method = Symbol::from(renamed);
+            let Some(renamed) = super::scope_chain::counted_terminal(method, args, None) else { return };
+            *method = renamed;
         }
     }
 }
@@ -192,7 +188,7 @@ mod tests {
         assert!(!catalog::is_relation_builder_name("last"));
 
         let int = int_arg();
-        for (name, runtime) in [("first", "first_n"), ("last", "last_n")] {
+        for (name, runtime) in [("first", "first_n"), ("last", "last_n"), ("take", "take_n")] {
             assert_eq!(counted_relation_terminal(name, 1, false), Some(runtime));
             assert_eq!(scope_rename(name, &[int.clone()], false).as_deref(), Some(runtime));
             assert!(counted_first_last(&Symbol::from(name), &[int.clone()]));
@@ -241,7 +237,7 @@ mod tests {
             assert!(counted_first_last(&Symbol::from("first"), &[arg]));
         }
 
-        for name in ["take", "sample"] {
+        for name in ["sample"] {
             assert_eq!(counted_relation_terminal(name, 1, false), None);
             assert_eq!(scope_rename(name, &[int.clone()], false), None);
             assert!(counted_first_last(&Symbol::from(name), &[int.clone()]));

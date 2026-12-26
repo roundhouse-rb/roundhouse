@@ -192,6 +192,8 @@ pub(super) fn splice(
         // `self.included` hooks stay at their triggering include's position
         // rather than sorting to offset 0.
         let mut marker_order: Vec<(Option<Span>, Expr, crate::det::HashSet<ClassId>)> = Vec::new();
+        // The instance defs the same hooks make, in the order they run.
+        let mut hook_runs: Vec<(Option<Span>, ClassId, MethodDef)> = Vec::new();
         let mut direct_exec: Vec<(ClassId, Option<Span>)> = Vec::new();
         {
             let has_spans = direct.include_spans.len() == direct.includes.len();
@@ -238,6 +240,7 @@ pub(super) fn splice(
                 ancestry: &mut crate::det::HashSet<ClassId>,
                 ran_hooks: &mut crate::det::HashSet<ClassId>,
                 out: &mut Vec<(Option<Span>, Expr, crate::det::HashSet<ClassId>)>,
+                runs: &mut Vec<(Option<Span>, ClassId, MethodDef)>,
             ) {
                 if ancestry.contains(module) {
                     return;
@@ -247,7 +250,7 @@ pub(super) fn splice(
                     // dependencies first (`@_dependencies`).
                     if let Some(deps) = concern_deps.get(module) {
                         for dep in deps {
-                            walk_hook_markers(app, dep, exec_span, concerns, concern_deps, ancestry, ran_hooks, out);
+                            walk_hook_markers(app, dep, exec_span, concerns, concern_deps, ancestry, ran_hooks, out, runs);
                         }
                     }
                     // `module` and any non-deferred module-body ancestors now
@@ -259,6 +262,12 @@ pub(super) fn splice(
                     }
                     let Some(items) = app.concern_model_items.get(module) else { return };
                     for item in items {
+                        if let ModelBodyItem::Method { method, .. } = item
+                            && method.receiver == MethodReceiver::Instance
+                            && !method.name_span.is_synthetic()
+                        {
+                            runs.push((exec_span, module.clone(), method.clone()));
+                        }
                         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
                         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
                         if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 {
@@ -277,7 +286,7 @@ pub(super) fn splice(
                                     continue;
                                 }
                                 let id = resolve_include_const_arg(app, module, arg, path);
-                                walk_hook_markers(app, &id, exec_span, concerns, concern_deps, ancestry, ran_hooks, out);
+                                walk_hook_markers(app, &id, exec_span, concerns, concern_deps, ancestry, ran_hooks, out, runs);
                             }
                         }
                     }
@@ -293,10 +302,37 @@ pub(super) fn splice(
                 }
             }
             for (module, span) in &direct_exec {
-                walk_hook_markers(app, module, *span, concerns, concern_deps, &mut ancestry, &mut ran_hooks, &mut marker_order);
+                walk_hook_markers(app, module, *span, concerns, concern_deps, &mut ancestry, &mut ran_hooks, &mut marker_order, &mut hook_runs);
+            }
+        }
+        let redefined = redefined_by_hooks(app, i, &includes, &hook_runs);
+        for Redefined { def, ran_at, stands, carried, .. } in &redefined {
+            hook_defs.retain(|(hook, _)| hook.name != def.name);
+            for opening in app.library_classes[..=i].iter_mut().filter(|c| *stands && !c.is_module && c.name == class) {
+                opening.methods.retain(|m| !(m.receiver == MethodReceiver::Instance && m.name == def.name));
+                super::delegate::declarations::drop_forwarder(&mut opening.unknown_calls, &def.name);
+                opening.unknown_calls.retain_mut(|call| {
+                    // A marker above the `include` named the def that is gone; the copy has its own visibility.
+                    let stale = *carried || call.span.file != ran_at.file || call.span.start < ran_at.start;
+                    if stale && is_direct_named_marker_ir(call) && let ExprNode::Send { method, args, .. } = &mut *call.node && !method.as_str().ends_with("_class_method") {
+                        args.retain(|arg| !names(arg, &def.name));
+                        return !args.is_empty();
+                    }
+                    !defines_method(call, &def.name)
+                });
             }
         }
         let lc = &mut app.library_classes[i];
+        for Redefined { def, stands, carried, copies, .. } in redefined {
+            for (span, copy) in copies {
+                if let Some(stale) = lc.methods.iter_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name == copy.name && m.name_span == span) {
+                    *stale = copy;
+                }
+            }
+            if stands && carried {
+                lc.methods.push(def);
+            }
+        }
         for (id, span, own) in added {
             crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, lc.includes.len(), span);
             lc.includes.push(id);
@@ -487,6 +523,115 @@ pub(super) fn splice(
         }
         copied.extend(pushed.into_iter().map(|name| (i, name)));
     }
+}
+
+/// A def an included block makes over a definition the class writes above the `include`.
+struct Redefined {
+    def: MethodDef,
+    ran_at: Span,
+    /// No definition of the class's own follows the `include`.
+    stands: bool,
+    /// The class takes a copy; otherwise the module's answers.
+    carried: bool,
+    /// What the aliases below the `include` copy, each with the alias's span.
+    copies: Vec<(Span, MethodDef)>,
+}
+
+fn names(arg: &Expr, name: &Symbol) -> bool {
+    match &*arg.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value == name,
+        ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == name.as_str(),
+        _ => false,
+    }
+}
+
+fn defines_method(call: &Expr, name: &Symbol) -> bool {
+    matches!(&*call.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "define_method" && args.first().is_some_and(|arg| names(arg, name)))
+}
+
+/// The defs of `hook_runs` that replace a definition the class of opening `at` writes above the `include` that ran them.
+fn redefined_by_hooks(
+    app: &App,
+    at: usize,
+    includes: &[ClassId],
+    hook_runs: &[(Option<Span>, ClassId, MethodDef)],
+) -> Vec<Redefined> {
+    use super::hook_redefinition::{OwnBody, module_defines, qualify};
+    let class = &app.library_classes[at];
+    let mut out = Vec::new();
+    for (k, (ran_at, module, def)) in hook_runs.iter().enumerate() {
+        if hook_runs[k + 1..].iter().any(|(_, _, later)| later.name == def.name) {
+            continue;
+        }
+        let written = |c: &LibraryClass| {
+            c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == def.name)
+                || c.unknown_calls.iter().any(|call| super::delegate::declarations::declares_forwarder(call, def.name.as_str()) || defines_method(call, &def.name))
+        };
+        let openings = || app.library_classes.iter().enumerate().filter(|(_, c)| !c.is_module && c.name == class.name);
+        let Some(ran_at) = ran_at.filter(|span| !span.is_synthetic() && openings().any(|(_, c)| written(c))) else { continue };
+        // Another opening's def is above the `include` only where the same file writes both.
+        let elsewhere: Vec<bool> = openings()
+            .filter(|(j, c)| *j != at && written(c))
+            .map(|(j, c)| {
+                j < at
+                    && c.methods
+                        .iter()
+                        .filter(|m| m.receiver == MethodReceiver::Instance && m.name == def.name)
+                        .all(|m| m.name_span.file == ran_at.file && m.name_span.start < ran_at.start)
+            })
+            .collect();
+        let body = OwnBody::around(ran_at);
+        let (above, below) = body.defines(&def.name);
+        // Not the statements alone: a `define_method` loop's names are read only where it is unrolled.
+        let below = below
+            || class.methods.iter().any(|m| {
+                m.receiver == MethodReceiver::Instance && m.name == def.name && m.name_span.file == ran_at.file && m.name_span.start > ran_at.start
+            });
+        if elsewhere.contains(&false) || !(above || elsewhere.contains(&true)) {
+            continue;
+        }
+        // Such an alias is resolved later, from the `delegate` or `define_method` the hook's def leaves without the name.
+        let forwarded = class.unknown_calls.iter().find(|call| {
+            matches!(&*call.node, ExprNode::Send { recv: None, method, args, .. }
+                if method.as_str() == "alias_method"
+                    && matches!(args.get(1).map(|a| &*a.node), Some(ExprNode::Lit { value: Literal::Sym { value } }) if *value == def.name))
+        });
+        if let Some(alias) = forwarded.filter(|_| !below) {
+            super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                alias.span,
+                None,
+                "alias",
+                format!("an alias of `{}`, which `delegate` or `define_method` defines and `{}`'s included block defines again", def.name.as_str(), module.0.as_str()),
+            ));
+            continue;
+        }
+        let mut def = def.clone();
+        let copies = body.copies_below(&mut def);
+        let lexical = |mut def: MethodDef| {
+            qualify(&mut def, &app.library_classes, module);
+            def
+        };
+        // The module carries the same def: a copy on the class would call it again with `super`.
+        let carried = !super::app::calls_super(&def.body) || module_defines(&app.library_classes, module, &def.name);
+        let rival = includes.iter().any(|m| m != module && app.library_classes.iter().any(|c| c.is_module && c.name == *m && c.methods.iter().any(|d| d.receiver == MethodReceiver::Instance && d.name == def.name)));
+        if !below && !carried && rival {
+            super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                ran_at,
+                None,
+                "include",
+                format!("`{}` defines `{}` with `super` in its included block, and another module `{}` includes defines it too", module.0.as_str(), def.name.as_str(), class.name.0.as_str()),
+            ));
+            continue;
+        }
+        out.push(Redefined {
+            def: lexical(def),
+            ran_at,
+            stands: !below,
+            carried,
+            copies: copies.into_iter().map(|(span, copy)| (span, lexical(copy))).collect(),
+        });
+    }
+    out
 }
 
 /// Whether `module`'s `included` block declares a reader of `name`

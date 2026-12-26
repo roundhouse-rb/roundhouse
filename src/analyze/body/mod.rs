@@ -274,6 +274,8 @@ pub struct ClassInfo {
     /// (`ingest::gem_hooks::method_missing_readers`: OmniAuth's AuthHash `info`).
     pub missing_readers: HashMap<Symbol, Ty>,
     pub upload_array_fields: std::collections::BTreeMap<(Symbol, Vec<Symbol>, Vec<String>), std::collections::BTreeSet<Symbol>>,
+    /// The enum columns a query answers by label (`pluck(:status)`), as the reader does: the Ruby family's.
+    pub label_columns: std::collections::BTreeSet<Symbol>,
     /// Kind of the indexed source declaration; never inferred from its name.
     pub is_module: bool,
     /// `@@name` storage a `cattr_*`/`mattr_*` declares, typed by its default.
@@ -3043,7 +3045,7 @@ impl<'a> BodyTyper<'a> {
                 Ty::Str
             }
 
-            ExprNode::BoolOp { left, op, right, .. } => {
+            ExprNode::BoolOp { left, op, right, surface } => {
                 let lt = self.analyze_expr(left, ctx);
                 // Short-circuit narrowing: when the right arm runs,
                 // the left arm has already produced a value that
@@ -3139,7 +3141,13 @@ impl<'a> BodyTyper<'a> {
                     // `params[:id] && params[:id].to_i` (which is how `&.`
                     // reads) is `Integer | nil`, not `String | Integer | nil`
                     // -- a String is never the falsy value that stopped it.
-                    match falsy_part(&lt) {
+                    let stopped = if crate::expr::is_safe_navigation(*op, *surface, left) {
+                        // Not `falsy_part` of the whole: `a&.b` calls `b` on `false` (#620).
+                        without_false(&lt)
+                    } else {
+                        Some(lt)
+                    };
+                    match stopped.as_ref().and_then(falsy_part) {
                         Some(f) => f,
                         None => return rt,
                     }
@@ -4543,11 +4551,13 @@ impl<'a> BodyTyper<'a> {
                     return Ty::Str;
                 }
                 if matches!(recv_ty.as_ref(), Some(Ty::Class { args: model, .. }) if !model.is_empty())
-                    && crate::lower::view::wraps_field_errors(method.as_str())
+                    && (crate::lower::view::wraps_field_errors(method.as_str()) || method.as_str() == "collection_check_boxes")
                     && crate::expr::ExprCold::diagnostic(&expr.cold).is_none()
                 {
                     let catalog = self.i18n.map_or(crate::i18n::Catalog::rails_default(), |c| c);
-                    if let Some(file) = &catalog.field_error_proc {
+                    if let Some(file) = &catalog.field_error_proc
+                        && !(catalog.field_error_proc_compiled && crate::ingest::field_error_proc::handles(method.as_str(), args, block.is_some()))
+                    {
                         crate::expr::ExprCold::set_diagnostic(&mut expr.cold, Some(crate::diagnostic::DiagnosticKind::Unsupported {
                             target: None,
                             construct: Symbol::from("field_with_errors"),
@@ -9725,11 +9735,13 @@ fn block_exits(e: &Expr, yielded: &mut Vec<Ty>, drop_false: bool) -> bool {
     }
 }
 
-pub(super) fn class_object_boolop_ty(left: &Expr, op: crate::expr::BoolOpKind, right: &Expr) -> Option<Ty> {
+pub(super) fn class_object_boolop_ty(left: &Expr, op: crate::expr::BoolOpKind, surface: crate::expr::BoolOpSurface, right: &Expr) -> Option<Ty> {
     use crate::expr::BoolOpKind::{And, Or};
     let lt = super::Analyzer::class_object_expr_ty(left)?;
+    // `a&.b` stops at `nil` alone.
+    let safe = crate::expr::is_safe_navigation(op, surface, left);
     let falsy = matches!(lt, Ty::Nil)
-        || matches!(&*left.node, ExprNode::Lit { value: Literal::Bool { value: false } });
+        || !safe && matches!(&*left.node, ExprNode::Lit { value: Literal::Bool { value: false } });
     let truthy = never_falsy(&lt)
         || matches!(&*left.node, ExprNode::Lit { value: Literal::Bool { value: true } });
     let right = || super::Analyzer::class_object_expr_ty(right);
@@ -9739,11 +9751,26 @@ pub(super) fn class_object_boolop_ty(left: &Expr, op: crate::expr::BoolOpKind, r
         Or if falsy => right()?,
         And if truthy => right()?,
         Or => union_of(narrowing::remove_nil(&lt), right()?),
-        And => match falsy_part(&lt) {
+        And => match (if safe { without_false(&lt) } else { Some(lt) }).as_ref().and_then(falsy_part) {
             Some(f) => union_of(f, right()?),
             None => right()?,
         },
     })
+}
+
+fn without_false(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Bool => None,
+        Ty::Union { variants } => {
+            let kept: Vec<Ty> = variants.iter().filter_map(without_false).collect();
+            match kept.len() {
+                0 => None,
+                1 => kept.into_iter().next(),
+                _ => Some(Ty::Union { variants: kept.into() }),
+            }
+        }
+        t => Some(t.clone()),
+    }
 }
 
 /// The arms of `ty` a falsy value can come from -- `nil`, `false`, and
@@ -9816,7 +9843,7 @@ pub(crate) fn or_assigned_locals(body: &Expr) -> crate::det::HashSet<Symbol> {
 /// A whitelist, not a blacklist: `Untyped`, `Var` and anything else the
 /// enum grows must fall through to the union, because being wrong here
 /// drops a real arm from a real type.
-fn never_falsy(ty: &Ty) -> bool {
+pub(crate) fn never_falsy(ty: &Ty) -> bool {
     match ty {
         Ty::Int
         | Ty::Float

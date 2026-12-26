@@ -35,9 +35,15 @@ check("198.51.100.7", ActionDispatch::Request.new(
 ).remote_ip, "xff link-local v6")
 
 check("100.64.0.1", ActionDispatch::Request.new(
-  "REMOTE_ADDR" => "100.64.0.1",
-  "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+  "REMOTE_ADDR" => "127.0.0.1",
+  "HTTP_X_FORWARDED_FOR" => "198.51.100.7, 100.64.0.1",
 ).remote_ip, "remote_ip cgnat untrusted")
+
+# The header is read whoever connects, as Rails reads it.
+check("198.51.100.7", ActionDispatch::Request.new(
+  "REMOTE_ADDR" => "203.0.113.5",
+  "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+).remote_ip, "xff from a public peer")
 
 # Forwarded-host preserves existing link-local and CGNAT policy.
 %w[169.254.1.2 fe80::1 100.64.0.1 ::ffff:100.64.0.1].each do |peer|

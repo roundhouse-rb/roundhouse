@@ -40,7 +40,11 @@ fn fold(e: &mut Expr) {
         e.ty = ty;
         return;
     }
-    let ExprNode::BoolOp { op, left, .. } = &*e.node else { return };
+    let ExprNode::BoolOp { op, left, surface, .. } = &*e.node else { return };
+    // Not folded: `false&.to_s` runs its call.
+    if crate::expr::is_safe_navigation(*op, *surface, left) {
+        return;
+    }
     let ExprNode::Lit { value: Literal::Bool { value } } = &*left.node else { return };
     let dead_rhs = match op {
         BoolOpKind::And => !*value,

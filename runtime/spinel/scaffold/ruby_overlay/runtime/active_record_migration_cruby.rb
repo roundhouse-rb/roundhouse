@@ -261,19 +261,243 @@ module ActiveRecord
             ident = unescape_ddl_identifier(m[1], m[2], m[3], m[4]).to_s.downcase(:ascii)
             next item unless ident == col_down
             rest = m[5]
-            keep_not_null = null == :__unspecified ? rest.match?(/\bNOT\s+NULL\b/i) : (null == false)
-            default_clause = if !default.equal?(NO_DEFAULT)
-              default.nil? ? nil : "DEFAULT #{quote_default_for_ddl(default, type)}"
-            elsif (dm = rest.match(/\bDEFAULT\s+((?:'(?:''|[^'])*'|"(?:""|[^"])*"|\([^)]*\)|[^\s,]+))/i))
-              "DEFAULT #{dm[1]}"
+            constraints_tail = strip_leading_sqlite_column_type(rest)
+            unless default.equal?(NO_DEFAULT)
+              constraints_tail = strip_top_level_default_clause(constraints_tail)
+              unless default.nil?
+                constraints_tail = [constraints_tail, "DEFAULT #{quote_default_for_ddl(default, type)}"].reject(&:empty?).join(" ")
+              end
             end
-            parts = [Connection.quote_identifier(col_str), new_type]
-            parts << default_clause if default_clause
-            parts << "NOT NULL" if keep_not_null
-            parts.join(" ")
+            unless null == :__unspecified
+              constraints_tail = strip_top_level_not_null(constraints_tail)
+              if null == false
+                constraints_tail = [constraints_tail, "NOT NULL"].reject(&:empty?).join(" ")
+              end
+            end
+            [Connection.quote_identifier(col_str), new_type, constraints_tail].reject(&:empty?).join(" ")
           end
         end
       end
+    end
+
+    SQLITE_COL_CONSTRAINT_KEYWORDS = %w[
+      CONSTRAINT PRIMARY NOT NULL UNIQUE CHECK DEFAULT COLLATE REFERENCES GENERATED AS
+    ].freeze
+
+    def strip_leading_sqlite_column_type(rest)
+      s = rest.to_s.lstrip
+      pos = 0
+      len = s.length
+      while pos < len
+        # Skip whitespace
+        pos += 1 while pos < len && s.getbyte(pos) <= 32
+        break if pos >= len
+        if s.getbyte(pos) == 40 # '(' -> type parameter like (255) or (20, 4)
+          depth = 0
+          i = pos
+          while i < len
+            ch = s.getbyte(i)
+            depth += 1 if ch == 40
+            if ch == 41
+              depth -= 1
+              if depth == 0
+                pos = i + 1
+                break
+              end
+            end
+            i += 1
+          end
+          break
+        end
+        m = s[pos..].match(/\A([A-Za-z_][A-Za-z0-9_]*)/)
+        break unless m
+        word_up = m[1].upcase
+        break if SQLITE_COL_CONSTRAINT_KEYWORDS.include?(word_up)
+        pos += m[1].length
+      end
+      s[pos..].to_s.lstrip
+    end
+
+    def strip_top_level_default_clause(sql)
+      out = +""
+      i = 0
+      len = sql.length
+      depth = 0
+      in_sq = false
+      in_dq = false
+      while i < len
+        ch = sql[i]
+        if in_sq
+          out << ch
+          if ch == "'"
+            if sql[i + 1] == "'"
+              out << "'"
+              i += 1
+            else
+              in_sq = false
+            end
+          end
+          i += 1
+          next
+        elsif in_dq
+          out << ch
+          if ch == '"'
+            if sql[i + 1] == '"'
+              out << '"'
+              i += 1
+            else
+              in_dq = false
+            end
+          end
+          i += 1
+          next
+        end
+        if ch == "'"
+          in_sq = true
+          out << ch
+          i += 1
+          next
+        elsif ch == '"'
+          in_dq = true
+          out << ch
+          i += 1
+          next
+        elsif ch == "("
+          depth += 1
+          out << ch
+          i += 1
+          next
+        elsif ch == ")"
+          depth -= 1 if depth > 0
+          out << ch
+          i += 1
+          next
+        end
+        if depth == 0 && (i == 0 || sql[i - 1].match?(/\s/)) && sql[i..].match?(/\ADEFAULT\b/i)
+          j = i + 7
+          j += 1 while j < len && sql[j].match?(/\s/)
+          if j < len && sql[j] == "("
+            d = 0
+            sq = false
+            dq = false
+            while j < len
+              c2 = sql[j]
+              if sq
+                if c2 == "'" && sql[j + 1] == "'"
+                  j += 2
+                  next
+                end
+                sq = false if c2 == "'"
+              elsif dq
+                if c2 == '"' && sql[j + 1] == '"'
+                  j += 2
+                  next
+                end
+                dq = false if c2 == '"'
+              elsif c2 == "'"
+                sq = true
+              elsif c2 == '"'
+                dq = true
+              elsif c2 == "("
+                d += 1
+              elsif c2 == ")"
+                d -= 1
+                if d == 0
+                  j += 1
+                  break
+                end
+              end
+              j += 1
+            end
+          elsif j < len && (sql[j] == "'" || sql[j] == '"')
+            q = sql[j]
+            j += 1
+            while j < len
+              if sql[j] == q
+                if sql[j + 1] == q
+                  j += 2
+                  next
+                end
+                j += 1
+                break
+              end
+              j += 1
+            end
+          else
+            j += 1 while j < len && !sql[j].match?(/[\s,]/)
+          end
+          i = j
+          next
+        end
+        out << ch
+        i += 1
+      end
+      out.gsub(/\s+/, " ").strip
+    end
+
+    def strip_top_level_not_null(sql)
+      out = +""
+      i = 0
+      len = sql.length
+      depth = 0
+      in_sq = false
+      in_dq = false
+      while i < len
+        ch = sql[i]
+        if in_sq
+          out << ch
+          if ch == "'"
+            if sql[i + 1] == "'"
+              out << "'"
+              i += 1
+            else
+              in_sq = false
+            end
+          end
+          i += 1
+          next
+        elsif in_dq
+          out << ch
+          if ch == '"'
+            if sql[i + 1] == '"'
+              out << '"'
+              i += 1
+            else
+              in_dq = false
+            end
+          end
+          i += 1
+          next
+        end
+        if ch == "'"
+          in_sq = true
+          out << ch
+          i += 1
+          next
+        elsif ch == '"'
+          in_dq = true
+          out << ch
+          i += 1
+          next
+        elsif ch == "("
+          depth += 1
+          out << ch
+          i += 1
+          next
+        elsif ch == ")"
+          depth -= 1 if depth > 0
+          out << ch
+          i += 1
+          next
+        end
+        if depth == 0 && (i == 0 || sql[i - 1].match?(/\s/)) && (nm = sql[i..].match(/\ANOT\s+NULL\b/i))
+          i += nm[0].length
+          next
+        end
+        out << ch
+        i += 1
+      end
+      out.gsub(/\s+/, " ").strip
     end
 
     def change_column_null(table, column, null, default = NO_DEFAULT)
@@ -2253,10 +2477,181 @@ module ActiveRecord
           elsif raw.match?(/\A-?\d+(?:\.\d+)?\z/)
             raw
           elsif (raw.start_with?("{") && raw.end_with?("}")) || (raw.start_with?("[") && raw.end_with?("]"))
-            "'#{raw.gsub("'", "''")}'"
+            parsed = _cruby_parse_structured_literal(raw)
+            "'#{JSON.generate(parsed).gsub("'", "''")}'"
           else
             raise "unsupported column default #{raw}"
           end
+        end
+
+        def _cruby_parse_structured_literal(raw)
+          state = [raw, 0]
+          val = _cruby_parse_lit_value(state)
+          _cruby_skip_ws(state)
+          raise "unsupported column default #{raw}" unless state[1] == raw.length
+          val
+        end
+
+        def _cruby_skip_ws(state)
+          s, pos = state
+          pos += 1 while pos < s.length && s.getbyte(pos) <= 32
+          state[1] = pos
+        end
+
+        def _cruby_parse_lit_value(state)
+          _cruby_skip_ws(state)
+          s = state[0]
+          pos = state[1]
+          raise "unsupported column default #{s}" if pos >= s.length
+          ch = s[pos]
+          case ch
+          when "{"
+            state[1] = pos + 1
+            out = {}
+            _cruby_skip_ws(state)
+            if state[1] < s.length && s[state[1]] == "}"
+              state[1] += 1
+              return out
+            end
+            loop do
+              _cruby_skip_ws(state)
+              cur = state[1]
+              if (km = s[cur..].match(/\A([A-Za-z_][A-Za-z0-9_]*):\s*/))
+                key = km[1]
+                state[1] = cur + km[0].length
+                out[key] = _cruby_parse_lit_value(state)
+              else
+                key = _cruby_parse_lit_value(state)
+                _cruby_skip_ws(state)
+                if s[state[1], 2] == "=>"
+                  state[1] += 2
+                elsif s[state[1]] == ":"
+                  state[1] += 1
+                else
+                  raise "unsupported column default #{s}"
+                end
+                out[key.to_s] = _cruby_parse_lit_value(state)
+              end
+              _cruby_skip_ws(state)
+              if s[state[1]] == ","
+                state[1] += 1
+                _cruby_skip_ws(state)
+                if s[state[1]] == "}"
+                  state[1] += 1
+                  return out
+                end
+              elsif s[state[1]] == "}"
+                state[1] += 1
+                return out
+              else
+                raise "unsupported column default #{s}"
+              end
+            end
+          when "["
+            state[1] = pos + 1
+            out = []
+            _cruby_skip_ws(state)
+            if state[1] < s.length && s[state[1]] == "]"
+              state[1] += 1
+              return out
+            end
+            loop do
+              out << _cruby_parse_lit_value(state)
+              _cruby_skip_ws(state)
+              if s[state[1]] == ","
+                state[1] += 1
+                _cruby_skip_ws(state)
+                if s[state[1]] == "]"
+                  state[1] += 1
+                  return out
+                end
+              elsif s[state[1]] == "]"
+                state[1] += 1
+                return out
+              else
+                raise "unsupported column default #{s}"
+              end
+            end
+          when '"', "'"
+            _cruby_parse_lit_string(state)
+          when ":"
+            state[1] = pos + 1
+            if state[1] < s.length && (s[state[1]] == '"' || s[state[1]] == "'")
+              _cruby_parse_lit_string(state)
+            elsif (sm = s[state[1]..].match(/\A([A-Za-z_][A-Za-z0-9_]*)/))
+              state[1] += sm[1].length
+              sm[1]
+            else
+              raise "unsupported column default #{s}"
+            end
+          else
+            rest = s[pos..]
+            if (nm = rest.match(/\A(-?\d+\.\d+(?:[eE][+-]?\d+)?)/))
+              state[1] = pos + nm[1].length
+              nm[1].to_f
+            elsif (im = rest.match(/\A(-?\d+)/))
+              state[1] = pos + im[1].length
+              im[1].to_i
+            elsif rest.match?(/\Atrue(?![A-Za-z0-9_])/)
+              state[1] = pos + 4
+              true
+            elsif rest.match?(/\Afalse(?![A-Za-z0-9_])/)
+              state[1] = pos + 5
+              false
+            elsif rest.match?(/\Anil(?![A-Za-z0-9_])/)
+              state[1] = pos + 3
+              nil
+            elsif rest.match?(/\Anull(?![A-Za-z0-9_])/)
+              state[1] = pos + 4
+              nil
+            else
+              raise "unsupported column default #{s}"
+            end
+          end
+        end
+
+        def _cruby_parse_lit_string(state)
+          s = state[0]
+          pos = state[1]
+          quote = s[pos]
+          pos += 1
+          out = +""
+          while pos < s.length
+            ch = s[pos]
+            if ch == "\\" && pos + 1 < s.length
+              nxt = s[pos + 1]
+              if quote == "'"
+                out << (nxt == "'" || nxt == "\\" ? nxt : "\\#{nxt}")
+                pos += 2
+              else
+                case nxt
+                when '"' then out << '"'; pos += 2
+                when "\\" then out << "\\"; pos += 2
+                when "/" then out << "/"; pos += 2
+                when "n" then out << "\n"; pos += 2
+                when "r" then out << "\r"; pos += 2
+                when "t" then out << "\t"; pos += 2
+                when "b" then out << "\b"; pos += 2
+                when "f" then out << "\f"; pos += 2
+                when "u"
+                  hex = s[pos + 2, 4]
+                  raise "unsupported column default #{s}" unless hex&.match?(/\A[0-9a-fA-F]{4}\z/)
+                  out << [hex.to_i(16)].pack("U")
+                  pos += 6
+                else
+                  out << nxt
+                  pos += 2
+                end
+              end
+            elsif ch == quote
+              state[1] = pos + 1
+              return out
+            else
+              out << ch
+              pos += 1
+            end
+          end
+          raise "unsupported column default #{s}"
         end
 
         def _cruby_plan_create_table(lines, index, actions)

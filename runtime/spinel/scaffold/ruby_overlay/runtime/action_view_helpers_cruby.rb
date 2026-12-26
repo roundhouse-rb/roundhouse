@@ -1353,7 +1353,18 @@ module ActionView
         html_opts[k.to_sym] = v
       end
       nested_html = opts[:html] || opts["html"]
-      nested_html.each { |k, v| html_opts[k.to_sym] = v } if nested_html.is_a?(Hash)
+      nested_token_present = false
+      nested_token = nil
+      if nested_html.is_a?(Hash)
+        nested_html.each do |k, v|
+          if k.to_s == "authenticity_token"
+            nested_token_present = true
+            nested_token = v
+            next
+          end
+          html_opts[k.to_sym] = v
+        end
+      end
       if opts[:multipart] || opts["multipart"] || (nested_html.is_a?(Hash) && (nested_html[:multipart] || nested_html["multipart"]))
         html_opts[:enctype] ||= "multipart/form-data"
       end
@@ -1363,8 +1374,20 @@ module ActionView
       out = +"<form#{render_attrs(html_opts)}>"
       if verb != "get"
         out << method_override_input(verb).to_s
-        send_token = opts.key?(:authenticity_token) ? opts[:authenticity_token] : (opts.key?("authenticity_token") ? opts["authenticity_token"] : true)
-        out << csrf_token_hidden_input_for(action, verb).to_s unless send_token == false
+        token_opt = if nested_token_present
+          nested_token
+        elsif opts.key?(:authenticity_token)
+          opts[:authenticity_token]
+        elsif opts.key?("authenticity_token")
+          opts["authenticity_token"]
+        else
+          true
+        end
+        if token_opt.nil? || token_opt == true
+          out << csrf_token_hidden_input_for(action, verb).to_s
+        elsif token_opt != false
+          out << csrf_token_hidden_input_with(token_opt).to_s
+        end
       end
       out
     end

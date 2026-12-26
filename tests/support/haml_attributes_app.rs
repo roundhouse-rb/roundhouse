@@ -12,12 +12,14 @@ const PAGE: &str = "%a{ title: 't', href: '/w', class: 'g', data: { x: 1 } }\n\
 #a{ id: 'false' }\n\
 - id = 'w'\n\
 #a{ id: }\n\
+#a{ class: (id = 'after'), id: }\n\
 %p{ data: { b: (@nested << 1).size, a: 2 } }\n\
 #a{ id: ['b', @none, 'c'] }\n\
 #a{ data: { id: 'x' } }\n\
 #a{ 'id' => @word, uuid: 'u' }\n\
 %p{ b: (@ticks << 1).size, a: (@ticks << 2).size }\n\
-%i= @ticks.join\n";
+%i= @ticks.join\n\
+%p{ a: (@nested << 1).size, :'z' => (@nested << 2).size }\n";
 
 pub const WANT: &str = "<a class=\"g\" data-x=\"1\" href=\"/w\" title=\"t\"></a>\
 <a aria-label=\"x\" class=\"k\" data-a=\"3\" data-b-c=\"1\" data-b=\"2\" id=\"i\" title=\"t\" zeta=\"1\"></a>\
@@ -27,12 +29,14 @@ pub const WANT: &str = "<a class=\"g\" data-x=\"1\" href=\"/w\" title=\"t\"></a>
 <div id=\"a_\"></div>\
 <div id=\"a_false\"></div>\
 <div id=\"a_w\"></div>\
+<div class=\"after\" id=\"a_after\"></div>\
 <p data-a=\"2\" data-b=\"1\"></p>\
 <div id=\"a_b_c\"></div>\
 <div data-id=\"x\" id=\"a\"></div>\
 <div id=\"a_w\" uuid=\"u\"></div>\
 <p a=\"1\" b=\"2\"></p>\
-<i>21</i>";
+<i>21</i>\
+<p a=\"2\" z=\"3\"></p>";
 
 pub const SCRIPT: &str = r#"
 require_relative "app/controllers/widgets_controller"

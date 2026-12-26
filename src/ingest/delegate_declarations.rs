@@ -419,6 +419,21 @@ pub(crate) fn declares_forwarder(call: &Expr, name: &str) -> bool {
     parse_declaration(call).is_some_and(|d| d.names.iter().any(|m| generated_name(m.as_str(), &d.prefix, d.target.as_str()) == name))
 }
 
+/// Take the forwarder `name` out of the `delegate`s that declare it by a literal name.
+pub(crate) fn drop_forwarder(calls: &mut Vec<Expr>, name: &Symbol) {
+    calls.retain_mut(|call| {
+        let Some(declared) = parse_declaration(call).filter(|_| declares_forwarder(call, name.as_str())) else { return true };
+        let ExprNode::Send { args, .. } = &mut *call.node else { return true };
+        let literal = |arg: &Expr| match &*arg.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+            ExprNode::Lit { value: Literal::Str { value } } => Some(value.to_string()),
+            _ => None,
+        };
+        args.retain(|arg| literal(arg).is_none_or(|n| generated_name(&n, &declared.prefix, declared.target.as_str()) != name.as_str()));
+        args.iter().any(|arg| !matches!(&*arg.node, ExprNode::Hash { .. }))
+    });
+}
+
 pub(super) fn declares_query_override(call: &Expr) -> bool {
     parse_declaration(call).is_some_and(|declaration| declaration.names.iter().any(|method| matches!(generated_name(method.as_str(), &declaration.prefix, declaration.target.as_str()).as_str(), "nil?" | "respond_to?")))
 }

@@ -89,6 +89,8 @@ module Inflector
     s = word.to_s
     return s if count == 1 || s.empty?
     d = s.downcase
+    own = pluralize_by_app(s, d)
+    return own unless own.nil?
     return s if pluralize_uncountable?(d)
     irregular = pluralize_irregular(s, d)
     return irregular unless irregular.nil?
@@ -114,6 +116,13 @@ module Inflector
     return pluralize_tail(s, 1) + "s" if d.end_with?("s")
     s + "s"
   end
+
+  # `config/initializers/inflections.rb`'s rules, which Rails tries ahead of its own (`project::apply_app_inflections`).
+  # >>> generated: app-inflections
+  def self.pluralize_by_app(s, d)
+    nil
+  end
+  # <<< generated: app-inflections
 
   def self.pluralize_tail(s, drop)
     s[0, s.length - drop].to_s

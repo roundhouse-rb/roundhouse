@@ -2,6 +2,7 @@
 //! template, or known only at run time. The expected text is Action View 8.1.4's own.
 
 use super::emit_and_run;
+use super::app_plurals_app;
 
 fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
@@ -38,4 +39,25 @@ fn a_strict_target_is_handed_the_plural() {
     let (emitted, _) = app().emit(roundhouse::project::BuildTarget::Rust);
     let page = std::fs::read_to_string(emitted.join("src/views/articles.rs")).expect("the page");
     assert!(page.contains("\"boxes\"") && page.contains("\"cities\""), "{page}");
+}
+
+#[test]
+fn a_word_known_only_at_run_time_takes_the_app_s_own_plural() {
+    let run = app_plurals_app::app().run_ruby(app_plurals_app::SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("app plurals passed"), "{}", run.stdout);
+}
+
+/// The runtime a strict target loads would write `2 categorys`, so a word it learns when it runs is an error there.
+#[test]
+fn a_strict_target_refuses_a_word_known_only_at_run_time() {
+    let page = |text: &str| emit_and_run::real_blog().write("app/views/articles/show.html.erb", text).emit(roundhouse::project::BuildTarget::Rust).1;
+    for text in ["<%= pluralize(2, @article.title) %>", "<%= pluralize(2, @article.title, plural: nil) %>", "<%= pluralize(2, \"category\", nil) %>"] {
+        let errors = page(text);
+        assert!(errors.iter().any(|e| e.contains("pluralize not supported (rust)")), "{text}: {errors:?}");
+    }
+    for text in ["<%= pluralize(2, \"category\") %>", "<%= pluralize(2, @article.title, \"things\") %>", "<%= pluralize(2, \"comment\", nil) %>", "<%= pluralize(1, @article.title) %>"] {
+        let errors = page(text);
+        assert!(errors.is_empty(), "{text}: {errors:?}");
+    }
 }

@@ -423,7 +423,7 @@ impl EnumConstants {
             }
             Recipe::Concat(left, right) => {
                 let mut items = self.list_items(left)?;
-                items.extend(self.list_items(right)?);
+                super::super::join_list(&mut items, self.list_items(right)?)?;
                 Some(items)
             }
             Recipe::Push(list, item) => {

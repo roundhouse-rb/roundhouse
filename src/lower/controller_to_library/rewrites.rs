@@ -176,7 +176,10 @@ pub(super) fn rewrite_render_to_views(
     // directory has none (`partial: "flash"` in `VotesController` finds
     // `application/_flash`).
     ancestor_modules: &[String],
+    formals: &[Symbol],
 ) -> Expr {
+    let settled = super::rendered_html::settle(expr, !is_action, formals);
+    let expr = settled.as_ref().unwrap_or(expr);
     // A controller with no Views module of its own (ApplicationController)
     // still renders: `allow_browser`'s fallback is `render template:
     // "sessions/incompatible_browser"` from there, and a slashed name
@@ -1224,14 +1227,14 @@ pub(super) fn rewrite_render_to_views(
                         }
                     }
                     // Not answered as a string: Rails hands back an html-safe buffer, and no runtime marker carries
-                    // that past a local, so a later `render html:` would escape it again.
+                    // that to the uses `rendered_html::settle` leaves here.
                     if to_string && winner == "html" {
                         let mut d = crate::lower::residue_diagnostic(
                             "controller_render",
                             "render_to_string_html",
                             e.span,
                             "html_safe_string_not_modelled",
-                            "`render_to_string html:` is not lowered: its html-safe result has no runtime marker to carry".into(),
+                            "`render_to_string html:` is not lowered here: its result is html-safe, which no runtime marker carries to a use other than text or a `render html:` in the same action".into(),
                         );
                         d.severity = crate::diagnostic::Severity::Error;
                         crate::emit::diagnostics::push(d);
@@ -2223,6 +2226,7 @@ pub(super) fn rewrite_render_to_views(
         }
         _ => None,
     };
+    let expr = &lower_rendered_values(expr, &lower);
     let mut out = map_expr(expr, &lower);
     // Each round lowers the renders the last one bound, whose own locals it may bind in turn.
     loop {
@@ -2253,6 +2257,41 @@ fn record_subclass_hook_target(stem: &str, template: &str, format: Option<String
             .entry(stem.to_string())
             .or_insert_with(|| (template.to_string(), format));
     });
+}
+
+/// `render plain: render_to_string(…)`: `map_expr` does not enter what it replaces, so the string a render sends is
+/// lowered ahead of the render.
+fn lower_rendered_values(expr: &Expr, lower: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+    fn holds(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "render_to_string");
+        e.node.for_each_child(&mut |c| found = found || holds(c));
+        found
+    }
+    map_expr(expr, &|e| {
+        let ExprNode::Send { recv: None, method, args, .. } = &*e.node else { return None };
+        if !matches!(method.as_str(), "render" | "render_to_string") || !args.iter().any(holds) {
+            return None;
+        }
+        let mut out = e.clone();
+        let ExprNode::Send { args, .. } = &mut *out.node else { return None };
+        for arg in args {
+            let ExprNode::Hash { entries, .. } = &mut *arg.node else { continue };
+            for (key, value) in entries {
+                let sent = matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } }
+                    if matches!(value.as_str(), "plain" | "body" | "html" | "json" | "xml"));
+                if sent && holds(value) {
+                    let inner = lower_rendered_values(value, lower);
+                    *value = map_expr(&inner, &|e| match &*e.node {
+                        ExprNode::Send { recv: None, method, .. } if method.as_str() == "render_to_string" => {
+                            lower(e).map(|lowered| Expr { ty: e.ty.clone(), ..lowered })
+                        }
+                        _ => None,
+                    });
+                }
+            }
+        }
+        Some(out)
+    })
 }
 
 /// `locals: { heading: render_to_string(:heading) }`: `map_expr` does not enter what it replaces, and the outer render's
@@ -2567,7 +2606,7 @@ fn qualified_stem_for_module(
 /// Only the mark written HERE is peeled. A method that ends in
 /// `.html_safe` (lobsters' `Hat#to_html_label`) is a value-level fact
 /// no call site can see, and stays the SafeString overlay's problem.
-fn unwrap_html_safe(value: &Expr) -> Option<Expr> {
+pub(super) fn unwrap_html_safe(value: &Expr) -> Option<Expr> {
     match &*value.node {
         ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
             if method.as_str() == "html_safe" && args.is_empty() =>
@@ -2583,7 +2622,7 @@ fn unwrap_html_safe(value: &Expr) -> Option<Expr> {
     }
 }
 
-fn html_escape_call(value: &Expr) -> Expr {
+pub(super) fn html_escape_call(value: &Expr) -> Expr {
     let recv = Expr::new(
         value.span,
         ExprNode::Const {

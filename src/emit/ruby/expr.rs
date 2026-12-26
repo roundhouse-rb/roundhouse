@@ -1195,6 +1195,25 @@ fn emit_cast(value: &Expr, target_ty: &crate::ty::Ty) -> String {
     }
 }
 
+fn emit_safe_nav(left: &Expr, right: &Expr) -> Option<String> {
+    let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*right.node else { return None };
+    if recv.node != left.node {
+        return None;
+    }
+    let name = method.as_str();
+    let receiver = emit_expr(left);
+    if name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+        let call = emit_expr(right);
+        return Some(format!("{receiver}&.{}", call.strip_prefix(&receiver)?.strip_prefix('.')?));
+    }
+    if block.is_some() {
+        return None;
+    }
+    // Not infix: an operator is `a&.[](0)` after `&.`.
+    let args = args.iter().map(emit_keyword_forward_arg).collect::<Vec<_>>().join(", ");
+    Some(if args.is_empty() { format!("{receiver}&.{name}") } else { format!("{receiver}&.{name}({args})") })
+}
+
 fn emit_bool_op(
     op: crate::expr::BoolOpKind,
     surface: crate::expr::BoolOpSurface,
@@ -1202,10 +1221,13 @@ fn emit_bool_op(
     right: &Expr,
 ) -> String {
     use crate::expr::{BoolOpKind, BoolOpSurface};
+    if surface == BoolOpSurface::SafeNav && let Some(text) = emit_safe_nav(left, right) {
+        return text;
+    }
     let op_s = match (op, surface) {
-        (BoolOpKind::Or, BoolOpSurface::Symbol) => "||",
+        (BoolOpKind::Or, BoolOpSurface::Symbol | BoolOpSurface::SafeNav) => "||",
         (BoolOpKind::Or, BoolOpSurface::Word) => "or",
-        (BoolOpKind::And, BoolOpSurface::Symbol) => "&&",
+        (BoolOpKind::And, BoolOpSurface::Symbol | BoolOpSurface::SafeNav) => "&&",
         (BoolOpKind::And, BoolOpSurface::Word) => "and",
     };
     format!(
@@ -1222,8 +1244,8 @@ fn emit_bool_op(
 fn bool_op_prec(op: crate::expr::BoolOpKind, surface: crate::expr::BoolOpSurface) -> u8 {
     use crate::expr::{BoolOpKind, BoolOpSurface};
     match (op, surface) {
-        (BoolOpKind::And, BoolOpSurface::Symbol) => 3, // &&
-        (BoolOpKind::Or, BoolOpSurface::Symbol) => 2,  // ||
+        (BoolOpKind::And, BoolOpSurface::Symbol | BoolOpSurface::SafeNav) => 3, // &&
+        (BoolOpKind::Or, BoolOpSurface::Symbol | BoolOpSurface::SafeNav) => 2,  // ||
         (_, BoolOpSurface::Word) => 1,                 // and / or (equal precedence)
     }
 }
@@ -1244,6 +1266,8 @@ fn emit_bool_op_operand(
 ) -> String {
     let s = emit_expr(child);
     match &*child.node {
+        // Not by precedence: `(a&.foo 1) || b` without them hands `1 || b` to `foo`.
+        ExprNode::BoolOp { surface: crate::expr::BoolOpSurface::SafeNav, .. } if renders_open_ended(child) => return format!("({s})"),
         ExprNode::BoolOp { op, surface, .. } => {
             let child_prec = bool_op_prec(*op, *surface);
             let parent_prec = bool_op_prec(parent_op, parent_surface);
@@ -1272,7 +1296,7 @@ fn emit_bool_op_operand(
         // swallows what follows: `raise E || x` is `raise(E || x)`, and
         // `a && obj.x = 1 && b` is `a && (obj.x = (1 && b))`. `and`/`or`
         // bind looser than both, so their operands stay bare.
-        _ if parent_surface == crate::expr::BoolOpSurface::Symbol
+        _ if parent_surface != crate::expr::BoolOpSurface::Word
             && renders_open_ended(child) =>
         {
             return format!("({s})");
@@ -1549,6 +1573,10 @@ fn renders_open_ended(e: &Expr) -> bool {
             let prefix_not = !r && m == "!";
             let command = !parenthesized && !args.is_empty() && !bracketed && !infix && !prefix_not;
             assigns || command
+        }
+        // `@a&.foo 1`, written back from its two halves.
+        ExprNode::BoolOp { surface: crate::expr::BoolOpSurface::SafeNav, left, right, .. } => {
+            renders_open_ended(right) && emit_safe_nav(left, right).is_some()
         }
         _ => false,
     }
@@ -2194,8 +2222,8 @@ fn binop_of(e: &Expr) -> Option<&str> {
         // && c)`, e.g. the `try`/`&.` desugar `moderation && moderation.
         // reason` inside a `<<` chain) re-parses wrong without parens.
         ExprNode::BoolOp { op, surface, .. } => Some(match (op, surface) {
-            (crate::expr::BoolOpKind::And, crate::expr::BoolOpSurface::Symbol) => "&&",
-            (crate::expr::BoolOpKind::Or, crate::expr::BoolOpSurface::Symbol) => "||",
+            (crate::expr::BoolOpKind::And, crate::expr::BoolOpSurface::Symbol | crate::expr::BoolOpSurface::SafeNav) => "&&",
+            (crate::expr::BoolOpKind::Or, crate::expr::BoolOpSurface::Symbol | crate::expr::BoolOpSurface::SafeNav) => "||",
             (crate::expr::BoolOpKind::And, crate::expr::BoolOpSurface::Word) => "and",
             (crate::expr::BoolOpKind::Or, crate::expr::BoolOpSurface::Word) => "or",
         }),

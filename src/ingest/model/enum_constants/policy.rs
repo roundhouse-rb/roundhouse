@@ -277,23 +277,28 @@ impl EnumConstants {
                         let mut all_ok = true;
                         for part in parts {
                             match part {
-                                ListRecipePart::Literals(lits) => out.extend(lits.iter().cloned()),
+                                ListRecipePart::Literals(lits) => {
+                                    if super::super::join_list(&mut out, lits.clone()).is_none() {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
                                 ListRecipePart::ListPath(path) => {
-                                    if let Some((_, m, t)) = self.owner_constant(path, &item.owners)
-                                        && let Some(lits) = t.lists.get(&m)
-                                    {
-                                        out.extend(lits.iter().cloned());
-                                    } else {
+                                    let joined = self
+                                        .owner_constant(path, &item.owners)
+                                        .and_then(|(_, m, t)| t.lists.get(&m))
+                                        .and_then(|lits| super::super::join_list(&mut out, lits.clone()));
+                                    if joined.is_none() {
                                         all_ok = false;
                                         break;
                                     }
                                 }
                                 ListRecipePart::HashKeysPath(path) => {
-                                    if let Some((_, m, t)) = self.owner_constant(path, &item.owners)
-                                        && let Some(keys) = t.hash_keys.get(&m)
-                                    {
-                                        out.extend(keys.iter().cloned());
-                                    } else {
+                                    let joined = self
+                                        .owner_constant(path, &item.owners)
+                                        .and_then(|(_, m, t)| t.hash_keys.get(&m))
+                                        .and_then(|keys| super::super::join_list(&mut out, keys.clone()));
+                                    if joined.is_none() {
                                         all_ok = false;
                                         break;
                                     }

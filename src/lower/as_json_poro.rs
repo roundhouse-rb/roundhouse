@@ -1177,6 +1177,10 @@ pub(super) fn encoding_for(ty: &Ty) -> Result<PairEncoding, ShapeError> {
     }
     match ty {
         Ty::Array { elem } if matches!(**elem, Ty::Str) => Ok(PairEncoding::StringArray),
+        // Not `encode_string_array`, which takes no nil: a NOT NULL column's reader answers one before it is assigned.
+        Ty::Array { elem } if matches!(&**elem, Ty::Union { variants } if variants.iter().all(|v| matches!(v, Ty::Str | Ty::Nil))) => {
+            Ok(PairEncoding::Scalar(ty.clone()))
+        }
         _ => Err("a key's value type has no JSON encoding here"),
     }
 }

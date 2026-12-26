@@ -2001,6 +2001,18 @@ module ActiveRecord
       self
     end
 
+    # Rails' `toggle` / `toggle!`: the second saves with no validation.
+    def toggle(attribute)
+      name = self.class._resolve_attribute_alias(attribute.to_s).to_sym
+      self[name] = !self[name]
+      self
+    end
+
+    def toggle!(attribute)
+      toggle(attribute)
+      update_attribute(attribute, self[attribute])
+    end
+
     def decrement!(attribute, by = 1, touch: nil)
       increment!(attribute, -by, touch: touch)
     end
@@ -2523,6 +2535,30 @@ module ActiveRecord
     # `Model.sum(:col)` on an integer column (the lowering picks it).
     def self.sum_integer(expr)
       all.sum_integer(expr)
+    end
+
+    def self.average(expr)
+      all.average(expr)
+    end
+
+    def self.second
+      all.second
+    end
+
+    def self.third
+      all.third
+    end
+
+    def self.fourth
+      all.fourth
+    end
+
+    def self.fifth
+      all.fifth
+    end
+
+    def self.take_n(n)
+      all.take_n(n)
     end
 
     def self.sum_decimal(expr)

@@ -880,7 +880,9 @@ fn untyped_subexpressions_baseline() {
     // records it holds are unseeded here; relation.rbs types them for the RBS-paired gate.
     // Measured 1834 with `sum_decimal` and `_decimal_value` (+8, active_record/): only a sum over a decimal column calls them, so
     // the column's name and the total are unseeded here; the RBS types them for the RBS-paired gate.
-    const CEILING: usize = 1834;
+    // Measured 1857 with `average`, `rewhere` and `take_n` (active_record/relation.rb) and `toggle` (active_record/connection.rb):
+    // no blog code calls them, so their parameters are unseeded here; the rbs files type them for the RBS-paired gate.
+    const CEILING: usize = 1857;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

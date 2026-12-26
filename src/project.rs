@@ -1598,6 +1598,98 @@ fn report_datetime_local_reads(app: &App, target: BuildTarget) {
     }
 }
 
+/// Whether `target` runs the Ruby runtime's own files, which the strict targets' transpiled ones are a part of.
+fn runs_ruby_family_runtime(target: BuildTarget) -> bool {
+    matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Futamura | BuildTarget::Roda)
+}
+
+fn walk_exprs(e: &crate::expr::Expr, f: &mut dyn FnMut(&crate::expr::Expr)) {
+    f(e);
+    e.node.for_each_child(&mut |c| walk_exprs(c, f));
+}
+
+/// `pluralize(count, word)` of a word known only when it runs: Rails' rules are in `inflector_ext.rb`, which no strict
+/// target loads, and the runtime those carry adds an `s` to any word.
+fn report_counted_words(app: &App, target: BuildTarget) {
+    use crate::expr::{ExprNode, Literal};
+    use crate::ty::Ty;
+    if runs_ruby_family_runtime(target) {
+        return;
+    }
+    let helpers = || app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).flat_map(|lc| &lc.methods);
+    if helpers().any(|m| m.name.as_str() == "pluralize") {
+        return;
+    }
+    let mut report = |e: &crate::expr::Expr, unreachable: bool| {
+        let ExprNode::Send { recv: None, method, args, .. } = &*e.node else { return };
+        if method.as_str() != "pluralize" || !crate::lower::view::pluralize_call_args_valid(args) {
+            return;
+        }
+        let plural = args.get(2).and_then(crate::lower::view::extract_pluralize_plural_arg);
+        let given = plural.is_some_and(|p| {
+            matches!(p.ty.as_ref(), Some(Ty::Str)) || matches!(&*p.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. })
+        });
+        let takes_an_s = match &*args[1].node {
+            ExprNode::Lit { value: Literal::Str { value } } => plural.is_none() || crate::naming::pluralize(value) == format!("{value}s"),
+            _ => false,
+        };
+        let one = match &*args[0].node {
+            ExprNode::Lit { value: Literal::Int { value } } => *value == 1,
+            ExprNode::Lit { value: Literal::Str { value } } => value == "1" || value.strip_prefix("1.").is_some_and(|zeros| !zeros.is_empty() && zeros.bytes().all(|b| b == b'0')),
+            _ => false,
+        };
+        if given || takes_an_s || one {
+            return;
+        }
+        let mut d = crate::diagnostic::Diagnostic::unsupported(
+            e.span,
+            Some(crate::ident::Symbol::from(target.as_str())),
+            "pluralize",
+            "a word known only when it runs, whose plural is Rails' inflection rules', which this target's runtime does not carry; give the plural as the third argument",
+        );
+        if unreachable {
+            d.severity = crate::diagnostic::Severity::Warning;
+        }
+        emit::diagnostics::push(d);
+    };
+    for v in &app.views {
+        let unreachable = app.unreachable_views.contains(&v.name);
+        walk_exprs(&v.body, &mut |e| report(e, unreachable));
+    }
+    for m in helpers() {
+        walk_exprs(&m.body, &mut |e| report(e, false));
+    }
+}
+
+/// A form field given to the app's compiled `field_error_proc`, which has been run on the ruby family and Spinel only.
+fn report_own_field_error_proc(app: &App, target: BuildTarget) {
+    use crate::expr::ExprNode;
+    let catalog = app.i18n.or_rails_default();
+    let Some(file) = catalog.field_error_proc.as_deref().filter(|_| catalog.field_error_proc_compiled) else { return };
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Futamura) {
+        return;
+    }
+    for v in &app.views {
+        walk_exprs(&v.body, &mut |e| {
+            let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node else { return };
+            let on_a_model = matches!(recv.ty.as_ref(), Some(crate::ty::Ty::Class { args, .. }) if !args.is_empty());
+            if !on_a_model || !(crate::lower::view::wraps_field_errors(method.as_str()) || method.as_str() == "collection_check_boxes") {
+                return;
+            }
+            let mut d = crate::diagnostic::Diagnostic::unsupported(
+                e.span,
+                Some(crate::ident::Symbol::from(target.as_str())),
+                "field_with_errors",
+                format!("`{method}` renders through the `field_error_proc` {file} sets, which is modeled on the ruby family and Spinel only"),
+            );
+            if app.unreachable_views.contains(&v.name) {
+                d.severity = crate::diagnostic::Severity::Warning;
+            }
+            emit::diagnostics::push(d);
+        });
+    }
+}
+
 /// `db/seeds.rb`'s own helpers (`def auction(…)` at the top of the
 /// script), lifted into the `Seeds` module beside `Seeds.run`
 /// (`ingest::seed_helpers`). Measured on the ruby family and Spinel;
@@ -4830,6 +4922,8 @@ fn target_files_inner(
     report_unrun_after_initialize(app, target);
     reject_model_name_collisions(app, target)?;
     report_datetime_local_reads(app, target);
+    report_counted_words(app, target);
+    report_own_field_error_proc(app, target);
     report_roda_form_fields(app, target);
     report_tzinfo_reads(app, target);
     report_seed_helpers(app, target);
@@ -7036,7 +7130,7 @@ fn ruby_family_runtime_files(
     apply_app_requires(&mut files, app, RequireTarget::RubyFamily);
     apply_puma_boot_hooks(&mut files, app, RequireTarget::RubyFamily)?;
     apply_rails_version(&mut files, app);
-    apply_app_inflections(&mut files);
+    apply_cruby_app_inflections(&mut files);
     apply_database_paths(&mut files, app);
     // Overlay boot replaces the spinel boot wholesale (see comment above
     // on apply_module_mixins), wiping the Date-package inject from
@@ -8400,6 +8494,66 @@ fn apply_i18n_locales(files: &mut [(String, String)], app: &App) {
         let Some(rel_end) = content[start..].find(TAIL) else { continue };
         let end = start + rel_end + TAIL.len();
         content.replace_range(start..end, &generated);
+    }
+}
+
+/// `runtime/inflector_ext.rb`'s generated block: the app's own `inflect.…` rules for a word known only when it runs, in
+/// the order Rails tries them. A word the source spells out was inflected by the same rules (`naming::pluralize`).
+fn apply_app_inflections(files: &mut [(String, String)]) {
+    const HEAD: &str = "  # >>> generated: app-inflections\n";
+    const TAIL: &str = "  # <<< generated: app-inflections\n";
+    let own = crate::naming::app_inflections();
+    if own.irregular.is_empty() && own.uncountable.is_empty() && own.plural.is_empty() && own.singular.is_empty() {
+        return;
+    }
+    let lit = crate::emit::ruby::expr::ruby_str_literal;
+    let mut lines: Vec<String> = own
+        .uncountable
+        .iter()
+        .map(|word| format!("return s if pluralize_ends_word?(d, {})", lit(&word.to_lowercase())))
+        .collect();
+    let countable: Vec<String> = crate::naming::default_uncountables()
+        .iter()
+        .filter(|word| crate::naming::app_made_countable(word))
+        .map(|word| format!(" && !pluralize_ends_word?(d, {})", lit(word)))
+        .collect();
+    lines.push(format!("return s if pluralize_uncountable?(d){}", countable.concat()));
+    for (one, many) in own.irregular.iter().rev() {
+        let mut letters = many.chars();
+        let (Some(from), Some(to)) = (one.chars().next(), letters.next()) else { continue };
+        let rest = lit(letters.as_str());
+        let same_initial = from.to_uppercase().eq(to.to_uppercase());
+        // The plural first: Rails registers it after the singular, and tries the last rule first.
+        for form in [many, one] {
+            let length = form.chars().count();
+            let ends = format!("d.end_with?({})", lit(&form.to_lowercase()));
+            lines.push(if same_initial {
+                format!("return pluralize_cased(s, {length}, {rest}) if {ends}")
+            } else {
+                let initial: String = form.chars().take(1).flat_map(char::to_uppercase).collect();
+                let (upper, lower): (String, String) = (to.to_uppercase().collect(), to.to_lowercase().collect());
+                format!(
+                    "return pluralize_tail(s, {length}) + (s[s.length - {length}, 1].to_s == {} ? {} : {}) + {rest} if {ends}",
+                    lit(&initial), lit(&upper), lit(&lower)
+                )
+            });
+        }
+    }
+    for (rule, replacement) in own.plural.iter().rev() {
+        lines.push(format!("return s.sub({}, {}) if s.include?({})", lit(rule), lit(replacement), lit(rule)));
+    }
+    // Not left to the method this returns to, which has them uncountable.
+    for word in crate::naming::default_uncountables().iter().filter(|word| crate::naming::app_made_countable(word)) {
+        if let Some(added) = crate::naming::pluralize(word).strip_prefix(word) {
+            lines.push(format!("return s + {} if pluralize_ends_word?(d, {})", lit(added), lit(word)));
+        }
+    }
+    let body: String = lines.iter().map(|line| format!("    {line}\n")).collect();
+    let generated = format!("{HEAD}  def self.pluralize_by_app(s, d)\n{body}    nil\n  end\n{TAIL}");
+    for (_, content) in files.iter_mut().filter(|(path, _)| path.ends_with("runtime/inflector_ext.rb")) {
+        let Some(start) = content.find(HEAD) else { continue };
+        let Some(length) = content[start..].find(TAIL) else { continue };
+        content.replace_range(start..start + length + TAIL.len(), &generated);
     }
 }
 
@@ -10147,7 +10301,7 @@ fn apply_rails_version(files: &mut [(String, String)], app: &App) {
 /// Emit the app's `config/initializers/inflections.rb` declarations into
 /// `boot.rb` so runtime `ActiveSupport::Inflector.singularize`/`pluralize`
 /// honor app uncountables, irregulars, acronyms, and string rules.
-fn apply_app_inflections(files: &mut [(String, String)]) {
+fn apply_cruby_app_inflections(files: &mut [(String, String)]) {
     const MARK: &str = "# App inflections from config/initializers/inflections.rb";
     let inf = crate::naming::app_inflections();
     if inf.uncountable.is_empty()
@@ -10162,7 +10316,7 @@ fn apply_app_inflections(files: &mut [(String, String)]) {
     if boot.contains(MARK) {
         return;
     }
-    let mut block = format!("{MARK} (see project.rs::apply_app_inflections).\n");
+    let mut block = format!("{MARK} (see project.rs::apply_cruby_app_inflections).\n");
     block.push_str("if defined?(ActiveSupport::Inflector) && ActiveSupport::Inflector.respond_to?(:inflections)\n");
     block.push_str("  ActiveSupport::Inflector.inflections(:en) do |inflect|\n");
     for word in &inf.uncountable {
@@ -14505,6 +14659,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_content_helper_attributes(&mut files, app);
     apply_content_helper_tags(&mut files, app);
     apply_i18n_locales(&mut files, app);
+    apply_app_inflections(&mut files);
     if !app.i18n_table.is_empty() || !app.i18n_runtime_sites.is_empty() || !app.i18n.is_empty() {
         files.push(("config/i18n_translations".to_string(), i18n_table_text(app, true)));
     }

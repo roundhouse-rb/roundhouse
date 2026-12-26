@@ -1,0 +1,15 @@
+Gate::BadRequest: own
+Gate::BadRequest: inherited
+ErrorsOf::Late: late
+ErrorsOf::Late: mixed in
+Depot::Closed: shut
+NameError: uninitialized constant Shop::BadRequest
+NameError: uninitialized constant Shop::BadRequest
+NameError: uninitialized constant Shop::Missing
+"went on"
+NameError: uninitialized constant Shop::BadRequest
+NameError: uninitialized constant Shop::BadRequest
+[]
+rescued NameError
+NameError: uninitialized constant CountJob::Closed
+NameError: uninitialized constant CountJob::Closed

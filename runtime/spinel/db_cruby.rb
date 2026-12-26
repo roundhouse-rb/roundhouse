@@ -1030,18 +1030,24 @@ module Db
 
   def self.checkin_raw_handle(h, lease_pool)
     return nil if h.nil? || lease_pool == :borrowed_lease
-    return nil if h.closed?
     same_pool = !lease_pool.nil? && !@pool.nil? && @pool.equal?(lease_pool)
-    if same_pool && !h.transaction_active?
+    return nil unless same_pool
+    healthy = begin
+      !h.closed? && !h.transaction_active?
+    rescue StandardError
+      false
+    end
+    if healthy
       @mutex.synchronize do
         if !h.closed? && !@pool.nil? && @pool.equal?(lease_pool)
           @pool.checkin(h)
           @cv.signal
+          return nil
         end
       end
-    elsif same_pool
-      quarantine_connection(h)
+      return nil if @pool.nil? || !@pool.equal?(lease_pool)
     end
+    quarantine_connection(h)
     nil
   end
 

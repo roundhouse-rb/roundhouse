@@ -4015,7 +4015,7 @@ fn rewrite_library_partial_render(
 /// (rest param, too many keywords, non-tail optional positionals,
 /// `?`/`!` name) is skipped with a `lower_residue` diagnostic and a
 /// mid-chain call raises NoMethodError.
-pub(crate) fn emit_relation_scope_delegates(app: &App) -> Option<EmittedFile> {
+pub(crate) fn emit_relation_scope_delegates(app: &App, cruby: bool) -> Option<EmittedFile> {
     // Names Relation itself defines never delegate — a scope named
     // like a builtin would already dispatch to the builtin under
     // Rails' merge semantics, and the reopen must not clobber the
@@ -4185,7 +4185,52 @@ pub(crate) fn emit_relation_scope_delegates(app: &App) -> Option<EmittedFile> {
             }
         }
     }
+    // Models that declare a public class method with the same name as a
+    // scope declared on ANOTHER model (e.g. `PortalImplementation` has
+    // 0-arg `scope :outdated` while `Component` has `def self.outdated(portal = nil)`).
+    // On CRuby, emitting a fixed-arity scope delegate would intercept
+    // `Component.where(...).outdated(portal)` before `Relation#method_missing`
+    // can forward under `scoping`.
+    let mut class_method_names: crate::det::HashSet<String> = crate::det::HashSet::default();
+    if cruby {
+        for model in &app.models {
+            for item in &model.body {
+                if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+                    && method.receiver == crate::dialect::MethodReceiver::Class
+                    && method.visibility == crate::dialect::MethodVisibility::Public
+                {
+                    let mname = method.name.as_str().to_string();
+                    if by_name.get(&mname).is_some_and(|decls| !decls.iter().any(|(m, _)| *m == &model.name)) {
+                        class_method_names.insert(mname);
+                    }
+                }
+            }
+        }
+    }
     for (name, decls) in &by_name {
+        if cruby && class_method_names.contains(name) {
+            writeln!(body, "    def {name}(*__rh_args, **__rh_kwargs, &__rh_block)").unwrap();
+            writeln!(
+                body,
+                "      if __rh_kwargs.empty? && __rh_block.nil? && klass.respond_to?(:\"__scope_{name}__#{{__rh_args.length}}\")"
+            )
+            .unwrap();
+            writeln!(
+                body,
+                "        return klass.public_send(:\"__scope_{name}__#{{__rh_args.length}}\", self, *__rh_args)"
+            )
+            .unwrap();
+            writeln!(body, "      end").unwrap();
+            writeln!(body, "      scoping do").unwrap();
+            writeln!(body, "        if __rh_kwargs.empty?").unwrap();
+            writeln!(body, "          klass.public_send(:{name}, *__rh_args, &__rh_block)").unwrap();
+            writeln!(body, "        else").unwrap();
+            writeln!(body, "          klass.public_send(:{name}, *__rh_args, **__rh_kwargs, &__rh_block)").unwrap();
+            writeln!(body, "        end").unwrap();
+            writeln!(body, "      end").unwrap();
+            writeln!(body, "    end").unwrap();
+            continue;
+        }
         match render_scope_delegate(name, decls) {
             Ok(text) => body.push_str(&text),
             Err(reason) => {

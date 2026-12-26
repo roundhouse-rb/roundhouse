@@ -111,6 +111,14 @@ enum Item {
         quant: Quant,
         lazy: bool,
     },
+    /// A backtrack-free repeated group (`*` or `+`, never nested) whose
+    /// first item is non-nullable and disjoint from its own trailing
+    /// variable items (e.g. `(?:\.\d+)*`).
+    Group {
+        items: Vec<Item>,
+        quant: Quant,
+        lazy: bool,
+    },
 }
 
 impl Item {
@@ -118,12 +126,13 @@ impl Item {
         match self {
             Item::Literal { quant, .. } => *quant,
             Item::Class { quant, .. } => *quant,
+            Item::Group { quant, .. } => *quant,
         }
     }
 
     fn lazy(&self) -> bool {
         match self {
-            Item::Literal { lazy, .. } | Item::Class { lazy, .. } => *lazy,
+            Item::Literal { lazy, .. } | Item::Class { lazy, .. } | Item::Group { lazy, .. } => *lazy,
         }
     }
 }
@@ -154,6 +163,31 @@ fn reach_of(item: &Item) -> Reach {
                 Reach::Finite(chars.iter().copied().collect())
             }
         }
+        Item::Group { items, .. } => reach_of(&items[0]),
+    }
+}
+
+/// Items inside `item` that can be greedily extending when `item` finishes
+/// (a single item's own reach, or for a `Group`, both its first item's reach
+/// for starting another iteration and any trailing variable items inside it).
+fn check_var_against_next(item: &Item, next: &Item) -> bool {
+    let next_reach = reach_of(next);
+    match item {
+        Item::Group { items, .. } => {
+            if !disjoint(&reach_of(&items[0]), &next_reach) {
+                return false;
+            }
+            for inner in items.iter().rev() {
+                if inner.quant().variable() && !disjoint(&reach_of(inner), &next_reach) {
+                    return false;
+                }
+                if !nullable(inner) {
+                    break;
+                }
+            }
+            true
+        }
+        _ => disjoint(&reach_of(item), &next_reach),
     }
 }
 
@@ -188,7 +222,7 @@ fn check_safe_adjacency(items: &[Item]) -> Option<()> {
             continue;
         }
         for next in &items[idx + 1..] {
-            if !disjoint(&reach_of(item), &reach_of(next)) {
+            if !check_var_against_next(item, next) {
                 return None;
             }
             if !nullable(next) {
@@ -342,6 +376,11 @@ fn with_quant(item: &Item, quant: Quant, lazy: bool) -> Item {
             quant,
             lazy,
         },
+        Item::Group { items, .. } => Item::Group {
+            items: items.clone(),
+            quant,
+            lazy,
+        },
     }
 }
 
@@ -415,9 +454,44 @@ fn apply_rep(ast: Ast, rep: Rep, lazy: bool) -> Option<Ast> {
     }
 }
 
+fn repeatable_group(ast: &Ast) -> Option<Vec<Item>> {
+    let seqs = expand(ast)?;
+    if seqs.len() != 1 {
+        return None;
+    }
+    let seq = seqs.into_iter().next()?;
+    if seq.len() < 2 {
+        return None;
+    }
+    // No nested groups (keeps router.rb acyclic across all targets) and no
+    // internal lazy quantifiers; first item must be non-nullable so every
+    // iteration strictly advances and `reach_of(group)` is `reach_of(seq[0])`.
+    if nullable(&seq[0])
+        || seq.iter().any(|it| matches!(it, Item::Group { .. }) || it.lazy())
+    {
+        return None;
+    }
+    check_safe_adjacency(&seq)?;
+    // Trailing variable items inside the group must not steal the start of
+    // the next iteration (`(?:\.\d+)*`: `\d+` is disjoint from `.`).
+    let first_reach = reach_of(&seq[0]);
+    for inner in seq.iter().rev() {
+        if inner.quant().variable() && !disjoint(&reach_of(inner), &first_reach) {
+            return None;
+        }
+        if !nullable(inner) {
+            break;
+        }
+    }
+    Some(seq)
+}
+
 fn unbounded(ast: Ast, quant: Quant, lazy: bool) -> Option<Ast> {
-    let item = repeatable_atom(&ast)?;
-    Some(Ast::Leaf(with_quant(&item, quant, lazy)))
+    if let Some(item) = repeatable_atom(&ast) {
+        return Some(Ast::Leaf(with_quant(&item, quant, lazy)));
+    }
+    let items = repeatable_group(&ast)?;
+    Some(Ast::Leaf(Item::Group { items, quant, lazy }))
 }
 
 /// Merge adjacent exact literals so `SEE` is one item, not three.
@@ -710,6 +784,10 @@ fn encode_item(item: &Item) -> String {
                 set
             )
         }
+        Item::Group { items, quant, .. } => {
+            let sub = encode(items);
+            format!("G{}00{}.{}", quant.code(), sub.chars().count(), sub)
+        }
     }
 }
 
@@ -753,6 +831,7 @@ fn admits(item: &Item, c: char) -> bool {
         Item::Literal { text, .. } => text.contains(c),
         Item::Class { any: true, .. } => true,
         Item::Class { chars, negated, .. } => chars.contains(&c) != *negated,
+        Item::Group { items, .. } => items.iter().any(|it| admits(it, c)),
     }
 }
 

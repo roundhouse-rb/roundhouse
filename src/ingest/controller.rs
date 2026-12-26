@@ -3312,6 +3312,16 @@ pub(crate) fn lambda_filter_target_with_consts(
 /// not, so none of them are affected) — the narrow, DOCUMENTED gap
 /// between the two paths: a macro-expanded around whose continuation is
 /// called as `block.()` is accepted here, where the same spelling
+/// True when `expr` is a block-form `around_action do ... end` macro call
+/// that stayed as `ControllerBodyItem::Unknown`.
+pub(crate) fn is_around_block_filter(expr: &Expr) -> bool {
+    matches!(
+        &*expr.node,
+        ExprNode::Send { recv: None, method, block: Some(_), .. }
+            if method.as_str() == "around_action"
+    )
+}
+
 /// written directly in a controller would be refused.
 pub(super) fn around_block_filter(
     expr: &Expr,
@@ -3322,7 +3332,7 @@ pub(super) fn around_block_filter(
     around_block_filter_with_consts(expr, raw_text, owner_ident, seq, None, &ScopeConsts::default())
 }
 
-fn around_block_filter_with_consts(
+pub(crate) fn around_block_filter_with_consts(
     expr: &Expr,
     raw_text: Option<&str>,
     owner_ident: &str,

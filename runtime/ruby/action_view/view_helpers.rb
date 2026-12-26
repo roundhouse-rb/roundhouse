@@ -448,6 +448,9 @@ module ActionView
           fmt = part[7, part.length - 7].to_s
         elsif part == "format"
           fmt = ""
+        elsif part.start_with?("script_name=") || part == "script_name" ||
+              part.start_with?("original_script_name=") || part == "original_script_name"
+          # Reserved routing option (ActionDispatch::Routing::RouteSet::RESERVED_OPTIONS); never a query parameter.
         elsif part.start_with?("anchor=")
           anchor = part[7, part.length - 7].to_s
         elsif part == "anchor"

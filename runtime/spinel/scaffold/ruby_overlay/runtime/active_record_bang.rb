@@ -17,6 +17,53 @@ module ActiveRecord
   class Base
     EMPTY_SCHEMA_SYMBOLS = [].freeze
     EMPTY_SCHEMA_HASH = {}.freeze
+    DIRTY_UNSET = Object.new.freeze
+
+    def attribute_changed?(name, from: DIRTY_UNSET, to: DIRTY_UNSET)
+      changes = changes_to_save
+      key = name.to_s
+      return false unless changes.key?(key)
+      return true if from.equal?(DIRTY_UNSET) && to.equal?(DIRTY_UNSET)
+      pair = changes[key]
+      return false unless pair.is_a?(Array)
+      return false if !from.equal?(DIRTY_UNSET) && pair[0] != from
+      return false if !to.equal?(DIRTY_UNSET) && pair[1] != to
+      true
+    end
+
+    def will_save_change_to_attribute?(name, from: DIRTY_UNSET, to: DIRTY_UNSET)
+      attribute_changed?(name, from: from, to: to)
+    end
+
+    def saved_change_to_attribute?(name, from: DIRTY_UNSET, to: DIRTY_UNSET)
+      changes = saved_changes
+      key = name.to_s
+      return false unless changes.key?(key)
+      return true if from.equal?(DIRTY_UNSET) && to.equal?(DIRTY_UNSET)
+      pair = changes[key]
+      return false unless pair.is_a?(Array)
+      return false if !from.equal?(DIRTY_UNSET) && pair[0] != from
+      return false if !to.equal?(DIRTY_UNSET) && pair[1] != to
+      true
+    end
+
+    def self.with_connection
+      yield connection
+    end
+
+    def self._rh_normalize_condition(value)
+      if value.nil?
+        nil
+      elsif value.is_a?(Array)
+        value.map { |element| element.nil? ? nil : yield(element) }
+      elsif value.is_a?(Range)
+        b = value.begin.nil? ? nil : yield(value.begin)
+        e = value.end.nil? ? nil : yield(value.end)
+        Range.new(b, e, value.exclude_end?)
+      else
+        yield(value)
+      end
+    end
 
     def self.schema_coded_columns
       EMPTY_SCHEMA_SYMBOLS
@@ -1830,7 +1877,30 @@ module ActiveRecord
         "Validation failed"
       elsif record.respond_to?(:errors)
         errs = record.errors.respond_to?(:full_messages) ? record.errors.full_messages : record.errors
-        "Validation failed: #{Array(errs).join(", ")}"
+        joined = Array(errs).join(", ")
+        if defined?(::I18n) && ::I18n.respond_to?(:translate_runtime)
+          loc = ::I18n.locale.to_s
+          leaves = ::I18n.respond_to?(:runtime_leaves) ? ::I18n.runtime_leaves : {}
+          key = nil
+          if leaves.key?("#{loc}.activerecord.errors.messages.record_invalid")
+            key = "activerecord.errors.messages.record_invalid"
+          elsif leaves.key?("#{loc}.errors.messages.record_invalid")
+            key = "errors.messages.record_invalid"
+          elsif ::I18n.respond_to?(:exists?)
+            if ::I18n.exists?("activerecord.errors.messages.record_invalid", loc)
+              key = "activerecord.errors.messages.record_invalid"
+            elsif ::I18n.exists?("errors.messages.record_invalid", loc)
+              key = "errors.messages.record_invalid"
+            end
+          end
+          if key
+            ::I18n.translate_runtime(key, { errors: joined }, "", false, false)
+          else
+            "Validation failed: #{joined}"
+          end
+        else
+          "Validation failed: #{joined}"
+        end
       else
         "Validation failed"
       end

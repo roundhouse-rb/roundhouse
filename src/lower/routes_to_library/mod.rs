@@ -49,8 +49,15 @@ pub fn lower_routes_to_dispatch_functions(app: &App) -> Vec<LibraryFunction> {
 /// request constraints once its path matches: each route carries the index of its constraints in
 /// `RouteTable.guard_allows`, which the dispatcher calls before taking it.
 pub fn lower_routes_to_guarded_dispatch_functions(app: &App) -> Vec<LibraryFunction> {
+    lower_routes_to_guarded_dispatch_functions_for(app, false)
+}
+
+pub fn lower_routes_to_guarded_dispatch_functions_for(
+    app: &App,
+    include_rack_endpoints: bool,
+) -> Vec<LibraryFunction> {
     let mut chains: Vec<Vec<usize>> = Vec::new();
-    let routes = crate::lower::routes::flatten_routes_asking_guards(app)
+    let routes = crate::lower::routes::flatten_routes_asking_guards_with(app, include_rack_endpoints)
         .into_iter()
         .map(|(route, guards)| {
             if guards.is_empty() {
@@ -2124,6 +2131,8 @@ fn is_non_query_option(key: &str) -> bool {
     // a key named "params".
     key == "format"
         || key == "params"
+        || key == "script_name"
+        || key == "original_script_name"
         || crate::lower::route_url_options::HOST_ONLY_OPTIONS.contains(&key)
 }
 
@@ -3075,12 +3084,28 @@ fn append_cruby_extra_query(
         ),
         Ty::Str,
     );
+    let apply_script_call = with_ty(
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    span,
+                    ExprNode::Const { path: vec![Symbol::from("RouteHelpers")] },
+                )),
+                method: Symbol::from("_apply_script_name"),
+                args: vec![path_var.clone()],
+                block: None,
+                parenthesized: true,
+            },
+        ),
+        Ty::Str,
+    );
     let choose = with_ty(
         Expr::new(
             span,
             ExprNode::If {
                 cond: skip_cond,
-                then_branch: path_var,
+                then_branch: apply_script_call,
                 else_branch: append_call,
             },
         ),

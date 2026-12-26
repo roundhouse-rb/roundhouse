@@ -1993,10 +1993,79 @@ module ActiveRecord
       # The model's own table qualifies its hash conditions; that names no association.
       # `references(:assoc)` joins the association's unaliased table (so `ORDER BY columns.position` resolves);
       # a hash condition `where(assoc: { ... })` keeps the `"assoc".` marker for the aliased join.
-      named = @wheres.join(" ").gsub("#{quoted_table}.", "")
+      named = strip_select_subqueries(@wheres.join(" ")).gsub("#{quoted_table}.", "")
       @references.each { |name| named = named + " \"__ref_" + name + "\"." }
       copy_string_list(@model._eager_load_joins(@includes, named, @joins.join(" "))).each do |join|
         out << join unless out.include?(join)
+      end
+      out
+    end
+
+    # Remove parenthesized `(SELECT ...)` subqueries before scanning WHERE SQL
+    # for `"table".` eager-load references so `IN (SELECT "components"."id" ...)`
+    # does not trigger a spurious outer `LEFT OUTER JOIN "components"`.
+    def strip_select_subqueries(sql)
+      out = +""
+      i = 0
+      n = sql.length
+      in_quote = false
+      while i < n
+        ch = sql[i].to_s
+        if in_quote
+          out << ch
+          if ch == "'"
+            if i + 1 < n && sql[i + 1].to_s == "'"
+              out << "'"
+              i = i + 2
+              next
+            end
+            in_quote = false
+          end
+          i = i + 1
+          next
+        end
+        if ch == "'"
+          in_quote = true
+          out << ch
+          i = i + 1
+          next
+        end
+        if ch == "("
+          j = i + 1
+          while j < n && (sql[j].to_s == " " || sql[j].to_s == "\t" || sql[j].to_s == "\n")
+            j = j + 1
+          end
+          head = sql[j, 7].to_s.upcase
+          if head == "SELECT " || head == "SELECT\n" || head == "SELECT\t"
+            depth = 1
+            k = j
+            sub_quote = false
+            while k < n && depth > 0
+              sc = sql[k].to_s
+              if sub_quote
+                if sc == "'"
+                  if k + 1 < n && sql[k + 1].to_s == "'"
+                    k = k + 2
+                    next
+                  end
+                  sub_quote = false
+                end
+              elsif sc == "'"
+                sub_quote = true
+              elsif sc == "("
+                depth = depth + 1
+              elsif sc == ")"
+                depth = depth - 1
+              end
+              k = k + 1
+            end
+            out << "()"
+            i = k
+            next
+          end
+        end
+        out << ch
+        i = i + 1
       end
       out
     end

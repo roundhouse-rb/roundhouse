@@ -4808,6 +4808,7 @@ fn ingest_explicit_route(
     let mut path: Option<String> = None;
     let mut to: Option<String> = None;
     let mut to_is_unsupported: Option<&'static str> = None;
+    let mut rack_endpoint_source: Option<String> = None;
     let mut redirect_target: Option<(String, u16, bool)> = None;
     let mut as_name: Option<Symbol> = None;
     let mut action_kwarg: Option<String> = None;
@@ -4878,7 +4879,12 @@ fn ingest_explicit_route(
                             // redirect the kwarg form takes below.
                             match redirect_literal(value) {
                                 Some(r) => redirect_target = Some(r),
-                                None => to_is_unsupported = Some(unmodeled_endpoint_kind(value)),
+                                None => {
+                                    to_is_unsupported = Some(unmodeled_endpoint_kind(value));
+                                    if value.as_lambda_node().is_some() {
+                                        rack_endpoint_source = std::str::from_utf8(value.location().as_slice()).ok().map(str::to_string);
+                                    }
+                                }
                             }
                         }
                         continue;
@@ -4899,6 +4905,9 @@ fn ingest_explicit_route(
                             // form that rebuilds the host): its helper is
                             // kept, its dispatch refused below.
                             to_is_unsupported = Some(unmodeled_endpoint_kind(value));
+                            if value.as_lambda_node().is_some() {
+                                rack_endpoint_source = std::str::from_utf8(value.location().as_slice()).ok().map(str::to_string);
+                            }
                         }
                     }
                     // `:as` accepts either a symbol (`as: :user`) or a
@@ -5079,6 +5088,9 @@ fn ingest_explicit_route(
         }
         let Some(path) = path else { return Ok(None) };
         refuse_unmodeled_endpoint(call, file, cx, &method, &path, kind);
+        if let Some(src) = rack_endpoint_source {
+            constraints.insert(Symbol::from(crate::dialect::RACK_ENDPOINT_SOURCE), src);
+        }
         return Ok(Some(RouteSpec::Explicit { defaults: request_defaults,
             method,
             path,
@@ -5208,6 +5220,7 @@ fn ingest_root_route(
     let mut target: Option<String> = None;
     let mut redirect_target: Option<(String, u16, bool)> = None;
     let mut unmodeled: Option<&'static str> = None;
+    let mut rack_endpoint_source: Option<String> = None;
     let mut action_kwarg: Option<String> = None;
     let mut controller_kwarg: Option<String> = None;
     let mut as_name: Option<Symbol> = None;
@@ -5231,6 +5244,9 @@ fn ingest_root_route(
                                 redirect_target = Some(r);
                             } else {
                                 unmodeled = Some(unmodeled_endpoint_kind(&assoc.value()));
+                                if assoc.value().as_lambda_node().is_some() {
+                                    rack_endpoint_source = std::str::from_utf8(assoc.value().location().as_slice()).ok().map(str::to_string);
+                                }
                             }
                         }
                         // `root action: "index", via: "get"` inside a
@@ -5318,6 +5334,9 @@ fn ingest_root_route(
         // Rails still names it `root`, so the helper is kept (see
         // [`UNMODELED_ENDPOINT_CONTROLLER`]).
         refuse_unmodeled_endpoint(call, file, cx, &HttpMethod::Get, "/", kind);
+        if let Some(src) = rack_endpoint_source {
+            constraints.insert(Symbol::from(crate::dialect::RACK_ENDPOINT_SOURCE), src);
+        }
         return Ok(Some(RouteSpec::Explicit { defaults: IndexMap::new(),
             method: HttpMethod::Get,
             path: "/".to_string(),

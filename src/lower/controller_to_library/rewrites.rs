@@ -1444,6 +1444,7 @@ pub(super) fn rewrite_render_to_views(
             if module_override.is_none() && !has_own_module {
                 return None;
             }
+            let has_module_override = module_override.is_some();
             let render_module: String =
                 module_override.unwrap_or_else(|| module_name_owned.clone());
             // View-driven arg list: an action view's params are exactly the
@@ -1556,24 +1557,24 @@ pub(super) fn rewrite_render_to_views(
             // either: the honest answer is the raise, not a call that
             // resolves nowhere.
             let mut subclass_hook: Option<Symbol> = None;
+            let explicit_fmt: Option<String> = if let (Some(f), true) = (feed_fmt, feed_qualified) {
+                Some(f.to_string())
+            } else if is_turbo_stream {
+                Some("turbo_stream".to_string())
+            } else if is_svg {
+                Some("svg".to_string())
+            } else if css_qualified {
+                Some("css".to_string())
+            } else if is_js {
+                Some("js".to_string())
+            } else if is_md {
+                Some("md".to_string())
+            } else if is_json {
+                Some("json".to_string())
+            } else {
+                None
+            };
             if contract.is_none() {
-                let explicit_fmt: Option<String> = if let (Some(f), true) = (feed_fmt, feed_qualified) {
-                    Some(f.to_string())
-                } else if is_turbo_stream {
-                    Some("turbo_stream".to_string())
-                } else if is_svg {
-                    Some("svg".to_string())
-                } else if css_qualified {
-                    Some("css".to_string())
-                } else if is_js {
-                    Some("js".to_string())
-                } else if is_md {
-                    Some("md".to_string())
-                } else if is_json {
-                    Some("json".to_string())
-                } else {
-                    None
-                };
                 let mut stems: Vec<(String, bool)> = vec![(contract_stem.clone(), false)];
                 if !is_json && !is_turbo_stream && !is_svg && !is_css && !is_md {
                     stems.push((format!("{}_json", view_method.as_str()), true));
@@ -1594,6 +1595,21 @@ pub(super) fn rewrite_render_to_views(
                         }
                     }
                 }
+            } else if !has_module_override
+                && !inheritor_modules.is_empty()
+                && inheritor_modules
+                    .iter()
+                    .any(|m| view_ivars.contains_key(&(m.clone(), contract_stem.clone())))
+            {
+                // A concrete parent AND one or more subclasses both ship this
+                // template (e.g. `ComponentPublicationsController` and
+                // `PublicationsController < ComponentPublicationsController`
+                // both having `new.html.erb`, reached via an inherited
+                // `render :new` in a shared concern). Dispatch through
+                // `self.__template_<stem>` so the parent renders its own view
+                // and subclasses override it with theirs.
+                record_subclass_hook_target(&contract_stem, view_method.as_str(), explicit_fmt);
+                subclass_hook = Some(subclass_template_hook_name(&contract_stem));
             }
             if contract.is_none() {
                 return Some(Expr::new(

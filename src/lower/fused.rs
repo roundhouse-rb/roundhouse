@@ -126,7 +126,9 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_res
         walk_postorder(body, &mut |e| {
             super::time_current::rewrite_node(e, &formats, zoned_time);
             super::global_id_locate::rewrite_node(e, &mut gid_models, &mut gid_signed);
-            super::assoc_pluck::rewrite_node(e, &materialized);
+            if !dynamic_respond_to {
+                super::assoc_pluck::rewrite_node(e, &materialized);
+            }
             super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
         });
     });
@@ -134,9 +136,12 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_res
         walk_postorder(body, &mut |e| {
             super::time_current::rewrite_node(e, &formats, zoned_time);
             super::webmock::rewrite_node(e);
-            // Same Array wall as hook bodies: campfire's destroy test
-            // plucks `room.memberships` for the enqueued job's args.
-            super::assoc_pluck::rewrite_node(e, &materialized);
+            // Same Array wall as hook bodies on strict/Spinel targets; on CRuby/JRuby
+            // `has_many` returns a CollectionProxy whose `#pluck` runs fresh SQL
+            // without populating or reading a stale association cache.
+            if !dynamic_respond_to {
+                super::assoc_pluck::rewrite_node(e, &materialized);
+            }
             super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
         });
     });

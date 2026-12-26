@@ -352,8 +352,110 @@ fn lowered_model_lcs_with_param_binds(
         let keeps_defaults = crate::lower::model_to_library::hydration_keeps_defaults(app);
         let keeps_defaults_hard = crate::lower::model_to_library::hydration_keeps_defaults_hard(app);
         record_reads::apply(&mut lcs, &app.library_classes, &keeps_defaults, &keeps_defaults_hard);
+        widen_cruby_dirty_predicates(&mut lcs);
     }
     (lcs, params_specs)
+}
+
+/// On CRuby, widen synthesized 0-arg dirty predicates (`will_save_change_to_<col>?`,
+/// `<col>_changed?`, `saved_change_to_<col>?`, `<col>_previously_changed?`) so
+/// Rails' optional `from:` and `to:` keyword filters work (`will_save_change_to_level?(to: "template")`).
+fn widen_cruby_dirty_predicates(lcs: &mut [LibraryClass]) {
+    use crate::dialect::{MethodReceiver, Param};
+    use crate::expr::{Expr, ExprNode, Literal};
+    use crate::ident::Symbol;
+    use crate::span::Span;
+
+    let unset_const = || {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Const {
+                path: vec![
+                    Symbol::from("ActiveRecord"),
+                    Symbol::from("Base"),
+                    Symbol::from("DIRTY_UNSET"),
+                ],
+            },
+        )
+    };
+    let kw_param = |name: &str| Param {
+        name: Symbol::from(name),
+        default: Some(unset_const()),
+        keyword: true,
+        rest: false,
+        forwarding: false,
+        from_keyword: false,
+        from_kwrest: false,
+    };
+    let kw_entry = |name: &str| {
+        (
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } }),
+            Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(name) }),
+        )
+    };
+
+    for lc in lcs {
+        for m in &mut lc.methods {
+            if m.receiver != MethodReceiver::Instance || !m.params.is_empty() {
+                continue;
+            }
+            let target_helper: Option<(&str, String)> = match &*m.body.node {
+                ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                    if matches!(&*r.node, ExprNode::SelfRef)
+                        && method.as_str() == "attribute_changed?"
+                        && args.len() == 1 =>
+                {
+                    if let ExprNode::Lit { value: Literal::Str { value } } = &*args[0].node {
+                        Some(("attribute_changed?", value.clone()))
+                    } else {
+                        None
+                    }
+                }
+                ExprNode::Send { recv: Some(operand), method: bang, args: bang_args, block: None, .. }
+                    if bang.as_str() == "!" && bang_args.is_empty() =>
+                {
+                    if let ExprNode::Send { recv: Some(entry), method, args, block: None, .. } = &*operand.node
+                        && method.as_str() == "nil?"
+                        && args.is_empty()
+                        && let ExprNode::Send { recv: Some(sc), method: idx, args: idx_args, block: None, .. } = &*entry.node
+                        && idx.as_str() == "[]"
+                        && idx_args.len() == 1
+                        && let ExprNode::Lit { value: Literal::Str { value } } = &*idx_args[0].node
+                        && let ExprNode::Send { recv: Some(sr), method: sc_m, args: sc_args, block: None, .. } = &*sc.node
+                        && matches!(&*sr.node, ExprNode::SelfRef)
+                        && sc_m.as_str() == "saved_changes"
+                        && sc_args.is_empty()
+                    {
+                        Some(("saved_change_to_attribute?", value.clone()))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some((helper, col_name)) = target_helper else { continue };
+            m.params = vec![kw_param("from"), kw_param("to")];
+            m.body = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(Expr::new(Span::synthetic(), ExprNode::SelfRef)),
+                    method: Symbol::from(helper),
+                    args: vec![
+                        Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: col_name } }),
+                        Expr::new(
+                            Span::synthetic(),
+                            ExprNode::Hash {
+                                entries: vec![kw_entry("from"), kw_entry("to")],
+                                kwargs: true,
+                            },
+                        ),
+                    ],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+        }
+    }
 }
 
 /// The existing ordered Ruby IR producers, shared with accessor admission.
@@ -565,12 +667,36 @@ pub fn emit_lowered_migrations_pair(app: &App) -> Vec<EmittedFile> {
 /// `main.rb`. The body itself (the data) flows through the
 /// universal walker.
 pub fn emit_lowered_routes(app: &App) -> EmittedFile {
-    let funcs = crate::lower::routes_to_library::lower_routes_to_guarded_dispatch_functions(app);
+    emit_lowered_routes_for(app, false)
+}
+
+pub fn emit_lowered_routes_for(app: &App, cruby: bool) -> EmittedFile {
+    let funcs = crate::lower::routes_to_library::lower_routes_to_guarded_dispatch_functions_for(app, cruby);
     let mut emitted = library::emit_module_file(
         &funcs,
         app,
         PathBuf::from("config/routes.rb"),
     );
+
+    if cruby {
+        let mut rack_sources: Vec<String> = Vec::new();
+        for (r, _) in crate::lower::routes::flatten_routes_asking_guards_with(app, true) {
+            if let Some(src) = r.rack_endpoint_source {
+                if !rack_sources.contains(&src) {
+                    rack_sources.push(src);
+                }
+            }
+        }
+        if !rack_sources.is_empty() {
+            use std::fmt::Write;
+            let mut block = String::from("\nmodule RouteTable\n  def self.rack_endpoint(action, env)\n    case action\n");
+            for (i, src) in rack_sources.iter().enumerate() {
+                writeln!(block, "    when :rack_{i} then ({src}).call(env)").unwrap();
+            }
+            block.push_str("    else [404, { \"Content-Type\" => \"text/plain\" }, [\"\"]]\n    end\n  end\nend\n");
+            emitted.content.push_str(&block);
+        }
+    }
 
     // Prepend require_relative headers for application_controller and
     // each unique controller used by the route table — Spinel runtime
@@ -1572,8 +1698,8 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // routes.rb gets a require-relative header prepended (see
     // emit_lowered_routes); emit the .rb via that path, then derive
     // the .rbs sidecar from the same funcs without the header.
-    let route_funcs = crate::lower::routes_to_library::lower_routes_to_guarded_dispatch_functions(app);
-    files.push(emit_lowered_routes(app));
+    let route_funcs = crate::lower::routes_to_library::lower_routes_to_guarded_dispatch_functions_for(app, cruby);
+    files.push(emit_lowered_routes_for(app, cruby));
     files.extend(rbs_only_from_funcs(
         &route_funcs,
         PathBuf::from("config/routes.rb"),
@@ -1626,7 +1752,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
         }),
     }
     files.extend(emit_lowered_models_with_param_binds(app, param_binds, cruby));
-    if let Some(f) = library::emit_relation_scope_delegates(app) {
+    if let Some(f) = library::emit_relation_scope_delegates(app, cruby) {
         files.push(f);
     }
     files.extend(emit_lowered_controllers_with_param_binds(app, param_binds, cruby));
@@ -1666,25 +1792,69 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             if let Some(rb) = pair.iter_mut().find(|f| f.path == PathBuf::from("app/route_helpers.rb")) {
                 rb.content.push_str(
                     "\nmodule RouteHelpers\n\
+                     \x20\x20def self._apply_script_name(path, explicit = :__rh_unset)\n\
+                     \x20\x20\x20\x20sn = if explicit == :__rh_unset\n\
+                     \x20\x20\x20\x20\x20\x20thr_sn = Thread.current[:__rh_explicit_script_name]\n\
+                     \x20\x20\x20\x20\x20\x20if !thr_sn.nil?\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20thr_sn.to_s\n\
+                     \x20\x20\x20\x20\x20\x20else\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20req = defined?(ActionController::Current) ? ActionController::Current.request : nil\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20req ? req.script_name.to_s : \"\"\n\
+                     \x20\x20\x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20else\n\
+                     \x20\x20\x20\x20\x20\x20explicit.to_s\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20sn = sn.chomp(\"/\")\n\
+                     \x20\x20\x20\x20return path if sn.empty?\n\
+                     \x20\x20\x20\x20return sn if path == \"/\"\n\
+                     \x20\x20\x20\x20return \"#{sn}#{path}\" if path.start_with?(\"/\")\n\
+                     \x20\x20\x20\x20path\n\
+                     \x20\x20end\n\n\
+                     \x20\x20def self._capture_opts(params = {})\n\
+                     \x20\x20\x20\x20params\n\
+                     \x20\x20end\n\n\
+                     \x20\x20def self._with_query_suffix(opts)\n\
+                     \x20\x20\x20\x20opts_h = opts.is_a?(Hash) ? opts : {}\n\
+                     \x20\x20\x20\x20has_sn = opts_h.key?(:script_name) || opts_h.key?(\"script_name\")\n\
+                     \x20\x20\x20\x20if has_sn\n\
+                     \x20\x20\x20\x20\x20\x20prev = Thread.current[:__rh_explicit_script_name]\n\
+                     \x20\x20\x20\x20\x20\x20raw_sn = opts_h.key?(:script_name) ? opts_h[:script_name] : opts_h[\"script_name\"]\n\
+                     \x20\x20\x20\x20\x20\x20Thread.current[:__rh_explicit_script_name] = raw_sn.nil? ? \"\" : raw_sn.to_s\n\
+                     \x20\x20\x20\x20\x20\x20begin\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20path = yield\n\
+                     \x20\x20\x20\x20\x20\x20ensure\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20Thread.current[:__rh_explicit_script_name] = prev\n\
+                     \x20\x20\x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20else\n\
+                     \x20\x20\x20\x20\x20\x20path = yield\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20path + RouteHelpers.query_suffix(opts_h)\n\
+                     \x20\x20end\n\n\
                      \x20\x20def self._append_extra_query(path, extra, handle_anchor)\n\
-                     \x20\x20\x20\x20return path if extra.nil?\n\
+                     \x20\x20\x20\x20return _apply_script_name(path) if extra.nil?\n\
                      \x20\x20\x20\x20raise ArgumentError, \"wrong number of arguments\" unless extra.is_a?(Hash)\n\
-                     \x20\x20\x20\x20return path if extra.empty?\n\
+                     \x20\x20\x20\x20return _apply_script_name(path) if extra.empty?\n\
                      \x20\x20\x20\x20anchor_val = nil\n\
+                     \x20\x20\x20\x20explicit_script_name = :__rh_unset\n\
                      \x20\x20\x20\x20filtered = {}\n\
                      \x20\x20\x20\x20extra.each do |k, v|\n\
-                     \x20\x20\x20\x20\x20\x20next if v.nil?\n\
                      \x20\x20\x20\x20\x20\x20ks = k.to_s\n\
+                     \x20\x20\x20\x20\x20\x20if ks == \"script_name\"\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20explicit_script_name = v.nil? ? \"\" : v.to_s\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20next\n\
+                     \x20\x20\x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20\x20\x20next if ks == \"original_script_name\"\n\
+                     \x20\x20\x20\x20\x20\x20next if v.nil?\n\
                      \x20\x20\x20\x20\x20\x20if handle_anchor && ks == \"anchor\"\n\
                      \x20\x20\x20\x20\x20\x20\x20\x20anchor_val = v\n\
                      \x20\x20\x20\x20\x20\x20\x20\x20next\n\
                      \x20\x20\x20\x20\x20\x20end\n\
-                     \x20\x20\x20\x20\x20\x20next if ks == \"only_path\" || ks == \"host\" || ks == \"protocol\" || ks == \"port\" || ks == \"subdomain\" || ks == \"domain\" || ks == \"trailing_slash\" || ks == \"script_name\"\n\
+                     \x20\x20\x20\x20\x20\x20next if ks == \"only_path\" || ks == \"host\" || ks == \"protocol\" || ks == \"port\" || ks == \"subdomain\" || ks == \"domain\" || ks == \"trailing_slash\"\n\
                      \x20\x20\x20\x20\x20\x20next if (v.is_a?(Array) || v.is_a?(Hash)) && v.empty?\n\
                      \x20\x20\x20\x20\x20\x20filtered[k] = v\n\
                      \x20\x20\x20\x20end\n\
                      \x20\x20\x20\x20base, existing_fragment = path.split(\"#\", 2)\n\
-                     \x20\x20\x20\x20out = base\n\
+                     \x20\x20\x20\x20out = _apply_script_name(base, explicit_script_name)\n\
                      \x20\x20\x20\x20unless filtered.empty?\n\
                      \x20\x20\x20\x20\x20\x20q = ActionView::ViewHelpers.to_query(filtered)\n\
                      \x20\x20\x20\x20\x20\x20out = out + (out.include?(\"?\") ? \"&\" : \"?\") + q unless q.empty?\n\
@@ -1704,7 +1874,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                      \x20\x20\x20\x20define_singleton_method(url_name) do |*args, **kwargs|\n\
                      \x20\x20\x20\x20\x20\x20defaults = (defined?(::Rails) && ::Rails.respond_to?(:application) && ::Rails.application.respond_to?(:default_url_options) ? ::Rails.application.default_url_options : nil) || {}\n\
                      \x20\x20\x20\x20\x20\x20merged = defaults.empty? ? kwargs : defaults.merge(kwargs)\n\
-                     \x20\x20\x20\x20\x20\x20path_kwargs = merged.reject { |k, _| %i[host protocol port only_path subdomain domain trailing_slash script_name].include?(k) }\n\
+                     \x20\x20\x20\x20\x20\x20path_kwargs = merged.reject { |k, _| %i[host protocol port only_path subdomain domain trailing_slash].include?(k) }\n\
                      \x20\x20\x20\x20\x20\x20path = public_send(name, *args, **path_kwargs)\n\
                      \x20\x20\x20\x20\x20\x20return path if merged[:only_path]\n\
                      \x20\x20\x20\x20\x20\x20url_opts = merged.select { |k, _| %i[host protocol port].include?(k) }\n\
@@ -1713,13 +1883,13 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                      \x20\x20end\n\n\
                      \x20\x20def self.included(base)\n\
                      \x20\x20\x20\x20singleton_methods(false).each do |name|\n\
-                     \x20\x20\x20\x20\x20\x20next if name == :included || name == :extended || name == :routes || name == :_append_extra_query || base.method_defined?(name)\n\
+                     \x20\x20\x20\x20\x20\x20next if name == :included || name == :extended || name == :routes || name == :_append_extra_query || name == :_apply_script_name || name == :_capture_opts || name == :_with_query_suffix || base.method_defined?(name)\n\
                      \x20\x20\x20\x20\x20\x20base.define_method(name) { |*args, **kwargs, &block| RouteHelpers.public_send(name, *args, **kwargs, &block) }\n\
                      \x20\x20\x20\x20end\n\
                      \x20\x20end\n\n\
                      \x20\x20def self.extended(base)\n\
                      \x20\x20\x20\x20singleton_methods(false).each do |name|\n\
-                     \x20\x20\x20\x20\x20\x20next if name == :included || name == :extended || name == :routes || name == :_append_extra_query || base.respond_to?(name)\n\
+                     \x20\x20\x20\x20\x20\x20next if name == :included || name == :extended || name == :routes || name == :_append_extra_query || name == :_apply_script_name || name == :_capture_opts || name == :_with_query_suffix || base.respond_to?(name)\n\
                      \x20\x20\x20\x20\x20\x20base.define_singleton_method(name) { |*args, **kwargs, &block| RouteHelpers.public_send(name, *args, **kwargs, &block) }\n\
                      \x20\x20\x20\x20end\n\
                      \x20\x20end\n\

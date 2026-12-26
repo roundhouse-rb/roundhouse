@@ -1147,6 +1147,31 @@ module ActiveRecord
       rel.send(:rh_shared_find_each, order: order, &block)
     end
 
+    # Rails' `Relation#in_order_of(column, values, filter: true)` — returns a
+    # Relation (not an Array via Enumerable#in_order_of) so chaining
+    # `.delete_all`, `.where`, `.count`, `.pluck` works as in Rails 8.1.
+    def in_order_of(column, values, filter: true)
+      vals = values.to_a
+      return none if filter && vals.empty?
+      rel = filter ? where(column => vals) : spawn
+      return rel if vals.empty?
+      adapter = ActiveRecord.adapter
+      col_s = column.to_s
+      q_col = if col_s.include?(".")
+        col_s.split(".").map { |p| adapter.quote_column_name(p) }.join(".")
+      else
+        "#{adapter.quote_column_name(@table)}.#{adapter.quote_column_name(col_s)}"
+      end
+      cases = vals.each_with_index.map do |v, idx|
+        if v.nil?
+          "WHEN #{q_col} IS NULL THEN #{idx}"
+        else
+          "WHEN #{q_col} = #{adapter.escape_value(v)} THEN #{idx}"
+        end
+      end.join(" ")
+      rel.order(Arel.sql("CASE #{cases} ELSE #{vals.length} END"))
+    end
+
     # Dynamic association joins (`joins(:card)`, `joins(card: :column)`,
     # `left_outer_joins([:column, { card: :board }])`) when the receiver's
     # model was not statically visible to `lower::scope_chain` (for example,

@@ -127,6 +127,10 @@ pub struct FlatRoute {
     pub mount_root: bool,
     /// The request constraints of every enclosing `RouteSpec::Guarded`, outermost first; the route matches only when all hold.
     pub guards: Vec<crate::expr::Expr>,
+    /// Raw Ruby source of an inline Rack lambda endpoint (`to: ->(env) { ... }`),
+    /// populated when the route is a lambda endpoint so CRuby/JRuby can execute
+    /// it while strict targets keep treating the route as refused.
+    pub rack_endpoint_source: Option<String>,
 }
 
 /// The `defaults` key that carries `scope format: true` through a
@@ -506,12 +510,35 @@ pub fn flatten_routes(app: &App) -> Vec<FlatRoute> {
 /// `flatten_routes` for a router that asks request constraints (the Ruby family): a route refused only
 /// for constraints `route_guards` can write stays, with the `guard_<n>` indices of each, outermost first.
 pub fn flatten_routes_asking_guards(app: &App) -> Vec<(FlatRoute, Vec<usize>)> {
+    flatten_routes_asking_guards_with(app, false)
+}
+
+/// Like [`flatten_routes_asking_guards`], optionally retaining inline Rack
+/// lambda endpoints (on CRuby/JRuby) so they dispatch in declaration order
+/// through `RouteTable.rack_endpoint`.
+pub fn flatten_routes_asking_guards_with(
+    app: &App,
+    include_rack_endpoints: bool,
+) -> Vec<(FlatRoute, Vec<usize>)> {
+    let mut rack_sources: Vec<String> = Vec::new();
     flatten_route_entries(&app.routes.entries)
         .into_iter()
-        .filter_map(|r| {
+        .filter_map(|mut r| {
             let refused_for_guards = r.refused.as_ref().is_some_and(|(param, _)| param == GUARD_REFUSAL);
-            if r.refused.is_some() && !refused_for_guards {
+            let refused_for_rack_lambda = include_rack_endpoints
+                && r.refused.as_ref().is_some_and(|(param, _)| param == ENDPOINT_REFUSAL)
+                && r.rack_endpoint_source.is_some();
+            if r.refused.is_some() && !refused_for_guards && !refused_for_rack_lambda {
                 return None;
+            }
+            if refused_for_rack_lambda {
+                let src = r.rack_endpoint_source.clone().unwrap();
+                let idx = rack_sources.iter().position(|s| s == &src).unwrap_or_else(|| {
+                    rack_sources.push(src);
+                    rack_sources.len() - 1
+                });
+                r.controller = ClassId(Symbol::from("__rh_rack_endpoint"));
+                r.action = Symbol::from(format!("rack_{idx}"));
             }
             let indices: Option<Vec<usize>> =
                 r.guards.iter().map(|g| crate::lower::route_guards::guard_index(&app.routes.entries, g)).collect();
@@ -1017,6 +1044,9 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     format_disabled: format_disabled_for(constraints_map, &param_defaults),
                     mount_root: false,
                     guards: ctx.guards.clone(),
+                    rack_endpoint_source: constraints_map
+                        .get(&Symbol::from(crate::dialect::RACK_ENDPOINT_SOURCE))
+                        .cloned(),
                 });
             }
         }
@@ -1093,6 +1123,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     format_required: false,
                     format_disabled: format_disabled_for(constraints, &ctx.param_defaults),
                     guards: ctx.guards.clone(),
+                    rack_endpoint_source: None,
                 });
             }
         }
@@ -1353,6 +1384,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                             format_disabled: format_disabled_for(resource_constraints, &ctx.param_defaults),
                             mount_root: false,
                             guards: ctx.guards.clone(),
+                            rack_endpoint_source: None,
                         });
                     }
                 }

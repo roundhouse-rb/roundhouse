@@ -2250,6 +2250,12 @@ fn inclusion_call(
         )));
     }
     let expr = super::super::expr::ingest_expr(node, file).ok()?;
+    // Cross-class constant collection (`in: PortalImplementation::PORTALS`) that
+    // static class-constant folding could not inline yet: evaluate `.include?`
+    // against the constant at validation time.
+    if matches!(&*expr.node, ExprNode::Const { path } if path.len() >= 2) {
+        return Some(InclusionSpec::Call(expr));
+    }
     let lambda = match &*expr.node {
         ExprNode::Lambda { .. } => expr.clone(),
         // `lambda { |r| … }` / `proc { … }` / `Proc.new { … }`.

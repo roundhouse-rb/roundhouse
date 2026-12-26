@@ -67,6 +67,7 @@ pub fn apply_inquiry_lowering(app: &mut App) {
     let facts = Facts {
         inquirers: inquirer_methods(app),
         app_string_methods: app_string_methods(app),
+        app_predicate_methods: app_predicate_methods(app),
         reach: Reach::collect(app),
     };
     super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, &facts, owner));
@@ -93,6 +94,7 @@ fn inquirer_methods(app: &App) -> crate::det::HashSet<Symbol> {
 struct Facts {
     inquirers: crate::det::HashSet<Symbol>,
     app_string_methods: crate::det::HashSet<Symbol>,
+    app_predicate_methods: crate::det::HashSet<Symbol>,
     reach: Reach,
 }
 
@@ -197,6 +199,39 @@ impl Reach {
     }
 }
 
+/// Predicate instance methods (`def foo?`) defined on any app model,
+/// library class, or controller. Without a proven `.inquiry` receiver,
+/// an expression whose type widened to `Ty::Str` must not speculatively
+/// fold `<recv>.foo?` to `<recv> == "foo"` when an app class defines a
+/// real `foo?` predicate.
+fn app_predicate_methods(app: &App) -> crate::det::HashSet<Symbol> {
+    let mut out = crate::det::HashSet::default();
+    for model in &app.models {
+        for m in model.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+            if m.name.as_str().ends_with('?') {
+                out.insert(m.name.clone());
+            }
+        }
+    }
+    for lc in &app.library_classes {
+        for m in lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+            if m.name.as_str().ends_with('?') {
+                out.insert(m.name.clone());
+            }
+        }
+    }
+    for c in &app.controllers {
+        for item in &c.body {
+            if let crate::dialect::ControllerBodyItem::Action { action, .. } = item {
+                if action.name.as_str().ends_with('?') {
+                    out.insert(action.name.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The methods the app defines by reopening `String`, its included
 /// modules' among them.
 pub(crate) fn app_string_methods(app: &App) -> crate::det::HashSet<Symbol> {
@@ -290,6 +325,7 @@ fn rewrite(expr: &mut Expr, facts: &Facts, owner: Option<&crate::ident::ClassId>
         // and the receiver is not a dynamic subscript (`h[:key]`, whose value
         // type can collapse to `Str` from heterogeneous hash entries).
         if matches!(&*recv.node, ExprNode::Send { method: idx, .. } if idx.as_str() == "[]")
+            || facts.app_predicate_methods.contains(method)
             || matches!(
                 method.as_str(),
                 "positive?"

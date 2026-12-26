@@ -28,6 +28,10 @@ module ActionController
 end
 
 module Rails
+  def self.application
+    @application ||= Application.new
+  end
+
   class Application
     MAIN_LOAD_MUTEX = Mutex.new
 
@@ -115,6 +119,19 @@ module Rails
           end
         end
       end
+      if respond_to?(:shard_resolver) && (resolver = shard_resolver) &&
+         defined?(ActionDispatch::Request) && defined?(ActiveRecord::Base) &&
+         ActiveRecord::Base.respond_to?(:connected_to)
+        shard_req = ActionDispatch::Request.new(env.to_h, {})
+        shard = resolver.call(shard_req)
+        if shard
+          return ActiveRecord::Base.connected_to(shard: shard) { _rh_call_inner(env) }
+        end
+      end
+      _rh_call_inner(env)
+    end
+
+    def _rh_call_inner(env)
       verb = env["REQUEST_METHOD"].to_s
       if (verb == "GET" || verb == "HEAD") && defined?(ActionController::PublicFiles)
         file = ActionController::PublicFiles.lookup(env["PATH_INFO"].to_s)
@@ -400,7 +417,7 @@ module Rails
     # as in Rails.
     module UrlHelpers
       module Dispatch
-        URL_KEYS = %i[host protocol port only_path script_name].freeze
+        URL_KEYS = %i[host protocol port only_path].freeze
 
         def method_missing(name, *args, **kwargs, &block)
           text = name.to_s
@@ -413,7 +430,7 @@ module Rails
           host = kwargs[:host]
           raise ArgumentError, "Missing host to link to! Please provide the :host parameter, set default_url_options[:host], or set :only_path to true" if host.nil?
           port = kwargs[:port] ? ":#{kwargs[:port]}" : ""
-          "#{kwargs[:protocol] || "http"}://#{host}#{port}#{kwargs[:script_name]}#{path}"
+          "#{kwargs[:protocol] || "http"}://#{host}#{port}#{path}"
         end
 
         def respond_to_missing?(name, include_private = false)

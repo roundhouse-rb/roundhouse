@@ -2043,7 +2043,7 @@ module ActionDispatch
         end
         request_path = request_path.partition("?")[0].partition("#")[0]
         request_path = "/" + request_path unless request_path.start_with?("/")
-        table = ([RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table).reject { |route| route.controller == :roundhouse_redirects }
+        table = ([RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table).reject { |route| route.controller == :roundhouse_redirects || route.controller == :__rh_rack_endpoint }
         # Rails asks a route's request constraints with a mock request (`Rack::MockRequest.env_for`).
         asked = ActionDispatch::Request.for({ "HTTP_HOST" => "example.org", "REQUEST_METHOD" => verb, "PATH_INFO" => request_path }, {})
         asked.format = ActionDispatch::MimeNegotiation.format_name(request_path.split("/").last.to_s.include?(".") ? request_path.split("/").last.to_s.split(".").last.to_s : "", "", "", "")
@@ -2133,7 +2133,7 @@ module ActionDispatch
         best = nil
         best_score = -1
         routes.each do |route|
-          next if route.controller == :roundhouse_redirects
+          next if route.controller == :roundhouse_redirects || route.controller == :__rh_rack_endpoint
           controller = RouteTable::CONTROLLER_PATHS[route.controller] || route.controller.to_s
           next unless given["controller"] == controller && given["action"] == route.action.to_s
           required = 2
@@ -3058,6 +3058,24 @@ module RequestDispatch
         end
         raise "No route matches #{method} #{path}"
       end
+      if matched.controller == :__rh_rack_endpoint && RouteTable.respond_to?(:rack_endpoint)
+        rk_status, rk_headers, rk_body = RouteTable.rack_endpoint(matched.action, env)
+        rk_text = +""
+        rk_body.each { |chunk| rk_text << chunk.to_s } if rk_body.respond_to?(:each)
+        rk_body.close if rk_body.respond_to?(:close)
+        rk_hdrs = rk_headers || {}
+        @__response = ActionResponse.new(
+          status: rk_status.to_i,
+          body: rk_text,
+          location: rk_hdrs["Location"] || rk_hdrs["location"],
+          flash: ActionDispatch::Flash.new,
+          cookies: ActionController::CookieJar.new({}),
+          content_type: (rk_hdrs["Content-Type"] || rk_hdrs["content-type"] || "text/html").to_s,
+          headers: rk_hdrs,
+        )
+        @response = @__response
+        next [rk_status.to_i, rk_hdrs, [rk_text]]
+      end
       controller = case matched.controller
                    when :articles then ArticlesController.new
                    when :comments then CommentsController.new
@@ -3218,9 +3236,11 @@ module RequestDispatch
     controller.request_format = :json if path_format == "json"
     controller.request_format = :turbo_stream if path_format == "turbo_stream"
     controller.request_format = :rss if path_format == "rss"
+    controller.request_format = :atom if path_format == "atom"
     if path_format.empty?
       controller.request_format = :json if req_format == :json
       controller.request_format = :rss if req_format == :rss
+      controller.request_format = :atom if req_format == :atom
     end
     controller.request_format = :json if as == :json
     # The Accept header, read as both production dispatchers read it

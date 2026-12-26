@@ -2058,6 +2058,38 @@ pub(super) fn emit_send_base(
         // looser OR equal (left-associativity: `a - (b - c)` needs the
         // parens even at equal precedence).
         (Some(r), op) if is_binary_operator(op) && args_s.len() == 1 => {
+            if op == "+" && carries_body_statements() {
+                if let ExprNode::Send {
+                    recv: Some(qs_recv),
+                    method: qs_method,
+                    args: qs_args,
+                    block: None,
+                    ..
+                } = &*args[0].node
+                    && qs_method.as_str() == "query_suffix"
+                    && !qs_args.is_empty()
+                    && matches!(&*qs_recv.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "RouteHelpers"))
+                {
+                    let needs_capture = qs_args.len() > 1
+                        || qs_args.iter().any(|a| {
+                            a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0
+                                || matches!(
+                                    &*a.node,
+                                    ExprNode::ForwardArgs
+                                        | ExprNode::ForwardKeywords
+                                        | ExprNode::ForwardKeywordsWithPairs { .. }
+                                        | ExprNode::KeywordSplat { .. }
+                                )
+                        });
+                    let opts_expr = if needs_capture {
+                        let rendered: Vec<String> = qs_args.iter().map(emit_keyword_forward_arg).collect();
+                        format!("RouteHelpers._capture_opts({})", rendered.join(", "))
+                    } else {
+                        emit_expr(&qs_args[0])
+                    };
+                    return format!("RouteHelpers._with_query_suffix({opts_expr}) {{ {} }}", emit_expr(r));
+                }
+            }
             // Comparing a runtime callsite/backtrace path (`loc.path != __FILE__`)
             // against `__FILE__` asks whether the frame is the currently
             // executing file, not its pre-relocation source path.

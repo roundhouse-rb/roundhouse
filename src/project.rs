@@ -4491,11 +4491,15 @@ fn target_files_lent(
         return Err(message);
     }
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby) {
-        let (namespaces, includes) = if target == BuildTarget::Ruby {
+        let (mut namespaces, includes) = if target == BuildTarget::Ruby {
             (crate::gems::locked_external_gem_namespaces(app), crate::gems::statically_resolved_external_includes(app))
         } else {
             (crate::gems::native_extension_gem_namespaces(app), Default::default())
         };
+        // CRuby and JRuby ship the real `rack` gem (required by config.ru and
+        // test_support_cruby.rb), so `Rack::Builder`, `Rack::URLMap`, etc. emit
+        // verbatim on Ruby-family targets while remaining refused on Spinel.
+        namespaces.insert("Rack".to_string());
         return crate::emit::ruby::with_external_gem_namespaces(&namespaces, includes, || {
             crate::emit::ruby::expr::with_body_statements(|| target_files_inner(lent, fixture, target))
         });
@@ -6829,7 +6833,7 @@ fn ruby_family_runtime_files(
              require_relative \"module_delegate\"\n\
              require_relative \"open_telemetry_facade\"\n\
              {}{}",
-            gem_require_block(&[], &undemanded, &lock_gated_requires(app)),
+            gem_require_block(&[], &undemanded, &lock_gated_requires(app), app.gem_lock.as_ref()),
             WEB_PUSH_STUB_REOPEN
         ),
         RubyFlavor::JRuby => {
@@ -6854,7 +6858,7 @@ fn ruby_family_runtime_files(
                  require_relative \"open_telemetry_facade\"\n\
                  {}{}",
                 markly_require,
-                gem_require_block(&["markly"], &undemanded, &lock_gated_requires(app)),
+                gem_require_block(&["markly"], &undemanded, &lock_gated_requires(app), app.gem_lock.as_ref()),
                 WEB_PUSH_STUB_REOPEN
             )
         }
@@ -6873,6 +6877,8 @@ fn ruby_family_runtime_files(
         &mut files,
     )?;
     apply_database_config_options(&mut files, app);
+    apply_database_routes(&mut files, app);
+    apply_shard_resolver_and_config_ru(&mut files, app);
     apply_named_routes(&mut files, app);
     apply_seeds_boot_require(&mut files);
     // paper_trail hooks deeply into ActiveRecord internals; ship Roundhouse's
@@ -9100,6 +9106,39 @@ fn apply_database_pool_sizes(files: &mut [(String, String)], app: &App) {
         }
         generated.push_str(&format!("{indent}end\n{indent}{TAIL_MARK}"));
         content.replace_range(mark..end, &generated);
+    }
+}
+
+/// Wire `config.active_record.shard_resolver` (on `Rails::Application`) and
+/// source `config.ru` `Rack::URLMap` mounts into the CRuby/JRuby tree.
+fn apply_shard_resolver_and_config_ru(files: &mut [(String, String)], app: &App) {
+    if let Some(resolver_src) = &app.shard_resolver_source {
+        if let Some((_, app_rb)) = files.iter_mut().find(|(p, _)| p == "config/application.rb") {
+            app_rb.push_str(&format!(
+                "\nmodule Rails\n  class Application\n    def shard_resolver\n      @shard_resolver ||= ({resolver_src})\n    end\n  end\nend\n"
+            ));
+        }
+    }
+    if let Some(url_map_src) = &app.config_ru_url_map {
+        if let Some((_, config_ru)) = files.iter_mut().find(|(p, _)| p == "config.ru") {
+            let test_needle = "  run Rails.application\n";
+            if config_ru.contains(test_needle) {
+                *config_ru = config_ru.replacen(
+                    test_needle,
+                    &format!("  run ({url_map_src})\n"),
+                    1,
+                );
+            }
+            let prod_needle = "\nrun app\n";
+            if config_ru.contains(prod_needle) {
+                let prod_map = url_map_src.replace("Rails.application", "app");
+                *config_ru = config_ru.replacen(
+                    prod_needle,
+                    &format!("\nrun ({prod_map})\n"),
+                    1,
+                );
+            }
+        }
     }
 }
 
@@ -14303,9 +14342,11 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // and twelve language grammars here and pins all sixteen; without this
     // walk `make assets` had nothing to copy them from and the composer's
     // imports never resolved.
-    let vendor_js = fixture.join("vendor/javascript");
-    if vendor_js.exists() {
-        walk_dir_into(&vendor_js, "vendor/javascript/", &mut files)?;
+    // Vendored static/asset files (`vendor/javascript`, `vendor/icons`,
+    // `vendor/fonts`, …), skipping bundler caches (`vendor/bundle`, `vendor/cache`).
+    let vendor = fixture.join("vendor");
+    if vendor.exists() {
+        walk_dir_into_skipping(&vendor, "vendor/", &["bundle", "cache"], &mut files)?;
     }
     // The app's own stylesheets — the two Propshaft roots `app.stylesheets`
     // is ingested from, so the files and the names the layout links are
@@ -15254,7 +15295,12 @@ fn spinel_sql_functions_file(app: &App) -> Option<String> {
 /// `lock_gated` appends a project's extension requires
 /// ([`lock_gated_requires`]) after the compiler's own list, in extension
 /// order, skipping one the list already has.
-fn gem_require_block(replaced: &[&str], undemanded: &[&str], lock_gated: &[&crate::extensions::LockGatedRequire]) -> String {
+fn gem_require_block(
+    replaced: &[&str],
+    undemanded: &[&str],
+    lock_gated: &[&crate::extensions::LockGatedRequire],
+    lock: Option<&crate::gems::Lockfile>,
+) -> String {
     let mut requires: Vec<&str> =
         GEM_REQUIRES.iter().copied().filter(|g| !replaced.contains(g) && !undemanded.contains(g)).collect();
     for row in lock_gated {
@@ -15263,8 +15309,27 @@ fn gem_require_block(replaced: &[&str], undemanded: &[&str], lock_gated: &[&crat
             requires.push(&row.require);
         }
     }
+    let mut out = String::new();
+    // Activate locked versions of major-breaking gems (such as commonmarker 2.x vs 3.x)
+    // before `require` so standalone `ruby` runs (without `bundle exec`) load the same
+    // version the app locked in Gemfile.lock when installed locally.
+    if let Some(lock) = lock {
+        for (req_name, gem_name) in [
+            ("commonmarker", "commonmarker"),
+            ("zip", "rubyzip"),
+            ("surfguard", "surfguard"),
+        ] {
+            if requires.contains(&req_name)
+                && let Some(ver) = lock.version_of(gem_name)
+            {
+                out.push_str(&format!(
+                    "begin\n  gem {gem_name:?}, \"= {ver}\"\nrescue Gem::LoadError\n  nil\nend\n"
+                ));
+            }
+        }
+    }
     let names: Vec<String> = requires.iter().map(|g| format!("{g:?}")).collect();
-    let mut out = format!("[{}].each do |gem_name|\n", names.join(", "));
+    out.push_str(&format!("[{}].each do |gem_name|\n", names.join(", ")));
     out.push_str(
         "  begin\n    require gem_name\n  rescue LoadError => error\n    \
          $stderr.puts \"roundhouse: require #{gem_name.inspect} failed: #{error.message}\" unless error.path == gem_name\n    \
@@ -15447,7 +15512,7 @@ fn apply_runtime_gem_wiring(
     let mut pinned_from_lock = false;
     if let Some((_, gemfile)) = files.iter_mut().find(|(path, _)| path == "Gemfile") {
         for gem in &needed {
-            let pin = matches!(*gem, "rubyzip" | "surfguard");
+            let pin = matches!(*gem, "rubyzip" | "surfguard" | "commonmarker");
             let declaration = runtime_gem_declaration(app.gem_lock.as_ref(), gem, pin)?;
             if app.gem_lock.as_ref().is_some_and(|lock| lock.is_from_git(gem)) {
                 ensure_runtime_gem_declaration(gemfile, gem, &declaration);

@@ -82,6 +82,29 @@ pub(crate) struct Configurations {
     pub case_sensitive_like: bool,
 }
 
+fn has_merge_key(value: &serde_yaml_ng::Value) -> bool {
+    match value {
+        serde_yaml_ng::Value::Mapping(m) => {
+            m.contains_key("<<") || m.values().any(has_merge_key)
+        }
+        serde_yaml_ng::Value::Sequence(items) => items.iter().any(has_merge_key),
+        _ => false,
+    }
+}
+
+/// Apply YAML merge keys (`<<:`) to a fixed point so transitive merges
+/// (e.g. `test.circles` merging `*circles` which itself merges `*default`)
+/// inherit keys from all ancestor anchors.
+fn apply_merges_deep(doc: &mut serde_yaml_ng::Value) -> Result<(), serde_yaml_ng::Error> {
+    for _ in 0..16 {
+        doc.apply_merge()?;
+        if !has_merge_key(doc) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// `config/database.yml`'s configurations, resolved at build time; empty
 /// when the file is absent. `file` locates refusals in it.
 pub(crate) fn database_configurations(text: &str, file: FileId) -> Configurations {
@@ -109,7 +132,7 @@ pub(crate) fn database_configurations(text: &str, file: FileId) -> Configuration
             return out;
         }
     };
-    if let Err(error) = doc.apply_merge() {
+    if let Err(error) = apply_merges_deep(&mut doc) {
         refuse(&mut out, at(0, 0), format!("config/database.yml has a merge key that does not apply: {error}"));
         return out;
     }
@@ -384,7 +407,7 @@ pub(crate) fn named_schema<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> NamedSchema 
     // Rails' YAML merges a root `<<` where it is written, so it can replace `test` whole; checked
     // with `shared` once the test primary names a file.
     let root_merge = matches!(&doc, Value::Mapping(m) if m.contains_key("<<"));
-    if let Err(error) = doc.apply_merge() {
+    if let Err(error) = apply_merges_deep(&mut doc) {
         return unresolved(&text, &error.to_string());
     }
     // A key computed by ERB (`<%= "schema_dump" %>:`) could be the setting itself.
@@ -701,7 +724,7 @@ fn env_primaries(text: &str) -> Vec<(String, serde_yaml_ng::Mapping)> {
         return Vec::new();
     }
     let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(&erb_as_values(text)) else { return Vec::new() };
-    if doc.apply_merge().is_err() {
+    if apply_merges_deep(&mut doc).is_err() {
         return Vec::new();
     }
     let Value::Mapping(mut envs) = doc else { return Vec::new() };

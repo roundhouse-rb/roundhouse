@@ -2500,14 +2500,22 @@ module ActiveRecord
       nil
     end
 
-    def connection_pool
+    def _rh_active_secondary_pool
       pool = _rh_secondary_pool_for_class
+      return pool if pool
+      explicit = Fiber[:rh_active_db_pool]
+      return explicit if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && !explicit.closed?
+      nil
+    end
+
+    def connection_pool
+      pool = _rh_active_secondary_pool
       return pool if pool
       super
     end
 
     def connection
-      pool = _rh_secondary_pool_for_class
+      pool = _rh_active_secondary_pool
       return pool.connection if pool
       super
     end
@@ -2517,7 +2525,7 @@ module ActiveRecord
     end
 
     def transaction(isolation: nil, requires_new: nil, joinable: true, &block)
-      pool = _rh_secondary_pool_for_class
+      pool = _rh_active_secondary_pool
       if pool
         return pool.transaction(requires_new: requires_new, joinable: joinable, &block)
       end

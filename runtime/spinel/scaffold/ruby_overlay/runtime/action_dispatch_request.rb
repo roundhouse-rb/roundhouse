@@ -171,8 +171,15 @@ module ActionDispatch
     # that runs is the one still missing it.
     def head? = request_method == "HEAD"
 
+    def path_info
+      p = @env["PATH_INFO"].to_s
+      p.empty? ? "/" : p
+    end
+
     def path
-      @env["PATH_INFO"] || "/"
+      sn = script_name
+      pi = path_info
+      sn.empty? ? pi : "#{sn.chomp("/")}#{pi}"
     end
 
     def query_string
@@ -189,11 +196,6 @@ module ActionDispatch
 
     def fullpath
       query_string.empty? ? path : "#{path}?#{query_string}"
-    end
-
-    # Rack's PATH_INFO, which `path` reads here.
-    def path_info
-      path
     end
 
     # No middleware rewrites paths here, so original_* == current.
@@ -1209,6 +1211,103 @@ if defined?(Mime::Type) && Mime::Type.const_defined?(:CANONICAL, false) && Mime:
 
       def self.lookup_by_extension(extension)
         RH_BY_EXTENSION[extension.to_s]
+      end
+    end
+  end
+end
+
+module ActionDispatch
+  module Http
+    # Rails' `ActionDispatch::Http::UploadedFile.new(tempfile:, filename:, type:, head:)`
+    # alongside Roundhouse's internal 3-argument `(data, original_filename, content_type)`
+    # constructor, plus IO-compatible `read(length = nil, outbuf = nil)` / `rewind` / `eof?`.
+    class UploadedFile
+      attr_accessor :original_filename, :content_type, :headers
+
+      def initialize(data_or_hash, original_filename = nil, content_type = nil)
+        @read_pos = 0
+        if data_or_hash.is_a?(Hash) && original_filename.nil? && content_type.nil?
+          tf = data_or_hash[:tempfile] || data_or_hash["tempfile"]
+          raise ArgumentError, ":tempfile is required" if tf.nil?
+          @tempfile = tf
+          @original_filename = data_or_hash[:filename] || data_or_hash["filename"]
+          @original_filename = @original_filename.dup.force_encoding(Encoding::UTF_8) if @original_filename.is_a?(String)
+          @content_type = data_or_hash[:type] || data_or_hash["type"]
+          @headers = data_or_hash[:head] || data_or_hash["head"]
+          @data = nil
+        else
+          @data = data_or_hash.nil? ? "".b : data_or_hash.to_s
+          @original_filename = original_filename
+          @content_type = content_type
+          @headers = nil
+          @tempfile = nil
+        end
+      end
+
+      def tempfile
+        @tempfile ||= UploadedTempfile.new(@data, @original_filename)
+      end
+
+      def to_io
+        tempfile
+      end
+
+      def path
+        tempfile.path
+      end
+      alias to_path path
+
+      def read(length = nil, outbuf = nil)
+        if !@tempfile.nil? && @data.nil?
+          if outbuf.nil?
+            length.nil? ? @tempfile.read : @tempfile.read(length)
+          else
+            @tempfile.read(length, outbuf)
+          end
+        else
+          bytes = @data.to_s
+          if length.nil?
+            chunk = @read_pos >= bytes.bytesize ? "".b : bytes.byteslice(@read_pos, bytes.bytesize - @read_pos)
+            @read_pos = bytes.bytesize
+          else
+            return (outbuf ? outbuf.clear : nil) if @read_pos >= bytes.bytesize && length > 0
+            chunk = bytes.byteslice(@read_pos, length) || "".b
+            @read_pos += chunk.bytesize
+          end
+          if outbuf.nil?
+            chunk
+          else
+            outbuf.replace(chunk)
+          end
+        end
+      end
+
+      def rewind
+        @read_pos = 0
+        @tempfile.rewind if !@tempfile.nil? && @tempfile.respond_to?(:rewind)
+        0
+      end
+
+      def eof?
+        if !@tempfile.nil? && @data.nil?
+          @tempfile.respond_to?(:eof?) ? @tempfile.eof? : false
+        else
+          @read_pos >= @data.to_s.bytesize
+        end
+      end
+
+      def close(unlink_now = false)
+        if !@tempfile.nil? && @tempfile.respond_to?(:close)
+          @tempfile.respond_to?(:close!) && unlink_now ? @tempfile.close! : @tempfile.close
+        end
+      end
+
+      def size
+        if !@tempfile.nil? && @data.nil?
+          @tempfile.respond_to?(:size) ? @tempfile.size : File.size(@tempfile.path)
+        else
+          @data.to_s.bytesize
+        end
       end
     end
   end

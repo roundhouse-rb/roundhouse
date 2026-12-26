@@ -2782,6 +2782,8 @@ end
     app.database_timeouts = super::database_yml::database_timeouts(vfs, dir);
     // Its pool size, the connections a test's threads can hold at once.
     app.database_pool_sizes = super::database_yml::database_pool_sizes(vfs, dir);
+    app.shard_resolver_source = extract_config_shard_resolver(vfs, dir);
+    app.config_ru_url_map = extract_config_ru_url_map(vfs, dir);
     // Its configurations, resolved at build time; registered as a source
     // so a refusal points into it. Before the source snapshot below.
     let database_yml = dir.join("config/database.yml");
@@ -4738,6 +4740,22 @@ fn collect_binary_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
         let start = dir.join(root);
         if vfs.is_dir(&start) {
             walk_binary_assets(vfs, dir, &start, app);
+        }
+    }
+    // Vendored runtime assets (e.g. `vendor/icons/`, `vendor/fonts/`) carry
+    // binary files such as `.woff2` fonts; skip bundler directories (`bundle`, `cache`).
+    let vendor = dir.join("vendor");
+    if vfs.is_dir(&vendor) {
+        if let Ok(entries) = vfs.read_dir(&vendor) {
+            for entry in entries {
+                let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if matches!(name, "bundle" | "cache") {
+                    continue;
+                }
+                if vfs.is_dir(&entry) {
+                    walk_binary_assets(vfs, dir, &entry, app);
+                }
+            }
         }
     }
     // Deterministic order: the emit is byte-compared across runs, and
@@ -20539,6 +20557,66 @@ pub(super) fn extract_config_time_zone(source: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// Extract the RHS Ruby expression of `config.active_record.shard_resolver = <expr>`
+/// from `config/application.rb`, when present.
+fn extract_config_shard_resolver(vfs: &dyn Vfs, dir: &Path) -> Option<String> {
+    let bytes = vfs.read(&dir.join("config/application.rb")).ok()?;
+    let parsed = super::prism::parse_silent(&bytes);
+    struct Finder(Option<String>);
+    impl<'pr> ruby_prism::Visit<'pr> for Finder {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if self.0.is_none()
+                && node.name().as_slice() == b"shard_resolver="
+                && let Some(recv) = node.receiver().and_then(|r| r.as_call_node())
+                && recv.name().as_slice() == b"active_record"
+                && let Some(args) = node.arguments()
+            {
+                let items: Vec<_> = args.arguments().iter().collect();
+                if let [rhs] = items.as_slice()
+                    && let Ok(src) = std::str::from_utf8(rhs.location().as_slice())
+                {
+                    self.0 = Some(src.trim().to_string());
+                    return;
+                }
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let mut finder = Finder(None);
+    ruby_prism::Visit::visit(&mut finder, &parsed.node());
+    finder.0
+}
+
+/// Extract the `Rack::URLMap.new(...)` expression passed to `run` in the source
+/// app's `config.ru`, when present.
+fn extract_config_ru_url_map(vfs: &dyn Vfs, dir: &Path) -> Option<String> {
+    let bytes = vfs.read(&dir.join("config.ru")).ok()?;
+    let parsed = super::prism::parse_silent(&bytes);
+    struct Finder(Option<String>);
+    impl<'pr> ruby_prism::Visit<'pr> for Finder {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if self.0.is_none()
+                && node.receiver().is_none()
+                && node.name().as_slice() == b"run"
+                && let Some(args) = node.arguments()
+            {
+                let items: Vec<_> = args.arguments().iter().collect();
+                if let [arg] = items.as_slice()
+                    && let Ok(src) = std::str::from_utf8(arg.location().as_slice())
+                    && src.contains("Rack::URLMap")
+                {
+                    self.0 = Some(src.trim().to_string());
+                    return;
+                }
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let mut finder = Finder(None);
+    ruby_prism::Visit::visit(&mut finder, &parsed.node());
+    finder.0
 }
 
 /// Shared test-support modules under `test/test_helpers/`, keyed by

@@ -218,7 +218,31 @@ pub(super) fn emit_turbo_stream_fragment(
         _ => None,
     };
 
-    let target = turbo_stream_target(ts.target, ctx);
+    let emit_call = |action: &str, target_expr: Expr, html_expr: Expr| -> Expr {
+        if ts.targets_attr {
+            let escaped_targets = view_helpers_call("html_escape", vec![send(Some(target_expr), "to_s", Vec::new(), None, false)]);
+            let mut parts = vec![
+                InterpPart::Text { value: format!("<turbo-stream action=\"{action}\" targets=\"") },
+                InterpPart::Expr { expr: escaped_targets },
+            ];
+            if ts.content.is_some() {
+                parts.push(InterpPart::Text { value: "\"><template>".to_string() });
+                parts.push(InterpPart::Expr { expr: html_expr });
+                parts.push(InterpPart::Text { value: "</template></turbo-stream>".to_string() });
+            } else {
+                parts.push(InterpPart::Text { value: "\"></turbo-stream>".to_string() });
+            }
+            Expr::new(Span::synthetic(), ExprNode::StringInterp { parts })
+        } else {
+            turbo_stream_fragment_call(action, target_expr, html_expr)
+        }
+    };
+
+    let target = if ts.targets_attr {
+        rewrite_helpers_in_expr(ts.target, ctx)
+    } else {
+        turbo_stream_target(ts.target, ctx)
+    };
 
     let html = match ts.content {
         None => lit_str(String::new()),
@@ -263,7 +287,7 @@ pub(super) fn emit_turbo_stream_fragment(
                         None,
                         &ctx.in_formats(&["html"]),
                     ) {
-                        return Some(turbo_stream_fragment_call(ts.action, target, rendered));
+                        return Some(emit_call(ts.action, target, rendered));
                     }
                 }
             }
@@ -271,7 +295,7 @@ pub(super) fn emit_turbo_stream_fragment(
         }
     };
 
-    Some(turbo_stream_fragment_call(ts.action, target, html))
+    Some(emit_call(ts.action, target, html))
 }
 
 /// A bare helper call whose result Rails returns html-safe: an element

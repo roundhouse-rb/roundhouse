@@ -1221,7 +1221,7 @@ fn subclass_template_hooks(
                 }
             });
             let has_template = view_ivars.contains_key(&(module.clone(), stem.clone()));
-            let body = if is_definer || !has_template {
+            let body = if !has_template {
                 if !is_definer {
                     continue;
                 }
@@ -2612,23 +2612,46 @@ fn filter_is_spliceable(f: &Filter, privs: &[Action], own_skipped: &crate::det::
 fn own_filter_inlining_is_ordered(controller: &Controller, privs: &[Action]) -> bool {
     let own_priv = |target: &Symbol| privs.iter().any(|a| &a.name == target);
     let own_skipped = own_skipped_before_targets(controller);
+    let consts = crate::ingest::controller::ScopeConsts::for_controller(controller);
     let mut seen_inlinable = false;
-    for f in controller.filters().filter(|f| matches!(f.kind, FilterKind::Before | FilterKind::Around)) {
-        // An around runs the action inside its block, and what is inlined
-        // in the action with it: a filter declared before the around would
-        // run inside it.
-        //
-        // A guarded or early-returning own-private filter is never
-        // inlined (see `filter_is_spliceable`): it stays in the
-        // preamble exactly like an ancestor-target filter, so it doesn't
-        // count as "inlinable" for this ordering check either.
-        if matches!(f.kind, FilterKind::Before)
-            && own_priv(&f.target)
-            && filter_is_spliceable(f, privs, &own_skipped)
-        {
-            seen_inlinable = true;
-        } else if seen_inlinable {
-            return false;
+    for item in &controller.body {
+        match item {
+            ControllerBodyItem::Filter { filter: f, .. }
+                if matches!(f.kind, FilterKind::Before | FilterKind::Around) =>
+            {
+                // An around runs the action inside its block, and what is inlined
+                // in the action with it: a filter declared before the around would
+                // run inside it.
+                //
+                // A guarded or early-returning own-private filter is never
+                // inlined (see `filter_is_spliceable`): it stays in the
+                // preamble exactly like an ancestor-target filter, so it doesn't
+                // count as "inlinable" for this ordering check either.
+                if matches!(f.kind, FilterKind::Before)
+                    && own_priv(&f.target)
+                    && filter_is_spliceable(f, privs, &own_skipped)
+                {
+                    seen_inlinable = true;
+                } else if seen_inlinable {
+                    return false;
+                }
+            }
+            ControllerBodyItem::Unknown { expr, .. } => {
+                // Lambda/block `before_action` and `around_action` stay in the
+                // preamble; inlining an earlier own-private filter into the
+                // action body would execute it AFTER the lambda/block filter.
+                let is_preamble_filter = crate::ingest::controller::lambda_filter_target_with_consts(
+                    expr,
+                    Some(&controller.name),
+                    &consts,
+                )
+                .is_some_and(|t| !t.is_after())
+                    || crate::ingest::controller::is_around_block_filter(expr);
+                if is_preamble_filter && seen_inlinable {
+                    return false;
+                }
+            }
+            _ => {}
         }
     }
     true

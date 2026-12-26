@@ -139,13 +139,48 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
             }
         }
     }
-    // A name that is also a COLUMN somewhere is not unambiguously an
-    // association key — the column loop in the synthesized `update`
-    // already claims it, and rewriting would send the value through the
-    // wrong slot.
+    // A name that is also a COLUMN or a virtual writer (`attr_accessor`,
+    // `attr_writer`, `attribute`, or custom `def <name>=`) on a model that
+    // does not declare `belongs_to :<name>` is not unambiguously an
+    // association key — rewriting `guideline.update!(restored_from: first.id)`
+    // because another model declares `belongs_to :restored_from` would drop
+    // the virtual attribute and call `.id` on the value.
     for t in app.schema.tables.values() {
         for c in &t.columns {
             conflicted.insert(c.name.clone());
+        }
+    }
+    for m in &app.models {
+        let own_bt = per_model.get(&m.name);
+        let mut mark_virtual = |sym: &Symbol| {
+            if own_bt.is_none_or(|bt| !bt.contains_key(sym)) {
+                conflicted.insert(sym.clone());
+            }
+        };
+        for item in &m.body {
+            match item {
+                crate::dialect::ModelBodyItem::Method { method, .. }
+                    if method.receiver == crate::dialect::MethodReceiver::Instance =>
+                {
+                    if let Some(stem) = method.name.as_str().strip_suffix('=') {
+                        mark_virtual(&Symbol::from(stem));
+                    }
+                }
+                crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
+                    if let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+                        && matches!(method.as_str(), "attr_accessor" | "attr_writer" | "attribute")
+                    {
+                        for arg in args {
+                            match &*arg.node {
+                                ExprNode::Lit { value: Literal::Sym { value } } => mark_virtual(value),
+                                ExprNode::Lit { value: Literal::Str { value } } => mark_virtual(&Symbol::from(value.as_str())),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     for n in &conflicted {

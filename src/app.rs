@@ -227,6 +227,15 @@ pub struct App {
     /// Their blocks are in [`App::gem_middleware_blocks`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_outermost_middlewares: Vec<String>,
+    /// `config.active_record.shard_resolver = <expr>` from `config/application.rb`,
+    /// preserved as Ruby source for CRuby/JRuby request-level shard routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_resolver_source: Option<String>,
+    /// `run Rack::URLMap.new(...)` from the source app's `config.ru`, preserved
+    /// as Ruby source so CRuby/JRuby apps mounted under multiple prefixes (e.g.
+    /// `/` and `/circles`) serve and test through the same URLMap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_ru_url_map: Option<String>,
     /// The insertions it could not read, reported by analyze.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gem_middleware_refusals: Vec<crate::diagnostic::Diagnostic>,
@@ -1762,6 +1771,8 @@ impl App {
             gem_middleware_args: Default::default(),
             rack_env_writes: Default::default(),
             app_outermost_middlewares: Vec::new(),
+            shard_resolver_source: None,
+            config_ru_url_map: None,
             gem_middleware_refusals: Vec::new(),
             included_hoist_conflicts: Vec::new(),
             superclass_refusals: Vec::new(),

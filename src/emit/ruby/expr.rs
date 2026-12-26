@@ -2177,6 +2177,9 @@ fn binop_of(e: &Expr) -> Option<&str> {
         // newline ends the operator's line, and the operator applies to
         // the last statement only.
         ExprNode::Seq { exprs } if exprs.len() > 1 => Some("="),
+        // A Let also prints as two lines. Keep the whole guarded value
+        // together in expressions such as current_vote.try(:[], :vote) == 1.
+        ExprNode::Let { .. } => Some("="),
         // A range binds looser than every infix operator and `||`/`&&`:
         // `out << (start...limit)` written bare is `(out << start)...limit`,
         // which pushes the Integer (and `ruby -w` flags the range as

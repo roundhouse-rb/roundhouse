@@ -1574,7 +1574,12 @@ pub(super) fn js_stmts_with_state(
         // (`Assign` in expression position emits only the rhs). Emit
         // a native `if (cond) { <stmt> }` instead — preserves the side
         // effect.
-        ExprNode::If { cond, then_branch, else_branch } if is_nil_or_empty(else_branch) => {
+        // A tail call guarded by `if` (including lowered `try`) returns
+        // the call's value or nil. Let the value-position ternary handle it.
+        ExprNode::If { cond, then_branch, else_branch }
+            if is_nil_or_empty(else_branch)
+                && (!is_last || void_return || !matches!(&*then_branch.node, ExprNode::Send { .. })) =>
+        {
             vec![JsStmt::new(
                 e.span,
                 JsStmtNode::If {

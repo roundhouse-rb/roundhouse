@@ -135,6 +135,15 @@ mod surfguard_app;
 mod surfguard_policy;
 #[path = "spinel_toolchain/conditional_definitions.rs"]
 mod conditional_definitions;
+#[path = "support/try_column_predicates.rs"]
+mod try_column_predicates;
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn inherited_column_predicates_survive_try_on_spinel() {
+    try_column_predicates::app().run_spinel(try_column_predicates::ASSERTIONS).assert_passes();
+}
+
 #[path = "support/column_attribute_default_app.rs"]
 mod column_attribute_default_app;
 #[path = "spinel_toolchain/column_attribute_default.rs"]

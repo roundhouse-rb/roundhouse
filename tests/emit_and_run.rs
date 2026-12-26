@@ -24681,6 +24681,116 @@ mod auction_runtime;
 mod auction_forms;
 #[path = "emit_and_run/auction_concurrency.rs"]
 mod auction_concurrency;
+#[path = "support/try_column_predicates.rs"]
+mod try_column_predicates;
+
+#[test]
+fn inherited_column_predicates_survive_try_on_ruby() {
+    try_column_predicates::app().run_ruby(try_column_predicates::ASSERTIONS).assert_passes();
+}
+
+#[test]
+fn try_guard_preserves_dynamic_predicate_responders() {
+    try_column_predicates::app()
+        .write("app/models/feature.rb", "class Feature\n  def self.title? = true\nend\n")
+        .run_ruby(r#"raise "class method" unless Probe.titled(Feature) == true
+object = Object.new
+def object.respond_to_missing?(name, priv = false) = name == :title?
+def object.method_missing(name, *args) = (name == :title? ? false : super)
+raise "dynamic" unless Probe.titled(object) == false
+"#)
+        .assert_passes();
+}
+
+#[test]
+fn try_guard_evaluates_receiver_and_arguments_once_left_to_right() {
+    emit_and_run::empty_app()
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("app/models/probe.rb", r#"class Probe
+  def self.take(records)
+    __rh_try_62 = 11
+    records.first.try(:done?)
+    __rh_try_62
+  end
+
+  def self.__rh_try_0 = 42
+
+  def self.bare(records)
+    records.shift.try(:done?)
+    __rh_try_0
+  end
+
+  def self.spread(record, args)
+    record.try(:pair, *args, args.shift)
+  end
+
+  def done? = true
+  def pair(a, b) = [a, b]
+
+  def self.run(x, a)
+    __rh_try_0 = 7
+    result = x.try(:pair, a, (a = 2))
+    [x.try(:pair, (x = nil), result), __rh_try_0]
+  end
+
+  def self.fallback(items)
+    items.shift.try(:capture, items.shift)
+  end
+end
+"#)
+        .run_ruby(r#"raise "local" unless Probe.take([Probe.new]) == 11
+raise "bare method" unless Probe.bare([Probe.new]) == 42
+raise "splat order" unless Probe.spread(Probe.new, [1]) == [1, 1]
+raise "reassignment" unless Probe.run(Probe.new, 1) == [[nil, [1, 2]], 7]
+object = Object.new
+def object.capture(value) = value
+items = [object, 42]
+raise "order" unless Probe.fallback(items) == 42 && items.empty?
+items = [nil, 42]
+raise "eager arguments" unless Probe.fallback(items).nil? && items.empty?
+"#)
+        .assert_passes();
+}
+
+#[test]
+fn try_guard_returns_a_tail_column_predicate_in_typescript() {
+    let (emitted, errors) = emit_and_run::empty_app()
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("db/schema.rb", r#"ActiveRecord::Schema.define do
+  create_table "widgets" do |t|
+    t.boolean "completed", default: false
+    t.boolean "image", default: false
+  end
+end
+"#)
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n")
+        .write("app/models/probe.rb", "class Probe\n  def self.check(record) = record.try(:completed?)\nend\n")
+        .write("app/models/widget.rb", r#"class Widget < ApplicationRecord
+  def self.image_of(record)
+    record.try(:image?)
+  end
+
+  def self.choose(cond)
+    cond && Widget.new(completed: true).try(:completed?)
+  end
+
+  def self.check_local
+    widget = Widget.new(completed: true)
+    widget.try(:completed?)
+  end
+end
+"#)
+        .emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    let probe = std::fs::read_to_string(emitted.join("app/models/probe.ts")).unwrap();
+    assert!(probe.contains("return record instanceof Widget") && probe.contains("record.is_completed()"), "{probe}");
+    let src = std::fs::read_to_string(emitted.join("app/models/widget.ts")).unwrap();
+    assert!(!src.contains("ActionText.") && !src.contains("ActiveStorage."), "{src}");
+    assert!(src.contains("const __rh_try_"), "{src}");
+    let method = src.split_once("static check_local(").unwrap().1.split_once("\n  }").unwrap().0;
+    assert!(method.contains("return ") && method.contains("widget.is_completed()"), "{src}");
+}
+
 #[path = "support/column_attribute_default_app.rs"]
 mod column_attribute_default_app;
 #[path = "emit_and_run/column_attribute_default.rs"]

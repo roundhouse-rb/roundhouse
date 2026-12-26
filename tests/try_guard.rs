@@ -142,6 +142,16 @@ fn a_single_definer_narrows_to_itself() {
     );
 }
 
+#[test]
+fn a_schema_predicate_counts_even_without_a_source_definition() {
+    let src = emit(&[(
+        "app/models/probe.rb",
+        "class Probe\n  def self.check(record)\n    record.try(:name?)\n  end\nend\n",
+    )]);
+    assert!(src.contains("record.respond_to?(:name?)"), "{src}");
+    assert!(src.contains("record.name?"), "{src}");
+}
+
 /// A name no APP class declares may still be a RUNTIME method
 /// (`to_param`, `strip`). This pass sees app classes only, so folding to
 /// nil would be wrong for exactly those — the nil guard stays.
@@ -378,7 +388,10 @@ fn a_core_value_method_on_an_untyped_receiver_keeps_the_nil_guard() {
         ),
     ]);
     assert!(!src.contains("is_a?(VoteRow)"), "a Hash answers `[]` too:\n{src}");
-    assert!(src.contains("current_vote && current_vote[:vote]"), "{src}");
+    let body = src.split_once("def upvoted?").unwrap().1.split_once("  end").unwrap().0;
+    assert_eq!(body.matches("current_vote").count(), 1, "{body}");
+    let (local, _) = body.trim().trim_start_matches('(').split_once(" = current_vote").unwrap();
+    assert!(body.contains(&format!("{local} && {local}[:vote]")), "{body}");
 }
 
 /// Every object answers `to_s`, so an app class that defines its own is

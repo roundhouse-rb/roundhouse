@@ -722,13 +722,13 @@ module ActiveRecord
       execute_ddl_in_slot(sql)
     end
 
-    def create_table(table, id: true, force: false, if_not_exists: false, **_options)
+    def create_table(table, id: true, primary_key: nil, force: false, if_not_exists: false, **_options)
       drop_table(table, if_exists: true) if force
-      t = TableDefinition.new(self, table.to_s, id: id)
+      t = TableDefinition.new(self, table.to_s, id: id, primary_key: primary_key)
       yield t if block_given?
       sql = +"CREATE TABLE "
       sql << "IF NOT EXISTS " if if_not_exists
-      body_parts = t.column_sqls + t.foreign_key_sqls + t.check_constraint_sqls
+      body_parts = t.finalized_column_sqls + t.foreign_key_sqls + t.check_constraint_sqls
       sql << "#{Connection.quote_identifier(table)} (#{body_parts.join(", ")})"
       execute_ddl_in_slot(sql)
       t.indexes.each { |cols, opts| add_index(table, cols, **opts) }
@@ -1149,14 +1149,37 @@ module ActiveRecord
     class TableDefinition
       attr_reader :column_sqls, :indexes, :check_constraint_sqls, :foreign_key_sqls
 
-      def initialize(connection, table_name, id: true)
+      def initialize(connection, table_name, id: true, primary_key: nil)
         @connection = connection
         @table_name = table_name
         @column_sqls = []
+        @column_names = []
         @indexes = []
         @check_constraint_sqls = []
         @foreign_key_sqls = []
-        @column_sqls << "\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL" if id
+        @primary_key = primary_key
+        if primary_key.nil? && id
+          @column_sqls << "\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL"
+          @column_names << "id"
+        end
+      end
+
+      def finalized_column_sqls
+        cols = @column_sqls.dup
+        return cols if @primary_key.nil?
+        if @primary_key.is_a?(Array)
+          pk_cols = @primary_key.map { |c| Connection.quote_identifier(c) }
+          cols << "PRIMARY KEY (#{pk_cols.join(", ")})" unless pk_cols.empty?
+        else
+          pk_str = @primary_key.to_s
+          idx = @column_names.index { |n| n.casecmp?(pk_str) }
+          if idx
+            cols[idx] = "#{cols[idx]} PRIMARY KEY" unless cols[idx].match?(/\bPRIMARY\s+KEY\b/i)
+          else
+            cols.unshift("#{Connection.quote_identifier(pk_str)} integer PRIMARY KEY AUTOINCREMENT NOT NULL")
+          end
+        end
+        cols
       end
 
       %i[string text integer bigint float decimal boolean datetime timestamp date time json jsonb binary].each do |kind|
@@ -1167,6 +1190,7 @@ module ActiveRecord
           end
           col << " NOT NULL" if null == false
           @column_sqls << col
+          @column_names << name.to_s
           if index
             @indexes << [[name], index.is_a?(Hash) ? index : {}]
           end
@@ -3258,9 +3282,9 @@ module ActiveRecord
             result = nil
             begin
               with_write_permit do
+                exec("BEGIN IMMEDIATE")
                 self.txn_depth = 1
                 ActiveRecord::Base._txn_note_joinable(1, joinable)
-                exec("BEGIN IMMEDIATE")
                 rolled_back = false
                 body_errored = false
                 begin

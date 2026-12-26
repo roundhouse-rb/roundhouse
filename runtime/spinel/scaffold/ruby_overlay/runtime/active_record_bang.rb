@@ -4173,12 +4173,17 @@ module ActiveRecord
           ensure
             begin
               unless settled
-                begin
-                  execute("RELEASE SAVEPOINT #{sp}")
-                rescue Exception
+                if defined?(::Db) && ::Db.respond_to?(:thread_aborting?) && ::Db.thread_aborting?
                   execute("ROLLBACK TO SAVEPOINT #{sp}") rescue nil
                   execute("RELEASE SAVEPOINT #{sp}") rescue nil
-                  raise
+                else
+                  begin
+                    execute("RELEASE SAVEPOINT #{sp}")
+                  rescue Exception
+                    execute("ROLLBACK TO SAVEPOINT #{sp}") rescue nil
+                    execute("RELEASE SAVEPOINT #{sp}") rescue nil
+                    raise
+                  end
                 end
               end
             ensure
@@ -4211,11 +4216,15 @@ module ActiveRecord
           ensure
             begin
               unless settled
-                begin
-                  execute("COMMIT")
-                rescue Exception
+                if defined?(::Db) && ::Db.respond_to?(:thread_aborting?) && ::Db.thread_aborting?
                   execute("ROLLBACK") rescue nil
-                  raise
+                else
+                  begin
+                    execute("COMMIT")
+                  rescue Exception
+                    execute("ROLLBACK") rescue nil
+                    raise
+                  end
                 end
               end
             ensure

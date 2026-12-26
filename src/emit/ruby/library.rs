@@ -18171,7 +18171,8 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
             matches!(
                 &*call.node,
                 ExprNode::Send { recv: Some(r), method, .. }
-                    if matches!(&*r.node, ExprNode::SelfRef) && method.as_str() == "table_name="
+                    if matches!(&*r.node, ExprNode::SelfRef)
+                        && matches!(method.as_str(), "table_name=" | "filter_attributes=")
             ) || matches!(
                 &*call.node,
                 ExprNode::Send { recv: None, method, .. }
@@ -18179,7 +18180,7 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
                         method.as_str(),
                         "belongs_to" | "has_many" | "has_one" | "enum" | "validates" | "scope"
                     )
-            )
+            ) || is_filtered_table_columns_registration(call)
         }));
     }
     lc.unknown_calls.iter().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect()
@@ -20330,15 +20331,13 @@ fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
         };
         let list_src = filters.join(", ");
         let table_str = model.table.0.as_str();
-        let src = format!(
-            "def self.filter_attributes\n  [{list_src}]\nend\n"
+        let assign_src = format!(
+            "def __rh_fa\n  self.filter_attributes = [{list_src}]\nend\n"
         );
-        if let Ok(mut methods) = crate::runtime_src::parse_methods(&src) {
-            for m in &mut methods {
-                m.receiver = MethodReceiver::Class;
-                m.enclosing_class = Some(model.name.0.clone());
-            }
-            lc.methods.extend(methods);
+        if let Ok(mut ms) = crate::runtime_src::parse_methods(&assign_src)
+            && let Some(m) = ms.pop()
+        {
+            lc.unknown_calls.push(m.body);
         }
         let reg_src = format!(
             "def __rh_reg\n  Db.register_filtered_table_columns({table_str:?}, [{list_src}]) if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)\nend\n"
@@ -20349,6 +20348,19 @@ fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
             lc.unknown_calls.push(m.body);
         }
     }
+}
+
+fn is_filtered_table_columns_registration(call: &Expr) -> bool {
+    let target = match &*call.node {
+        ExprNode::If { then_branch, .. } => then_branch,
+        _ => call,
+    };
+    matches!(
+        &*target.node,
+        ExprNode::Send { recv: Some(r), method, .. }
+            if method.as_str() == "register_filtered_table_columns"
+                && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Db"))
+    )
 }
 
 /// `<enum>_before_type_cast` answers what was assigned until the record

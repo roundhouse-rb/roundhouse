@@ -1831,15 +1831,12 @@ fn ingest_expr_node(node: &Node<'_>, file: &str, tail: bool) -> IngestResult<Exp
             // bound once first — `(__safe_nav17 = a.pop) && __safe_nav17.b`
             // — because evaluating it twice is not harmless: campfire's
             // `@idle[address].pop&.first` popped two connections and
-            // handed back the wrong one. One divergence stays: a `false`
-            // receiver skips the call where Ruby's `&.` would dispatch
-            // (nil is the only value `&.` guards) — acceptable until a
-            // real call site cares, at which point Send grows a `safe`
-            // flag.
+            // handed back the wrong one. `lower::safe_nav_false` restores
+            // the call on `false`, which `&.` does not guard.
             match (c.is_safe_navigation(), recv) {
                 (true, Some(r)) if is_plain_read(&r) => ExprNode::BoolOp {
                     op: crate::expr::BoolOpKind::And,
-                    surface: crate::expr::BoolOpSurface::Symbol,
+                    surface: crate::expr::BoolOpSurface::SafeNav,
                     left: r,
                     right: Expr::new(span, send),
                 },
@@ -1848,7 +1845,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str, tail: bool) -> IngestResult<Exp
                     // different type at each `&.` in a method, and a
                     // local that does is polymorphic on spinel.
                     // Not the receiver's start: every link of `a&.b&.c` starts where `a` does.
-                    let temp = Symbol::from(format!("__safe_nav{}", r.span.end));
+                    let temp = Symbol::from(format!("{}{}", crate::expr::SAFE_NAV_TEMP, r.span.end));
                     let read = Expr::new(
                         r.span,
                         ExprNode::Var { id: crate::ident::VarId(0), name: temp.clone() },

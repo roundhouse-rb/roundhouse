@@ -201,6 +201,16 @@ for it. The same call inside a railtie's `initializer`,
 dependency of `Other`, which is what a Concern does with it, and the
 block stays where it is.
 
+### One class with two superclasses
+
+Two files may declare one class with different superclasses: an app keeps
+an alternative in `lib/` and picks one with an explicit `require`. Ruby
+raises `superclass mismatch` where both load. A `lib/` file the app never
+loads is left out: nothing autoloads `lib/`, and no literal `require`
+reached from the app's own directories names it. Where that is not shown
+(a glob, `config.autoload_lib`), the class is an `ingest_unsupported`
+error that names both files. A class whose files agree is not looked at.
+
 ### An alias of an inherited method
 
 `alias to from` (and `alias_method :to, :from`) in a `lib/` or gem

@@ -42,3 +42,16 @@ fn an_attribute_defaults_bare_to_fs_is_kept_as_written() {
     let line = body.lines().find(|l| l.contains("Time.at(")).unwrap_or_else(|| panic!("no default:\n{body}")).trim();
     assert!(line.contains(".to_fs.to_i") && !line.contains(".to_s.to_i"), "{line}");
 }
+
+/// A format neither the app nor ActiveSupport's table names is reported where it is written: the call raises.
+#[test]
+fn an_unknown_format_is_reported() {
+    let warnings = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true",
+            "  def self.fz_epoch(a0)\n    Time.at(a0).utc.to_fs(:epoch)\n  end\n\n  validates :title, presence: true",
+        )
+        .lowering_warnings(roundhouse::project::BuildTarget::Ruby);
+    assert!(warnings.iter().any(|w| w.message.contains("`epoch` is not a format we have measured")), "{warnings:#?}");
+}

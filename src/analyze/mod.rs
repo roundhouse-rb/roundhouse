@@ -97,7 +97,7 @@ use render::{
     collect_dynamic_render_ivars, content_partial_view_name,
     extract_partial_render_sites, is_layout_view_name, is_partial_view_name,
 };
-pub(crate) use body::union_of;
+pub(crate) use body::{never_falsy, union_of};
 pub(crate) use body::rebound_names;
 pub use preload::{missing_preload_report, PreloadCoverage};
 
@@ -625,6 +625,11 @@ impl Analyzer {
                 } else {
                     ty.clone()
                 };
+                if crate::dialect::enum_reads_label(model, name)
+                    && app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| &c.name == name && c.nil_until_saved))
+                {
+                    cls.label_columns.insert(name.clone());
+                }
                 // What `super` in an overriding accessor calls (`column_accessors::rewrite_super`).
                 cls.instance_methods.entry(Symbol::from(format!("_read_{n}_raw"))).or_insert(reader_ty.clone());
                 cls.instance_methods.insert(name.clone(), reader_ty);
@@ -1001,6 +1006,8 @@ impl Analyzer {
                 // The record itself, as `Base` in connection.rb answers a self call.
                 ("increment!", Ty::Untyped),
                 ("decrement!", Ty::Untyped),
+                ("toggle", Ty::Untyped),
+                ("toggle!", Ty::Bool),
                 // Untyped, not a column type: the column is named only at run time.
                 ("read_attribute", Ty::Untyped),
                 ("write_attribute", Ty::Untyped),
@@ -7157,8 +7164,8 @@ impl Analyzer {
         for leaf in value_leaves(body, include_returns) {
             let ty = leaf.ty.clone().unwrap_or_else(crate::analyze::body::unknown);
             // A runtime-created class has kind Class/Module but no named identity.
-            let value = if let ExprNode::BoolOp { left, op, right, .. } = &*leaf.node {
-                body::class_object_boolop_ty(left, *op, right)?
+            let value = if let ExprNode::BoolOp { left, op, right, surface } = &*leaf.node {
+                body::class_object_boolop_ty(left, *op, *surface, right)?
             } else if matches!(&ty, Ty::Class { id, .. } if matches!(id.0.as_str(), "Class" | "Module"))
                 && !matches!(&*leaf.node, ExprNode::Const { .. })
             { ty.clone() } else { class_object_arg_ty(leaf, ty.clone()) };

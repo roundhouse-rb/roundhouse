@@ -6875,7 +6875,7 @@ pub(super) fn alias_source(
     promoted: &[usize],
 ) -> Option<(String, usize)> {
     let args: Vec<String> =
-        call.arguments()?.arguments().iter().filter_map(|a| symbol_value(&a)).collect();
+        call.arguments()?.arguments().iter().filter_map(|a| super::util::symbol_or_string_value(&a)).collect();
     let [to, from] = args.as_slice() else { return None };
     let receiver = if class_side { MethodReceiver::Class } else { MethodReceiver::Instance };
     let source = alias_source_named(from, methods, receiver, promoted)?;
@@ -10305,7 +10305,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
 /// `attr_writer` or `attr_accessor` of literal symbols (a reader `x`, a writer `x=`), and a `delegate` of literal
 /// symbols without `prefix:`. Any other statement gives `None`: it may define any name (#2349). A `def self.x`, a
 /// constant write and a `private`, `public` or `protected` of literal symbols define no instance method.
-fn hook_statement_definers(stmts: &[ruby_prism::Node<'_>], file: &str) -> Vec<(Option<Symbol>, Span)> {
+pub(super) fn hook_statement_definers(stmts: &[ruby_prism::Node<'_>], file: &str) -> Vec<(Option<Symbol>, Span)> {
     let mut out: Vec<(Option<Symbol>, Span)> = Vec::new();
     for stmt in stmts {
         let span = super::util::node_span(stmt, file);

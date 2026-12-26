@@ -372,7 +372,19 @@ fn uncountable(word: &str) -> bool {
         })
     };
     APP_INFLECTIONS.with(|a| a.borrow().uncountable.iter().any(|u| boundary(u)))
-        || UNCOUNTABLE.iter().any(|u| boundary(u))
+        || UNCOUNTABLE.iter().any(|u| boundary(u) && !app_made_countable(u))
+}
+
+/// Whether the app gives `word` a rule of its own, which takes it off Rails' uncountable list.
+pub(crate) fn app_made_countable(word: &str) -> bool {
+    APP_INFLECTIONS.with(|a| {
+        let a = a.borrow();
+        a.irregular.iter().chain(&a.plural).chain(&a.singular).any(|(from, to)| from == word || to == word)
+    })
+}
+
+pub(crate) fn default_uncountables() -> &'static [&'static str] {
+    UNCOUNTABLE
 }
 
 fn irregular_apply(word: &str, from_singular: bool) -> Option<String> {

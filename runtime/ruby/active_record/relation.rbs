@@ -451,9 +451,14 @@ module ActiveRecord
     def qualified_order: (String term) -> String
     def quoted_table: () -> String
     def sum: (String | Symbol expr) -> Float
+    def average: (String | Symbol expr) -> Float?
+    def reverse_order: () -> Relation
+    def rewhere: (Hash[Symbol, untyped] conditions) -> Relation
+    def reverse_order!: () -> Relation
+    def take_n: (Integer n) -> Array[untyped]
     def sum_integer: (String | Symbol expr) -> Integer
     def sum_decimal: (String | Symbol expr) -> untyped
-    private def sum_sql: (String | Symbol expr) -> String
+    private def sum_sql: (String | Symbol expr, ?String function) -> String
     def minimum: (String | Symbol expr) -> untyped
     def maximum: (String | Symbol expr) -> untyped
     private def extreme: (String | Symbol expr, String function) -> untyped

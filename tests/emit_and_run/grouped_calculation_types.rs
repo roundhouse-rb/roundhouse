@@ -47,9 +47,6 @@ fn a_grouped_calculation_the_runtime_does_not_answer_stays_an_error() {
         ("Entry.group(:kind).where(region: \"e\").average(:amount).keys", "grouped average", "no runtime computes"),
         ("Entry.group(:kind).minimum(\"amount * 2\")", "grouped minimum", "not a column"),
         ("Entry.group(:kind).sum", "grouped sum", "names no column"),
-        ("Entry.group(:status).sum(:amount)", "grouped sum", "enum `status`"),
-        ("Entry.group(:kind, :status).maximum(:amount)", "grouped maximum", "enum `status`"),
-        ("Entry.group(:status).group(:kind).sum(:amount)", "grouped sum", "enum `status`"),
         ("Entry.group(:kind).minimum(\"entries.amount * 2\")", "grouped minimum", "not a column"),
     ] {
         let errors = app(call).check_errors();

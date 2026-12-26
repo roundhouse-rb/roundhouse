@@ -1641,7 +1641,9 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1444 with `sum_decimal` and `_decimal_value` (+3, relation.rb and connection.rb): what an aggregate over a decimal
     // column answers is the model's BigDecimal, or a Float for one that has none.
     // MEASURED 1447 with the two together.
-    const CEILING: usize = 1447;
+    // MEASURED 1451 with `average` (relation.rb), `toggle` and `toggle!` (connection.rb), +4: a row's value, and a column named
+    // at run time.
+    const CEILING: usize = 1451;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

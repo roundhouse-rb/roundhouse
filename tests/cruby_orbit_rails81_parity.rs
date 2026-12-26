@@ -790,13 +790,15 @@ conn.add_index(:spaced_tbl, [:"first name"])
 conn.add_index(:spaced_tbl, "lower(name)", name: "idx_spaced_lower_name")
 raise "spaced column index missing" unless conn.indexes(:spaced_tbl).any? { |idx| idx.columns == ["first name"] }
 
-# 2g. SchemaDumper preserves high-precision decimal defaults, Schema.define records older versions,
-#     and DatabaseTasks.load_ruby_schema loads SchemaDumper output with indexes, checks, and FKs
+# 2g. SchemaDumper preserves high-precision decimal defaults and structured JSON defaults,
+#     Schema.define records older versions, and DatabaseTasks.load_ruby_schema recreates
+#     dropped tables with indexes, checks, FKs, and valid JSON defaults
 conn.create_table(:dec_parents, force: true) { |t| t.string :label }
 conn.create_table(:dec_items, force: true) do |t|
   t.decimal :big_num, precision: 20, scale: 0, default: "9007199254740993", null: false
   t.integer :dec_parent_id
   t.integer :amount, default: 0, null: false
+  t.json :prefs, default: { "theme" => "dark", "items" => [1, nil] }, null: false
 end
 conn.add_index(:dec_items, [:dec_parent_id], name: "idx_dec_items_parent")
 conn.add_check_constraint(:dec_items, "amount >= 0", name: "chk_dec_amount_nonneg")
@@ -823,17 +825,60 @@ Dir.mktmpdir do |dir|
   end
 end
 
-# Load dumped schema cleanly via DatabaseTasks.load_ruby_schema
+# Drop tested tables first so load_ruby_schema proves it recreates everything from scratch
+conn.drop_table(:dec_items)
+conn.drop_table(:dec_parents)
+raise "dec_items should be absent before load_ruby_schema" if conn.table_exists?(:dec_items)
+raise "dec_parents should be absent before load_ruby_schema" if conn.table_exists?(:dec_parents)
 ActiveRecord::Tasks::DatabaseTasks.load_ruby_schema(dumped)
 raise "load_ruby_schema missing index" unless conn.index_exists?(:dec_items, :dec_parent_id)
 raise "load_ruby_schema missing check constraint" unless conn.check_constraints(:dec_items).any? { |c| c.name == "chk_dec_amount_nonneg" }
 raise "load_ruby_schema missing foreign key" unless conn.foreign_keys(:dec_items).any? { |fk| fk.to_table == "dec_parents" && fk.on_delete == :cascade }
+conn.execute("INSERT INTO dec_items (amount) VALUES (5)")
+stored_prefs = conn.select_value("SELECT prefs FROM dec_items LIMIT 1")
+parsed_prefs = JSON.parse(stored_prefs)
+raise "load_ruby_schema stored invalid JSON default: #{stored_prefs.inspect}" unless parsed_prefs == { "theme" => "dark", "items" => [1, nil] }
 
-# 2h. form_with_open_tag resolves record-valued url: and deduplicates html action
+# 2g2. change_column preserves inline UNIQUE and CHECK column constraints
+conn.execute("CREATE TABLE cc_strict (id integer PRIMARY KEY, code varchar(10) UNIQUE CHECK (length(code) > 0) NOT NULL)")
+conn.execute("INSERT INTO cc_strict (code) VALUES ('abc')")
+conn.change_column(:cc_strict, :code, :text)
+dup_failed = begin
+  conn.execute("INSERT INTO cc_strict (code) VALUES ('abc')")
+  false
+rescue ActiveRecord::StatementInvalid
+  true
+end
+raise "change_column dropped inline UNIQUE constraint" unless dup_failed
+chk_failed = begin
+  conn.execute("INSERT INTO cc_strict (code) VALUES ('')")
+  false
+rescue ActiveRecord::StatementInvalid
+  true
+end
+raise "change_column dropped inline CHECK constraint" unless chk_failed
+
+# 2h. form_with_open_tag resolves record-valued url:, deduplicates html action,
+#     and preserves explicit authenticity_token (including html: override)
 tag = ActionView::ViewHelpers.form_with_open_tag(model: a1, url: a1, html: { action: "/old", class: "f" })
 raise "record url not resolved: #{tag}" unless tag.include?("action=\"/articles/#{a1.id}\"")
 raise "duplicate action attribute emitted: #{tag}" if tag.scan(/\baction=/).length != 1
 raise "stale /old action remained: #{tag}" if tag.include?("/old")
+
+prev_omitted = ActionView::ViewHelpers.instance_variable_get(:@omit_token_fields)
+prev_switched = ActionController.forgery_switched_off
+begin
+  ActionView::ViewHelpers.instance_variable_set(:@omit_token_fields, false)
+  ActionController.set_forgery_switched_off(false)
+  tok_tag = ActionView::ViewHelpers.form_with_open_tag(url: "/submit", authenticity_token: "provided-token")
+  raise "explicit authenticity_token not preserved: #{tok_tag}" unless tok_tag.include?('value="provided-token"')
+  nested_tok_tag = ActionView::ViewHelpers.form_with_open_tag(url: "/submit", authenticity_token: false, html: { authenticity_token: "nested-token", class: "x" })
+  raise "nested html authenticity_token not preserved: #{nested_tok_tag}" unless nested_tok_tag.include?('value="nested-token"')
+  raise "nested authenticity_token leaked onto <form> tag: #{nested_tok_tag}" if nested_tok_tag.split(">", 2).first.include?("authenticity_token=")
+ensure
+  ActionView::ViewHelpers.instance_variable_set(:@omit_token_fields, prev_omitted)
+  ActionController.set_forgery_switched_off(prev_switched)
+end
 
 # 2i. UnloadedCollectionProxy count agrees with to_a if owner.id mutates in place
 a1 = Article.create!(title: { "k" => "v" }, body: "Long enough body text for article 1")
@@ -872,6 +917,80 @@ Dir.mktmpdir do |dir|
   ensure
     SecMetaBase.remove_connection
   end
+end
+
+# 2l. Pooled SQLite3Adapter writes invalidate the query cache, and checking in a closed handle replaces it
+ActiveRecord::Base.cache do
+  _c1 = Article.where(id: a1.id).pluck(:body).first
+  pooled = ActiveRecord::Base.connection_pool.checkout
+  begin
+    pooled.execute("UPDATE articles SET body = 'Updated via pooled adapter execute' WHERE id = #{a1.id}")
+  ensure
+    ActiveRecord::Base.connection_pool.checkin(pooled)
+  end
+  c2 = Article.where(id: a1.id).pluck(:body).first
+  raise "query cache was not invalidated by pooled SQLite3Adapter#execute (got #{c2.inspect})" unless c2 == "Updated via pooled adapter execute"
+end
+
+c_closed = ActiveRecord::Base.connection_pool.checkout
+unless c_closed.instance_variable_get(:@__rh_lease_pool) == :borrowed_lease
+  c_closed.raw_connection.close
+  ActiveRecord::Base.connection_pool.checkin(c_closed)
+  c_fresh = ActiveRecord::Base.connection_pool.checkout
+  begin
+    raise "replacement handle after closed checkin should be active" unless c_fresh.active?
+  ensure
+    ActiveRecord::Base.connection_pool.checkin(c_fresh)
+  end
+else
+  ActiveRecord::Base.connection_pool.checkin(c_closed)
+end
+
+# 2m. ActiveJob custom deserialize on claimed metadata does not expose surplus payload args,
+#     preserves custom self.arguments = ..., and isolates deserialize errors in local retries
+CustomDeserJob = Class.new(ActiveJob::Base) do
+  class DeserializeBoom < StandardError; end
+  discard_on DeserializeBoom
+  class << self
+    attr_accessor :seen_in_deserialize, :seen_in_perform, :fail_once
+  end
+  def deserialize(job_data)
+    super
+    if self.class.fail_once
+      self.class.fail_once = false
+      raise DeserializeBoom, "boom during retry deserialize"
+    end
+    self.class.seen_in_deserialize = arguments.dup
+    self.arguments = ["rewritten"]
+  end
+  def perform(x)
+    self.class.seen_in_perform = arguments.dup
+  end
+end
+CustomDeserJob.seen_in_deserialize = nil
+CustomDeserJob.seen_in_perform = nil
+CustomDeserJob.fail_once = false
+Fiber[:rh_executing_job_data] = {
+  "job_class" => "CustomDeserJob",
+  "job_id" => "jid-1",
+  "arguments" => ["checked", { "_aj_globalid" => "gid://app/Article/#{a1.id}" }],
+  "executions" => 1
+}
+begin
+  CustomDeserJob.new.perform("checked")
+ensure
+  Fiber[:rh_executing_job_data] = nil
+end
+raise "custom deserialize saw surplus payload args: #{CustomDeserJob.seen_in_deserialize.inspect}" unless CustomDeserJob.seen_in_deserialize == ["checked"]
+raise "custom deserialize self.arguments= was overwritten: #{CustomDeserJob.seen_in_perform.inspect}" unless CustomDeserJob.seen_in_perform == ["rewritten"]
+
+# Local retry isolates deserialize failure through discard_on instead of escaping unhandled
+CustomDeserJob.fail_once = true
+Fiber[:rh_executing_job_data] = { "job_class" => "CustomDeserJob", "job_id" => "jid-2", "arguments" => ["ok"], "executions" => 2 }
+begin
+  CustomDeserJob.new.perform("ok")
+ensure
+  Fiber[:rh_executing_job_data] = nil
 end
 
 puts "OK"

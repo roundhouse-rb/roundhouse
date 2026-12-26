@@ -225,13 +225,7 @@ module ActiveJob
       enqueued = Fiber[:rh_performing_enqueued_job]
       Fiber[:rh_performing_enqueued_job] = false
       exec_data = Fiber[:rh_executing_job_data]
-      if exec_data
-        Fiber[:rh_executing_job_data] = nil
-        if exec_data.is_a?(Hash)
-          deserialize(exec_data) if respond_to?(:deserialize)
-          self.provider_job_id = exec_data["provider_job_id"] if exec_data.key?("provider_job_id") && respond_to?(:provider_job_id=)
-        end
-      end
+      Fiber[:rh_executing_job_data] = nil if exec_data
       retry_state = Fiber[:rh_job_retry_state]
       if retry_state
         Fiber[:rh_job_retry_state] = nil
@@ -241,7 +235,7 @@ module ActiveJob
         end
       end
       @arguments = kwargs.empty? ? args : (args + [kwargs])
-      @_rh_arguments_hydrated_from = defined?(@arguments_json) ? @arguments_json : :explicit if exec_data
+      @_rh_arguments_hydrated_from = :explicit
       @executions = 1 if @executions.nil? || @executions == 0
       @exception_executions = {} if @exception_executions.nil?
       begin
@@ -249,6 +243,28 @@ module ActiveJob
           args = args.map { |a| ActiveJob.rh_deserialize_enqueued_arg(a) }
           kwargs = kwargs.transform_values { |v| ActiveJob.rh_deserialize_enqueued_arg(v) } unless kwargs.empty?
           @arguments = kwargs.empty? ? args : (args + [kwargs])
+          @_rh_arguments_hydrated_from = :explicit
+        end
+        if exec_data.is_a?(Hash)
+          # Strip raw payload `"arguments"` before handing metadata to `deserialize`
+          # so custom hooks see only the registry-validated `@arguments` already
+          # installed above (never surplus/unchecked payload arguments) and any
+          # `self.arguments = ...` change made by a custom hook is preserved.
+          sanitized_meta = exec_data.reject { |k, _| k == "arguments" }
+          sanitized_meta["arguments"] = []
+          prev_flag = Fiber[:rh_deserializing_claimed_job]
+          Fiber[:rh_deserializing_claimed_job] = true
+          begin
+            deserialize(sanitized_meta) if respond_to?(:deserialize)
+          ensure
+            Fiber[:rh_deserializing_claimed_job] = prev_flag
+          end
+          self.provider_job_id = exec_data["provider_job_id"] if exec_data.key?("provider_job_id") && respond_to?(:provider_job_id=)
+          if retry_state
+            @executions = retry_state[:executions] unless retry_state[:executions].nil?
+            @exception_executions = retry_state[:exception_executions].dup if retry_state[:exception_executions].is_a?(Hash)
+          end
+          @executions = 1 if @executions.nil? || @executions == 0
         end
         if respond_to?(:_rh_run_job_callbacks, true)
           _rh_run_job_callbacks(:perform) do
@@ -504,13 +520,22 @@ module ActiveJob
         end
         retry_proc = -> {
           retried = new
-          retried.deserialize(serialized_retry) if serialized_retry.is_a?(Hash)
-          retried.executions = next_exec
-          retried.exception_executions = next_counts.dup
-          if kwargs.empty?
-            retried.perform(*args)
-          else
-            retried.perform(*args, **kwargs)
+          prev_exec_data = Fiber[:rh_executing_job_data]
+          prev_retry_state = Fiber[:rh_job_retry_state]
+          Fiber[:rh_executing_job_data] = serialized_retry if serialized_retry.is_a?(Hash)
+          Fiber[:rh_job_retry_state] = {
+            executions: next_exec,
+            exception_executions: next_counts.dup
+          }
+          begin
+            if kwargs.empty?
+              retried.perform(*args)
+            else
+              retried.perform(*args, **kwargs)
+            end
+          ensure
+            Fiber[:rh_executing_job_data] = prev_exec_data
+            Fiber[:rh_job_retry_state] = prev_retry_state
           end
           nil
         }
@@ -605,6 +630,7 @@ module ActiveJob
     end
 
     def deserialize(job_data)
+      return super if Fiber[:rh_deserializing_claimed_job]
       prev_json = defined?(@arguments_json) ? @arguments_json : nil
       res = super
       if defined?(@arguments_json) && @arguments_json != prev_json

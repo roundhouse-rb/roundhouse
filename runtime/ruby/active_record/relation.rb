@@ -1030,6 +1030,15 @@ module ActiveRecord
       spawn.unscope!(where: where)
     end
 
+    # Rails' `rewhere`: these conditions in place of the ones on the same columns.
+    def rewhere(conditions)
+      columns = conditions.keys.map { |name| name.to_s }
+      # A nested or qualified name is recorded by its column; a Range's condition, by none.
+      # Not a relation of the model's own scope, whose conditions would go with them.
+      Relation.new(@model, false).where(conditions).where_columns.each { |names| columns.concat(names) }
+      unscope(where: columns).where(conditions)
+    end
+
     # Rails' `unscope(:where)`: every WHERE condition goes, whatever
     # built it (a hash, raw SQL, a merge), and the create attributes
     # those conditions seeded. A `none` stays.
@@ -3184,6 +3193,13 @@ module ActiveRecord
       one_row
     end
 
+    # `take(n)`, which the lowering writes under this name: the rows as an Array.
+    def take_n(n)
+      loaded = @records
+      return loaded.first(n) unless loaded.nil?
+      limit(n).to_a
+    end
+
     # `take!` — `take`, raising `RecordNotFound` when there is no row, as
     # Rails' FinderMethods#take! does (`take || raise_record_not_found_exception!`).
     def take!
@@ -3361,6 +3377,24 @@ module ActiveRecord
     # Last n in relation order (Rails does not reverse the page).
     # Unloaded and unwindowed: reverse ORDER BY, LIMIT n, reverse rows.
     # Loaded or already LIMIT/OFFSET: in-memory tail of that window.
+    # Rails' `reverse_order`: each term the other way, and the key last first where there is none.
+    def reverse_order
+      rel = spawn
+      rel.reverse_order!
+      rel
+    end
+
+    def reverse_order!
+      own_lists
+      own_orders
+      reversed = []
+      reversed << "#{@table}.#{@model.primary_key} DESC" if @orders.empty?
+      @orders.each { |term| reversed << reverse_order_term(term) }
+      @orders = reversed
+      unload_records
+      self
+    end
+
     def last_n(n)
       n = sql_limit(n)
       loaded = @records
@@ -3571,6 +3605,15 @@ module ActiveRecord
       rows.length == 0 ? 0 : rows[0]["n"].to_i
     end
 
+    # `average(:col)`: nil with no rows to average. A Float, as `sum` is; CRuby makes it Rails' BigDecimal.
+    def average(expr)
+      raise NotImplementedError, "average(#{expr.inspect}) on a grouped relation" unless @groups.empty?
+      return nil if @null
+      # A limit or an offset can leave no row.
+      rows = ActiveRecord.adapter.select_rows(sum_sql(expr, "AVG"))
+      rows.empty? ? nil : rows[0]["n"]&.to_f
+    end
+
     # `sum(:col)` on a decimal column, which Rails answers as a BigDecimal.
     def sum_decimal(expr)
       raise NotImplementedError, "sum(#{expr.inspect}) on a grouped relation" unless @groups.empty?
@@ -3582,12 +3625,12 @@ module ActiveRecord
       @model._decimal_value(column, total.nil? ? 0 : total)
     end
 
-    def sum_sql(expr)
+    def sum_sql(expr, function = "SUM")
       name = expr.to_s
       term = expr.is_a?(Symbol) ? aggregate_column(name) : name
       # A distinct relation sums distinct values, as Rails writes `SUM(DISTINCT …)`; not twice when the String says it.
       dist = @distinct && !(expr.is_a?(String) && name.match?(/\bdistinct[\s(]/i)) ? "DISTINCT " : ""
-      sql = "#{cte_prefix}SELECT SUM(#{dist}#{term}) AS n FROM #{from_source}"
+      sql = "#{cte_prefix}SELECT #{function}(#{dist}#{term}) AS n FROM #{from_source}"
       joins = rendered_joins
       sql = "#{sql} #{joins.join(" ")}" if joins.length > 0
       sql = "#{sql} WHERE #{@wheres.join(" AND ")}" if @wheres.length > 0
@@ -4305,14 +4348,15 @@ module ActiveRecord
         col0 = columns[0]
         cast0 = schema_group_column(col0.to_s)
         first_key = unambiguous ? plain_keys[0].to_s : "v0"
-        return rows.map { |row| cast_schema_value(@model.decode_plucked(col0, row[first_key]), cast0) }
+        return rows.map { |row| cast_schema_value(@model.decode_plucked(cast0.nil? ? col0 : cast0, row[first_key]), cast0) }
       end
       casts = columns.map { |col| schema_group_column(col.to_s) }
       rows.map do |row|
         values = []
         columns.each_with_index do |col, index|
           row_key = unambiguous ? plain_keys[index].to_s : "v#{index}"
-          values << cast_schema_value(@model.decode_plucked(col, row[row_key]), casts[index])
+          cast = casts[index]
+          values << cast_schema_value(@model.decode_plucked(cast.nil? ? col : cast, row[row_key]), cast)
         end
         values
       end

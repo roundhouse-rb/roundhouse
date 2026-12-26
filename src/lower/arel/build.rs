@@ -119,6 +119,13 @@ pub fn try_build_arel_with_assocs(
             {
                 return None;
             }
+            // Not the stored value of an enum, which the runtime's `pluck` answers by label.
+            if let [arg] = args.as_slice()
+                && let Some(column) = column_name_arg(arg)
+                && registry.get(&owner).is_some_and(|class| class.label_columns.contains(&column))
+            {
+                return None;
+            }
             let primary_key = registry.get(&owner).and_then(|class| class.primary_key.as_ref());
             return apply_pluck(op, method, args, schema, primary_key).map(|op| (op, owner));
         }

@@ -31,6 +31,7 @@ pub mod params;
 mod params_values;
 mod params_sources;
 mod permit_splat;
+mod rendered_html;
 mod typed_update;
 pub(crate) mod respond_with;
 pub mod params_wrapper;
@@ -1293,8 +1294,7 @@ fn subclass_template_hooks(
                     false,
                     &[],
                     overlaid(controller, controllers),
-                    &[],
-                );
+                    &[], &[]);
                 if passes_locals
                     && let Some(contract) = view_ivars.get(&(module.clone(), stem.clone()))
                     && !contract.is_jbuilder
@@ -1856,6 +1856,8 @@ fn build_methods(
                 block_param: None,
             });
         }
+        // What a handler's parameter became: it holds the exception until the handler writes it.
+        let rescued = [Symbol::from("__rescued")];
         lower_dispatcher_bodies(&mut chain, &mut rescues, |body| {
             lower_action_body(
                 body, controller, "process_action", &privs, &params_privs, &json_helpers,
@@ -1863,8 +1865,7 @@ fn build_methods(
                 format_breadth, &shadows, route_id_segments, false, false, false, None, None, &[],
                 /*preserve_named_layout=*/ true, overlaid(controller, all_controllers),
                 &descendant_method_names(controller, all_controllers),
-                &ancestor_view_modules(controller, all_controllers),
-            ).0
+                &ancestor_view_modules(controller, all_controllers), &rescued).0
         });
         // Template lowering can introduce a read of self.action_name.
         let default_render_sym = Symbol::from("default_render");
@@ -3587,8 +3588,7 @@ fn reads_action_name(
             let c_mod = views_module_name(c);
             let (bound, _) = crate::emit::diagnostics::scope(|| rewrite_render_to_views(
                 e, c_mod.as_deref(), &[], view_ivars, partials,
-                "", false, false, &[], false, &ancestor_view_modules(c, all),
-            ));
+                "", false, false, &[], false, &ancestor_view_modules(c, all), &[]));
             if reads(&bound) {
                 return true;
             }
@@ -3598,8 +3598,7 @@ fn reads_action_name(
             if c.name != controller.name && own_module.is_some() {
                 let (sub_bound, _) = crate::emit::diagnostics::scope(|| rewrite_render_to_views(
                     e, own_module.as_deref(), &[], view_ivars, partials,
-                    "", false, false, &[], false, &ancestor_view_modules(controller, all),
-                ));
+                    "", false, false, &[], false, &ancestor_view_modules(controller, all), &[]));
                 return reads(&sub_bound);
             }
             false
@@ -3668,7 +3667,7 @@ mod action_name_probe_tests {
         let action = controller.actions().next().expect("index action");
         let (_, actual) = crate::emit::diagnostics::scope(|| {
             rewrite_render_to_views(&action.body, Some("Probes"), &[], &views,
-                &partials, "index", true, false, &[], false, &[])
+                &partials, "index", true, false, &[], false, &[], &[])
         });
         assert_eq!(actual.len(), 1, "actual lowering diagnostics: {actual:?}");
         assert!(matches!(&actual[0].kind,
@@ -4496,8 +4495,7 @@ fn action_to_method(
         /*preserve_named_layout=*/ false,
         overlaid(controller, all_controllers_for_params),
         &descendant_method_names(controller, all_controllers_for_params),
-        &ancestor_modules,
-    );
+        &ancestor_modules, &action_formals(a));
     if let Some(tail) = deferred_tail {
         deferred_out.insert(a.name.clone(), tail);
     }
@@ -4700,8 +4698,7 @@ fn synthesize_default_render_method(
             /*preserve_named_layout=*/ false,
             is_overlaid,
             &overridden_below,
-            &ancestor_modules,
-        );
+            &ancestor_modules, &[]);
         if let Some(tail) = deferred_tail {
             arms.push(crate::expr::Arm {
                 pattern: crate::expr::Pattern::Lit {
@@ -4837,6 +4834,11 @@ fn mark_param_kinds(sig: Ty, params: &[Param]) -> Ty {
 /// call to rewrite; redirect_to rewrite needs the bare ivar before
 /// route_helpers prefixes it; route_helpers needs to skip already-
 /// rewritten `RouteHelpers.x_path(...)` calls (they have a recv now).
+fn action_formals(a: &Action) -> Vec<Symbol> {
+    let named = a.params.fields.keys().chain(a.opt_params.iter().map(|(name, _)| name)).chain(a.kw_params.iter().map(|(name, _)| name));
+    named.chain(&a.kwrest_param).chain(&a.block_param).chain(&a.rest_param).cloned().collect()
+}
+
 fn lower_action_body(
     body: &Expr,
     controller: &Controller,
@@ -4866,6 +4868,7 @@ fn lower_action_body(
     // The Views modules of this controller's ancestors, nearest first,
     // where a bare partial name is looked up after its own.
     ancestor_modules: &[String],
+    formals: &[Symbol],
 ) -> (Expr, Option<Expr>) {
     // BEFORE everything else: this turns a helper the permit recognizer
     // could not read into one that yields the params class, so every
@@ -4995,8 +4998,7 @@ fn lower_action_body(
             preserve_named_layout,
             inheritor_modules,
             overlaid,
-            ancestor_modules,
-        )
+            ancestor_modules, formals)
     };
 
     // Keep the post-render pass too for any `head`/`render` forms produced

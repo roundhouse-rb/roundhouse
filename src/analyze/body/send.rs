@@ -225,6 +225,10 @@ impl<'a> BodyTyper<'a> {
                     cls.attributes.fields.contains_key(&Symbol::from("id")),
                     cls.primary_key.as_ref(),
                 );
+                // Not the reader's type, which the app may have replaced: a query answers the label whatever it does.
+                if cls.label_columns.contains(&name) {
+                    return Some(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() });
+                }
                 if cls.attributes.fields.is_empty() {
                     cls.instance_methods.get(&name).cloned()
                 } else {
@@ -456,7 +460,7 @@ impl<'a> BodyTyper<'a> {
         args: &[Expr],
         instance_self: Option<&Ty>,
     ) -> Option<Ty> {
-        if !matches!(method.as_str(), "minimum" | "maximum") {
+        if !matches!(method.as_str(), "minimum" | "maximum" | "average") {
             return None;
         }
         let model = match recv_ty? {
@@ -477,6 +481,13 @@ impl<'a> BodyTyper<'a> {
             _ => return None,
         };
         let value_ty = self.classes().get(model)?.attributes.fields.get(&column)?.clone();
+        if method.as_str() == "average" {
+            if matches!(recv_ty, Some(Ty::Class { .. })) && super::ClassInfo::source_class_method(self.classes(), model, method) {
+                return None;
+            }
+            // Not a grouped one, which no runtime computes: `diagnose_grouped_calculations` reports it.
+            return recv.and_then(Self::group_args_in_count_chain).is_none().then(|| union_of(Ty::Float, Ty::Nil));
+        }
         if let Some(group_args) = recv.and_then(Self::group_args_in_count_chain) {
             let key_ty = self.schema_grouped_key_ty(model, group_args).unwrap_or(Ty::Untyped);
             return Some(Ty::Hash { key: std::sync::Arc::new(key_ty), value: std::sync::Arc::new(value_ty) });

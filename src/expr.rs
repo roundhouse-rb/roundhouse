@@ -741,6 +741,18 @@ pub enum BoolOpSurface {
     Symbol,
     /// `and` / `or` — the keyword form (lower precedence).
     Word,
+    /// Not `Symbol`: `a&.b` differs from a written `a && a.b` on `false` (#620).
+    SafeNav,
+}
+
+pub const SAFE_NAV_TEMP: &str = "__safe_nav";
+
+/// Not the mark alone: a receiver bound to a `__safe_nav` temporary carries none.
+pub fn is_safe_navigation(op: BoolOpKind, surface: BoolOpSurface, left: &Expr) -> bool {
+    op == BoolOpKind::And
+        && (surface == BoolOpSurface::SafeNav
+            || matches!(&*left.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+                if name.as_str().strip_prefix(SAFE_NAV_TEMP).is_some_and(|at| !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit()))))
 }
 
 /// Piece of an interpolated string. Ingested from Prism's

@@ -507,6 +507,128 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
         }
     }
     crate::lower::for_each_hook_body(app, &mut |e| walk(e, &[], &absent, &gone, &unloadable));
+    // `raise BadRequest.new(…)` in a job, where only a controller has a `BadRequest` nested in it: `absent` leaves a
+    // nested class's name alone, as it does not say from where the class is found.
+    let nested_leaves: crate::det::HashSet<&str> = own.iter().filter_map(|o| Some(o.rsplit_once("::")?.1)).collect();
+    let up = Ancestry::of(app, &own);
+    let not_found = |owner: &str, name: &str| {
+        nested_leaves.contains(name)
+            && !declared.contains(name)
+            && !const_set_names.may_make(name)
+            && index.owners(name).is_empty()
+            && !crate::gems::is_stdlib_namespace(name)
+            && !crate::gems::is_core_constant(&[name])
+            && !RAILS_BASE_EXCEPTIONS.contains(&name)
+            && up.scopes(owner).is_some_and(|scopes| {
+                scopes.iter().flat_map(|scope| owner_chain(scope)).all(|scope| {
+                    let full = if scope.is_empty() { name.to_string() } else { format!("{scope}::{name}") };
+                    !full_names.contains(&full) && !up.siblings.contains(&full)
+                })
+            })
+    };
+    crate::lower::for_each_owned_hook_body(app, &mut |owner, body| {
+        if let Some(owner) = owner {
+            mark_raised(body, &|name| not_found(owner.0.as_str(), name));
+        }
+    });
+}
+
+/// What `ActiveRecord::Base`, `ActionController::Base`, `ActiveJob::Base` and `ActionMailer::Base` answer of their
+/// own exceptions (`Base.constants` in Rails 8.1), which a class below them raises by the bare name.
+const RAILS_BASE_EXCEPTIONS: &[&str] = &[
+    "ColumnNotSerializableError",
+    "MinimumLengthError",
+    "NestedError",
+    "OpenRedirectError",
+    "PathRelativeRedirectError",
+    "TooManyRecords",
+    "UnsafeRedirectError",
+];
+
+/// The parent and mixins each of the app's classes was written with.
+struct Ancestry {
+    names: crate::det::HashSet<String>,
+    up: crate::det::HashMap<String, Vec<String>>,
+    /// A controller file's other classes, which no list of the app's classes holds.
+    siblings: crate::det::HashSet<String>,
+}
+
+impl Ancestry {
+    fn of(app: &App, own: &[String]) -> Self {
+        let mut up: crate::det::HashMap<String, Vec<String>> = crate::det::HashMap::default();
+        let mut add = |name: &str, parent: Option<&crate::ident::ClassId>, includes: Vec<crate::ident::ClassId>| {
+            let written = parent.cloned().into_iter().chain(includes).map(|c| c.0.as_str().to_string());
+            up.entry(name.to_string()).or_default().extend(written);
+        };
+        for c in &app.library_classes {
+            add(c.name.0.as_str(), c.parent.as_ref(), c.includes.clone());
+        }
+        for m in &app.models {
+            add(m.name.0.as_str(), m.parent.as_ref(), crate::analyze::model_includes(m));
+        }
+        for c in &app.controllers {
+            add(c.name.0.as_str(), c.parent.as_ref(), crate::analyze::controller_includes(c));
+        }
+        let siblings = app.controllers.iter().flat_map(|c| c.sibling_classes.iter().map(|s| s.name.as_str().to_string())).collect();
+        Ancestry { names: own.iter().cloned().collect(), up, siblings }
+    }
+
+    /// `owner` and every class and module above it, or None where one of them is not the app's or a Rails base class: what
+    /// that one holds is not known here.
+    fn scopes(&self, owner: &str) -> Option<Vec<String>> {
+        const RAILS_BASES: &[&str] = &[
+            "Object",
+            "StandardError",
+            "ActiveRecord::Base",
+            "ActionController::Base",
+            "ActionController::API",
+            "ActiveJob::Base",
+            "ActionMailer::Base",
+            "ActiveSupport::Concern",
+        ];
+        let mut scopes: Vec<String> = Vec::new();
+        let mut pending = vec![owner.to_string()];
+        while let Some(scope) = pending.pop() {
+            if scopes.contains(&scope) {
+                continue;
+            }
+            for written in self.up.get(&scope).into_iter().flatten() {
+                let bare = written.trim_start_matches("::");
+                if RAILS_BASES.contains(&bare) {
+                    continue;
+                }
+                let from: Vec<&str> = scope.split("::").collect();
+                let found = (0..=from.len())
+                    .rev()
+                    .filter(|k| *k == 0 || bare.len() == written.len())
+                    .map(|k| from[..k].iter().copied().chain(std::iter::once(bare)).collect::<Vec<_>>().join("::"))
+                    .find(|full| self.names.contains(full));
+                pending.push(found?);
+            }
+            scopes.push(scope);
+        }
+        Some(scopes)
+    }
+}
+
+/// Marks the class of `raise X`, `raise X, "…"` and `raise X.new(…)` where `not_found` says Ruby finds no `X`.
+fn mark_raised(e: &mut Expr, not_found: &dyn Fn(&str) -> bool) {
+    if let ExprNode::Send { recv: None, method, args, .. } = &mut *e.node
+        && method.as_str() == "raise"
+        && let Some(raised) = args.first_mut()
+    {
+        let class = match &mut *raised.node {
+            ExprNode::Send { recv: Some(class), method, .. } if method.as_str() == "new" => class,
+            _ => raised,
+        };
+        if let ExprNode::Const { path } = &*class.node
+            && let [name] = path.as_slice()
+            && not_found(name.as_str())
+        {
+            class.decisions |= crate::expr::ABSENCE_GUARDED;
+        }
+    }
+    e.node.for_each_child_mut(&mut |c| mark_raised(c, not_found));
 }
 
 /// Ruby ships this exact feature: a root such as `json`, or a path under one that Ruby's own library or a default gem

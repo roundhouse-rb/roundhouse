@@ -398,6 +398,62 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         return_kind: Some(ReturnKind::ClassRef("ActiveRecord::Promise")),
     },
     CatalogedMethod {
+        name: "second",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfOrNil),
+    },
+    CatalogedMethod {
+        name: "second",
+        receiver: ReceiverContext::Relation,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfOrNil),
+    },
+    CatalogedMethod {
+        name: "third",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfOrNil),
+    },
+    CatalogedMethod {
+        name: "third",
+        receiver: ReceiverContext::Relation,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfOrNil),
+    },
+    CatalogedMethod {
+        name: "fourth",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfOrNil),
+    },
+    CatalogedMethod {
+        name: "fourth",
+        receiver: ReceiverContext::Relation,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfOrNil),
+    },
+    CatalogedMethod {
+        name: "fifth",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfOrNil),
+    },
+    CatalogedMethod {
+        name: "fifth",
+        receiver: ReceiverContext::Relation,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfOrNil),
+    },
+    CatalogedMethod {
         name: "first",
         receiver: ReceiverContext::Class,
         effect: EffectClass::DbRead,
@@ -632,6 +688,13 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
     },
     CatalogedMethod {
         name: "reorder",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Builder,
+        return_kind: Some(ReturnKind::RelationOfSelf),
+    },
+    CatalogedMethod {
+        name: "reverse_order",
         receiver: ReceiverContext::Class,
         effect: EffectClass::DbRead,
         chain: ChainKind::Builder,
@@ -1344,6 +1407,13 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         return_kind: Some(ReturnKind::ArrayOfSelf),
     },
     CatalogedMethod {
+        name: "reverse_order",
+        receiver: ReceiverContext::Relation,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Builder,
+        return_kind: Some(ReturnKind::RelationOfSelf),
+    },
+    CatalogedMethod {
         name: "rewhere",
         receiver: ReceiverContext::Relation,
         effect: EffectClass::DbRead,
@@ -1701,7 +1771,7 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         receiver: ReceiverContext::Relation,
         effect: EffectClass::DbRead,
         chain: ChainKind::Terminal,
-        return_kind: Some(ReturnKind::Int),
+        return_kind: None,
     },
     CatalogedMethod {
         name: "minimum",
@@ -2093,6 +2163,7 @@ pub(crate) fn counted_relation_terminal(
     let runtime = match name {
         "first" => "first_n",
         "last" => "last_n",
+        "take" => "take_n",
         _ => return None,
     };
     let class = lookup(name, ReceiverContext::Class)?;

@@ -263,6 +263,14 @@ mod time_zone_readers;
 mod slot_text_app;
 #[path = "emit_and_run/slot_text.rs"]
 mod slot_text;
+#[path = "support/enum_values_app.rs"]
+mod enum_values_app;
+#[path = "emit_and_run/enum_values.rs"]
+mod enum_values;
+#[path = "support/relation_queries_app.rs"]
+mod relation_queries_app;
+#[path = "emit_and_run/relation_queries.rs"]
+mod relation_queries;
 #[path = "support/active_model_validation_app.rs"]
 mod active_model_validation_app;
 #[path = "emit_and_run/active_model_validation.rs"]
@@ -2944,13 +2952,13 @@ fn a_field_with_errors_renders_inside_field_with_errors_on_spinel() {
     field_with_errors_app().run_spinel(FIELD_WITH_ERRORS).assert_passes();
 }
 
-/// An app that replaces `field_error_proc` keeps its form fields as errors.
+/// An app whose own `field_error_proc` is not compiled keeps its form fields as errors.
 #[test]
 fn a_custom_field_error_proc_stays_an_error() {
     let (_emitted, errors) = emit_and_run::real_blog()
         .write(
             "config/initializers/field_error_proc.rb",
-            "Rails.application.config.action_view.field_error_proc = proc { |html_tag, _instance| html_tag }\n",
+            "Rails.application.config.action_view.field_error_proc = proc { |html_tag, instance| instance.object ? html_tag : html_tag }\n",
         )
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("field_error_proc")), "{errors:?}");
@@ -17578,6 +17586,20 @@ mod to_json_escapes;
 mod string_to_d;
 #[path = "emit_and_run/helper_text_methods.rs"]
 mod helper_text_methods;
+#[path = "support/render_to_string_html_app.rs"]
+mod render_to_string_html_app;
+#[path = "support/own_field_error_proc_app.rs"]
+mod own_field_error_proc_app;
+#[path = "support/lone_plural_form_app.rs"]
+mod lone_plural_form_app;
+#[path = "support/app_plurals_app.rs"]
+mod app_plurals_app;
+#[path = "emit_and_run/render_to_string_html.rs"]
+mod render_to_string_html;
+#[path = "emit_and_run/own_field_error_proc.rs"]
+mod own_field_error_proc;
+#[path = "emit_and_run/lone_plural_form.rs"]
+mod lone_plural_form;
 #[path = "emit_and_run/pluralize_words.rs"]
 mod pluralize_words;
 #[path = "emit_and_run/javascript_include_tag_extname.rs"]
@@ -23831,6 +23853,8 @@ mod has_many_target;
 mod has_many_writer;
 #[path = "emit_and_run/association_scopes.rs"]
 mod association_scopes;
+#[path = "emit_and_run/constant_list_growth.rs"]
+mod constant_list_growth;
 #[path = "emit_and_run/association_relation_calls.rs"]
 mod association_relation_calls;
 #[path = "emit_and_run/has_many_cardinality.rs"]
@@ -24135,6 +24159,10 @@ mod eager_load_string_join_order;
 mod enumerate_columns_select;
 #[path = "emit_and_run/integer_bind_key_object.rs"]
 mod integer_bind_key_object;
+#[path = "support/raise_undefined_app.rs"]
+mod raise_undefined_app;
+#[path = "emit_and_run/raise_undefined.rs"]
+mod raise_undefined;
 #[path = "support/nil_range_app.rs"]
 mod nil_range_app;
 #[path = "emit_and_run/nil_range.rs"]
@@ -24884,6 +24912,10 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/json_nullable_strings_app.rs"]
+mod json_nullable_strings_app;
+#[path = "emit_and_run/json_nullable_strings.rs"]
+mod json_nullable_strings;
 #[path = "support/json_render_writer_escape_app.rs"]
 mod json_render_writer_escape_app;
 #[path = "emit_and_run/as_json_keyword_call.rs"]
@@ -25113,6 +25145,14 @@ mod temporal_column_default;
 mod haml_attributes_app;
 #[path = "emit_and_run/haml_attributes.rs"]
 mod haml_attributes;
+#[path = "emit_and_run/superclass_conflicts.rs"]
+mod superclass_conflicts;
+#[path = "support/association_scope_times_app.rs"]
+mod association_scope_times_app;
+#[path = "emit_and_run/association_scope_times.rs"]
+mod association_scope_times;
+#[path = "support/safe_navigation_on_false_app.rs"]
+mod safe_navigation_on_false_app;
 #[path = "support/relation_past_array_app.rs"]
 mod relation_past_array_app;
 #[path = "emit_and_run/relation_past_array.rs"]
@@ -25133,3 +25173,17 @@ mod human_attribute_name_locale;
 mod direct_route_order_app;
 #[path = "emit_and_run/direct_route_order.rs"]
 mod direct_route_order;
+#[path = "support/hook_def_over_own_app.rs"]
+mod hook_def_over_own_app;
+#[path = "emit_and_run/hook_def_over_own.rs"]
+mod hook_def_over_own;
+#[path = "support/hook_alias_over_accessor_app.rs"]
+mod hook_alias_over_accessor_app;
+#[path = "emit_and_run/hook_alias_over_reader.rs"]
+mod hook_alias_over_reader;
+#[path = "emit_and_run/hook_alias_over_writer.rs"]
+mod hook_alias_over_writer;
+#[path = "support/undecided_owner_query_app.rs"]
+mod undecided_owner_query_app;
+#[path = "emit_and_run/undecided_owner_query.rs"]
+mod undecided_owner_query;

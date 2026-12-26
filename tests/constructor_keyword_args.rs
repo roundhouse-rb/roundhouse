@@ -515,21 +515,12 @@ fn string_aliases_and_unrelated_receivers_are_classified_conservatively() {
     let mut app = App::new();
     app.library_classes.extend(classes);
     let lower_diagnostics = roundhouse::session::analyze_and_lower(&mut app);
-    let assert_constructor_refused = |call: &str| {
-        let start = SOURCE.find(call).expect("source call") as u32;
-        assert!(
-            lower_diagnostics.iter().any(|diagnostic| {
-                diagnostic.span.start == start
-                    && matches!(
-                        &diagnostic.kind,
-                        roundhouse::diagnostic::DiagnosticKind::Unsupported { construct, .. }
-                            if construct.as_str() == "constructor keyword arguments"
-                    )
-            }),
-            "expected constructor refusal at {call:?}: {lower_diagnostics:#?}"
-        );
-    };
-    assert_constructor_refused("StringAliasedCustomNew.new(label: \"x\")");
+    // `alias_method "new", "factory"` is the `new` the Symbol form makes: the call keeps its keyword, and raises on it as in Ruby.
+    let aliased = SOURCE.find("StringAliasedCustomNew.new(label: \"x\")").expect("source call") as u32;
+    assert!(lower_diagnostics.iter().all(|diagnostic| diagnostic.span.start != aliased), "{lower_diagnostics:#?}");
+    let files = emit_library(&app);
+    assert!(files.iter().any(|file| file.content.contains("def self.new(other:)")), "the alias is emitted as `new`");
+    assert!(files.iter().any(|file| file.content.contains("StringAliasedCustomNew.new(label: \"x\")")), "the call is kept as written");
 
     let unrelated_call = "UnrelatedReceiverMutation.new(label: \"accepted\")";
     let start = SOURCE.find(unrelated_call).unwrap_or_else(|| {

@@ -94,6 +94,10 @@ pub(crate) fn apply_duration_lowering_for(app: &mut App, target: BuildTarget) {
         type_duration_constants(body, owner, &duration_constants);
         apply_duration_rewrites(body, temporal_predicates, time_operands, &defined)
     });
+    super::for_each_owned_association_scope(app, &mut |owner, _, body| {
+        type_duration_constants(body, Some(owner), &duration_constants);
+        apply_duration_rewrites(body, temporal_predicates, time_operands, &defined)
+    });
     // TEST BODIES TOO. `1.day.ago` is not a method on any target's
     // Integer — this pass IS what grounds it — so a test writing one
     // got `undefined method 'day' for an instance of Integer` and no

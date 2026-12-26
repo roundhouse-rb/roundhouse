@@ -350,9 +350,9 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
     ) {
         if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node {
             if let ExprNode::Var { name, .. } = &*r.node {
-                if matches!(method.as_str(), "first" | "last") && !args.is_empty() {
+                if matches!(method.as_str(), "first" | "last" | "take") && !args.is_empty() {
                     unrenamed_counted.insert(name.clone());
-                } else if matches!(method.as_str(), "first_n" | "last_n" | "more_than?") {
+                } else if matches!(method.as_str(), "first_n" | "last_n" | "take_n" | "more_than?") {
                     renamed_relation_counted.insert(name.clone());
                 }
             }
@@ -735,7 +735,7 @@ pub(crate) fn is_relation_refiner(method: &str) -> bool {
 /// are the same shape as `find_by` and need the same treatment (#558).
 fn requires_relation_receiver(method: &str) -> bool {
     is_relation_refiner(method)
-        || matches!(method, "find_by" | "find_by!" | "sole" | "find_sole_by" | "exists?")
+        || matches!(method, "find_by" | "find_by!" | "sole" | "find_sole_by" | "exists?" | "take_n" | "pick")
         // Not a lifted SELECT: Array answers none of the bulk writes, so the hydrated rows would raise NoMethodError.
         || matches!(method, "delete_all" | "update_all" | "destroy_all" | "touch_all")
         || builds_from_conditions(method)
@@ -751,7 +751,7 @@ fn builds_from_conditions(method: &str) -> bool {
 /// rows answer none of them as Rails does (`Array#count(obj)` counts equal elements, `Array#sum` adds the records), so
 /// the relation stays.
 fn is_column_calculation(method: &str, args: &[Expr]) -> bool {
-    matches!(method, "maximum" | "minimum" | "count" | "count_of" | "sum" | "sum_decimal" | "group_sum" | "group_sum_integer" | "group_count_of") && args.len() == 1
+    matches!(method, "maximum" | "minimum" | "average" | "count" | "count_of" | "sum" | "sum_decimal" | "group_sum" | "group_sum_integer" | "group_count_of") && args.len() == 1
 }
 
 /// The query a batch walk reads, which is not left to hydrated rows: an Array answers none of these, nor walks by

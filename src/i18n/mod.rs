@@ -32,6 +32,10 @@ pub const DEFAULT_ERRORS_FORMAT: &str = "%{attribute} %{message}";
 /// that answers a plain one as a Hash.
 pub const SUBTREE: &str = "names a subtree, which I18n answers as a Hash";
 
+/// Why a counted entry with only `one` or only `other` is not folded: the count that needs the other form raises when the
+/// call runs, with I18n's `InvalidPluralizationData`.
+pub const PLURAL_FORM: &str = "a count whose form a locale's entry may lack";
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Catalog {
     /// `config.i18n.default_locale`, `en` when the app sets none.
@@ -56,6 +60,9 @@ pub struct Catalog {
     /// app replaces Rails' `field_with_errors` wrapper.
     #[serde(default)]
     pub field_error_proc: Option<String>,
+    /// Whether that proc is compiled (`ingest::field_error_proc`), so a field with errors is handed to it.
+    #[serde(default)]
+    pub field_error_proc_compiled: bool,
     /// `config.i18n.available_locales`, this locale among them; empty
     /// when the app has only its default locale.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1123,6 +1130,9 @@ impl Catalog {
                     if catalog.opaque.contains(key) {
                         return Err(format!("`{key}` is not a String (an Array, a number or a boolean), which I18n answers as it is"));
                     }
+                    if call.counted && catalog.lacks_plural_form(key) {
+                        return Err(PLURAL_FORM.to_string());
+                    }
                     if catalog.is_subtree(key) {
                         return Err(format!("`{key}` {SUBTREE}"));
                     }
@@ -1188,7 +1198,13 @@ impl Catalog {
         out
     }
 
-/// Whether `key` has entries beneath it.
+    /// Whether `key` is a plural entry with one of `one` and `other`, which answers some counts and raises for the rest.
+    pub fn lacks_plural_form(&self, key: &str) -> bool {
+        let has = |form: &str| self.lookup(&format!("{key}.{form}")).is_some();
+        has("one") != has("other")
+    }
+
+    /// Whether `key` has entries beneath it.
     pub fn is_subtree(&self, key: &str) -> bool {
         let below = format!("{key}.");
         self.order.contains_key(key) || self.entries.range_from(&below).next().is_some_and(|(k, _)| k.starts_with(&below))
@@ -1794,7 +1810,11 @@ impl FormI18n {
         self.model_for_parameter(object_name).is_some()
     }
 
-    /// The app's own `field_error_proc`, which this wrapper does not model.
+    pub fn field_error_proc_compiled(&self) -> bool {
+        self.catalog.field_error_proc_compiled
+    }
+
+    /// The file that sets the app's own `field_error_proc`, compiled or not.
     pub fn field_error_proc(&self) -> Option<&str> {
         self.catalog.field_error_proc.as_deref()
     }

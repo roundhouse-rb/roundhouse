@@ -451,11 +451,13 @@ impl Compiler {
                         }
                     }
                 }
+                let mut as_written = false;
                 if let Some(id) = &head.id {
                     match find_top_level_pair(&body, "id") {
                         Some(range) => match classify_class_value(&body[range.0..range.1]) {
                             ClassValue::Scalar(v) => {
-                                // `id:` alone reads the local of its name.
+                                // `id:` alone reads the local of its name, where the Hash has it.
+                                as_written |= v.trim().is_empty();
                                 let v = if v.trim().is_empty() { " id" } else { v };
                                 body = splice(&body, range, &format!(" haml_id({id:?}, {})", v.trim_start()));
                             }
@@ -476,7 +478,7 @@ impl Compiler {
                 // latter must NOT be wrapped in `{ }`.
                 let hash_expr = if looks_like_hash_pairs(&body) {
                     let pairs = format!("{shortcuts}{body}");
-                    format!("{{ {} }}", sorted_pairs(&pairs, false).unwrap_or(pairs))
+                    format!("{{ {} }}", Some(&pairs).filter(|_| !as_written).and_then(|p| sorted_pairs(p, false)).unwrap_or(pairs))
                 } else if shortcuts.is_empty() {
                     body.clone()
                 } else {
@@ -737,7 +739,11 @@ fn sorted_pairs(body: &str, nested: bool) -> Option<String> {
             return None;
         }
         // Not dasherized at the top level, where Haml writes the name as given.
-        let name = normalize_hash_key(key).map(|n| if nested { n.replace('_', "-") } else { n })?;
+        let name = normalize_hash_key(key).map(|n| match key.strip_prefix(':').and_then(normalize_hash_key) {
+            // Its own quotes alone: `:"'z'"` is named `'z'`.
+            Some(name) if n.starts_with(['"', '\'']) => name,
+            _ => n,
+        }).map(|n| if nested { n.replace('_', "-") } else { n })?;
         let value = group[value_at..].trim();
         // Haml leaves a Hash with a bare `a:` in it to run time, in its source order.
         if value.is_empty() {

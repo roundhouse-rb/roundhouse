@@ -78,10 +78,16 @@ fn push_schema_symbol_list(
 /// `RoundhouseJsonColumn`.
 fn push_decode_plucked(
     methods: &mut Vec<MethodDef>,
-    owner: &ClassId,
+    model: &Model,
     table: &Table,
     runtime_relation: super::RuntimeRelation,
 ) {
+    let owner = &model.name;
+    let labels: Vec<(&Column, Expr)> = if runtime_relation == super::RuntimeRelation::Present {
+        table.columns.iter().filter_map(|c| Some((c, enum_plucked_label(model, c)?))).collect()
+    } else {
+        Vec::new()
+    };
     let array_cols: Vec<&Column> = table.columns.iter().filter(|c| c.array_stored).collect();
     let json_cols: Vec<&Column> = if runtime_relation == super::RuntimeRelation::Present {
         table
@@ -93,7 +99,7 @@ fn push_decode_plucked(
         Vec::new()
     };
     let declared: Vec<&Column> = table.columns.iter().filter(|c| c.in_database.is_some()).collect();
-    if array_cols.is_empty() && json_cols.is_empty() && declared.is_empty() {
+    if array_cols.is_empty() && json_cols.is_empty() && declared.is_empty() && labels.is_empty() {
         return;
     }
     let column = Symbol::from("column");
@@ -141,7 +147,13 @@ fn push_decode_plucked(
             Ty::Untyped,
         );
     }
-    for col in declared.into_iter().rev() {
+    for (col, label) in labels.into_iter().rev() {
+        body = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::If { cond: col_eq(col), then_branch: label, else_branch: body }),
+            Ty::Untyped,
+        );
+    }
+    for col in declared.into_iter().filter(|c| !crate::dialect::enum_reads_label(model, &c.name)).rev() {
         let cast = slot_cast(col, with_ty(var_ref(value.clone()), Ty::Untyped));
         body = with_ty(
             Expr::new(Span::synthetic(), ExprNode::If { cond: col_eq(col), then_branch: cast, else_branch: body }),
@@ -1190,7 +1202,7 @@ pub(super) fn push_schema_methods(
     if table.columns.iter().any(|c| json_coder.contains(&c.name)) {
         push_schema_symbol_list(methods, owner, "schema_json_coder_columns", table, |c| json_coder.contains(&c.name));
     }
-    push_decode_plucked(methods, owner, table, runtime_relation);
+    push_decode_plucked(methods, model, table, runtime_relation);
     push_encode_written(methods, owner, table);
     push_schema_symbol_list(methods, owner, "schema_time_columns", table, |c| {
         matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time)
@@ -6184,6 +6196,40 @@ fn nil_guarded_as(col: &Column, raw: Expr, call: Expr, when_nil: Expr) -> Expr {
         Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: when_nil, else_branch: call }),
         ty,
     )
+}
+
+/// `value`, an enum column's stored value as a query answers it, by its label: Rails casts what `pluck` and a grouped
+/// calculation read with the attribute's type.
+fn enum_plucked_label(model: &Model, col: &Column) -> Option<Expr> {
+    if !crate::dialect::enum_reads_label(model, &col.name) {
+        return None;
+    }
+    let value = || with_ty(var_ref(Symbol::from("value")), Ty::Untyped);
+    let (_, _, value_ty) = enum_arrays(model, col)?;
+    let (labels, values, _) = enum_array_refs(model, col, &value_ty);
+    let str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+    let call = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveRecord")] })),
+                method: Symbol::from(if value_ty == Ty::Int { "enum_label" } else { "enum_label_str" }),
+                args: vec![value(), labels, values],
+                block: None,
+                parenthesized: true,
+            },
+        ),
+        str_or_nil.clone(),
+    );
+    let when_nil = match enum_nil_label(model, col) {
+        Some(label) => with_ty(lit_str(label), Ty::Str),
+        None => with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }), Ty::Nil),
+    };
+    let is_nil = with_ty(
+        Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(value()), method: Symbol::from("nil?"), args: vec![], block: None, parenthesized: false }),
+        Ty::Bool,
+    );
+    Some(with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: when_nil, else_branch: call }), str_or_nil))
 }
 
 /// `@status`'s label, the reader Rails generates for an enum: `"archived"` where the column stores 2 (or `"a"`).

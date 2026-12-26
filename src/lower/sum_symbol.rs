@@ -227,7 +227,7 @@ fn chain_has_group(mut expr: &Expr) -> bool {
 }
 
 /// Each decimal column with its scale: 0 for a precision alone, `None` for a bare `t.decimal`.
-fn decimal_columns(table: &crate::schema::Table) -> Vec<(Symbol, Option<u8>)> {
+pub(crate) fn decimal_columns(table: &crate::schema::Table) -> Vec<(Symbol, Option<u8>)> {
     let scale = |c: &crate::schema::Column| match c.col_type {
         crate::schema::ColumnType::Decimal { precision, scale } => Some((c.name.clone(), precision.map(|_| scale.unwrap_or(0)))),
         _ => None,

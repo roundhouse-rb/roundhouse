@@ -19,13 +19,20 @@ class Object
     # A record answers for itself: `ActiveRecord::Core` declares `blank?`
     # and `present?`, so in Rails a record never arrives here and its
     # `empty?` is never asked. The emitted record declares neither, so the
-    # question is asked here instead, before the generic form.
-    return false if defined?(::ActiveRecord::Base) && is_a?(::ActiveRecord::Base)
+    # question is asked here instead, before the generic form — of the
+    # class, since `is_a?` is a method an app may answer as it likes.
+    return false if defined?(::ActiveRecord::Base) && ::ActiveRecord::Base === self
 
     respond_to?(:empty?) ? !!empty? : !self
   end
 
   def present?
+    # `ActiveRecord::Core` declares `present?` as its own `true`, not as
+    # the opposite of `blank?`, so a model that answers `blank?` itself —
+    # a null object's, say — is still present in Rails. Asked of the
+    # class, as `blank?` above asks.
+    return true if defined?(::ActiveRecord::Base) && ::ActiveRecord::Base === self
+
     !blank?
   end
 

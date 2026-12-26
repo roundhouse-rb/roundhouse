@@ -2637,6 +2637,16 @@ impl<'a> BodyTyper<'a> {
         // The call's arguments, under a name the `Ty::Class { id, args }`
         // pattern below does not shadow.
         let call_args = args;
+        // `Module#===`, asked of the class rather than of the value:
+        // `ActiveRecord::Base === value`. A boolean, like the `is_a?`
+        // it mirrors, and the only form of the question that is not a
+        // method on the value — which an app may answer as it likes and
+        // a `BasicObject` does not have at all. The class side only:
+        // `Proc#===` calls the proc and answers what the proc answers,
+        // and `Range#===` / `Regexp#===` are typed with their receivers.
+        if method.as_str() == "===" && !instance_receiver && call_args.len() == 1 {
+            return Ty::Bool;
+        }
         // Universal Ruby methods — available on every object regardless
         // of receiver type. Resolved first so `nil?`, `is_a?`, etc.
         // don't fall through to per-type method tables that would miss.

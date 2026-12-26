@@ -636,13 +636,22 @@ fn classify(ty: Option<&Ty>, defs: &AppDefinitions) -> Grounding {
                 // `rich_text.blank?` / `content.blank?` emit as `false` — wrong
                 // for an empty body.
                 OwnDispatch
-            } else if last == "Relation" || last == "Errors" || defs.own_empty.contains(last) {
+            } else if last == "Relation"
+                || last == "Errors"
+                || (defs.own_empty.contains(last) && !defs.records.contains(id))
+            {
                 // Registry classes the analyzer types but the app
                 // doesn't define: ActiveRecord::Relation and
                 // ActiveModel::Errors both answer `empty?` (the
                 // transpiled runtime's `errors` reader is an Array).
                 // Folding either to never-blank would render
                 // errors_for-style guards unconditionally.
+                //
+                // A RECORD that declares `empty?` is not one of them,
+                // however it would answer: `ActiveRecord::Core` declares
+                // the predicates, so Rails answers them from there and
+                // never asks a record's `empty?`. Reading its answer here
+                // made `article.blank?` true for a record that is there.
                 Container { nilable: false, whitespace: false }
             } else if last == "ParamValue" || matches!(raw.trim_start_matches("::"), "Object" | "BasicObject") {
                 // Not a fold nor the method: a request value is a string, a hash or an array,

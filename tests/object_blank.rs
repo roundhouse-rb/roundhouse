@@ -90,10 +90,15 @@ end
 class PretendsType
   def is_a?(kind); true; end
 end
+class PretendsTypeEmpty
+  def is_a?(kind); true; end
+  def empty?; true; end
+end
 
 values = [NilString.new, EmptyString.new, EmptyValue.new, FullValue.new,
           TruthyEmptyValue.new, NilEmptyValue.new, InheritedEmptyValue.new,
-          IncludedEmptyValue.new, FalseEquality.new, PretendsType.new, Object.new,
+          IncludedEmptyValue.new, FalseEquality.new, PretendsType.new,
+          PretendsTypeEmpty.new, Object.new,
           nil, false, true, 0, 1.5, :"", :name, Time.at(0), [], [nil], {}, {a: nil},
           "", " \t\n\r\v\f", "\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005",
           "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000",
@@ -103,7 +108,7 @@ values.each do |value|
 end
 "##;
 
-const EXPECTED: &str = "false,true\nfalse,true\ntrue,false\nfalse,true\ntrue,false\nfalse,true\ntrue,false\ntrue,false\nfalse,true\nfalse,true\nfalse,true\ntrue,false\ntrue,false\nfalse,true\nfalse,true\nfalse,true\ntrue,false\nfalse,true\nfalse,true\ntrue,false\nfalse,true\ntrue,false\nfalse,true\ntrue,false\ntrue,false\ntrue,false\ntrue,false\nfalse,true\nfalse,true\nfalse,true\n";
+const EXPECTED: &str = "false,true\nfalse,true\ntrue,false\nfalse,true\ntrue,false\nfalse,true\ntrue,false\ntrue,false\nfalse,true\nfalse,true\ntrue,false\nfalse,true\ntrue,false\ntrue,false\nfalse,true\nfalse,true\nfalse,true\ntrue,false\nfalse,true\nfalse,true\ntrue,false\nfalse,true\ntrue,false\nfalse,true\ntrue,false\ntrue,false\ntrue,false\ntrue,false\nfalse,true\nfalse,true\nfalse,true\n";
 
 // Spinel represents UTF-8 and binary strings; the interpreted family also
 // supports ASCII-incompatible encodings, which Rails' regexp handles.

@@ -594,3 +594,59 @@ fn an_effectful_receiver_of_a_nil_only_model_is_left_as_the_call_it_was() {
     assert!(shelf.contains(".blank?"), "the call should still be the app's:\n{shelf}");
     assert!(!shelf.contains("ActiveSupport."), "{shelf}");
 }
+
+/// The MODEL's own `empty?`, which is the half of this the app declares
+/// for itself rather than above itself. `ActiveRecord::Core` declares
+/// both predicates, so Rails answers from there and never asks a record's
+/// `empty?`: a record that says it is empty is still `blank? == false`
+/// and `present? == true`, measured on 8.1.4. Reading that `empty?` as
+/// the record's blankness is what `own_empty` did, so `article.blank?`
+/// answered true for a record that is there, and `find_by`'s nilable one
+/// answered `article.nil? || article.empty?`. A record is not a container
+/// whatever it answers; only a `blank?` or `present?` it declares is
+/// dispatched to.
+#[test]
+fn a_models_own_empty_is_not_the_records_answer() {
+    const SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
+shelf = Shelf.new(article.id)
+raise "an empty? of the model's own" if shelf.own_blank? || !shelf.own_present?
+raise "a nilable record read through empty?" if shelf.maybe_blank?
+raise "the model still answers empty? itself" unless Article.find(article.id).empty?
+puts "a model's own empty? is not the record's answer"
+"##;
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  def empty? = true\n\n",
+        )
+        .write(
+            "app/models/shelf.rb",
+            r##"class Shelf
+  def initialize(id) = @id = id
+
+  def own_blank?
+    article = Article.find(@id)
+    article.blank?
+  end
+
+  def own_present?
+    article = Article.find(@id)
+    article.present?
+  end
+
+  def maybe_blank?
+    article = Article.find_by(id: @id)
+    article.blank?
+  end
+end
+"##,
+        )
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(
+        run.stdout.contains("a model's own empty? is not the record's answer"),
+        "{}",
+        run.stdout
+    );
+}

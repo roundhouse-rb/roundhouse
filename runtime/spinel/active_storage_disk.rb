@@ -187,6 +187,7 @@ module ActiveStorage
     # a urlencoded form posts for a file field — attaches nothing.
     def self.from_attachable(value)
       if value.is_a?(ActionDispatch::Http::UploadedFile)
+        value.rewind if value.respond_to?(:rewind)
         data = value.read.to_s
         filename = value.original_filename.to_s
         ct = ActiveStorage.identify_content_type(data, filename, value.content_type)

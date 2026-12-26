@@ -4951,8 +4951,8 @@ fn ingest_explicit_route(
                                 Some(r) => redirect_target = Some(r),
                                 None => {
                                     to_is_unsupported = Some(unmodeled_endpoint_kind(value));
-                                    if value.as_lambda_node().is_some() {
-                                        rack_endpoint_source = std::str::from_utf8(value.location().as_slice()).ok().map(str::to_string);
+                                    if let Some(lam) = value.as_lambda_node() {
+                                        rack_endpoint_source = rack_lambda_source_if_closed(&lam);
                                     }
                                 }
                             }
@@ -4975,8 +4975,8 @@ fn ingest_explicit_route(
                             // form that rebuilds the host): its helper is
                             // kept, its dispatch refused below.
                             to_is_unsupported = Some(unmodeled_endpoint_kind(value));
-                            if value.as_lambda_node().is_some() {
-                                rack_endpoint_source = std::str::from_utf8(value.location().as_slice()).ok().map(str::to_string);
+                            if let Some(lam) = value.as_lambda_node() {
+                                rack_endpoint_source = rack_lambda_source_if_closed(&lam);
                             }
                         }
                     }
@@ -5271,6 +5271,45 @@ fn ingest_explicit_route(
     }))
 }
 
+/// Return the source text of an inline Rack lambda endpoint only when it has
+/// no free local-variable reads capturing enclosing `routes.rb` bindings
+/// (which are unavailable inside `RouteTable.rack_endpoint`).
+fn rack_lambda_source_if_closed(lam: &ruby_prism::LambdaNode<'_>) -> Option<String> {
+    struct Checker {
+        bound: Vec<String>,
+        has_free: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Checker {
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            ruby_prism::visit_local_variable_write_node(self, node);
+            let name = constant_id_str(&node.name()).to_string();
+            if !self.bound.contains(&name) {
+                self.bound.push(name);
+            }
+        }
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            let name = constant_id_str(&node.name());
+            if !self.bound.iter().any(|b| b == name) {
+                self.has_free = true;
+            }
+        }
+    }
+    let mut checker = Checker { bound: Vec::new(), has_free: false };
+    for local in &lam.locals() {
+        let name = constant_id_str(&local).to_string();
+        if !checker.bound.contains(&name) {
+            checker.bound.push(name);
+        }
+    }
+    if let Some(body) = lam.body() {
+        ruby_prism::Visit::visit(&mut checker, &body);
+    }
+    if checker.has_free {
+        return None;
+    }
+    std::str::from_utf8(lam.location().as_slice()).ok().map(str::to_string)
+}
+
 fn ingest_root_route(
     call: &ruby_prism::CallNode<'_>,
     file: &str,
@@ -5314,8 +5353,8 @@ fn ingest_root_route(
                                 redirect_target = Some(r);
                             } else {
                                 unmodeled = Some(unmodeled_endpoint_kind(&assoc.value()));
-                                if assoc.value().as_lambda_node().is_some() {
-                                    rack_endpoint_source = std::str::from_utf8(assoc.value().location().as_slice()).ok().map(str::to_string);
+                                if let Some(lam) = assoc.value().as_lambda_node() {
+                                    rack_endpoint_source = rack_lambda_source_if_closed(&lam);
                                 }
                             }
                         }

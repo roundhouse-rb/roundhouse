@@ -214,7 +214,7 @@ module Main
         elsif down == "location"
           rk_loc = hv.to_s
         else
-          rk_extra[hk.to_s] = hv.to_s
+          rk_extra[hk.to_s] = hv.is_a?(Array) ? hv.map(&:to_s) : hv.to_s
         end
       end
       return [rk_status.to_i, rk_text, rk_ct, rk_loc, {}, rk_extra, {}, {}, {}, {}]

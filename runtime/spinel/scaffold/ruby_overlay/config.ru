@@ -122,6 +122,14 @@ end)
 # lambda, so CSS/JS stay identity. NOT around the whole app: the
 # hijack tuple `[-1, {}, []]` has no skip, so gzip wraps only run_rack.
 gzip = GzipCache.wrap(lambda { |env|
+  if Rails.application.respond_to?(:shard_resolver) && (resolver = Rails.application.shard_resolver) &&
+     defined?(ActionDispatch::Request) && defined?(ActiveRecord::Base) &&
+     ActiveRecord::Base.respond_to?(:connected_to)
+    shard = resolver.call(ActionDispatch::Request.new(env.to_h, {}))
+    if shard
+      return ActiveRecord::Base.connected_to(shard: shard) { Db.with_connection { Main.run_rack(env) } }
+    end
+  end
   Db.with_connection { Main.run_rack(env) }
 })
 

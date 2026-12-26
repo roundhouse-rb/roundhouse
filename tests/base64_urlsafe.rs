@@ -88,16 +88,30 @@ bad << "alphabet" if Base64.strict_decode64(alphabet).b != alphabet.unpack1("m0"
 wrapped = [all].pack("m")
 bad << "wrapped at 60 columns" if Base64.decode64(wrapped).b != wrapped.unpack1("m")
 # "ABCDEF" with bytes outside the alphabet spliced in, the neighbours of
-# each range among them: all skipped.
+# each range among them: skipped by permissive `decode64`, rejected by `strict_decode64`.
 ["QUJD\nREVG", "QU=JDRE==VG", "QUJ-DR_EVG", "QUJDéREVG", "QUJD\xffREVG", "QU JD\tREVG".b,
  "Q@U[J`D{R:EVG"].each do |s|
-  bad << "stray in #{s.inspect}" if Base64.strict_decode64(s).b != "ABCDEF".b
+  bad << "decode64 stray in #{s.inspect}" if Base64.decode64(s).b != "ABCDEF".b
+  raised = begin
+    Base64.strict_decode64(s)
+    false
+  rescue ArgumentError
+    true
+  end
+  bad << "strict_decode64 accepted stray in #{s.inspect}" unless raised
 end
 # And every one of the 192 byte values outside the alphabet, alone.
 (0..255).each do |b|
   next if alphabet.bytes.include?(b)
   s = "QUJD".b + b.chr.b + "REVG".b
-  bad << "byte #{b} not skipped" if Base64.strict_decode64(s).b != "ABCDEF".b
+  bad << "decode64 byte #{b} not skipped" if Base64.decode64(s).b != "ABCDEF".b
+  raised = begin
+    Base64.strict_decode64(s)
+    false
+  rescue ArgumentError
+    true
+  end
+  bad << "strict_decode64 accepted byte #{b}" unless raised
 end
 enc = ["x" * 3000].pack("m0")
 Base64.strict_decode64(enc)

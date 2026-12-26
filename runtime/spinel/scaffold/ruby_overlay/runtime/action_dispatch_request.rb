@@ -906,7 +906,10 @@ module ActionDispatch
             chunk = @read_pos >= bytes.bytesize ? "".b : bytes.byteslice(@read_pos, bytes.bytesize - @read_pos)
             @read_pos = bytes.bytesize
           else
-            return (outbuf ? outbuf.clear : nil) if @read_pos >= bytes.bytesize && length > 0
+            if @read_pos >= bytes.bytesize && length > 0
+              outbuf.clear if outbuf
+              return nil
+            end
             chunk = bytes.byteslice(@read_pos, length) || "".b
             @read_pos += chunk.bytesize
           end

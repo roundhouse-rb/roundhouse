@@ -433,12 +433,19 @@ module Db
   end
 
   def self.scopes
-    stack = Thread.current.thread_variable_get(:db_scopes)
+    stack = Thread.current[:db_scopes]
     if stack.nil?
       stack = []
-      Thread.current.thread_variable_set(:db_scopes, stack)
+      Thread.current[:db_scopes] = stack
     end
     stack
+  end
+
+  def self.check_writable!(sql)
+    if scope_prevent(false) && write_sql?(sql)
+      raise ActiveRecord::ReadOnlyError, "Write query attempted while in readonly mode: #{sql}"
+    end
+    nil
   end
 
   def self.scope_role(base)
@@ -1380,6 +1387,7 @@ module Db
 
   # exec's write path; the block runs the statement on the connection.
   def self.write(sql)
+    check_writable!(sql)
     Fiber[:rh_exec_rowid] = nil
     Fiber[:rh_exec_changes] = nil
     note_data_write(sql)
@@ -2200,6 +2208,7 @@ module Db
   end
 
   def self.prepare(sql)
+    check_writable!(sql)
     return prepare_marked(sql) if sql.include?("\x01")
     prepare_plain(sql)
   rescue SQLite3::Exception => e

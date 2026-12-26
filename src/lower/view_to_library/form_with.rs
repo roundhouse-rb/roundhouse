@@ -404,8 +404,14 @@ fn emit_form_inline(
                 },
             ));
             let opts_ref = || Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: opts_var.clone() });
+            let dyn_has_file = block_has_file_field(body, form_param.as_str(), ctx);
+            let open_args = if dyn_has_file {
+                vec![opts_ref(), Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } })]
+            } else {
+                vec![opts_ref()]
+            };
             out.push(accumulator_append_call(
-                view_helpers_call("form_with_open_tag", vec![opts_ref()]),
+                view_helpers_call("form_with_open_tag", open_args),
                 ctx,
             ));
             let inner_ctx = if let Some(param) = params.first() {

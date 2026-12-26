@@ -1060,11 +1060,13 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                 // An endpoint written in Ruby (lambda, proc, redirect
                 // block) has no controller action to dispatch: the route
                 // keeps its helper and is refused by name like an
-                // unenforceable requirement.
+                // unenforceable requirement — while preserving any earlier
+                // segment-pattern or format refusal so invalid constraints
+                // are never bypassed when Rack endpoints are enabled.
                 let refused = if controller.0.as_str()
                     == crate::ingest::routes::UNMODELED_ENDPOINT_CONTROLLER
                 {
-                    Some((ENDPOINT_REFUSAL.to_string(), action.as_str().to_string()))
+                    refused.or_else(|| Some((ENDPOINT_REFUSAL.to_string(), action.as_str().to_string())))
                 } else {
                     refused.or_else(|| ctx.guard_refusal())
                 };

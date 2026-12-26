@@ -3873,11 +3873,34 @@ module ActiveRecord
   # `_preload_<assoc>` directly from the row instead of issuing a second
   # `WHERE id IN (...)` preload query.
   module RelationEagerLoadBelongsTo
+    def _rh_resolve_belongs_to_join_alias(refl, target)
+      tgt_tbl = target.table_name.to_s
+      src_tbl = @model.table_name.to_s
+      fk = (refl.respond_to?(:foreign_key) && refl.foreign_key ? refl.foreign_key : "#{refl.name}_id").to_s
+      pk = (refl.respond_to?(:association_primary_key) && refl.association_primary_key ? refl.association_primary_key : target.primary_key).to_s
+      return nil if tgt_tbl.empty? || src_tbl.empty? || fk.empty? || pk.empty?
+
+      matched_aliases = []
+      join_re = /(?:INNER|LEFT(?:\s+OUTER)?)\s+JOIN\s+"?#{Regexp.escape(tgt_tbl)}"?(?:\s+(?:AS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?)?\s+ON\s+(.+?)(?=\s+(?:INNER|LEFT|RIGHT|FULL|CROSS)?\s*JOIN\b|\z)/im
+      @joins.each do |clause|
+        clause.to_s.scan(join_re) do |alias_cap, on_expr|
+          al = alias_cap && !alias_cap.empty? ? alias_cap : tgt_tbl
+          # Ignore SQL keywords accidentally captured as alias (e.g. ON)
+          al = tgt_tbl if al.casecmp?("ON")
+          lhs_a = /"?#{Regexp.escape(al)}"?\s*\.\s*"?#{Regexp.escape(pk)}"?\s*=\s*"?#{Regexp.escape(src_tbl)}"?\s*\.\s*"?#{Regexp.escape(fk)}"?/i
+          rhs_a = /"?#{Regexp.escape(src_tbl)}"?\s*\.\s*"?#{Regexp.escape(fk)}"?\s*=\s*"?#{Regexp.escape(al)}"?\s*\.\s*"?#{Regexp.escape(pk)}"?/i
+          if on_expr.match?(lhs_a) || on_expr.match?(rhs_a)
+            matched_aliases << al unless matched_aliases.include?(al)
+          end
+        end
+      end
+      matched_aliases.length == 1 ? matched_aliases[0] : nil
+    end
+
     def load_records
       return super if @null || @skip_preloading || @includes.empty? || !@from.nil? || !@group.nil? || @distinct
       return super unless @model.respond_to?(:reflect_on_association)
-      joined_sql = @joins.join(" ")
-      return super if joined_sql.empty?
+      return super if @joins.empty?
       eager_specs = []
       remaining_includes = []
       @includes.each do |spec|
@@ -3888,8 +3911,8 @@ module ActiveRecord
           preload_m = :"_preload_#{sym}"
           if target && target.respond_to?(:table_name) && target.respond_to?(:schema_columns) &&
              !target.schema_columns.empty? && @model.method_defined?(preload_m) &&
-             (joined_sql.include?("\"#{target.table_name}\"") || joined_sql.include?(" #{target.table_name} "))
-            eager_specs << [sym, target, preload_m]
+             (join_alias = _rh_resolve_belongs_to_join_alias(refl, target))
+            eager_specs << [sym, target, preload_m, join_alias]
             next
           end
         end
@@ -3899,8 +3922,8 @@ module ActiveRecord
 
       base_select = @select_sql.nil? ? @model._columns_sql : @select_sql
       extra_cols = []
-      spec_maps = eager_specs.map do |sym, target, preload_m|
-        q_tbl = ActiveRecord.adapter.quote_column_name(target.table_name)
+      spec_maps = eager_specs.map do |sym, target, preload_m, join_alias|
+        q_tbl = ActiveRecord.adapter.quote_column_name(join_alias)
         prefix = "__rh_el_#{sym}__"
         col_names = target.schema_columns.map(&:to_s)
         col_names.each do |c|

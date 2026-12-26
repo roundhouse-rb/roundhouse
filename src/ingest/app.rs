@@ -20726,33 +20726,150 @@ fn extract_config_shard_resolver(vfs: &dyn Vfs, dir: &Path) -> Option<String> {
 }
 
 /// Extract the `Rack::URLMap.new(...)` expression passed to `run` in the source
-/// app's `config.ru`, when present.
+/// app's `config.ru`, when present, preserving preceding top-level local setup
+/// assignments it references (or refusing if an unresolved local is required).
 fn extract_config_ru_url_map(vfs: &dyn Vfs, dir: &Path) -> Option<String> {
     let bytes = vfs.read(&dir.join("config.ru")).ok()?;
     let parsed = super::prism::parse_silent(&bytes);
-    struct Finder(Option<String>);
-    impl<'pr> ruby_prism::Visit<'pr> for Finder {
-        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-            if self.0.is_none()
-                && node.receiver().is_none()
-                && node.name().as_slice() == b"run"
-                && let Some(args) = node.arguments()
-            {
-                let items: Vec<_> = args.arguments().iter().collect();
-                if let [arg] = items.as_slice()
-                    && let Ok(src) = std::str::from_utf8(arg.location().as_slice())
-                    && src.contains("Rack::URLMap")
-                {
-                    self.0 = Some(src.trim().to_string());
-                    return;
+    let program = parsed.node().as_program_node()?;
+
+    struct LocalRefs {
+        reads: Vec<String>,
+        written: Vec<String>,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for LocalRefs {
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            ruby_prism::visit_local_variable_write_node(self, node);
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.written.contains(&name) {
+                self.written.push(name);
+            }
+        }
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.written.contains(&name) && !self.reads.contains(&name) {
+                self.reads.push(name);
+            }
+        }
+        fn visit_required_parameter_node(&mut self, node: &ruby_prism::RequiredParameterNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.written.contains(&name) {
+                self.written.push(name);
+            }
+        }
+        fn visit_optional_parameter_node(&mut self, node: &ruby_prism::OptionalParameterNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.written.contains(&name) {
+                self.written.push(name);
+            }
+            ruby_prism::visit_optional_parameter_node(self, node);
+        }
+        fn visit_rest_parameter_node(&mut self, node: &ruby_prism::RestParameterNode<'pr>) {
+            if let Some(id) = node.name() {
+                let name = super::util::constant_id_str(&id).to_string();
+                if !self.written.contains(&name) {
+                    self.written.push(name);
                 }
             }
-            ruby_prism::visit_call_node(self, node);
+        }
+        fn visit_keyword_rest_parameter_node(&mut self, node: &ruby_prism::KeywordRestParameterNode<'pr>) {
+            if let Some(id) = node.name() {
+                let name = super::util::constant_id_str(&id).to_string();
+                if !self.written.contains(&name) {
+                    self.written.push(name);
+                }
+            }
+        }
+        fn visit_required_keyword_parameter_node(&mut self, node: &ruby_prism::RequiredKeywordParameterNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.written.contains(&name) {
+                self.written.push(name);
+            }
+        }
+        fn visit_optional_keyword_parameter_node(&mut self, node: &ruby_prism::OptionalKeywordParameterNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.written.contains(&name) {
+                self.written.push(name);
+            }
+            ruby_prism::visit_optional_keyword_parameter_node(self, node);
+        }
+        fn visit_block_parameter_node(&mut self, node: &ruby_prism::BlockParameterNode<'pr>) {
+            if let Some(id) = node.name() {
+                let name = super::util::constant_id_str(&id).to_string();
+                if !self.written.contains(&name) {
+                    self.written.push(name);
+                }
+            }
         }
     }
-    let mut finder = Finder(None);
-    ruby_prism::Visit::visit(&mut finder, &parsed.node());
-    finder.0
+
+    let mut top_assigns: Vec<(String, String, Vec<String>)> = Vec::new();
+    for stmt in program.statements().body().iter() {
+        if let Some(lv) = stmt.as_local_variable_write_node() {
+            if let Ok(src) = std::str::from_utf8(stmt.location().as_slice()) {
+                let name = super::util::constant_id_str(&lv.name()).to_string();
+                let mut refs = LocalRefs { reads: Vec::new(), written: Vec::new() };
+                ruby_prism::Visit::visit(&mut refs, &lv.value());
+                top_assigns.push((name, src.trim().to_string(), refs.reads));
+            }
+            continue;
+        }
+        if let Some(call) = stmt.as_call_node()
+            && call.receiver().is_none()
+            && call.name().as_slice() == b"run"
+            && let Some(args) = call.arguments()
+        {
+            let items: Vec<_> = args.arguments().iter().collect();
+            if let [arg] = items.as_slice()
+                && let Ok(src) = std::str::from_utf8(arg.location().as_slice())
+                && src.contains("Rack::URLMap")
+            {
+                let mut refs = LocalRefs { reads: Vec::new(), written: Vec::new() };
+                ruby_prism::Visit::visit(&mut refs, arg);
+                if refs.reads.is_empty() {
+                    return Some(src.trim().to_string());
+                }
+                // Resolve transitive local dependencies against preceding top-level
+                // assignments in `config.ru`. If any required local is missing,
+                // refuse the URLMap extraction rather than emitting `NameError`.
+                let mut needed = refs.reads;
+                let mut selected: Vec<bool> = vec![false; top_assigns.len()];
+                let mut idx = 0;
+                while idx < needed.len() {
+                    let var = needed[idx].clone();
+                    idx += 1;
+                    let mut found = false;
+                    for (j, (name, _, deps)) in top_assigns.iter().enumerate() {
+                        if name == &var {
+                            selected[j] = true;
+                            found = true;
+                            for d in deps {
+                                if !needed.contains(d) {
+                                    needed.push(d.clone());
+                                }
+                            }
+                        }
+                    }
+                    if !found {
+                        return None;
+                    }
+                }
+                let mut block = String::from("begin\n");
+                for (j, (_, assign_src, _)) in top_assigns.iter().enumerate() {
+                    if selected[j] {
+                        block.push_str("  ");
+                        block.push_str(assign_src);
+                        block.push('\n');
+                    }
+                }
+                block.push_str("  ");
+                block.push_str(src.trim());
+                block.push_str("\nend");
+                return Some(block);
+            }
+        }
+    }
+    None
 }
 
 /// Shared test-support modules under `test/test_helpers/`, keyed by

@@ -8481,9 +8481,11 @@ fn apply_i18n_locales(files: &mut [(String, String)], app: &App) {
     // `.freeze`: a literal Array of literals frozen in place is one shared
     // object on CRuby 3.4+, and `I18n.locale` searches this list on every
     // call (once per element of a cached collection's keys).
+    let missing_flipped = crate::emit::ruby::expr::ruby_str_literal(&catalog.missing.flipped.join(","));
     let generated = format!(
-        "{HEAD}  def self.app_default_locale\n    {}\n  end\n\n  def self.app_available_locales\n    [{available}].freeze\n  end\n\n{}{TAIL}",
+        "{HEAD}  def self.app_default_locale\n    {}\n  end\n\n  def self.app_available_locales\n    [{available}].freeze\n  end\n\n  def self.app_missing_raises?\n    missing_raises({}, {missing_flipped})\n  end\n\n{}{TAIL}",
         sym(&catalog.locale),
+        catalog.missing.raises,
         i18n_config_source(&i18n_config_classes(app)),
     );
     for (path, content) in files.iter_mut() {

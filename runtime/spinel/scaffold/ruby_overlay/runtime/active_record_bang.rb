@@ -3548,21 +3548,31 @@ module ActiveRecord
     def select_one(sql, _name = nil)
       select_all(sql).to_a.first
     end
+
+    def raw_connection
+      bound_pool = defined?(@__rh_pool) && @__rh_pool ? @__rh_pool : Fiber[:rh_active_db_pool]
+      if bound_pool.nil? && defined?(::Db) && ::Db.respond_to?(:connection_slot) && ::Db.connection_slot(false) >= 0
+        raise NotImplementedError, "raw_connection is not carried in an app that routes by role and shard"
+      end
+      RawConnection.new(bound_pool)
+    end
   end
 
   class RawConnection
+    def initialize(pool = nil)
+      @pool = pool
+    end
+
     # SQLite3::Database#busy_handler_timeout= (milliseconds): forwards to the
-    # active CRuby SQLite3 connection handle when present so request-scoped or
-    # task-scoped lock wait adjustments match Rails' SQLite3 adapter.
+    # bound/active CRuby SQLite3 connection handle when present so request-scoped
+    # or task-scoped lock wait adjustments match Rails' SQLite3 adapter.
     def busy_handler_timeout=(milliseconds)
       ms = milliseconds.to_i
-      if defined?(::Db) && ::Db.respond_to?(:current_dbh)
-        dbh = ::Db.current_dbh
-        if dbh && dbh.respond_to?(:busy_handler_timeout=)
-          dbh.busy_handler_timeout = ms
-        elsif dbh && dbh.respond_to?(:busy_timeout=)
-          dbh.busy_timeout = ms
-        end
+      dbh = _rh_target_dbh
+      if dbh && dbh.respond_to?(:busy_handler_timeout=)
+        dbh.busy_handler_timeout = ms
+      elsif dbh && dbh.respond_to?(:busy_timeout=)
+        dbh.busy_timeout = ms
       end
       @busy_handler_timeout = ms
     end
@@ -3573,10 +3583,27 @@ module ActiveRecord
     end
 
     def execute(sql, *binds)
+      Db.check_writable!(sql) if defined?(::Db) && ::Db.respond_to?(:check_writable!)
       Db.empty_query_cache if defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
-      dbh = defined?(::Db) && ::Db.respond_to?(:current_dbh) ? ::Db.current_dbh : nil
-      raise "No active raw database connection" if dbh.nil?
-      binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
+      run_on = lambda do |dbh|
+        raise "No active raw database connection" if dbh.nil?
+        binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
+      end
+      if @pool && @pool.respond_to?(:with_active_db)
+        @pool.with_active_db { run_on.call(_rh_target_dbh) }
+      else
+        run_on.call(_rh_target_dbh)
+      end
+    end
+
+    private
+
+    def _rh_target_dbh
+      if @pool && @pool.respond_to?(:thread_handle)
+        @pool.thread_handle
+      elsif defined?(::Db) && ::Db.respond_to?(:current_dbh)
+        ::Db.current_dbh
+      end
     end
   end
 

@@ -1269,9 +1269,8 @@ module ActionView
       end
       raises = if options.key?(:raise)
         !!options[:raise]
-      elsif defined?(::I18n) && ::I18n.respond_to?(:missing_raises)
-        env = defined?(::Rails) && ::Rails.respond_to?(:env) ? ::Rails.env.to_s : ""
-        ::I18n.missing_raises(false, env)
+      elsif defined?(::I18n) && ::I18n.respond_to?(:app_missing_raises?)
+        !!::I18n.app_missing_raises?
       else
         false
       end
@@ -1292,6 +1291,32 @@ module ActionView
       return "" if model.nil?
       parts = model.is_a?(Array) ? model.compact : [model]
       return "" if parts.empty?
+      fmt = format.to_s
+      if defined?(RouteHelpers)
+        resolved = nil
+        if parts.length == 1
+          part = parts[0]
+          if part.respond_to?(:model_name)
+            persisted = !part.is_a?(Class) && part.respond_to?(:persisted?) && !!part.persisted?
+            if persisted
+              u = url_for(part).to_s
+              resolved = u unless u.empty?
+            else
+              rk = part.model_name.route_key.to_s
+              helper = :"#{rk}_path"
+              if !rk.empty? && RouteHelpers.respond_to?(helper) && RouteHelpers.method(helper).arity == 0
+                resolved = RouteHelpers.public_send(helper).to_s
+              end
+            end
+          end
+        else
+          u = url_for(parts).to_s
+          resolved = u unless u.empty?
+        end
+        if resolved && !resolved.empty?
+          return fmt.empty? ? resolved : "#{resolved}.#{escape_segment(fmt)}"
+        end
+      end
       segs = []
       parts.each do |part|
         if part.is_a?(Symbol) || part.is_a?(String)
@@ -1310,7 +1335,6 @@ module ActionView
       end
       return "" if segs.empty?
       path = "/#{segs.join('/')}"
-      fmt = format.to_s
       path = "#{path}.#{escape_segment(fmt)}" unless fmt.empty?
       path
     end
@@ -1318,7 +1342,7 @@ module ActionView
     # Runtime `<form ...>` opener + method override + CSRF hidden input for
     # dynamic `form_with(**opts) do ... end` calls whose options Hash is only
     # known at runtime.
-    def self.form_with_open_tag(opts)
+    def self.form_with_open_tag(opts, default_multipart = false)
       opts = opts.is_a?(Hash) ? opts : {}
       model = opts.key?(:model) ? opts[:model] : opts["model"]
       leaf = _form_model_leaf(model)
@@ -1365,7 +1389,14 @@ module ActionView
           html_opts[k.to_sym] = v
         end
       end
-      if opts[:multipart] || opts["multipart"] || (nested_html.is_a?(Hash) && (nested_html[:multipart] || nested_html["multipart"]))
+      explicit_mp = if nested_html.is_a?(Hash) && (nested_html.key?(:multipart) || nested_html.key?("multipart"))
+        nested_html.key?(:multipart) ? nested_html[:multipart] : nested_html["multipart"]
+      elsif opts.key?(:multipart) || opts.key?("multipart")
+        opts.key?(:multipart) ? opts[:multipart] : opts["multipart"]
+      else
+        default_multipart
+      end
+      if explicit_mp
         html_opts[:enctype] ||= "multipart/form-data"
       end
       html_opts[:action] = action

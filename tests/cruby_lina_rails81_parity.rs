@@ -390,6 +390,40 @@ class LinaShardsTest < ActionDispatch::IntegrationTest
     end
     assert_includes Article.pluck(:title), "Primary Only"
     refute_includes Article.pluck(:title), "Secondary Only"
+
+    # prevent_writes raises ActiveRecord::ReadOnlyError on both primary and secondary shards
+    assert_raises(ActiveRecord::ReadOnlyError) do
+      ApplicationRecord.connected_to(shard: :secondary, role: :writing, prevent_writes: true) do
+        Article.create!(title: "Should Fail Secondary", body: "Long enough body text for validation")
+      end
+    end
+    assert_raises(ActiveRecord::ReadOnlyError) do
+      ApplicationRecord.connected_to(shard: :default, role: :writing, prevent_writes: true) do
+        Article.create!(title: "Should Fail Primary", body: "Long enough body text for validation")
+      end
+    end
+
+    # Routing scope stack is isolated per fiber on the same thread
+    f_role = nil
+    f = Fiber.new do
+      ApplicationRecord.connected_to(shard: :secondary, role: :writing) do
+        Fiber.yield
+        f_role = ApplicationRecord.current_shard
+      end
+    end
+    f.resume
+    assert_equal :default, ApplicationRecord.current_shard
+    f.resume
+    assert_equal :secondary, f_role
+
+    # UploadedFile#read(length, outbuf) clears outbuf and returns nil at EOF
+    uf = ActionDispatch::Http::UploadedFile.new("hello", "hello.txt", "text/plain")
+    buf = +"seed"
+    assert_equal "hel", uf.read(3, buf)
+    assert_equal "hel", buf
+    assert_equal "lo", uf.read(3, buf)
+    assert_nil uf.read(3, buf)
+    assert_equal "", buf
   end
 end
 "#,

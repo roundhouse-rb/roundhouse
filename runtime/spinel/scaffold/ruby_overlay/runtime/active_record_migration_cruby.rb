@@ -3034,6 +3034,10 @@ module ActiveRecord
         @__rh_pool
       end
 
+      def raw_connection
+        ActiveRecord::RawConnection.new(@__rh_pool)
+      end
+
       def create_table(table, **opts, &block)
         Db.register_secondary_table(table.to_s, @__rh_pool) if defined?(Db) && Db.respond_to?(:register_secondary_table)
         @__rh_pool.with_active_db { super(table, **opts, &block) }
@@ -3198,6 +3202,7 @@ module ActiveRecord
       end
 
       def exec(sql)
+        Db.check_writable!(sql) if defined?(Db) && Db.respond_to?(:check_writable!)
         t0 = Db.sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
         dbh = thread_handle
         rowid = nil
@@ -3255,6 +3260,7 @@ module ActiveRecord
       end
 
       def prepare(sql)
+        Db.check_writable!(sql) if defined?(Db) && Db.respond_to?(:check_writable!)
         t0 = Db.sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
         dbh = thread_handle
         open = (dbh.instance_variable_get(:@rh_open) || Db.open_statements(dbh))

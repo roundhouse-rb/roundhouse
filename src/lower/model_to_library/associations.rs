@@ -328,7 +328,7 @@ pub(super) fn push_association_methods(
                     // wins, same as every other synthesizer here — the
                     // emit drops duplicate definitions, so an
                     // unguarded push would shadow the hand-written one.
-                    let ids = synth_has_many_id_reader(owner, name);
+                    let ids = synth_has_many_id_reader(owner, name, record_id_ty(models, target));
                     if !model_defines_instance_method(model, &ids.name)
                         && !methods.iter().any(|x| {
                             x.name == ids.name && x.receiver == MethodReceiver::Instance
@@ -1213,6 +1213,19 @@ fn through_ids_writer(
     Some(method)
 }
 
+/// The type of a record's `id`: a String where the table's key is a uuid, and the key's own where it has another name.
+pub(crate) fn record_id_ty(models: &[Model], target: &ClassId) -> Ty {
+    let Some(model) = models.iter().find(|m| m.name == *target) else { return Ty::Int };
+    // A column named `id` is what `id` reads, whatever `self.primary_key` names.
+    let fields = &model.attributes.fields;
+    match fields.get(&Symbol::from("id")).or_else(|| fields.get(model.primary_key.as_ref()?)) {
+        Some(Ty::Str) => Ty::Str,
+        Some(_) => Ty::Int,
+        // A key the table alone names.
+        None => Ty::Untyped,
+    }
+}
+
 /// `<singular>_ids` — the id list Rails generates for every has_many
 /// (`room.user_ids` for `has_many :users, through: :memberships`).
 ///
@@ -1237,7 +1250,7 @@ fn through_ids_writer(
 /// `:through` collection whose writer is synthesized, on the Ruby
 /// family; anywhere else it stays a NoMethodError rather than a
 /// half-writer.
-fn synth_has_many_id_reader(owner: &ClassId, name: &Symbol) -> MethodDef {
+fn synth_has_many_id_reader(owner: &ClassId, name: &Symbol, id_ty: Ty) -> MethodDef {
     let method_name =
         Symbol::from(format!("{}_ids", crate::naming::singularize(name.as_str())));
     // No leading underscore: Elixir reads `_name` as "deliberately
@@ -1296,10 +1309,9 @@ fn synth_has_many_id_reader(owner: &ClassId, name: &Symbol) -> MethodDef {
         receiver: MethodReceiver::Instance,
         params: Vec::new(),
         body,
-        // `id` is `Integer` on every model, so unlike `pluck` (whose
-        // own RBS hands back `Array[untyped]`) this projection can name
-        // the element type it actually produces.
-        signature: Some(fn_sig(vec![], Ty::Array { elem: std::sync::Arc::new(Ty::Int) })),
+        // Unlike `pluck`, whose own RBS hands back `Array[untyped]`, this
+        // projection can name the element type it produces.
+        signature: Some(fn_sig(vec![], Ty::Array { elem: std::sync::Arc::new(id_ty) })),
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),
         kind: AccessorKind::Method,

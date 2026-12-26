@@ -29,7 +29,7 @@ pub(crate) mod schema;
 pub use schema::col_storage_name;
 pub use schema::{own_column_predicate, shakeable_synthesized_names};
 pub(crate) mod validations;
-mod associations;
+pub(crate) mod associations;
 pub(crate) use associations::polymorphic_type_switch;
 pub(crate) mod broadcasts;
 pub(crate) mod markers;

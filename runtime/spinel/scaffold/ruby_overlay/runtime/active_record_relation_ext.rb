@@ -858,7 +858,7 @@ module ActiveRecord
         out[key] = case val_mode
         when :int then vv.to_i
         when :float then vv.to_f
-        when :sum_auto then vv.nil? ? 0 : (vv.is_a?(Integer) ? vv : vv.to_f)
+        when :sum_auto then vv.nil? ? 0 : (vv.is_a?(Integer) || vv.is_a?(BigDecimal) ? vv : vv.to_f)
         when :extreme then cast_val_col.nil? ? vv : cast_schema_value(vv, cast_val_col)
         else vv
         end
@@ -966,10 +966,50 @@ module ActiveRecord
     alias_method :rh_shared_sum, :sum
     alias_method :rh_shared_sum_integer, :sum_integer
 
+    # The scale of the decimal column an aggregate names, `false` when it names none.
+    def _decimal_aggregate_scale(expr)
+      column = extreme_cast_column(expr.to_s)
+      return false if column.nil? || !@model.schema_decimal_columns.include?(column)
+      @model.schema_decimal_scales[column]
+    end
+    private :_decimal_aggregate_scale
+
+    alias_method :rh_shared_cast_schema_value, :cast_schema_value
+
+    def cast_schema_value(value, column)
+      unless value.nil? || column.nil? || !@model.schema_decimal_columns.include?(column)
+        return ActiveSupport.cast_decimal_column(value, @model.schema_decimal_scales[column])
+      end
+      rh_shared_cast_schema_value(value, column)
+    end
+    private :cast_schema_value
+
     def sum(*args, &block)
       return to_a.sum(*args, &block) if block
       return to_a.sum if args.empty?
       expr = args[0]
+      scale = _decimal_aggregate_scale(expr)
+      return _float_sum(expr) if scale == false
+      return _float_sum(expr).transform_values { |value| ActiveSupport.cast_decimal_column(value, scale) } if @groups.length > 0
+      ActiveSupport.cast_decimal_column(@null ? 0 : _raw_sum(expr) || 0, scale)
+    end
+
+    # Not `_float_sum`: SQLite adds whole decimals as an Integer, whose last digits a Float drops.
+    def _raw_sum(expr)
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:prepare)
+        row = ActiveRecord.adapter.select_rows(sum_sql(expr))[0]
+        return row && row["n"]
+      end
+      stmt = Db.prepare(sum_sql(expr))
+      begin
+        Db.step?(stmt) ? Db.column_decimal_opt(stmt, 0) : nil
+      ensure
+        Db.finalize(stmt)
+      end
+    end
+    private :_raw_sum
+
+    def _float_sum(expr)
       if @groups.length > 0
         return {} if @null
         return grouped_sum(expr, false)
@@ -985,6 +1025,7 @@ module ActiveRecord
       end
       rh_shared_sum(expr)
     end
+    private :_float_sum
 
     def sum_integer(expr)
       if @groups.length > 0
@@ -1013,7 +1054,7 @@ module ActiveRecord
       grouped = {}
       ActiveRecord.adapter.select_rows(sql).each do |row|
         raw = row[alias_name]
-        grouped[grouped_key(row)] = integer_only || raw.nil? ? raw.to_i : raw.is_a?(Integer) ? raw : raw.to_f
+        grouped[grouped_key(row)] = integer_only || raw.nil? ? raw.to_i : raw.is_a?(Integer) || raw.is_a?(BigDecimal) ? raw : raw.to_f
       end
       grouped
     end
@@ -1097,6 +1138,7 @@ module ActiveRecord
 
     def group_sum(expr)
       return {} if @null
+      return sum(expr) unless _decimal_aggregate_scale(expr) == false
       unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
         return rh_shared_group_sum(expr)
       end
@@ -1930,7 +1972,8 @@ module ActiveRecord
           val
         end
       when :decimal
-        defined?(BigDecimal) && !val.is_a?(BigDecimal) ? BigDecimal(val.to_s) : val
+        scales = target_model.respond_to?(:schema_decimal_scales) ? target_model.schema_decimal_scales : nil
+        ActiveSupport.cast_decimal_column(val, scales && scales[attr_sym])
       else
         val
       end
@@ -4122,5 +4165,12 @@ module ActiveRecord
     def self.create_with(value)
       all.create_with(value)
     end
+  end
+end
+
+# A PostgreSQL numeric read by no column of a model (`select("price * 2 AS dbl")`) is a BigDecimal in Rails too.
+if defined?(Db) && Db.respond_to?(:numeric_value)
+  def Db.numeric_value(v)
+    ActiveSupport.cast_decimal_column(v, nil)
   end
 end

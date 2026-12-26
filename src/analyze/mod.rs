@@ -321,6 +321,14 @@ impl Analyzer {
 
         // Module → its own `include`s, for chasing concern-of-concern
         // chains when registering concern-declared model DSL below.
+        let module_ids_readers: HashSet<Symbol> = app
+            .library_classes
+            .iter()
+            .filter(|c| c.is_module)
+            .flat_map(|c| &c.methods)
+            .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str().ends_with("_ids"))
+            .map(|m| m.name.clone())
+            .collect();
         let module_include_map: HashMap<&ClassId, &Vec<ClassId>> = app
             .library_classes
             .iter()
@@ -1110,7 +1118,7 @@ impl Analyzer {
                 }
                 cls.instance_methods.insert(name, ty.clone());
                 cls.instance_methods.entry(writer).or_insert(ty);
-                for (name, ty) in association_builder_members(assoc) {
+                for (name, ty) in association_builder_members(assoc, &app.models, &module_ids_readers) {
                     cls.instance_methods.entry(name).or_insert(ty);
                 }
             }
@@ -1157,7 +1165,7 @@ impl Analyzer {
                                 }
                                 cls.instance_methods.entry(name).or_insert(ty.clone());
                                 cls.instance_methods.entry(writer).or_insert(ty);
-                                for (name, ty) in association_builder_members(assoc) {
+                                for (name, ty) in association_builder_members(assoc, &app.models, &module_ids_readers) {
                                     cls.instance_methods.entry(name).or_insert(ty);
                                 }
                             }
@@ -10821,13 +10829,26 @@ fn unknown_association_targets(app: &App, classes: &HashMap<ClassId, ClassInfo>)
 /// association, nil when there is none. campfire's `User::Bot` does
 /// `user.create_webhook!(url:)` on a `has_one :webhook`. Collections
 /// build through their proxy (`user.posts.build`), which the Array
-/// representation already answers, so `has_many` contributes nothing
-/// here.
-fn association_builder_members(assoc: &crate::dialect::Association) -> Vec<(Symbol, Ty)> {
+/// representation already answers, so `has_many` contributes only
+/// `<singular>_ids` (`synth_has_many_id_reader`).
+fn association_builder_members(
+    assoc: &crate::dialect::Association,
+    models: &[crate::dialect::Model],
+    module_ids_readers: &HashSet<Symbol>,
+) -> Vec<(Symbol, Ty)> {
     use crate::dialect::Association;
     let (name, target) = match assoc {
         Association::BelongsTo { name, target, polymorphic: false, .. }
         | Association::HasOne { name, target, .. } => (name, target),
+        Association::HasMany { name, target, .. } => {
+            let ids = Symbol::from(format!("{}_ids", crate::naming::singularize(name.as_str())));
+            // One a module writes is called instead where the model includes it, and answers what it likes.
+            if module_ids_readers.contains(&ids) {
+                return vec![(ids, Ty::Untyped)];
+            }
+            let id = crate::lower::model_to_library::associations::record_id_ty(models, target);
+            return vec![(ids, Ty::Array { elem: id.into() })];
+        }
         _ => return Vec::new(),
     };
     let record = Ty::Class { id: target.clone(), args: vec![].into() };

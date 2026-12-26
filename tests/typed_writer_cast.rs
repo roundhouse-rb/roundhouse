@@ -220,7 +220,7 @@ x.active = "1"
 x.save!
 y = Policy.find(x.id)
 got = [y.min_favs, y.ratio, y.price, y.active].inspect
-raise "reloaded: #{got}" unless got == "[7, 2.5, 9.25, true]"
+raise "reloaded: #{got}" unless got == "[7, 2.5, 0.925e1, true]"
 puts "PASS"
 "#,
         )

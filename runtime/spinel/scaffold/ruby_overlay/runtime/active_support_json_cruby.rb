@@ -103,6 +103,14 @@ module ActiveSupport
         end
       end
 
+      alias_method :rh_shared_jsonable, :jsonable
+
+      # Not a JSON number: Rails writes a decimal as a String, so that no reader rounds it.
+      def jsonable(value)
+        return rh_shared_jsonable(value) unless value.is_a?(::BigDecimal)
+        value.finite? ? value.to_s("F") : nil
+      end
+
       private
 
       def contains_custom_to_json?(value)
@@ -122,6 +130,7 @@ module ActiveSupport
           value.each { |key, item| out[key.to_s] = cruby_jsonable(item) }
           out
         when Float then value.finite? ? value : nil
+        when ::BigDecimal then jsonable(value)
         when Symbol then value.to_s
         when Time then ActiveSupport::JSON.time_json(value)
         when NilClass, TrueClass, FalseClass, Integer, String then value
@@ -186,6 +195,12 @@ module ActiveSupport
   end
 end
 [Set, Struct].each { |owner| owner.prepend(ActiveSupport::ToJsonThroughCollection) }
+
+class BigDecimal
+  def as_json(_options = nil)
+    ActiveSupport::JSON.jsonable(self)
+  end
+end
 
 class Time
   def as_json(_options = nil)

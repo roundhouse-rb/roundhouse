@@ -97,6 +97,8 @@ module ActiveRecord
         value.iso8601
       elsif value.is_a?(Time)
         ActiveSupport::JSON.time_json(value)
+      elsif value.is_a?(BigDecimal)
+        ActiveSupport::JSON.jsonable(value)
       else
         value
       end

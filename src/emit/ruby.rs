@@ -24,6 +24,7 @@ const SPINEL_TEST_HELPER: &str =
 
 pub(crate) mod class_paths;
 pub(crate) mod expr;
+mod decimal_columns;
 mod frozen_literals;
 mod inverse_seating;
 mod library;
@@ -350,6 +351,8 @@ fn lowered_model_lcs_with_param_binds(
     if cruby {
         let keeps_defaults = crate::lower::model_to_library::hydration_keeps_defaults(app);
         let keeps_defaults_hard = crate::lower::model_to_library::hydration_keeps_defaults_hard(app);
+        // Not after `record_reads`: it reads the row by the `Db` call each column is assigned from.
+        decimal_columns::apply(&mut lcs, app);
         record_reads::apply(&mut lcs, &app.library_classes, &keeps_defaults, &keeps_defaults_hard);
     }
     (lcs, params_specs)
@@ -1557,6 +1560,10 @@ pub fn emit_spinel(app: &App) -> Vec<EmittedFile> {
 /// per-test driver's `FAIL` report (`render_autorun_shim`) and gates
 /// Spinel-only lowering such as `OpenSSL::PKey::RSA.new` PEM rewriting.
 pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
+    crate::lower::model_to_library::schema::decimal_reads(cruby, || emit_spinel_in_scope(app, param_binds, cruby))
+}
+
+fn emit_spinel_in_scope(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
     expr::with_spinel_app_emit(!cruby && !expr::carries_body_statements(), || {
         emit_spinel_with_param_binds_inner(app, param_binds, cruby)
     })

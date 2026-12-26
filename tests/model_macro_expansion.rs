@@ -629,7 +629,7 @@ raise "boolean extrema" unless siblings.call(article).minimum(:active) == false 
 items[0].update!(decimal_score: 2.125)
 inactive.update!(decimal_score: 5.5)
 raise "decimal extrema type/value" unless siblings.call(article).minimum(:decimal_score) == 2.125 && siblings.call(article).maximum(:decimal_score) == 5.5
-raise "decimal extrema should be Float" unless siblings.call(article).minimum(:decimal_score).is_a?(Float)
+raise "decimal extrema should be BigDecimal" unless siblings.call(article).minimum(:decimal_score).is_a?(BigDecimal)
 raise "grouped decimal extrema type/value" unless siblings.call(article).group(:active).minimum(:decimal_score) == { true => 2.125, false => 5.5 }
 items[0].update!(order: 7)
 items[1].update!(order: 2)

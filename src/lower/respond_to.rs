@@ -47,6 +47,7 @@ pub fn apply(
     registry: &HashMap<ClassId, ClassInfo>,
     target: crate::build_target::BuildTarget,
 ) {
+    drop_unanswered_branches(app, registry);
     use crate::build_target::BuildTarget;
     if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Roda | BuildTarget::Futamura) {
         return;
@@ -103,6 +104,100 @@ const ASSERTIONS: [&str; 3] = ["assert_respond_to", "refute_respond_to", "assert
 pub(crate) struct Surface<'a> {
     pub registry: &'a HashMap<ClassId, ClassInfo>,
     pub model_parents: HashMap<ClassId, Option<ClassId>>,
+}
+
+/// `respond_to?(:inactive?) && status_previous_change == …` in a model's own method (a concern's, copied in): where neither
+/// the model nor a class below it answers the name, what the guard keeps from running is left out. Every target: the
+/// guarded call names a method the model does not have, which no emitted class defines.
+fn drop_unanswered_branches(app: &mut crate::app::App, registry: &HashMap<ClassId, ClassInfo>) {
+    let model_parents: HashMap<ClassId, Option<ClassId>> = app.models.iter().map(|m| (m.name.clone(), m.parent.clone())).collect();
+    let surface = Surface { registry, model_parents };
+    let models: crate::det::HashSet<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
+    let below = |class: &ClassId, owner: &ClassId| {
+        let mut at = Some(class.clone());
+        for _ in 0..32 {
+            let Some(id) = at else { return false };
+            if id == *owner {
+                return true;
+            }
+            let Some(info) = registry.get(&id) else {
+                // Written relative to its module, so it may be a class the registry has under a longer name.
+                let tail = format!("::{}", id.0.as_str());
+                return registry.keys().any(|known| known.0.as_str().ends_with(&tail));
+            };
+            at = info.parent.clone().or_else(|| surface.model_parents.get(&id).cloned().flatten());
+        }
+        // Too deep to say.
+        true
+    };
+    super::for_each_sided_hook_body(app, &mut |owner, side, body| {
+        let Some(owner) = owner.filter(|o| models.contains(*o) && side == Some(crate::dialect::MethodReceiver::Instance)) else { return };
+        fold_unanswered(body, &|name| {
+            responds(&surface, owner, name) == Some(false)
+                && registry.keys().filter(|class| *class != owner && below(class, owner)).all(|class| responds(&surface, class, name) == Some(false))
+        });
+    });
+}
+
+/// Whether `e` is, or has become, false for want of the method it asks for.
+fn fold_unanswered(e: &mut Expr, missing: &dyn Fn(&Symbol) -> bool) -> bool {
+    match &mut *e.node {
+        ExprNode::Send { recv, method, args, block: None, .. }
+            if method.as_str() == "respond_to?" && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) =>
+        {
+            matches!(args.as_slice(), [name] if matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { value } } if missing(value)))
+        }
+        ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, left, right, .. } => {
+            if !fold_unanswered(left, missing) || names_a_local(right) {
+                fold_unanswered(right, missing);
+                return false;
+            }
+            *e.node = ExprNode::Lit { value: Literal::Bool { value: false } };
+            e.ty = Some(Ty::Bool);
+            true
+        }
+        ExprNode::If { cond, then_branch, else_branch } => {
+            let never = fold_unanswered(cond, missing) && !names_a_local(then_branch);
+            fold_unanswered(else_branch, missing);
+            if never {
+                let other = std::mem::replace(else_branch, Expr::new(e.span, ExprNode::Seq { exprs: Vec::new() }));
+                // An empty `else` answers nil, where no statement at all would leave the one before it to answer.
+                *e = match &*other.node {
+                    ExprNode::Seq { exprs } if exprs.is_empty() => {
+                        let mut nil = Expr::new(e.span, ExprNode::Lit { value: Literal::Nil });
+                        nil.ty = Some(Ty::Nil);
+                        nil
+                    }
+                    _ => other,
+                };
+            } else {
+                fold_unanswered(then_branch, missing);
+            }
+            false
+        }
+        // A block may run on another object (`instance_eval`), whose methods are not the model's.
+        ExprNode::Lambda { .. } => false,
+        _ => {
+            e.node.for_each_child_mut(&mut |c| {
+                fold_unanswered(c, missing);
+            });
+            false
+        }
+    }
+}
+
+/// Whether it assigns a local, which is one from there on though the assignment never runs.
+fn names_a_local(e: &Expr) -> bool {
+    use crate::expr::LValue;
+    let mut found = match &*e.node {
+        ExprNode::Assign { target: LValue::Var { .. }, .. } | ExprNode::OpAssign { target: LValue::Var { .. }, .. } => true,
+        ExprNode::MultiAssign { targets, .. } => targets.iter().any(|t| matches!(t, LValue::Var { .. })),
+        ExprNode::BeginRescue { rescues, .. } => rescues.iter().any(|r| r.binding.is_some()),
+        ExprNode::CaseMatch { .. } | ExprNode::MatchPredicate { .. } | ExprNode::MatchRequired { .. } => true,
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found = found || names_a_local(c));
+    found
 }
 
 /// A local or ivar the test module may bind to a class object rather
@@ -253,7 +348,8 @@ pub(crate) fn responds(surface: &Surface, class: &ClassId, name: &Symbol) -> Opt
             // visibility analysis did not record: neither way.
             let private = cls.nonpublic_instance_methods.contains(name);
             let public = cls.public_instance_methods.contains(name);
-            return if private == public { None } else { Some(public) };
+            // A `respond_to_missing?` may answer for a private one.
+            return if private == public || private && !walk.complete { None } else { Some(public) };
         }
         // A signed member (a column, an association, a declared
         // accessor), which is public. Not a name whose only signature is
@@ -294,7 +390,57 @@ pub(crate) fn responds(surface: &Surface, class: &ClassId, name: &Symbol) -> Opt
     if crate::ingest::delegate::declarations::NIL_PUBLIC_METHODS.contains(&name.as_str()) {
         return None;
     }
+    // Not a no: the registry signs only some of what Rails generates around a column's or an association's name.
+    if walk.record
+        && generated_stems(name.as_str()).any(|stem| {
+            let stem = Symbol::from(stem);
+            walk.order.iter().flatten().any(|cid| {
+                let cls = &registry[cid];
+                cls.instance_methods.contains_key(&stem) || cls.attributes.fields.contains_key(&stem)
+            })
+        })
+    {
+        return None;
+    }
     Some(false)
+}
+
+/// The names `name` may be generated from: Active Model's attribute method patterns, and the methods
+/// `has_many`/`belongs_to`/`has_one` and autosave define.
+fn generated_stems(name: &str) -> impl Iterator<Item = &str> {
+    const AFFIXES: &[(&str, &str)] = &[
+        ("", "="),
+        ("", "?"),
+        ("", "_before_type_cast"),
+        ("", "_for_database"),
+        ("", "_came_from_user?"),
+        ("", "_changed?"),
+        ("", "_change"),
+        ("", "_will_change!"),
+        ("", "_was"),
+        ("", "_previously_changed?"),
+        ("", "_previous_change"),
+        ("", "_previously_was"),
+        ("", "_before_last_save"),
+        ("", "_change_to_be_saved"),
+        ("", "_in_database"),
+        ("restore_", "!"),
+        ("clear_", "_change"),
+        ("saved_change_to_", ""),
+        ("saved_change_to_", "?"),
+        ("will_save_change_to_", "?"),
+        ("build_", ""),
+        ("create_", ""),
+        ("create_", "!"),
+        ("reload_", ""),
+        ("reset_", ""),
+        ("autosave_associated_records_for_", ""),
+        ("validate_associated_records_for_", ""),
+    ];
+    AFFIXES
+        .iter()
+        .filter_map(move |(prefix, suffix)| name.strip_prefix(prefix)?.strip_suffix(suffix))
+        .filter(|stem| !stem.is_empty())
 }
 
 /// The public instance methods the runtime defines on
@@ -306,9 +452,10 @@ fn record_base_methods() -> &'static crate::det::HashSet<Symbol> {
     static NAMES: std::sync::OnceLock<crate::det::HashSet<Symbol>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
         let mut names = crate::det::HashSet::default();
+        // In angle brackets, so that neither takes a place among the app's sources, which are counted by then.
         for (file, source) in [
-            ("runtime/ruby/active_record/base.rb", include_str!("../../runtime/ruby/active_record/base.rb")),
-            ("runtime/ruby/active_record/connection.rb", include_str!("../../runtime/ruby/active_record/connection.rb")),
+            ("<runtime/ruby/active_record/base.rb>", include_str!("../../runtime/ruby/active_record/base.rb")),
+            ("<runtime/ruby/active_record/connection.rb>", include_str!("../../runtime/ruby/active_record/connection.rb")),
         ] {
             let classes = crate::ingest::ingest_library_classes(source.as_bytes(), file).expect("framework Base ingests");
             for class in classes.iter().filter(|c| c.name.0.as_str() == "ActiveRecord::Base") {
@@ -447,6 +594,10 @@ mod tests {
         assert_eq!(ask(&registry, "Snapshot", "shop_id"), Some(false));
         assert_eq!(ask(&registry, "Snapshot", "checksum=="), Some(false), "only the generated suffixes");
         assert_eq!(ask(&registry, "Snapshot", "checksum?="), Some(false));
+        for generated in ["checksum_will_change!", "restore_checksum!", "saved_change_to_checksum?"] {
+            assert_eq!(ask(&registry, "Snapshot", generated), None, "{generated}");
+        }
+        assert_eq!(ask(&registry, "Snapshot", "restore_shop!"), Some(false), "no such column");
     }
 
     #[test]

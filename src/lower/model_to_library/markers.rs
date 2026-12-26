@@ -1387,6 +1387,41 @@ pub(super) fn push_attribute_api_methods(
                     if method.receiver == MethodReceiver::Instance && method.name.as_str() == "attribute_names")
             })
             || ancestor_defines_attr_names(MethodReceiver::Instance);
+        // `ActiveModel::Attributes#attributes`, the values under String names. Not on a strict target: they are of many types.
+        let defines_attributes = methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attributes")
+            || model.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attributes");
+        if table.is_none() && model.parent.is_none() && runtime_relation == super::RuntimeRelation::Present && !defines_attributes {
+            let entries = attribute_api_decls(&model.body)
+                .into_iter()
+                .map(|(name, _)| {
+                    // Not the class's own reader over it, which `attributes` does not ask.
+                    let read = if source_defines_reader(model, &name) {
+                        ExprNode::Ivar { name: name.clone() }
+                    } else {
+                        ExprNode::Send { recv: Some(Expr::new(Span::synthetic(), ExprNode::SelfRef)), method: name.clone(), args: vec![], block: None, parenthesized: false }
+                    };
+                    (crate::lower::typing::lit_str(name.as_str().to_string()), Expr::new(Span::synthetic(), read))
+                })
+                .collect();
+            let ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) };
+            methods.push(MethodDef {
+                visibility: crate::dialect::MethodVisibility::Public,
+                unsupported_formals: None,
+                has_anonymous_block: false,
+                name_span: Span::synthetic(),
+                name: Symbol::from("attributes"),
+                receiver: MethodReceiver::Instance,
+                params: Vec::new(),
+                body: Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: false }),
+                signature: Some(super::fn_sig(vec![], ty)),
+                effects: EffectSet::default(),
+                enclosing_class: Some(model.name.0.clone()),
+                kind: AccessorKind::Method,
+                is_async: false,
+                mutates_self: false,
+                block_param: None,
+            });
+        }
         if table.is_none() && !defines_inst_attr_names {
             methods.push(MethodDef {
                 visibility: crate::dialect::MethodVisibility::Public,
@@ -2560,7 +2595,7 @@ fn push_symbol_callback(
         if matches!(cb.hook, Hook::BeforeValidation | Hook::AfterValidation) && cb.on.is_some() {
             // Validations never run on destroy; ingest rejects this.
             let on = cb.on?;
-            guard_validation_on(call, on, span)
+            guard_validation_on(model, call, on, span)
         } else {
             Some(call)
         }
@@ -2581,7 +2616,7 @@ fn push_symbol_callback(
     if matches!(cb.hook, Hook::BeforeValidation | Hook::AfterValidation) && cb.on.is_some() {
         // Validations never run on destroy; ingest rejects this.
         let Some(on) = cb.on else { return };
-        let Some(guarded) = guard_validation_on(body, on, span) else { return };
+        let Some(guarded) = guard_validation_on(model, body, on, span) else { return };
         body = guarded;
     }
     for hook in lifecycle_hooks(hook_name) {
@@ -2734,17 +2769,40 @@ pub(super) fn chain_parent_hooks(methods: &mut [MethodDef], reversed: bool, pare
     }
 }
 
+/// A class with validations and no superclass: `create` and `update` are contexts it is given, and not what a missing one
+/// stands for, whatever it answers to `persisted?`. Not a subclass: its chain may end in a gem's record this cannot see.
+pub(super) fn is_active_model_only(model: &Model) -> bool {
+    model.parent.is_none()
+}
+
 /// Wrap a validation-hook body in the `persisted?` guard its `on:`
 /// restriction lowers to — accurate at validation time, since the
 /// insert hasn't happened yet. `on: :destroy` has no reading here
 /// (validations never run on destroy) and returns None: drop the
 /// callback rather than run it in the wrong circumstances.
 fn guard_validation_on(
+    model: &Model,
     body: Expr,
     on: crate::dialect::CallbackOn,
     span: Span,
 ) -> Option<Expr> {
     use crate::dialect::CallbackOn as On;
+
+    // Not `persisted?` outside Active Record: the context is the one `valid?` was given, or none.
+    if is_active_model_only(model) {
+        let context = match on {
+            On::Create => "create",
+            On::Update => "update",
+            On::Destroy => return None,
+        };
+        let read = ExprNode::Send { recv: Some(Expr::new(span, ExprNode::SelfRef)), method: Symbol::from("validation_context"), args: vec![], block: None, parenthesized: false };
+        let given = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(context) } });
+        let cond = ExprNode::Send { recv: Some(Expr::new(span, read)), method: Symbol::from("=="), args: vec![given], block: None, parenthesized: false };
+        let nil = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
+        let mut guarded = Expr::new(span, ExprNode::If { cond: Expr::new(span, cond), then_branch: body, else_branch: nil });
+        guarded.inherit_span(span);
+        return Some(guarded);
+    }
 
     // `self.persisted?`, not a bare `new_record?`: `persisted?` is
     // synthesized per model on every target, while `new_record?` lives on
@@ -3440,7 +3498,7 @@ fn push_block_callback(
 
         if matches!(hook, "before_validation" | "after_validation") {
             if let Some(on) = on {
-                let Some(guarded) = guard_validation_on(lambda_body, on, expr.span) else {
+                let Some(guarded) = guard_validation_on(model, lambda_body, on, expr.span) else {
                     return;
                 };
                 lambda_body = guarded;

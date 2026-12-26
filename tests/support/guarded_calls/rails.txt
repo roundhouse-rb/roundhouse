@@ -1,0 +1,12 @@
+["CREATE", "active", "unranked"]
+["DELETE", "inactive", "asleep"]
+"UPDATE"
+["CREATE", "none", "unranked"]
+"UPDATE"
+["unranked", "sync of r"]
+[[[1], [2], true], [[], [], false]]
+["nil TEXT", "\"active\" TEXT"]
+[nil, "active", 0, false]
+"yes"
+[["title"], "s", [], "none"]
+[["title"], "d", [], "deep"]

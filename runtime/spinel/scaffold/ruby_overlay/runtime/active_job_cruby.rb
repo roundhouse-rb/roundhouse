@@ -246,12 +246,20 @@ module ActiveJob
           @_rh_arguments_hydrated_from = :explicit
         end
         if exec_data.is_a?(Hash)
-          # Strip raw payload `"arguments"` before handing metadata to `deserialize`
-          # so custom hooks see only the registry-validated `@arguments` already
-          # installed above (never surplus/unchecked payload arguments) and any
-          # `self.arguments = ...` change made by a custom hook is preserved.
+          # Rebuild `"arguments"` from the already-validated `@arguments` before
+          # handing metadata to `deserialize` so custom hooks can still validate
+          # or inspect serialized arguments without ever seeing unchecked extra
+          # payload entries, while preserving any `self.arguments = ...` update.
           sanitized_meta = exec_data.reject { |k, _| k == "arguments" }
-          sanitized_meta["arguments"] = []
+          sanitized_meta["arguments"] = if defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:serialize)
+            begin
+              ActiveJob::Arguments.serialize(@arguments || [])
+            rescue StandardError
+              (@arguments || []).dup
+            end
+          else
+            (@arguments || []).dup
+          end
           prev_flag = Fiber[:rh_deserializing_claimed_job]
           Fiber[:rh_deserializing_claimed_job] = true
           begin

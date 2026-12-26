@@ -993,21 +993,33 @@ ensure
   Fiber[:rh_executing_job_data] = nil
 end
 
-# 2n. create_table honors custom primary_key:, Regexp SQL log filtering works, and
+# 2n. create_table honors custom id:/primary_key: (and rejects redefining PK),
+#     case-insensitive & Regexp SQL log filtering works across comma-separated UPDATEs, and
 #     ActiveJob callbacks honor if:/unless:, throw(:abort), and argument mutation on enqueue
-conn.create_table(:custom_pk_tbl, primary_key: :code, force: true) do |t|
-  t.string :code, null: false
+conn.create_table(:custom_pk_tbl, id: :string, primary_key: :code, force: true) do |t|
   t.string :val
 end
 raise "custom_pk_tbl should not have id column" if conn.column_exists?(:custom_pk_tbl, :id)
-pk_cols = conn.select_rows('PRAGMA table_info("custom_pk_tbl")').select { |r| r[5].to_i > 0 }.map { |r| r[1].to_s }
-raise "custom_pk_tbl primary key should be [\"code\"] (got #{pk_cols.inspect})" unless pk_cols == ["code"]
+pk_info = conn.select_rows('PRAGMA table_info("custom_pk_tbl")').select { |r| r[5].to_i > 0 }
+raise "custom_pk_tbl primary key should be string code (got #{pk_info.inspect})" unless pk_info.length == 1 && pk_info[0][1].to_s == "code" && pk_info[0][2].to_s.downcase.include?("varchar")
+dup_pk_raised = false
+begin
+  conn.create_table(:dup_pk_tbl, primary_key: :code, force: true) do |t|
+    t.string :code
+  end
+rescue ArgumentError
+  dup_pk_raised = true
+end
+raise "redefining primary_key column should raise ArgumentError" unless dup_pk_raised
 
 prev_global_f = ActiveRecord::Base.filter_attributes
 begin
   ActiveRecord::Base.filter_attributes = [/body/i]
   masked = Db._mask_filtered_sql('UPDATE "articles" SET "body" = \'topsecret\', "title" = \'ok\' WHERE "id" = 1')
   raise "Regexp SQL filter failed to mask body: #{masked}" unless masked.include?('"body" = [FILTERED]') && !masked.include?("topsecret")
+  ActiveRecord::Base.filter_attributes = [:token]
+  masked_ci = Db._mask_filtered_sql('UPDATE "users" SET "active"=1,"TOKEN"=\'secret123\' WHERE "id"=1')
+  raise "Case-insensitive/comma SQL filter failed: #{masked_ci}" unless masked_ci.include?('"TOKEN"=[FILTERED]') && !masked_ci.include?("secret123")
 ensure
   ActiveRecord::Base.filter_attributes = prev_global_f
 end

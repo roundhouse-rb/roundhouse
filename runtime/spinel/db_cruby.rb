@@ -2905,7 +2905,8 @@ module Db
   end
 
   def self._column_filtered?(col, filters)
-    filters.any? { |f| f.is_a?(Regexp) ? f.match?(col) : col.include?(f) }
+    col_down = col.downcase
+    filters.any? { |f| f.is_a?(Regexp) ? f.match?(col) : col_down.include?(f.downcase) }
   end
 
   def self.global_filter_attributes=(filters)
@@ -2932,7 +2933,7 @@ module Db
   end
 
   def self._mask_filtered_assignments(sql_fragment, filters)
-    sql_fragment.gsub(/"([^"]+)"(\s*=\s*)(?:'(?:''|[^'])*'|\S+)/) do |match|
+    sql_fragment.gsub(/"([^"]+)"(\s*=\s*)(?:'(?:''|[^'])*'|[^,\s)]+)/) do |match|
       col = Regexp.last_match(1)
       eq = Regexp.last_match(2)
       _column_filtered?(col, filters) ? "\"#{col}\"#{eq}[FILTERED]" : match

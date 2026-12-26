@@ -105,3 +105,33 @@ fn an_unreachable_jbuilder_template_with_a_leading_guard_has_warnings() {
         assert!(errors.iter().any(|e| e.contains("zap")), "{source}: {errors:#?}");
     }
 }
+
+/// A target that compiles every file leaves out an unreachable template with an error in it (#1726): what it calls is
+/// not there to compile against. One without an error is emitted, and the Ruby tree keeps both.
+#[test]
+fn a_compiled_target_leaves_out_an_unreachable_template_that_has_an_error() {
+    let app = || {
+        app()
+            .write("app/views/notes/broken.json.jbuilder", "json.here Vendor::Thing.call\n")
+            .write("app/views/notes/idle.json.jbuilder", "json.title \"an idle template\"\n")
+    };
+    fn mentions(dir: &std::path::Path, text: &str) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().any(|entry| {
+            let path = entry.path();
+            match path.is_dir() {
+                true => mentions(&path, text),
+                false => std::fs::read_to_string(&path).is_ok_and(|body| body.contains(text)),
+            }
+        })
+    }
+    for (target, broken) in [
+        (roundhouse::project::BuildTarget::Rust, false),
+        (roundhouse::project::BuildTarget::Go, false),
+        (roundhouse::project::BuildTarget::Ruby, true),
+    ] {
+        let (emitted, errors) = app().emit(target);
+        assert!(errors.is_empty(), "{target:?}: {errors:#?}");
+        assert_eq!(mentions(&emitted, "Thing"), broken, "{target:?}");
+        assert!(mentions(&emitted, "an idle template"), "{target:?}");
+    }
+}

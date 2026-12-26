@@ -187,6 +187,8 @@ pub enum ViewHelperKind<'a> {
     /// `static_classes` is the folded `.class` shortcuts, `value` the
     /// hash `class:`'s own (scalar) value.
     HamlClass { static_classes: &'a Expr, value: &'a Expr },
+    /// `haml_id(static, value)`: the `#id` shortcut's (`#g{ id: k }`).
+    HamlId { static_id: &'a Expr, value: &'a Expr },
     /// `<%= pluralize(count, "word" [, "words"]) %>`.
     Pluralize { count: &'a Expr, word: &'a Expr, plural: Option<&'a Expr> },
     /// `<%= truncate(text [, opts]) %>`.
@@ -578,6 +580,8 @@ pub fn is_falsy_lit(e: &Expr) -> bool {
 /// A model's `to_partial_path`: its `model_name.collection` and its
 /// element, `Post` → `posts/post`, `Admin::Post` → `admin/posts/post`.
 fn model_partial_path(class_name: &str) -> String {
+    // Not the runtime class's own name: in Rails a `has_many_attached` row is an `ActiveStorage::Attachment` (#1732).
+    let class_name = if class_name == "ActiveStorage::ManyAttachment" { "ActiveStorage::Attachment" } else { class_name };
     let segs: Vec<&str> = class_name.split("::").collect();
     let (last, ns) = segs.split_last().expect("a class name");
     let mut parts: Vec<String> = ns.iter().map(|s| crate::naming::snake_case(s)).collect();
@@ -981,6 +985,7 @@ pub fn classify_view_helper<'a>(
             static_classes: &args[0],
             value: &args[1],
         }),
+        ("haml_id", 2) => Some(ViewHelperKind::HamlId { static_id: &args[0], value: &args[1] }),
         ("dom_id", 1) => Some(ViewHelperKind::DomId {
             record: &args[0],
             prefix: None,

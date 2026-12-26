@@ -150,6 +150,7 @@ pub(in crate::analyze) fn register(
         Symbol::from("tag"),
         Ty::Class { id: ClassId(Symbol::from("ActionView::Helpers::TagHelper::TagBuilder")), args: vec![].into() },
     );
+    action_view.instance_methods.insert(Symbol::from("turbo_stream"), turbo_stream_builder());
     // Flash convenience accessors — Rails 7 scaffolds emit bare
     // `notice`/`alert` in views; both read `flash[:notice]`/`[:alert]`.
     // Typed Str (not Str|Nil): consistent with the other Str-returning
@@ -431,7 +432,7 @@ pub(crate) const VIEW_HELPERS: &[&str] = &[
     // Our own HAML lowering's shortcut-class merge helper
     // (`.g{ class: k }` → `render_attrs({ class: haml_class("g", k)
     // })`, see src/haml.rs) — renders the merged class string.
-    "haml_class",
+    "haml_class", "haml_id",
     // dom / rendering / capture
     "dom_id", "dom_class", "render", "render_to_string", "capture",
     "content_for", "provide", "escape_javascript", "j",
@@ -464,3 +465,8 @@ pub(crate) const VIEW_HELPERS: &[&str] = &[
     // registered there too) — both return the current name as Str.
     "action_name", "controller_name", "controller_path",
 ];
+
+/// turbo-rails' `turbo_stream`, in a view and a controller: each of its methods answers the stream tag it renders.
+pub(super) fn turbo_stream_builder() -> Ty {
+    Ty::Class { id: ClassId(Symbol::from("Turbo::Streams::TagBuilder")), args: vec![].into() }
+}

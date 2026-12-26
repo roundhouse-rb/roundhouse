@@ -438,7 +438,7 @@ fn segments(app: &App, own_to_param: &crate::det::HashSet<String>) -> crate::det
     // segment. Its body's `route_for` projects each to the target's
     // segment (`routes_to_library::direct`).
     for h in &app.routes.direct_helpers {
-        out.entry(format!("{}_path", h.name.as_str())).or_insert_with(|| vec![false; h.params.len()]);
+        out.insert(format!("{}_path", h.name.as_str()), vec![false; h.params.len()]);
     }
     out
 }

@@ -4584,6 +4584,16 @@ pub(super) fn with_ty(mut e: Expr, ty: Ty) -> Expr {
 /// `Time` for callers / analyze — while storage stays portable text. See
 /// `synth_attr_reader`'s temporal branch.
 pub fn ty_of_column(t: &ColumnType) -> Ty {
+    if let ColumnType::Decimal { precision, scale } = t
+        && schema::reads_decimals()
+    {
+        // Not a decimal without a scale to its name: Rails casts that column as an integer.
+        return if precision.is_some() && scale.unwrap_or(0) == 0 {
+            Ty::Int
+        } else {
+            Ty::Class { id: ClassId(Symbol::from("BigDecimal")), args: vec![].into() }
+        };
+    }
     match t {
         ColumnType::Integer | ColumnType::BigInt => Ty::Int,
         ColumnType::Float | ColumnType::Decimal { .. } => Ty::Float,

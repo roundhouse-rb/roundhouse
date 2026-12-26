@@ -20,8 +20,10 @@
 //!
 //! ```ruby
 //! def profile=(record)            # Rails' replace
-//! def __written_profile_save      # after_save: a held record saved with the key
+//! def __written_profile_save      # after_create and after_update: a held record saved with the key
 //! ```
+//!
+//! One that app code builds (`owner.build_profile`) gets the second alone.
 //!
 //! The reader already answers `@profile_cache` once `@profile_loaded`.
 //! A `validate: true` has_one gets `__validate_<name>_target`, whatever
@@ -136,6 +138,19 @@ fn model_behind<'m>(models: &'m [Model], bases: &BTreeMap<ClassId, ClassId>, tar
     None
 }
 
+/// Whether the app's source names `build_<name>`. The text, not the calls: a callback names it by a Symbol
+/// (`before_create :build_profile`), and `send("build_#{kind}")` names any.
+fn build_called(sources: &[crate::span::SourceFile], name: &str) -> bool {
+    let builder = format!("build_{name}");
+    sources.iter().any(|source| {
+        source.text.contains("build_#{")
+            || source.text.match_indices(&builder).any(|(at, _)| {
+                !source.text[at + builder.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    && !source.text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+    })
+}
+
 pub(crate) fn expand(app: &mut App) {
     let mut assigned = assigned_names(app);
     assigned.extend(attribute_names(app));
@@ -187,13 +202,17 @@ pub(crate) fn expand(app: &mut App) {
             };
             // `destroy_async` removes the old target through a job, which
             // isn't modeled here.
-            if !assigned.contains(name.as_str()) || matches!(dependent, Dependent::DestroyAsync) {
+            let writes = assigned.contains(name.as_str()) && !matches!(dependent, Dependent::DestroyAsync);
+            // A builder marks what it builds for the hook (`emit::ruby::library::apply_has_one_builders`).
+            let builds = !*autosave && build_called(&sources, name.as_str());
+            if !writes && !builds {
                 continue;
             }
             // Only an app model: a gem's has no `save` here to call.
             let Some(target_model) = model_behind(&snapshot, &bases, target) else { continue };
             let n = name.as_str();
-            if model.methods().any(|m| m.name.as_str() == format!("{n}=")) {
+            let writes = writes && !model.methods().any(|m| m.name.as_str() == format!("{n}="));
+            if !writes && !builds {
                 continue;
             }
             // The target's `belongs_to` on the same key: Rails sets it to the
@@ -253,16 +272,17 @@ pub(crate) fn expand(app: &mut App) {
                 (
                     format!("        @__written_{n} = true\n"),
                     format!(
-                        "\n  def __written_{n}_save\n    return unless @__written_{n}\n    @__written_{n} = false\n    record = @{n}_cache\n    return if record.nil?\n    record.{fk} = id\n{}    record.save\n  end\n\n  after_save :__written_{n}_save\n",
+                        "\n  def __written_{n}_save\n    return unless @__written_{n}\n    record = @{n}_loaded ? @{n}_cache : self.{n}\n    if record.nil? || !(record.new_record? || record.{fk} != id)\n      @__written_{n} = false\n      return\n    end\n    record.{fk} = id\n{}    @__written_{n} = false if record.save\n  end\n\n  after_create :__written_{n}_save\n\n  after_update :__written_{n}_save\n",
                         set_type("          record", &format!("\"{owner}\""))
                     ),
                 )
             };
-            let src = format!(
-                "class Generated\n  def {n}=(record)\n    old = self.{n}\n    unless old.equal?(record)\n      if persisted?\n        {owner}.transaction do\n        unless old.nil?\n{remove_old}        end\n        unless record.nil?\n{set_inverse}          record.{fk} = id\n{set_type_rec}          unless record.save\n            record.{fk} = nil\n{set_type_nil}{restore_old}            @{n}_cache = old\n            @{n}_loaded = true\n            raise ActiveRecord::RecordNotSaved, \"Failed to save the new associated {n}.\"\n          end\n        end\n        end\n      else\n        unless record.nil?\n{set_inverse}{set_type_rec}        end\n{hold}      end\n    end\n    @{n}_cache = record\n    @{n}_loaded = true\n    record\n  end\n{save_held}end\n",
+            let writer = format!(
+                "  def {n}=(record)\n    old = self.{n}\n    unless old.equal?(record)\n      if persisted?\n        {owner}.transaction do\n        unless old.nil?\n{remove_old}        end\n        unless record.nil?\n{set_inverse}          record.{fk} = id\n{set_type_rec}          unless record.save\n            record.{fk} = nil\n{set_type_nil}{restore_old}            @{n}_cache = old\n            @{n}_loaded = true\n            raise ActiveRecord::RecordNotSaved, \"Failed to save the new associated {n}.\"\n          end\n        end\n        end\n      else\n        unless record.nil?\n{set_inverse}{set_type_rec}        end\n{hold}      end\n    end\n    @{n}_cache = record\n    @{n}_loaded = true\n    record\n  end\n",
                 set_type_rec = set_type("          record", &format!("\"{owner}\"")),
                 set_type_nil = set_type("            record", "nil"),
             );
+            let src = format!("class Generated\n{}{save_held}end\n", if writes { writer.as_str() } else { "" });
             if let Some(mut items) = super::validates_with::ingest_source(&src, &model.name) {
                 // The association's own accessor, not an app def overriding it
                 // (`diagnostics::overridden_synthesized_accessors`).

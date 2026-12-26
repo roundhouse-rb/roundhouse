@@ -5,6 +5,8 @@ module ActiveRecord
   class Base
     # Not the locale's name for the attribute: `lower::human_attribute_name` folds a literal one from it, and no table of them is kept here.
     def self.human_attribute_name(attr, options = {})
+      fallback = options[:default]
+      return fallback.to_s if fallback
       ActiveSupport.humanize(attr.to_s.tr(".", "_"))
     end
 

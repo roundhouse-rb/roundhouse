@@ -2475,6 +2475,13 @@ fn regexp_call_refusal(expr: &Expr, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// Whether `expr` alone reports an error.
+pub(crate) fn has_errors(expr: &Expr) -> bool {
+    let mut out = Vec::new();
+    diagnose_expr(expr, &mut out);
+    out.iter().any(|d| d.severity == crate::diagnostic::Severity::Error)
+}
+
 fn diagnose_expr(expr: &Expr, out: &mut Vec<Diagnostic>) {
     diagnose_expr_in(expr, out, true)
 }

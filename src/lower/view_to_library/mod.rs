@@ -6722,7 +6722,8 @@ pub(crate) fn record_arg_ty(dir: &str, is_layout: bool, known_models: &[String])
     // (`project::apply_content_layout`), and a `has_many_attached`
     // collection's `attachments` are `ActiveStorage::ManyAttachment`s. Their
     // records stay untyped.
-    if known_models.iter().any(|m| m == &model_class) {
+    // Nor the join-row model lowering adds for `has_many_attached`: it is in `known_models`, not what a row is.
+    if known_models.iter().any(|m| m == &model_class) && !model_class.starts_with("ActiveStorage::") {
         Ty::Class {
             id: crate::ident::ClassId(crate::ident::Symbol::from(model_class.as_str())),
             args: vec![].into(),

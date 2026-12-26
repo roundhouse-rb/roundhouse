@@ -1,10 +1,10 @@
-//! A decimal column on CRuby and JRuby holds a BigDecimal, or an Integer where its scale is 0, as Rails' does.
+//! A decimal column of the Ruby family holds a BigDecimal, or an Integer where its scale is 0, as Rails' does.
 
 use crate::App;
 use crate::det::HashMap;
-use crate::dialect::LibraryClass;
+use crate::dialect::{LibraryClass, MethodDef};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
-use crate::ident::Symbol;
+use crate::ident::{ClassId, Symbol};
 use crate::schema::ColumnType;
 use crate::span::Span;
 use crate::ty::Ty;
@@ -12,7 +12,7 @@ use crate::ty::Ty;
 /// Each decimal column with its scale: 0 for a precision alone, `None` for a bare `t.decimal`.
 type Scales = HashMap<Symbol, Option<i64>>;
 
-// Not in the shared lowering: Spinel's trees and the strict targets still read a decimal column as a Float.
+// Not in the shared lowering: the strict targets still read a decimal column as a Float.
 pub(super) fn apply(lcs: &mut [LibraryClass], app: &App) {
     for model in &app.models {
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
@@ -39,6 +39,7 @@ pub(super) fn apply(lcs: &mut [LibraryClass], app: &App) {
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
         for method in &mut lc.methods {
             rewrite(&mut method.body, &scales);
+            retype(method, &scales);
         }
     }
 }
@@ -81,6 +82,17 @@ fn rewrite(e: &mut Expr, scales: &Scales) {
     e.node.for_each_child_mut(&mut |c| rewrite(c, scales));
 }
 
+/// The accessors' signatures: Spinel types the slot by the emitted RBS, and a BigDecimal is no Float there.
+fn retype(method: &mut MethodDef, scales: &Scales) {
+    let name = method.name.as_str();
+    let Some(scale) = scales.get(&Symbol::from(name.strip_suffix('=').unwrap_or(name))) else { return };
+    let Some(Ty::Fn(f)) = method.signature.as_mut() else { return };
+    let held = if *scale == Some(0) { Ty::Int } else { Ty::Class { id: ClassId(Symbol::from("BigDecimal")), args: vec![].into() } };
+    if f.ret.peel_nilable() == &Ty::Float {
+        f.ret = std::sync::Arc::new(Ty::Union { variants: vec![held, Ty::Nil].into() });
+    }
+}
+
 fn held(e: &Expr, scales: &Scales) -> bool {
     matches!(&*e.node, ExprNode::Ivar { name } if scales.contains_key(name))
 }
@@ -88,9 +100,9 @@ fn held(e: &Expr, scales: &Scales) -> bool {
 /// The value written to a decimal's slot: each Float the shared lowering makes of it, as the decimal it stands for.
 fn cast_value(e: &mut Expr, scale: Option<i64>) {
     let given = match &mut *e.node {
-        ExprNode::Cast { value, target_ty } if is_float(target_ty) => value.clone(),
+        ExprNode::Cast { value, target_ty } if is_number(target_ty) => value.clone(),
         ExprNode::Send { recv: Some(r), method, args, .. } if is_const(r, "ActiveSupport") && !args.is_empty() => match method.as_str() {
-            "cast_float" | "cast_decimal" | "cast_decimal_to_scale" => args[0].clone(),
+            "cast_float" | "cast_decimal" | "cast_decimal_to_scale" | "cast_integer" | "cast_bigint" => args[0].clone(),
             _ => return,
         },
         ExprNode::Send { recv: Some(r), method, args, .. } if is_const(r, "Db") => {
@@ -118,10 +130,10 @@ fn cast_value(e: &mut Expr, scale: Option<i64>) {
     });
 }
 
-fn is_float(ty: &Ty) -> bool {
-    match ty {
-        Ty::Float => true,
-        Ty::Union { variants } => variants.iter().any(|v| matches!(v, Ty::Float)),
+fn is_number(ty: &Ty) -> bool {
+    match ty.peel_nilable() {
+        Ty::Float | Ty::Int => true,
+        Ty::Class { id, .. } => id.0.as_str() == "BigDecimal",
         _ => false,
     }
 }

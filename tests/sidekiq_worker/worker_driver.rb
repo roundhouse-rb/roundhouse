@@ -226,6 +226,8 @@ module SidekiqRedis
     nil
   end
 
+  STARTED_MS = Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond)
+
   # A record with the times it was written masked.
   def self.mask(json)
     env = nil
@@ -236,9 +238,10 @@ module SidekiqRedis
     end
     return json unless env.is_a?(Hash)
     now = Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond)
+    # Not "within a minute of now": on a loaded runner the native run takes longer between two of them.
     ["failed_at", "retried_at", "enqueued_at"].each do |k|
       v = env[k]
-      env[k] = "<now>" if !v.nil? && (now - v.to_i).abs < 60_000
+      env[k] = "<now>" if !v.nil? && v.to_i >= STARTED_MS - 60_000 && v.to_i < now + 60_000
     end
     JSON.generate(env)
   end

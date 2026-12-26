@@ -1551,7 +1551,57 @@ impl ModelI18n {
         self.scope()
     }
 
+    /// Each attribute the default locale names for this model, with that name.
     pub fn translated_attribute_names(&self) -> Vec<(String, String)> {
+        self.attribute_names_in(self.catalog())
+    }
+
+    /// Each attribute a locale names for this model, by what `I18n.locale` (or a call's `locale:`) can be: the locale,
+    /// the environment whose own fallbacks change the names (before the entry of every other one), and the names.
+    /// `catalog` is the app's: a model's own has the default locale alone.
+    pub fn attribute_names_by_locale(&self, catalog: &Catalog) -> Vec<(String, Option<String>, Vec<(String, String)>)> {
+        let catalog = catalog.or_rails_default();
+        let mut out: Vec<(String, Option<String>, Vec<(String, String)>)> = Vec::new();
+        let mut locales = catalog.locales();
+        // Not `locales` alone: a locale file's locale is available without `config.i18n.available_locales`.
+        for other in &catalog.others {
+            if !locales.contains(&other.locale) {
+                locales.push(other.locale.clone());
+            }
+        }
+        for variant in catalog.variants(&locales) {
+            let chain = match &variant.fallbacks {
+                Some(defaults) => fallback_chain(&variant.locale, defaults),
+                None => vec![variant.locale.clone()],
+            };
+            let mut names: std::collections::BTreeMap<String, String> = Default::default();
+            for named in chain.iter().filter_map(|locale| catalog.catalog_for(locale)) {
+                for (attr, name) in self.attribute_names_in(named) {
+                    names.entry(attr).or_insert(name);
+                }
+            }
+            let names: Vec<(String, String)> = names.into_iter().collect();
+            match variant.envs {
+                None => out.push((variant.locale, None, names)),
+                Some(envs) => {
+                    let at = out.iter().position(|(locale, env, _)| *locale == variant.locale && env.is_none()).unwrap_or(out.len());
+                    if out.get(at).is_none_or(|(_, _, usual)| *usual != names) {
+                        out.splice(at..at, envs.into_iter().map(|env| (variant.locale.clone(), Some(env), names.clone())));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether every locale gives `attr` the name the default one does.
+    pub fn same_attribute_name_in_every_locale(&self, catalog: &Catalog, attr: &str) -> bool {
+        let mut names = self.attribute_names_by_locale(catalog).into_iter().map(|(_, _, names)| names.into_iter().find(|(a, _)| a == attr));
+        let first = names.next();
+        names.all(|name| Some(&name) == first.as_ref())
+    }
+
+    fn attribute_names_in(&self, catalog: &Catalog) -> Vec<(String, String)> {
         let scope = self.scope();
         let dot_prefixes: Vec<String> = self
             .keys
@@ -1564,8 +1614,7 @@ impl ModelI18n {
             .iter()
             .map(|k| format!("{scope}.attributes.{k}/"))
             .collect();
-        let mut attrs: Vec<String> = self
-            .catalog()
+        let mut attrs: Vec<String> = catalog
             .entries
             .keys()
             .filter_map(|key| {
@@ -1584,7 +1633,7 @@ impl ModelI18n {
         attrs
             .into_iter()
             .map(|attr| {
-                let name = self.human_attribute_name(&attr);
+                let name = catalog.human_attribute_name(scope, &self.keys, &attr);
                 (attr, name)
             })
             .collect()

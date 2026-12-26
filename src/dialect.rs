@@ -687,6 +687,14 @@ pub enum Association {
         name: Symbol,
         target: ClassId,
         join_table: Symbol,
+        /// See `HasMany::scope`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<Expr>,
+        /// The join table's keys of the owner and of the target, where the declaration names them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreign_key: Option<Symbol>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        association_foreign_key: Option<Symbol>,
     },
 }
 

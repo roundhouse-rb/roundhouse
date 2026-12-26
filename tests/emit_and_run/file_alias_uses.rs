@@ -38,6 +38,10 @@ const FILES: &[(&str, &str)] = &[
     ("app/models/both_host.rb", "class BothHost\n  include Prep, OldExt\n\n  class << self\n    include Object::OldExt\n  end\nend\n"),
     ("app/models/base_ext.rb", "class BaseExt\n  module OldExt\n    def tag = \"inner\"\n  end\nend\n"),
     ("app/models/kid_ext.rb", "class KidExt < BaseExt\n  include OldExt\nend\n"),
+    ("app/models/held.rb", "Held = Ext\n"),
+    ("app/models/holder.rb", "module Holder\n  module Held\n    def tag = \"held\"\n  end\nend\n"),
+    ("app/models/holder_first.rb", "class HolderFirst\n  include Holder\n  include Held\nend\n"),
+    ("app/models/holder_last.rb", "class HolderLast\n  include Held\n  include Holder\nend\n"),
     ("app/models/alpha.rb", "class Alpha\n  X = Object::Zeta\n  Y = Object::Zulu\nend\n"),
     ("app/models/zeta.rb", "Zeta = 99\n"),
     ("app/models/zulu.rb", "class Zulu\n  def self.who = \"zulu\"\nend\n"),
@@ -52,6 +56,7 @@ Widget.create!(name: "m")
 p [Item.tracked?, Item.track_tag, Widget.marked.count, Widget.new(name: "n").mark, Widget.include?(Marks)]
 p [AliasHost.tag, AliasHost.new.label, BothHost.new.tag, BothHost.tag, KidExt.new.tag]
 p [Alpha::X, Alpha::Y.who]
+p [HolderFirst.new.tag, HolderLast.new.tag]
 "##;
 
 const RAILS: &str = r##"["pong", "pong", "RealBase::Child", "pong", "ns", "RealNs::Kid"]
@@ -59,7 +64,8 @@ const RAILS: &str = r##"["pong", "pong", "RealBase::Child", "pong", "ns", "RealN
 ["real", "RealBase", "gizmo", "Named::Gizmo"]
 [true, "trk", 1, "mk:n", true]
 ["ext", "prep:base", "ext", "ext", "inner"]
-[99, "zulu"]"##;
+[99, "zulu"]
+["held", "ext"]"##;
 
 fn app() -> emit_and_run::Overlay {
     FILES.iter().fold(
@@ -85,4 +91,19 @@ fn the_emitted_files_name_what_the_alias_holds() {
     assert!(read("special_widget").contains("class SpecialWidget < Widget\n"), "{}", read("special_widget"));
     assert!(read("legacy_widget").contains("LegacyWidget = Widget\n"), "{}", read("legacy_widget"));
     assert!(read("alpha").contains("require_relative \"zeta\"\n"), "{}", read("alpha"));
+}
+
+/// Each mixin's name was asked of all the others, so the time grew as a power of their number.
+#[test]
+fn a_class_of_many_mixins_is_read_in_time() {
+    let mixins: Vec<String> = (0..24).map(|n| format!("Part{n}")).collect();
+    let includes: String = mixins.iter().map(|m| format!("  include {m}\n")).collect();
+    let app = mixins.iter().enumerate().fold(app(), |app, (n, m)| {
+        app.write(&format!("app/models/part{n}.rb"), &format!("module {m}\n  def part_{n} = {n}\nend\n"))
+    });
+    let run = app
+        .write("app/models/many_host.rb", &format!("class ManyHost\n{includes}  include OldExt\nend\n"))
+        .run_ruby("p [ManyHost.new.part_0, ManyHost.new.part_23, ManyHost.new.tag]\n");
+    run.assert_passes();
+    assert_eq!(run.stdout.trim_end(), "[0, 23, \"ext\"]", "{}", run.stdout);
 }

@@ -544,7 +544,8 @@ fn lower_route_helpers(app: &App, form: HelperForm, id_models: IdModels) -> Vec<
     // single helper (`articles` for both index/create — same URL).
     // First-occurrence wins; the as_name + path are identical so the
     // function body is the same.
-    let mut seen: crate::det::HashSet<String> = crate::det::HashSet::default();
+    // From the `direct` helpers: ingest keeps one only when it is drawn after the route of its name, which then has no helper (#1585).
+    let mut seen: crate::det::HashSet<String> = app.routes.direct_helpers.iter().map(|h| format!("{}_path", h.name.as_str())).collect();
     let mut funcs: Vec<LibraryFunction> = Vec::new();
     // Helper name -> (every segment name it can take, how many
     // positionals the GENERATED helper requires). The query survey

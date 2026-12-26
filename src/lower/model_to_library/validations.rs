@@ -501,6 +501,12 @@ pub(super) fn push_validate_method(
     // either name itself.
     if model.parent.is_none() {
         push_active_model_validation_surface(methods, model, errors_readers);
+        // `ActiveModel::Validations` extends the class with `ActiveModel::Naming`. The ruby family's only, as a table's model has it.
+        if runtime_relation == super::RuntimeRelation::Present
+            && !model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name")
+        {
+            methods.push(super::schema::model_name_method(model));
+        }
     }
 }
 
@@ -788,7 +794,7 @@ fn halting_before_validation() -> Option<Expr> {
 /// Whether anything in the model body throws.
 fn throws(model: &Model) -> bool {
     fn walk(e: &Expr) -> bool {
-        let mut found = matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "throw");
+        let mut found = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == "throw");
         e.node.for_each_child(&mut |c| found = found || walk(c));
         found
     }

@@ -392,6 +392,10 @@ pub(super) fn push_association_methods(
                                     src_fk,
                                     thr_as.as_ref(),
                                     source_type,
+                                    // No `id`: the rows cannot be destroyed one by one.
+                                    join_class.0.as_str().contains(crate::ingest::habtm::JOIN_MARK),
+                                    runtime_relation,
+                                    scope.is_some(),
                                 ));
                                 super::markers::fold_into_or_push(
                                     methods,
@@ -2697,8 +2701,13 @@ fn synth_through_sync(
     src_fk: &Symbol,
     owner_as: Option<&Symbol>,
     source_type: Option<(&Symbol, &ClassId, &Symbol)>,
+    keyless: bool,
+    runtime_relation: super::RuntimeRelation,
+    scoped: bool,
 ) -> MethodDef {
     use crate::ident::VarId;
+    // Not the rows of what the association's scope leaves out: Rails replaces only what it reads.
+    let scoped = scoped && runtime_relation == super::RuntimeRelation::Present;
 
     let stale_ivar = Symbol::from(format!("{}_stale", name.as_str()));
     let id_ivar = || Expr::new(Span::synthetic(), ExprNode::Ivar { name: Symbol::from("id") });
@@ -2741,6 +2750,9 @@ fn synth_through_sync(
                                 owner_type(),
                             ));
                         }
+                        if scoped {
+                            e.push((lit_sym(src_fk.clone()), var_ref(Symbol::from("__current"))));
+                        }
                         // Not every join row of the owner: its rows of another source type belong to a sibling association.
                         if let Some((type_col, class, _)) = source_type {
                             e.push((lit_sym(type_col.clone()), super::lit_str(class.0.as_str().to_string())));
@@ -2765,16 +2777,20 @@ fn synth_through_sync(
             block_style: crate::expr::BlockStyle::Brace,
         },
     );
-    let delete_all = Expr::new(
-        Span::synthetic(),
-        ExprNode::Send {
-            recv: Some(where_call),
-            method: Symbol::from("each"),
-            args: vec![],
-            block: Some(delete_block),
-            parenthesized: false,
-        },
-    );
+    let delete_all = if keyless {
+        send(where_call, "delete_all", vec![])
+    } else {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(where_call),
+                method: Symbol::from("each"),
+                args: vec![],
+                block: Some(delete_block),
+                parenthesized: false,
+            },
+        )
+    };
 
     // @tags_cache.each { |__target| __join = Join.new; __join.<owner_fk> = @id;
     //                    __join.<src_fk> = __target.id; __join.save }
@@ -2856,6 +2872,18 @@ fn synth_through_sync(
         },
     );
 
+    // Ahead of the rows it replaces, which stay when a new target cannot be saved, as Rails' `replace` leaves them.
+    let save_first = (runtime_relation == super::RuntimeRelation::Present).then(|| {
+        let current = if scoped {
+            format!("  __kept = @{name}_cache\n  __current = self.{name}.map {{ |__one| __one.id }}\n  @{name}_cache = __kept\n  @{name}_loaded = false\n")
+        } else {
+            String::new()
+        };
+        let src = format!(
+            "def sync\n  @{name}_stale = false\n  @{name}_loaded = false\n{current}  @{name}_cache.each {{ |__new| __new.save! if __new.new_record? }}\n  @{name}_loaded = true\nend\n"
+        );
+        crate::runtime_src::parse_methods(&src).ok()?.pop().map(|m| m.body)
+    }).flatten();
     let clear_stale = Expr::new(
         Span::synthetic(),
         ExprNode::Assign {
@@ -2870,7 +2898,7 @@ fn synth_through_sync(
         Span::synthetic(),
         ExprNode::If {
             cond: Expr::new(Span::synthetic(), ExprNode::Ivar { name: stale_ivar }),
-            then_branch: seq(vec![clear_stale, delete_all, insert_all]),
+            then_branch: seq(save_first.into_iter().chain([clear_stale, delete_all, insert_all]).collect()),
             else_branch: nil_lit(),
         },
     );

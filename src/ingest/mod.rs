@@ -40,6 +40,8 @@ pub(crate) mod each_validator;
 pub(crate) mod mail_delivery_classes;
 pub(crate) mod mailer_callbacks;
 pub(crate) mod mailer_defaults;
+pub(crate) mod collection_writes;
+pub(crate) mod habtm;
 pub(crate) mod has_many_hold;
 pub(crate) mod has_one_write;
 pub(crate) mod mailer_helpers;

@@ -313,11 +313,14 @@ fn parse_sequel_association(
             join_table: join_table
                 .map(|s| Symbol::from(s.as_str()))
                 .unwrap_or_else(|| {
-                    Symbol::from(crate::naming::habtm_join_table(
+                    Symbol::from(crate::naming::sequel_join_table(
                         owner.0.as_str(),
                         name_str.as_str(),
                     ))
                 }),
+            scope: None,
+            foreign_key: None,
+            association_foreign_key: None,
         },
         _ => unreachable!("matched above"),
     }))

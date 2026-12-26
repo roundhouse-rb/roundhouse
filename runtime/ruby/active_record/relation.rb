@@ -3640,6 +3640,17 @@ module ActiveRecord
       rows.length == 0 ? 0 : rows[0]["n"].to_i
     end
 
+    # `sum(:col)` on a decimal column, which Rails answers as a BigDecimal.
+    def sum_decimal(expr)
+      raise NotImplementedError, "sum(#{expr.inspect}) on a grouped relation" unless @groups.empty?
+      column = extreme_cast_column(expr.to_s)
+      raise ArgumentError, "unknown aggregate column: #{expr}" if column.nil?
+      return @model._decimal_value(column, 0) if @null
+      rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
+      total = rows.length == 0 ? nil : rows[0]["n"]
+      @model._decimal_value(column, total.nil? ? 0 : total)
+    end
+
     def sum_sql(expr)
       name = expr.to_s
       term = expr.is_a?(Symbol) ? aggregate_column(name) : name
@@ -3775,7 +3786,7 @@ module ActiveRecord
         return ActiveSupport.cast_boolean(value) if @model.schema_boolean_columns.include?(column)
         return ActiveSupport.parse_db_time(value) if @model.schema_time_columns.include?(column)
         return cast_schema_date(value) if @model.schema_date_columns.include?(column)
-        return value.to_f if @model.schema_decimal_columns.include?(column)
+        return @model._decimal_value(column, value) if @model.schema_decimal_columns.include?(column)
       end
       value
     end
@@ -3894,8 +3905,11 @@ module ActiveRecord
     def group_sum(expr)
       h = {}
       return h if @null
+      column = extreme_cast_column(expr.to_s)
+      decimal = !column.nil? && @model.schema_decimal_columns.include?(column)
       ActiveRecord.adapter.select_rows(grouped_aggregate_sql("SUM", expr)).each do |row|
-        h[grouped_key(row)] = row[grouped_alias("SUM", expr)].to_f
+        total = row[grouped_alias("SUM", expr)]
+        h[grouped_key(row)] = decimal ? @model._decimal_value(column.to_s.to_sym, total.nil? ? 0 : total) : total.to_f
       end
       h
     end

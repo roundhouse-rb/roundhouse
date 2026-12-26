@@ -163,9 +163,71 @@ pub(super) fn ingest_routes_with_engines(
 /// whichever file adds it, so a table over several files orders them at
 /// [`merge_route_files`].
 pub(super) struct FileRoutes {
+    /// `entries` and `direct_helpers` stay empty: they are in the three below until the files are merged.
     table: RouteTable,
-    prepended: Vec<RouteSpec>,
-    appended: Vec<RouteSpec>,
+    drawn: Drawn,
+    prepended: Drawn,
+    appended: Drawn,
+}
+
+/// Routes in the order they are drawn, each `direct` helper with how many of `entries` come before it.
+#[derive(Default)]
+struct Drawn {
+    entries: Vec<RouteSpec>,
+    direct_helpers: Vec<(usize, DirectHelper)>,
+}
+
+impl Drawn {
+    fn extend(&mut self, later: Drawn) {
+        let before = self.entries.len();
+        self.entries.extend(later.entries);
+        self.direct_helpers.extend(later.direct_helpers.into_iter().map(|(at, helper)| (before + at, helper)));
+    }
+
+    /// A `routes.draw` block's body.
+    fn body(body: Node<'_>, file: &str, cx: &Ctx<'_>) -> IngestResult<Drawn> {
+        let mut drawn = Drawn::default();
+        // A `concern`'s are drawn where `concerns` names it, after the routes it draws there.
+        let mut in_concerns: HashMap<String, Vec<DirectHelper>> = HashMap::default();
+        for stmt in flatten_statements(body) {
+            let call = stmt.as_call_node().map(|c| (constant_id_str(&c.name()).to_string(), called_names(&c)));
+            if let Some((method, names)) = &call
+                && method == "concern"
+                && let Some(name) = names.first()
+            {
+                in_concerns.insert(name.clone(), collect_direct_helpers(&stmt, file)?);
+                drawn.entries.extend(ingest_route_stmts(std::iter::once(stmt), file, None, cx)?);
+                continue;
+            }
+            if let Some((method, names)) = call
+                && method == "concerns"
+            {
+                drawn.entries.extend(ingest_route_stmts(std::iter::once(stmt), file, None, cx)?);
+                let helpers = names.iter().filter_map(|n| in_concerns.get(n)).flatten().cloned();
+                drawn.direct_helpers.extend(helpers.map(|helper| (drawn.entries.len(), helper)));
+                continue;
+            }
+            let helpers = collect_direct_helpers(&stmt, file)?;
+            drawn.direct_helpers.extend(helpers.into_iter().map(|helper| (drawn.entries.len(), helper)));
+            drawn.entries.extend(ingest_route_stmts(std::iter::once(stmt), file, None, cx)?);
+        }
+        Ok(drawn)
+    }
+
+    /// The `direct` helpers no later route or `direct` of the same name replaces (#1585): Rails keeps the last definition.
+    fn kept_direct_helpers(&mut self) -> Vec<DirectHelper> {
+        let mut kept: Vec<DirectHelper> = Vec::new();
+        for (at, helper) in std::mem::take(&mut self.direct_helpers) {
+            kept.retain(|earlier| earlier.name != helper.name);
+            // Flattened with the routes before it: a later route of a name already taken has none of its own.
+            let before = crate::lower::routes::flatten_route_entries(&self.entries[..at]).len();
+            let all = crate::lower::routes::flatten_route_entries(&self.entries);
+            if !all[before..].iter().any(|route| route.named && route.as_name == helper.name.as_str()) {
+                kept.push(helper);
+            }
+        }
+        kept
+    }
 }
 
 /// The route files of one route set (an app's `config/routes.rb` and each
@@ -173,20 +235,21 @@ pub(super) struct FileRoutes {
 /// blocks first, then every file's drawn routes, then the appended blocks.
 pub(super) fn merge_route_files(files: Vec<FileRoutes>) -> RouteTable {
     let mut table = RouteTable::default();
-    let mut prepended = Vec::new();
-    let mut appended = Vec::new();
+    let mut all = Drawn::default();
+    let mut drawn = Drawn::default();
+    let mut appended = Drawn::default();
     for file in files {
-        prepended.extend(file.prepended);
-        table.entries.extend(file.table.entries);
-        table.direct_helpers.extend(file.table.direct_helpers);
+        all.extend(file.prepended);
+        drawn.extend(file.drawn);
         table.redirects.extend(file.table.redirects);
         table.diagnostics.extend(file.table.diagnostics);
         table.url_protocols.extend(file.table.url_protocols);
         appended.extend(file.appended);
     }
-    prepended.extend(table.entries);
-    prepended.extend(appended);
-    table.entries = prepended;
+    all.extend(drawn);
+    all.extend(appended);
+    table.direct_helpers = all.kept_direct_helpers();
+    table.entries = all.entries;
     table
 }
 
@@ -272,41 +335,31 @@ fn ingest_route_file_in_frame(
         }
     }
 
-    let mut entries = Vec::new();
-    let mut direct_helpers = Vec::new();
+    let mut drawn = Drawn::default();
     for draw_call in &draw_calls {
         let Some(block_node) = draw_call.block() else { continue };
         let Some(block) = block_node.as_block_node() else { continue };
         if let Some(body) = block.body() {
-            entries.extend(ingest_route_body(body, file, None, &cx)?);
-            // Collected by a second walk rather than threaded through the
-            // recursive entry ingest: a `direct` is not a RouteSpec (it adds no
-            // path), so it has nowhere to ride in the `entries` return, and
-            // every recursive arm would otherwise need a mutable accumulator
-            // for a construct that appears a handful of times per app.
-            if let Some(body) = block.body() {
-                direct_helpers.extend(collect_direct_helpers(&body, file)?);
-            }
+            drawn.extend(Drawn::body(body, file, &cx)?);
         }
     }
     // A route set behind a guard or wrapper (`if flag`, `flag &&`) reaches the walk alone.
     let statements = root.as_program_node().into_iter().flat_map(|program| program.statements().body().iter());
-    entries.extend(ingest_route_stmts(statements.filter(wrapped_route_set), file, None, &cx)?);
+    drawn.entries.extend(ingest_route_stmts(statements.filter(wrapped_route_set), file, None, &cx)?);
     // A `load`ed file carries its own `Rails.application.routes.draw`,
     // which starts a fresh mapper: its routes sit at the top of the
     // table whatever scope the `load` call was written inside.
-    entries.extend(cx.hoisted.take());
+    drawn.entries.extend(cx.hoisted.take());
 
     // `Rails.application.routes.prepend` / `append` blocks (Core's
     // online_store catch-alls): the same DSL, drawn at the head or the
     // tail of the route set.
-    let mut prepended = Vec::new();
-    let mut appended = Vec::new();
+    let mut prepended = Drawn::default();
+    let mut appended = Drawn::default();
     for call in top_level_app_route_blocks(&root, &["prepend", "append"]) {
         let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
         let Some(body) = block.body() else { continue };
-        direct_helpers.extend(collect_direct_helpers(&body, file)?);
-        let into = ingest_route_body(body, file, None, &cx)?;
+        let into = Drawn::body(body, file, &cx)?;
         if constant_id_str(&call.name()) == "prepend" {
             prepended.extend(into);
         } else {
@@ -315,11 +368,12 @@ fn ingest_route_file_in_frame(
     }
 
     let mut diagnostics = cx.diagnostics.take();
-    diagnostics.extend(refused_route_diagnostics(&entries, source, file));
-    diagnostics.extend(refused_route_diagnostics(&prepended, source, file));
-    diagnostics.extend(refused_route_diagnostics(&appended, source, file));
+    diagnostics.extend(refused_route_diagnostics(&drawn.entries, source, file));
+    diagnostics.extend(refused_route_diagnostics(&prepended.entries, source, file));
+    diagnostics.extend(refused_route_diagnostics(&appended.entries, source, file));
     Ok(FileRoutes {
-        table: RouteTable { entries, direct_helpers, redirects: redirect_sink::drain(), diagnostics, url_protocols: cx.url_protocols.take() },
+        table: RouteTable { redirects: redirect_sink::drain(), diagnostics, url_protocols: cx.url_protocols.take(), ..Default::default() },
+        drawn,
         prepended,
         appended,
     })
@@ -1239,6 +1293,18 @@ fn collect_direct_helpers(node: &Node<'_>, file: &str) -> IngestResult<Vec<Direc
     let mut out = Vec::new();
     collect_direct_helpers_into(node, file, &mut out)?;
     Ok(out)
+}
+
+/// The Symbols a `concern :a` / `concerns :a, :b` / `concerns [:a, :b]` names.
+fn called_names(call: &ruby_prism::CallNode<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    for arg in call.arguments().into_iter().flat_map(|args| args.arguments().iter()) {
+        match arg.as_array_node() {
+            Some(list) => out.extend(list.elements().iter().filter_map(|e| symbol_value(&e))),
+            None => out.extend(symbol_value(&arg)),
+        }
+    }
+    out
 }
 
 fn collect_direct_helpers_into(

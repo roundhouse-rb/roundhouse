@@ -360,6 +360,7 @@ module ActionView
     # rule exact; a non-ASCII character becomes "_").
     def self.xml_name_escape: (String name) -> String
     def self.haml_class: (String static_classes, untyped value) -> String
+    def self.haml_id: (String static_id, untyped value) -> String
 
     # Rails' BOOLEAN_ATTRIBUTES membership — presence-is-the-value
     # attributes render `name="name"` when truthy and vanish when

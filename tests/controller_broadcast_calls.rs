@@ -262,3 +262,25 @@ end
         .run_test("test/controllers/dom_id_targets_controller_test.rb")
         .assert_passes();
 }
+
+/// `turbo_stream` answers turbo-rails' tag builder in a controller and a view, whose methods each answer a String (#2723).
+#[test]
+fn turbo_stream_and_its_methods_are_typed() {
+    let mut app = ingest_app_from_tree(tree(&[
+        ("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"rooms\", force: :cascade do |t|\n    t.string \"name\"\n  end\nend\n"),
+        ("app/models/room.rb", "class Room < ApplicationRecord\nend\n"),
+        ("config/routes.rb", "Rails.application.routes.draw do\n  resources :rooms\nend\n"),
+        ("app/views/rooms/_row.html.erb", "<p><%= room.name %></p>\n"),
+        ("app/views/rooms/destroy.turbo_stream.erb", "<%= turbo_stream.remove \"room\" %>\n"),
+        ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
+        (
+            "app/controllers/rooms_controller.rb",
+            "class RoomsController < ApplicationController\n  def update\n    @room = Room.find(params[:id])\n    render turbo_stream: turbo_stream.replace(\"room\", partial: \"rooms/row\", locals: { room: @room })\n  end\n\n  def destroy\n  end\nend\n",
+        ),
+    ]))
+    .expect("ingest");
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+    let about: Vec<String> =
+        roundhouse::analyze::diagnose(&app).iter().map(|d| format!("{d:?}")).filter(|d| d.contains("turbo_stream") || d.contains("Turbo::Streams")).collect();
+    assert!(about.is_empty(), "{about:#?}");
+}

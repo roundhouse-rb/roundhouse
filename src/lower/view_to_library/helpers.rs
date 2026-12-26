@@ -336,6 +336,10 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
             "haml_class",
             vec![rewrite_helpers_in_expr(static_classes, ctx), rewrite_helpers_in_expr(value, ctx)],
         )),
+        HamlId { static_id, value } => Some(view_helpers_call(
+            "haml_id",
+            vec![rewrite_helpers_in_expr(static_id, ctx), rewrite_helpers_in_expr(value, ctx)],
+        )),
         DomId { record, prefix } => {
             let mut args = vec![(*record).clone()];
             if let Some(p) = prefix {

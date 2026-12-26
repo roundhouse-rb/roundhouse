@@ -21,6 +21,7 @@ const FORM: &str = r##"class SignupForm
   validates :name, length: { maximum: 3 }, on: :update
 
   def noted = @noted.to_s
+  def self.labels = [human_attribute_name(:age), SignupForm.human_attribute_name(:name)]
 
   private
 
@@ -73,6 +74,10 @@ same "blank", [blank.valid?, blank.noted, blank.invalid?], [false, "1", true]
 late = SignupForm.new(name: "late")
 same "late", [late.valid?, late.errors.to_a], [true, ["Name late"]]
 same "attributes", SignupForm.new(name: "Al").attributes, { "name" => "Al", "age" => 3 }
+name = SignupForm.model_name
+same "name", [name.name, name.human, name.param_key, name.singular, name.plural, name.route_key, name.element, name.i18n_key],
+  ["SignupForm", "Signup form", "signup_form", "signup_form", "signup_forms", "signup_forms", "signup_form", :signup_form]
+same "labels", SignupForm.labels, ["Age", "Name"]
 guarded = GuardedForm.new(name: "a", note: "kept")
 same "attributes under a reader", guarded.attributes, { "name" => "a", "note" => "kept" }
 same "no context", [guarded.valid?, guarded.name], [true, "a"]

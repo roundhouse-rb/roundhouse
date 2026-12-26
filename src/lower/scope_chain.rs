@@ -1770,6 +1770,9 @@ pub struct AssocRegistry {
     /// `__push_<name>`, the ruby family): `build` hands its record there
     /// and `<<` goes there.
     has_many_held: HashSet<(ClassId, Symbol)>,
+    /// (model, has_many name, prefix): `<prefix><name>` is a method of the model a call that takes from, or adds to, the
+    /// association goes to (`ingest::collection_writes`).
+    has_many_writes: HashSet<(ClassId, Symbol, &'static str)>,
     /// (model, has_many :through name) pairs whose model stages what is built on it (`ingest::has_many_hold`'s
     /// `__build_<name>`): `build` hands its record there, validated and saved with its join row after the owner.
     through_built: HashSet<(ClassId, Symbol)>,
@@ -1855,6 +1858,10 @@ impl AssocRegistry {
     /// field)?
     fn is_held_name(&self, name: &Symbol) -> bool {
         self.has_many_held.iter().any(|(_, n)| n == name)
+    }
+
+    fn is_written_name(&self, name: &Symbol, prefix: &'static str) -> bool {
+        self.has_many_writes.iter().any(|(_, n, p)| n == name && *p == prefix)
     }
 
     /// The automatic-inverse `belongs_to` of `owner.<assoc>` (see the
@@ -2346,6 +2353,7 @@ impl AssocRegistry {
             assoc_extension,
             has_many_inverse,
             has_many_held,
+            has_many_writes,
             through_built,
             has_many_through,
             through_built_scope,
@@ -2371,6 +2379,7 @@ impl AssocRegistry {
         has_many_build_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
         has_many_held.remove(&key);
+        has_many_writes.retain(|(m, n, _)| m != model || n != name);
         through_built.remove(&key);
         has_many_through.remove(&key);
         through_built_scope.remove(&key);
@@ -2916,6 +2925,12 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
         let own = reg.table_for(&m.name);
         for a in m.associations() {
             reg.forget(&m.name, a.name());
+            for prefix in crate::ingest::collection_writes::ALL {
+                let method = format!("{prefix}{}", a.name());
+                if m.methods().any(|d| d.name.as_str() == method) {
+                    reg.has_many_writes.insert((m.name.clone(), a.name().clone(), prefix));
+                }
+            }
             reg.assoc_builds.insert((m.name.clone(), a.name().clone()), assoc_build(a, models));
             match a {
                 Association::BelongsTo {
@@ -3714,7 +3729,7 @@ pub fn mentions_assoc_constructor(expr: &Expr, assocs: &AssocRegistry) -> bool {
         if *found {
             return;
         }
-        if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node {
+        if let ExprNode::Send { recv: Some(r), method, args: call_args, .. } = &*e.node {
             // NOTE (measured, deliberately NOT widened): the seed arm
             // also handles chain methods and terminals on a has_many
             // read, so a body whose only relation surface is
@@ -3730,6 +3745,12 @@ pub fn mentions_assoc_constructor(expr: &Expr, assocs: &AssocRegistry) -> bool {
             // N+1 on the benchmark app. Doing it right means teaching the
             // seed to reuse a loaded cache, which is its own commit.
             // `<<` too, onto a has_many a model holds (`__push_<name>`).
+            if let Some(prefix) = crate::ingest::collection_writes::method_for(method.as_str(), call_args.len())
+                && matches!(&*r.node, ExprNode::Send { method: aname, args, .. } if args.is_empty() && assocs.is_written_name(aname, prefix))
+            {
+                *found = true;
+                return;
+            }
             if matches!(method.as_str(), "build" | "create" | "create!") || method.as_str() == "<<" {
                 if let ExprNode::Send { method: aname, args, .. } = &*r.node {
                     let named = if method.as_str() == "<<" {
@@ -3904,6 +3925,7 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                         "find"
                             | "sum"
                             | "sum_integer"
+                            | "sum_decimal"
                             | "find_by"
                             | "find_by!"
                             | "find_sole_by"
@@ -4442,6 +4464,41 @@ fn pushed_records(arg: &Expr) -> Option<Expr> {
     }
 }
 
+/// The model that declares `<owner>.<assoc>`. Not `assoc_read_target` alone: a `through:` association has no key there.
+fn written_owner(owner: &Expr, assoc: &Symbol, ctx: &Ctx) -> Option<ClassId> {
+    if matches!(&*owner.node, ExprNode::SelfRef) {
+        return ctx.instance_self.clone();
+    }
+    if let Some(models) = ctx.assocs.owner_models(owner, assoc) {
+        let mut classes = models.into_iter().map(|m| ctx.assocs.declaring_class(m, assoc));
+        let class = classes.next().flatten()?;
+        return classes.all(|c| c == Some(class)).then(|| class.clone());
+    }
+    assoc_read_target(owner, assoc, ctx.assocs).and_then(|(owner, _, _)| owner)
+}
+
+/// Is `arg` an id, or a splat of them, by its type? Not a list of ids, which Rails refuses (`AssociationTypeMismatch`).
+fn names_ids(arg: &Expr) -> bool {
+    use crate::ty::Ty;
+    if let ExprNode::Splat { value } = &*arg.node {
+        return matches!(value.ty.as_ref(), Some(Ty::Array { elem }) if matches!(&**elem, Ty::Int | Ty::Str));
+    }
+    matches!(arg.ty.as_ref(), Some(Ty::Int | Ty::Str))
+}
+
+/// What `delete`, `destroy` or `<<` is given, as a list.
+fn written_records(arg: &Expr) -> Expr {
+    use crate::ty::Ty;
+    if let ExprNode::Splat { value } = &*arg.node {
+        return written_records(value);
+    }
+    pushed_records(arg).unwrap_or_else(|| {
+        let mut list = syn(arg.span, ExprNode::Array { elements: vec![arg.clone()], style: Default::default() });
+        list.ty = arg.ty.clone().map(|ty| Ty::Array { elem: ty.into() });
+        list
+    })
+}
+
 /// `owner.books << a << b` as `owner.books << [a, b].flatten`, where the owner holds the association: the first append
 /// answers the records read, an Array the second would only be added to.
 fn merge_appends(recv: &mut Option<Expr>, args: &mut Vec<Expr>, ctx: &Ctx) {
@@ -4457,11 +4514,10 @@ fn merge_appends(recv: &mut Option<Expr>, args: &mut Vec<Expr>, ctx: &Ctx) {
     let Some(base) = at.filter(|_| !chained.is_empty() && args.len() == 1).cloned() else { return };
     let held = match &*self_qualified_assoc_read(base.clone(), ctx).node {
         ExprNode::Send { recv: Some(owner), method: name, args, block: None, .. } if args.is_empty() => {
-            let class = match &*owner.node {
-                ExprNode::SelfRef => ctx.instance_self.clone(),
-                _ => assoc_read_target(owner, name, ctx.assocs).and_then(|(owner, _, _)| owner),
-            };
-            class.is_some_and(|class| ctx.assocs.has_many_held.contains(&(class, name.clone())))
+            written_owner(owner, name, ctx).is_some_and(|class| {
+                ctx.assocs.has_many_held.contains(&(class.clone(), name.clone()))
+                    || ctx.assocs.has_many_writes.contains(&(class, name.clone(), crate::ingest::collection_writes::APPEND))
+            })
         }
         _ => false,
     };
@@ -4633,7 +4689,7 @@ fn is_relation_terminal(name: &str, args: &[Expr], block: Option<&Expr>) -> bool
         // A column sum (`post.comments.sum(:votes)`); Array's `sum` takes
         // an initial value or a block, never a column.
         // `sum_integer` is the lowering's spelling of `sum(:col)` on an integer column.
-        "sum" | "sum_integer" => args.len() == 1 && block.is_none() && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }),
+        "sum" | "sum_integer" | "sum_decimal" => args.len() == 1 && block.is_none() && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }),
         _ => matches!(
             name,
             "ids" | "pluck" | "count" | "first" | "last" | "exists?" | "empty?" | "size"
@@ -7339,6 +7395,31 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         _ => Some(ir.clone()),
                     };
                     *expr = put(span, owner, Symbol::from(format!("__build_{}", aname.as_str())), vec![built], None, true);
+                    return None;
+                }
+                if aargs.is_empty()
+                    && block.is_none()
+                    && let Some(prefix) = crate::ingest::collection_writes::method_for(method.as_str(), args.len())
+                    && let Some(owner) = written_owner(ir, aname, ctx)
+                    && ctx.assocs.has_many_writes.contains(&(owner.clone(), aname.clone(), prefix))
+                {
+                    use crate::ingest::collection_writes::{DELETE, DELETE_IDS, DESTROY, DESTROY_IDS};
+                    // Ids are looked up in the association, as Rails does: one of another owner's record is not found.
+                    let prefix = match prefix {
+                        DELETE if args.iter().all(names_ids) => DELETE_IDS,
+                        DESTROY if args.iter().all(names_ids) => DESTROY_IDS,
+                        other => other,
+                    };
+                    let args = match args.as_slice() {
+                        [] => vec![],
+                        [one] => vec![written_records(one)],
+                        _ => {
+                            let mut list = syn(span, ExprNode::Array { elements: args.clone(), style: Default::default() });
+                            list.ty = args[0].ty.clone().map(|ty| crate::ty::Ty::Array { elem: ty.into() });
+                            vec![written_records(&list)]
+                        }
+                    };
+                    *expr = put(span, Some(ir.clone()), Symbol::from(format!("{prefix}{aname}")), args, None, true);
                     return None;
                 }
                 // Not with the seeds below: they refuse a scoped association, and `<<` takes nothing of its scope.

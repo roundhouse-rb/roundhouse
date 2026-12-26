@@ -994,6 +994,10 @@ module ActiveRecord
       ActiveSupport.cast_decimal_column(@null ? 0 : _raw_sum(expr) || 0, scale)
     end
 
+    def sum_decimal(expr)
+      sum(expr)
+    end
+
     # Not `_float_sum`: SQLite adds whole decimals as an Integer, whose last digits a Float drops.
     def _raw_sum(expr)
       unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:prepare)

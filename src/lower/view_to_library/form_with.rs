@@ -329,7 +329,44 @@ fn emit_form_inline(
         // Dynamic options Hash / keyword splat (`form_with(**footer) do ... end`)
         // on the Ruby family: render `<form ...>` + hidden inputs at runtime via
         // `ViewHelpers.form_with_open_tag`, walk the block body, and close `</form>`.
-        if ctx.form_with_entry && form_for.is_none() && args.len() == 1 {
+        // Skip argument-forwarding nodes (`**`, `...`, `ForwardKeywordsWithPairs`)
+        // which are call-argument syntax rather than assignable Ruby expressions.
+        let is_assignable_opts = |e: &Expr| -> bool {
+            let mut has_forward = false;
+            fn scan(n: &Expr, bad: &mut bool) {
+                if matches!(
+                    &*n.node,
+                    ExprNode::ForwardArgs
+                        | ExprNode::ForwardKeywords
+                        | ExprNode::ForwardKeywordsWithPairs { .. }
+                ) {
+                    *bad = true;
+                    return;
+                }
+                if let ExprNode::Hash { entries, .. } = &*n.node {
+                    for (k, v) in entries {
+                        if matches!(
+                            &*k.node,
+                            ExprNode::KeywordSplat { .. }
+                                | ExprNode::ForwardKeywords
+                                | ExprNode::ForwardKeywordsWithPairs { .. }
+                        ) || matches!(
+                            &*v.node,
+                            ExprNode::ForwardArgs
+                                | ExprNode::ForwardKeywords
+                                | ExprNode::ForwardKeywordsWithPairs { .. }
+                        ) {
+                            *bad = true;
+                            return;
+                        }
+                    }
+                }
+                n.node.for_each_child(&mut |c| scan(c, bad));
+            }
+            scan(e, &mut has_forward);
+            !has_forward
+        };
+        if ctx.form_with_entry && form_for.is_none() && args.len() == 1 && is_assignable_opts(&args[0]) {
             let raw_opts = match &*args[0].node {
                 ExprNode::KeywordSplat { value } => value,
                 _ => &args[0],

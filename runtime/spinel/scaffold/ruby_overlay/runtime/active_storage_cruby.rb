@@ -101,6 +101,14 @@ module ActiveStorage
       rows.length == 0 ? nil : from_row(rows[0])
     end
 
+    def self.exists?(id = nil)
+      if id.nil?
+        count > 0
+      else
+        !find(id).nil?
+      end
+    end
+
     def persisted?
       !@id.nil? && @id != 0
     end

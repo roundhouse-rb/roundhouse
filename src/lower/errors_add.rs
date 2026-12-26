@@ -46,8 +46,9 @@ use crate::ident::Symbol;
 pub fn apply_errors_add_lowering(app: &mut App) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let data = LabelData::of(app);
+    let cruby_runtime = app.native_object_extend;
     super::for_each_owned_hook_body(app, &mut |owner, body| {
-        rewrite_errors_add(body, &data.at(owner), &mut diags)
+        rewrite_errors_add(body, &data.at(owner), &mut diags, cruby_runtime)
     });
     if data.used.get() {
         app.library_classes.push(error_tables_class(&data));
@@ -254,9 +255,9 @@ fn fold_str_concat(e: Expr) -> Expr {
     Expr::new(e.span, ExprNode::Lit { value: Literal::Str { value: format!("{lv}{rv}") } })
 }
 
-fn rewrite_errors_add(expr: &mut Expr, labels: &Labels, diags: &mut Vec<Diagnostic>) {
+fn rewrite_errors_add(expr: &mut Expr, labels: &Labels, diags: &mut Vec<Diagnostic>, cruby_runtime: bool) {
     expr.node
-        .for_each_child_mut(&mut |c| rewrite_errors_add(c, labels, diags));
+        .for_each_child_mut(&mut |c| rewrite_errors_add(c, labels, diags, cruby_runtime));
     if let ExprNode::Send { recv, method, args, block, .. } = &*expr.node {
         if method.as_str() == "full_message" && full_message_bakes(recv.as_ref(), args, block.as_ref()) {
             let span = expr.span;
@@ -423,7 +424,8 @@ fn rewrite_errors_add(expr: &mut Expr, labels: &Labels, diags: &mut Vec<Diagnost
             // be `:origin_blank` or a String): resolve at runtime via
             // `ActiveSupport.error_detail`, checking `is_a?(Symbol)` so Symbol
             // keys look up I18n translations just like Rails.
-            if !matches!(&*bare.node, ExprNode::Lit { value: Literal::Str { .. } })
+            if cruby_runtime
+                && !matches!(&*bare.node, ExprNode::Lit { value: Literal::Str { .. } })
                 && !matches!(bare.ty, Some(crate::ty::Ty::Str))
                 && owner_reads_once(reader_owner.as_ref())
                 && let Some((before, between, after)) = format_pieces(i18n.errors_format())

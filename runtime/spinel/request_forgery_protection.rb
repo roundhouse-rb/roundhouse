@@ -87,10 +87,10 @@ module ActionController
       else
         mark_for_same_origin_verification!
         unless verified_request?
-          if instance_of?(ActionController::Base)
-            render("<h1>422 Unprocessable Content</h1>", status: :unprocessable_content)
-          else
+          if respond_to?(:_rh_rescues_invalid_authenticity_token?) && _rh_rescues_invalid_authenticity_token?
             raise ActionController::InvalidAuthenticityToken
+          else
+            render("<h1>422 Unprocessable Content</h1>", status: :unprocessable_content)
           end
         end
       end

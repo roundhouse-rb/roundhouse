@@ -1821,6 +1821,30 @@ fn build_methods(
     let mut dispatcher_reads_action_name = false;
     if let Some(mut chain) = pending_dispatcher {
         let mut rescues = collect_rescue_handlers(controller, all_controllers, format_breadth);
+        let rescues_csrf = rescues.iter().any(|h| {
+            h.classes.iter().any(|c| {
+                matches!(&*c.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "InvalidAuthenticityToken"))
+            })
+        });
+        if rescues_csrf {
+            methods.push(MethodDef {
+                visibility: crate::dialect::MethodVisibility::Public,
+                unsupported_formals: None,
+                has_anonymous_block: false,
+                name_span: Span::synthetic(),
+                name: Symbol::from("_rh_rescues_invalid_authenticity_token?"),
+                receiver: MethodReceiver::Instance,
+                params: Vec::new(),
+                body: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+                signature: Some(crate::lower::typing::fn_sig(vec![], Ty::Bool)),
+                effects: EffectSet::default(),
+                enclosing_class: Some(controller.name.0.clone()),
+                kind: AccessorKind::Method,
+                is_async: false,
+                mutates_self: false,
+                block_param: None,
+            });
+        }
         lower_dispatcher_bodies(&mut chain, &mut rescues, |body| {
             lower_action_body(
                 body, controller, "process_action", &privs, &params_privs, &json_helpers,

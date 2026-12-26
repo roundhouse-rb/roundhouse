@@ -625,7 +625,7 @@ end
   (defined?(ActionController::Base) ? ActionController::Base : nil),
   (defined?(ActionController::API) ? ActionController::API : nil)
 ].compact.uniq.each do |ac_base|
-  next if ac_base == ActionController::API && defined?(ActionController::Base) && ActionController::API < ActionController::Base
+  next if defined?(ActionController::API) && ac_base == ActionController::API && defined?(ActionController::Base) && ActionController::API < ActionController::Base
   ac_base.singleton_class.class_eval do
     next if method_defined?(:_rh_query_val_orig_method_added)
     alias_method :_rh_query_val_orig_method_added, :method_added

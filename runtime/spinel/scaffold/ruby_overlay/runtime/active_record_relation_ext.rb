@@ -1011,6 +1011,28 @@ module ActiveRecord
     alias_method :rh_shared_group_sum, :group_sum
     alias_method :rh_shared_group_sum_integer, :group_sum_integer
     alias_method :rh_shared_group_count_of, :group_count_of
+    alias_method :rh_shared_extreme, :extreme
+
+    def extreme(expr, function)
+      if (defined?(Arel::Nodes::SqlLiteral) && expr.is_a?(Arel::Nodes::SqlLiteral)) ||
+         (expr.is_a?(String) && expr.match?(/\A[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\)\z/))
+        return {} if @null && @groups.length > 0
+        return nil if @null
+        raw = expr.to_s
+        return grouped_extreme(raw, function) if @groups.length > 0
+        projection = "#{function}(#{raw}) AS value"
+        projection = "#{@select_sql}, #{projection}" if @havings.length > 0 && !@select_sql.nil?
+        scoped = reselect(projection)
+        scoped.clear_ordering
+        rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
+        return nil if rows.length == 0
+        rows[0]["value"]
+      else
+        rh_shared_extreme(expr, function)
+      end
+    end
+    private :extreme
+
     alias_method :rh_shared_grouped_extreme, :grouped_extreme
 
     def group_count
@@ -1480,6 +1502,14 @@ module ActiveRecord
     # `build`, `create`, `<<`) go straight to an owner-bound `Relation` without
     # ever hydrating every child row.
     def self._association_lazy(model, fk_col, owner_id, owner, assoc_name, cache_ivar, type_col = nil, type_val = nil, unscope_fk = false, &loader)
+      if !owner.respond_to?(:persisted?) || !owner.persisted?
+        return loader.call
+      end
+      held_ivar = :"@__held_#{assoc_name}"
+      held = owner.instance_variable_defined?(held_ivar) ? owner.instance_variable_get(held_ivar) : nil
+      if held && held.any?(&:new_record?)
+        return loader.call
+      end
       owner_id = nil if owner_id == 0 && owner.respond_to?(:new_record?) && owner.new_record?
       base = new(model) if model._read_through_relation?
       source = [model, base, fk_col, owner_id, type_col, type_val, unscope_fk, nil]
@@ -2569,17 +2599,23 @@ module ActiveRecord
       end
 
       def reset
-        @_loaded_proxy = nil
+        if @_loaded_proxy
+          @_loaded_proxy.reset
+          return self
+        end
         @_relation_source.reset if !@_relation_source.is_a?(Array) && @_relation_source.respond_to?(:reset)
         if @_assoc_owner
           loaded_ivar = :"@#{@_assoc_name}_loaded"
           @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)
+          held_ivar = :"@__held_#{@_assoc_name}"
+          @_assoc_owner.instance_variable_set(held_ivar, nil) if @_assoc_owner.instance_variable_defined?(held_ivar)
         end
         self
       end
 
       def reload
         reset
+        @_loaded_proxy = nil
         _load
       end
 
@@ -2671,14 +2707,20 @@ module ActiveRecord
       end
 
       def pick(*cols)
+        return @_loaded_proxy.pick(*cols) if @_loaded_proxy
+        return _load.pick(*cols) if _held_unsaved_count > 0
         _relation.pick(*cols)
       end
 
       def pluck(*cols)
+        return @_loaded_proxy.pluck(*cols) if @_loaded_proxy
+        return _load.pluck(*cols) if _held_unsaved_count > 0
         _relation.pluck(*cols)
       end
 
       def ids
+        return @_loaded_proxy.ids if @_loaded_proxy
+        return _load.ids if _held_unsaved_count > 0
         _relation.ids
       end
 
@@ -2700,12 +2742,22 @@ module ActiveRecord
 
       def first(*args)
         return @_loaded_proxy.first(*args) if @_loaded_proxy
+        return _load.first(*args) if _held_unsaved_count > 0
+        return [] if args.length == 1 && args[0].is_a?(Integer) && args[0] <= 0
         _relation.first(*args)
       end
 
       def last(*args)
         return @_loaded_proxy.last(*args) if @_loaded_proxy
+        return _load.last(*args) if _held_unsaved_count > 0
+        return [] if args.length == 1 && args[0].is_a?(Integer) && args[0] <= 0
         _relation.last(*args)
+      end
+
+      def take(*args)
+        return @_loaded_proxy.take(*args) if @_loaded_proxy
+        return _load.take(*args) if _held_unsaved_count > 0
+        _relation.take(*args)
       end
 
       def [](*args)
@@ -2741,31 +2793,31 @@ module ActiveRecord
       end
 
       def <<(*records)
-        _relation.<<(*records)
-        @_loaded_proxy = nil
+        _load.<<(*records)
         self
       end
 
       def push(*records)
-        _relation.push(*records)
-        @_loaded_proxy = nil
+        _load.<<(*records)
         self
       end
 
       def delete_all(*args)
+        return @_loaded_proxy.delete_all if @_loaded_proxy && args.empty?
         res = _relation.delete_all(*args)
         @_loaded_proxy = nil
         res
       end
 
       def destroy_all
+        return @_loaded_proxy.destroy_all if @_loaded_proxy
         res = _relation.destroy_all
         @_loaded_proxy = nil
         res
       end
 
       def build(*args, **kwargs, &block)
-        kwargs.empty? ? _relation.build(*args, &block) : _relation.build(*args, **kwargs, &block)
+        kwargs.empty? ? _load.build(*args, &block) : _load.build(*args, **kwargs, &block)
       end
 
       def new(*args, **kwargs, &block)
@@ -2773,11 +2825,35 @@ module ActiveRecord
       end
 
       def create(*args, **kwargs, &block)
-        kwargs.empty? ? _relation.create(*args, &block) : _relation.create(*args, **kwargs, &block)
+        kwargs.empty? ? _load.create(*args, &block) : _load.create(*args, **kwargs, &block)
       end
 
       def create!(*args, **kwargs, &block)
-        kwargs.empty? ? _relation.create!(*args, &block) : _relation.create!(*args, **kwargs, &block)
+        kwargs.empty? ? _load.create!(*args, &block) : _load.create!(*args, **kwargs, &block)
+      end
+
+      def first_or_create(*args, **kwargs, &block)
+        kwargs.empty? ? _load.first_or_create(*args, &block) : _load.first_or_create(*args, **kwargs, &block)
+      end
+
+      def first_or_create!(*args, **kwargs, &block)
+        kwargs.empty? ? _load.first_or_create!(*args, &block) : _load.first_or_create!(*args, **kwargs, &block)
+      end
+
+      def find_or_create_by(*args, **kwargs, &block)
+        kwargs.empty? ? _load.find_or_create_by(*args, &block) : _load.find_or_create_by(*args, **kwargs, &block)
+      end
+
+      def find_or_create_by!(*args, **kwargs, &block)
+        kwargs.empty? ? _load.find_or_create_by!(*args, &block) : _load.find_or_create_by!(*args, **kwargs, &block)
+      end
+
+      def create_or_find_by(*args, **kwargs, &block)
+        kwargs.empty? ? _load.create_or_find_by(*args, &block) : _load.create_or_find_by(*args, **kwargs, &block)
+      end
+
+      def create_or_find_by!(*args, **kwargs, &block)
+        kwargs.empty? ? _load.create_or_find_by!(*args, &block) : _load.create_or_find_by!(*args, **kwargs, &block)
       end
 
       def scope

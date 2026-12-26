@@ -275,7 +275,7 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
 "#);
         signatures.push_str("  def as_json: () -> Hash[String, Roundhouse::ParamValue]\n");
     }
-    if !spec.fields.iter().any(|f| f.as_str() == "fetch") {
+    if spec.preserve_nil_index && !spec.fields.iter().any(|f| f.as_str() == "fetch") {
         source.push_str(FETCH_METHOD);
         signatures.push_str("  def fetch: (String | Symbol, *untyped) -> untyped\n");
     }

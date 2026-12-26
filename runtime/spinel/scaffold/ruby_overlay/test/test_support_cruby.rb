@@ -1013,10 +1013,11 @@ module ActionView
         return ActionView::ViewHelpers.content_for_get(name.to_sym)
       end
       val = block ? block.call : content
+      escaped = val.nil? ? "" : ActionView::ViewHelpers.html_escape(val.to_s)
       if flush && ActionView::ViewHelpers.respond_to?(:content_for_replace)
-        ActionView::ViewHelpers.content_for_replace(name.to_sym, val.to_s)
+        ActionView::ViewHelpers.content_for_replace(name.to_sym, escaped)
       else
-        ActionView::ViewHelpers.content_for_set(name.to_sym, val.to_s)
+        ActionView::ViewHelpers.content_for_set(name.to_sym, escaped)
       end
       nil
     end
@@ -1179,8 +1180,28 @@ module ActiveJob
     end
 
     def __rh_extract_held_args(klass, work)
+      cur = work
+      depth = 0
+      while cur.respond_to?(:binding) && depth < 8
+        if defined?(ActiveJob::HELD_SERIALIZED) && (meta = ActiveJob::HELD_SERIALIZED[cur.object_id]) && meta.key?("_rh_raw_args")
+          raw_a = meta["_rh_raw_args"] || []
+          raw_kw = meta["_rh_raw_kwargs"] || {}
+          return raw_kw.empty? ? raw_a.dup : (raw_a + [raw_kw])
+        end
+        b = cur.binding
+        break unless b.local_variable_defined?(:work)
+        inner = b.local_variable_get(:work)
+        break unless inner.respond_to?(:binding) && !inner.equal?(cur)
+        cur = inner
+        depth += 1
+      end
       b = __rh_unwrap_held_binding(work)
       return [] if b.nil?
+      if b.local_variable_defined?(:raw_args) && b.local_variable_get(:raw_args).is_a?(Array)
+        raw_a = b.local_variable_get(:raw_args)
+        raw_kw = b.local_variable_defined?(:raw_kwargs) && b.local_variable_get(:raw_kwargs).is_a?(Hash) ? b.local_variable_get(:raw_kwargs) : {}
+        return raw_kw.empty? ? raw_a.dup : (raw_a + [raw_kw])
+      end
       if klass.is_a?(Class) && klass.respond_to?(:perform_later)
         params = klass.method(:perform_later).parameters
         pos = []
@@ -1461,7 +1482,11 @@ if defined?(RequestDispatch)
         if keys.length == 1
           if k == ""
             arr = target.is_a?(Array) ? target : []
-            arr << val
+            if val.is_a?(Array)
+              arr.concat(val)
+            else
+              arr << val
+            end
             arr
           elsif target[k].is_a?(Hash) && val.is_a?(Hash)
             target[k].merge(val)
@@ -1474,7 +1499,11 @@ if defined?(RequestDispatch)
           if nxt == ""
             target[k] = [] unless target[k].is_a?(Array)
             if keys.length == 2
-              target[k] << val
+              if val.is_a?(Array)
+                target[k].concat(val)
+              else
+                target[k] << val
+              end
             else
               h = {}
               merge_val.call(h, keys[2..], val)
@@ -2080,19 +2109,31 @@ end
 TestBase.include(ActiveSupport::Testing::ErrorReporterAssertions) if defined?(TestBase)
 
 # Seed `schema_migrations` in the freshly-loaded test database with every
-# migration version present under `db/migrate/`, matching Rails'
-# `db:schema:load` / test DB preparation so `migration_context.run(:down, v)`
-# and `schema_migration.versions` reflect the loaded schema immediately.
+# migration version present under `db/migrate/` up to the version declared
+# in `db/schema.rb` (`ActiveRecord::Schema[...].define(version: ...)`),
+# matching Rails' `db:schema:load` (`assume_migrated_upto_version`) so
+# `migration_context.run(:down, v)` and `schema_migration.versions` reflect
+# the loaded schema immediately while leaving newer pending migrations unrun.
 if defined?(ActiveRecord::SchemaMigration) && defined?(Rails) && Rails.respond_to?(:root)
   begin
     migrate_dir = File.join(Rails.root.to_s, "db", "migrate")
-    if File.directory?(migrate_dir) && defined?(ActiveRecord::Base) && !ActiveRecord::Base.connection.table_exists?("schema_migrations")
-      sm = ActiveRecord::SchemaMigration.new
-      sm.create_table
-      Dir.children(migrate_dir).sort.each do |entry|
-        if (m = ActiveRecord::MigrationContext::FILENAME_PATTERN.match(entry))
-          sm.create_version(m[1])
+    schema_file = File.join(Rails.root.to_s, "db", "schema.rb")
+    schema_version = if File.file?(schema_file)
+      src = File.read(schema_file)
+      if (sm_match = src.match(/ActiveRecord::Schema(?:\[[^\]]+\])?\.define\([^)]*version:\s*([\d_]+)/))
+        sm_match[1].delete("_").to_i
+      end
+    end
+    if schema_version && File.directory?(migrate_dir) && defined?(ActiveRecord::Base) && !ActiveRecord::Base.connection.table_exists?("schema_migrations")
+      versions = Dir.children(migrate_dir).sort.filter_map do |entry|
+        if (m = ActiveRecord::MigrationContext::FILENAME_PATTERN.match(entry)) && m[1].to_i <= schema_version
+          m[1]
         end
+      end
+      unless versions.empty?
+        sm = ActiveRecord::SchemaMigration.new
+        sm.create_table
+        versions.each { |ver| sm.create_version(ver) }
       end
     end
   rescue StandardError

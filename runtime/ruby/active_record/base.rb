@@ -916,11 +916,11 @@ module ActiveRecord
     # ---- Persistence state ------------------------------------------
 
     def persisted?
-      @persisted && !@destroyed
+      @persisted
     end
 
     def new_record?
-      !@persisted && !@destroyed
+      !@persisted
     end
 
     def destroyed?

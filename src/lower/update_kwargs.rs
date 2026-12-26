@@ -59,11 +59,40 @@ fn computed_readers(app: &App) -> HashSet<Symbol> {
     names
 }
 
-/// Whether the reader chain `e` calls one of `computed`.
+/// Whether the reader chain `e` calls one of `computed`, or a collection/relation
+/// finder (`first`, `last`, `take`, etc.) that may execute a query and hydrate a
+/// fresh record instance per call when the association is unloaded.
 fn reads_computed(e: &Expr, computed: &HashSet<Symbol>) -> bool {
     match &*e.node {
         ExprNode::Send { recv, method, args, .. } => {
-            (args.is_empty() && computed.contains(method)) || recv.as_ref().is_some_and(|r| reads_computed(r, computed))
+            (args.is_empty()
+                && (computed.contains(method)
+                    || matches!(
+                        method.as_str(),
+                        "first"
+                            | "first!"
+                            | "last"
+                            | "last!"
+                            | "take"
+                            | "take!"
+                            | "second"
+                            | "second!"
+                            | "third"
+                            | "third!"
+                            | "fourth"
+                            | "fourth!"
+                            | "fifth"
+                            | "fifth!"
+                            | "forty_two"
+                            | "forty_two!"
+                            | "second_to_last"
+                            | "second_to_last!"
+                            | "third_to_last"
+                            | "third_to_last!"
+                            | "sole"
+                            | "sample"
+                    )))
+                || recv.as_ref().is_some_and(|r| reads_computed(r, computed))
         }
         _ => false,
     }

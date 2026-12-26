@@ -167,14 +167,6 @@ module ActiveStorage
       self.class.service
     end
 
-    def self.exists?(id = nil)
-      if id.nil?
-        count > 0
-      else
-        !find(id).nil?
-      end
-    end
-
     def self.compute_checksum(data)
       Digest::MD5.base64digest(data)
     end

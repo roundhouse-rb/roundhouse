@@ -179,7 +179,7 @@ module ActiveRecord
       to_str = to_table.to_s
       col = (column || "#{ActiveSupport::Inflector.singularize(to_str)}_id").to_s
       clause = Connection.foreign_key_sql(to_str, column: col, primary_key: primary_key, on_delete: on_delete, on_update: on_update, name: name)
-      rebuild_sqlite_table_for_constraint(from_str) do |ddl|
+      rebuild_sqlite_table_for_constraint(from_str, preserve_views: true) do |ddl|
         close_idx = ddl.rindex(")")
         raise ArgumentError, "Cannot parse CREATE TABLE SQL for #{from_str}" if close_idx.nil?
         "#{ddl[0...close_idx]}, #{clause}#{ddl[close_idx..]}"
@@ -188,13 +188,9 @@ module ActiveRecord
 
     def remove_foreign_key(from_table, to_table = nil, column: nil, name: nil, **_options)
       from_str = from_table.to_s
-      target_col = if column
-        column.to_s.downcase(:ascii)
-      elsif to_table
-        "#{ActiveSupport::Inflector.singularize(to_table.to_s)}_id".downcase(:ascii)
-      end
+      target_col = column ? column.to_s.downcase(:ascii) : nil
       target_to = to_table ? to_table.to_s.downcase(:ascii) : nil
-      rebuild_sqlite_table_for_constraint(from_str) do |ddl|
+      rebuild_sqlite_table_for_constraint(from_str, preserve_views: true) do |ddl|
         rewrite_ddl_items(ddl) do |items|
           items.reject do |item|
             m = item.match(/\A(?:CONSTRAINT\s+(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|\[([^\]]+)\]|(\w+))\s+)?FOREIGN\s+KEY\s*\(\s*(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s*\)\s+REFERENCES\s+(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))/i)
@@ -1054,7 +1050,7 @@ module ActiveRecord
         klass.new.migrate(:down)
       end
       if block_given?
-        recorder = CommandRecorder.new(self)
+        recorder = CommandRecorder.new(self, reverting: true)
         prev = @__command_recorder
         @__command_recorder = recorder
         begin
@@ -1101,10 +1097,15 @@ module ActiveRecord
     class CommandRecorder
       attr_reader :commands, :delegate
 
-      def initialize(delegate = nil)
+      def initialize(delegate = nil, reverting: false)
         @delegate = delegate
         @migration = delegate
+        @reverting = reverting
         @commands = []
+      end
+
+      def reverting?
+        !!@reverting
       end
 
       def record(method, args, kwargs, block)
@@ -1135,7 +1136,8 @@ module ActiveRecord
 
       def method_missing(name, *args, **kwargs, &block)
         sym = name.to_sym
-        if ActiveRecord::Migration::RECORDABLE_COMMANDS.include?(sym)
+        if ActiveRecord::Migration::RECORDABLE_COMMANDS.include?(sym) ||
+           (@reverting && ActiveRecord::Migration::REVERT_ONLY_WRITE_COMMANDS.include?(sym))
           record(sym, args, kwargs, block)
           return nil
         end
@@ -1146,7 +1148,9 @@ module ActiveRecord
       end
 
       def respond_to_missing?(name, include_private = false)
-        ActiveRecord::Migration::RECORDABLE_COMMANDS.include?(name.to_sym) ||
+        sym = name.to_sym
+        ActiveRecord::Migration::RECORDABLE_COMMANDS.include?(sym) ||
+          (@reverting && ActiveRecord::Migration::REVERT_ONLY_WRITE_COMMANDS.include?(sym)) ||
           (@delegate && @delegate.respond_to?(name, include_private)) ||
           super
       end
@@ -1203,7 +1207,7 @@ module ActiveRecord
         if respond_to?(:down)
           down
         elsif respond_to?(:change)
-          recorder = CommandRecorder.new(self)
+          recorder = CommandRecorder.new(self, reverting: true)
           prev = @__command_recorder
           @__command_recorder = recorder
           begin
@@ -1257,9 +1261,14 @@ module ActiveRecord
       execute
     ].freeze
 
+    REVERT_ONLY_WRITE_COMMANDS = %i[
+      insert update delete exec_query exec_insert exec_update exec_delete
+    ].freeze
+
     def method_missing(name, *args, **kwargs, &block)
-      if @__command_recorder && RECORDABLE_COMMANDS.include?(name.to_sym)
-        @__command_recorder.record(name.to_sym, args, kwargs, block)
+      sym = name.to_sym
+      if @__command_recorder && (RECORDABLE_COMMANDS.include?(sym) || (@__command_recorder.reverting? && REVERT_ONLY_WRITE_COMMANDS.include?(sym)))
+        @__command_recorder.record(sym, args, kwargs, block)
         return nil
       end
       if connection.respond_to?(name)

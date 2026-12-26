@@ -229,11 +229,7 @@ module Rails
             []
           end
           if defined?(::RouteTable) && ::RouteTable.const_defined?(:NAMED_ROUTES, false)
-            asked = begin
-              ActionDispatch::Request.for({ "HTTP_HOST" => "example.org", "REQUEST_METHOD" => "GET", "PATH_INFO" => "/" }, {})
-            rescue StandardError
-              nil
-            end
+            env_guard_chains = ::RouteTable.const_defined?(:ENV_GUARD_CHAINS, false) ? ::RouteTable::ENV_GUARD_CHAINS : []
             ::RouteTable::NAMED_ROUTES.each do |name_str, meta|
               sym = name_str.to_sym
               verb, spec, ctrl, act = meta
@@ -243,9 +239,9 @@ module Rails
                   (r.pattern.to_s == spec_bare || r.pattern.to_s == spec.to_s) &&
                   (verb.to_s.empty? || r.verb.to_s == verb.to_s || r.verb.to_s == "ANY")
               end
-              if !matching.empty? && matching.all? { |r| r.respond_to?(:guard) && r.guard.is_a?(Integer) && r.guard >= 0 }
+              if !matching.empty? && !env_guard_chains.empty? && matching.all? { |r| r.respond_to?(:guard) && env_guard_chains.include?(r.guard) }
                 any_open = matching.any? do |r|
-                  !defined?(::RouteTable) || !::RouteTable.respond_to?(:guard_allows) || ::RouteTable.guard_allows(r.guard, asked)
+                  !defined?(::RouteTable) || !::RouteTable.respond_to?(:guard_allows) || ::RouteTable.guard_allows(r.guard, nil)
                 end
                 unless any_open
                   blocked_names[sym] = true
@@ -637,11 +633,17 @@ module Rails
     end
 
     def exceptions_app
-      return @exceptions_app unless @exceptions_app.nil?
-      Rails.application.respond_to?(:exceptions_app) ? Rails.application.exceptions_app : nil
+      app = Rails.application
+      if app.instance_variable_defined?(:@_rh_exceptions_app)
+        val = app.instance_variable_get(:@_rh_exceptions_app)
+        return val unless val.nil?
+      end
+      app.respond_to?(:exceptions_app) ? app.exceptions_app : nil
     end
 
-    attr_writer :exceptions_app
+    def exceptions_app=(val)
+      Rails.application.instance_variable_set(:@_rh_exceptions_app, val)
+    end
   end
 
   module ActionMailerStubOverride

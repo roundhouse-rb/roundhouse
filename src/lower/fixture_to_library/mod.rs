@@ -450,12 +450,18 @@ fn build_by_label_body(cls: &ClassId, records: &[LoweredFixtureRecord], keeps_ke
 }
 
 /// Rails' `ActiveRecord::FixtureSet.identify(label)` for integer primary keys:
-/// `Zlib.crc32(label.to_s) % (2**30 - 1)`.
+/// `Zlib.crc32(label.to_s) % (2**30 - 1)`. Pure Rust IEEE CRC32 so the
+/// `wasm32-wasip1` build does not depend on host-only `flate2`.
 fn fixture_identify(label: &str) -> i64 {
     const MAX_ID: u32 = (1 << 30) - 1;
-    let mut crc = flate2::Crc::new();
-    crc.update(label.as_bytes());
-    (crc.sum() % MAX_ID) as i64
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in label.as_bytes() {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    ((!crc) % MAX_ID) as i64
 }
 
 /// The id a fixture row is stored and found under: on a target that

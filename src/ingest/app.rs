@@ -19055,11 +19055,21 @@ pub(crate) enum FilterParametersLine {
 /// Ruby's to skip). `%i[...]` and `%w[...]` lists count as literals.
 pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLine> {
     let source_str = String::from_utf8_lossy(source);
-    let bindings = collect_filter_parameter_bindings(source, &source_str);
+    let binding_events = collect_filter_parameter_bindings(source, &source_str);
     let lines: Vec<&str> = source_str.lines().collect();
+    let mut line_offsets: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut off = 0usize;
+    for raw_line in source_str.split_inclusive('\n') {
+        line_offsets.push(off);
+        off += raw_line.len();
+    }
+    if line_offsets.len() < lines.len() {
+        line_offsets.push(off);
+    }
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
+        let stmt_offset = line_offsets.get(i).copied().unwrap_or(source_str.len());
         let t = lines[i].trim_start();
         i += 1;
         if t.starts_with('#') {
@@ -19078,6 +19088,21 @@ pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLi
             // Not a write: an initializer that only reads the list (lobsters' lograge `ParameterFilter.new(…filter_parameters)`)
             continue;
         };
+        // Resolve same-file bindings visible at this statement's source position.
+        let mut bindings: HashMap<String, (Vec<String>, bool)> = HashMap::default();
+        for (ev_off, key, val) in &binding_events {
+            if *ev_off >= stmt_offset {
+                break;
+            }
+            match val {
+                Some(v) => {
+                    bindings.insert(key.clone(), v.clone());
+                }
+                None => {
+                    bindings.remove(key);
+                }
+            }
+        }
         // The shortest run of lines that parses as one operand. Blank
         // and comment-only lines before it (`+=` ending its line) parse
         // cleanly but hold no operand, so the run grows past them. A
@@ -19156,35 +19181,53 @@ fn config_x_binding_key(node: &ruby_prism::Node<'_>, write_attr: Option<&str>) -
     Some(format!("config.x.{}", segs.join(".")))
 }
 
-/// Collect same-file bindings of literal filter-parameter arrays (`local = [...]`,
-/// `CONST = [...]`, `config.x.foo = [...]`, optionally `.freeze` or `+`-joined)
-/// so `config.filter_parameters += config.x.secret_parameters + extra_filters`
-/// resolves statically.
+/// Collect same-file binding events of filter-parameter arrays in source order
+/// (`local = [...]`, `CONST = [...]`, `config.x.foo = [...]`, optionally `.freeze`
+/// or `+`-joined; non-literal reassignments record `None` so stale earlier values
+/// do not leak past them).
 fn collect_filter_parameter_bindings(
     source: &[u8],
     source_str: &str,
-) -> HashMap<String, (Vec<String>, bool)> {
+) -> Vec<(usize, String, Option<(Vec<String>, bool)>)> {
+    let mut events: Vec<(usize, String, Option<(Vec<String>, bool)>)> = Vec::new();
     let mut bindings: HashMap<String, (Vec<String>, bool)> = HashMap::default();
     let parsed = ruby_prism::parse(source);
     let Some(program) = parsed.node().as_program_node() else {
-        return bindings;
+        return events;
     };
+    fn record(
+        offset: usize,
+        key: String,
+        val: Option<(Vec<String>, bool)>,
+        bindings: &mut HashMap<String, (Vec<String>, bool)>,
+        events: &mut Vec<(usize, String, Option<(Vec<String>, bool)>)>,
+    ) {
+        match &val {
+            Some(v) => {
+                bindings.insert(key.clone(), v.clone());
+            }
+            None => {
+                bindings.remove(&key);
+            }
+        }
+        events.push((offset, key, val));
+    }
     fn walk_stmts(
         stmts: &ruby_prism::StatementsNode<'_>,
         source_str: &str,
         bindings: &mut HashMap<String, (Vec<String>, bool)>,
+        events: &mut Vec<(usize, String, Option<(Vec<String>, bool)>)>,
     ) {
         for stmt in stmts.body().iter() {
+            let offset = stmt.location().start_offset();
             if let Some(lv) = stmt.as_local_variable_write_node() {
-                if let Some(val) = filter_parameter_expr(&lv.value(), source_str, bindings) {
-                    let name = super::util::constant_id_str(&lv.name());
-                    bindings.insert(format!("local:{name}"), val);
-                }
+                let val = filter_parameter_expr(&lv.value(), source_str, bindings);
+                let name = super::util::constant_id_str(&lv.name());
+                record(offset, format!("local:{name}"), val, bindings, events);
             } else if let Some(cw) = stmt.as_constant_write_node() {
-                if let Some(val) = filter_parameter_expr(&cw.value(), source_str, bindings) {
-                    let name = super::util::constant_id_str(&cw.name());
-                    bindings.insert(format!("const:{name}"), val);
-                }
+                let val = filter_parameter_expr(&cw.value(), source_str, bindings);
+                let name = super::util::constant_id_str(&cw.name());
+                record(offset, format!("const:{name}"), val, bindings, events);
             } else if let Some(call) = stmt.as_call_node() {
                 let mname = super::util::constant_id_str(&call.name());
                 if let Some(attr) = mname.strip_suffix('=')
@@ -19192,27 +19235,27 @@ fn collect_filter_parameter_bindings(
                     && let Some(recv) = call.receiver()
                     && let Some(key) = config_x_binding_key(&recv, Some(attr))
                     && let Some(rhs) = call.arguments().and_then(|a| a.arguments().iter().next())
-                    && let Some(val) = filter_parameter_expr(&rhs, source_str, bindings)
                 {
-                    bindings.insert(key, val);
+                    let val = filter_parameter_expr(&rhs, source_str, bindings);
+                    record(offset, key, val, bindings, events);
                 } else if let Some(block) = call.block().and_then(|b| b.as_block_node())
                     && let Some(body) = block.body().and_then(|b| b.as_statements_node())
                 {
-                    walk_stmts(&body, source_str, bindings);
+                    walk_stmts(&body, source_str, bindings, events);
                 }
             } else if let Some(cls) = stmt.as_class_node()
                 && let Some(body) = cls.body().and_then(|b| b.as_statements_node())
             {
-                walk_stmts(&body, source_str, bindings);
+                walk_stmts(&body, source_str, bindings, events);
             } else if let Some(m) = stmt.as_module_node()
                 && let Some(body) = m.body().and_then(|b| b.as_statements_node())
             {
-                walk_stmts(&body, source_str, bindings);
+                walk_stmts(&body, source_str, bindings, events);
             }
         }
     }
-    walk_stmts(&program.statements(), source_str, &mut bindings);
-    bindings
+    walk_stmts(&program.statements(), source_str, &mut bindings, &mut events);
+    events
 }
 
 /// Evaluate a filter-parameter expression: literal `[...]` / `%i[...]` / `%w[...]`,

@@ -640,7 +640,35 @@ module ActiveJob
       res
     end
 
+    def _rh_eval_callback_cond(cond)
+      case cond
+      when Symbol, String
+        !!send(cond)
+      when Proc
+        cond.arity == 1 ? !!cond.call(self) : !!instance_exec(&cond)
+      else
+        !!cond
+      end
+    end
+
+    def _rh_callback_applies?(entry)
+      opts = entry[:opts]
+      return true unless opts.is_a?(Hash) && !opts.empty?
+      if opts.key?(:if)
+        conds = opts[:if].is_a?(Array) ? opts[:if] : [opts[:if]]
+        return false unless conds.all? { |c| _rh_eval_callback_cond(c) }
+      end
+      if opts.key?(:unless)
+        conds = opts[:unless].is_a?(Array) ? opts[:unless] : [opts[:unless]]
+        return false if conds.any? { |c| _rh_eval_callback_cond(c) }
+      end
+      true
+    end
+
     def _rh_invoke_callback(entry, &block)
+      unless _rh_callback_applies?(entry)
+        return block ? block.call : nil
+      end
       f = entry[:filter]
       case f
       when Symbol, String
@@ -668,17 +696,23 @@ module ActiveJob
       afters = self.class.rh_all_callbacks(:"after_#{stage}")
       return core.call if befores.empty? && arounds.empty? && afters.empty?
 
-      chain = lambda do
-        befores.each { |cb| _rh_invoke_callback(cb) }
-        res = core.call
-        afters.each { |cb| _rh_invoke_callback(cb) }
-        res
+      res = nil
+      aborted = true
+      catch(:abort) do
+        chain = lambda do
+          befores.each { |cb| _rh_invoke_callback(cb) }
+          res = core.call
+          afters.each { |cb| _rh_invoke_callback(cb) }
+          aborted = false
+          res
+        end
+        arounds.reverse_each do |cb|
+          inner = chain
+          chain = -> { _rh_invoke_callback(cb) { inner.call } }
+        end
+        chain.call
       end
-      arounds.reverse_each do |cb|
-        inner = chain
-        chain = -> { _rh_invoke_callback(cb) { inner.call } }
-      end
-      chain.call
+      aborted ? false : res
     end
 
     def enqueue(options = {})
@@ -687,11 +721,36 @@ module ActiveJob
       @queue_name ||= "default"
       raw_args = @_rh_raw_args
       raw_kwargs = @_rh_raw_kwargs || {}
+      initial_args = @arguments.is_a?(Array) ? @arguments.dup : @arguments
+      @successfully_enqueued = false
+      enqueued_ok = false
       _rh_run_job_callbacks(:enqueue) do
         @enqueued_at = Time.now.utc
+        # If an enqueue callback mutated or replaced `arguments`, re-serialize
+        # from the updated `@arguments` and refresh execution args/kwargs so
+        # `perform` runs with the post-callback arguments (preserving kwargs).
+        args_changed = @arguments != initial_args
+        if args_changed
+          @arguments_json = nil
+          cur = @arguments.is_a?(Array) ? @arguments : []
+          last = cur.last
+          is_kw = !cur.empty? && last.is_a?(Hash) && (
+            (Hash.respond_to?(:ruby2_keywords_hash?) && Hash.ruby2_keywords_hash?(last)) ||
+            (defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:ruby2_keywords_hash?) && ActiveJob::Arguments.ruby2_keywords_hash?(last))
+          )
+          if is_kw
+            raw_args = cur[0...-1]
+            raw_kwargs = last
+          else
+            raw_args = cur
+            raw_kwargs = {}
+          end
+        end
         if self.class.queue_adapter_name == "solid_queue" && defined?(SolidQueue::Job)
           ActiveJob.record_performed(self.class.name.to_s)
           SolidQueue::Job.enqueue(self, scheduled_at: @scheduled_at || ActiveSupport.now)
+          @successfully_enqueued = true
+          enqueued_ok = true
           next
         end
         serialized = self.serialize
@@ -708,8 +767,13 @@ module ActiveJob
             end
           else
             args_list = inst.arguments
-            if !args_list.empty? && args_list.last.is_a?(Hash) && Hash.respond_to?(:ruby2_keywords_hash?) && Hash.ruby2_keywords_hash?(args_list.last)
-              inst.perform(*args_list[0...-1], **args_list.last)
+            last = args_list.last
+            is_kw = !args_list.empty? && last.is_a?(Hash) && (
+              (Hash.respond_to?(:ruby2_keywords_hash?) && Hash.ruby2_keywords_hash?(last)) ||
+              (defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:ruby2_keywords_hash?) && ActiveJob::Arguments.ruby2_keywords_hash?(last))
+            )
+            if is_kw
+              inst.perform(*args_list[0...-1], **last)
             else
               inst.perform(*args_list)
             end
@@ -739,8 +803,9 @@ module ActiveJob
           work.call
         end
         @successfully_enqueued = true
+        enqueued_ok = true
       end
-      self
+      enqueued_ok ? self : false
     end
 
     private

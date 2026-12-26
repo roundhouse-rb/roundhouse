@@ -3054,13 +3054,28 @@ module Db
     @ar_query_logger = logger
   end
 
+  def self._normalize_filter_list(filters)
+    Array(filters).filter_map do |f|
+      if f.is_a?(Regexp)
+        f
+      else
+        s = f.to_s
+        s.empty? ? nil : s
+      end
+    end
+  end
+
+  def self._column_filtered?(col, filters)
+    filters.any? { |f| f.is_a?(Regexp) ? f.match?(col) : col.include?(f) }
+  end
+
   def self.global_filter_attributes=(filters)
-    @global_filter_attributes = Array(filters).map(&:to_s).reject(&:empty?)
+    @global_filter_attributes = _normalize_filter_list(filters)
   end
 
   def self.register_filtered_table_columns(table, filters, explicit_override: true)
     return if table.nil? || table.to_s.empty?
-    list = Array(filters).map(&:to_s).reject(&:empty?)
+    list = _normalize_filter_list(filters)
     if list.empty? && !explicit_override
       @filtered_table_columns.delete(table.to_s)
     else
@@ -3077,6 +3092,14 @@ module Db
     end
   end
 
+  def self._mask_filtered_assignments(sql_fragment, filters)
+    sql_fragment.gsub(/"([^"]+)"(\s*=\s*)(?:'(?:''|[^'])*'|\S+)/) do |match|
+      col = Regexp.last_match(1)
+      eq = Regexp.last_match(2)
+      _column_filtered?(col, filters) ? "\"#{col}\"#{eq}[FILTERED]" : match
+    end
+  end
+
   def self._mask_filtered_sql(sql)
     return sql if @filtered_table_columns.empty? && @global_filter_attributes.empty?
     if (m = /\A(INSERT(?:\s+OR\s+\w+)?\s+INTO\s+"([^"]+)"\s*\(([^)]+)\)\s*VALUES\s*)(.*)\z/im.match(sql))
@@ -3089,27 +3112,18 @@ module Db
       cols = col_list.split(",").map { |c| c.strip.delete('"') }
       filtered_idxs = {}
       cols.each_with_index do |col, idx|
-        filtered_idxs[idx] = true if filters.any? { |f| col.include?(f) }
+        filtered_idxs[idx] = true if _column_filtered?(col, filters)
       end
       return sql if filtered_idxs.empty?
       masked_tuples, tail = _mask_sql_value_tuples(rest, cols.length, filtered_idxs)
       return sql if masked_tuples.nil?
-      if !tail.empty?
-        tail = tail.dup
-        filters.each do |f|
-          tail.gsub!(/"([^"]*#{Regexp.escape(f)}[^"]*)"\s*=\s*(?:'(?:''|[^'])*'|\S+)/i, '"\1" = [FILTERED]')
-        end
-      end
+      tail = _mask_filtered_assignments(tail, filters) unless tail.empty?
       return "#{prefix}#{masked_tuples}#{tail}"
     elsif (m = /\AUPDATE\s+"([^"]+)"\s+SET\s+/im.match(sql))
       tbl = m[1]
       filters = _effective_filtered_columns(tbl)
       return sql unless filters
-      out = sql.dup
-      filters.each do |f|
-        out.gsub!(/"([^"]*#{Regexp.escape(f)}[^"]*)"\s*=\s*(?:'(?:''|[^'])*'|\S+)/i, '"\1" = [FILTERED]')
-      end
-      return out
+      return _mask_filtered_assignments(sql, filters)
     end
     sql
   end

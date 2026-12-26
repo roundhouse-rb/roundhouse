@@ -993,6 +993,54 @@ ensure
   Fiber[:rh_executing_job_data] = nil
 end
 
+# 2n. create_table honors custom primary_key:, Regexp SQL log filtering works, and
+#     ActiveJob callbacks honor if:/unless:, throw(:abort), and argument mutation on enqueue
+conn.create_table(:custom_pk_tbl, primary_key: :code, force: true) do |t|
+  t.string :code, null: false
+  t.string :val
+end
+raise "custom_pk_tbl should not have id column" if conn.column_exists?(:custom_pk_tbl, :id)
+pk_cols = conn.select_rows('PRAGMA table_info("custom_pk_tbl")').select { |r| r[5].to_i > 0 }.map { |r| r[1].to_s }
+raise "custom_pk_tbl primary key should be [\"code\"] (got #{pk_cols.inspect})" unless pk_cols == ["code"]
+
+prev_global_f = ActiveRecord::Base.filter_attributes
+begin
+  ActiveRecord::Base.filter_attributes = [/body/i]
+  masked = Db._mask_filtered_sql('UPDATE "articles" SET "body" = \'topsecret\', "title" = \'ok\' WHERE "id" = 1')
+  raise "Regexp SQL filter failed to mask body: #{masked}" unless masked.include?('"body" = [FILTERED]') && !masked.include?("topsecret")
+ensure
+  ActiveRecord::Base.filter_attributes = prev_global_f
+end
+
+CbJob = Class.new(ActiveJob::Base) do
+  class << self
+    attr_accessor :ran, :abort_flag, :rewrite_flag
+  end
+  before_enqueue :maybe_abort, if: -> { self.class.abort_flag }
+  before_enqueue :maybe_rewrite, unless: -> { !self.class.rewrite_flag }
+  def maybe_abort
+    throw :abort
+  end
+  def maybe_rewrite
+    self.arguments = ["mutated"]
+  end
+  def perform(arg)
+    self.class.ran << arg
+  end
+end
+CbJob.ran = []
+CbJob.abort_flag = true
+CbJob.rewrite_flag = false
+aborted_res = CbJob.new("orig").enqueue
+raise "aborted enqueue should return false (got #{aborted_res.inspect})" unless aborted_res == false
+raise "aborted enqueue should not run perform" unless CbJob.ran.empty?
+
+CbJob.abort_flag = false
+CbJob.rewrite_flag = true
+ok_res = CbJob.new("orig").enqueue
+raise "non-aborted enqueue should succeed" unless ok_res && ok_res.successfully_enqueued?
+raise "mutated enqueue callback arg not executed (got #{CbJob.ran.inspect})" unless CbJob.ran == ["mutated"]
+
 puts "OK"
 "#,
     )

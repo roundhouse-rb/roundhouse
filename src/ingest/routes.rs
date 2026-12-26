@@ -1420,7 +1420,7 @@ fn ingest_route_stmts<'pr>(
                     let guard_lambda = crate::expr::Expr::new(
                         pred_span,
                         crate::expr::ExprNode::Lambda {
-                            params: vec![Symbol::from("_request")],
+                            params: vec![Symbol::from("__rh_env_guard")],
                             rest_param: None,
                             extra_params: Vec::new(),
                             block_param: None,
@@ -1450,7 +1450,7 @@ fn ingest_route_stmts<'pr>(
                     let guard_lambda = crate::expr::Expr::new(
                         else_span,
                         crate::expr::ExprNode::Lambda {
-                            params: vec![Symbol::from("_request")],
+                            params: vec![Symbol::from("__rh_env_guard")],
                             rest_param: None,
                             extra_params: Vec::new(),
                             block_param: None,

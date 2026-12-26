@@ -667,9 +667,26 @@ pub fn is_rails_env_guard_expr(expr: &crate::expr::Expr) -> bool {
     }
 }
 
+/// True when `expr` is a guard lambda synthesized by `ingest_route_stmts` for
+/// an `if/unless Rails.env.*` conditional route block (as opposed to an
+/// explicit `constraints ->(req) { ... }` request constraint). Conditional
+/// `if` blocks keep their routes in `flatten_routes` (matching
+/// `routes_conditional_gap`) while still attaching the runtime guard for
+/// Ruby-family routers.
+fn is_synthesized_env_if_guard(expr: &crate::expr::Expr) -> bool {
+    matches!(
+        &*expr.node,
+        crate::expr::ExprNode::Lambda { params, body, .. }
+            if params.len() == 1
+                && params[0].as_str() == "__rh_env_guard"
+                && is_rails_env_guard_expr(body)
+    )
+}
+
 impl Ctx {
     fn guard_refusal(&self) -> Option<(String, String)> {
-        (!self.guards.is_empty()).then(|| (GUARD_REFUSAL.to_string(), String::new()))
+        let has_request_constraint = self.guards.iter().any(|g| !is_synthesized_env_if_guard(g));
+        has_request_constraint.then(|| (GUARD_REFUSAL.to_string(), String::new()))
     }
 
     /// A resource declared inside `member`/`collection` nests under that

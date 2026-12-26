@@ -4109,7 +4109,7 @@ module ActiveRecord
       unsupported << "with" if @ctes.length > 0
       raise ActiveRecordError, "delete_all doesn't support #{unsupported.join(", ")}" if unsupported.length > 0
       return 0 if @null
-      sql = "DELETE FROM #{@table}#{scoped_write_where(true)}"
+      sql = "DELETE FROM #{quoted_table}#{scoped_write_where(true)}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
     end
@@ -4183,7 +4183,7 @@ module ActiveRecord
           else
             @model._written_sql(key, val)
           end
-          parts.push("#{key} = #{written}")
+          parts.push("\"#{key.to_s.gsub("\"", "\"\"")}\" = #{written}")
         end
         # Only for the Hash form, as in Rails: SQL text is written as given.
         lock = @model._lock_column

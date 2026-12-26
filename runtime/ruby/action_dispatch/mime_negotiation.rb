@@ -56,7 +56,9 @@ module ActionDispatch
       return extension unless extension.empty?
       if should_apply_vary_header?(accept, x_requested_with, content_type, false)
         preferred = accept.strip.empty? ? content_type : preferred_type(accept)
-        symbol = Mime::Type.symbol_for(preferred.split(";", 2)[0].to_s.strip.downcase)
+        media = preferred.split(";", 2)[0].to_s.strip.downcase
+        return "*/*" if media == "*/*"
+        symbol = Mime::Type.symbol_for(media)
         return symbol.to_s unless symbol.nil?
       end
       return "js" if x_requested_with.downcase.include?("xmlhttprequest")

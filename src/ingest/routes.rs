@@ -1439,6 +1439,44 @@ fn ingest_direct_helper(
 /// nested `resources :x do ... end` block) and collect their `RouteSpec`
 /// entries. Recognized forms: verb shortcuts, `root "c#a"`,
 /// `resources`/`resource`, `namespace`/`scope`, and `draw(:name)`.
+/// True for a `Rails.env.*` route guard predicate (e.g. `Rails.env.local?`,
+/// `Rails.env.development?`, `!Rails.env.production?`, or boolean combinations
+/// of them). Used to wrap conditional route arms in `RouteSpec::Guarded` so the
+/// runtime router evaluates them dynamically against `Rails.env`.
+fn is_rails_env_predicate(node: &Node<'_>) -> bool {
+    if let Some(p) = node.as_parentheses_node() {
+        return p.body().and_then(|b| b.as_statements_node()).is_some_and(|s| {
+            let mut it = s.body().iter();
+            it.next().is_some_and(|first| it.next().is_none() && is_rails_env_predicate(&first))
+        });
+    }
+    if let Some(and) = node.as_and_node() {
+        return is_rails_env_predicate(&and.left()) && is_rails_env_predicate(&and.right());
+    }
+    if let Some(or) = node.as_or_node() {
+        return is_rails_env_predicate(&or.left()) && is_rails_env_predicate(&or.right());
+    }
+    let Some(call) = node.as_call_node() else { return false };
+    let name = constant_id_str(&call.name());
+    if name == "!" && call.arguments().is_none() {
+        return call.receiver().is_some_and(|r| is_rails_env_predicate(&r));
+    }
+    let Some(recv) = call.receiver().and_then(|r| r.as_call_node()) else { return false };
+    if constant_id_str(&recv.name()) != "env" || recv.arguments().is_some() {
+        return false;
+    }
+    let is_rails = recv.receiver().is_some_and(|r| {
+        r.as_constant_read_node().is_some_and(|c| constant_id_str(&c.name()) == "Rails")
+            || r.as_constant_path_node().is_some_and(|c| {
+                c.parent().is_none() && c.name().is_some_and(|n| constant_id_str(&n) == "Rails")
+            })
+    });
+    if !is_rails {
+        return false;
+    }
+    (name.ends_with('?') && call.arguments().is_none()) || matches!(name, "==" | "!=")
+}
+
 /// `parent` carries the enclosing `resources :<name>` (its plural name)
 /// so bare-verb member/nested shortcuts (`get "suggest"` with no `to:`)
 /// can infer their controller; `None` at the top level.
@@ -1472,6 +1510,81 @@ fn ingest_route_stmts<'pr>(
             let known = bool_value(&predicate).or(predicate.as_nil_node().map(|_| false));
             let effectful = then_arm.is_some() || else_arm.is_some();
             let diagnosed = cx.diagnostics.borrow().len();
+            // Runtime-evaluated `Rails.env.*` guards (e.g. `draw :development if Rails.env.local?`):
+            // still record the strict-mode diagnostic when unknown, and wrap each arm in a
+            // `RouteSpec::Guarded` so the runtime router and `named_routes` respect `Rails.env`
+            // (including under `Rails.env.stub` / production-mode tests).
+            let env_guard_expr = if known.is_none() && is_rails_env_predicate(&predicate) {
+                super::expr::ingest_expr(&predicate, file).ok()
+            } else {
+                None
+            };
+            if let Some(pred_expr) = env_guard_expr {
+                let then_walked = if let Some(arm) = then_arm {
+                    cx.with_mount_scope(cx.mount_scope_depth.get() + 1, || {
+                        ingest_route_stmts(flatten_statements(arm).into_iter(), file, parent, cx)
+                    })?
+                } else {
+                    Vec::new()
+                };
+                let else_walked = if let Some(arm) = else_arm {
+                    cx.with_mount_scope(cx.mount_scope_depth.get() + 1, || {
+                        ingest_route_stmts(flatten_statements(arm).into_iter(), file, parent, cx)
+                    })?
+                } else {
+                    Vec::new()
+                };
+                if effectful && cx.diagnostics.borrow().len() == diagnosed {
+                    route_refusal(&stmt, file, cx, "conditional routes", "these declarations can change routes or mapper state depending on the guard");
+                }
+                let pred_span = pred_expr.span;
+                if !then_walked.is_empty() {
+                    let guard_lambda = crate::expr::Expr::new(
+                        pred_span,
+                        crate::expr::ExprNode::Lambda {
+                            params: vec![Symbol::from("__rh_env_guard")],
+                            rest_param: None,
+                            extra_params: Vec::new(),
+                            block_param: None,
+                            block_locals: Vec::new(),
+                            body: pred_expr.clone(),
+                            block_style: crate::expr::BlockStyle::Brace,
+                        },
+                    );
+                    entries.push(RouteSpec::Guarded { guard: guard_lambda, entries: then_walked });
+                }
+                if !else_walked.is_empty() {
+                    let negated = crate::expr::Expr::new(
+                        pred_span,
+                        crate::expr::ExprNode::Send {
+                            recv: Some(pred_expr),
+                            method: Symbol::from("!"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    );
+                    let else_span = Span {
+                        file: pred_span.file,
+                        start: pred_span.start,
+                        end: pred_span.end.saturating_add(1),
+                    };
+                    let guard_lambda = crate::expr::Expr::new(
+                        else_span,
+                        crate::expr::ExprNode::Lambda {
+                            params: vec![Symbol::from("__rh_env_guard")],
+                            rest_param: None,
+                            extra_params: Vec::new(),
+                            block_param: None,
+                            block_locals: Vec::new(),
+                            body: negated,
+                            block_style: crate::expr::BlockStyle::Brace,
+                        },
+                    );
+                    entries.push(RouteSpec::Guarded { guard: guard_lambda, entries: else_walked });
+                }
+                continue;
+            }
             let arms = [then_arm.filter(|_| known != Some(false)), else_arm.filter(|_| known != Some(true))].into_iter().flatten();
             let mut walked = cx.with_mount_scope(cx.mount_scope_depth.get() + 1, || ingest_route_stmts(arms.flat_map(flatten_statements), file, parent, cx))?;
             if known.is_none() {
@@ -2151,9 +2264,13 @@ fn retag_scope(entries: &mut Vec<RouteSpec>, scope: ResourceScope) {
         match entry {
             RouteSpec::Explicit { scope: s, .. } => *s = scope,
             // Rails keeps the member/collection level inside a nested
-            // `scope`: its path goes after the resource's segment.
+            // `scope` or `RouteSpec::Guarded`: its path goes after the
+            // resource's segment.
             RouteSpec::Scope { within, entries, .. } => {
                 *within = scope;
+                retag_scope(entries, scope);
+            }
+            RouteSpec::Guarded { entries, .. } => {
                 retag_scope(entries, scope);
             }
             RouteSpec::Shallow { entries, .. } => retag_scope(entries, scope),
@@ -3249,7 +3366,20 @@ fn redirect_expression_is_string_in(
             {
                 return true;
             }
-            matches!(method.as_str(), "query_string" | "path" | "fullpath" | "to_s" | "+" | "[]")
+            matches!(
+                method.as_str(),
+                "query_string"
+                    | "path"
+                    | "fullpath"
+                    | "to_s"
+                    | "+"
+                    | "[]"
+                    | "join"
+                    | "image_path"
+                    | "asset_path"
+                    | "stylesheet_path"
+                    | "javascript_path"
+            )
         }
         ExprNode::Seq { exprs } => {
             let mut last = false;

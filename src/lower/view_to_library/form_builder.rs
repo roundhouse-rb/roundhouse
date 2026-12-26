@@ -820,13 +820,16 @@ fn emit_check_box(
             parts.push(InterpPart::Text { value: format!(" name=\"{name}\"") });
         }
         if !opts_have_key(opts, "id") {
-            parts.push(InterpPart::Text { value: format!(" id=\"{}_", super::field_id(&binding.id_prefix, model_name, field_str)) });
+            push_id_prefix_open(&mut parts, "id", binding, field_str);
+            parts.push(InterpPart::Text { value: "_".to_string() });
             parts.push(id_value_part(&checked_value.cloned().unwrap_or_else(|| lit_str("1".to_string()))));
             parts.push(InterpPart::Text { value: "\"".to_string() });
         }
         parts.push(InterpPart::Text { value: " />".to_string() });
     } else {
-        parts.push(InterpPart::Text { value: format!("{} />", name_id_attrs_for(binding, field_str, opts)) });
+        let name_id = name_id_attrs_for(binding, field_str, opts);
+        push_name_id_parts(&mut parts, binding, &name_id, field_str);
+        parts.push(InterpPart::Text { value: " />".to_string() });
     }
     let input = accumulator_append_call(string_interp(parts), ctx);
     if !include_hidden {
@@ -1188,7 +1191,8 @@ fn emit_select_reading(
         }
     }
     let mut parts: Vec<InterpPart> = Vec::new();
-    parts.push(InterpPart::Text { value: format!("<select{name_id}") });
+    parts.push(InterpPart::Text { value: "<select".to_string() });
+    push_name_id_parts(&mut parts, binding, &name_id, field_str);
     if multiple {
         parts.push(InterpPart::Text { value: " multiple=\"multiple\"".to_string() });
     }
@@ -3072,7 +3076,7 @@ pub(super) fn emit_form_builder_block_inline(
             let mut parts = vec![InterpPart::Text { value: "<label".to_string() }];
             append_attr_parts(&mut parts, opts.as_slice());
             if !opts_have_key(opts.as_slice(), "for") {
-                parts.push(InterpPart::Text { value: label_for_attr(binding, field_sym.as_str()) });
+                push_label_for_parts(&mut parts, binding, field_sym.as_str(), None);
             }
             parts.push(InterpPart::Text { value: ">".to_string() });
             let mut out = vec![accumulator_append_call(string_interp(parts), ctx)];
@@ -3211,6 +3215,7 @@ fn emit_fields_for(
         // no form of its own.
         form_method_var: binding.form_method_var.clone(),
         id_prefix: binding.id_prefix.clone(),
+        id_prefix_expr: binding.id_prefix_expr.clone(),
         recordless: (binding.recordless || unread) && positional.get(1).is_none(),
         child_counters: Default::default(),
     });
@@ -3222,6 +3227,7 @@ fn emit_fields_for(
             &body,
             &nested_param_str,
             &binding.id_prefix,
+            binding.id_prefix_expr.as_ref(),
             &model_name,
             ctx.dynamic_form_fields,
         )
@@ -3323,6 +3329,7 @@ fn emit_nested_collection_fields(
         record_var: record_var.clone(),
         form_method_var: binding.form_method_var.clone(),
         id_prefix: binding.id_prefix.clone(),
+        id_prefix_expr: binding.id_prefix_expr.clone(),
         recordless: false,
         child_counters: Default::default(),
     });
@@ -3334,6 +3341,7 @@ fn emit_nested_collection_fields(
             &body,
             param,
             &binding.id_prefix,
+            binding.id_prefix_expr.as_ref(),
             &model_name,
             ctx.dynamic_form_fields,
         )
@@ -4327,6 +4335,71 @@ fn label_for_attr(binding: &FormBuilderBinding, field: &str) -> String {
     )
 }
 
+fn push_id_prefix_open(
+    parts: &mut Vec<InterpPart>,
+    attr_name: &str,
+    binding: &FormBuilderBinding,
+    field: &str,
+) {
+    if let Some(ns_expr) = &binding.id_prefix_expr {
+        parts.push(InterpPart::Text { value: format!(" {attr_name}=\"") });
+        parts.push(InterpPart::Expr {
+            expr: view_helpers_call(
+                "html_escape",
+                vec![view_helpers_call(
+                    "form_field_id",
+                    vec![
+                        ns_expr.clone(),
+                        lit_str(binding.model_name.clone()),
+                        lit_str(field.to_string()),
+                    ],
+                )],
+            ),
+        });
+    } else {
+        parts.push(InterpPart::Text {
+            value: format!(" {attr_name}=\"{}", super::field_id(&binding.id_prefix, &binding.model_name, field)),
+        });
+    }
+}
+
+fn push_label_for_parts(
+    parts: &mut Vec<InterpPart>,
+    binding: &FormBuilderBinding,
+    field: &str,
+    of_value: Option<&Expr>,
+) {
+    push_id_prefix_open(parts, "for", binding, field);
+    if let Some(value) = of_value
+        && !matches!(&*value.node, ExprNode::Lit { value: Literal::Nil })
+    {
+        parts.push(InterpPart::Text { value: "_".to_string() });
+        parts.push(id_value_part(value));
+    }
+    parts.push(InterpPart::Text { value: "\"".to_string() });
+}
+
+fn push_name_id_parts(
+    parts: &mut Vec<InterpPart>,
+    binding: &FormBuilderBinding,
+    name_id: &str,
+    field: &str,
+) {
+    if binding.id_prefix_expr.is_some()
+        && let Some(id_pos) = name_id.find(" id=\"")
+    {
+        let after_open = id_pos + 5;
+        let id_end = name_id[after_open..].find('"').map(|i| after_open + i + 1).unwrap_or(name_id.len());
+        if id_pos > 0 {
+            parts.push(InterpPart::Text { value: name_id[..id_pos].to_string() });
+        }
+        push_id_prefix_open(parts, "id", binding, field);
+        parts.push(InterpPart::Text { value: format!("\"{}", &name_id[id_end..]) });
+    } else if !name_id.is_empty() {
+        parts.push(InterpPart::Text { value: name_id.to_string() });
+    }
+}
+
 /// The ` value="…"` part of a field the record fills. Rails writes `value=""` for a `""` and nothing for nil; a column
 /// whose `""` may stand for a new record's nil (`kept_empty_column_names`) writes neither, as before.
 fn record_value_attr(binding: &FormBuilderBinding, field: &Symbol, ctx: &ViewCtx) -> Expr {
@@ -4387,15 +4460,7 @@ fn emit_label(
         .collect();
     append_attr_parts(&mut parts, &own);
     if !opts_have_key(opts, "for") {
-        let named = label_for_attr(binding, field_sym.as_str());
-        match of_value {
-            Some(value) if !matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) => {
-                parts.push(InterpPart::Text { value: format!("{}_", named.trim_end_matches('"')) });
-                parts.push(id_value_part(&value));
-                parts.push(InterpPart::Text { value: "\"".to_string() });
-            }
-            _ => parts.push(InterpPart::Text { value: named }),
-        }
+        push_label_for_parts(&mut parts, binding, field_sym.as_str(), of_value.as_ref());
     }
     parts.push(InterpPart::Text { value: ">".to_string() });
     // Explicit text positional (`f.label :username, "Username:"`) wins
@@ -4607,7 +4672,8 @@ fn push_input_tail(
         let base_name = &name_id[start + 7..end];
         if matches!(&*mv.node, ExprNode::Lit { .. }) {
             let updated = format!("{} name=\"{base_name}[]\"{}", &name_id[..start], &name_id[end + 1..]);
-            parts.push(InterpPart::Text { value: format!("{updated} />") });
+            push_name_id_parts(parts, binding, &updated, field);
+            parts.push(InterpPart::Text { value: " />".to_string() });
         } else {
             parts.push(InterpPart::Text {
                 value: format!("{} name=\"{base_name}", &name_id[..start]),
@@ -4622,12 +4688,13 @@ fn push_input_tail(
                     },
                 ),
             });
-            parts.push(InterpPart::Text {
-                value: format!("\"{} />", &name_id[end + 1..]),
-            });
+            parts.push(InterpPart::Text { value: "\"".to_string() });
+            push_name_id_parts(parts, binding, &name_id[end + 1..], field);
+            parts.push(InterpPart::Text { value: " />".to_string() });
         }
     } else {
-        parts.push(InterpPart::Text { value: format!("{name_id} />") });
+        push_name_id_parts(parts, binding, &name_id, field);
+        parts.push(InterpPart::Text { value: " />".to_string() });
     }
 }
 
@@ -4727,7 +4794,8 @@ fn emit_text_area(
     expand_textarea_size(&mut sized);
     let mut parts = vec![InterpPart::Text { value: "<textarea".to_string() }];
     append_attr_parts(&mut parts, &opts);
-    parts.push(InterpPart::Text { value: name_id_attrs_for(binding, field_str, &opts) });
+    let name_id = name_id_attrs_for(binding, field_str, &opts);
+    push_name_id_parts(&mut parts, binding, &name_id, field_str);
     append_attr_parts(&mut parts, &sized);
     // Rails opens a textarea's content with a newline (the HTML spec
     // lets a parser swallow one, so it protects a body that itself

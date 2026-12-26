@@ -2712,6 +2712,9 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         if spec.ruby_values {
             methods.push(synth_to_hash(&spec.class_id));
             methods.push(synth_slice(spec));
+            if spec.preserve_nil_index && !spec.fields.iter().any(|f| f.as_str() == "fetch") {
+                methods.push(super::params_values::fetch_method(spec));
+            }
         }
         if spec.lookup_methods.contains(&Symbol::from("require")) {
             methods.push(super::params_values::require_method(spec));

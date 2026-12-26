@@ -1362,13 +1362,17 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
                 );
                 return ArmOutcome::Refused;
             }
-            // Side effects only (`flash.now[:notice] = …`): the block
-            // performed nothing, so Rails' `default_render` renders the
-            // action's turbo_stream template after it.
+            // Side effects only (`flash.now[:notice] = …`), or delegation to a
+            // private controller helper (`render_board` / `back_to_page`) that
+            // performs the response itself: append the action's template when
+            // one exists, otherwise run the block as written.
             match implicit_template_arm(fmt, arm.span, ctx) {
                 Some(render) => ArmOutcome::Body(guarded_default_render(&marked, render, arm.span)),
-                None => ArmOutcome::Refused,
+                None => ArmOutcome::Body(marked),
             }
+        }
+        other if !bare && breadth.json_any => {
+            ArmOutcome::Body(mark_render_format(&recurse_outer(&arm.body), other))
         }
         other => {
             let reason = if other == "rss" {

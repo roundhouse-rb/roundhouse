@@ -256,6 +256,9 @@ module ActionDispatch
           @env["CONTENT_TYPE"].to_s
         )
       end
+      if @format.to_s == "*/*"
+        return @format_mime = (defined?(Mime::Type::RH_ALL) ? Mime::Type::RH_ALL : Mime::Type.new("*/*", :all))
+      end
       @format_mime = Mime::Type.lookup_by_extension(@format.to_s) ||
                      (defined?(Mime::Type::RH_HTML) ? Mime::Type::RH_HTML : Mime::Type.new("text/html", :html))
     end
@@ -540,6 +543,11 @@ module ActionDispatch
     # Query-string params only (Rails' GET-vs-POST split); lobsters'
     # search/time-series pages rebuild URLs from these.
     def query_parameters
+      # Validate raw query string (matching Rails' ActionController::BadRequest
+      # on invalid %-escapes, non-UTF-8 bytes, or scalar/nested key conflicts).
+      if defined?(Params) && Params.respond_to?(:_rh_validate_query_string!)
+        Params._rh_validate_query_string!(query_string)
+      end
       # Use the dispatch grammar without including body or route parameters.
       ParamBuilder.from_query_string(query_string) || {}
     end
@@ -818,6 +826,7 @@ if defined?(Mime::Type) && Mime::Type.const_defined?(:CANONICAL, false) && Mime:
       end
 
       RH_HTML = RH_BY_CANONICAL["text/html"] || new("text/html", :html).freeze
+      RH_ALL = new("*/*", :all).freeze
 
       def self.lookup(string)
         canonical = CANONICAL[string]

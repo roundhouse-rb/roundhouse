@@ -7124,6 +7124,7 @@ fn ruby_family_runtime_files(
     apply_app_requires(&mut files, app, RequireTarget::RubyFamily);
     apply_puma_boot_hooks(&mut files, app, RequireTarget::RubyFamily)?;
     apply_rails_version(&mut files, app);
+    apply_cruby_app_inflections(&mut files);
     apply_database_paths(&mut files, app);
     // Overlay boot replaces the spinel boot wholesale (see comment above
     // on apply_module_mixins), wiping the Date-package inject from
@@ -10269,6 +10270,49 @@ fn apply_rails_version(files: &mut [(String, String)], app: &App) {
     }
 }
 
+/// Emit the app's `config/initializers/inflections.rb` declarations into
+/// `boot.rb` so runtime `ActiveSupport::Inflector.singularize`/`pluralize`
+/// honor app uncountables, irregulars, acronyms, and string rules.
+fn apply_cruby_app_inflections(files: &mut [(String, String)]) {
+    const MARK: &str = "# App inflections from config/initializers/inflections.rb";
+    let inf = crate::naming::app_inflections();
+    if inf.uncountable.is_empty()
+        && inf.irregular.is_empty()
+        && inf.acronym.is_empty()
+        && inf.singular.is_empty()
+        && inf.plural.is_empty()
+    {
+        return;
+    }
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else { return };
+    if boot.contains(MARK) {
+        return;
+    }
+    let mut block = format!("{MARK} (see project.rs::apply_cruby_app_inflections).\n");
+    block.push_str("if defined?(ActiveSupport::Inflector) && ActiveSupport::Inflector.respond_to?(:inflections)\n");
+    block.push_str("  ActiveSupport::Inflector.inflections(:en) do |inflect|\n");
+    for word in &inf.uncountable {
+        block.push_str(&format!("    inflect.uncountable({word:?})\n"));
+    }
+    for (s, p) in &inf.irregular {
+        block.push_str(&format!("    inflect.irregular({s:?}, {p:?})\n"));
+    }
+    for word in &inf.acronym {
+        block.push_str(&format!("    inflect.acronym({word:?})\n"));
+    }
+    for (rule, rep) in &inf.singular {
+        block.push_str(&format!("    inflect.singular({rule:?}, {rep:?})\n"));
+    }
+    for (rule, rep) in &inf.plural {
+        block.push_str(&format!("    inflect.plural({rule:?}, {rep:?})\n"));
+    }
+    block.push_str("  end\nend\n");
+    const AFTER: &str = "require_relative \"runtime/active_support_core_ext\"\n";
+    if let Some(at) = boot.find(AFTER) {
+        boot.insert_str(at + AFTER.len(), &block);
+    }
+}
+
 /// `config/database.yml`'s main database per environment, as
 /// `AppDatabase.path_for(env)` in boot.rb, for `Main.default_db_path`:
 /// with `RAILS_ENV=production` the binary opens the file the file names
@@ -11429,9 +11473,38 @@ fn apply_named_routes(files: &mut [(String, String)], app: &App) {
             format!("{name:?} => [{verb:?}, {spec:?}, {ctrl:?}, {act:?}]")
         })
         .collect();
+    // Record the `Rails.env.*` guard method indices within each `RouteTable`
+    // guard chain (including mixed env + request chains) so
+    // `Rails.application.routes.named_routes` evaluates only environment
+    // predicates and never calls request-inspecting constraints with `nil`.
+    let guard_exprs = crate::lower::route_guards::guards(&app.routes.entries);
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    for (_route, guards) in crate::lower::routes::flatten_routes_asking_guards(app) {
+        if !guards.is_empty() && !chains.contains(&guards) {
+            chains.push(guards);
+        }
+    }
+    let env_chain_entries: Vec<String> = chains
+        .iter()
+        .enumerate()
+        .filter_map(|(i, chain)| {
+            let env_idxs: Vec<String> = chain
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    guard_exprs
+                        .get(idx)
+                        .is_some_and(|g| crate::lower::routes::is_rails_env_guard_expr(g))
+                })
+                .map(|idx| idx.to_string())
+                .collect();
+            (!env_idxs.is_empty()).then(|| format!("{i} => [{}]", env_idxs.join(", ")))
+        })
+        .collect();
     let header = format!(
-        "module RouteTable\n  NAMED_ROUTES = {{ {} }}.freeze\n\n",
-        entries.join(", ")
+        "module RouteTable\n  NAMED_ROUTES = {{ {} }}.freeze\n  ENV_GUARD_CHAINS = {{ {} }}.freeze\n\n",
+        entries.join(", "),
+        env_chain_entries.join(", ")
     );
     for (path, content) in files.iter_mut() {
         if path == "config/routes.rb" && !content.contains("NAMED_ROUTES") {
@@ -19138,7 +19211,11 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
             return true;
         }
         // Non-Ruby data, template, documentation, and helper script files under
-        // `config/`, `script/`, `docs/`, and `images/` read via `Rails.root.join(...)`.
+        // `config/`, `script/`, `docs/`, `images/`, and `.claude/hooks/` read
+        // via `Rails.root.join(...)`.
+        if rel.starts_with(".claude/hooks/") {
+            return true;
+        }
         (rel.starts_with("config/")
             || rel.starts_with("script/")
             || rel.starts_with("docs/")
@@ -19158,6 +19235,14 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         {
             return false;
         }
+        if !is_dir
+            && rel.starts_with("config/api_examples/")
+            && lower.ends_with(".json")
+            && lower.contains("token")
+            && !is_secret_data_name(&lower.replace("token", ""))
+        {
+            return false;
+        }
         true
     }
     let canonical_root = fs::canonicalize(root).ok();
@@ -19171,7 +19256,8 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
             let rel = format!("{prefix}{name}");
             let Ok(ty) = entry.file_type() else { continue };
             let entry_is_dir = ty.is_dir() || (ty.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
-            if name.starts_with('.') || is_secret_data_entry(&rel, &name, entry_is_dir) {
+            let allow_dot_dir = entry_is_dir && (rel == ".claude" || rel == ".claude/hooks");
+            if (name.starts_with('.') && !allow_dot_dir) || is_secret_data_entry(&rel, &name, entry_is_dir) {
                 continue;
             }
             // A symlinked data file is carried by its contents when it

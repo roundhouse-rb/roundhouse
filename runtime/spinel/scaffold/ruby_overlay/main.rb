@@ -369,7 +369,11 @@ module Main
       processing = ActiveSupport::Notifications.process_listening? ? ActiveSupport::Notifications.start_processing(controller.class.name, matched.action.to_s) : 0.0
       action_exception = nil
       begin
-        controller.process_action(matched.action)
+        if controller.method(:process_action).owner == ActionController::Base
+          controller.public_send(matched.action)
+        else
+          controller.process_action(matched.action)
+        end
       rescue Exception => ex
         action_exception = ex
         raise

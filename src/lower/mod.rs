@@ -1194,7 +1194,9 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     diags.extend(crate::ingest::rake_tasks::gap_diagnostics(app));
     diags.extend(module_mixins::apply_module_mixins_lowering(app));
     ran!("module_mixins");
-    transaction_ground::apply_transaction_grounding(app);
+    if !matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby) {
+        transaction_ground::apply_transaction_grounding(app);
+    }
     ran!("transaction_ground");
     diags.extend(generated_write_guard::apply(app));
     ran!("generated_write_guard");
@@ -2139,7 +2141,12 @@ pub use model_to_library::{
     lower_models_to_library_classes_with_params, lower_models_with_registry,
     lower_models_with_registry_and_params, lower_models_with_registry_params_and_views,
 };
-pub use fixture_to_library::{lower_fixtures_to_library_classes, lower_fixtures_to_library_classes_keeping_keys, rewrite_fixture_calls};
+pub use fixture_to_library::{
+    lower_fixtures_to_library_classes,
+    lower_fixtures_to_library_classes_identified,
+    lower_fixtures_to_library_classes_keeping_keys,
+    rewrite_fixture_calls,
+};
 pub use importmap_to_library::lower_importmap_to_library_functions;
 pub use library_extras::{extras_from_funcs, extras_from_lcs};
 pub use routes_to_library::{

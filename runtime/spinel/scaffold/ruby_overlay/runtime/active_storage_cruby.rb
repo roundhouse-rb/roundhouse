@@ -101,6 +101,14 @@ module ActiveStorage
       rows.length == 0 ? nil : from_row(rows[0])
     end
 
+    def self.exists?(id = nil)
+      if id.nil?
+        count > 0
+      else
+        !find(id).nil?
+      end
+    end
+
     def persisted?
       !@id.nil? && @id != 0
     end
@@ -445,8 +453,15 @@ module ActiveStorage
         filename = raw_name.to_s
         raw_type = value[:content_type]
         raw_type = value["content_type"] if raw_type.nil?
-        content_type = raw_type.nil? ? ActiveStorage.content_type_for_filename(filename) : raw_type.to_s
+        identify = value.key?(:identify) ? value[:identify] : (value.key?("identify") ? value["identify"] : true)
         data = io.is_a?(String) ? io : io.read.to_s
+        content_type = if identify == false
+          raw_type.nil? ? ActiveStorage.content_type_for_filename(filename) : raw_type.to_s
+        elsif ActiveStorage.respond_to?(:identify_content_type)
+          ActiveStorage.identify_content_type(data, filename, raw_type)
+        else
+          raw_type.nil? ? ActiveStorage.content_type_for_filename(filename) : raw_type.to_s
+        end
         blob = Blob.create_and_upload!(data, filename, content_type)
         raw_meta = value[:metadata]
         raw_meta = value["metadata"] if raw_meta.nil?

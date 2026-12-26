@@ -113,7 +113,8 @@ module Db
   class StmtHandle
     attr_accessor :stmt, :row, :cached, :capture, :open, :sql, :sql_spent,
                   :replay, :pos, :stepped, :stale, :live, :promoted,
-                  :read_ahead, :done, :closed, :step_t0
+                  :read_ahead, :done, :closed, :step_t0, :sec_connection,
+                  :exec_dbh, :write_meta_recorded
 
     def initialize(stmt, cached, open, sql, replay = nil, pos = 0)
       @stmt = stmt
@@ -196,6 +197,111 @@ module Db
   # `record_query` is near-free (one nil check) when not capturing, so
   # this stays out of the way on the production path.
   @query_log = nil
+  @secondary_pools = []
+  @secondary_table_pools = {}
+  @secondary_table_map = {}
+  @primary_table_names = {}
+  @secondary_mutex = Mutex.new
+  SECONDARY_TABLE_RE = /(?:FROM|INTO|UPDATE|TABLE|JOIN|ON)\s+(?:"([^"]+)"|`([^`]+)`|([a-zA-Z_][a-zA-Z0-9_]*))/i
+
+  def self.has_secondary_pools?
+    !@secondary_pools.empty?
+  end
+
+  def self.with_primary_db
+    return yield if @secondary_pools.empty?
+    prev = Fiber[:rh_active_db_pool]
+    Fiber[:rh_active_db_pool] = :primary
+    begin
+      yield
+    ensure
+      Fiber[:rh_active_db_pool] = prev
+    end
+  end
+
+  def self._recompute_secondary_table_route(key)
+    pools = @secondary_table_pools[key]
+    if pools.nil? || pools.empty?
+      @secondary_table_map.delete(key)
+    elsif pools.length > 1 || @primary_table_names[key]
+      @secondary_table_map[key] = :ambiguous
+    else
+      @secondary_table_map[key] = pools[0]
+    end
+  end
+
+  def self.register_primary_table(table)
+    key = table.to_s.downcase
+    return nil if key.empty?
+    @secondary_mutex.synchronize do
+      @primary_table_names[key] = true
+      _recompute_secondary_table_route(key) if @secondary_table_pools.key?(key)
+    end
+    nil
+  end
+
+  def self.register_secondary_pool(pool, tables = [])
+    @secondary_mutex.synchronize do
+      @secondary_pools << pool unless @secondary_pools.include?(pool)
+      tables.each do |t|
+        key = t.to_s.downcase
+        next if key.empty?
+        list = (@secondary_table_pools[key] ||= [])
+        list << pool unless list.include?(pool)
+        _recompute_secondary_table_route(key)
+      end
+    end
+    nil
+  end
+
+  def self.register_secondary_table(table, pool)
+    key = table.to_s.downcase
+    return nil if key.empty?
+    @secondary_mutex.synchronize do
+      list = (@secondary_table_pools[key] ||= [])
+      list << pool unless list.include?(pool)
+      _recompute_secondary_table_route(key)
+    end
+    nil
+  end
+
+  def self.unregister_secondary_pool(pool)
+    @secondary_mutex.synchronize do
+      @secondary_pools.delete(pool)
+      @secondary_table_pools.each do |key, list|
+        list.delete_if { |p| p.equal?(pool) }
+        _recompute_secondary_table_route(key)
+      end
+      @secondary_table_pools.delete_if { |_k, list| list.empty? }
+    end
+    nil
+  end
+
+  def self._active_secondary_pool(sql = nil)
+    return nil if @secondary_pools.empty?
+    explicit = Fiber[:rh_active_db_pool]
+    return nil if explicit == :primary
+    return explicit if explicit && (!explicit.respond_to?(:closed?) || !explicit.closed?)
+    if sql.is_a?(String) && !@secondary_table_map.empty?
+      sql.scan(SECONDARY_TABLE_RE) do |dq, bt, bare|
+        name = (dq || bt || bare).to_s.downcase
+        pool = @secondary_table_map[name]
+        next if pool.nil? || pool == :ambiguous
+        return pool if !pool.respond_to?(:closed?) || !pool.closed?
+      end
+    end
+    nil
+  end
+
+  def self.record_query_for_connection(sql, spent, conn_obj)
+    prev = Fiber[:rh_last_sql_connection]
+    Fiber[:rh_last_sql_connection] = conn_obj
+    begin
+      record_query(sql, spent)
+    ensure
+      Fiber[:rh_last_sql_connection] = prev
+    end
+  end
 
   # The app's own pool size for this environment, config/database.yml's
   # `max_connections:` (or `pool:`) when a literal there, else `fallback`
@@ -383,13 +489,26 @@ module Db
   # `ActiveRecord::Base.transaction`'s per-thread nesting depth
   # (connection.rb) — see the contract note in runtime/ruby/db.rbs.
   # `Fiber[:k]` for the same reason `current_dbh` above uses it.
+  def self._explicit_secondary_txn_pool
+    return nil if @secondary_pools.empty?
+    pool = Fiber[:rh_active_db_pool]
+    return nil if pool.nil? || pool == :primary
+    pool.respond_to?(:_txn_records) ? pool : nil
+  end
+
   def self._txn_depth
+    if (pool = _explicit_secondary_txn_pool)
+      return pool._txn_depth
+    end
     own_txn_state
     d = Fiber[:ar_txn_depth]
     d.nil? ? 0 : d
   end
 
   def self._txn_depth=(value)
+    if (pool = _explicit_secondary_txn_pool)
+      return pool._txn_depth = value
+    end
     own_txn_state
     Fiber[:ar_txn_depth] = value
   end
@@ -428,12 +547,18 @@ module Db
   # Bit `depth - 1` of this integer is whether that frame can be joined.
   # Same fiber slot as the depth. See runtime/ruby/db.rbs.
   def self._txn_joinable_bits
+    if (pool = _explicit_secondary_txn_pool)
+      return pool._txn_joinable_bits
+    end
     own_txn_state
     bits = Fiber[:ar_txn_joinable_bits]
     bits.nil? ? 0 : bits
   end
 
   def self._txn_joinable_bits=(value)
+    if (pool = _explicit_secondary_txn_pool)
+      return pool._txn_joinable_bits = value
+    end
     own_txn_state
     Fiber[:ar_txn_joinable_bits] = value
   end
@@ -441,6 +566,9 @@ module Db
   # The open transaction's enlisted writes (connection.rb), held in the
   # same per-thread storage as the depth.
   def self._txn_records
+    if (pool = _explicit_secondary_txn_pool)
+      return pool._txn_records
+    end
     own_txn_state
     records = Fiber[:ar_txn_records]
     if records.nil?
@@ -453,6 +581,9 @@ module Db
   # The work `current_transaction.after_commit` holds for the COMMIT
   # (ActiveRecord::Base._after_commit), beside the records above.
   def self._txn_callbacks
+    if (pool = _explicit_secondary_txn_pool)
+      return pool._txn_callbacks
+    end
     own_txn_state
     work = Fiber[:ar_txn_callbacks]
     if work.nil?
@@ -710,6 +841,55 @@ module Db
     nil
   end
 
+  # Check out a raw SQLite3::Database handle from the configured pool for
+  # `ActiveRecord::ConnectionAdapters::DbPool#checkout`, avoiding opening a
+  # separate `:memory:` database. If the current fiber already holds a lease
+  # and the pool has no spare handles (e.g. `pool_size: 1`), borrows the
+  # active lease handle so checking out cannot self-deadlock.
+  def self.checkout_raw_handle
+    adopt_after_fork
+    h = nil
+    lease_pool = nil
+    @mutex.synchronize do
+      if in_lease? && @pool.available_count == 0 && @missing_connections == 0
+        return [Fiber[:db_handle], :borrowed_lease]
+      end
+      while @pool.available_count == 0
+        if @missing_connections > 0
+          replace_connection
+        else
+          @cv.wait(@mutex)
+        end
+      end
+      lease_pool = @pool
+      h = @pool.checkout
+    end
+    [h, lease_pool]
+  end
+
+  def self.checkin_raw_handle(h, lease_pool)
+    return nil if h.nil? || lease_pool == :borrowed_lease
+    same_pool = !lease_pool.nil? && !@pool.nil? && @pool.equal?(lease_pool)
+    return nil unless same_pool
+    healthy = begin
+      !h.closed? && !h.transaction_active?
+    rescue StandardError
+      false
+    end
+    if healthy
+      @mutex.synchronize do
+        if !h.closed? && !@pool.nil? && @pool.equal?(lease_pool)
+          @pool.checkin(h)
+          @cv.signal
+          return nil
+        end
+      end
+      return nil if @pool.nil? || !@pool.equal?(lease_pool)
+    end
+    quarantine_connection(h)
+    nil
+  end
+
   def self.with_connection
     # Re-entrant, as db.rb and Rails' executor are. A BEGIN outside a
     # lease pins its connection (`reserve_txn_connection`); a second
@@ -879,6 +1059,9 @@ module Db
   end
 
   def self.exec(sql)
+    if !@secondary_pools.empty? && (sec = _active_secondary_pool(sql))
+      return sec.exec(sql)
+    end
     t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
     exec_conn = nil
     rowid = nil
@@ -921,6 +1104,9 @@ module Db
   # answers a replay handle over them: step/column_*/finalize as for a
   # read. `changes` is the write's row count.
   def self.exec_returning(sql)
+    if !@secondary_pools.empty? && (sec = _active_secondary_pool(sql))
+      return sec.exec_returning(sql)
+    end
     v = loaded_sqlite_version
     if !returning_supported?(v)
       raise "Db.exec_returning: RETURNING needs SQLite 3.35 or newer; this process loads " + v.to_s
@@ -1864,6 +2050,9 @@ module Db
   # (bind_literal leaves such values unmarked); those bytes are data,
   # not marks, and must reach SQLite intact.
   def self.prepare_plain(sql)
+    if !@secondary_pools.empty? && (sec = _active_secondary_pool(sql))
+      return sec.prepare(sql)
+    end
     # A `?`-bearing SQL string is a placeholder query (roundhouse#12):
     # its result depends on the runtime binds set AFTER prepare, which
     # aren't in the SQL key — so it must NOT participate in the
@@ -2006,7 +2195,7 @@ module Db
     sql = binds[0].to_s
     key = binds[1].to_s
     return prepare_plain(key) if binds.length <= 2
-    qcache = own_qcache
+    qcache = (@secondary_pools.empty? || _active_secondary_pool(sql).nil?) ? own_qcache : nil
     cacheable = !qcache.nil? && !key.include?("?")
     if cacheable && (hit = qcache[key])
       if sql_instrumenting? && ActiveSupport::Notifications.respond_to?(:sql_cached)
@@ -2032,6 +2221,9 @@ module Db
   # request result cache still applies. Partial replays already promote
   # to a transient statement, which finalize closes.
   def self.prepare_uncached(sql)
+    if !@secondary_pools.empty? && (sec = _active_secondary_pool(sql))
+      return sec.prepare(sql)
+    end
     qcache = own_qcache
     parameterized = sql.include?("?")
     if !qcache.nil? && !parameterized && (hit = qcache[sql])
@@ -2127,6 +2319,7 @@ module Db
       flush_statement_timing(entry)
     else
       rows = entry.stmt.to_a
+      record_prepared_write_meta(entry)
     end
     if (c = entry.capture)
       n = rows.length
@@ -2216,6 +2409,7 @@ module Db
       flush_statement_timing(entry) if row.nil?
     else
       row = entry.stmt.step
+      record_prepared_write_meta(entry) if row.nil?
     end
     entry.row = row
     if (c = entry.capture)
@@ -2556,6 +2750,7 @@ module Db
   # captures and release checkouts when rescued within a lease.
   def self.bind_value(handle, idx, value)
     raise "statement is not bindable" if handle.stmt.nil?
+    value = value.to_f if defined?(BigDecimal) && value.is_a?(BigDecimal)
     handle.stmt.bind_param(idx, value)
     nil
   rescue StandardError => e
@@ -2602,14 +2797,14 @@ module Db
   def self.last_insert_rowid
     conn = current_dbh
     meta = Fiber[:rh_exec_rowid]
-    return meta[1] if meta && meta[0].equal?(conn)
+    return meta[1] if meta && (meta[0].equal?(conn) || meta[2] == true)
     conn.last_insert_row_id
   end
 
   def self.changes
     conn = current_dbh
     meta = Fiber[:rh_exec_changes]
-    return meta[1] if meta && meta[0].equal?(conn)
+    return meta[1] if meta && (meta[0].equal?(conn) || meta[2] == true)
     conn.changes
   end
 
@@ -2651,34 +2846,309 @@ module Db
       (ActiveSupport::Notifications.respond_to?(:process_listening?) && ActiveSupport::Notifications.process_listening?)
   end
 
+  def self.record_prepared_write_meta(entry)
+    return if entry.nil? || entry.write_meta_recorded || !entry.stepped
+    sql = entry.sql
+    return unless write_sql?(sql)
+    entry.write_meta_recorded = true
+    conn = entry.exec_dbh || current_dbh
+    is_sec = !entry.exec_dbh.nil?
+    Fiber[:rh_exec_rowid] = [conn, conn.last_insert_row_id, is_sec]
+    Fiber[:rh_exec_changes] = [conn, conn.changes, is_sec]
+    nil
+  end
+
   def self.flush_statement_timing(entry)
+    record_prepared_write_meta(entry)
     spent_ns = entry.sql_spent
     return if spent_ns.nil?
     entry.sql_spent = nil
     spent = spent_ns / 1_000_000_000.0
     sql = entry.sql
-    if write_sql?(sql)
-      conn = current_dbh
-      rowid = conn.last_insert_row_id
-      changed = conn.changes
-    else
-      conn = nil
-    end
+    saved_rowid = Fiber[:rh_exec_rowid]
+    saved_changes = Fiber[:rh_exec_changes]
     begin
       if defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-        ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), spent)
+        prev_conn = Fiber[:rh_last_sql_connection]
+        Fiber[:rh_last_sql_connection] = entry.sec_connection if entry.sec_connection
+        begin
+          ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), spent)
+        ensure
+          Fiber[:rh_last_sql_connection] = prev_conn
+        end
       end
     ensure
-      if conn
-        Fiber[:rh_exec_rowid] = [conn, rowid]
-        Fiber[:rh_exec_changes] = [conn, changed]
+      if write_sql?(sql) && saved_rowid && saved_changes
+        Fiber[:rh_exec_rowid] = saved_rowid
+        Fiber[:rh_exec_changes] = saved_changes
       end
     end
+  end
+
+  @ar_query_logger = nil
+  @filtered_table_columns = {}
+  @global_filter_attributes = []
+
+  def self.ar_query_logger=(logger)
+    @ar_query_logger = logger
+  end
+
+  def self._normalize_filter_list(filters)
+    Array(filters).filter_map do |f|
+      if f.is_a?(Regexp)
+        f
+      else
+        s = f.to_s
+        s.empty? ? nil : s
+      end
+    end
+  end
+
+  def self._column_filtered?(col, filters)
+    col_down = col.downcase
+    filters.any? { |f| f.is_a?(Regexp) ? f.match?(col) : col_down.include?(f.downcase) }
+  end
+
+  def self.global_filter_attributes=(filters)
+    @global_filter_attributes = _normalize_filter_list(filters)
+  end
+
+  def self.register_filtered_table_columns(table, filters, explicit_override: true)
+    return if table.nil? || table.to_s.empty?
+    list = _normalize_filter_list(filters)
+    if list.empty? && !explicit_override
+      @filtered_table_columns.delete(table.to_s)
+    else
+      @filtered_table_columns[table.to_s] = list
+    end
+  end
+
+  def self._effective_filtered_columns(table)
+    if @filtered_table_columns.key?(table)
+      list = @filtered_table_columns[table]
+      list.empty? ? nil : list
+    else
+      @global_filter_attributes.empty? ? nil : @global_filter_attributes
+    end
+  end
+
+  SQL_ASSIGN_END_KEYWORD = /\A\s+(?:WHERE|RETURNING|FROM|ORDER|GROUP|LIMIT|AND|OR|ON|DO|SET|VALUES)\b/i
+
+  def self._mask_filtered_assignments(sql_fragment, filters)
+    out = +""
+    i = 0
+    n = sql_fragment.length
+    while i < n
+      ch = sql_fragment[i]
+      if ch == "'"
+        out << ch
+        i += 1
+        while i < n
+          c = sql_fragment[i]
+          out << c
+          i += 1
+          if c == "'"
+            if i < n && sql_fragment[i] == "'"
+              out << "'"
+              i += 1
+            else
+              break
+            end
+          end
+        end
+        next
+      elsif ch == '"' && (m = sql_fragment[i..].match(/\A"((?:""|[^"])+)"(\s*=\s*)/))
+        raw_col = m[1]
+        col = raw_col.gsub('""', '"')
+        eq = m[2]
+        if _column_filtered?(col, filters)
+          out << '"' << raw_col << '"' << eq << "[FILTERED]"
+          i += m[0].length
+          # Scan balanced expression (parentheses, single/double quoted literals)
+          # through the assignment boundary (top-level comma, closing paren,
+          # semicolon, or SQL clause keyword).
+          depth = 0
+          in_sq = false
+          in_dq = false
+          while i < n
+            c = sql_fragment[i]
+            if in_sq
+              if c == "'"
+                if i + 1 < n && sql_fragment[i + 1] == "'"
+                  i += 2
+                  next
+                end
+                in_sq = false
+              end
+              i += 1
+            elsif in_dq
+              if c == '"'
+                if i + 1 < n && sql_fragment[i + 1] == '"'
+                  i += 2
+                  next
+                end
+                in_dq = false
+              end
+              i += 1
+            elsif c == "'"
+              in_sq = true
+              i += 1
+            elsif c == '"'
+              in_dq = true
+              i += 1
+            elsif c == "("
+              depth += 1
+              i += 1
+            elsif c == ")"
+              break if depth == 0
+              depth -= 1
+              i += 1
+            elsif depth == 0 && (c == "," || c == ";")
+              break
+            elsif depth == 0 && c =~ /\s/ && sql_fragment[i..].match?(SQL_ASSIGN_END_KEYWORD)
+              break
+            else
+              i += 1
+            end
+          end
+          next
+        end
+      end
+      out << ch
+      i += 1
+    end
+    out
+  end
+
+  def self._mask_filtered_sql(sql)
+    return sql if @filtered_table_columns.empty? && @global_filter_attributes.empty?
+    if (m = /\A(INSERT(?:\s+OR\s+\w+)?\s+INTO\s+"([^"]+)"\s*\(([^)]+)\)\s*VALUES\s*)(.*)\z/im.match(sql))
+      prefix = m[1]
+      tbl = m[2]
+      col_list = m[3]
+      rest = m[4]
+      filters = _effective_filtered_columns(tbl)
+      return sql unless filters
+      cols = col_list.split(",").map { |c| c.strip.delete('"') }
+      filtered_idxs = {}
+      cols.each_with_index do |col, idx|
+        filtered_idxs[idx] = true if _column_filtered?(col, filters)
+      end
+      return sql if filtered_idxs.empty?
+      masked_tuples, tail = _mask_sql_value_tuples(rest, cols.length, filtered_idxs)
+      return sql if masked_tuples.nil?
+      tail = _mask_filtered_assignments(tail, filters) unless tail.empty?
+      return "#{prefix}#{masked_tuples}#{tail}"
+    elsif (m = /\AUPDATE\s+"([^"]+)"\s+SET\s+/im.match(sql))
+      tbl = m[1]
+      filters = _effective_filtered_columns(tbl)
+      return sql unless filters
+      return _mask_filtered_assignments(sql, filters)
+    end
+    sql
+  end
+
+  def self._mask_sql_value_tuples(rest, expected_cols, filtered_idxs)
+    out = +""
+    i = 0
+    n = rest.length
+    tuple_count = 0
+    loop do
+      while i < n && rest[i] =~ /\s/
+        out << rest[i]
+        i += 1
+      end
+      break unless i < n && rest[i] == "("
+      start_inner = i + 1
+      i += 1
+      depth = 1
+      in_str = false
+      while i < n && depth > 0
+        ch = rest[i]
+        if in_str
+          if ch == "'"
+            if i + 1 < n && rest[i + 1] == "'"
+              i += 2
+              next
+            end
+            in_str = false
+          end
+        elsif ch == "'"
+          in_str = true
+        elsif ch == "("
+          depth += 1
+        elsif ch == ")"
+          depth -= 1
+        end
+        i += 1
+      end
+      return [nil, ""] unless depth == 0
+      inner = rest[start_inner...(i - 1)]
+      vals = _split_sql_values(inner)
+      return [nil, ""] unless vals.length == expected_cols
+      masked = vals.each_with_index.map { |v, idx| filtered_idxs[idx] ? "[FILTERED]" : v }
+      out << "(" << masked.join(", ") << ")"
+      tuple_count += 1
+      ws_start = i
+      i += 1 while i < n && rest[i] =~ /\s/
+      if i < n && rest[i] == ","
+        out << rest[ws_start..i]
+        i += 1
+      else
+        i = ws_start
+        break
+      end
+    end
+    return [nil, ""] if tuple_count == 0
+    [out, rest[i..] || ""]
+  end
+
+  def self._split_sql_values(str)
+    vals = []
+    buf = +""
+    in_str = false
+    depth = 0
+    i = 0
+    n = str.length
+    while i < n
+      ch = str[i]
+      if in_str
+        buf << ch
+        if ch == "'"
+          if i + 1 < n && str[i + 1] == "'"
+            buf << "'"
+            i += 2
+            next
+          end
+          in_str = false
+        end
+      elsif ch == "'"
+        in_str = true
+        buf << ch
+      elsif ch == "("
+        depth += 1
+        buf << ch
+      elsif ch == ")"
+        depth -= 1 if depth > 0
+        buf << ch
+      elsif ch == "," && depth == 0
+        vals << buf.strip
+        buf = +""
+      else
+        buf << ch
+      end
+      i += 1
+    end
+    vals << buf.strip unless buf.strip.empty?
+    vals
   end
 
   def self.record_query(sql, spent = 0.0)
     sql = LOGGED_TRANSACTION_SQL.fetch(sql, sql)
     @query_log.push(sql) unless @query_log.nil?
+    if @ar_query_logger && @ar_query_logger.debug?
+      @ar_query_logger.debug("  SQL (#{(spent * 1000.0).round(1)}ms)  #{_mask_filtered_sql(sql)}")
+    end
     if defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
       ActiveSupport::Notifications.sql(sql, spent)
     end

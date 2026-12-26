@@ -205,4 +205,17 @@ unless RH_SANITIZER_VENDOR.nil?
       end
     end
   end
+
+  # In Rails, `Rails::HTML5::SafeListSanitizer#sanitize` (and HTML4) returns an
+  # `html_safe` string (`ActiveSupport::SafeBuffer` / `SafeString`). Ensure
+  # direct callers (`Rails::HTML5::SafeListSanitizer.new.sanitize(...)`) receive
+  # a `SafeString` on CRuby just as Rails does.
+  module RoundhouseSanitizerHtmlSafe
+    def sanitize(html, options = {})
+      result = super
+      result.is_a?(String) && !result.html_safe? ? SafeString.new(result) : result
+    end
+  end
+  ::Rails::HTML5::SafeListSanitizer.prepend(RoundhouseSanitizerHtmlSafe) if defined?(::Rails::HTML5::SafeListSanitizer)
+  ::Rails::HTML4::SafeListSanitizer.prepend(RoundhouseSanitizerHtmlSafe) if defined?(::Rails::HTML4::SafeListSanitizer)
 end

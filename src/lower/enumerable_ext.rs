@@ -34,18 +34,35 @@ use crate::ty::Ty;
 /// `array_ordinal::rewrite_body`, called from the same place.
 /// Returns whether any site was rewritten so the caller can skip a
 /// follow-up type.
+pub(crate) fn sentence_defaults_from_i18n(i18n: &crate::i18n::Catalog) -> [String; 3] {
+    [
+        i18n.lookup("support.array.words_connector").unwrap_or(SENTENCE_DEFAULTS[0]).to_string(),
+        i18n.lookup("support.array.two_words_connector").unwrap_or(SENTENCE_DEFAULTS[1]).to_string(),
+        i18n.lookup("support.array.last_word_connector").unwrap_or(SENTENCE_DEFAULTS[2]).to_string(),
+    ]
+}
+
 pub(crate) fn rewrite_body(expr: &mut Expr) -> bool {
     rewrite_body_opts(expr, false)
 }
 
 pub(crate) fn rewrite_body_opts(expr: &mut Expr, skip_string_access: bool) -> bool {
+    let defaults = SENTENCE_DEFAULTS.map(String::from);
+    rewrite_body_with_sentence(expr, skip_string_access, &defaults)
+}
+
+pub(crate) fn rewrite_body_with_sentence(
+    expr: &mut Expr,
+    skip_string_access: bool,
+    sentence_defaults: &[String; 3],
+) -> bool {
     let mut changed = false;
     expr.node.for_each_child_mut(&mut |c| {
-        if rewrite_body_opts(c, skip_string_access) {
+        if rewrite_body_with_sentence(c, skip_string_access, sentence_defaults) {
             changed = true;
         }
     });
-    rewrite_node_opts(expr, skip_string_access) || changed
+    rewrite_node_with_sentence(expr, skip_string_access, sentence_defaults) || changed
 }
 
 pub(crate) fn rewrite_squish_body(expr: &mut Expr) -> bool {
@@ -69,6 +86,15 @@ pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
 }
 
 pub(crate) fn rewrite_node_opts(expr: &mut Expr, skip_string_access: bool) -> bool {
+    let defaults = SENTENCE_DEFAULTS.map(String::from);
+    rewrite_node_with_sentence(expr, skip_string_access, &defaults)
+}
+
+pub(crate) fn rewrite_node_with_sentence(
+    expr: &mut Expr,
+    skip_string_access: bool,
+    sentence_defaults: &[String; 3],
+) -> bool {
     if super::core_ext_calls::rewrite_node(expr) {
         return true;
     }
@@ -194,15 +220,23 @@ pub(crate) fn rewrite_node_opts(expr: &mut Expr, skip_string_access: bool) -> bo
         "to_sentence" | "sole" | "squish" | "squish!" => false,
         _ => return false,
     };
+    // On CRuby/JRuby (`skip_string_access`), `Array#to_sentence` is reopened
+    // natively in the overlay with full runtime `I18n.locale` / `locale:`
+    // support, so leaving `to_sentence` on native Ruby dispatch preserves
+    // dynamic locale changes while strict targets get the app's configured
+    // `support.array.*` defaults baked in below.
+    if skip_string_access && method.as_str() == "to_sentence" {
+        return false;
+    }
     // `to_sentence` takes Rails' three connector options; the module
     // function takes them positionally, so a keyword Hash of those keys
     // (and no others) becomes the three arguments, defaults filled in.
     // The module function takes all three, so a bare call passes the
     // defaults: one signature, every target.
     let connectors = match (method.as_str(), args.len()) {
-        ("to_sentence", 0) => Some(SENTENCE_DEFAULTS.map(String::from)),
+        ("to_sentence", 0) => Some(sentence_defaults.clone()),
         ("to_sentence", 1) => {
-            let Some(c) = sentence_connectors(&args[0]) else { return false };
+            let Some(c) = sentence_connectors(&args[0], sentence_defaults) else { return false };
             Some(c)
         }
         _ => None,
@@ -973,9 +1007,9 @@ const SENTENCE_DEFAULTS: [&str; 3] = [", ", " and ", ", and "];
 /// function's positional order, from a keyword Hash of string literals.
 /// Anything else — a locale, a computed value, an unknown key — answers
 /// None and the call is left as written, visible, not guessed at.
-fn sentence_connectors(arg: &Expr) -> Option<[String; 3]> {
+fn sentence_connectors(arg: &Expr, defaults: &[String; 3]) -> Option<[String; 3]> {
     let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
-    let mut out = SENTENCE_DEFAULTS.map(String::from);
+    let mut out = defaults.clone();
     for (k, v) in entries {
         let ExprNode::Lit { value: crate::expr::Literal::Sym { value: key } } = &*k.node else { return None };
         let ExprNode::Lit { value: crate::expr::Literal::Str { value } } = &*v.node else { return None };

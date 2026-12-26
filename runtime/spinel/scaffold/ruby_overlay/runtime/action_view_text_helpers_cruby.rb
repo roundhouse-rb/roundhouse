@@ -83,8 +83,23 @@ module ActionView
       end
 
       def to_sentence(array, options = {})
-        raise ArgumentError, "to_sentence reads no locale here: pass its connectors instead of locale:" if options.key?(:locale)
-        options = { words_connector: ", ", two_words_connector: " and ", last_word_connector: ", and " }.merge(options)
+        locale = options[:locale]
+        i18n_conn = lambda do |key, fallback|
+          if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup)
+            loc = locale.nil? ? (::I18n.respond_to?(:locale) ? ::I18n.locale : nil) : locale
+            loc_str = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(loc) : loc.to_s
+            val = ::I18n.runtime_lookup(loc_str, "support.array.#{key}", nil)
+            val.nil? ? fallback : val
+          else
+            fallback
+          end
+        end
+        defaults = {
+          words_connector: i18n_conn.call("words_connector", ", "),
+          two_words_connector: i18n_conn.call("two_words_connector", " and "),
+          last_word_connector: i18n_conn.call("last_word_connector", ", and "),
+        }
+        options = defaults.merge(options)
         case array.length
         when 0 then SafeString.new("")
         when 1 then h(array[0])

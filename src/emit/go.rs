@@ -962,6 +962,12 @@ fn emit_routes_table_file(app: &App) -> EmittedFile {
     s.push_str("// action_dispatch/router.rb).\n");
     s.push_str("var RoutesTable = []*ActionDispatchRouterRoute{\n");
     for r in &flat {
+        // Synthesized `if Rails.env.*` blocks stay in `flatten_routes` for
+        // inspection and guard-capable Ruby routers; Go's dispatch table has
+        // no runtime guard evaluation so it must never dispatch guarded routes.
+        if !r.guards.is_empty() {
+            continue;
+        }
         let verb = match r.method {
             HttpMethod::Get => "GET",
             HttpMethod::Post => "POST",

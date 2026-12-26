@@ -7775,8 +7775,19 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
         .filter(|name| gem_names.contains(name))
         .collect();
     let mut by_anchor: crate::det::HashMap<String, bool> = Default::default();
+    let in_program = |span: crate::span::Span| {
+        let source = (span.file.0 as usize).checked_sub(1).and_then(|i| app.sources.get(i));
+        source.is_none_or(|source| programs.contains_key(&normalize_source(&source.path)))
+    };
+    let gem_alone = |lc: &crate::dialect::LibraryClass| {
+        lc.methods.iter().all(|m| in_program(m.body.span))
+            && lc.constants.iter().all(|(_, value)| in_program(value.span))
+            && lc.include_spans.iter().all(|span| in_program(*span))
+    };
     for lc in &app.library_classes {
-        let gem = gem_names.contains(lc.name.0.as_str());
+        let name = lc.name.0.as_str();
+        // Not one an app file declares too, unless the gem autoloads it: the gem's own file may never load.
+        let gem = gem_names.contains(name) && (gem_alone(lc) || autoloaded.iter().any(|(constant, _)| constant == name));
         let entry = by_anchor.entry(crate::emit::ruby::library_file_anchor(lc.name.0.as_str(), app)).or_insert(true);
         *entry &= gem;
     }
@@ -11509,7 +11520,7 @@ fn apply_named_routes(files: &mut [(String, String)], app: &App) {
     // predicates and never calls request-inspecting constraints with `nil`.
     let guard_exprs = crate::lower::route_guards::guards(&app.routes.entries);
     let mut chains: Vec<Vec<usize>> = Vec::new();
-    for (_route, guards) in crate::lower::routes::flatten_routes_asking_guards(app) {
+    for (_route, guards) in crate::lower::routes::flatten_routes_asking_guards_with(app, true) {
         if !guards.is_empty() && !chains.contains(&guards) {
             chains.push(guards);
         }
@@ -21306,6 +21317,7 @@ mod tests {
         app.current_attribute_classes =
             vec![crate::ident::ClassId(crate::ident::Symbol::from("Current"))];
         app.routes.entries.push(crate::dialect::RouteSpec::Root {
+            span: crate::span::Span::synthetic(),
             target: "articles#index".to_string(),
             as_name: None,
             constraints: Default::default(),
@@ -21363,7 +21375,7 @@ mod tests {
             .collect::<Vec<_>>()
         };
         let mut app = App::new();
-        app.routes.entries.push(crate::dialect::RouteSpec::Explicit { defaults: indexmap::IndexMap::new(),
+        app.routes.entries.push(crate::dialect::RouteSpec::Explicit { span: crate::span::Span::synthetic(), defaults: indexmap::IndexMap::new(),
             method: crate::dialect::HttpMethod::Get,
             path: "/widgets".to_string(),
             controller: crate::ident::ClassId(crate::ident::Symbol::from("WidgetsController")),
@@ -21388,6 +21400,7 @@ mod tests {
 
         // With a root the table keeps it, first.
         app.routes.entries.push(crate::dialect::RouteSpec::Root {
+            span: crate::span::Span::synthetic(),
             target: "widgets#index".to_string(),
             as_name: None,
             constraints: Default::default(),
@@ -21404,7 +21417,7 @@ mod tests {
     #[test]
     fn controller_paths_land_only_in_the_routes_file() {
         let mut app = App::new();
-        app.routes.entries.push(crate::dialect::RouteSpec::Explicit { defaults: indexmap::IndexMap::new(),
+        app.routes.entries.push(crate::dialect::RouteSpec::Explicit { span: crate::span::Span::synthetic(), defaults: indexmap::IndexMap::new(),
             method: crate::dialect::HttpMethod::Get,
             path: "/admin/posts".to_string(),
             controller: crate::ident::ClassId(crate::ident::Symbol::from("Admin::PostsController")),

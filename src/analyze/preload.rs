@@ -21,8 +21,12 @@
 //!   custom class methods, `Arel` — is **opaque**: silently skipped,
 //!   never reported as "no preloads". Not-modeled ≠ absent (the
 //!   diagnostics-as-ledger rule applied to this analysis's own gaps).
-//! - Single-hop only: `s.account` needing `includes(:account)`.
-//!   Nested access (`s.account.avatar`) is a later phase.
+//! - Per iteration, single-hop only: `s.account` needing
+//!   `includes(:account)`. `s.account.avatar` is a later phase.
+//! - An association read on a member of a tracked relation, or on a
+//!   record a finder took from one, stays the query's: `post.comments`
+//!   under `includes(comments: :user)` is loaded with its `:user`.
+//!   A query method on it (`post.comments.order(…)`) queries again.
 //! - Cross-procedure findings require the association missing from
 //!   **every** feeding action's preload set — a shared template whose
 //!   `index` preloads but `search` doesn't stays silent rather than
@@ -44,16 +48,58 @@
 //!   `with_attached_image`) — the attachment is an association under
 //!   another name, and the read is `attached?`/`variant` per row.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use crate::det::HashMap;
 
 use crate::app::App;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Severity};
 use crate::dialect::{ModelBodyItem, Scope};
-use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::expr::{Expr, ExprNode, LValue, Literal, OpAssignOp};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 use crate::ty::Ty;
+
+/// Preloaded associations, each with the ones preloaded under it
+/// (`includes(a: [:b, { c: :d }])`).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Preloads(BTreeMap<Symbol, Preloads>);
+
+impl Preloads {
+    fn contains(&self, name: &Symbol) -> bool {
+        self.0.contains_key(name)
+    }
+
+    fn under(&self, name: &Symbol) -> Preloads {
+        self.0.get(name).cloned().unwrap_or_default()
+    }
+
+    fn insert(&mut self, name: Symbol) {
+        self.0.entry(name).or_default();
+    }
+
+    fn merge(&mut self, other: &Preloads) {
+        for (name, nested) in &other.0 {
+            self.0.entry(name.clone()).or_default().merge(nested);
+        }
+    }
+
+    fn intersect(&mut self, other: &Preloads) {
+        self.0.retain(|name, nested| {
+            other.0.get(name).map(|theirs| nested.intersect(theirs)).is_some()
+        });
+    }
+}
+
+/// Where a relation is an association read off a tracked record.
+#[derive(Clone, Debug, PartialEq)]
+struct Reader {
+    /// The associations from the query's model down to this one.
+    path: Vec<Symbol>,
+    /// The read, which is the query once a query method is sent to it.
+    span: Span,
+    /// The inverse `belongs_to`, set whether loaded or queried again.
+    inverse: Option<Symbol>,
+}
 
 /// What we know about the relation an expression evaluates to.
 #[derive(Clone, Debug, PartialEq)]
@@ -61,10 +107,80 @@ enum ChainInfo {
     /// The chain was fully recognized: these associations are
     /// preloaded (explicitly, or implicitly — see
     /// [`inverse_of_owner`]), and the query originates at `origin`.
-    Known { preloads: BTreeSet<Symbol>, origin: Span },
+    Known { preloads: Preloads, origin: Span, reader: Option<Reader> },
     /// The chain passed through something this pass doesn't model —
     /// no claim can be made either way.
     Opaque,
+}
+
+impl ChainInfo {
+    fn query(preloads: Preloads, origin: Span) -> Self {
+        ChainInfo::Known { preloads, origin, reader: None }
+    }
+
+    /// The relation a query method answers: a loaded association is
+    /// queried again, without what was preloaded under it.
+    fn requeried(self) -> Self {
+        match self {
+            ChainInfo::Known { reader: Some(Reader { span, inverse, .. }), .. } => {
+                let mut preloads = Preloads::default();
+                preloads.0.extend(inverse.map(|name| (name, Preloads::default())));
+                ChainInfo::query(preloads, span)
+            }
+            other => other,
+        }
+    }
+}
+
+/// One record of a tracked relation, and what was preloaded on it.
+#[derive(Clone, Debug, PartialEq)]
+struct Member {
+    preloads: Preloads,
+    origin: Span,
+    path: Vec<Symbol>,
+    /// Bound per row. A single record's own association read is one
+    /// query, so only what its query preloaded is held against it.
+    per_row: bool,
+}
+
+/// The tracked names of one body. An ivar and a local may share a name.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Env {
+    relations: HashMap<Slot, ChainInfo>,
+    members: HashMap<Slot, Member>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Slot {
+    Ivar(Symbol),
+    Local(Symbol),
+}
+
+impl Env {
+    fn remove(&mut self, slot: &Slot) {
+        self.relations.remove(slot);
+        self.members.remove(slot);
+    }
+
+    fn bind(&mut self, slot: Slot, bound: Bound) {
+        self.remove(&slot);
+        match bound {
+            Bound::Relation(info) => {
+                self.relations.insert(slot, info);
+            }
+            Bound::Member(member) => {
+                self.members.insert(slot, member);
+            }
+            Bound::Untracked => {}
+        }
+    }
+}
+
+/// What a value gives the name it is assigned to.
+enum Bound {
+    Relation(ChainInfo),
+    Member(Member),
+    Untracked,
 }
 
 /// Per-model surface the detector consults: association names (own +
@@ -135,7 +251,7 @@ impl<'a> ModelIndex<'a> {
             for method in model.methods() {
                 let tail = body_tail(&method.body);
                 if let info @ ChainInfo::Known { .. } =
-                    harvest_chain(tail, &index, &HashMap::default(), 0)
+                    harvest_chain(tail, &index, &Env::default(), 0)
                 {
                     chain_methods
                         .entry(model.name.clone())
@@ -239,6 +355,12 @@ const PRESERVERS: &[&str] = &[
     "page", "per", "paginate",
 ];
 
+/// Methods that load one record, with its query's preloads.
+const FINDERS: &[&str] = &[
+    "find", "find_by", "find_by!", "find_sole_by", "first", "first!", "last", "last!", "take",
+    "take!", "sole",
+];
+
 const PRELOADERS: &[&str] = &["includes", "preload", "eager_load"];
 
 /// Methods on a loaded collection that go back to SQL anyway:
@@ -300,8 +422,7 @@ pub struct PreloadCoverage {
 /// site, naming the query site in the message.
 pub fn missing_preload_report(app: &App) -> (Vec<Diagnostic>, PreloadCoverage) {
     let index = ModelIndex::build(app);
-    let mut out = Vec::new();
-    let mut cov = PreloadCoverage::default();
+    let mut walk = Walk::new(app, &index);
 
     // Same-procedure: controller actions, model methods/scopes — the
     // local env threads ivar/local assignments walked in order, so
@@ -315,13 +436,12 @@ pub fn missing_preload_report(app: &App) -> (Vec<Diagnostic>, PreloadCoverage) {
         let base_env = controller_ivar_env(controller, &index);
         for action in controller.actions() {
             let mut env = base_env.clone();
-            walk_body(&action.body, &index, &mut env, app, None, &mut out, &mut cov);
+            walk.body(&action.body, &mut env);
         }
     }
     for model in &app.models {
         for method in model.methods() {
-            let mut env = HashMap::default();
-            walk_body(&method.body, &index, &mut env, app, None, &mut out, &mut cov);
+            walk.body(&method.body, &mut Env::default());
         }
     }
 
@@ -331,10 +451,30 @@ pub fn missing_preload_report(app: &App) -> (Vec<Diagnostic>, PreloadCoverage) {
     // their renderers' envs the same way (a partial renders in its
     // parent's view context and reads its ivars).
     let view_envs = build_view_envs(app, &index);
-    for view in &app.views {
-        let mut env = view_envs.get(&view.name).cloned().unwrap_or_default();
-        walk_body(&view.body, &index, &mut env, app, Some(&view.name), &mut out, &mut cov);
+    // A record a render passes to a partial is only known once the
+    // renderer is walked, so views are walked again while that changes.
+    let mut passed: PassedRecords = HashMap::default();
+    let mut views = Walk::new(app, &index);
+    for _ in 0..4 {
+        views = Walk::new(app, &index);
+        for view in &app.views {
+            let mut env = view_envs.get(&view.name).cloned().unwrap_or_default();
+            for (local, member) in passed.get(&view.name).into_iter().flatten() {
+                env.members.insert(Slot::Local(local.clone()), member.clone());
+            }
+            views.view = Some(&view.name);
+            views.body(&view.body, &mut env);
+        }
+        if views.passed == passed {
+            break;
+        }
+        passed = std::mem::take(&mut views.passed);
     }
+    let Walk { mut out, mut cov, .. } = walk;
+    out.append(&mut views.out);
+    cov.iteration_sites += views.cov.iteration_sites;
+    cov.known_chains += views.cov.known_chains;
+    cov.opaque_chains += views.cov.opaque_chains;
 
     // A chain expression re-walked through nested Seq/If wrappers can
     // fire twice at one site; collapse exact duplicates.
@@ -385,7 +525,7 @@ fn relation_elem(ty: Option<&Ty>) -> Option<&ClassId> {
 fn harvest_chain(
     expr: &Expr,
     index: &ModelIndex,
-    env: &HashMap<Symbol, ChainInfo>,
+    env: &Env,
     depth: u32,
 ) -> ChainInfo {
     if depth > 6 {
@@ -396,38 +536,40 @@ fn harvest_chain(
         ExprNode::Const { path } => {
             let joined = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
             if index.is_model(&ClassId(Symbol::from(joined))) {
-                ChainInfo::Known { preloads: BTreeSet::new(), origin: expr.span }
+                ChainInfo::query(Preloads::default(), expr.span)
             } else {
                 ChainInfo::Opaque
             }
         }
         // A local/ivar the walked body previously bound to a known chain.
-        ExprNode::Var { name, .. } => env.get(name).cloned().unwrap_or(ChainInfo::Opaque),
-        ExprNode::Ivar { name, .. } => env.get(name).cloned().unwrap_or(ChainInfo::Opaque),
+        ExprNode::Var { .. } | ExprNode::Ivar { .. } => {
+            slot_of(expr).and_then(|s| env.relations.get(&s).cloned()).unwrap_or(ChainInfo::Opaque)
+        }
         ExprNode::Send { recv, method, args, .. } => {
             let m = method.as_str();
             if PRELOADERS.contains(&m) {
                 let Some(recv) = recv else { return ChainInfo::Opaque };
-                match harvest_chain(recv, index, env, depth + 1) {
-                    ChainInfo::Known { mut preloads, origin } => {
-                        collect_preload_args(args, &mut preloads);
-                        ChainInfo::Known { preloads, origin }
+                match harvest_chain(recv, index, env, depth + 1).requeried() {
+                    ChainInfo::Known { mut preloads, origin, reader } => {
+                        if !collect_preload_args(args, &mut preloads) {
+                            return ChainInfo::Opaque;
+                        }
+                        ChainInfo::Known { preloads, origin, reader }
                     }
                     ChainInfo::Opaque => ChainInfo::Opaque,
                 }
             } else if PRESERVERS.contains(&m) {
                 let Some(recv) = recv else { return ChainInfo::Opaque };
-                harvest_chain(recv, index, env, depth + 1)
+                let info = harvest_chain(recv, index, env, depth + 1);
+                // A loaded association is batched from memory.
+                if m == "in_batches" { info } else { info.requeried() }
             } else if let Some(recv) = recv {
                 // Association read on a typed model instance starts a
                 // fresh chain (`@event.severed_relationships.…`,
                 // `current_user.webauthn_credentials.each`).
                 if let Some(owner) = instance_model(recv.ty.as_ref()) {
                     if index.assocs.get(owner).is_some_and(|a| a.contains(method)) {
-                        return ChainInfo::Known {
-                            preloads: index.inverse_of_owner(owner, method).into_iter().collect(),
-                            origin: expr.span,
-                        };
+                        return association_chain(expr, recv, owner, method, index, env, depth);
                     }
                     // A model method whose body is a chain
                     // (`current_user.feed`) — its preloads and origin
@@ -441,8 +583,8 @@ fn harvest_chain(
                 // Named scope on a chain that bottoms at model M: fold
                 // the scope body's own preloads in (its implicit-self
                 // base contributes nothing) and keep walking.
-                let base = harvest_chain(recv, index, env, depth + 1);
-                let ChainInfo::Known { mut preloads, origin } = base else {
+                let base = harvest_chain(recv, index, env, depth + 1).requeried();
+                let ChainInfo::Known { mut preloads, origin, .. } = base else {
                     return ChainInfo::Opaque;
                 };
                 let Some(model) = chain_model(recv, index) else { return ChainInfo::Opaque };
@@ -455,7 +597,7 @@ fn harvest_chain(
                         .and_then(|at| at.get(&Symbol::from(attr)))
                     {
                         preloads.insert(key.clone());
-                        return ChainInfo::Known { preloads, origin };
+                        return ChainInfo::query(preloads, origin);
                     }
                 }
                 // A class-side chain method (`Model.visible_to(user)`)
@@ -463,15 +605,15 @@ fn harvest_chain(
                 if let Some(ChainInfo::Known { preloads: theirs, .. }) =
                     index.chain_methods.get(&model).and_then(|c| c.get(&Symbol::from(m)))
                 {
-                    preloads.extend(theirs.iter().cloned());
-                    return ChainInfo::Known { preloads, origin };
+                    preloads.merge(theirs);
+                    return ChainInfo::query(preloads, origin);
                 }
                 if let Some(scope) = index.scopes.get(&model).and_then(|s| s.get(&Symbol::from(m)))
                 {
                     match harvest_scope_body(&scope.body, index, depth + 1) {
                         Some(scope_preloads) => {
-                            preloads.extend(scope_preloads);
-                            ChainInfo::Known { preloads, origin }
+                            preloads.merge(&scope_preloads);
+                            ChainInfo::query(preloads, origin)
                         }
                         None => ChainInfo::Opaque,
                     }
@@ -483,7 +625,7 @@ fn harvest_chain(
                     // Association read as a new chain base
                     // (`@account.statuses.includes(…)` walks through
                     // here when `statuses` is the recv of `includes`).
-                    ChainInfo::Known { preloads: BTreeSet::new(), origin: expr.span }
+                    ChainInfo::query(Preloads::default(), expr.span)
                 } else {
                     ChainInfo::Opaque
                 }
@@ -493,6 +635,152 @@ fn harvest_chain(
         }
         _ => ChainInfo::Opaque,
     }
+}
+
+/// The relation `recv.<assoc>` answers, `recv` being an `owner`.
+fn association_chain(
+    expr: &Expr,
+    recv: &Expr,
+    owner: &ClassId,
+    assoc: &Symbol,
+    index: &ModelIndex,
+    env: &Env,
+    depth: u32,
+) -> ChainInfo {
+    let inverse = index.inverse_of_owner(owner, assoc);
+    let mut preloads = Preloads::default();
+    preloads.0.extend(inverse.clone().map(|name| (name, Preloads::default())));
+    match harvest_member(recv, index, env, depth + 1) {
+        Some(member) if member.per_row || member.preloads.contains(assoc) => {
+            preloads.merge(&member.preloads.under(assoc));
+            let mut path = member.path;
+            path.push(assoc.clone());
+            ChainInfo::Known {
+                preloads,
+                origin: member.origin,
+                reader: Some(Reader { path, span: expr.span, inverse }),
+            }
+        }
+        _ => ChainInfo::query(preloads, expr.span),
+    }
+}
+
+/// The tracked record an expression evaluates to: a bound name, a
+/// singular association of one, or the record a finder takes from a
+/// recognized chain (`Post.includes(:user).find(id)`).
+fn harvest_member(expr: &Expr, index: &ModelIndex, env: &Env, depth: u32) -> Option<Member> {
+    if depth > 6 {
+        return None;
+    }
+    if let Some(member) = slot_of(expr).and_then(|s| env.members.get(&s)) {
+        return Some(member.clone());
+    }
+    let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*expr.node else {
+        return None;
+    };
+    instance_model(expr.ty.as_ref())?;
+    if let Some(owner) = instance_model(recv.ty.as_ref()) {
+        if !index.assocs.get(owner).is_some_and(|a| a.contains(method)) {
+            return None;
+        }
+        let mut member = harvest_member(recv, index, env, depth + 1)?;
+        if !member.per_row && !member.preloads.contains(method) {
+            return None;
+        }
+        member.preloads = member.preloads.under(method);
+        member.path.push(method.clone());
+        return Some(member);
+    }
+    if !FINDERS.contains(&method.as_str()) {
+        return None;
+    }
+    match harvest_chain(recv, index, env, depth + 1) {
+        ChainInfo::Known { preloads, origin, reader: None } => {
+            Some(Member { preloads, origin, path: Vec::new(), per_row: false })
+        }
+        _ => None,
+    }
+}
+
+/// The name an expression reads. A partial's local is a bare send:
+/// Prism sees an unbound bareword.
+fn slot_of(expr: &Expr) -> Option<Slot> {
+    match &*expr.node {
+        ExprNode::Ivar { name } => Some(Slot::Ivar(name.clone())),
+        ExprNode::Var { name, .. } => Some(Slot::Local(name.clone())),
+        ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+            Some(Slot::Local(method.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn harvest_bound(value: &Expr, index: &ModelIndex, env: &Env) -> Bound {
+    if let info @ ChainInfo::Known { .. } = harvest_chain(value, index, env, 0) {
+        return Bound::Relation(info);
+    }
+    harvest_member(value, index, env, 0).map_or(Bound::Untracked, Bound::Member)
+}
+
+/// Record what an assignment binds its names to; a name bound to
+/// anything untracked loses its earlier binding.
+fn bind_assignment(expr: &Expr, index: &ModelIndex, env: &mut Env) {
+    let slot = |target: &LValue| match target {
+        LValue::Ivar { name } => Some(Slot::Ivar(name.clone())),
+        LValue::Var { name, .. } => Some(Slot::Local(name.clone())),
+        _ => None,
+    };
+    match &*expr.node {
+        ExprNode::Assign { target, value } => {
+            if let Some(slot) = slot(target) {
+                let bound = harvest_bound(value, index, env);
+                env.bind(slot, bound);
+            }
+        }
+        ExprNode::OpAssign { target, op, value } => {
+            let Some(slot) = slot(target) else { return };
+            // A relation is truthy, so `||=` keeps the one there is.
+            if *op == OpAssignOp::OrOr && env.relations.contains_key(&slot) {
+                return;
+            }
+            let bound = match op {
+                OpAssignOp::OrOr | OpAssignOp::AndAnd => harvest_bound(value, index, env),
+                _ => Bound::Untracked,
+            };
+            env.bind(slot, bound);
+        }
+        ExprNode::MultiAssign { targets, value } => {
+            // Every element is read before any name is bound.
+            let bounds: Vec<Bound> =
+                (0..targets.len()).map(|i| harvest_element(value, i, index, env)).collect();
+            for (target, bound) in targets.iter().zip(bounds) {
+                if let Some(slot) = slot(target) {
+                    env.bind(slot, bound);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Element `i` of a multiple assignment's right-hand side.
+fn harvest_element(value: &Expr, i: usize, index: &ModelIndex, env: &Env) -> Bound {
+    let element = match &*value.node {
+        ExprNode::Array { elements, .. }
+            if !elements.iter().any(|e| matches!(&*e.node, ExprNode::Splat { .. })) =>
+        {
+            elements.get(i)
+        }
+        // `@pagy, @posts = pagy(scope)`: the typer gives the call a
+        // tuple only where it is the gem's, whose records are the scope's.
+        ExprNode::Send { recv: None, method, args, .. }
+            if i == 1 && method.as_str() == "pagy" && matches!(value.ty, Some(Ty::Tuple { .. })) =>
+        {
+            args.first()
+        }
+        _ => None,
+    };
+    element.map_or(Bound::Untracked, |e| harvest_bound(e, index, env))
 }
 
 /// The model class a recognized chain bottoms out at, for scope-name
@@ -530,7 +818,7 @@ fn chain_model(expr: &Expr, index: &ModelIndex) -> Option<ClassId> {
 /// Preloads contributed by a scope body (`scope :with_account, -> {
 /// includes(:account) }`). The body is a chain over implicit self;
 /// `None` when it passes through anything unrecognized.
-fn harvest_scope_body(body: &Expr, _index: &ModelIndex, depth: u32) -> Option<BTreeSet<Symbol>> {
+fn harvest_scope_body(body: &Expr, _index: &ModelIndex, depth: u32) -> Option<Preloads> {
     if depth > 6 {
         return None;
     }
@@ -538,14 +826,16 @@ fn harvest_scope_body(body: &Expr, _index: &ModelIndex, depth: u32) -> Option<BT
         ExprNode::Lambda { body, .. } => body,
         _ => body,
     };
-    let mut preloads = BTreeSet::new();
+    let mut preloads = Preloads::default();
     let mut cur = body;
     loop {
         match &*cur.node {
             ExprNode::Send { recv, method, args, .. } => {
                 let m = method.as_str();
                 if PRELOADERS.contains(&m) {
-                    collect_preload_args(args, &mut preloads);
+                    if !collect_preload_args(args, &mut preloads) {
+                        return None;
+                    }
                 } else if !PRESERVERS.contains(&m) {
                     return None; // scope chains through something unmodeled
                 }
@@ -560,93 +850,202 @@ fn harvest_scope_body(body: &Expr, _index: &ModelIndex, depth: u32) -> Option<BT
 }
 
 /// `includes(:account)`, `includes(:account, :media)`,
-/// `includes(account: :avatar)` (top-level keys — single-hop),
-/// `includes([:a, :b])`.
-fn collect_preload_args(args: &[Expr], out: &mut BTreeSet<Symbol>) {
-    for arg in args {
-        match &*arg.node {
-            ExprNode::Lit { value: Literal::Sym { value } } => {
-                out.insert(value.clone());
+/// `includes(account: [:avatar, { roles: :user }])`, `includes([:a, :b])`,
+/// with strings for symbols. False when an argument is none of these.
+fn collect_preload_args(args: &[Expr], out: &mut Preloads) -> bool {
+    let name = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
+        _ => None,
+    };
+    args.iter().all(|arg| match &*arg.node {
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| {
+            name(k).is_some_and(|k| {
+                collect_preload_args(std::slice::from_ref(v), out.0.entry(k).or_default())
+            })
+        }),
+        ExprNode::Array { elements, .. } => collect_preload_args(elements, out),
+        _ => name(arg).map(|n| out.insert(n)).is_some(),
+    })
+}
+
+/// Partial view name → local → the record its renders pass.
+type PassedRecords = HashMap<Symbol, HashMap<Symbol, Member>>;
+
+/// One walk over bodies, with what it found.
+struct Walk<'a> {
+    app: &'a App,
+    index: &'a ModelIndex<'a>,
+    view: Option<&'a Symbol>,
+    out: Vec<Diagnostic>,
+    cov: PreloadCoverage,
+    passed: PassedRecords,
+}
+
+impl<'a> Walk<'a> {
+    fn new(app: &'a App, index: &'a ModelIndex<'a>) -> Self {
+        Walk {
+            app,
+            index,
+            view: None,
+            out: Vec::new(),
+            cov: PreloadCoverage::default(),
+            passed: HashMap::default(),
+        }
+    }
+
+    /// Walk one body in evaluation order, threading `env` through
+    /// assignments and reporting missing preloads at iteration sites.
+    fn body(&mut self, expr: &Expr, env: &mut Env) {
+        match &*expr.node {
+            ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. } => {
+                expr.node.for_each_child(&mut |c| self.body(c, env));
+                bind_assignment(expr, self.index, env);
             }
-            ExprNode::Hash { entries, .. } => {
-                for (k, _) in entries {
-                    if let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node {
-                        out.insert(value.clone());
+            ExprNode::Lambda { .. } => self.block(expr, None, env),
+            ExprNode::Send { recv, method, block, args, .. } => {
+                if let Some(r) = recv {
+                    self.body(r, env);
+                }
+                for a in args {
+                    self.body(a, env);
+                }
+                if let Some(b) = block {
+                    let mut row = None;
+                    if let Some(r) = recv
+                        && ITERATORS.contains(&method.as_str())
+                        && let ExprNode::Lambda { params, body, .. } = &*b.node
+                        && let Some(member) = params.first()
+                    {
+                        self.check_members(r, body, member, "iterating", env);
+                        row = row_of(r, self.index, env);
+                    }
+                    self.block(b, row, env);
+                }
+                // A collection render is an iteration whose block is the
+                // partial's body and whose block parameter is the partial's
+                // local: `render @microposts` runs `_micropost` once per
+                // member.
+                if recv.is_none() && method.as_str() == "render" {
+                    if let Some((coll, partial, local)) = collection_render(args, self.view) {
+                        if let Some(pv) = self.app.views.iter().find(|v| v.name == partial) {
+                            self.check_members(coll, &pv.body, &local, "rendering", env);
+                        }
+                        if let Some(member) = row_of(coll, self.index, env) {
+                            self.pass(partial, local, member);
+                        }
+                    }
+                    for (partial, local, value) in rendered_records(args, self.view) {
+                        if let Some(member) = harvest_member(value, self.index, env, 0) {
+                            self.pass(partial, local, member);
+                        }
                     }
                 }
             }
-            ExprNode::Array { elements, .. } => collect_preload_args(elements, out),
-            _ => {}
+            _ => expr.node.for_each_child(&mut |c| self.body(c, env)),
+        }
+    }
+
+    /// A block, whose parameters hide the outer names for its body only.
+    /// `row` is what the first one holds, when the block iterates a
+    /// tracked relation.
+    fn block(&mut self, expr: &Expr, row: Option<Member>, env: &mut Env) {
+        let ExprNode::Lambda { params, extra_params, rest_param, block_locals, .. } = &*expr.node
+        else {
+            return self.body(expr, env);
+        };
+        let hidden: Vec<Slot> = params
+            .iter()
+            .chain(extra_params.iter().map(|p| &p.name))
+            .chain(rest_param)
+            .chain(block_locals)
+            .map(|n| Slot::Local(n.clone()))
+            .collect();
+        let outer: Vec<_> =
+            hidden.iter().map(|s| (env.relations.remove(s), env.members.remove(s))).collect();
+        if let (Some(member), Some(slot)) = (row, hidden.first()) {
+            env.members.insert(slot.clone(), member);
+        }
+        expr.node.for_each_child(&mut |c| self.body(c, env));
+        for (slot, (relation, member)) in hidden.into_iter().zip(outer) {
+            env.remove(&slot);
+            env.relations.extend(relation.map(|r| (slot.clone(), r)));
+            env.members.extend(member.map(|m| (slot, m)));
+        }
+    }
+
+    /// A partial's local holds what any of its renders passes. A read
+    /// is reported only where none of their queries preloads it.
+    fn pass(&mut self, partial: Symbol, local: Symbol, member: Member) {
+        match self.passed.entry(partial).or_default().entry(local) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(member);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let mut member = member;
+                let known = slot.get_mut();
+                if member.per_row && !known.per_row {
+                    std::mem::swap(known, &mut member);
+                }
+                known.preloads.merge(&member.preloads);
+            }
         }
     }
 }
 
-/// Walk one body in evaluation order, threading `env` (ivar/local →
-/// chain info) through assignments and reporting missing preloads at
-/// iteration sites.
-fn walk_body(
-    expr: &Expr,
-    index: &ModelIndex,
-    env: &mut HashMap<Symbol, ChainInfo>,
-    app: &App,
-    view: Option<&Symbol>,
-    out: &mut Vec<Diagnostic>,
-    cov: &mut PreloadCoverage,
-) {
-    match &*expr.node {
-        ExprNode::Assign { target, value } => {
-            walk_body(value, index, env, app, view, out, cov);
-            let name = match target {
-                LValue::Ivar { name } => Some(name),
-                LValue::Var { name, .. } => Some(name),
-                _ => None,
-            };
-            if let Some(name) = name {
-                match harvest_chain(value, index, env, 0) {
-                    info @ ChainInfo::Known { .. } => {
-                        env.insert(name.clone(), info);
-                    }
-                    ChainInfo::Opaque => {
-                        env.remove(name);
-                    }
-                }
-            }
-        }
-        ExprNode::Send { recv, method, block, args, .. } => {
-            if let Some(r) = recv {
-                walk_body(r, index, env, app, view, out, cov);
-            }
-            for a in args {
-                walk_body(a, index, env, app, view, out, cov);
-            }
-            if let (Some(r), Some(b)) = (recv, block) {
-                if ITERATORS.contains(&method.as_str()) {
-                    if let ExprNode::Lambda { params, body, .. } = &*b.node {
-                        if let Some(member) = params.first() {
-                            check_members(r, body, member, "iterating", index, env, app, out, cov);
-                        }
-                    }
-                }
-                walk_body(b, index, env, app, view, out, cov);
-            } else if let Some(b) = block {
-                walk_body(b, index, env, app, view, out, cov);
-            }
-            // A collection render is an iteration whose block is the
-            // partial's body and whose block parameter is the partial's
-            // local: `render @microposts` runs `_micropost` once per
-            // member.
-            if recv.is_none() && method.as_str() == "render" {
-                if let Some((coll, partial, local)) = collection_render(args, view) {
-                    if let Some(pv) = app.views.iter().find(|v| v.name == partial) {
-                        check_members(coll, &pv.body, &local, "rendering", index, env, app, out, cov);
-                    }
-                }
-            }
-        }
-        _ => {
-            expr.node.for_each_child(&mut |c| walk_body(c, index, env, app, view, out, cov));
-        }
+/// One record of the relation `recv` evaluates to.
+fn row_of(recv: &Expr, index: &ModelIndex, env: &Env) -> Option<Member> {
+    match harvest_chain(recv, index, env, 0) {
+        ChainInfo::Known { preloads, origin, reader } => Some(Member {
+            preloads,
+            origin,
+            path: reader.map(|r| r.path).unwrap_or_default(),
+            per_row: true,
+        }),
+        ChainInfo::Opaque => None,
     }
+}
+
+/// The partial, local and value of each record a render passes:
+/// `render post`, `render "post", post: post` or
+/// `render partial: "post", locals: { post: post }`.
+fn rendered_records<'e>(args: &'e [Expr], view: Option<&Symbol>) -> Vec<(Symbol, Symbol, &'e Expr)> {
+    let Some(first) = args.first() else { return Vec::new() };
+    let option = |hash: &'e Expr, name: &str| match &*hash.node {
+        ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| match &*k.node {
+            ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name => Some(v),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let (name, locals) = match &*first.node {
+        ExprNode::Lit { .. } => (Some(first), args.get(1)),
+        ExprNode::Hash { .. } => (option(first, "partial"), option(first, "locals")),
+        _ => {
+            return instance_model(first.ty.as_ref())
+                .and(first.ty.as_ref())
+                .and_then(super::render::partial_from_receiver_type)
+                .map(|(partial, local, _)| (Symbol::from(partial), Symbol::from(local), first))
+                .into_iter()
+                .collect();
+        }
+    };
+    let (Some(ExprNode::Lit { value: Literal::Str { value: name } }), Some(locals), Some(view)) =
+        (name.map(|n| &*n.node), locals, view)
+    else {
+        return Vec::new();
+    };
+    let ExprNode::Hash { entries, .. } = &*locals.node else { return Vec::new() };
+    let partial = Symbol::from(super::render::resolve_partial_path(name, view));
+    entries
+        .iter()
+        .filter_map(|(k, v)| match &*k.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => {
+                Some((partial.clone(), value.clone(), v))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The collection, partial view name and member local of a collection
@@ -694,96 +1093,107 @@ fn collection_render<'e>(
     Some((first, Symbol::from(partial.as_str()), Symbol::from(local.as_str())))
 }
 
-/// One iteration site — a block iteration or a collection render:
-/// the receiver must be a typed model relation with a recognized
-/// chain; every single-hop association (or attachment) read on
-/// `member` inside `body` that isn't preloaded is a finding. `how`
-/// names the site in the message ("iterating" / "rendering").
-fn check_members(
-    recv: &Expr,
-    body: &Expr,
-    member: &Symbol,
-    how: &str,
-    index: &ModelIndex,
-    env: &HashMap<Symbol, ChainInfo>,
-    app: &App,
-    out: &mut Vec<Diagnostic>,
-    cov: &mut PreloadCoverage,
-) {
-    let Some(model) = relation_elem(recv.ty.as_ref()) else { return };
-    let Some(keys) = index.read_keys(model) else { return };
-    cov.iteration_sites += 1;
-    let ChainInfo::Known { preloads, origin } = harvest_chain(recv, index, env, 0) else {
-        cov.opaque_chains += 1;
-        return; // opaque: no claim either way
-    };
-    cov.known_chains += 1;
+impl Walk<'_> {
+    /// One iteration site — a block iteration or a collection render:
+    /// the receiver must be a typed model relation with a recognized
+    /// chain; every single-hop association (or attachment) read on
+    /// `member` inside `body` that isn't preloaded is a finding. `how`
+    /// names the site in the message ("iterating" / "rendering").
+    fn check_members(
+        &mut self,
+        recv: &Expr,
+        body: &Expr,
+        member: &Symbol,
+        how: &str,
+        env: &Env,
+    ) {
+        let (index, app) = (self.index, self.app);
+        let Some(model) = relation_elem(recv.ty.as_ref()) else { return };
+        let Some(keys) = index.read_keys(model) else { return };
+        self.cov.iteration_sites += 1;
+        let ChainInfo::Known { preloads, origin, reader } = harvest_chain(recv, index, env, 0) else {
+            self.cov.opaque_chains += 1;
+            return; // opaque: no claim either way
+        };
+        self.cov.known_chains += 1;
 
-    let mut reads: Vec<(Symbol, Span, Option<Symbol>)> = Vec::new();
-    collect_member_assoc_reads(body, member, &keys, None, &mut reads);
-    for r in &mut reads {
-        if r.2.as_ref().is_some_and(|q| !index.is_sql_tail(model, &r.0, q)) {
-            r.2 = None;
+        let mut reads: Vec<(Symbol, Span, Option<Symbol>)> = Vec::new();
+        collect_member_assoc_reads(body, member, &keys, None, &mut reads);
+        for r in &mut reads {
+            if r.2.as_ref().is_some_and(|q| !index.is_sql_tail(model, &r.0, q)) {
+                r.2 = None;
+            }
         }
-    }
-    // One finding per association per shape: a `.count` and an
-    // `.each` on the same association are two different fixes.
-    reads.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)).then(a.1.start.cmp(&b.1.start)));
-    reads.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
-    for (read, span, sql_tail) in reads {
-        let key = &keys[&read];
-        if preloads.contains(key) && sql_tail.is_none() {
-            continue;
-        }
-        let query_site =
-            render_site(app, origin).map(|s| format!(" at {s}")).unwrap_or_default();
-        let message = if let Some(q) = &sql_tail {
-            // The read is a query in its own right; the preload is
-            // beside the point and the honest fix is structural.
-            let fix = match q.as_str() {
-                "count" => format!(
-                    "read `.size` over `.includes(:{})`, or add a `counter_cache`",
-                    key.as_str()
-                ),
-                "exists?" => format!("read `.any?` over `.includes(:{})`", key.as_str()),
-                _ => "move it into a scoped association (`has_many :…, -> { … }`) and \
-                      preload that, or into the query itself"
-                    .to_string(),
-            };
-            format!(
-                "{how} this relation runs `{}.{}.{}` per row — a query that preloading \
-                 :{}{query_site} would not avoid; {fix}",
-                member.as_str(),
-                read.as_str(),
-                q.as_str(),
-                key.as_str(),
-            )
-        } else {
-            let fix = if key == &read {
-                format!("`.includes(:{})`", key.as_str())
-            } else {
-                // An attachment: Rails' own scope, or its expansion.
+        // One finding per association per shape: a `.count` and an
+        // `.each` on the same association are two different fixes.
+        reads.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)).then(a.1.start.cmp(&b.1.start)));
+        reads.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
+        for (read, span, sql_tail) in reads {
+            let key = &keys[&read];
+            if preloads.contains(key) && sql_tail.is_none() {
+                continue;
+            }
+            let nested = nest(reader.as_ref().map_or(&[], |r| r.path.as_slice()), key);
+            let query_site =
+                render_site(app, origin).map(|s| format!(" at {s}")).unwrap_or_default();
+            let message = if let Some(q) = &sql_tail {
+                // The read is a query in its own right; the preload is
+                // beside the point and the honest fix is structural.
+                let fix = match q.as_str() {
+                    "count" => format!(
+                        "read `.size` over `.includes({nested})`, or add a `counter_cache`"
+                    ),
+                    "exists?" => format!("read `.any?` over `.includes({nested})`"),
+                    _ => "move it into a scoped association (`has_many :…, -> { … }`) and \
+                          preload that, or into the query itself"
+                        .to_string(),
+                };
                 format!(
-                    "`.with_attached_{}` (or `.includes({}: :blob)`)",
+                    "{how} this relation runs `{}.{}.{}` per row — a query that preloading \
+                     {nested}{query_site} would not avoid; {fix}",
+                    member.as_str(),
                     read.as_str(),
-                    key.as_str()
+                    q.as_str(),
+                )
+            } else {
+                let fix = if key == &read {
+                    format!("`.includes({nested})`")
+                } else if reader.is_some() {
+                    let blob = format!("{{ {}: :blob }}", key.as_str());
+                    format!("`.includes({})`", nested.replace(&format!(":{}", key.as_str()), &blob))
+                } else {
+                    // An attachment: Rails' own scope, or its expansion.
+                    format!(
+                        "`.with_attached_{}` (or `.includes({}: :blob)`)",
+                        read.as_str(),
+                        key.as_str()
+                    )
+                };
+                format!(
+                    "{how} this relation reads `{}.{}`, but the query{query_site} does not \
+                     preload {nested} — add {fix}",
+                    member.as_str(),
+                    read.as_str(),
                 )
             };
-            format!(
-                "{how} this relation reads `{}.{}`, but the query{query_site} does not \
-                 preload :{} — add {fix}",
-                member.as_str(),
-                read.as_str(),
-                key.as_str(),
-            )
-        };
-        out.push(Diagnostic {
-            span,
-            kind: DiagnosticKind::MissingPreload { association: key.clone(), query_span: origin },
-            severity: Severity::Warning,
-            message,
-        });
+            self.out.push(Diagnostic {
+                span,
+                kind: DiagnosticKind::MissingPreload { association: key.clone(), query_span: origin },
+                severity: Severity::Warning,
+                message,
+            });
+        }
     }
+}
+
+/// `includes` arguments reaching `key` through `path`: `:user`,
+/// `comments: :user`, `comments: { likes: :user }`.
+fn nest(path: &[Symbol], key: &Symbol) -> String {
+    let mut out = format!(":{}", key.as_str());
+    for (depth, name) in path.iter().rev().enumerate() {
+        out = if depth == 0 { format!("{}: {out}", name.as_str()) } else { format!("{}: {{ {out} }}", name.as_str()) };
+    }
+    out
 }
 
 /// `member.<read>` sends inside the body (single hop, direct receiver
@@ -849,8 +1259,8 @@ fn render_site(app: &App, span: Span) -> Option<String> {
 fn build_view_envs(
     app: &App,
     index: &ModelIndex,
-) -> HashMap<Symbol, HashMap<Symbol, ChainInfo>> {
-    let mut envs: HashMap<Symbol, HashMap<Symbol, ChainInfo>> = HashMap::default();
+) -> HashMap<Symbol, Env> {
+    let mut envs: HashMap<Symbol, Env> = HashMap::default();
     let mut seen_feeders: HashMap<Symbol, u32> = HashMap::default();
     for controller in &app.controllers {
         for action in controller.actions() {
@@ -862,6 +1272,9 @@ fn build_view_envs(
             // controller-wide env (filters bind ivars views iterate).
             let mut local = controller_ivar_env(controller, index);
             harvest_assignments(&action.body, index, &mut local);
+            // A template sees the action's ivars, not its locals.
+            local.relations.retain(|slot, _| matches!(slot, Slot::Ivar(_)));
+            local.members.retain(|slot, _| matches!(slot, Slot::Ivar(_)));
             let n = seen_feeders.entry(view.clone()).or_insert(0);
             *n += 1;
             let entry = envs.entry(view.clone()).or_default();
@@ -901,16 +1314,25 @@ fn build_view_envs(
 
 /// Keep the ivars both envs bind to a known chain, with the
 /// intersection of their preloads (the missing-from-ALL rule).
-fn intersect_env(entry: &mut HashMap<Symbol, ChainInfo>, other: &HashMap<Symbol, ChainInfo>) {
-    entry.retain(|k, v| {
+fn intersect_env(entry: &mut Env, other: &Env) {
+    entry.relations.retain(|k, v| {
         let (Some(ChainInfo::Known { preloads: theirs, .. }), ChainInfo::Known { preloads, .. }) =
-            (other.get(k), v)
+            (other.relations.get(k), v)
         else {
             return false;
         };
-        preloads.retain(|p| theirs.contains(p));
+        preloads.intersect(theirs);
         true
     });
+    // A record's preloads only ever silence a report, so one feeder's are enough.
+    for (slot, theirs) in &other.members {
+        match entry.members.get_mut(slot) {
+            Some(member) => member.preloads.merge(&theirs.preloads),
+            None => {
+                entry.members.insert(slot.clone(), theirs.clone());
+            }
+        }
+    }
 }
 
 /// Controller-wide ivar→chain env: the union over every method's
@@ -918,54 +1340,34 @@ fn intersect_env(entry: &mut HashMap<Symbol, ChainInfo>, other: &HashMap<Symbol,
 /// controller-wide ivar *type* seeding in `run_typing_passes` — same
 /// Ruby semantics (ivars are shared mutable request state), applied to
 /// the preload fact.
-fn controller_ivar_env(
-    controller: &crate::dialect::Controller,
-    index: &ModelIndex,
-) -> HashMap<Symbol, ChainInfo> {
-    let mut merged: HashMap<Symbol, ChainInfo> = HashMap::default();
-    let mut dropped: BTreeSet<Symbol> = BTreeSet::new();
-    for action in controller.actions() {
-        let mut local: HashMap<Symbol, ChainInfo> = HashMap::default();
-        harvest_assignments(&action.body, index, &mut local);
-        for (k, v) in local {
-            if dropped.contains(&k) {
-                continue;
-            }
-            match merged.get(&k) {
+fn controller_ivar_env(controller: &crate::dialect::Controller, index: &ModelIndex) -> Env {
+    fn agree<T: PartialEq>(merged: &mut HashMap<Slot, Option<T>>, local: HashMap<Slot, T>) {
+        for (slot, value) in local {
+            match merged.get_mut(&slot) {
                 None => {
-                    merged.insert(k, v);
+                    merged.insert(slot, Some(value));
                 }
-                Some(prev) if *prev == v => {}
-                Some(_) => {
-                    merged.remove(&k);
-                    dropped.insert(k);
-                }
+                Some(prev) if prev.as_ref() == Some(&value) => {}
+                Some(prev) => *prev = None,
             }
         }
     }
-    merged
+    let mut relations = HashMap::default();
+    let mut members = HashMap::default();
+    for action in controller.actions() {
+        let mut local = Env::default();
+        harvest_assignments(&action.body, index, &mut local);
+        agree(&mut relations, local.relations);
+        agree(&mut members, local.members);
+    }
+    Env {
+        relations: relations.into_iter().filter_map(|(k, v)| Some((k, v?))).collect(),
+        members: members.into_iter().filter_map(|(k, v)| Some((k, v?))).collect(),
+    }
 }
 
 /// Ivar/local chain bindings from one body, in evaluation order.
-fn harvest_assignments(expr: &Expr, index: &ModelIndex, env: &mut HashMap<Symbol, ChainInfo>) {
-    if let ExprNode::Assign { target, value } = &*expr.node {
-        harvest_assignments(value, index, env);
-        let name = match target {
-            LValue::Ivar { name } => Some(name),
-            LValue::Var { name, .. } => Some(name),
-            _ => None,
-        };
-        if let Some(name) = name {
-            match harvest_chain(value, index, env, 0) {
-                info @ ChainInfo::Known { .. } => {
-                    env.insert(name.clone(), info);
-                }
-                ChainInfo::Opaque => {
-                    env.remove(name);
-                }
-            }
-        }
-        return;
-    }
+fn harvest_assignments(expr: &Expr, index: &ModelIndex, env: &mut Env) {
     expr.node.for_each_child(&mut |c| harvest_assignments(c, index, env));
+    bind_assignment(expr, index, env);
 }

@@ -486,7 +486,21 @@ impl<'a> BodyTyper<'a> {
                 return None;
             }
             // Not a grouped one, which no runtime computes: `diagnose_grouped_calculations` reports it.
-            return recv.and_then(Self::group_args_in_count_chain).is_none().then(|| union_of(Ty::Float, Ty::Nil));
+            // Preserve the shared Spinel `Float | Nil` result while including `BigDecimal`
+            // for decimal columns where the CRuby overlay returns a `BigDecimal`.
+            let is_decimal = match &value_ty {
+                Ty::Class { id, .. } => id.0.as_str() == "BigDecimal",
+                Ty::Union { variants } => variants.iter().any(|v| matches!(v, Ty::Class { id, .. } if id.0.as_str() == "BigDecimal")),
+                _ => false,
+            };
+            return recv.and_then(Self::group_args_in_count_chain).is_none().then(|| {
+                let base = union_of(Ty::Float, Ty::Nil);
+                if is_decimal {
+                    union_of(Ty::Class { id: crate::ident::ClassId(Symbol::from("BigDecimal")), args: vec![].into() }, base)
+                } else {
+                    base
+                }
+            });
         }
         if let Some(group_args) = recv.and_then(Self::group_args_in_count_chain) {
             let key_ty = self.schema_grouped_key_ty(model, group_args).unwrap_or(Ty::Untyped);
@@ -2185,6 +2199,11 @@ impl<'a> BodyTyper<'a> {
         {
             if ClassInfo::class_method_ownership_unknown(self.classes(), id, method) { return Ty::Untyped; }
             if let Some(ty) = ClassInfo::source_class_method_type(self.classes(), id, method) { return unwrap_fn_ret(ty); }
+        }
+        if let Some(recv) = recv_ty
+            && crate::lower::attached::finds_attachment_by_id(recv, method, args, block_ret.is_some())
+        {
+            return crate::lower::attached::found_attachment_ty();
         }
         // A typed Promise answers its value, and `then` a Promise of the
         // block's value (`analyze::promise`).

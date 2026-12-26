@@ -4433,6 +4433,168 @@ fn missing_preload_stays_silent_when_preloaded_or_opaque() {
     assert_eq!(missing_preload_diags(&app), vec![], "opaque chain stays silent");
 }
 
+/// `Post has_many :comments`, `Comment belongs_to :user` and
+/// `has_many :likes`; views as given.
+fn post_preload_diags(index: &str, views: &[(&str, &str)]) -> Vec<(String, String)> {
+    let controller = format!(
+        "class PostsController < ApplicationController\n  def index\n    {index}\n  end\nend\n"
+    );
+    let mut files = vec![
+        ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
+        ("app/controllers/posts_controller.rb", controller.as_str()),
+        ("app/models/user.rb", "class User < ApplicationRecord\n  has_many :posts\n  has_many :comments\nend\n"),
+        ("app/models/post.rb", "class Post < ApplicationRecord\n  belongs_to :user\n  has_many :comments\nend\n"),
+        ("app/models/comment.rb", "class Comment < ApplicationRecord\n  belongs_to :post\n  belongs_to :user\n  has_many :likes\nend\n"),
+        ("app/models/like.rb", "class Like < ApplicationRecord\n  belongs_to :comment\n  belongs_to :user\nend\n"),
+        (
+            "db/schema.rb",
+            r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table "users", force: :cascade do |t|
+    t.string "name"
+  end
+  create_table "posts", force: :cascade do |t|
+    t.integer "user_id"
+  end
+  create_table "comments", force: :cascade do |t|
+    t.integer "post_id"
+    t.integer "user_id"
+  end
+  create_table "likes", force: :cascade do |t|
+    t.integer "comment_id"
+    t.integer "user_id"
+  end
+end
+"#,
+        ),
+    ];
+    files.extend_from_slice(views);
+    missing_preload_diags(&app_from_files(&files))
+}
+
+/// A name a multiple assignment binds no longer holds its earlier query.
+#[test]
+fn a_multiple_assignment_drops_the_earlier_query() {
+    let view = [("app/views/posts/index.html.erb", "<% @posts.each do |post| %><%= post.user.name %><% end %>\n")];
+    for rebound in [
+        "@pagy, @posts = pagy(@posts.includes(:user), limit: 20)",
+        "@posts, @pagy = paginate(@posts.includes(:user))",
+        "@x, @posts = 1, @posts.includes(:user)",
+        "@x, (@posts, @y) = paginate(@posts.includes(:user))",
+        "@posts &&= @posts.includes(:user)",
+    ] {
+        let diags = post_preload_diags(&format!("@posts = Post.all\n    {rebound}"), &view);
+        assert_eq!(diags, vec![], "{rebound}");
+    }
+    // The element is read before any name is bound, and one that is still a bare query is still an N+1.
+    for kept in [
+        "@posts, @other = @posts.order(:id), nil",
+        "@posts, @other = @posts, @posts.includes(:user)",
+        "@x, @y = paginate(@posts.includes(:user))",
+        "@posts ||= Post.includes(:user)",
+    ] {
+        let diags = post_preload_diags(&format!("@posts = Post.all\n    {kept}"), &view);
+        assert_eq!(diags.len(), 1, "{kept}: {diags:?}");
+        assert!(diags[0].1.contains("posts_controller.rb:3"), "{kept}: {diags:?}");
+    }
+
+    // The gem's own `pagy` answers the relation it was given.
+    let paged = |scope: &str| {
+        let files = [
+            view[0],
+            ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  include Pagy::Method\nend\n"),
+            ("Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    pagy (43.6.2)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  pagy (~> 43.0)\n"),
+        ];
+        post_preload_diags(&format!("@posts = Post.all\n    @pagy, @posts = pagy({scope}, limit: 20)"), &files)
+    };
+    assert_eq!(paged("@posts.includes(:user)"), vec![]);
+    assert_eq!(paged("@posts").len(), 1);
+}
+
+/// Nor its earlier type: `name` read as the Integer it was, `upcase` was an error.
+#[test]
+fn a_multiple_assignment_of_an_unresolved_value_drops_the_earlier_type() {
+    for rebound in ["name, @rest = paginate(name)", "name = paginate(name)"] {
+        let controller = format!(
+            "class PagesController < ApplicationController\n  def index\n    name = 1\n    {rebound}\n    @shout = name.upcase\n  end\nend\n"
+        );
+        let app = app_from_files(&[
+            ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
+            ("app/controllers/pages_controller.rb", &controller),
+            ("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n"),
+        ]);
+        let errors: Vec<_> = diagnose(&app).into_iter().filter(|d| d.severity == roundhouse::diagnostic::Severity::Error).collect();
+        assert!(errors.is_empty(), "{rebound}: {errors:?}");
+    }
+}
+
+/// Whether Rails 8.1.4 loads each comment's user per row, by the SQL it
+/// runs, for the query and the read of the comments under it.
+#[test]
+fn a_nested_preload_reaches_the_association_reader() {
+    let preloaded: &[(&str, &str)] = &[
+        ("Post.includes(comments: :user)", "post.comments.each"),
+        ("Post.includes(comments: :user)", "post.comments.map"),
+        ("Post.includes(comments: :user)", "post.comments.find_each"),
+        ("Post.preload(comments: [:user, { likes: :user }]).order(:id)", "post.comments.each"),
+        ("Post.includes([{ \"comments\" => \"user\" }])", "post.comments.each"),
+        ("Post.includes(:comments)", "post.comments.includes(:user).each"),
+    ];
+    for (query, read) in preloaded {
+        let view = format!("<% @posts.each do |post| %><% {read} do |comment| %><%= comment.user.name %><% end %><% end %>\n");
+        let diags = post_preload_diags(&format!("@posts = {query}"), &[("app/views/posts/index.html.erb", &view)]);
+        assert_eq!(diags, vec![], "{query} / {read}");
+    }
+
+    // The comments are read back from the query that loaded them, so the fix belongs there.
+    let missing: &[(&str, &str, &str, &str)] = &[
+        ("Post.includes(:comments)", "post.comments.each", "posts_controller.rb:3", "add `.includes(comments: :user)`"),
+        ("Post.includes(comments: :likes)", "post.comments.each", "posts_controller.rb:3", "add `.includes(comments: :user)`"),
+        // A query method on the loaded comments runs again, without what was preloaded under them.
+        ("Post.includes(comments: :user)", "post.comments.order(:id).each", "index.html.erb:1", "add `.includes(:user)`"),
+        ("Post.includes(comments: :user)", "post.comments.all.each", "index.html.erb:1", "add `.includes(:user)`"),
+    ];
+    for (query, read, site, fix) in missing {
+        let view = format!("<% @posts.each do |post| %><% {read} do |comment| %><%= comment.user.name %><% end %><% end %>\n");
+        let diags = post_preload_diags(&format!("@posts = {query}"), &[("app/views/posts/index.html.erb", &view)]);
+        let about_user: Vec<&String> = diags.iter().map(|(_, m)| m).filter(|m| m.contains("`comment.user`")).collect();
+        assert_eq!(about_user.len(), 1, "{query} / {read}: {diags:?}");
+        assert!(about_user[0].contains(site) && about_user[0].contains(fix), "{query} / {read}: {about_user:?}");
+    }
+}
+
+#[test]
+fn a_nested_preload_goes_down_every_level_and_through_partials() {
+    let deep = "<% @posts.each do |post| %><% post.comments.each do |c| %><% c.likes.each do |like| %><%= like.user.name %><% end %><% end %><% end %>\n";
+    let index = |view| [("app/views/posts/index.html.erb", view)];
+    assert_eq!(post_preload_diags("@posts = Post.includes(comments: { likes: :user })", &index(deep)), vec![]);
+    let diags = post_preload_diags("@posts = Post.includes(comments: :likes)", &index(deep));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].1.contains("does not preload comments: { likes: :user }"), "{diags:?}");
+
+    // One record keeps what its query preloaded; without a nested preload the reader is a query of its own.
+    let one = "<% @post.comments.each do |c| %><%= c.user.name %><% end %>\n";
+    for finder in ["find(1)", "find_by(id: 1)", "first", "last"] {
+        assert_eq!(post_preload_diags(&format!("@post = Post.includes(comments: :user).{finder}"), &index(one)), vec![], "{finder}");
+    }
+    let diags = post_preload_diags("@post = Post.find(1)", &index(one));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].1.contains("index.html.erb:1") && diags[0].1.contains("add `.includes(:user)`"), "{diags:?}");
+
+    let partial = ("app/views/posts/_post.html.erb", "<% post.comments.each do |c| %><%= c.user.name %><% end %>\n");
+    for render in [
+        "<%= render @posts %>\n",
+        "<% @posts.each do |post| %><%= render \"post\", post: post %><% end %>\n",
+        "<% @posts.each do |post| %><%= render post %><% end %>\n",
+        "<% @posts.each do |post| %><%= render partial: \"post\", locals: { post: post } %><% end %>\n",
+    ] {
+        let views = [("app/views/posts/index.html.erb", render), partial];
+        assert_eq!(post_preload_diags("@posts = Post.includes(comments: :user)", &views), vec![], "{render}");
+        let diags = post_preload_diags("@posts = Post.includes(:comments)", &views);
+        assert_eq!(diags.len(), 1, "{render}: {diags:?}");
+        assert!(diags[0].1.contains("posts_controller.rb:3") && diags[0].1.contains("add `.includes(comments: :user)`"), "{diags:?}");
+    }
+}
+
 /// The Rails tutorial's shape: every collection is iterated by
 /// `render @collection`, never `.each`; the per-row read is an Active
 /// Storage attachment; and the one preloaded query lives in a model

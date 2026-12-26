@@ -5962,6 +5962,18 @@ fn single_join_sql(
             return Some((sql, Some(active_alias)));
         }
     }
+    if from_ref != from_table && tail.contains(" JOIN ") {
+        if let Some((head_before_on, after_on)) = tail.split_once(" ON ")
+            && let Some((lhs_col, after_eq)) = after_on.split_once(" = ")
+            && let Some(rest_after_owner) = after_eq.strip_prefix(&format!("{from_table}."))
+        {
+            if let Some(tt) = target_table {
+                seen_tables.insert(tt);
+            }
+            let rewritten = format!("{head_before_on} ON {lhs_col} = {from_ref}.{rest_after_owner}");
+            return Some((format!("{kind} {rewritten}"), None));
+        }
+    }
     if let Some(tt) = target_table {
         seen_tables.insert(tt);
     }

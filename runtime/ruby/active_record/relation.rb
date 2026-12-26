@@ -2797,8 +2797,9 @@ module ActiveRecord
       @joins.each { |clause| rows.append_join_clauses!(clause) }
       # Ties in the order a preload gives them.
       rows.order_sql!(key)
-      # Not under their aliases: an ORDER BY name is the parents' column, or a `select`'s alias.
-      columns = @model._columns_sql.gsub(/ AS [^,]+/, "")
+      # Under names no app gives, as Rails' `t1_r0`: an ORDER BY name is the parents' column, or a `select`'s alias, and
+      # PostgreSQL looks for it among the output columns first, where one without an alias goes by its own name.
+      columns = @model._columns_sql.gsub(/("\."(?:[^"]|"")*" AS "?)/, "\\1__rh_")
       select = query.select_sql_value
       columns = "#{columns}, #{select}" unless select.nil?
       seen = {}
@@ -4267,6 +4268,38 @@ module ActiveRecord
       sql = "UPDATE #{table} SET #{set_sql}#{scoped_write_where(false)}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
+    end
+
+    # Rails' bulk writes on a relation: what the relation sets on a new
+    # record (`where(tenant_id: 8)`) goes into every row.
+    def insert_all(rows, unique_by: nil, returning: nil, record_timestamps: nil)
+      result = @model._insert_rows(rows, scope_attributes, true, unique_by, returning, record_timestamps)
+      reset
+      result
+    end
+
+    def insert_all!(rows, returning: nil, record_timestamps: nil)
+      result = @model._insert_rows(rows, scope_attributes, false, nil, returning, record_timestamps)
+      reset
+      result
+    end
+
+    def insert(attrs, unique_by: nil, returning: nil, record_timestamps: nil)
+      insert_all([attrs], unique_by: unique_by, returning: returning, record_timestamps: record_timestamps)
+    end
+
+    def insert!(attrs, returning: nil, record_timestamps: nil)
+      insert_all!([attrs], returning: returning, record_timestamps: record_timestamps)
+    end
+
+    def upsert_all(rows, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
+      result = @model._upsert_rows(rows, scope_attributes, unique_by, on_duplicate, update_only, returning, record_timestamps)
+      reset
+      result
+    end
+
+    def upsert(attrs, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
+      upsert_all([attrs], unique_by: unique_by, on_duplicate: on_duplicate, update_only: update_only, returning: returning, record_timestamps: record_timestamps)
     end
 
     # `touch_all(:col)` — Rails' bulk touch: `updated_at` (when the table

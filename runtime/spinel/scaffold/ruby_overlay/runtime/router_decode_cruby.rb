@@ -265,6 +265,7 @@ module ActionDispatch
       return super unless path.instance_of?(::String) && path.valid_encoding? && !path.end_with?(".") &&
                           table.instance_of?(::Array) && table.frozen? &&
                           start.is_a?(::Integer) && start >= 0
+      path = single_slashes(path) if path.include?("//")
       pair = @_rh_last_route_pair
       if pair && pair[0].equal?(table)
         index = pair[1]
@@ -288,11 +289,15 @@ module ActionDispatch
       dot = path.rindex(".")
       unless dot.nil?
         ext = path[dot + 1, path.length - dot - 1]
-        if !ext.include?("/") && FORMAT_EXTENSIONS.key?(ext)
+        unless ext.include?("/")
           base_path = path[0, dot]
-          unless base_path.end_with?("/")
-            stripped = match_path_indexed(method_upcase, base_path, index, ext, false, start)
-            return stripped unless stripped.nil?
+          unless base_path.empty? || base_path.end_with?("/")
+            registered = FORMAT_EXTENSIONS.key?(ext)
+            path_parts = path.split("/")
+            base_parts = base_path.split("/")
+            hit = scan_dotted_indexed(method_upcase, path_parts, base_parts, index, ext, registered, start)
+            hit = scan_dotted_indexed("GET", path_parts, base_parts, index, ext, registered, start) if hit.nil? && method_upcase == "HEAD"
+            return hit unless hit.nil? && registered
             return match_path_indexed(method_upcase, path, index, "", true, start)
           end
         end
@@ -325,13 +330,20 @@ module ActionDispatch
       hit
     end
 
+    def scan_dotted_indexed(method_upcase, path_parts, base_parts, index, ext, registered, start)
+      literal = scan_indexed(method_upcase, path_parts, index, "", false, start, registered)
+      stripped = scan_indexed(method_upcase, base_parts, index, ext, false, start)
+      return literal || stripped if literal.nil? || stripped.nil?
+      stripped.index < literal.index ? stripped : literal
+    end
+
     def scan_root_aware_indexed(method_upcase, path_parts, index, format, unpeeled, start)
       hit = scan_indexed(method_upcase, path_parts, index, format, unpeeled, start)
       return hit unless hit.nil? && path_parts.empty?
       scan_indexed(method_upcase, ROOT_EMPTY_PARTS, index, format, unpeeled, start)
     end
 
-    def scan_indexed(method_upcase, path_parts, index, format, unpeeled, start)
+    def scan_indexed(method_upcase, path_parts, index, format, unpeeled, start, written_out = false)
       count = path_parts.length
       lead = count > 1 ? path_parts[1].to_s : ""
       cands = index.candidates_for(method_upcase, lead, count)
@@ -359,7 +371,7 @@ module ActionDispatch
         idx = pair[1]
         route = pair[0]
         if (route.globbed ? count >= route.part_count : count == route.part_count) &&
-           !(unpeeled && format_held_param_tail(route))
+           !(unpeeled && format_held_param_tail(route)) && !(written_out && !literal_tail(route))
           params = match_parts(route.pattern_parts, path_parts, route.int_params, format, route.seg_constraints)
           unless params.nil?
             return ActionDispatch::Router::MatchResult.new(route.controller, route.action, params, route.req_format, idx, route.guard, route.defaults)

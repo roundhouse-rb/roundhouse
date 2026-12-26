@@ -1906,12 +1906,13 @@ module ActiveRecord
     # `serialize ..., coder: JSON` columns) so `insert_all` writes valid JSON
     # instead of Ruby's `Hash#to_s` / `Array#to_s`.
     def self._written_sql(column, value)
+      return value.to_s if value.is_a?(Arel::Nodes::SqlLiteral)
       value = encode_written(column, value) if value.is_a?(Array)
       scale = schema_decimal_scales[column.to_sym]
       return ActiveRecord.adapter.escape_value(ActiveSupport.cast_decimal_to_scale(value, scale)) unless scale.nil? || value.nil?
       return _written_text_sql(column.to_sym, value) if value.is_a?(String)
-      value = JSON.generate(value) if value.is_a?(Hash) || value.is_a?(Array)
-      ActiveRecord.adapter.escape_value(value)
+      return ActiveRecord.adapter.escape_value(JSON.generate(value)) if (value.is_a?(Hash) || value.is_a?(Array)) && !schema_integer_query_limits.key?(column.to_sym)
+      ActiveRecord.adapter.escape_value(_cast_written(column.to_sym, value))
     end
 
     # Rails' `ActiveModel::Naming#model_name`: instance delegator to the class's
@@ -1975,15 +1976,15 @@ module ActiveRecord
       res
     end
 
+    alias_method :_shared_columns, :columns
+    alias_method :_shared_rows, :rows
+
     def columns
-      return @columns if @__rh_positional_rows && !@columns.nil?
-      return @rows[0].keys unless @rows.empty?
-      @columns.nil? ? [] : @columns
+      @__rh_positional_rows && !@columns.nil? ? @columns : _shared_columns
     end
 
     def rows
-      return @__rh_positional_rows if @__rh_positional_rows
-      @rows.map { |row| row.values }
+      @__rh_positional_rows || _shared_rows
     end
 
     def length
@@ -3550,7 +3551,7 @@ module ActiveRecord
     end
 
     def raw_connection
-      bound_pool = defined?(@__rh_pool) && @__rh_pool ? @__rh_pool : Fiber[:rh_active_db_pool]
+      bound_pool = defined?(@__rh_pool) && @__rh_pool ? @__rh_pool : Thread.current[:rh_active_db_pool]
       if bound_pool.nil? && defined?(::Db) && ::Db.respond_to?(:connection_slot) && ::Db.connection_slot(false) >= 0
         raise NotImplementedError, "raw_connection is not carried in an app that routes by role and shard"
       end
@@ -3582,21 +3583,31 @@ module ActiveRecord
       @busy_handler_timeout
     end
 
+    def transaction(mode = :deferred, &block)
+      _rh_with_bound_pool { super(mode, &block) }
+    end
+
     def execute(sql, *binds)
-      Db.check_writable!(sql) if defined?(::Db) && ::Db.respond_to?(:check_writable!)
-      Db.empty_query_cache if defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
-      run_on = lambda do |dbh|
+      _rh_with_bound_pool do
+        Db.check_writable!(sql) if defined?(::Db) && ::Db.respond_to?(:check_writable!)
+        Db.empty_query_cache if defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
+        dbh = _rh_target_dbh
         raise "No active raw database connection" if dbh.nil?
         binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
-      end
-      if @pool && @pool.respond_to?(:with_active_db)
-        @pool.with_active_db { run_on.call(_rh_target_dbh) }
-      else
-        run_on.call(_rh_target_dbh)
       end
     end
 
     private
+
+    def _rh_with_bound_pool(&block)
+      if @pool && @pool.respond_to?(:with_active_db)
+        @pool.with_active_db(&block)
+      elsif @pool == :primary && defined?(::Db) && ::Db.respond_to?(:with_primary_db)
+        ::Db.with_primary_db(&block)
+      else
+        yield
+      end
+    end
 
     def _rh_target_dbh
       if @pool && @pool.respond_to?(:thread_handle)
@@ -4130,15 +4141,28 @@ module ActiveRecord
         !@raw_connection.nil? && !@raw_connection.closed?
       end
 
+      def _rh_mutating_sql?(sql)
+        s = sql.to_s
+        return false if s.match?(/\A\s*(?:SELECT|EXPLAIN)\b/i)
+        return false if s.match?(/\A\s*PRAGMA\s+[A-Za-z0-9_]+\s*(?:\([^)]*\))?\s*;?\s*\z/i)
+        true
+      end
+
+      def _rh_prepare_pooled_mutation!(sql)
+        return unless @__rh_pooled && defined?(::Db) && _rh_mutating_sql?(sql)
+        s = sql.to_s
+        ::Db.complete_before_write(s) if ::Db.respond_to?(:complete_before_write)
+        ::Db.empty_query_cache if ::Db.respond_to?(:empty_query_cache)
+      end
+
       def _rh_invalidate_pooled_query_cache!(sql)
         return unless @__rh_pooled && defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
-        s = sql.to_s
-        return if s.match?(/\A\s*(?:SELECT|EXPLAIN)\b/i)
-        return if s.match?(/\A\s*PRAGMA\s+[A-Za-z0-9_]+\s*(?:\([^)]*\))?\s*;?\s*\z/i)
+        return unless _rh_mutating_sql?(sql)
         ::Db.empty_query_cache
       end
 
       def execute(sql)
+        _rh_prepare_pooled_mutation!(sql)
         res = @raw_connection.execute(sql.to_s)
         _rh_invalidate_pooled_query_cache!(sql)
         res
@@ -4147,6 +4171,7 @@ module ActiveRecord
       end
 
       def exec_query(sql, _name = "SQL", binds = [], prepare: false)
+        _rh_prepare_pooled_mutation!(sql)
         bind_vals = Array(binds).map do |b|
           if b.respond_to?(:value_for_database)
             b.value_for_database

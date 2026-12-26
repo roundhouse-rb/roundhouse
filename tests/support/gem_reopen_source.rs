@@ -268,6 +268,19 @@ pub fn feature_autoloaded_gem_box_models_app() -> emit_and_run::Overlay {
         .write("app/models/shelf/box.rb", LOCAL)
 }
 
+/// [`models_app`] with the gem's `Shelf::Box` in `lib/shelf/box.rb` and `lib/shelf.rb` holding `lib` (#2264).
+#[allow(dead_code)]
+pub fn gem_box_models_app(lib: &str) -> emit_and_run::Overlay {
+    with_gem_lib(lib)
+        .write(&format!("{GEM_DIR}/lib/shelf/box.rb"), SHELF)
+        .write("app/models/shelf/box.rb", LOCAL)
+        .write("app/models/box_label.rb", "class BoxLabel\n  def self.read\n    Shelf::Box.label\n  end\nend\n")
+}
+
+/// The gem requires its box only in a method nothing calls while it boots: Rails 8.1.4 loads the app's file.
+#[allow(dead_code)]
+pub const REQUIRED_IN_A_METHOD: &str = "module Shelf\n  def self.load_box\n    require \"shelf/box\"\n  end\nend\n";
+
 /// [`unrequired_gem_box_models_app`]: the gem has not defined `Shelf::Box`
 /// when Zeitwerk scans `app/models`, so Rails 8.1.4.1 loads the app's file,
 /// with eager loading or without, and never the gem's.

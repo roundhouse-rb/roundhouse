@@ -91,7 +91,7 @@ bad << "wrapped at 60 columns" if Base64.decode64(wrapped).b != wrapped.unpack1(
 # each range among them: skipped by permissive `decode64`, rejected by `strict_decode64`.
 ["QUJD\nREVG", "QU=JDRE==VG", "QUJ-DR_EVG", "QUJDéREVG", "QUJD\xffREVG", "QU JD\tREVG".b,
  "Q@U[J`D{R:EVG"].each do |s|
-  bad << "decode64 stray in #{s.inspect}" if Base64.decode64(s).b != "ABCDEF".b
+  bad << "decode64 stray in #{s.inspect}" if Base64.decode64(s).b != s.unpack1("m").b
   raised = begin
     Base64.strict_decode64(s)
     false

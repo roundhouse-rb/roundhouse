@@ -551,6 +551,10 @@ fn intersect_variant(current: &Ty, narrower: &Ty) -> Option<Ty> {
         (Ty::Untyped | Ty::Var { .. }, Ty::Array { .. } | Ty::Hash { .. }) => {
             Some(narrower.clone())
         }
+        // Not kept as itself: the lowering then stringifies the keys of the plain Hash another caller passes.
+        (Ty::Class { id, .. }, Ty::Hash { .. }) if id.0.as_str() == "ActiveSupport::HashWithIndifferentAccess" => {
+            Some(narrower.clone())
+        }
         _ if ty_compatible(current, narrower) => Some(current.clone()),
         _ => None,
     }

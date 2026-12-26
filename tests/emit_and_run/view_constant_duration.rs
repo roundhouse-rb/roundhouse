@@ -77,7 +77,9 @@ end
 print ERB.new(ENV.fetch("RH_VIEW")).result(binding)
 "##
     );
-    let output = std::process::Command::new("ruby").args(["-e", &script]).env("RH_VIEW", VIEW).output().expect("Rails oracle");
+    let Some(output) = prerequisite::output_of(std::process::Command::new("ruby").args(["-e", &script]).env("RH_VIEW", VIEW)) else {
+        return;
+    };
     if output.status.code() == Some(77) {
         prerequisite::missing(String::from_utf8_lossy(&output.stderr).trim());
         return;

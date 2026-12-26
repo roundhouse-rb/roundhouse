@@ -166,16 +166,23 @@ module Base64
     out = +""
     acc = 0
     nbits = 0
+    qpos = 0
     i = 0
     n = s.bytesize
     while i < n
-      val = byte_value(s.getbyte(i))
+      b = s.getbyte(i)
       i = i + 1
+      if b == 61
+        break if qpos >= 2
+        next
+      end
+      val = byte_value(b)
       if val < 0
         next
       end
       acc = ((acc << 6) | val) & 0xFFFF
       nbits = nbits + 6
+      qpos = (qpos + 1) & 3
       if nbits >= 8
         nbits = nbits - 8
         byte = (acc >> nbits) & 0xFF

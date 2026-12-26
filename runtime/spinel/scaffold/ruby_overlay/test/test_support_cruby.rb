@@ -866,10 +866,13 @@ class TestBase
       return nil
     end
     saved = ActiveJob::ENQUEUE_ONLY.length
+    prev_performing_block = Fiber[:rh_performing_enqueued_jobs_block]
     ActiveJob::ENQUEUE_ONLY.clear
+    Fiber[:rh_performing_enqueued_jobs_block] = true
     begin
       block.call
     ensure
+      Fiber[:rh_performing_enqueued_jobs_block] = prev_performing_block
       ActiveJob::ENQUEUE_ONLY.clear
       saved.times { ActiveJob.enqueue_without_running }
     end
@@ -1424,6 +1427,10 @@ if defined?(RequestDispatch)
     def _rh_dispatch_rack_endpoint(matched, env, method, params, as, headers)
       return false unless RouteTable.respond_to?(:rack_endpoint)
       rk_env = env.dup
+      cookie_jar = respond_to?(:cookies) ? cookies : nil
+      if rk_env["HTTP_COOKIE"].to_s.empty? && cookie_jar && !cookie_jar.to_h.empty?
+        rk_env["HTTP_COOKIE"] = cookie_jar.to_h.map { |k, v| "#{k}=#{CgiIo.url_encode(v.to_s)}" }.join("; ")
+      end
       if method == "GET" || method == "HEAD"
         if params.is_a?(Hash) && !params.empty?
           extra_q = ActionView::ViewHelpers.to_query(stringify_keys(params))
@@ -1455,13 +1462,45 @@ if defined?(RequestDispatch)
       rk_text = +""
       rk_body.each { |chunk| rk_text << chunk.to_s } if rk_body.respond_to?(:each)
       rk_body.close if rk_body.respond_to?(:close)
-      rk_hdrs = rk_headers || {}
+      rk_hdrs = {}
+      set_cookies = []
+      (rk_headers || {}).each do |k, v|
+        down = k.to_s.downcase
+        if down == "set-cookie"
+          if v.is_a?(Array)
+            set_cookies.concat(v)
+          else
+            set_cookies.concat(v.to_s.split("\n"))
+          end
+          rk_hdrs["set-cookie"] = v.is_a?(Array) ? v.join("\n") : v.to_s
+        else
+          rk_hdrs[k.to_s] = v
+        end
+      end
+      resp_cookie_writes = {}
+      set_cookies.each do |line|
+        pair = line.to_s.split(";", 2).first.to_s
+        eq = pair.index("=")
+        next if eq.nil?
+        cname = pair[0, eq].strip
+        cval = pair[(eq + 1)..].to_s.strip
+        next if cname.empty?
+        if line.to_s.downcase.include?("max-age=0") || cval.empty?
+          cookie_jar.delete(cname) if cookie_jar
+          resp_cookie_writes.delete(cname)
+        else
+          decoded = CgiIo.url_decode(cval)
+          cookie_jar[cname] = decoded if cookie_jar
+          resp_cookie_writes[cname] = decoded
+        end
+      end
+      jar_snapshot = cookie_jar ? cookie_jar.to_h : resp_cookie_writes
       @__response = ActionResponse.new(
         status: rk_status.to_i,
         body: rk_text,
         location: rk_hdrs["Location"] || rk_hdrs["location"],
         flash: ActionDispatch::Flash.new,
-        cookies: ActionController::CookieJar.new({}),
+        cookies: ActionController::CookieJar.new(jar_snapshot),
         content_type: (rk_hdrs["Content-Type"] || rk_hdrs["content-type"] || "text/html").to_s,
         headers: rk_hdrs,
       )
@@ -1759,7 +1798,7 @@ if defined?(RequestDispatch)
       raw_env_arg = rest[3].is_a?(Hash) ? rest[3] : {}
       if respond_to?(:app, true) && defined?(ActionDispatch::IntegrationTest)
         custom_app = send(:app)
-        if custom_app && !custom_app.equal?(ActionDispatch::IntegrationTest.app) && custom_app.respond_to?(:call)
+        if custom_app && !custom_app.equal?(Rails.application) && custom_app.respond_to?(:call)
           return _rh_dispatch_custom_rack_app(custom_app, method, path, rest[0], headers_arg, rest[2], raw_env_arg)
         end
       end
@@ -2281,7 +2320,12 @@ if defined?(ActionDispatch::IntegrationTest)
   class ActionDispatch::IntegrationTest
     class << self
       def app
-        @app || Rails.application
+        return @app if defined?(@app) && !@app.nil?
+        if superclass.respond_to?(:app)
+          inherited = superclass.app
+          return inherited unless inherited.nil?
+        end
+        Rails.application
       end
 
       def app=(value)

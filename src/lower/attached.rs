@@ -116,6 +116,11 @@ fn reuse_when_same_record(cached: Expr) -> Expr {
 /// become `attach_blob(Blob.from_attachable(…))` at the call site.
 /// The ruby family unpacks `io:` hashes in `from_attachable`.
 pub fn apply_attach_lowering(app: &mut crate::app::App) {
+    super::for_each_hook_body(app, &mut rewrite_find_id);
+    for view in &mut app.views {
+        rewrite_find_id(&mut view.body);
+    }
+    super::for_each_test_body(app, &mut rewrite_find_id);
     super::for_each_hook_body(app, &mut rewrite_attach);
     // Test bodies too: every `attach` in the corpus today is written by
     // a test, so gating this to app code would lower nothing at all.
@@ -159,6 +164,42 @@ fn rewrite_inline_transformation(e: &mut Expr) {
         block: None,
         parenthesized: true,
     });
+}
+
+/// `widget.photos.find(id)` asks the attachments by id, where `find { … }`
+/// walks them: two methods of the runtime's proxy, so that each has one
+/// signature on every target.
+pub(crate) fn finds_attachment_by_id(recv_ty: &Ty, method: &Symbol, args: &[Expr], has_block: bool) -> bool {
+    method.as_str() == "find"
+        && !has_block
+        // Not a union with anything else: a relation's own `find` takes the id as it is.
+        && matches!(recv_ty.peel_nilable(), Ty::Class { .. })
+        && ty_is_attached_many(recv_ty)
+        && matches!(args, [id] if !matches!(&*id.node, ExprNode::Lambda { .. } | ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. } | ExprNode::Hash { .. })
+            && !matches!(id.ty, Some(Ty::Array { .. })))
+}
+
+/// What that call answers: the attachment, where the block form answers nil too.
+pub(crate) fn found_attachment_ty() -> Ty {
+    Ty::Class { id: ClassId(Symbol::from("ActiveStorage::ManyAttachment")), args: vec![].into() }
+}
+
+fn rewrite_find_id(e: &mut Expr) {
+    e.node.for_each_child_mut(&mut rewrite_find_id);
+    let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &mut *e.node else { return };
+    if !recv.ty.as_ref().is_some_and(|ty| finds_attachment_by_id(ty, method, args, block.is_some())) {
+        return;
+    }
+    let id = args.remove(0);
+    let span = id.span;
+    let mut text = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(id), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
+    );
+    text.ty = Some(Ty::Str);
+    args.push(text);
+    *method = Symbol::from("_find_id");
+    e.ty = Some(found_attachment_ty());
 }
 
 fn rewrite_attach(e: &mut Expr) {

@@ -191,6 +191,70 @@ fn real_errors(errors: &[String]) -> Vec<&String> {
     errors.iter().filter(|e| !e.contains("database_adapter not supported")).collect()
 }
 
+/// The names an order can write. PostgreSQL looks for one among the output
+/// columns first, where a column without an alias goes by its own name, so
+/// the regions' columns are not to be found there by a name of the app's:
+/// `id` is the `select`'s, and with no `select` both tables have one.
+const ORDER_PROBE: &str = r##"class EagerOrderProbe
+  def self.show(overrides)
+    overrides.map { |override| "#{override.id}:#{override.tax_override_regions.size}" }.join(" ")
+  end
+
+  # The regions as they come, where Rails raises: an order that names none leaves them in no order there.
+  def self.listed(overrides)
+    overrides.map { |override| "#{override.id}:#{override.tax_override_regions.map { |region| region.id }.join(",")}" }.join(" ")
+  end
+
+  def self.asked
+    yield
+  rescue ActiveRecord::StatementInvalid => error
+    error.message[/ERROR: +(.*)/, 1].to_s
+  end
+
+  def self.lines
+    [[2, 2], [3, 1], [1, 0]].each do |shop, regions|
+      override = TaxOverride.create!(shop_id: shop)
+      regions.times { |n| TaxOverrideRegion.create!(tax_override_id: override.id, shop_id: 9 - n) }
+    end
+    [
+      asked { show(TaxOverride.select("tax_overrides.*").eager_load(:tax_override_regions).order("id DESC")) },
+      asked { show(TaxOverride.select("tax_overrides.*").eager_load(:tax_override_regions).order("shop_id")) },
+      asked { show(TaxOverride.select("tax_overrides.*, tax_overrides.shop_id AS province_id").eager_load(:tax_override_regions).order("province_id")) },
+      asked { show(TaxOverride.eager_load(:tax_override_regions).order(id: :desc)) },
+      asked { listed(TaxOverride.eager_load(:tax_override_regions).order("id DESC")) },
+      asked { listed(TaxOverride.eager_load(:tax_override_regions).order("shop_id")) },
+    ]
+  end
+end
+"##;
+
+const ORDERED: [&str; 6] = [
+    "3:0 2:1 1:2",
+    "3:0 1:2 2:1",
+    "3:0 1:2 2:1",
+    "3:0 2:1 1:2",
+    r#"column reference "id" is ambiguous"#,
+    r#"column reference "shop_id" is ambiguous"#,
+];
+
+#[test]
+fn an_eager_loads_order_names_what_native_rails_names_on_postgresql() {
+    let (_, models) = FILES.split_last().expect("the other probe");
+    let files = [models, &[("app/models/eager_order_probe.rb", ORDER_PROBE)]].concat();
+    let mut loads = LOADS;
+    loads[LOADS.len() - 1] = "app/models/eager_order_probe";
+    let app = files.iter().fold(emit_and_run::empty_app(), |app, (path, text)| app.write(path, text));
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(real_errors(&errors).is_empty(), "{}", errors.join("\n"));
+    let Some((native, emitted)) =
+        pg_probe::native_and_emitted("eager-order", &files, &emitted, "rh_spec_eager_order", "EagerOrderProbe", &loads)
+    else {
+        return;
+    };
+    assert_eq!(native, ORDERED, "native");
+    assert_eq!(emitted, native, "emitted");
+}
+
 /// The model files natively and emitted, same PostgreSQL.
 #[test]
 #[ignore = "fork spec: postgresql"]

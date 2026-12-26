@@ -1,5 +1,7 @@
 module ActiveRecord
   class Base
     def as_json: (?Hash[Symbol, untyped] options) -> Hash[String, untyped]
+    def to_json: (?untyped options) -> String
+    def self._json_names: (untyped given) -> Array[Symbol]
   end
 end

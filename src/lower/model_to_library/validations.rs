@@ -71,6 +71,7 @@ pub(super) fn push_validate_method(
     let has_persisted = !super::markers::is_active_model_only(model);
 
     // Unprepended validations and belongs_to checks keep declaration order.
+    let mut passwords_checked: Vec<Symbol> = Vec::new();
     for item in model.validation_order() {
         let span = item.span();
         match item {
@@ -459,11 +460,18 @@ pub(super) fn push_validate_method(
                     stmts.push(check);
                 }
             }
+            // Among the others where it stands, as Rails lists its errors.
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
+                if let Some(attr) = validated_password(expr)
+                    && !passwords_checked.contains(&attr)
+                {
+                    stmts.extend(secure_password_checks(model, &attr));
+                    passwords_checked.push(attr);
+                }
+            }
             _ => {}
         }
     }
-
-    stmts.extend(secure_password_checks(model));
 
     // An ActiveModel class with no rule still has `errors`: `errors.add`
     // in its own methods needs the same surface a validating one gets.
@@ -526,71 +534,57 @@ pub(super) fn push_validate_method(
 ///     if @password_confirmation given and != @password (allow_blank)
 ///
 /// The plaintext ivars are the ones `lower::secure_password` writes.
-fn secure_password_checks(model: &Model) -> Vec<Expr> {
-    if !secure_password_validates(model) {
-        return Vec::new();
-    }
+fn secure_password_checks(model: &Model, attr: &Symbol) -> Vec<Expr> {
     let mut out = Vec::new();
-    for attr in crate::lower::secure_password::secure_password_attrs(&model.body) {
-        let human = model.human_attribute_name(attr.as_str());
-        let msgs = Messages(Some(model), None, None);
-        let plain = ivar(&attr);
-        let digest = ivar(&crate::lower::secure_password::digest_column(model, &attr));
-        let confirmation = ivar(&Symbol::from(format!("{}_confirmation", attr.as_str())));
-        let blank = |e: Expr| bool_op(BoolOpKind::Or, send(e.clone(), "nil?", vec![]), send(e, "empty?", vec![]));
-        let not = |e: Expr| Expr::new(
-            Span::synthetic(),
-            ExprNode::Send { recv: Some(e), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false },
-        );
-        let present = |e: Expr| not(blank(e));
-        out.push(if_with_nil_else(blank(digest), errors_push(attr.as_str(), msgs.error(attr.as_str(), "blank", &Default::default()))));
-        out.push(if_with_nil_else(
-            bool_op(
-                BoolOpKind::And,
-                present(plain.clone()),
-                send(send(plain.clone(), "bytesize", vec![]), ">", vec![Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Lit { value: Literal::Int { value: 72 } },
-                )]),
-            ),
-            errors_push(attr.as_str(), msgs.error(attr.as_str(), "password_too_long", &Default::default())),
-        ));
-        out.push(if_with_nil_else(
-            bool_op(
-                BoolOpKind::And,
-                bool_op(BoolOpKind::And, present(plain.clone()), not(send(confirmation.clone(), "nil?", vec![]))),
-                send(confirmation, "!=", vec![plain]),
-            ),
-            errors_push(&format!("{}_confirmation", attr.as_str()), msgs.error(
-                &format!("{}_confirmation", attr.as_str()),
-                "confirmation",
-                &ErrorOpts { attribute: Some(human.clone()), ..Default::default() },
-            )),
-        ));
-    }
+    let human = model.human_attribute_name(attr.as_str());
+    let msgs = Messages(Some(model), None, None);
+    let plain = ivar(attr);
+    let digest = ivar(&crate::lower::secure_password::digest_column(model, attr));
+    let confirmation = ivar(&Symbol::from(format!("{}_confirmation", attr.as_str())));
+    let blank = |e: Expr| bool_op(BoolOpKind::Or, send(e.clone(), "nil?", vec![]), send(e, "empty?", vec![]));
+    let not = |e: Expr| Expr::new(
+        Span::synthetic(),
+        ExprNode::Send { recv: Some(e), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false },
+    );
+    let present = |e: Expr| not(blank(e));
+    out.push(if_with_nil_else(blank(digest), errors_push(attr.as_str(), msgs.error(attr.as_str(), "blank", &Default::default()))));
+    out.push(if_with_nil_else(
+        bool_op(
+            BoolOpKind::And,
+            present(plain.clone()),
+            send(send(plain.clone(), "bytesize", vec![]), ">", vec![Expr::new(
+                Span::synthetic(),
+                ExprNode::Lit { value: Literal::Int { value: 72 } },
+            )]),
+        ),
+        errors_push(attr.as_str(), msgs.error(attr.as_str(), "password_too_long", &Default::default())),
+    ));
+    out.push(if_with_nil_else(
+        bool_op(
+            BoolOpKind::And,
+            bool_op(BoolOpKind::And, present(plain.clone()), not(send(confirmation.clone(), "nil?", vec![]))),
+            send(confirmation, "!=", vec![plain]),
+        ),
+        errors_push(&format!("{}_confirmation", attr.as_str()), msgs.error(
+            &format!("{}_confirmation", attr.as_str()),
+            "confirmation",
+            &ErrorOpts { attribute: Some(human.clone()), ..Default::default() },
+        )),
+    ));
     out
 }
 
-/// `has_secure_password` without `validations: false`.
-fn secure_password_validates(model: &Model) -> bool {
-    use crate::dialect::ModelBodyItem;
-    let mut declared = false;
-    for item in &model.body {
-        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
-        if method.as_str() != "has_secure_password" {
-            continue;
-        }
-        declared = true;
-        let off = args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { entries, .. }
-            if entries.iter().any(|(k, v)|
-                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "validations")
-                    && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } }))));
-        if off {
-            return false;
-        }
+/// The attribute a `has_secure_password` validates; none with `validations: false`, which is each declaration's own.
+fn validated_password(expr: &Expr) -> Option<Symbol> {
+    let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return None };
+    if method.as_str() != "has_secure_password" {
+        return None;
     }
-    declared
+    let off = args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { entries, .. }
+        if entries.iter().any(|(k, v)|
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "validations")
+                && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } }))));
+    (!off).then(|| crate::lower::secure_password::declared_attr(args))
 }
 
 /// `ActiveModel::Model`'s attribute-hash constructor —
@@ -1140,6 +1134,25 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             block_param: None,
         });
     }
+    if !defines("errors_json") {
+        methods.push(MethodDef {
+            visibility: crate::dialect::MethodVisibility::Public,
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: crate::span::Span::synthetic(),
+            name: Symbol::from("errors_json"),
+            receiver: MethodReceiver::Instance,
+            params: Vec::new(),
+            body: errors_json_body(span, errors_readers),
+            signature: Some(fn_sig(vec![], errors_json_ty())),
+            effects: EffectSet::default(),
+            enclosing_class: Some(model.name.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: false,
+            block_param: None,
+        });
+    }
     for (name, message) in [("error_messages_for", "message"), ("error_full_messages_for", "full_message")] {
         if defines(name) {
             continue;
@@ -1183,6 +1196,74 @@ fn errors_reader(span: Span, errors_readers: ErrorsReaders, name: &str, ty: Ty) 
     );
     read.ty = Some(ty);
     read
+}
+
+pub(super) fn errors_json_ty() -> Ty {
+    Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(Ty::Str) }) }
+}
+
+/// `out = {}; error_details.each { |e| out[e.attribute] = error_messages_for(e.attribute) }; out`, which
+/// `ActiveRecord::Base#errors_json` is in the shared runtime.
+fn errors_json_body(span: Span, errors_readers: ErrorsReaders) -> Expr {
+    let typed = |node: ExprNode, ty: Ty| {
+        let mut e = Expr::new(span, node);
+        e.ty = Some(ty);
+        e
+    };
+    let call = |recv: Option<Expr>, method: &str, args: Vec<Expr>, ty: Ty| {
+        typed(ExprNode::Send { recv, method: Symbol::from(method), args, block: None, parenthesized: true }, ty)
+    };
+    let str_array = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+    let out = || typed(ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("out") }, errors_json_ty());
+    let attribute = || {
+        let error = typed(
+            ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("e") },
+            Ty::Class { id: ClassId(Symbol::from("ActiveRecord::ErrorDetail")), args: vec![].into() },
+        );
+        typed(ExprNode::Send { recv: Some(error), method: Symbol::from("attribute"), args: vec![], block: None, parenthesized: false }, Ty::Str)
+    };
+    let messages = call(Some(Expr::new(span, ExprNode::SelfRef)), "error_messages_for", vec![attribute()], str_array.clone());
+    // The Send an app's own `out[key] = value` is read as, which every target writes.
+    let store = typed(
+        ExprNode::Send { recv: Some(out()), method: Symbol::from("[]="), args: vec![attribute(), messages], block: None, parenthesized: false },
+        str_array,
+    );
+    let block = Expr::new(
+        span,
+        ExprNode::Lambda {
+            extra_params: Vec::new(),
+            rest_param: None,
+            params: vec![Symbol::from("e")],
+            block_param: None,
+            block_locals: Vec::new(),
+            body: store,
+            block_style: crate::expr::BlockStyle::Brace,
+        },
+    );
+    let details_read = match errors_readers {
+        ErrorsReaders::FieldRead => ExprNode::Ivar { name: Symbol::from("error_details") },
+        ErrorsReaders::CreatedOnFirstRead => {
+            ExprNode::Send { recv: None, method: Symbol::from("error_details"), args: vec![], block: None, parenthesized: false }
+        }
+    };
+    let each = typed(
+        ExprNode::Send {
+            recv: Some(typed(details_read, crate::lower::errors_add::error_details_ty())),
+            method: Symbol::from("each"),
+            args: vec![],
+            block: Some(block),
+            parenthesized: false,
+        },
+        crate::lower::errors_add::error_details_ty(),
+    );
+    let init = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("out") },
+            value: typed(ExprNode::Hash { entries: vec![], kwargs: false }, errors_json_ty()),
+        },
+    );
+    typed(ExprNode::Seq { exprs: vec![init, each, out()] }, errors_json_ty())
 }
 
 /// `out = []; error_details.each { |e| out << e.<message> if e.attribute == attribute }; out`,

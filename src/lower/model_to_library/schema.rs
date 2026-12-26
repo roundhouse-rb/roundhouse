@@ -6205,6 +6205,11 @@ fn enum_plucked_label(model: &Model, col: &Column) -> Option<Expr> {
         return None;
     }
     let value = || with_ty(var_ref(Symbol::from("value")), Ty::Untyped);
+    let cast_value = if col.in_database.is_some() {
+        slot_cast(col, value())
+    } else {
+        value()
+    };
     let (_, _, value_ty) = enum_arrays(model, col)?;
     let (labels, values, _) = enum_array_refs(model, col, &value_ty);
     let str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
@@ -6214,7 +6219,7 @@ fn enum_plucked_label(model: &Model, col: &Column) -> Option<Expr> {
             ExprNode::Send {
                 recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveRecord")] })),
                 method: Symbol::from(if value_ty == Ty::Int { "enum_label" } else { "enum_label_str" }),
-                args: vec![value(), labels, values],
+                args: vec![cast_value, labels, values],
                 block: None,
                 parenthesized: true,
             },

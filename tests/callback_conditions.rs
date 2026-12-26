@@ -139,15 +139,17 @@ fn emitted_from(widget: &str) -> String {
 }
 
 #[test]
-fn only_a_zero_parameter_single_expression_condition_is_spliced() {
+fn only_a_single_expression_condition_that_rebinds_nothing_is_spliced() {
     let src = emitted_from(DECLINED);
     // Never an unbound parameter in a guard.
     assert!(!src.contains("r.name") && !src.contains("p.name"), "unbound param spliced:\n{src}");
     // The declined callbacks are dropped (defined, never called from the hook).
     let hook = src.split("def before_save").nth(1).expect("before_save hook").split("\n  end").next().unwrap();
-    for m in ["a1", "a2", "a3", "a4", "a6", "a7", "a8", "a9", "cap"] {
+    for m in ["a1", "a3", "a4", "a6", "a7", "a8", "a9", "cap"] {
         assert!(!hook.contains(m), "{m} must decline, not run with a broken guard:\n{hook}");
     }
+    // A Proc given the record reads it as `self`.
+    assert!(hook.contains("a2"), "{hook}");
     // The zero-parameter, single-expression one is guarded.
     assert!(hook.contains("if ActiveSupport.present?(self.name)") && hook.contains("a5"), "{hook}");
 }

@@ -421,8 +421,8 @@ ingest also supplies source-backed engine metadata to
 `ingest_routes_with_engines` for the literal mount slice described below.
 The recognizer covers the verb shortcuts (`get`/`post`/…), `match`,
 `root`, `resources`/`resource` (with `only:`/`except:`/`as:`/
-`controller:`/`param:`/`path:`, symbol or string spellings alike, as Rails
-`to_sym`s them), `namespace`/`scope`,
+`controller:`/`param:`/`path:`/`shallow:`, symbol or string spellings alike, as Rails
+`to_sym`s them), `namespace`/`scope`, `shallow`,
 `member`/`collection`/`constraints` blocks, `draw(:name)`
 split files under `config/routes/`, and options like `defaults:`,
 `on:`, and `via:` — `src/ingest/routes.rs` is the authority on the
@@ -507,7 +507,9 @@ the literal engine support does not change that policy.
   `edit_article` → `edit_article_path`), and the ordered list of path
   parameter names. `FlatRoute` also records whether the route is
   named (unnamed dynamic routes get no helper) and any route-forced
-  response format.
+  response format. Its path is escaped and normalized as Rails draws it. A
+  route Rails raises for (a name given twice, a `:controller` segment under
+  a module) is reported at its call.
 
 **Lowered to LibraryFunction:** `src/lower/routes_to_library/`
 produces one `LibraryFunction` per named route under `module_path:

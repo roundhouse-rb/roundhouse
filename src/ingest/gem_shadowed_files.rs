@@ -39,7 +39,7 @@ pub(super) fn shadowed<V: Vfs + ?Sized>(vfs: &V, dir: &Path, roots: &[PathBuf], 
             continue;
         }
         // Not a generator: `rails generate` loads it, the app's boot does not.
-        // Nor a file only a feature-name autoload reaches (`autoload :Box, "shelf/box"`): Zeitwerk sets its own autoload over that one.
+        // Nor a file Ruby reads later (`SourceGem::loaded_at_boot`): Zeitwerk sets its own autoload over what that one declares.
         gem_files.extend(
             super::app::read_rb_files(vfs, &lib)
                 .unwrap_or_default()
@@ -47,7 +47,8 @@ pub(super) fn shadowed<V: Vfs + ?Sized>(vfs: &V, dir: &Path, roots: &[PathBuf], 
                 .filter(|f| !f.strip_prefix(&lib).is_ok_and(|rel| rel.starts_with("generators")) && gem.loaded_at_boot(f)),
         );
     }
-    let defined = defined_constants(vfs, &gem_files);
+    let mut defined = defined_constants(vfs, &gem_files);
+    defined.extend(gems.iter().flat_map(SourceGem::reserved).cloned());
     if defined.is_empty() {
         return out;
     }
@@ -109,7 +110,7 @@ pub(super) fn shadowed<V: Vfs + ?Sized>(vfs: &V, dir: &Path, roots: &[PathBuf], 
 /// What `files` define: each `class` and `module` declaration, and each
 /// constant they assign (`Box = Class.new`, `Shelf::Box ||= …`), by its
 /// full name.
-fn defined_constants<V: Vfs + ?Sized>(vfs: &V, files: &[PathBuf]) -> HashSet<String> {
+pub(super) fn defined_constants<V: Vfs + ?Sized>(vfs: &V, files: &[PathBuf]) -> HashSet<String> {
     let mut defined = Defined { scope: Vec::new(), out: HashSet::default() };
     for file in files {
         let Ok(bytes) = vfs.read(file) else { continue };

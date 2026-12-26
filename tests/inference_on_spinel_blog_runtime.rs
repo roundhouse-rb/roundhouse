@@ -882,7 +882,10 @@ fn untyped_subexpressions_baseline() {
     // the column's name and the total are unseeded here; the RBS types them for the RBS-paired gate.
     // Measured 1857 with `average`, `rewhere` and `take_n` (active_record/relation.rb) and `toggle` (active_record/connection.rb):
     // no blog code calls them, so their parameters are unseeded here; the rbs files type them for the RBS-paired gate.
-    const CEILING: usize = 1857;
+    // Measured 1895 with the bulk writes on a relation and `_cast_written` (active_record/relation.rb, connection.rb): the rows,
+    // the options, the scope's values and the column's value are unseeded here; relation.rbs and connection.rbs type them for
+    // the RBS-paired gate.
+    const CEILING: usize = 1895;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

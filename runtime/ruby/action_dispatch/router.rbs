@@ -87,6 +87,29 @@ module ActionDispatch
       Integer start
     ) -> ::ActionDispatch::Router::MatchResult?
 
+    def self.single_slashes: (String path) -> String
+    def self.path_without_extension: (String path) -> String
+
+    def self.match_dotted: (
+      String method,
+      String path,
+      String base_path,
+      Array[::ActionDispatch::Router::Route] table,
+      String ext,
+      bool registered,
+      Integer start
+    ) -> ::ActionDispatch::Router::MatchResult?
+    def self.scan_dotted: (
+      String method_upcase,
+      Array[String] path_parts,
+      Array[String] base_parts,
+      Array[::ActionDispatch::Router::Route] table,
+      String ext,
+      bool registered,
+      Integer start
+    ) -> ::ActionDispatch::Router::MatchResult?
+    def self.literal_tail: (::ActionDispatch::Router::Route route) -> bool
+
     # One pass of the table for one (already upcased) verb over the
     # already-split path; `match_path` makes a second, GET, pass for HEAD.
     def self.scan_routes: (
@@ -95,7 +118,8 @@ module ActionDispatch
       Array[::ActionDispatch::Router::Route] table,
       String format,
       bool unpeeled,
-      Integer start
+      Integer start,
+      bool written_out
     ) -> ::ActionDispatch::Router::MatchResult?
 
     # Does `route` hold its `(.:format)` to a requirement and end in a

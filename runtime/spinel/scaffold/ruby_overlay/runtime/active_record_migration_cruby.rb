@@ -432,7 +432,61 @@ module ActiveRecord
         out << ch
         i += 1
       end
-      out.gsub(/\s+/, " ").strip
+      _collapse_unquoted_sql_ws(out)
+    end
+
+    def _collapse_unquoted_sql_ws(sql)
+      res = +""
+      i = 0
+      len = sql.length
+      in_sq = false
+      in_dq = false
+      prev_ws = false
+      while i < len
+        ch = sql[i]
+        if in_sq
+          res << ch
+          if ch == "'"
+            if sql[i + 1] == "'"
+              res << "'"
+              i += 1
+            else
+              in_sq = false
+            end
+          end
+          prev_ws = false
+        elsif in_dq
+          res << ch
+          if ch == '"'
+            if sql[i + 1] == '"'
+              res << '"'
+              i += 1
+            else
+              in_dq = false
+            end
+          end
+          prev_ws = false
+        elsif ch == "'"
+          in_sq = true
+          res << ch
+          prev_ws = false
+        elsif ch == '"'
+          in_dq = true
+          res << ch
+          prev_ws = false
+        elsif ch =~ /\s/
+          unless prev_ws || res.empty?
+            res << " "
+            prev_ws = true
+          end
+        else
+          res << ch
+          prev_ws = false
+        end
+        i += 1
+      end
+      res.chop! if prev_ws && res.end_with?(" ")
+      res
     end
 
     def strip_top_level_not_null(sql)
@@ -497,7 +551,7 @@ module ActiveRecord
         out << ch
         i += 1
       end
-      out.gsub(/\s+/, " ").strip
+      _collapse_unquoted_sql_ws(out)
     end
 
     def change_column_null(table, column, null, default = NO_DEFAULT)
@@ -1351,7 +1405,7 @@ module ActiveRecord
     def connection
       if @connection
         @connection
-      elsif (active = Fiber[:rh_active_db_pool]) && active.respond_to?(:connection)
+      elsif (active = Thread.current[:rh_active_db_pool]) && active.respond_to?(:connection)
         active.connection
       else
         ActiveRecord::Base.connection
@@ -2530,7 +2584,7 @@ module ActiveRecord
 
         def _cruby_skip_ws(state)
           s, pos = state
-          pos += 1 while pos < s.length && s.getbyte(pos) <= 32
+          pos += 1 while pos < s.length && s[pos].ord <= 32
           state[1] = pos
         end
 
@@ -2897,7 +2951,7 @@ module ActiveRecord
         tbl_opts << "id: false, "
       elsif !has_default_id
         if pk_rows.length == 1
-          tbl_opts << "primary_key: #{pk_rows[0][1].to_s.inspect}, "
+          tbl_opts << "id: false, primary_key: #{pk_rows[0][1].to_s.inspect}, "
         else
           tbl_opts << "primary_key: #{pk_rows.map { |r| r[1].to_s }.inspect}, "
         end
@@ -3122,11 +3176,11 @@ module ActiveRecord
       end
 
       def with_active_db
-        prev = Fiber[:rh_active_db_pool]
-        Fiber[:rh_active_db_pool] = self
+        prev = Thread.current[:rh_active_db_pool]
+        Thread.current[:rh_active_db_pool] = self
         yield
       ensure
-        Fiber[:rh_active_db_pool] = prev
+        Thread.current[:rh_active_db_pool] = prev
       end
 
       def thread_handle
@@ -3468,7 +3522,7 @@ module ActiveRecord
     def _rh_active_secondary_pool
       pool = _rh_secondary_pool_for_class
       return pool if pool
-      explicit = Fiber[:rh_active_db_pool]
+      explicit = Thread.current[:rh_active_db_pool]
       return explicit if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
       nil
     end
@@ -3506,7 +3560,7 @@ module ActiveRecord
       if pool
         pool.with_active_db { yield }
       else
-        explicit = Fiber[:rh_active_db_pool]
+        explicit = Thread.current[:rh_active_db_pool]
         if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
           yield
         else
@@ -3641,7 +3695,7 @@ module ActiveRecord
         if pool
           pool.with_active_db { super(*args, &block) }
         else
-          explicit = Fiber[:rh_active_db_pool]
+          explicit = Thread.current[:rh_active_db_pool]
           if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
             super(*args, &block)
           else
@@ -3669,7 +3723,7 @@ module ActiveRecord
         if pool
           pool.with_active_db { super(*args, &block) }
         else
-          explicit = Fiber[:rh_active_db_pool]
+          explicit = Thread.current[:rh_active_db_pool]
           if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
             super(*args, &block)
           else

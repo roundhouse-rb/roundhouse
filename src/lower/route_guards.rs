@@ -32,7 +32,7 @@ pub fn guards(entries: &[RouteSpec]) -> Vec<&Expr> {
                     }
                     walk(entries, out);
                 }
-                RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } => walk(entries, out),
+                RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } => walk(entries, out),
                 RouteSpec::Resources { nested, .. } => walk(nested, out),
                 _ => {}
             }
@@ -67,7 +67,7 @@ fn precedes_a_mount(entries: &[RouteSpec], guard: &Expr) -> bool {
                 *seen |= g.span == guard.span;
                 walk(entries, guard, guarded, seen)
             }
-            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } => walk(entries, guard, guarded, seen),
+            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } => walk(entries, guard, guarded, seen),
             RouteSpec::Resources { nested, .. } => walk(nested, guard, guarded, seen),
             _ => false,
         })

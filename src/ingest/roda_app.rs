@@ -867,6 +867,7 @@ impl<'f> RouteWalker<'f> {
                     target: "root#index".to_string(),
                     as_name: None,
                     constraints: indexmap::IndexMap::new(),
+                    span: crate::span::Span::synthetic(),
                 });
                 continue;
             }
@@ -890,6 +891,7 @@ impl<'f> RouteWalker<'f> {
                 constraints,
                 scope: Default::default(),
                 action_symbol: false,
+                span: crate::span::Span::synthetic(),
             });
         }
         app.routes = RouteTable { entries, direct_helpers: Vec::new(), redirects: Vec::new(), diagnostics: Vec::new(), url_protocols: Vec::new() };

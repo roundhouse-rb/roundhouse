@@ -438,13 +438,13 @@ Rails.application.routes.draw do
     resources :widgets, only: [:index], controller: "sites", format: /json/
   end
   scope "/v2", format: false do
-    root "sites#index"
+    root "sites#index", as: :v2_root
     get "sym_ping", to: "sites#index", format: :json
     get "nil_ping", to: "sites#index", format: nil
   end
   constraints(->(_req) { true }) do
     scope "/guarded", format: false do
-      root "sites#index"
+      root "sites#index", as: :guarded_root
     end
   end
   resources :sites, only: [:index], format: false do

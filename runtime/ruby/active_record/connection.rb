@@ -268,15 +268,23 @@ module ActiveRecord
     end
 
     def columns
-      return @rows[0].keys unless @rows.empty?
+      return @rows[0].keys unless @rows.empty? || _repeats_a_column?
       @columns.nil? ? [] : @columns
+    end
+
+    # A Hash row holds one value for a column that was named twice (`returning: [:qty, :qty]`).
+    def _repeats_a_column?
+      names = @columns
+      !names.nil? && !@rows.empty? && names.length > @rows[0].length
     end
 
     # Rails' shape: each row an Array of its values, in column order
     # (`to_a` is the hashes). campfire reads ids an `insert_all!`
     # returned with `.rows.flatten`.
     def rows
-      @rows.map { |row| row.values }
+      names = @columns
+      return @rows.map { |row| row.values } if names.nil? || !_repeats_a_column?
+      @rows.map { |row| names.map { |name| row[name] } }
     end
 
     def to_a
@@ -1701,12 +1709,17 @@ module ActiveRecord
 
     # Rails reads every row's keys as Strings, so a row built from a
     # record's `attributes` with a Symbol key merged over it names each
-    # column once, the later value winning.
-    def self._string_keyed_rows(rows)
+    # column once, the later value winning. An STI class names itself
+    # where the row names no `type`, and what the relation sets on a new
+    # record (`scope`) stands over the row's own value, as in Rails.
+    def self._string_keyed_rows(rows, scope)
+      sti = !_sti_type_names.empty?
       keyed = []
       rows.each do |row|
         one = {}
-        row.each { |name, value| one[name.to_s] = value }
+        one["type"] = name.to_s if sti
+        row.each { |column, value| one[column.to_s] = value }
+        scope.each { |column, value| one[column.to_s] = value unless sti && column == :type }
         keyed.push(one)
       end
       cols = keyed[0].keys
@@ -1731,6 +1744,28 @@ module ActiveRecord
     def self._same_value_sql(left, right)
       return "#{left} IS NOT DISTINCT FROM #{right}" if Db.adapter_name == "postgresql"
       "#{left} IS #{right}"
+    end
+
+    NO_BULK_SCOPE = {}.freeze
+
+    # What a bulk write called on the model itself takes from `all`: the default scope's or the current scope's values.
+    def self._bulk_scope
+      _read_through_relation? ? all.scope_attributes : NO_BULK_SCOPE
+    end
+
+    def self._quoted_columns(names)
+      _quoted_names(names).join(", ")
+    end
+
+    # Not `names.map { … }`: Spinel compiles a block here twice and takes the adapter's String for another kind in one of them.
+    def self._quoted_names(names)
+      quoted = []
+      i = 0
+      while i < names.length
+        quoted.push(ActiveRecord.adapter.quote_column_name(names[i].to_s))
+        i += 1
+      end
+      quoted
     end
 
     # The created/updated columns Rails 8.1's `record_timestamps` stamps
@@ -1767,12 +1802,16 @@ module ActiveRecord
     # raises rather than quietly handing back nothing). Answers Rails'
     # `ActiveRecord::Result`, empty, its `affected_rows` the count.
     def self.upsert_all(rows, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
+      _upsert_rows(rows, _bulk_scope, unique_by, on_duplicate, update_only, returning, record_timestamps)
+    end
+
+    def self._upsert_rows(rows, scope, unique_by, on_duplicate, update_only, returning, record_timestamps)
       return Result.new([], 0) if rows.length == 0
       if returning
         raise NotImplementedError, "#{name}.upsert_all: RETURNING is not supported"
       end
 
-      keyed = _string_keyed_rows(rows)
+      keyed = _string_keyed_rows(rows, scope)
       cols = keyed[0].keys
       target_names = _conflict_target(unique_by.nil? ? primary_key : unique_by)
 
@@ -1794,11 +1833,12 @@ module ActiveRecord
         # assign, and `DO UPDATE SET` with an empty list is a syntax
         # error. Rails degrades to a no-op insert here too.
         unless updatable.length == 0
-          unchanged = updatable.map { |c| _same_value_sql("#{table_name}.#{c}", "excluded.#{c}") }.join(" AND ")
+          quoted = _quoted_names(updatable)
+          unchanged = quoted.map { |c| _same_value_sql("#{table_name}.#{c}", "excluded.#{c}") }.join(" AND ")
           touches = [:updated_at, :updated_on].select { |c| stamps.include?(c) }.map do |c|
             "#{c} = (CASE WHEN (#{unchanged}) THEN #{table_name}.#{c} ELSE #{now} END)"
           end
-          assigns = (touches + updatable.map { |c| "#{c} = excluded.#{c}" }).join(", ")
+          assigns = (touches + quoted.map { |c| "#{c} = excluded.#{c}" }).join(", ")
         end
       end
       action = assigns.nil? ? "DO NOTHING" : "DO UPDATE SET #{assigns}"
@@ -1807,8 +1847,8 @@ module ActiveRecord
       conflict_where = predicate == "" ? "" : " WHERE #{predicate}"
 
       q_table = "\"#{table_name.gsub("\"", "\"\"")}\""
-      sql = "INSERT INTO #{q_table} (#{(cols + stamps.map { |c| c.to_s }).join(", ")}) VALUES #{tuples.join(", ")}" \
-            " ON CONFLICT (#{target_names.join(", ")})#{conflict_where} #{action}"
+      sql = "INSERT INTO #{q_table} (#{_quoted_columns(cols + stamps.map { |c| c.to_s })}) VALUES #{tuples.join(", ")}" \
+            " ON CONFLICT (#{_quoted_columns(target_names)})#{conflict_where} #{action}"
       ActiveRecord.adapter.execute_ddl(sql)
       Result.new([], ActiveRecord.adapter.changes)
     end
@@ -1828,24 +1868,24 @@ module ActiveRecord
     # Every row must carry the same keys; timestamps the rows leave out
     # are stamped as `upsert_all` stamps them.
     def self.insert_all(rows, unique_by: nil, returning: nil, record_timestamps: nil)
-      _insert_rows(rows, true, unique_by, returning, record_timestamps)
+      _insert_rows(rows, _bulk_scope, true, unique_by, returning, record_timestamps)
     end
 
     def self.insert_all!(rows, returning: nil, record_timestamps: nil)
-      _insert_rows(rows, false, nil, returning, record_timestamps)
+      _insert_rows(rows, _bulk_scope, false, nil, returning, record_timestamps)
     end
 
     def self.insert(attrs, unique_by: nil, returning: nil, record_timestamps: nil)
-      _insert_rows([attrs], true, unique_by, returning, record_timestamps)
+      _insert_rows([attrs], _bulk_scope, true, unique_by, returning, record_timestamps)
     end
 
     def self.insert!(attrs, returning: nil, record_timestamps: nil)
-      _insert_rows([attrs], false, nil, returning, record_timestamps)
+      _insert_rows([attrs], _bulk_scope, false, nil, returning, record_timestamps)
     end
 
-    def self._insert_rows(rows, skip_duplicates, unique_by, returning, record_timestamps)
+    def self._insert_rows(rows, scope, skip_duplicates, unique_by, returning, record_timestamps)
       return Result.new([], 0) if rows.length == 0
-      keyed = _string_keyed_rows(rows)
+      keyed = _string_keyed_rows(rows, scope)
       cols = keyed[0].keys
 
       now = _database_now_sql
@@ -1863,7 +1903,7 @@ module ActiveRecord
           target_names = _conflict_target(unique_by)
           predicate = _conflict_predicate(target_names.sort.join(", "))
           conflict_where = predicate == "" ? "" : " WHERE #{predicate}"
-          conflict = " ON CONFLICT (#{target_names.join(", ")})#{conflict_where} DO NOTHING"
+          conflict = " ON CONFLICT (#{_quoted_columns(target_names)})#{conflict_where} DO NOTHING"
         end
       end
 
@@ -1871,15 +1911,15 @@ module ActiveRecord
       # written as given.
       returned = ""
       if returning.nil?
-        returned = primary_key.to_s
+        returned = _quoted_columns([primary_key.to_s])
       elsif returning.is_a?(Array)
-        returned = returning.map { |c| c.to_s }.join(", ")
+        returned = _quoted_columns(returning.map { |c| c.to_s })
       elsif returning != false
         returned = returning.to_s
       end
 
       q_table = "\"#{table_name.gsub("\"", "\"\"")}\""
-      sql = "INSERT INTO #{q_table} (#{(cols + stamps.map { |c| c.to_s }).join(", ")}) VALUES #{tuples.join(", ")}#{conflict}"
+      sql = "INSERT INTO #{q_table} (#{_quoted_columns(cols + stamps.map { |c| c.to_s })}) VALUES #{tuples.join(", ")}#{conflict}"
       named = returning.is_a?(Array) ? returning.map { |c| c.to_s } : (returning.nil? ? [primary_key.to_s] : nil)
       return Result.new(_returned_rows("#{sql} RETURNING #{returned}"), -1, named) unless returned == ""
       ActiveRecord.adapter.execute_ddl(sql)
@@ -1889,8 +1929,10 @@ module ActiveRecord
     # The rows an `INSERT … RETURNING` wrote, read off the handle
     # `Db.exec_returning` answers. A write, so neither the request's
     # query cache nor its read snapshot answers it, as they would a
-    # `select_rows`.
+    # `select_rows`. PostgreSQL's booleans are read here as 1 and 0,
+    # SQLite's own values, where Rails answers true and false for them.
     def self._returned_rows(sql)
+      booleans = Db.adapter_name == "postgresql" ? schema_boolean_columns.map { |c| c.to_s } : []
       stmt = Db.exec_returning(sql)
       rows = []
       begin
@@ -1905,7 +1947,8 @@ module ActiveRecord
           row = {}
           i = 0
           while i < ncols
-            row[names[i]] = Db.column_value(stmt, i)
+            value = Db.column_value(stmt, i)
+            row[names[i]] = booleans.include?(names[i]) ? ActiveSupport.cast_boolean(value) : value
             i += 1
           end
           rows.push(row)
@@ -2650,14 +2693,33 @@ module ActiveRecord
     end
 
     # One value of a bulk write as SQL: an Array through `encode_written`
-    # first, a String through the column's type, every value through the
-    # adapter's quoting.
+    # first, SQL (`Arel.sql`) as given, any other through the column's
+    # type and the adapter's quoting.
     def self._written_sql(column, value)
+      return value.to_s if value.is_a?(Arel::Nodes::SqlLiteral)
       value = encode_written(column, value) if value.is_a?(Array)
       scale = schema_decimal_scales[column.to_sym]
       return ActiveRecord.adapter.escape_value(ActiveSupport.cast_decimal_to_scale(value, scale)) unless scale.nil? || value.nil?
       return _written_text_sql(column.to_sym, value) if value.is_a?(String)
-      ActiveRecord.adapter.escape_value(value)
+      ActiveRecord.adapter.escape_value(_cast_written(column.to_sym, value))
+    end
+
+    # A value that is not text as the column's type casts it: 3.9 is 3 for an integer, 5 true for a boolean, a time its
+    # day for a date. A record stays itself (its key is written), and so does what a json column encodes.
+    def self._cast_written(column, value)
+      return value if value.nil? || value.is_a?(Base)
+      if schema_enum_columns.include?(column)
+        return value.is_a?(Symbol) ? _enum_where_value(column.to_s, value) : value
+      end
+      return ActiveSupport.cast_boolean(value) if schema_boolean_columns.include?(column)
+      return value if value.is_a?(Integer)
+      return ActiveSupport.cast_bigint(value) if schema_integer_query_limits.key?(column)
+      type = schema_column_types[column]
+      return value.strftime("%Y-%m-%d") if type == :date && value.is_a?(Time)
+      return value unless value == true || value == false
+      return ActiveSupport.cast_float(value) if type == :float
+      return value unless type == :string || type == :text
+      schema_coded_columns.include?(column) || schema_json_coder_columns.include?(column) ? value : ActiveSupport.cast_string(value)
     end
 
     # What was sent (`update_all(article_id: params[:to])`) as Rails casts
@@ -2679,11 +2741,19 @@ module ActiveRecord
         return adapter.escape_value(_enum_where_value(column.to_s, text))
       end
       return adapter.escape_value(ActiveSupport.cast_boolean(text)) if schema_boolean_columns.include?(column)
-      return adapter.escape_value(text) unless schema_integer_query_limits.key?(column)
+      return adapter.escape_value(_cast_other_text(column, text)) unless schema_integer_query_limits.key?(column)
       cast = IntegerKeyCast.parse(text)
       return adapter.escape_value(cast.value) if cast.valid
       return adapter.escape_value(nil) if ActiveSupport.blank?(text)
       text.to_i == 0 ? adapter.escape_value(0) : adapter.escape_value(text)
+    end
+
+    # A text for a column of neither text, number nor flag: a float reads its number, and a blank is no value.
+    def self._cast_other_text(column, text)
+      type = schema_column_types[column]
+      return ActiveSupport.cast_float(text) if type == :float
+      return nil if (type == :date || type == :datetime || type == :time) && ActiveSupport.blank?(text)
+      text
     end
 
     # Not in base.rb: a block here would put one on every strict target's runtime.

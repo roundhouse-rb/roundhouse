@@ -971,7 +971,13 @@ literal column list lowers; anything else declines.
 `INSERT`, `ON CONFLICT … DO NOTHING` for the skipping forms (on the
 `unique_by:` columns, or the columns of the unique index it names),
 `RETURNING` the primary key unless `returning:` says otherwise, and
-Rails' `ActiveRecord::Result` as its value.
+Rails' `ActiveRecord::Result` as its value. Each value is cast as its
+column's type casts it, except a date's, a time's and an unscaled
+decimal's text, which is written as given, and an integer past eight
+bytes, where Rails raises `RangeError`. What the relation sets on a new
+record (a default scope's or a `where`'s values) goes into every row, and
+an STI class names itself. Called on a relation, the bulk writes always
+take this path.
 
 **A supplied integer key is written, on the Ruby family.** The per-row
 inlining writes through `_adapter_insert`, which leaves an integer key

@@ -1,13 +1,14 @@
 use super::emit_and_run;
 
-/// An operator whose receiver is a nullable column: Ruby operates on a
-/// present value and raises NoMethodError on nil. These were
-/// IncompatibleBinop errors; the strict targets now bind the receiver,
-/// raise on nil and operate on the present value. Answers are Ruby
+/// An operator on nullable columns: Ruby operates on present values, and
+/// raises NoMethodError for a nil receiver, TypeError or ArgumentError for
+/// a nil right operand (#394). These were IncompatibleBinop errors; the
+/// strict targets now bind each operand that may be nil, raise on nil and
+/// operate on the present values. Answers are Ruby
 /// 3.4's for the same model and records.
 fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
-        .edit("db/schema.rb", "t.text \"body\"\n    t.datetime \"created_at\", null: false\n    t.datetime \"updated_at\", null: false\n  end\n\n  create_table \"comments\"", "t.text \"body\"\n    t.integer \"rank\"\n    t.datetime \"created_at\", null: false\n    t.datetime \"updated_at\", null: false\n  end\n\n  create_table \"comments\"")
+        .edit("db/schema.rb", "t.text \"body\"\n    t.datetime \"created_at\", null: false\n    t.datetime \"updated_at\", null: false\n  end\n\n  create_table \"comments\"", "t.text \"body\"\n    t.integer \"rank\"\n    t.integer \"weight\"\n    t.string \"suffix\"\n    t.datetime \"created_at\", null: false\n    t.datetime \"updated_at\", null: false\n  end\n\n  create_table \"comments\"")
         .edit(
             "app/models/article.rb",
             "  validates :title, presence: true\n",
@@ -23,6 +24,22 @@ fn app() -> emit_and_run::Overlay {
 
   def shout
     title + \"!\"
+  end
+
+  def product
+    rank * weight
+  end
+
+  def lighter?
+    rank < weight
+  end
+
+  def twice
+    2 * weight
+  end
+
+  def labelled
+    title + suffix
   end
 ",
         )
@@ -51,7 +68,33 @@ puts "nil operand passed"
     assert!(run.stdout.contains("nil operand passed"));
 }
 
-/// Each strict target binds the receiver once and raises before the
+#[test]
+fn nil_right_operands_run_like_ruby() {
+    let script = r##"present = Article.new(title: "t", suffix: "s", rank: 3, weight: 4)
+got = [present.product, present.lighter?, present.twice, present.labelled]
+raise "present: #{got.inspect}" unless got == [12, true, 8, "ts"]
+raised = lambda do |article, m|
+  article.public_send(m)
+  "none"
+rescue NoMethodError, TypeError, ArgumentError => e
+  "#{e.class}: #{e.message}"
+end
+left = Article.new(title: "t", rank: 3)
+got = %i[product lighter? twice labelled].map { |m| raised.call(left, m) }
+want = ["TypeError: nil can't be coerced into Integer", "ArgumentError: comparison of Integer with nil failed",
+  "TypeError: nil can't be coerced into Integer", "TypeError: no implicit conversion of nil into String"]
+raise "right: #{got.inspect}" unless got == want
+none = %i[product lighter? labelled].map { |m| raised.call(Article.new, m) }
+want = %w[* < +].map { |op| "NoMethodError: undefined method '#{op}' for nil" }
+raise "both: #{none.inspect}" unless none == want
+puts "nil right operand passed"
+"##;
+    let run = app().run_ruby(script);
+    run.assert_passes();
+    assert!(run.stdout.contains("nil right operand passed"));
+}
+
+/// Each strict target binds an operand once and raises before the
 /// operator reads it.
 #[test]
 fn strict_targets_raise_on_a_nil_receiver() {
@@ -59,6 +102,15 @@ fn strict_targets_raise_on_a_nil_receiver() {
     let cases: &[(BuildTarget, &str, &str)] = &[
         (BuildTarget::Rust, "src/models/article.rs", "raise_class(\"NoMethodError\", (\"undefined method '<' for nil\")"),
         (BuildTarget::Go, "app/v2/article.go", "return (*nil_operand_0) < 3"),
+        (BuildTarget::Rust, "src/models/article.rs", "raise_class(\"TypeError\", (\"nil can't be coerced into Integer\")"),
+        (BuildTarget::Go, "app/v2/article.go", "panic(\"comparison of Integer with nil failed\")"),
+        (BuildTarget::Typescript, "app/models/article.ts", "throw new Error(\"nil can't be coerced into Integer\")"),
+        (BuildTarget::Python, "app/v2/models.py", "TypeError(\"nil can't be coerced into Integer\")"),
+        (BuildTarget::Kotlin, "src/main/kotlin/app/models/Article.kt", "throw TypeError(\"nil can't be coerced into Integer\")"),
+        (BuildTarget::Swift, "Sources/App/app/models/Article.swift", "throw TypeError(\"nil can't be coerced into Integer\")"),
+        (BuildTarget::CSharp, "app/models/Article.cs", "ArgumentException(\"comparison of Integer with nil failed\")"),
+        (BuildTarget::Crystal, "src/models/article.cr", "raise TypeError.new(\"nil can't be coerced into Integer\")"),
+        (BuildTarget::Elixir, "lib/article.ex", "raise \"nil can't be coerced into Integer\""),
         (BuildTarget::Typescript, "app/models/article.ts", "const nil_operand_0 = this.rank;"),
         (BuildTarget::Python, "app/v2/models.py", "(lambda nil_operand_0: "),
         (BuildTarget::Kotlin, "src/main/kotlin/app/models/Article.kt", "throw NoMethodError(\"undefined method '<' for nil\")"),
@@ -73,6 +125,14 @@ fn strict_targets_raise_on_a_nil_receiver() {
         let source = std::fs::read_to_string(emitted.join(path)).unwrap_or_else(|e| panic!("{target:?} {path}: {e}"));
         assert!(source.contains(needle), "{target:?}: {needle:?} in {path}:\n{source}");
     }
+}
+
+/// Not lowered: Integer with Float runs on no strict target once checked, so it stays reported.
+#[test]
+fn a_mixed_pair_with_a_nil_right_operand_stays_reported() {
+    let app = app().edit("app/models/article.rb", "  def product\n", "  def scaled\n    1.5 * weight\n  end\n\n  def product\n");
+    let (_emitted, errors) = app.emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("operator on some of its operands' types not supported (rust)")), "{errors:#?}");
 }
 
 #[test]
@@ -104,6 +164,18 @@ fn a_nil_receiver_raises_and_a_present_one_operates() {
     assert_eq!(raised(&|| { absent.early_pred(); }), "undefined method '<' for nil");
     assert_eq!(raised(&|| { absent.next_rank(); }), "undefined method '+' for nil");
     assert_eq!(raised(&|| { absent.shout(); }), "undefined method '+' for nil");
+    let both = Article::new(attrs(&[("rank", 3_i64.into()), ("weight", 4_i64.into())]));
+    assert_eq!((both.product(), both.lighter_pred(), both.twice()), (12, true, 8));
+    let right = |f: &dyn Fn(), class: &str| {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("no raise");
+        let e = app::errors_ext::Rescued::from_panic(&*panic);
+        assert!(e.is_a(class), "{}", e.class);
+        e.message
+    };
+    assert_eq!(right(&|| { present.product(); }, "TypeError"), "nil can't be coerced into Integer");
+    assert_eq!(right(&|| { present.lighter_pred(); }, "ArgumentError"), "comparison of Integer with nil failed");
+    assert_eq!(right(&|| { present.labelled(); }, "TypeError"), "no implicit conversion of nil into String");
+    assert_eq!(raised(&|| { absent.product(); }), "undefined method '*' for nil");
 }
 "#).unwrap();
     let output = std::process::Command::new("cargo")

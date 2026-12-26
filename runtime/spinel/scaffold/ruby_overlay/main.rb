@@ -131,9 +131,21 @@ module Main
     end
     # Never run route constraints on partial parameters. Until we match
     # an allowed action, Futamura must let host Rails handle the request.
+    # Inline Rack endpoints own their own body/content parsing, so do not
+    # return 400 from CgiIo's body parser before giving the endpoint its
+    # captured body (still rejecting partial query params on guarded routes).
+    rack_bypass_bad_request = false
     if request[:bad_request]
-      env["roundhouse.declined"] = true unless env["roundhouse.actions"].nil?
-      return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      if env["roundhouse.actions"].nil? && endpoint.nil? && RouteTable.respond_to?(:rack_endpoint)
+        probe = ActionDispatch::Router.match_from(request[:method], request[:path], route_table, 0)
+        if probe && probe.controller == :__rh_rack_endpoint && (probe.guard < 0 || !request[:query_bad_request])
+          rack_bypass_bad_request = true
+        end
+      end
+      unless rack_bypass_bad_request
+        env["roundhouse.declined"] = true unless env["roundhouse.actions"].nil?
+        return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      end
     end
 
     # Not beside the controller below: a request constraint reads the session before its route is chosen.
@@ -195,12 +207,17 @@ module Main
       ActionDispatch::Router::MatchResult.new(nil, endpoint[1], (env["roundhouse.path_params"] || {}).dup)
     end
     if matched.nil?
+      if rack_bypass_bad_request
+        return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      end
       # No route: the format is the `?format=` param, a trusted Accept,
       # or the path's extension (Main.not_found_response).
       return not_found_response(request[:params]["format"].to_s, request_path, request, env)
     end
     if matched.controller == :__rh_rack_endpoint && RouteTable.respond_to?(:rack_endpoint)
-      rk_status, rk_headers, rk_body = RouteTable.rack_endpoint(matched.action, env)
+      require "stringio" unless defined?(StringIO)
+      rk_env = env.merge("rack.input" => StringIO.new(request[:raw_body].to_s))
+      rk_status, rk_headers, rk_body = RouteTable.rack_endpoint(matched.action, rk_env)
       rk_text = +""
       rk_body.each { |chunk| rk_text << chunk.to_s } if rk_body.respond_to?(:each)
       rk_body.close if rk_body.respond_to?(:close)
@@ -218,6 +235,9 @@ module Main
         end
       end
       return [rk_status.to_i, rk_text, rk_ct, rk_loc, {}, rk_extra, {}, {}, {}, {}]
+    end
+    if rack_bypass_bad_request
+      return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
     end
     # A `(.:format)` EXTENSION the router stripped off the path
     # (`/rooms/3/refresh.turbo_stream`). The `.json` sniff above runs

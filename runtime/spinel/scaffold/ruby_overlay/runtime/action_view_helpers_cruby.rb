@@ -965,6 +965,48 @@ module ActionView
       alias_method :_rh_shared_link_to, :link_to
     end
 
+    def self._resolve_polymorphic_route(parts)
+      return nil unless defined?(RouteHelpers) && parts.is_a?(Array) && !parts.empty?
+      names = []
+      args = []
+      last_idx = parts.length - 1
+      parts.each_with_index do |part, idx|
+        if part.is_a?(Symbol) || part.is_a?(String)
+          s = part.to_s.sub(/\A\/+/, "")
+          return nil if s.empty?
+          names << s
+        elsif part.is_a?(Class) && part.respond_to?(:model_name)
+          rk = part.model_name.route_key.to_s
+          return nil if rk.empty?
+          names << rk
+        elsif part.respond_to?(:model_name)
+          persisted = part.respond_to?(:persisted?) ? !!part.persisted? : true
+          if idx == last_idx && !persisted
+            rk = part.model_name.route_key.to_s
+            return nil if rk.empty?
+            names << rk
+          else
+            sk = part.model_name.singular_route_key.to_s
+            return nil if sk.empty?
+            names << sk
+            param = part.respond_to?(:to_param) ? part.to_param : (part.respond_to?(:id) ? part.id : nil)
+            return nil if param.nil? || param.to_s.empty?
+            args << param
+          end
+        else
+          return nil
+        end
+      end
+      helper = :"#{names.join('_')}_path"
+      return nil unless RouteHelpers.respond_to?(helper)
+      begin
+        res = RouteHelpers.public_send(helper, *args).to_s
+        res.empty? ? nil : res
+      rescue ArgumentError
+        nil
+      end
+    end
+
     def self.url_for(target)
       return "" if target.nil?
       return target if target.is_a?(String)
@@ -978,6 +1020,8 @@ module ActionView
         parts = target.compact
         if parts.length == 1
           return url_for(parts[0])
+        elsif (resolved = _resolve_polymorphic_route(parts))
+          return resolved
         end
       end
       target.to_s
@@ -1293,26 +1337,7 @@ module ActionView
       return "" if parts.empty?
       fmt = format.to_s
       if defined?(RouteHelpers)
-        resolved = nil
-        if parts.length == 1
-          part = parts[0]
-          if part.respond_to?(:model_name)
-            persisted = !part.is_a?(Class) && part.respond_to?(:persisted?) && !!part.persisted?
-            if persisted
-              u = url_for(part).to_s
-              resolved = u unless u.empty?
-            else
-              rk = part.model_name.route_key.to_s
-              helper = :"#{rk}_path"
-              if !rk.empty? && RouteHelpers.respond_to?(helper) && RouteHelpers.method(helper).arity == 0
-                resolved = RouteHelpers.public_send(helper).to_s
-              end
-            end
-          end
-        else
-          u = url_for(parts).to_s
-          resolved = u unless u.empty?
-        end
+        resolved = _resolve_polymorphic_route(parts)
         if resolved && !resolved.empty?
           return fmt.empty? ? resolved : "#{resolved}.#{escape_segment(fmt)}"
         end

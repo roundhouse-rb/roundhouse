@@ -225,6 +225,10 @@ fn a_redirect_its_routes_paths_do_not_decide_raises() {
         "  def url_options\n    super.merge(locale: \"de\")\n  end\n",
         "  self.default_url_options = { locale: \"de\" }\n",
         "  default_url_options[:locale] = \"de\"\n",
+        "  def default_url_options\n    if params[:to] == \"query\" then { host: \"example.com\" } else { locale: \"de\" } end\n  end\n",
+        "  before_action :speak\n\n  def speak\n    default_url_options[:locale] = \"de\"\n  end\n",
+        "  before_action :speak\n\n  def speak\n    default_url_options[:locale] ||= \"de\"\n  end\n",
+        "  before_action :speak\n\n  def speak\n    self.default_url_options.merge!(locale: \"de\")\n  end\n",
     ] {
         let run = app()
             .edit("app/controllers/gates_controller.rb", "  def log\n", &format!("{own_options}\n  def log\n"))
@@ -232,6 +236,18 @@ fn a_redirect_its_routes_paths_do_not_decide_raises() {
         run.assert_passes();
         assert_eq!(run.stdout, "500 \n", "{own_options}");
     }
+}
+
+/// A `default_url_options` that gives a host and nothing else, in one case or in all, is the URL's. A method that reads
+/// them gives nothing.
+#[test]
+fn a_redirect_goes_to_the_host_its_app_gives() {
+    let own_host = "  before_action :ask\n\n  def ask\n    @host = default_url_options[:host]\n  end\n\n  def default_url_options\n    if params[:to] == \"index\" then { host: \"www.example.com\", port: 3000 } else {} end\n  end\n";
+    let run = app()
+        .edit("app/controllers/gates_controller.rb", "  def log\n", &format!("{own_host}\n  def log\n"))
+        .run_ruby(&format!("{ANSWER}puts answer(\"/go/index\"), answer(\"/go/elsewhere\")\n"));
+    run.assert_passes();
+    assert_eq!(run.stdout, "302 host:3000/articles\n302 host/articles/5\n");
 }
 
 /// Its fallback, one that raises here, is for a request without a referer.
@@ -295,7 +311,9 @@ ROUTES.draw do
 end
 "##
     );
-    let output = std::process::Command::new("ruby").args(["-e", &script]).output().expect("Rails oracle");
+    let Some(output) = prerequisite::output_of(std::process::Command::new("ruby").args(["-e", &script])) else {
+        return;
+    };
     if output.status.code() == Some(77) {
         prerequisite::missing(String::from_utf8_lossy(&output.stderr).trim());
         return;

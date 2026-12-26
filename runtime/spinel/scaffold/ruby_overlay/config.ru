@@ -121,16 +121,18 @@ end)
 # deflated on every wrk GET. HTML only — Static sits outside this
 # lambda, so CSS/JS stay identity. NOT around the whole app: the
 # hijack tuple `[-1, {}, []]` has no skip, so gzip wraps only run_rack.
-gzip = GzipCache.wrap(lambda { |env|
+with_resolved_shard = lambda do |env, &blk|
   if Rails.application.respond_to?(:shard_resolver) && (resolver = Rails.application.shard_resolver) &&
      defined?(ActionDispatch::Request) && defined?(ActiveRecord::Base) &&
      ActiveRecord::Base.respond_to?(:connected_to)
     shard = resolver.call(ActionDispatch::Request.new(env.to_h, {}))
-    if shard
-      return ActiveRecord::Base.connected_to(shard: shard) { Db.with_connection { Main.run_rack(env) } }
-    end
+    return ActiveRecord::Base.connected_to(shard: shard, &blk) if shard
   end
-  Db.with_connection { Main.run_rack(env) }
+  blk.call
+end
+
+gzip = GzipCache.wrap(lambda { |env|
+  with_resolved_shard.call(env) { Db.with_connection { Main.run_rack(env) } }
 })
 
 app = lambda do |env|
@@ -158,7 +160,7 @@ app = lambda do |env|
           env["rack.url_scheme"].to_s))
       return [404, { "content-type" => "text/plain" }, ["Page not found"]]
     end
-    if Db.with_connection { Cable.upgrade(env) }
+    if with_resolved_shard.call(env) { Db.with_connection { Cable.upgrade(env) } }
       return [-1, {}, []]
     else
       return [401, { "content-type" => "text/plain" }, ["Unauthorized\n"]]

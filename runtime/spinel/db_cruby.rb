@@ -214,12 +214,12 @@ module Db
 
   def self.with_primary_db
     return yield if @secondary_pools.empty?
-    prev = Fiber[:rh_active_db_pool]
-    Fiber[:rh_active_db_pool] = :primary
+    prev = Thread.current[:rh_active_db_pool]
+    Thread.current[:rh_active_db_pool] = :primary
     begin
       yield
     ensure
-      Fiber[:rh_active_db_pool] = prev
+      Thread.current[:rh_active_db_pool] = prev
     end
   end
 
@@ -283,7 +283,7 @@ module Db
 
   def self._active_secondary_pool(sql = nil)
     return nil if @secondary_pools.empty?
-    explicit = Fiber[:rh_active_db_pool]
+    explicit = Thread.current[:rh_active_db_pool]
     return nil if explicit == :primary
     return explicit if explicit && (!explicit.respond_to?(:closed?) || !explicit.closed?)
     if sql.is_a?(String) && !@secondary_table_map.empty?
@@ -442,7 +442,7 @@ module Db
   end
 
   def self.check_writable!(sql)
-    if scope_prevent(false) && write_sql?(sql)
+    if scope_prevent(false) && write_sql?(sql) && txn_word(sql).nil?
       raise ActiveRecord::ReadOnlyError, "Write query attempted while in readonly mode: #{sql}"
     end
     nil
@@ -488,7 +488,7 @@ module Db
     frame = [global, role_sym, shard_sym, prevent || role_sym == :reading]
     stack = scopes
     stack.push(frame)
-    prev_pool = Fiber[:rh_active_db_pool]
+    prev_pool = Thread.current[:rh_active_db_pool]
     if @routed
       eff_shard = scope_shard(false)
       eff_role = scope_role(false)
@@ -500,12 +500,12 @@ module Db
         parts << "'#{eff_role}' role" if eff_role != :writing
         raise ActiveRecord::ConnectionNotDefined, "No database connection defined#{parts.empty? ? "" : " for #{parts.join(" and ")}"}."
       end
-      Fiber[:rh_active_db_pool] = target_pool
+      Thread.current[:rh_active_db_pool] = target_pool
     end
     begin
       yield
     ensure
-      Fiber[:rh_active_db_pool] = prev_pool
+      Thread.current[:rh_active_db_pool] = prev_pool
       stack.pop
     end
   end
@@ -656,7 +656,7 @@ module Db
   # `Fiber[:k]` for the same reason `current_dbh` above uses it.
   def self._explicit_secondary_txn_pool
     return nil if @secondary_pools.empty?
-    pool = Fiber[:rh_active_db_pool]
+    pool = Thread.current[:rh_active_db_pool]
     return nil if pool.nil? || pool == :primary
     pool.respond_to?(:_txn_records) ? pool : nil
   end
@@ -3102,12 +3102,92 @@ module Db
     end
   end
 
+  SQL_ASSIGN_END_KEYWORD = /\A\s+(?:WHERE|RETURNING|FROM|ORDER|GROUP|LIMIT|AND|OR|ON|DO|SET|VALUES)\b/i
+
   def self._mask_filtered_assignments(sql_fragment, filters)
-    sql_fragment.gsub(/"([^"]+)"(\s*=\s*)(?:'(?:''|[^'])*'|[^,\s)]+)/) do |match|
-      col = Regexp.last_match(1)
-      eq = Regexp.last_match(2)
-      _column_filtered?(col, filters) ? "\"#{col}\"#{eq}[FILTERED]" : match
+    out = +""
+    i = 0
+    n = sql_fragment.length
+    while i < n
+      ch = sql_fragment[i]
+      if ch == "'"
+        out << ch
+        i += 1
+        while i < n
+          c = sql_fragment[i]
+          out << c
+          i += 1
+          if c == "'"
+            if i < n && sql_fragment[i] == "'"
+              out << "'"
+              i += 1
+            else
+              break
+            end
+          end
+        end
+        next
+      elsif ch == '"' && (m = sql_fragment[i..].match(/\A"((?:""|[^"])+)"(\s*=\s*)/))
+        raw_col = m[1]
+        col = raw_col.gsub('""', '"')
+        eq = m[2]
+        if _column_filtered?(col, filters)
+          out << '"' << raw_col << '"' << eq << "[FILTERED]"
+          i += m[0].length
+          # Scan balanced expression (parentheses, single/double quoted literals)
+          # through the assignment boundary (top-level comma, closing paren,
+          # semicolon, or SQL clause keyword).
+          depth = 0
+          in_sq = false
+          in_dq = false
+          while i < n
+            c = sql_fragment[i]
+            if in_sq
+              if c == "'"
+                if i + 1 < n && sql_fragment[i + 1] == "'"
+                  i += 2
+                  next
+                end
+                in_sq = false
+              end
+              i += 1
+            elsif in_dq
+              if c == '"'
+                if i + 1 < n && sql_fragment[i + 1] == '"'
+                  i += 2
+                  next
+                end
+                in_dq = false
+              end
+              i += 1
+            elsif c == "'"
+              in_sq = true
+              i += 1
+            elsif c == '"'
+              in_dq = true
+              i += 1
+            elsif c == "("
+              depth += 1
+              i += 1
+            elsif c == ")"
+              break if depth == 0
+              depth -= 1
+              i += 1
+            elsif depth == 0 && (c == "," || c == ";")
+              break
+            elsif depth == 0 && c =~ /\s/ && sql_fragment[i..].match?(SQL_ASSIGN_END_KEYWORD)
+              break
+            else
+              i += 1
+            end
+          end
+          next
+        end
+      end
+      out << ch
+      i += 1
     end
+    out
   end
 
   def self._mask_filtered_sql(sql)

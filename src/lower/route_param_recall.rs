@@ -21,7 +21,7 @@ use crate::app::App;
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{Action, Controller, ControllerBodyItem, RenderTarget};
 use crate::diagnostic::Diagnostic;
-use crate::expr::{Expr, ExprNode, Literal};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 use crate::ty::Ty;
@@ -223,8 +223,9 @@ fn string_hash() -> Ty {
 enum UrlDefaults {
     /// The app defines none on the way up: Rails' own gives no segment.
     Absent,
-    /// Its top-level keys, given when `guard` holds (always when `None`).
-    Read { guard: Option<Expr>, map: Vec<(String, Entry)> },
+    /// Its top-level keys, given when `guard` holds (always when `None`),
+    /// and `otherwise` the ones it gives when it does not.
+    Read { guard: Option<Expr>, map: Vec<(String, Entry)>, otherwise: Vec<(String, Entry)> },
     /// A shape [`parse_map`] does not read, at its `def`.
     Unread(Span),
 }
@@ -269,7 +270,8 @@ fn url_defaults(app: &App, segments: &HashSet<String>) -> HashMap<ClassId, UrlDe
 }
 
 /// Whether a `default_url_options` gives more than `ActionController::Base#url_from_path` reads of it: a host, its
-/// protocol and its port. One a concern or a class body writes counts as more, and so does a `url_options` of the app's.
+/// protocol and its port. One a concern, a class body or another method writes counts as more, and so does a
+/// `url_options` of the app's.
 pub(crate) fn urls_default_more_than_a_host(app: &App) -> bool {
     let of_a_concern =
         |lc: &crate::dialect::LibraryClass| lc.methods.iter().any(|m| matches!(m.name.as_str(), "default_url_options" | "url_options"));
@@ -279,15 +281,33 @@ pub(crate) fn urls_default_more_than_a_host(app: &App) -> bool {
         e.node.for_each_child(&mut |child| found = found || names_them(child));
         found
     }
+    // Whether it changes the controller's own in place, as a `before_action :set_locale`'s method does. To read them gives
+    // nothing, and neither do a mailer's or the routes'.
+    fn writes_own(e: &Expr) -> bool {
+        let on_self = |recv: &Option<Expr>| recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef));
+        let own = |e: &Expr| matches!(&*e.node, ExprNode::Send { recv, method, .. } if method.as_str() == "default_url_options" && on_self(recv));
+        let mut found = match &*e.node {
+            ExprNode::Send { recv: Some(on), method, .. } => {
+                let called = method.as_str();
+                (called.ends_with('!') || matches!(called, "[]=" | "store" | "update" | "replace")) && own(on)
+            }
+            ExprNode::Assign { target: LValue::Index { recv: on, .. }, .. } | ExprNode::OpAssign { target: LValue::Index { recv: on, .. }, .. } => own(on),
+            _ => false,
+        };
+        e.node.for_each_child(&mut |child| found = found || writes_own(child));
+        found
+    }
     let written = |c: &Controller| {
-        c.actions().any(|a| a.name.as_str() == "url_options")
+        c.actions().any(|a| a.name.as_str() == "url_options" || writes_own(&a.body))
             || c.body.iter().any(|item| matches!(item, ControllerBodyItem::Unknown { expr, .. } if names_them(expr)))
     };
     app.library_classes.iter().any(of_a_concern)
         || app.controllers.iter().any(written)
         || url_defaults(app, &HashSet::default()).values().any(|defaults| match defaults {
             UrlDefaults::Absent => false,
-            UrlDefaults::Read { map, .. } => map.iter().any(|(key, _)| !matches!(key.as_str(), "host" | "protocol" | "port")),
+            UrlDefaults::Read { map, otherwise, .. } => {
+                map.iter().chain(otherwise).any(|(key, _)| !matches!(key.as_str(), "host" | "protocol" | "port"))
+            }
             UrlDefaults::Unread(_) => true,
         })
 }
@@ -371,16 +391,17 @@ fn parse_top(body: &Expr, parent: &UrlDefaults, segments: &HashSet<String>) -> O
     let read = match &*single(body).node {
         ExprNode::If { cond, then_branch, else_branch } => {
             let given = parse_map(then_branch, parent, segments)?;
+            let otherwise = parse_map(else_branch, parent, segments)?;
             // Not segments on the else branch: that would be a negated guard, which is not read.
-            if !provided_segments(&parse_map(else_branch, parent, segments)?, segments).is_empty() {
+            if !provided_segments(&otherwise, segments).is_empty() {
                 return None;
             }
-            UrlDefaults::Read { guard: Some(cond.clone()), map: given }
+            UrlDefaults::Read { guard: Some(cond.clone()), map: given, otherwise }
         }
-        _ => UrlDefaults::Read { guard: None, map: parse_map(body, parent, segments)? },
+        _ => UrlDefaults::Read { guard: None, map: parse_map(body, parent, segments)?, otherwise: Vec::new() },
     };
     // Not a record value: its segment is its `to_param`, which a String read of it is not.
-    let UrlDefaults::Read { map, guard } = &read else { unreachable!() };
+    let UrlDefaults::Read { map, guard, .. } = &read else { unreachable!() };
     let values = provided_segments(map, segments);
     let records = values.iter().any(|(_, v)| matches!(v.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { .. })));
     // Not a value or guard read in the method's own context (`super.fetch(:blog)`): the overlay is another method.
@@ -426,7 +447,7 @@ fn parse_map(e: &Expr, parent: &UrlDefaults, segments: &HashSet<String>) -> Opti
             .collect(),
         ExprNode::Super { args: None, .. } => match parent {
             UrlDefaults::Absent => Some(Vec::new()),
-            UrlDefaults::Read { guard: None, map } => Some(map.clone()),
+            UrlDefaults::Read { guard: None, map, .. } => Some(map.clone()),
             _ => None,
         },
         ExprNode::Super { args: Some(args), .. } if args.is_empty() => {
@@ -519,7 +540,7 @@ fn add_overlays(app: &mut App, defaults: &HashMap<ClassId, UrlDefaults>, segment
         };
         let span = def.body.span;
         let body = match defaults.get(&controller.name) {
-            Some(UrlDefaults::Read { guard, map }) if !provided_segments(map, segments).is_empty() => {
+            Some(UrlDefaults::Read { guard, map, .. }) if !provided_segments(map, segments).is_empty() => {
                 overlay_body(guard.as_ref(), &provided_segments(map, segments), span)
             }
             _ if inherited => request_parameters(span),

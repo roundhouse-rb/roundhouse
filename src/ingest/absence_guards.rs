@@ -60,12 +60,32 @@ pub(super) fn source_gem_code(app: &App) -> SourceGemCode {
 struct ConstSetNames {
     exact: crate::det::HashSet<String>,
     prefixes: crate::det::HashSet<String>,
+    /// Of a `const_set` with no receiver (active_hash's `enum_accessor`), which writes into the class that has the gem's
+    /// module: the gem's own root namespace, then the name's shape.
+    on_self: crate::det::HashSet<(String, bool, String)>,
 }
 
 impl ConstSetNames {
     fn may_make(&self, segment: &str) -> bool {
+        self.made_on_a_receiver(segment) || self.on_self.iter().any(|(_, exact, shape)| shape_makes(*exact, shape, segment))
+    }
+
+    fn made_on_a_receiver(&self, segment: &str) -> bool {
         self.exact.contains(segment) || self.prefixes.iter().any(|p| segment.starts_with(p.as_str()))
     }
+
+    /// Whether a class found through `scopes`, its own ancestors, may have been given the constant.
+    fn may_make_in(&self, segment: &str, scopes: &[String], extends: &Extends, up: &Ancestry) -> bool {
+        self.made_on_a_receiver(segment)
+            || self.on_self.iter().any(|(root, exact, shape)| {
+                shape_makes(*exact, shape, segment)
+                    && (root.is_empty() || extends.reach(scopes, root, up) || scopes.iter().any(|s| s.split("::").next() == Some(root.as_str())))
+            })
+    }
+}
+
+fn shape_makes(exact: bool, shape: &str, name: &str) -> bool {
+    if exact { name == shape } else { name.starts_with(shape) }
 }
 
 /// What a name argument may be: `Some(true, s)` the literal `s`, `Some(false, p)` a name starting with `p`.
@@ -105,6 +125,8 @@ fn gem_source_constants(texts: &[String]) -> (crate::det::HashSet<String>, Const
         locals: crate::det::HashMap<String, Vec<(bool, String)>>,
         /// Reading a method for its locals' writes, before its `const_set`s.
         gathering: bool,
+        /// Blocks around the read whose `self` is another object (`klass.class_eval do`, `Class.new do`).
+        other_self: usize,
     }
     impl Collect {
         fn under(&self, name: &str) -> String {
@@ -211,14 +233,26 @@ fn gem_source_constants(texts: &[String]) -> (crate::det::HashSet<String>, Const
                 && super::util::constant_id_str(&node.name()) == "const_set"
                 && let Some(first) = node.arguments().and_then(|a| a.arguments().iter().next())
             {
+                let on_self = self.other_self == 0 && node.receiver().is_none_or(|r| r.as_self_node().is_some());
+                let root = self.nesting.last().and_then(|n| n.split("::").next()).unwrap_or_default().to_string();
                 for (exact, name) in name_shapes(&first, &self.locals) {
-                    if exact { self.const_set.exact.insert(name) } else { self.const_set.prefixes.insert(name) };
+                    if on_self {
+                        self.const_set.on_self.insert((root.clone(), exact, name));
+                    } else if exact {
+                        self.const_set.exact.insert(name);
+                    } else {
+                        self.const_set.prefixes.insert(name);
+                    }
                 }
             }
+            let method = super::util::constant_id_str(&node.name());
+            let other = node.block().is_some() && (matches!(&*method, "new" | "define_singleton_method" | "define_method") || method.ends_with("_eval") || method.ends_with("_exec"));
+            self.other_self += usize::from(other);
             ruby_prism::visit_call_node(self, node);
+            self.other_self -= usize::from(other);
         }
     }
-    let mut collect = Collect { nesting: Vec::new(), written: Default::default(), const_set: Default::default(), locals: Default::default(), gathering: false };
+    let mut collect = Collect { nesting: Vec::new(), written: Default::default(), const_set: Default::default(), locals: Default::default(), gathering: false, other_self: 0 };
     for text in texts {
         let parsed = super::prism::parse_silent(text.as_bytes());
         collect.nesting.clear();
@@ -511,16 +545,17 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
     // nested class's name alone, as it does not say from where the class is found.
     let nested_leaves: crate::det::HashSet<&str> = own.iter().filter_map(|o| Some(o.rsplit_once("::")?.1)).collect();
     let up = Ancestry::of(app, &own);
+    // `Ancestry` holds no `extend`, which hands a class the gem's class methods as an `included` hook does.
+    let extends = Extends::of(app);
     let not_found = |owner: &str, name: &str| {
         nested_leaves.contains(name)
             && !declared.contains(name)
-            && !const_set_names.may_make(name)
             && index.owners(name).is_empty()
             && !crate::gems::is_stdlib_namespace(name)
             && !crate::gems::is_core_constant(&[name])
             && !RAILS_BASE_EXCEPTIONS.contains(&name)
             && up.scopes(owner).is_some_and(|scopes| {
-                scopes.iter().flat_map(|scope| owner_chain(scope)).all(|scope| {
+                !const_set_names.may_make_in(name, &scopes, &extends, &up) && scopes.iter().flat_map(|scope| owner_chain(scope)).all(|scope| {
                     let full = if scope.is_empty() { name.to_string() } else { format!("{scope}::{name}") };
                     !full_names.contains(&full) && !up.siblings.contains(&full)
                 })
@@ -543,6 +578,93 @@ const RAILS_BASE_EXCEPTIONS: &[&str] = &[
     "PathRelativeRedirectError",
     "TooManyRecords",
     "UnsafeRedirectError",
+];
+
+/// The modules each of the app's classes extends, as written.
+#[derive(Default)]
+struct Extends {
+    nesting: Vec<String>,
+    /// By the class; under the empty name, those of an `extend` on an object no constant names.
+    modules: crate::det::HashMap<String, crate::det::HashSet<String>>,
+}
+
+impl Extends {
+    fn of(app: &App) -> Self {
+        let mut out = Self::default();
+        for file in app.sources.iter().filter(|f| f.path.ends_with(".rb") && !is_source_gem_path(&f.path) && f.text.contains("extend")) {
+            out.nesting.clear();
+            ruby_prism::Visit::visit(&mut out, &super::prism::parse_silent(file.text.as_bytes()).node());
+        }
+        out
+    }
+
+    fn reach(&self, scopes: &[String], root: &str, up: &Ancestry) -> bool {
+        let under = |name: &str| name.split("::").next() == Some(root);
+        // The app's own module may have the gem's in turn.
+        let brings = |module: &String| {
+            module.is_empty()
+                || under(module)
+                || up.names.iter().filter(|n| *n == module || n.strip_suffix(module.as_str()).is_some_and(|rest| rest.ends_with("::"))).any(|n| {
+                    up.scopes(n).is_none_or(|scopes| scopes.iter().any(|s| under(s)))
+                })
+        };
+        let holds = |class: &str| self.modules.get(class).is_some_and(|modules| modules.iter().any(brings));
+        // A bare name is looked up in the classes around each scope as well, and every class has the terminal ones above it.
+        let around = scopes.iter().flat_map(|scope| scope.match_indices("::").map(|(at, _)| &scope[..at]).chain(std::iter::once(scope.as_str())));
+        ["", "Kernel", "BasicObject", "Module", "Class"].into_iter().chain(RAILS_BASES.iter().copied()).chain(around).any(holds)
+    }
+
+    fn within(&mut self, path: &ruby_prism::Node<'_>, visit: impl FnOnce(&mut Self)) {
+        let name = super::util::constant_path_of(path).unwrap_or_default().join("::");
+        let full = match self.nesting.last() {
+            Some(outer) if !super::util::is_rooted(path) => format!("{outer}::{name}"),
+            _ => name.trim_start_matches("::").to_string(),
+        };
+        self.nesting.push(full);
+        visit(self);
+        self.nesting.pop();
+    }
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for Extends {
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        self.within(&node.constant_path(), |v| ruby_prism::visit_class_node(v, node));
+    }
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        self.within(&node.constant_path(), |v| ruby_prism::visit_module_node(v, node));
+    }
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        let method = super::util::constant_id_str(&node.name()).to_string();
+        let args: Vec<ruby_prism::Node<'_>> = node.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        let sent = matches!(method.as_str(), "send" | "public_send" | "__send__")
+            && args.first().and_then(super::util::symbol_or_string_value).is_some_and(|name| name == "extend");
+        if method == "extend" || sent {
+            let class = match node.receiver() {
+                None => self.nesting.last().cloned().unwrap_or_default(),
+                Some(r) if r.as_self_node().is_some() => self.nesting.last().cloned().unwrap_or_default(),
+                // Relative to nothing here, so it is every class's: `Shop` in `module Admin` may be either.
+                Some(_) => String::new(),
+            };
+            for module in args.iter().skip(usize::from(sent)).filter(|m| m.as_self_node().is_none()) {
+                let written = super::util::constant_path_of(module).unwrap_or_default();
+                let written: Vec<String> = written.into_iter().filter(|s| !s.is_empty()).collect();
+                self.modules.entry(class.clone()).or_default().insert(written.join("::"));
+            }
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+}
+
+/// The classes an ancestor walk ends at: Ruby's and Rails' own, whose constants the app does not write.
+const RAILS_BASES: &[&str] = &[
+    "Object",
+    "StandardError",
+    "ActiveRecord::Base",
+    "ActionController::Base",
+    "ActionController::API",
+    "ActiveJob::Base",
+    "ActionMailer::Base",
+    "ActiveSupport::Concern",
 ];
 
 /// The parent and mixins each of the app's classes was written with.
@@ -576,16 +698,6 @@ impl Ancestry {
     /// `owner` and every class and module above it, or None where one of them is not the app's or a Rails base class: what
     /// that one holds is not known here.
     fn scopes(&self, owner: &str) -> Option<Vec<String>> {
-        const RAILS_BASES: &[&str] = &[
-            "Object",
-            "StandardError",
-            "ActiveRecord::Base",
-            "ActionController::Base",
-            "ActionController::API",
-            "ActiveJob::Base",
-            "ActionMailer::Base",
-            "ActiveSupport::Concern",
-        ];
         let mut scopes: Vec<String> = Vec::new();
         let mut pending = vec![owner.to_string()];
         while let Some(scope) = pending.pop() {

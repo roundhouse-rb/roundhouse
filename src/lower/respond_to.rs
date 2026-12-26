@@ -113,30 +113,28 @@ fn drop_unanswered_branches(app: &mut crate::app::App, registry: &HashMap<ClassI
     let model_parents: HashMap<ClassId, Option<ClassId>> = app.models.iter().map(|m| (m.name.clone(), m.parent.clone())).collect();
     let surface = Surface { registry, model_parents };
     let models: crate::det::HashSet<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
-    let below = |class: &ClassId, owner: &ClassId| {
-        let mut at = Some(class.clone());
-        for _ in 0..32 {
-            let Some(id) = at else { return false };
-            if id == *owner {
-                return true;
-            }
-            let Some(info) = registry.get(&id) else {
-                // Written relative to its module, so it may be a class the registry has under a longer name.
-                let tail = format!("::{}", id.0.as_str());
-                return registry.keys().any(|known| known.0.as_str().ends_with(&tail));
-            };
-            at = info.parent.clone().or_else(|| surface.model_parents.get(&id).cloned().flatten());
-        }
-        // Too deep to say.
-        true
-    };
     super::for_each_sided_hook_body(app, &mut |owner, side, body| {
         let Some(owner) = owner.filter(|o| models.contains(*o) && side == Some(crate::dialect::MethodReceiver::Instance)) else { return };
         fold_unanswered(body, &|name| {
             responds(&surface, owner, name) == Some(false)
-                && registry.keys().filter(|class| *class != owner && below(class, owner)).all(|class| responds(&surface, class, name) == Some(false))
+                && registry.keys().filter(|class| *class != owner && below(&surface, class, owner, 0)).all(|class| responds(&surface, class, name) == Some(false))
         });
     });
+}
+
+/// Whether `class` is `owner` or may be a class under it.
+fn below(surface: &Surface, class: &ClassId, owner: &ClassId, depth: usize) -> bool {
+    // Too deep to say.
+    if class == owner || depth >= 32 {
+        return true;
+    }
+    let Some(info) = surface.registry.get(class) else {
+        // Written relative to its module, so it may be any class the registry has under a longer name.
+        let tail = format!("::{}", class.0.as_str());
+        return surface.registry.keys().any(|known| known.0.as_str().ends_with(&tail) && below(surface, known, owner, depth + 1));
+    };
+    let parent = info.parent.clone().or_else(|| surface.model_parents.get(class).cloned().flatten());
+    parent.is_some_and(|parent| below(surface, &parent, owner, depth + 1))
 }
 
 /// Whether `e` is, or has become, false for want of the method it asks for.
@@ -598,6 +596,25 @@ mod tests {
             assert_eq!(ask(&registry, "Snapshot", generated), None, "{generated}");
         }
         assert_eq!(ask(&registry, "Snapshot", "restore_shop!"), Some(false), "no such column");
+    }
+
+    #[test]
+    fn an_unresolved_parent_is_below_only_what_its_name_may_mean() {
+        let mut registry = registry();
+        let mut add = |name: &str, parent: &str| {
+            let mut info = ClassInfo::default();
+            info.parent = Some(id(parent));
+            registry.insert(id(name), info);
+        };
+        add("Shop::Base", "Snapshot");
+        add("Mail::Root", "Object");
+        // `class Shop::Item < Base` and `class Mail::Letter < Root`, kept as written.
+        add("Shop::Item", "Base");
+        add("Mail::Letter", "Root");
+        let surface = Surface { registry: &registry, model_parents: HashMap::default() };
+        assert!(below(&surface, &id("Shop::Item"), &id("Snapshot"), 0));
+        assert!(!below(&surface, &id("Mail::Letter"), &id("Snapshot"), 0));
+        assert!(!below(&surface, &id("Shop::Item"), &id("Mail::Root"), 0));
     }
 
     #[test]

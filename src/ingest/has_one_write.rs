@@ -141,12 +141,13 @@ fn model_behind<'m>(models: &'m [Model], bases: &BTreeMap<ClassId, ClassId>, tar
 /// Whether the app's source names `build_<name>`. The text, not the calls: a callback names it by a Symbol
 /// (`before_create :build_profile`), and `send("build_#{kind}")` names any.
 fn build_called(sources: &[crate::span::SourceFile], name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
     let builder = format!("build_{name}");
     sources.iter().any(|source| {
-        source.text.contains("build_#{")
+        // Not the end of a longer word: chatwoot's `:"snapshot_build_#{result}"` builds no association.
+        source.text.match_indices("build_#{").any(|(at, _)| !source.text[..at].ends_with(word))
             || source.text.match_indices(&builder).any(|(at, _)| {
-                !source.text[at + builder.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
-                    && !source.text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                !source.text[at + builder.len()..].starts_with(word) && !source.text[..at].ends_with(word)
             })
     })
 }

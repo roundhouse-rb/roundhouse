@@ -280,6 +280,8 @@ impl<'a> AttributionCtx<'a> {
         for m in &app.models {
             let bodies: Vec<&Expr> = m
                 .methods()
+                // Not one roundhouse wrote for a declaration, whose span is that declaration's: a concern's, often.
+                .filter(|me| !me.name_span.is_synthetic())
                 .map(|me| &me.body)
                 .chain(m.scopes().map(|s| &s.body))
                 .collect();
@@ -864,6 +866,30 @@ mod tests {
         );
         assert!(diags[0].message.contains("SingletonClassNode"));
         assert_eq!(diags[1].severity, Severity::Error);
+    }
+
+    /// A method generated for a concern's `has_one` stands first in the model's body, at the concern's span.
+    #[test]
+    fn a_generated_method_does_not_say_where_its_model_is_written() {
+        let source = "class Owner < ApplicationRecord\n  def written = 1\n  def own = 2\nend\n";
+        let mut model = crate::ingest::ingest_model(source.as_bytes(), "app/models/owner.rb", &crate::schema::Schema::default(), &Default::default())
+            .expect("the model ingests")
+            .expect("a model");
+        let mut app = App::new();
+        for path in ["app/models/owner.rb", "app/models/concerns/ownable.rb"] {
+            app.sources.push(crate::span::SourceFile { path: path.to_string(), text: source.to_string() });
+        }
+        for (at, item) in model.body.iter_mut().enumerate() {
+            let crate::dialect::ModelBodyItem::Method { method, .. } = item else { continue };
+            method.body.span = crate::span::Span { file: FileId(if at == 0 { 2 } else { 1 }), start: 0, end: 1 };
+            method.name_span = if at == 0 { crate::span::Span::synthetic() } else { method.body.span };
+        }
+        app.models.push(model);
+        let gaps = vec![IngestError::Unsupported { file: "app/models/owner.rb".to_string(), message: "gap".to_string() }];
+        let recv_ty = Ty::Class { id: ClassId(Symbol::from("Owner")), args: vec![].into() };
+        let mut diags = vec![diag(DiagnosticKind::SendDispatchFailed { method: Symbol::from("missing"), recv_ty }, Severity::Error, FileId(9))];
+        attribute_ingest_gaps(&mut diags, &app, &gaps);
+        assert_eq!(diags[0].severity, Severity::Info, "{}", diags[0].message);
     }
 
     #[test]
